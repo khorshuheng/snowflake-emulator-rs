@@ -472,7 +472,13 @@ impl Engine {
             let source = self
                 .table_provider(session, &source_database, &source_schema, &source_table)
                 .await?;
-            let columns = self.catalog.columns_of(&source, &source_table)?;
+            let mut columns = self.catalog.columns_of(&source, &source_table)?;
+            if like_excludes_defaults(create) {
+                for column in &mut columns {
+                    column.default_sql = None;
+                    column.identity = None;
+                }
+            }
             self.create_table_target(
                 session,
                 temporary,
@@ -2109,6 +2115,20 @@ fn create_like(
         CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
     };
     Ok(Some(like.name.clone()))
+}
+
+/// `CREATE TABLE ... LIKE src EXCLUDING DEFAULTS` drops the copied defaults.
+fn like_excludes_defaults(create: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
+    let Some(like) = &create.like else {
+        return false;
+    };
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    matches!(
+        like.defaults,
+        Some(datafusion::sql::sqlparser::ast::CreateTableLikeDefaults::Excluding)
+    )
 }
 
 /// Snowflake accepts `COMMENT = '<text>'`, which sqlparser collects into the
