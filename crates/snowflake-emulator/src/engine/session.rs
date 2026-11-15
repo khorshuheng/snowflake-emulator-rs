@@ -7,7 +7,7 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionConfig;
 
-use crate::catalog::CatalogStore;
+use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
 use crate::model::types::TimestampTypeMapping;
 
@@ -26,6 +26,7 @@ pub struct Session {
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
     catalog: Arc<CatalogStore>,
+    temp: Arc<TempStore>,
 }
 
 impl Session {
@@ -41,8 +42,10 @@ impl Session {
         let timezone = defaults.default_timezone.clone();
         let timestamp_type_mapping =
             TimestampTypeMapping::parse(&defaults.timestamp_type_mapping).unwrap_or_default();
+        let temp = Arc::new(TempStore::new(catalog.root().join(TEMP_ROOT).join(&token)));
         let context = build_context(
             &catalog,
+            &temp,
             &database,
             &schema,
             "EMULATOR_USER",
@@ -65,12 +68,24 @@ impl Session {
             default_timestamp_type_mapping: timestamp_type_mapping,
             context,
             catalog,
+            temp,
         })
+    }
+
+    /// Session-scoped temporary tables.
+    pub fn temp(&self) -> &Arc<TempStore> {
+        &self.temp
+    }
+
+    /// Drop every temporary table of this session.
+    pub fn drop_temp_tables(&self) {
+        self.temp.drop_all();
     }
 
     pub fn rebuild_context(&mut self) -> Result<(), crate::error::EmulatorError> {
         self.context = build_context(
             &self.catalog,
+            &self.temp,
             &self.database,
             &self.schema,
             &self.user,
@@ -105,8 +120,10 @@ impl Session {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_context(
     catalog: &Arc<CatalogStore>,
+    temp: &Arc<TempStore>,
     database: &str,
     schema: &str,
     user: &str,
@@ -123,9 +140,13 @@ fn build_context(
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
         .set_str("datafusion.execution.time_zone", timezone)
         .set_usize("datafusion.execution.target_partitions", 1);
+    // Temporary tables of this session shadow the shared catalogs.
+    let catalog_list: Arc<dyn datafusion::catalog::CatalogProviderList> = Arc::new(
+        SessionCatalogList::new(catalog.catalog_list(), Arc::clone(temp)),
+    );
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(config)
-        .with_catalog_list(catalog.catalog_list())
+        .with_catalog_list(catalog_list)
         .build();
     let context = SessionContext::new_with_state(state);
     register_constant(&context, "current_version", "8.23.1");

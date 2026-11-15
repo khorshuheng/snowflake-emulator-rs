@@ -547,7 +547,10 @@ impl ExecutionPlan for NotNullCheckExec {
         let input = children
             .pop()
             .ok_or_else(|| DataFusionError::Internal("NotNullCheckExec needs one child".into()))?;
-        Ok(Arc::new(NotNullCheckExec::new(input, self.required.clone())))
+        Ok(Arc::new(NotNullCheckExec::new(
+            input,
+            self.required.clone(),
+        )))
     }
 
     fn execute(

@@ -223,8 +223,8 @@ fn expand_wildcards(select: &mut Select, context: &TzContext) {
             SelectItem::Wildcard(options) if !wildcard_has_options(&options) => {
                 for column in &context.visible_columns {
                     expanded.push(SelectItem::ExprWithAlias {
-                        expr: Expr::Identifier(Ident::new(column.clone())),
-                        alias: Ident::new(column.clone()),
+                        expr: Expr::Identifier(crate::model::ident::quote(column)),
+                        alias: crate::model::ident::quote(column),
                     });
                 }
             }
@@ -240,14 +240,14 @@ fn expand_wildcards(select: &mut Select, context: &TzContext) {
                 for column in &context.visible_columns {
                     let expr = match &qualifier {
                         Some(qualifier) => Expr::CompoundIdentifier(vec![
-                            Ident::new(qualifier.clone()),
-                            Ident::new(column.clone()),
+                            crate::model::ident::quote(qualifier),
+                            crate::model::ident::quote(column),
                         ]),
-                        None => Expr::Identifier(Ident::new(column.clone())),
+                        None => Expr::Identifier(crate::model::ident::quote(column)),
                     };
                     expanded.push(SelectItem::ExprWithAlias {
                         expr,
-                        alias: Ident::new(column.clone()),
+                        alias: crate::model::ident::quote(column),
                     });
                 }
             }

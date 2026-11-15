@@ -15,9 +15,9 @@ use datafusion::common::{ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
-    Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind, IdentityPropertyOrder,
-    ObjectName, ObjectType, SchemaName, Set, SetExpr, Statement, TableConstraint, TableFactor, Use,
-    Value as SqlValue,
+    CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
+    IdentityPropertyOrder, ObjectName, ObjectType, SchemaName, Set, SetExpr, SqlOption, Statement,
+    TableConstraint, TableFactor, Use, Value as SqlValue,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -31,7 +31,6 @@ use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
     ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType,
     TimestampTypeMapping,
-    snowflake_name,
 };
 
 use self::bindings::{
@@ -454,7 +453,8 @@ impl Engine {
             ));
         }
         let properties = table_properties(create)?;
-        if create.if_not_exists && self.table_exists(&database, &schema, &table).await {
+        let temporary = properties.kind == TableKind::Temporary;
+        if create.if_not_exists && self.table_exists(session, &database, &schema, &table).await {
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
@@ -474,24 +474,21 @@ impl Engine {
                 .table_provider(&source_database, &source_schema, &source_table)
                 .await?;
             let columns = self.catalog.columns_of(&source, &source_table)?;
-            self.catalog
-                .create_table(
-                    &database,
-                    &schema,
-                    &table,
-                    columns,
-                    properties.clone(),
-                    create.or_replace,
-                )
-                .await?;
+            self.create_table_target(
+                session,
+                temporary,
+                &database,
+                &schema,
+                &table,
+                columns,
+                properties.clone(),
+                create.or_replace,
+            )
+            .await?;
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
-                format!(
-                    "Table {} successfully created.",
-                    properties.display(&table)
-                )
-                .as_str(),
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
             ));
         }
 
@@ -502,10 +499,15 @@ impl Engine {
                 .catalog
                 .table_provider(&source_database, &source_schema, &source_table)
                 .await?;
+            if temporary {
+                return Err(EmulatorError::Unsupported(
+                    "CLONE into a TEMPORARY table is not implemented".to_string(),
+                ));
+            }
             let columns = self.catalog.columns_of(&source, &source_table)?;
-            let source_path = self
-                .catalog
-                .table_path(&source_database, &source_schema, &source_table);
+            let source_path =
+                self.catalog
+                    .table_path(&source_database, &source_schema, &source_table);
             self.catalog
                 .clone_table(
                     &database,
@@ -520,41 +522,35 @@ impl Engine {
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
-                format!(
-                    "Table {} successfully created.",
-                    properties.display(&table)
-                )
-                .as_str(),
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
             ));
         }
 
         if let Some(query) = &create.query {
             let mut query = query.as_ref().clone();
             self.rewrite_set_expr(session, &mut query.body).await?;
+            crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(session, query.to_string().as_str(), request)
                 .await?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
             let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
-            self.catalog
-                .create_table_from_batches(
-                    &database,
-                    &schema,
-                    &table,
-                    declared,
-                    properties.clone(),
-                    batches,
-                    create.or_replace,
-                )
-                .await?;
+            self.create_table_from_batches_target(
+                session,
+                temporary,
+                &database,
+                &schema,
+                &table,
+                declared,
+                properties.clone(),
+                batches,
+                create.or_replace,
+            )
+            .await?;
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTableAs,
-                format!(
-                    "Table {} successfully created.",
-                    properties.display(&table)
-                )
-                .as_str(),
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
             ));
         }
 
@@ -571,33 +567,110 @@ impl Engine {
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
         let columns = apply_table_constraints(columns, &create.constraints)?;
-        self.catalog
-            .create_table(
-                &database,
-                &schema,
-                &table,
-                columns,
-                properties.clone(),
-                create.or_replace,
-            )
-            .await?;
+        self.create_table_target(
+            session,
+            temporary,
+            &database,
+            &schema,
+            &table,
+            columns,
+            properties.clone(),
+            create.or_replace,
+        )
+        .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::CreateTable,
-            format!(
-                "Table {} successfully created.",
-                properties.display(&table)
-            )
-            .as_str(),
+            format!("Table {} successfully created.", properties.display(&table)).as_str(),
         ))
     }
 
-    async fn table_exists(&self, database: &str, schema: &str, table: &str) -> bool {
+    async fn table_exists(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> bool {
+        if session
+            .temp()
+            .table_provider(database, schema, table)
+            .await
+            .is_some()
+        {
+            return true;
+        }
         self.catalog
             .table_names(database, schema)
             .await
             .iter()
             .any(|candidate| candidate == &crate::catalog::normalize(table))
+    }
+
+    /// Look up a table in the session's temporary tables first, then the shared
+    /// catalog.
+    async fn table_provider(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, EmulatorError> {
+        if let Some(provider) = session.temp().table_provider(database, schema, table).await {
+            return Ok(provider);
+        }
+        self.catalog.table_provider(database, schema, table).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_table_target(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if temporary {
+            return session
+                .temp()
+                .create_table(database, schema, table, columns, properties, or_replace)
+                .await;
+        }
+        self.catalog
+            .create_table(database, schema, table, columns, properties, or_replace)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_table_from_batches_target(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        batches: Vec<RecordBatch>,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if temporary {
+            return session
+                .temp()
+                .create_table_from_batches(
+                    database, schema, table, columns, properties, batches, or_replace,
+                )
+                .await;
+        }
+        self.catalog
+            .create_table_from_batches(
+                database, schema, table, columns, properties, batches, or_replace,
+            )
+            .await
     }
 
     async fn drop_objects(
@@ -611,7 +684,11 @@ impl Engine {
             match object_type {
                 ObjectType::Table | ObjectType::View => {
                     let (database, schema, table) = resolve_table_name(name, session)?;
-                    let removed = self.catalog.drop_table(&database, &schema, &table).await?;
+                    let removed = session
+                        .temp()
+                        .drop_table(&database, &schema, &table)
+                        .await?
+                        || self.catalog.drop_table(&database, &schema, &table).await?;
                     if !removed && !if_exists {
                         return Err(EmulatorError::ObjectNotFound(format!(
                             "{database}.{schema}.{table}"
@@ -665,15 +742,11 @@ impl Engine {
                 "ALTER TABLE on a non-Delta table".to_string(),
             ));
         };
-        let mut columns = table_provider.columns().to_vec();
+        let mut added = Vec::new();
         for operation in operations {
             match operation {
                 AlterTableOperation::AddColumn { column_def, .. } => {
-                    let column = declared_column(column_def, session.timestamp_type_mapping)?;
-                    if columns.iter().any(|existing| existing.name == column.name) {
-                        continue;
-                    }
-                    columns.push(column);
+                    added.push(declared_column(column_def, session.timestamp_type_mapping)?);
                 }
                 other => {
                     return Err(EmulatorError::Unsupported(format!(
@@ -682,30 +755,51 @@ impl Engine {
                 }
             }
         }
-        let path = self.catalog.table_path(&database, &schema, &table);
-        let delta = crate::catalog::load_table_for_alter(&path).await?;
-        let fields = columns
-            .iter()
-            .skip(table_provider.columns().len())
-            .flat_map(DeclaredColumn::storage_fields)
-            .collect::<Vec<_>>();
-        if !fields.is_empty() {
-            let fields = fields
-                .iter()
-                .map(crate::catalog::delta_struct_field)
-                .collect::<Result<Vec<_>, _>>()?;
-            let _ = delta.add_columns().with_fields(fields).await?;
-        }
-        let replacement =
-            SnowflakeTable::new(path, columns, table_provider.properties().clone()).await?;
-        self.catalog
-            .register_table_provider(&database, &schema, &table, Arc::new(replacement))
+        self.add_columns(&database, &schema, &table, table_provider, added)
             .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::AlterTable,
             "Statement executed successfully.",
         ))
+    }
+
+    /// Add columns to an existing table, widening the Delta schema.
+    async fn add_columns(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        table_provider: &SnowflakeTable,
+        added: Vec<DeclaredColumn>,
+    ) -> Result<(), EmulatorError> {
+        let mut columns = table_provider.columns().to_vec();
+        for column in added {
+            if columns.iter().any(|existing| existing.name == column.name) {
+                continue;
+            }
+            columns.push(column);
+        }
+        if columns.len() == table_provider.columns().len() {
+            return Ok(());
+        }
+        let path = self.catalog.table_path(database, schema, table);
+        let delta = crate::catalog::load_table_for_alter(&path).await?;
+        let fields = columns
+            .iter()
+            .skip(table_provider.columns().len())
+            .flat_map(DeclaredColumn::storage_fields)
+            .map(|field| crate::catalog::delta_struct_field(&field))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !fields.is_empty() {
+            let _ = delta.add_columns().with_fields(fields).await?;
+        }
+        let replacement =
+            SnowflakeTable::new(path, columns, table_provider.properties().clone()).await?;
+        self.catalog
+            .register_table_provider(database, schema, table, Arc::new(replacement))
+            .await?;
+        Ok(())
     }
 
     async fn result_columns(&self, session: &Session, frame: &DataFrame) -> Vec<ResultColumn> {
@@ -792,10 +886,12 @@ impl Engine {
         ) {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
+        let mut statement = statement.clone();
+        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
-        let frame = apply_params(frame, statement, request.bindings)?;
+        let frame = apply_params(frame, &statement, request.bindings)?;
         let columns = self.result_columns(session, &frame).await;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
@@ -938,7 +1034,11 @@ impl Engine {
             return Ok(false);
         };
         let (database, schema, table) = resolve_table_name(name, session)?;
-        let Ok(provider) = self.catalog.table_provider(&database, &schema, &table).await else {
+        let Ok(provider) = self
+            .catalog
+            .table_provider(&database, &schema, &table)
+            .await
+        else {
             return Ok(false);
         };
         let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
@@ -986,9 +1086,11 @@ impl Engine {
         }
 
         for (name, _) in &defaults {
-            insert.columns.push(ObjectName(vec![ObjectNamePart::Identifier(
-                Ident::new(name),
-            )]));
+            insert
+                .columns
+                .push(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                    name,
+                ))]));
         }
         let Some(source) = insert.source.as_mut() else {
             return Ok(false);
@@ -1103,6 +1205,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
         self.rewrite_tz_projection(session, &mut statement).await?;
+        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
@@ -1306,24 +1409,83 @@ impl Engine {
     }
 
     async fn show_tables(&self, session: &Session) -> Result<QueryResult, EmulatorError> {
-        let tables = self
+        let mut tables = session
+            .temp()
+            .table_names(&session.database, &session.schema);
+        for name in self
             .catalog
             .table_names(&session.database, &session.schema)
-            .await;
-        let rows = tables
-            .into_iter()
-            .map(|name| {
-                vec![
-                    name.to_uppercase(),
-                    session.database.clone(),
-                    session.schema.clone(),
-                    "TABLE".to_string(),
-                ]
-            })
-            .collect::<Vec<_>>();
+            .await
+        {
+            if !tables.contains(&name) {
+                tables.push(name);
+            }
+        }
+        let mut rows = Vec::with_capacity(tables.len());
+        for name in tables {
+            let properties = self
+                .catalog
+                .table_properties(&session.database, &session.schema, &name)
+                .await;
+            let properties = match properties {
+                Some(properties) => Some(properties),
+                None => session
+                    .temp()
+                    .table_provider(&session.database, &session.schema, &name)
+                    .await
+                    .and_then(|provider| {
+                        (provider.as_ref() as &dyn Any)
+                            .downcast_ref::<SnowflakeTable>()
+                            .map(|table| table.properties().clone())
+                    }),
+            };
+            let stats = self
+                .catalog
+                .table_stats(&session.database, &session.schema, &name)
+                .await;
+            // Anything registered outside the emulator's own table provider is a
+            // view in this catalog namespace.
+            let kind = properties
+                .as_ref()
+                .map(|properties| properties.label())
+                .unwrap_or("VIEW");
+            let properties = properties.unwrap_or_default();
+            rows.push(vec![
+                properties.display(&name),
+                session.database.clone(),
+                session.schema.clone(),
+                kind.to_string(),
+                properties.comment.clone().unwrap_or_default(),
+                properties.cluster_by_display(),
+                stats
+                    .as_ref()
+                    .and_then(|stats| stats.row_count)
+                    .map(|count| count.to_string())
+                    .unwrap_or_default(),
+                stats
+                    .as_ref()
+                    .and_then(|stats| stats.bytes)
+                    .map(|bytes| bytes.to_string())
+                    .unwrap_or_default(),
+                properties
+                    .data_retention_time_in_days
+                    .map(|days| days.to_string())
+                    .unwrap_or_default(),
+            ]);
+        }
         Ok(string_result(
             StatementKind::Show,
-            &["name", "database_name", "schema_name", "kind"],
+            &[
+                "name",
+                "database_name",
+                "schema_name",
+                "kind",
+                "comment",
+                "cluster_by",
+                "rows",
+                "bytes",
+                "retention_time",
+            ],
             rows,
         ))
     }
@@ -1357,8 +1519,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(table_name, session)?;
         let provider = self
-            .catalog
-            .table_provider(&database, &schema, &table)
+            .table_provider(session, &database, &schema, &table)
             .await?;
         let declared = (provider.as_ref() as &dyn Any)
             .downcast_ref::<SnowflakeTable>()
@@ -1915,6 +2076,41 @@ fn create_like(
     Ok(Some(like.name.clone()))
 }
 
+/// Snowflake accepts `COMMENT = '<text>'`, which sqlparser collects into the
+/// table options rather than into `CreateTable::comment`.
+fn table_comment(create: &datafusion::sql::sqlparser::ast::CreateTable) -> Option<String> {
+    if let Some(comment) = &create.comment {
+        return Some(match comment {
+            CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment.clone(),
+        });
+    }
+    let options = match &create.table_options {
+        CreateTableOptions::With(options)
+        | CreateTableOptions::Options(options)
+        | CreateTableOptions::Plain(options)
+        | CreateTableOptions::TableProperties(options) => options,
+        CreateTableOptions::None => return None,
+    };
+    for option in options {
+        match option {
+            SqlOption::Comment(comment) => {
+                return Some(match comment {
+                    CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment.clone(),
+                });
+            }
+            SqlOption::KeyValue { key, value } if key.value.eq_ignore_ascii_case("COMMENT") => {
+                let text = match value {
+                    SqlExpr::Value(value) => sql_value_string(value),
+                    other => other.to_string(),
+                };
+                return Some(text.trim_matches('\'').to_string());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Table-level DDL metadata, including the clauses the emulator cannot honour.
 fn table_properties(
     create: &datafusion::sql::sqlparser::ast::CreateTable,
@@ -1956,19 +2152,7 @@ fn table_properties(
         ));
     }
 
-    let mut properties = TableProperties::default();
-    properties.display_name = Some(crate::model::ident::display_object_last(&create.name));
-    properties.kind = if create.temporary || create.volatile || create.global.is_some() {
-        TableKind::Temporary
-    } else if create.transient {
-        TableKind::Transient
-    } else {
-        TableKind::Permanent
-    };
-    properties.comment = create.comment.as_ref().map(|comment| match comment {
-        CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment.clone(),
-    });
-    properties.cluster_by = create
+    let cluster_by = create
         .cluster_by
         .as_ref()
         .map(|cluster| match cluster {
@@ -1979,11 +2163,23 @@ fn table_properties(
                 .collect::<Vec<_>>(),
         })
         .unwrap_or_default();
-    properties.data_retention_time_in_days = create.data_retention_time_in_days;
-    properties.max_data_extension_time_in_days = create.max_data_extension_time_in_days;
-    properties.change_tracking = create.change_tracking;
-    properties.default_ddl_collation = create.default_ddl_collation.clone();
-    properties.enable_schema_evolution = create.enable_schema_evolution;
+    let properties = TableProperties {
+        display_name: Some(crate::model::ident::display_object_last(&create.name)),
+        kind: if create.temporary || create.volatile || create.global.is_some() {
+            TableKind::Temporary
+        } else if create.transient {
+            TableKind::Transient
+        } else {
+            TableKind::Permanent
+        },
+        comment: table_comment(create),
+        cluster_by,
+        data_retention_time_in_days: create.data_retention_time_in_days,
+        max_data_extension_time_in_days: create.max_data_extension_time_in_days,
+        change_tracking: create.change_tracking,
+        default_ddl_collation: create.default_ddl_collation.clone(),
+        enable_schema_evolution: create.enable_schema_evolution,
+    };
     Ok(properties)
 }
 

@@ -19,9 +19,11 @@ use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
 mod table;
+mod temp;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
 pub use table::SnowflakeTable;
+pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
 
 #[derive(Debug, Clone)]
 pub struct DeltaStats {
@@ -178,6 +180,7 @@ pub struct CatalogStore {
 impl CatalogStore {
     pub async fn open(root: PathBuf) -> Result<Self, EmulatorError> {
         std::fs::create_dir_all(&root)?;
+        temp::purge(&root);
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let store = Self {
             root: Arc::new(root),
@@ -207,6 +210,10 @@ impl CatalogStore {
                     continue;
                 }
                 let database = database_entry.file_name().to_string_lossy().to_string();
+                if database.starts_with('.') {
+                    // Bookkeeping directories such as the session temp root.
+                    continue;
+                }
                 for schema_entry in std::fs::read_dir(database_entry.path())? {
                     let schema_entry = schema_entry?;
                     if !schema_entry.file_type()?.is_dir() {
@@ -303,38 +310,48 @@ impl CatalogStore {
         columns: &[DeclaredColumn],
         properties: &TableProperties,
     ) -> Result<(), EmulatorError> {
-        let sidecar = SchemaSidecar {
-            properties: Some(properties.clone()),
-            columns: columns
-                .iter()
-                .map(|column| SidecarColumn {
-                    name: column.name.clone(),
-                    sql_type: column.snowflake_type.sql_type(),
-                    display: column.display.clone(),
-                    nullable: column.nullable,
-                    default_sql: column.default_sql.clone(),
-                    identity: column.identity.as_ref().map(|identity| SidecarIdentity {
-                        start: identity.start,
-                        step: identity.step,
-                        order: identity.order,
-                    }),
-                    comment: column.comment.clone(),
-                    collation: column.collation.clone(),
-                    primary_key: column.primary_key,
-                    unique: column.unique,
-                    check_sql: column.check_sql.clone(),
-                    references: column.references.clone(),
-                })
-                .collect(),
-        };
-        std::fs::create_dir_all(path)?;
-        std::fs::write(
-            path.join(".sfemu_schema.json"),
-            serde_json::to_vec_pretty(&sidecar)?,
-        )?;
-        Ok(())
+        write_schema_sidecar(path, columns, properties)
     }
+}
 
+pub(crate) fn write_schema_sidecar(
+    path: &Path,
+    columns: &[DeclaredColumn],
+    properties: &TableProperties,
+) -> Result<(), EmulatorError> {
+    let sidecar = SchemaSidecar {
+        properties: Some(properties.clone()),
+        columns: columns
+            .iter()
+            .map(|column| SidecarColumn {
+                name: column.name.clone(),
+                sql_type: column.snowflake_type.sql_type(),
+                display: column.display.clone(),
+                nullable: column.nullable,
+                default_sql: column.default_sql.clone(),
+                identity: column.identity.as_ref().map(|identity| SidecarIdentity {
+                    start: identity.start,
+                    step: identity.step,
+                    order: identity.order,
+                }),
+                comment: column.comment.clone(),
+                collation: column.collation.clone(),
+                primary_key: column.primary_key,
+                unique: column.unique,
+                check_sql: column.check_sql.clone(),
+                references: column.references.clone(),
+            })
+            .collect(),
+    };
+    std::fs::create_dir_all(path)?;
+    std::fs::write(
+        path.join(".sfemu_schema.json"),
+        serde_json::to_vec_pretty(&sidecar)?,
+    )?;
+    Ok(())
+}
+
+impl CatalogStore {
     pub async fn ensure_database(
         &self,
         database: &str,
@@ -499,6 +516,29 @@ impl CatalogStore {
             .ok_or_else(|| EmulatorError::ObjectNotFound(format!("{database}.{schema}.{table}")))
     }
 
+    /// Table-level DDL metadata for an existing table.
+    pub async fn table_properties(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<TableProperties> {
+        let provider = self.lookup_table_provider(database, schema, table).await?;
+        (provider.as_ref() as &dyn Any)
+            .downcast_ref::<SnowflakeTable>()
+            .map(|table| table.properties().clone())
+    }
+
+    /// Delta statistics for an existing table.
+    pub async fn table_stats(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<DeltaStats> {
+        delta_stats(&self.table_path(database, schema, table)).await
+    }
+
     /// Declared columns of an existing table, used by `CREATE TABLE ... LIKE`
     /// and `CREATE TABLE ... CLONE`.
     pub fn columns_of(
@@ -521,6 +561,7 @@ impl CatalogStore {
     /// `CREATE TABLE ... CLONE` copies the column definitions and every row, so
     /// copying the Delta directory keeps the data, the transaction log, and the
     /// hidden `TIMESTAMP_TZ` offset columns intact.
+    #[allow(clippy::too_many_arguments)]
     pub async fn clone_table(
         &self,
         database: &str,
@@ -568,7 +609,8 @@ impl CatalogStore {
         database: &str,
         schema: &str,
         table: &str,
-    ) -> Option<Arc<dyn TableProvider>> {        let key = normalize(database);
+    ) -> Option<Arc<dyn TableProvider>> {
+        let key = normalize(database);
         let catalog = self.databases.read().await.get(&key).cloned()?;
         let schema_provider = catalog.schema(&normalize(schema))?;
         schema_provider
@@ -635,31 +677,14 @@ impl CatalogStore {
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        std::fs::create_dir_all(&path)?;
-        let arrow_schema = Arc::new(Schema::new(
-            columns
-                .iter()
-                .flat_map(DeclaredColumn::storage_fields)
-                .collect::<Vec<Field>>(),
-        ));
-        let table_uri = file_url(&path)?;
-        let delta = DeltaTable::try_from_url(table_uri).await?;
-        let mut builder = delta.create().with_table_name(table.to_lowercase());
-        for field in arrow_schema.fields() {
-            builder = builder.with_column(
-                field.name().clone(),
-                delta_data_type(field.data_type())?,
-                field.is_nullable(),
-                None,
-            );
-        }
-        let _ = builder.await?;
-        self.write_sidecar(&path, &columns, &properties)?;
+        create_delta_table(&path, &columns, table).await?;
+        write_schema_sidecar(&path, &columns, &properties)?;
         let provider = SnowflakeTable::new(path, columns, properties).await?;
         schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_table_from_batches(
         &self,
         database: &str,
@@ -682,28 +707,7 @@ impl CatalogStore {
         )
         .await?;
         let path = self.table_path(database, schema, table);
-        let storage_schema = Arc::new(Schema::new(
-            columns
-                .iter()
-                .flat_map(DeclaredColumn::storage_fields)
-                .collect::<Vec<Field>>(),
-        ));
-        let result = async {
-            let batches = cast_batches_to_schema(&batches, &storage_schema)?;
-            if batches.is_empty() {
-                // A `CREATE TABLE ... AS SELECT` that returns no rows still creates
-                // an empty table, and an empty Delta commit is not needed for that.
-                return Ok(());
-            }
-            let delta = load_table(&path).await?;
-            let _ = delta
-                .write(batches)
-                .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
-                .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
+        if let Err(error) = write_batches(&path, &columns, &batches).await {
             let _ = self.drop_table(database, schema, table).await;
             return Err(error);
         }
@@ -919,6 +923,60 @@ pub fn is_emulator_table(provider: &Arc<dyn TableProvider>) -> bool {
     (provider.as_ref() as &dyn Any)
         .downcast_ref::<SnowflakeTable>()
         .is_some()
+}
+
+/// Create an empty Delta table for `columns` at `path`.
+pub(crate) async fn create_delta_table(
+    path: &Path,
+    columns: &[DeclaredColumn],
+    table: &str,
+) -> Result<(), EmulatorError> {
+    std::fs::create_dir_all(path)?;
+    let arrow_schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .flat_map(DeclaredColumn::storage_fields)
+            .collect::<Vec<Field>>(),
+    ));
+    let table_uri = file_url(path)?;
+    let delta = DeltaTable::try_from_url(table_uri).await?;
+    let mut builder = delta.create().with_table_name(table.to_lowercase());
+    for field in arrow_schema.fields() {
+        builder = builder.with_column(
+            field.name().clone(),
+            delta_data_type(field.data_type())?,
+            field.is_nullable(),
+            None,
+        );
+    }
+    let _ = builder.await?;
+    Ok(())
+}
+
+/// Write `batches` into an existing Delta table directory.
+pub(crate) async fn write_batches(
+    path: &Path,
+    columns: &[DeclaredColumn],
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> Result<(), EmulatorError> {
+    let storage_schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .flat_map(DeclaredColumn::storage_fields)
+            .collect::<Vec<Field>>(),
+    ));
+    let batches = cast_batches_to_schema(batches, &storage_schema)?;
+    if batches.is_empty() {
+        // A `CREATE TABLE ... AS SELECT` that returns no rows still creates an
+        // empty table, and an empty Delta commit is not needed for that.
+        return Ok(());
+    }
+    let delta = load_table(path).await?;
+    let _ = delta
+        .write(batches)
+        .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
+        .await?;
+    Ok(())
 }
 
 fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {

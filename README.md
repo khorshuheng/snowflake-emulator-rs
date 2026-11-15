@@ -21,7 +21,16 @@ Implemented:
 - `POST /api/v2/statements`, `GET /api/v2/statements/{handle}`,
   `POST /api/v2/statements/{handle}/cancel`
 - `CREATE/DROP DATABASE`, `CREATE/DROP SCHEMA`, `CREATE/DROP TABLE`,
-  `CREATE TABLE AS SELECT`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE TABLE`
+  `CREATE TABLE AS SELECT`, `CREATE TABLE ... LIKE`, `CREATE TABLE ... CLONE`,
+  `ALTER TABLE ... ADD COLUMN`, `TRUNCATE TABLE`
+- `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
+  `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them
+- `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by
+  `SHOW TABLES`: table kind, `COMMENT`, `CLUSTER BY`, `DATA_RETENTION_TIME_IN_DAYS`
+- Session-scoped `TEMPORARY` tables, kept outside the permanent storage tree and
+  dropped when the session ends
+- Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
+  is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
@@ -31,6 +40,15 @@ Implemented:
 Not implemented yet:
 
 - `MERGE`
+- `AUTOINCREMENT`/`IDENTITY` sequences (omitting such a column raises an error
+  instead of generating a value)
+- Governance clauses on `CREATE TABLE` (`WITH ROW ACCESS POLICY`, `WITH TAG`,
+  masking/projection policies, aggregation/storage lifecycle policies) and
+  `COPY GRANTS` are rejected rather than silently ignored, because the emulator
+  has no privilege or policy model
+- Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
+  reach the same object, and two objects whose names differ only by case cannot
+  coexist
 - `SHOW` metadata beyond tables/databases/schemas
 - Stages, `PUT`/`GET`, `COPY INTO`, file formats
 - User-defined functions, stored procedures, tasks, pipes

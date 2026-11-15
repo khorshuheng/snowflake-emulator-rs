@@ -177,7 +177,11 @@ impl SnowflakeType {
             }),
             "BYTEINT" => {
                 if arguments.is_empty() {
-                    Ok(Self::Integer)
+                    // Snowflake: BYTEINT is an alias of NUMBER(3,0).
+                    Ok(Self::Number {
+                        precision: 3,
+                        scale: 0,
+                    })
                 } else {
                     Err(EmulatorError::Unsupported(
                         "BYTEINT cannot specify precision or scale".to_string(),

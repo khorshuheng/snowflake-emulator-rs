@@ -1,0 +1,352 @@
+//! Session-scoped `TEMPORARY` tables.
+//!
+//! Snowflake temporary tables live for the life of the session and are not
+//! visible to other sessions. The emulator keeps them in a separate Delta root
+//! (`<storage>/.sf_temp/<session token>/...`) so they never mix with permanent
+//! data, and exposes them to the session's DataFusion context through a catalog
+//! overlay that shadows the shared catalogs.
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use datafusion::catalog::memory::MemoryCatalogProvider;
+use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
+use datafusion::common::{DataFusionError, Result as DfResult};
+use datafusion::datasource::TableProvider;
+
+use crate::error::EmulatorError;
+use crate::model::types::DeclaredColumn;
+
+use super::{
+    SnowflakeTable, TableProperties, create_delta_table, normalize, write_batches,
+    write_schema_sidecar,
+};
+
+/// Root directory (relative to the storage path) holding session temp tables.
+pub const TEMP_ROOT: &str = ".sf_temp";
+
+#[derive(Debug)]
+pub struct TempStore {
+    root: PathBuf,
+    databases: RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>,
+}
+
+impl TempStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            databases: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn database(&self, name: &str) -> Option<Arc<MemoryCatalogProvider>> {
+        self.databases.read().ok()?.get(&normalize(name)).cloned()
+    }
+
+    pub fn path(&self, database: &str, schema: &str, table: &str) -> PathBuf {
+        self.root
+            .join(normalize(database))
+            .join(normalize(schema))
+            .join(normalize(table))
+    }
+
+    pub async fn create_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if columns.is_empty() {
+            return Err(EmulatorError::Unsupported(format!(
+                "no columns were defined for temporary table {table}"
+            )));
+        }
+        let schema_provider = self.ensure_schema(database, schema)?;
+        let key = normalize(table);
+        if let Some(existing) = schema_provider.table(&key).await? {
+            if !super::is_emulator_table(&existing) {
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW.",
+                    properties.display(table)
+                )));
+            }
+            if !or_replace {
+                return Err(EmulatorError::TableExists(format!(
+                    "{database}.{schema}.{table}"
+                )));
+            }
+            schema_provider.deregister_table(&key)?;
+        }
+        let path = self.path(database, schema, table);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        create_delta_table(&path, &columns, table).await?;
+        write_schema_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_table_from_batches(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        batches: Vec<datafusion::arrow::array::RecordBatch>,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        self.create_table(
+            database,
+            schema,
+            table,
+            columns.clone(),
+            properties,
+            or_replace,
+        )
+        .await?;
+        let path = self.path(database, schema, table);
+        if let Err(error) = write_batches(&path, &columns, &batches).await {
+            let _ = self.drop_table(database, schema, table).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn drop_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<bool, EmulatorError> {
+        let Some(catalog) = self.database(database) else {
+            return Ok(false);
+        };
+        let Some(schema_provider) = catalog.schema(normalize(schema).as_str()) else {
+            return Ok(false);
+        };
+        let removed = schema_provider
+            .deregister_table(normalize(table).as_str())?
+            .is_some();
+        let path = self.path(database, schema, table);
+        if path.exists() {
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn table_names(&self, database: &str, schema: &str) -> Vec<String> {
+        let Some(catalog) = self.database(database) else {
+            return Vec::new();
+        };
+        let Some(schema_provider) = catalog.schema(&normalize(schema)) else {
+            return Vec::new();
+        };
+        let mut names = schema_provider.table_names();
+        names.sort();
+        names
+    }
+
+    pub async fn table_provider(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<Arc<dyn TableProvider>> {
+        let catalog = self.database(database)?;
+        let schema_provider = catalog.schema(normalize(schema).as_str())?;
+        schema_provider
+            .table(normalize(table).as_str())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Remove every temporary table of this session.
+    pub fn drop_all(&self) {
+        if self.root.exists() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+        if let Ok(mut databases) = self.databases.write() {
+            databases.clear();
+        }
+    }
+
+    fn ensure_schema(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Arc<dyn SchemaProvider>, EmulatorError> {
+        let key = normalize(database);
+        if let Some(catalog) = self
+            .databases
+            .read()
+            .ok()
+            .and_then(|databases| databases.get(&key).cloned())
+        {
+            return self.schema_of(catalog.as_ref(), schema);
+        }
+        let catalog = Arc::new(MemoryCatalogProvider::new());
+        let _ = self
+            .databases
+            .write()
+            .map(|mut databases| databases.insert(key.clone(), catalog.clone()));
+        self.schema_of(catalog.as_ref(), schema)
+    }
+
+    fn schema_of(
+        &self,
+        catalog: &MemoryCatalogProvider,
+        schema: &str,
+    ) -> Result<Arc<dyn SchemaProvider>, EmulatorError> {
+        let schema_key = normalize(schema);
+        if let Some(schema) = catalog.schema(&schema_key) {
+            return Ok(schema);
+        }
+        let provider = Arc::new(datafusion::catalog::memory::MemorySchemaProvider::new());
+        let _ = catalog.register_schema(&schema_key, provider.clone());
+        Ok(provider)
+    }
+}
+
+/// A `CatalogProviderList` that overlays one session's temporary tables on top
+/// of the shared catalogs.
+#[derive(Debug)]
+pub struct SessionCatalogList {
+    base: Arc<dyn CatalogProviderList>,
+    temp: Arc<TempStore>,
+}
+
+impl SessionCatalogList {
+    pub fn new(base: Arc<dyn CatalogProviderList>, temp: Arc<TempStore>) -> Self {
+        Self { base, temp }
+    }
+}
+
+impl CatalogProviderList for SessionCatalogList {
+    fn register_catalog(
+        &self,
+        name: String,
+        catalog: Arc<dyn CatalogProvider>,
+    ) -> Option<Arc<dyn CatalogProvider>> {
+        self.base.register_catalog(name, catalog)
+    }
+
+    fn catalog_names(&self) -> Vec<String> {
+        self.base.catalog_names()
+    }
+
+    fn catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
+        let base = self.base.catalog(name);
+        let temp = self.temp.database(name);
+        match (base, temp) {
+            (Some(base), Some(temp)) => Some(Arc::new(TempCatalog { base, temp })),
+            (base, _) => base,
+        }
+    }
+}
+
+/// Catalog view where temporary "schemas" shadow the shared ones.
+#[derive(Debug)]
+struct TempCatalog {
+    base: Arc<dyn CatalogProvider>,
+    temp: Arc<MemoryCatalogProvider>,
+}
+
+impl CatalogProvider for TempCatalog {
+    fn schema_names(&self) -> Vec<String> {
+        let mut names = self.base.schema_names();
+        for name in self.temp.schema_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        match (self.base.schema(name), self.temp.schema(name)) {
+            (Some(base), Some(temp)) => Some(Arc::new(TempSchema { base, temp })),
+            (base, _) => base,
+        }
+    }
+
+    fn register_schema(
+        &self,
+        name: &str,
+        schema: Arc<dyn SchemaProvider>,
+    ) -> DfResult<Option<Arc<dyn SchemaProvider>>> {
+        self.base.register_schema(name, schema)
+    }
+
+    fn deregister_schema(
+        &self,
+        name: &str,
+        cascade: bool,
+    ) -> DfResult<Option<Arc<dyn SchemaProvider>>> {
+        self.base.deregister_schema(name, cascade)
+    }
+}
+
+/// Schema view where temporary tables shadow the shared ones.
+#[derive(Debug)]
+struct TempSchema {
+    base: Arc<dyn SchemaProvider>,
+    temp: Arc<dyn SchemaProvider>,
+}
+
+#[async_trait]
+impl SchemaProvider for TempSchema {
+    fn table_names(&self) -> Vec<String> {
+        let mut names = self.base.table_names();
+        for name in self.temp.table_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        match self.temp.table(name).await? {
+            Some(table) => Ok(Some(table)),
+            None => self.base.table(name).await,
+        }
+    }
+
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        self.temp.register_table(name, table)
+    }
+
+    fn deregister_table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        match self.temp.deregister_table(name)? {
+            Some(table) => Ok(Some(table)),
+            None => self.base.deregister_table(name),
+        }
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.temp.table_exist(name) || self.base.table_exist(name)
+    }
+}
+
+/// Remove leftover temporary tables from a previous run.
+pub fn purge(root: &Path) {
+    let temp = root.join(TEMP_ROOT);
+    if temp.exists() {
+        let _ = std::fs::remove_dir_all(temp);
+    }
+}
