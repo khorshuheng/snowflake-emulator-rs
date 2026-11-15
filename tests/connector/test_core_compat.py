@@ -538,3 +538,287 @@ def test_timestamp_tz_update_offsets(connection):
     value = cursor.fetchone()[0]
     assert value.utcoffset() == datetime.timedelta(hours=-5)
     assert value.replace(tzinfo=None) == datetime.datetime(2024, 3, 1, 1, 0)
+
+
+def test_timestamp_tz_insert_select_sources(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_src (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_src VALUES "
+        "(1, '2024-01-01 10:00:00.123456 +0100'), "
+        "(2, '2024-01-01 11:00:00.654321 +0200')"
+    )
+
+    cursor.execute("CREATE OR REPLACE TABLE tz_copy (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO tz_copy SELECT id, ts FROM tz_src")
+    cursor.execute("SELECT id, ts FROM tz_copy ORDER BY id")
+    rows = cursor.fetchall()
+    assert rows[0][1].utcoffset() == datetime.timedelta(hours=1)
+    assert rows[1][1].utcoffset() == datetime.timedelta(hours=2)
+    assert rows[0][1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0, 0, 123456)
+
+    cursor.execute(
+        "INSERT INTO tz_copy SELECT id, '2024-02-02 01:00:00 -0530'::TIMESTAMP_TZ "
+        "FROM tz_src WHERE id = 1"
+    )
+    cursor.execute("SELECT ts FROM tz_copy WHERE id = 1 ORDER BY ts DESC")
+    value = cursor.fetchall()[0][0]
+    assert value.utcoffset() == datetime.timedelta(hours=-5, minutes=-30)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 2, 2, 1, 0)
+
+    cursor.execute("CREATE OR REPLACE TABLE tz_reordered (ts TIMESTAMP_TZ(6), id INT)")
+    cursor.execute("INSERT INTO tz_reordered (ts, id) SELECT ts, id FROM tz_src WHERE id = 2")
+    cursor.execute("SELECT ts, id FROM tz_reordered")
+    assert cursor.fetchone()[0].utcoffset() == datetime.timedelta(hours=2)
+
+    cursor.execute("CREATE OR REPLACE TABLE tz_derived (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_derived SELECT id, DATEADD('day', 1, ts) FROM tz_src WHERE id = 1"
+    )
+    cursor.execute("SELECT ts FROM tz_derived")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 10, 0, 0, 123456)
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("INSERT INTO tz_derived SELECT id, CURRENT_TIMESTAMP() FROM tz_src")
+
+
+def test_timestamp_tz_grouping_offset_selection(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_group (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_group VALUES "
+        "(1, '2024-01-01 10:00:00 +0100'), "
+        "(2, '2024-01-01 11:00:00 +0200'), "
+        "(3, '2024-01-01 04:00:00 -0500'), "
+        "(4, '2024-01-01 12:00:00 +0300')"
+    )
+
+    cursor.execute("SELECT DISTINCT ts FROM tz_group")
+    rows = cursor.fetchall()
+    assert len(rows) == 1
+    assert rows[0][0].utcoffset() == datetime.timedelta(hours=-5)
+    assert rows[0][0].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 4, 0)
+
+    cursor.execute("SELECT ts, COUNT(*) FROM tz_group GROUP BY ts")
+    rows = cursor.fetchall()
+    assert len(rows) == 1
+    assert rows[0][0].utcoffset() == datetime.timedelta(hours=-5)
+    assert rows[0][1] == 4
+
+    cursor.execute("SELECT MIN(ts) AS mn, MAX(ts) AS mx FROM tz_group")
+    minimum, maximum = cursor.fetchone()
+    assert minimum.utcoffset() == datetime.timedelta(hours=-5)
+    assert maximum.utcoffset() == datetime.timedelta(hours=-5)
+    assert minimum.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 4, 0)
+    assert maximum.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 4, 0)
+
+    cursor.execute("SELECT DISTINCT id, ts FROM tz_group ORDER BY id")
+    rows = cursor.fetchall()
+    assert [row[0] for row in rows] == [1, 2, 3, 4]
+    assert [row[1].utcoffset() for row in rows] == [
+        datetime.timedelta(hours=1),
+        datetime.timedelta(hours=2),
+        datetime.timedelta(hours=-5),
+        datetime.timedelta(hours=3),
+    ]
+
+    cursor.execute("SELECT ts FROM tz_group UNION SELECT ts FROM tz_group")
+    rows = cursor.fetchall()
+    assert len(rows) == 1
+    assert rows[0][0].utcoffset() == datetime.timedelta(hours=-5)
+
+    cursor.execute("SELECT ts FROM tz_group UNION ALL SELECT ts FROM tz_group")
+    assert len(cursor.fetchall()) == 8
+
+
+def test_timestamp_tz_select_casts(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT '2024-01-01 10:00:00 +0100'::TIMESTAMP_TZ AS double_colon, "
+        "TIMESTAMP_TZ '2024-01-01 10:00:00 -0530' AS typed_literal, "
+        "CAST('2024-01-01 10:00:00 +0200' AS TIMESTAMP_TZ) AS cast_col"
+    )
+    row = cursor.fetchone()
+    assert row[0].utcoffset() == datetime.timedelta(hours=1)
+    assert row[1].utcoffset() == datetime.timedelta(hours=-5, minutes=-30)
+    assert row[2].utcoffset() == datetime.timedelta(hours=2)
+    assert [value.replace(tzinfo=None) for value in row] == [
+        datetime.datetime(2024, 1, 1, 10, 0),
+        datetime.datetime(2024, 1, 1, 10, 0),
+        datetime.datetime(2024, 1, 1, 10, 0),
+    ]
+
+    cursor.execute("SELECT '2024-01-01 10:00:00'::TIMESTAMP_TZ")
+    assert cursor.fetchone()[0].utcoffset() == datetime.timedelta(hours=-8)
+    cursor.execute("SELECT CAST(TIMESTAMP '2024-01-01 10:00:00' AS TIMESTAMP_TZ)")
+    assert cursor.fetchone()[0].utcoffset() == datetime.timedelta(hours=-8)
+
+    cursor.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
+    cursor.execute("SELECT '2024-01-01 10:00:00'::TIMESTAMP_TZ")
+    assert cursor.fetchone()[0].utcoffset() == datetime.timedelta(0)
+    cursor.execute("SELECT '2024-01-01 10:00:00 +0100'::TIMESTAMP_TZ")
+    assert cursor.fetchone()[0].utcoffset() == datetime.timedelta(hours=1)
+
+    cursor.execute("SELECT DATEADD('day', 1, '2024-01-01 10:00:00 +0100'::TIMESTAMP_TZ)")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 10, 0)
+    cursor.execute("SELECT EXTRACT(HOUR FROM '2024-01-01 10:00:00 +0100'::TIMESTAMP_TZ)")
+    assert cursor.fetchone()[0] == 10
+
+
+def test_timestamp_tz_nested_expressions(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_nested (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_nested VALUES "
+        "(1, '2024-01-01 10:00:00.123456 +0100'), "
+        "(2, '2024-01-01 11:00:00.654321 +0200')"
+    )
+
+    cursor.execute(
+        "SELECT id, EXTRACT(HOUR FROM CASE WHEN id = 1 THEN ts ELSE DATEADD('hour', 2, ts) END) "
+        "FROM tz_nested ORDER BY id"
+    )
+    assert cursor.fetchall() == [(1, 10), (2, 13)]
+
+    cursor.execute(
+        "SELECT DATEADD('day', 1, CASE WHEN id = 1 THEN ts ELSE DATEADD('hour', 2, ts) END) "
+        "FROM tz_nested ORDER BY id"
+    )
+    values = [row[0] for row in cursor.fetchall()]
+    assert values[0].utcoffset() == datetime.timedelta(hours=1)
+    assert values[1].utcoffset() == datetime.timedelta(hours=2)
+    assert values[1].replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 13, 0, 0, 654321)
+
+    cursor.execute(
+        "SELECT DATEADD('hour', 1, COALESCE(ts, DATEADD('day', 9, ts))) "
+        "FROM tz_nested ORDER BY id"
+    )
+    values = [row[0] for row in cursor.fetchall()]
+    assert [value.utcoffset() for value in values] == [
+        datetime.timedelta(hours=1),
+        datetime.timedelta(hours=2),
+    ]
+
+    cursor.execute(
+        "SELECT TO_CHAR(DATEADD('hour', 2, CASE WHEN id = 1 THEN ts ELSE ts END)) "
+        "FROM tz_nested ORDER BY 1"
+    )
+    assert [row[0] for row in cursor.fetchall()] == [
+        "2024-01-01 12:00:00.123 +0100",
+        "2024-01-01 13:00:00.654 +0200",
+    ]
+
+    cursor.execute("CREATE OR REPLACE TABLE tz_nested2 (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO tz_nested2 VALUES (3, '2024-01-01 10:00:00 -0500')")
+    cursor.execute("SELECT ts FROM tz_nested UNION ALL SELECT ts FROM tz_nested2")
+    offsets = [row[0].utcoffset() for row in cursor.fetchall()]
+    assert offsets == [
+        datetime.timedelta(hours=1),
+        datetime.timedelta(hours=2),
+        datetime.timedelta(hours=-5),
+    ]
+
+
+def test_wildcard_queries_do_not_break_offset_rewrites(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT * FROM (SELECT 1 AS x) s")
+    assert cursor.fetchall() == [(1,)]
+
+    cursor.execute("CREATE OR REPLACE TABLE wildcard_tz (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO wildcard_tz VALUES (1, '2024-01-01 10:00:00 +0100')")
+    cursor.execute("SELECT * FROM wildcard_tz a JOIN wildcard_tz b ON a.id = b.id")
+    row = cursor.fetchone()
+    assert row[0] == 1
+    assert row[2] == 1
+    assert row[1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0)
+
+    cursor.execute("SELECT * EXCLUDE (id) FROM wildcard_tz")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+
+
+def test_timestamp_tz_window_min_max_offsets(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_window (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_window VALUES "
+        "(1, '2024-01-01 10:00:00 +0100'), "
+        "(1, '2024-01-01 11:00:00 +0200'), "
+        "(2, '2024-01-01 12:00:00 +0300')"
+    )
+
+    cursor.execute(
+        "SELECT id, MIN(ts) OVER (PARTITION BY id) AS m FROM tz_window ORDER BY id, m"
+    )
+    rows = cursor.fetchall()
+    assert [row[0] for row in rows] == [1, 1, 2]
+    assert rows[0][1].utcoffset() == datetime.timedelta(hours=1)
+    assert rows[1][1].utcoffset() == datetime.timedelta(hours=1)
+    assert rows[2][1].utcoffset() == datetime.timedelta(hours=3)
+    assert rows[0][1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0)
+
+    cursor.execute("SELECT MAX(ts) OVER () AS m FROM tz_window")
+    values = [row[0] for row in cursor.fetchall()]
+    assert all(value.utcoffset() == datetime.timedelta(hours=1) for value in values)
+    assert all(
+        value.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0)
+        for value in values
+    )
+
+
+def test_timestamp_tz_insert_select_keeps_bindings(emulator_port):
+    con = snowflake.connector.connect(
+        user="test_user",
+        password="test_password",
+        account="test_account",
+        host="127.0.0.1",
+        port=emulator_port,
+        protocol="http",
+        disable_ocsp_checks=True,
+        paramstyle="qmark",
+    )
+    try:
+        cursor = con.cursor()
+        cursor.execute("CREATE OR REPLACE TABLE tz_bind_src (id INT, ts TIMESTAMP_TZ(6))")
+        cursor.execute(
+            "INSERT INTO tz_bind_src VALUES (1, '2024-01-01 10:00:00 +0100'), "
+            "(2, '2024-01-01 11:00:00 +0200')"
+        )
+        cursor.execute("CREATE OR REPLACE TABLE tz_bind_copy (id INT, ts TIMESTAMP_TZ(6))")
+        cursor.execute(
+            "INSERT INTO tz_bind_copy (id, ts) SELECT ?, ts FROM tz_bind_src WHERE id = ?",
+            (7, 1),
+        )
+        cursor.execute("INSERT INTO tz_bind_copy SELECT id + 10, ts FROM tz_bind_src WHERE id = ?", (2,))
+        cursor.execute("SELECT id, ts FROM tz_bind_copy ORDER BY id")
+        rows = cursor.fetchall()
+        assert [row[0] for row in rows] == [7, 12]
+        assert rows[0][1].utcoffset() == datetime.timedelta(hours=1)
+        assert rows[1][1].utcoffset() == datetime.timedelta(hours=2)
+    finally:
+        con.close()
+
+
+def test_timestamp_tz_insert_select_union_distinct(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_union_src (ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_union_src VALUES "
+        "('2024-01-01 10:00:00 +0100'), "
+        "('2024-01-01 11:00:00 +0200'), "
+        "('2024-01-01 04:00:00 -0500')"
+    )
+    cursor.execute("CREATE OR REPLACE TABLE tz_union_dst (ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_union_dst SELECT ts FROM tz_union_src UNION SELECT ts FROM tz_union_src"
+    )
+    cursor.execute("SELECT COUNT(*) FROM tz_union_dst")
+    assert cursor.fetchone()[0] == 1
+    cursor.execute("SELECT ts FROM tz_union_dst")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=-5)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 4, 0)

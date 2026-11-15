@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, Days, Duration, Months, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Days, Duration, Months, Offset, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, Date32Array, Int32Array, Int64Array, StringArray, StringViewArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
@@ -27,6 +27,8 @@ pub enum TzFunction {
     DateAdd,
     DateDiff,
     ToChar,
+    FromParts,
+    NtzOffset,
 }
 
 impl TzFunction {
@@ -41,6 +43,8 @@ impl TzFunction {
             Self::DateAdd => "sf_tz_dateadd",
             Self::DateDiff => "sf_tz_datediff",
             Self::ToChar => "sf_tz_to_char",
+            Self::FromParts => "sf_tz_from_parts",
+            Self::NtzOffset => "sf_tz_ntz_offset",
         }
     }
 }
@@ -64,10 +68,11 @@ impl ScalarUDFImpl for TzUdf {
             TzFunction::Extract
             | TzFunction::TimezoneHour
             | TzFunction::TimezoneMinute
-            | TzFunction::DateDiff => DataType::Int64,
+            | TzFunction::DateDiff
+            | TzFunction::NtzOffset => DataType::Int64,
             TzFunction::ToNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
             TzFunction::ToDate => DataType::Date32,
-            TzFunction::DateTrunc | TzFunction::DateAdd => {
+            TzFunction::DateTrunc | TzFunction::DateAdd | TzFunction::FromParts => {
                 DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
             }
             TzFunction::ToChar => DataType::Utf8,
@@ -232,6 +237,33 @@ impl ScalarUDFImpl for TzUdf {
                 Ok(ColumnarValue::Array(std::sync::Arc::new(
                     StringArray::from(output),
                 )))
+            }
+            TzFunction::FromParts => {
+                let instants = timestamp_nanos(&arrays[0])?;
+                Ok(timestamp_ns_array(instants))
+            }
+            TzFunction::NtzOffset => {
+                let instants = timestamp_nanos(&arrays[0])?;
+                let zones = string_values(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(match (instants[index], zones[index].as_deref()) {
+                        (Some(instant), Some(zone)) => {
+                            zone.parse::<chrono_tz::Tz>().ok().map(|zone| {
+                                Utc.timestamp_nanos(instant)
+                                    .with_timezone(&zone)
+                                    .offset()
+                                    .fix()
+                                    .local_minus_utc() as i64
+                                    / 60
+                            })
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(std::sync::Arc::new(Int64Array::from(
+                    output,
+                ))))
             }
         }
     }
@@ -515,6 +547,8 @@ pub fn udfs() -> Vec<ScalarUDF> {
         TzFunction::DateAdd,
         TzFunction::DateDiff,
         TzFunction::ToChar,
+        TzFunction::FromParts,
+        TzFunction::NtzOffset,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(TzUdf { function }))

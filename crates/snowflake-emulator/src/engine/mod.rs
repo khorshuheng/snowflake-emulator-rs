@@ -15,7 +15,7 @@ use datafusion::common::{ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, Expr as SqlExpr, ObjectName, ObjectType, SchemaName, Set,
-    Statement, Use, Value as SqlValue,
+    SetExpr, Statement, TableFactor, Use, Value as SqlValue,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -64,7 +64,8 @@ impl Engine {
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let statements = Parser::parse_sql(&dialect, request.sql)?;
+        let normalized = normalize_timestamp_tz_literals(request.sql);
+        let statements = Parser::parse_sql(&dialect, &normalized)?;
         if statements.is_empty() {
             return Ok(QueryResult::empty(
                 Uuid::new_v4().to_string(),
@@ -716,49 +717,76 @@ impl Engine {
         let Statement::Query(query) = statement else {
             return Ok(());
         };
-        let datafusion::sql::sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() else {
+        self.rewrite_set_expr(session, &mut query.body).await
+    }
+
+    async fn rewrite_set_expr(
+        &self,
+        session: &Session,
+        body: &mut SetExpr,
+    ) -> Result<(), EmulatorError> {
+        if let SetExpr::SetOperation { left, right, .. } = body {
+            Box::pin(self.rewrite_set_expr(session, left)).await?;
+            Box::pin(self.rewrite_set_expr(session, right)).await?;
+            tz_rewrite::normalize_union_distinct(body);
             return Ok(());
+        }
+        match body {
+            SetExpr::Select(select) => {
+                let context = self.tz_context_for_select(session, select).await;
+                tz_rewrite::rewrite_select(select, &context);
+                Ok(())
+            }
+            SetExpr::Query(query) => {
+                Box::pin(self.rewrite_set_expr(session, &mut query.body)).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Build the row-source context for a `SELECT`, including the user-visible
+    /// column list used to expand wildcards before hidden offsets are added.
+    pub(crate) async fn tz_context_for_select(
+        &self,
+        session: &Session,
+        select: &datafusion::sql::sqlparser::ast::Select,
+    ) -> tz_rewrite::TzContext {
+        let context = tz_context(session);
+        if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+            return context;
+        }
+        let TableFactor::Table { name, alias, .. } = &select.from[0].relation else {
+            return context;
         };
-        let Some(table_with_joins) = select.from.first() else {
-            return Ok(());
+        let Ok((database, schema, table)) = resolve_table_name(name, session) else {
+            return context;
         };
-        let datafusion::sql::sqlparser::ast::TableFactor::Table { name, alias, .. } =
-            &table_with_joins.relation
-        else {
-            return Ok(());
-        };
-        let (database, schema, table) = resolve_table_name(name, session)?;
         let Some(provider) = self
             .catalog
             .lookup_table_provider(&database, &schema, &table)
             .await
         else {
-            return Ok(());
+            return context;
         };
         let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
         else {
-            return Ok(());
+            return context;
         };
-        let table_key = alias
-            .as_ref()
-            .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| table.clone());
-        let tz_columns = provider_table
-            .columns()
-            .iter()
-            .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        if tz_columns.is_empty() {
-            return Ok(());
-        }
-        let context = tz_rewrite::TzContext {
-            table_key,
+        let columns = provider_table.columns();
+        tz_rewrite::TzContext {
+            table_key: alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| table.clone()),
             table_name: table,
-            tz_columns,
-        };
-        tz_rewrite::rewrite_select(select, &context);
-        Ok(())
+            tz_columns: columns
+                .iter()
+                .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
+                .map(|column| column.name.clone())
+                .collect(),
+            visible_columns: columns.iter().map(|column| column.name.clone()).collect(),
+            ..context
+        }
     }
 
     async fn execute_insert(
@@ -768,6 +796,10 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut insert = insert.clone();
+        let bindings_inlined = matches!(
+            insert.source.as_ref().map(|source| source.body.as_ref()),
+            Some(SetExpr::Values(_))
+        );
         let rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, &mut insert, request.bindings).await?;
         let statement = Statement::Insert(insert);
@@ -775,7 +807,11 @@ impl Engine {
         if rewritten {
             let request = ExecuteRequest {
                 sql: "",
-                bindings: None,
+                bindings: if bindings_inlined {
+                    None
+                } else {
+                    request.bindings
+                },
                 describe_only: request.describe_only,
                 multi_statement_count: request.multi_statement_count,
                 timezone: request.timezone.clone(),
@@ -856,6 +892,12 @@ impl Engine {
                 table_key,
                 table_name: table,
                 tz_columns,
+                visible_columns: provider_table
+                    .columns()
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+                ..tz_context(session)
             },
         );
         Ok(())
@@ -1207,15 +1249,183 @@ fn strip_hidden_columns(
     let mut offsets = HashMap::new();
     for hidden_index in hidden_indices {
         let name = schema.field(hidden_index).name();
-        let base = name.strip_prefix(HIDDEN_OFFSET_PREFIX).unwrap_or(name);
+        let suffix = name.strip_prefix(HIDDEN_OFFSET_PREFIX).unwrap_or(name);
+        if let Some(position) = suffix
+            .strip_prefix('#')
+            .and_then(|position| position.parse::<usize>().ok())
+        {
+            if position < visible_indices.len() {
+                offsets.insert(position, combined.column(hidden_index).clone());
+            }
+            continue;
+        }
         if let Some(visible_index) = visible_indices
             .iter()
-            .position(|index| schema.field(*index).name().eq_ignore_ascii_case(base))
+            .position(|index| schema.field(*index).name().eq_ignore_ascii_case(suffix))
         {
             offsets.insert(visible_index, combined.column(hidden_index).clone());
         }
     }
     Ok((vec![visible_batch], offsets))
+}
+
+fn tz_context(session: &Session) -> tz_rewrite::TzContext {
+    let timezone = session
+        .timezone
+        .parse::<chrono_tz::Tz>()
+        .unwrap_or(chrono_tz::UTC);
+    tz_rewrite::TzContext::empty(timezone)
+}
+
+/// Snowflake accepts `TIMESTAMP_TZ '...'` typed literals, but the bundled
+/// sqlparser build only recognizes built-in typed literals. Normalize the form
+/// to a cast before parsing.
+fn normalize_timestamp_tz_literals(sql: &str) -> String {
+    let characters = sql.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut single_quote = false;
+    let mut double_quote = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        if line_comment {
+            output.push(character);
+            if character == '\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            output.push(character);
+            if character == '*' && next == Some('/') {
+                output.push('/');
+                index += 2;
+                block_comment = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if single_quote {
+            output.push(character);
+            if character == '\'' {
+                if next == Some('\'') {
+                    output.push('\'');
+                    index += 2;
+                    continue;
+                }
+                single_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double_quote {
+            output.push(character);
+            if character == '"' {
+                if next == Some('"') {
+                    output.push('"');
+                    index += 2;
+                    continue;
+                }
+                double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => {
+                single_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '"' => {
+                double_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '-' if next == Some('-') => {
+                line_comment = true;
+                output.push(character);
+                output.push('-');
+                index += 2;
+            }
+            '/' if next == Some('*') => {
+                block_comment = true;
+                output.push(character);
+                output.push('*');
+                index += 2;
+            }
+            _ => {
+                let identifier = "TIMESTAMP_TZ";
+                if matches_word_at(&characters, index, identifier)
+                    && (index == 0 || !is_identifier_part(characters[index - 1]))
+                {
+                    let mut cursor = index + identifier.len();
+                    if characters.get(cursor) == Some(&'(') {
+                        while cursor < characters.len() && characters[cursor] != ')' {
+                            cursor += 1;
+                        }
+                        if cursor < characters.len() {
+                            cursor += 1;
+                        }
+                    }
+                    let mut literal_start = cursor;
+                    while characters
+                        .get(literal_start)
+                        .map(|character| character.is_whitespace())
+                        .unwrap_or(false)
+                    {
+                        literal_start += 1;
+                    }
+                    if characters.get(literal_start) == Some(&'\'') {
+                        let mut end = literal_start + 1;
+                        while end < characters.len() {
+                            if characters[end] == '\'' {
+                                if characters.get(end + 1) == Some(&'\'') {
+                                    end += 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if end < characters.len() {
+                            let literal = characters[literal_start + 1..end]
+                                .iter()
+                                .collect::<String>();
+                            output.push_str("CAST('");
+                            output.push_str(&literal);
+                            output.push_str("' AS TIMESTAMP_TZ)");
+                            index = end + 1;
+                            continue;
+                        }
+                    }
+                }
+                output.push(character);
+                index += 1;
+            }
+        }
+    }
+    output
+}
+
+fn matches_word_at(characters: &[char], index: usize, word: &str) -> bool {
+    let word = word.chars().collect::<Vec<_>>();
+    if index + word.len() > characters.len() {
+        return false;
+    }
+    characters[index..index + word.len()]
+        .iter()
+        .zip(word.iter())
+        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+fn is_identifier_part(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
 }
 
 fn with_sql_output(

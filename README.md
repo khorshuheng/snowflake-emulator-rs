@@ -36,8 +36,6 @@ Not implemented yet:
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions such as `IFF`, `OBJECT_CONSTRUCT`, or `QUALIFY`
-- `INSERT ... SELECT` into a `TIMESTAMP_TZ` column
-- `DISTINCT` / `GROUP BY` / `MIN`/`MAX` offset-selection rules on `TIMESTAMP_TZ`
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -162,13 +160,34 @@ metadata, `INFORMATION_SCHEMA.COLUMNS`, and `SELECT` result metadata.
   preserve the per-row offset.
 - `INSERT ... VALUES` captures explicit offsets from string literals and string
   binds; naive timestamps use the session `TIMEZONE` offset.
+- `INSERT ... SELECT` carries the source offset through direct `TIMESTAMP_TZ`
+  columns, offset-bearing string / cast literals, and TZ-returning expressions
+  (`DATEADD`, `DATE_TRUNC`, `+ INTERVAL`, `CASE`, `COALESCE`, and unions). A
+  computed TZ source with no source offset is rejected instead of silently using
+  the session offset.
 - The hidden offset is stripped from `rowType`, `DESCRIBE`, `SHOW`, and
   `INFORMATION_SCHEMA.COLUMNS`.
+- `TIMESTAMP_TZ` casts work in `SELECT` expressions:
+  `'2024-01-01 10:00:00 +0100'::TIMESTAMP_TZ`, `CAST(... AS TIMESTAMP_TZ)`, and
+  `TIMESTAMP_TZ '...'`. An offset in the literal wins; a naive literal uses the
+  session `TIMEZONE`.
 - `snowflake-connector-python` binds a timezone-aware Python `datetime` as
-  `TIMESTAMP_NTZ`, so its original offset is not sent to the server. Use an
-  explicit SQL string literal or a string bind to preserve a non-session offset.
-- Offset-sensitive SQL is rewritten for direct `TIMESTAMP_TZ` columns and aliased
-  computed values:
+  `TIMESTAMP_NTZ`, so its original offset is not sent to the server. To preserve
+  a non-session offset, pass an explicit SQL string literal, or bind a string:
+
+  ```python
+  cur.execute("INSERT INTO events VALUES (%s, '2024-01-01 10:00:00 +0100')", (1,))
+  cur.execute("INSERT INTO events VALUES (%s, %s)", (1, "2024-01-01 10:00:00 +0100"))
+  ```
+
+  An aware Python `datetime` still stores the correct instant, but displays at
+  the session `TIMEZONE` offset. The string-literal / string-bind workaround
+  applies to `INSERT ... VALUES`; an `INSERT ... SELECT` source that needs an
+  offset must be a `TIMESTAMP_TZ` column or an offset-bearing literal, because
+  the offset is resolved while rewriting the source projection.
+- Offset-sensitive SQL is rewritten for direct `TIMESTAMP_TZ` columns and
+  computed values, including nested `CASE`, `COALESCE`, and TZ-returning
+  functions:
   - `EXTRACT` / `DATE_PART`
   - `TIMEZONE_HOUR` / `TIMEZONE_MINUTE`
   - `TO_CHAR` / `TO_VARCHAR` / `CAST AS VARCHAR`
@@ -177,8 +196,10 @@ metadata, `INFORMATION_SCHEMA.COLUMNS`, and `SELECT` result metadata.
   - `+ INTERVAL` / `- INTERVAL` in `SELECT` and `UPDATE`
 - `UPDATE` assignments that set a new offset, preserve the existing offset for
   interval-style updates, and rewrite offset-sensitive `WHERE` predicates.
-- Complex nested TZ expressions outside the rewrites above, `INSERT ... SELECT`
-  into a TZ target, and `DISTINCT`/`GROUP BY` offset selection remain unsupported.
+- `DISTINCT`, `GROUP BY`, `MIN`/`MAX`, and `UNION` deduplicate on the UTC instant
+  and exclude hidden offsets from the key. The displayed offset is deterministic:
+  the minimum offset in each group (for `MIN` and `MAX` too), and the minimum
+  offset across the deduplicated union.
 
 Session behavior:
 

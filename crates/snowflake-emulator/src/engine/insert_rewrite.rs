@@ -71,54 +71,106 @@ pub async fn rewrite_insert_tz(
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
-    let SetExpr::Values(values) = source.body.as_mut() else {
-        return Err(EmulatorError::Unsupported(
-            "INSERT ... SELECT into a TIMESTAMP_TZ column is not supported yet".to_string(),
-        ));
-    };
-    let decoded = decode_bindings(bindings)?;
-    let mut cursor = BindCursor::new(decoded);
-    let mut new_rows = Vec::with_capacity(values.rows.len());
-    for row in &values.rows {
-        if row.content.len() != targets.len() {
-            return Err(EmulatorError::Sql(format!(
-                "INSERT has {} values but {} target columns",
-                row.content.len(),
-                targets.len()
-            )));
-        }
-        let mut new_values = Vec::with_capacity(targets.len() + tz_targets.len());
-        let mut offsets = Vec::with_capacity(tz_targets.len());
-        for (value, target) in row.content.iter().zip(targets.iter()) {
-            if matches!(target.snowflake_type, SnowflakeType::TimestampTz { .. }) {
-                let (instant, offset) = tz_parts(value, &mut cursor, session)?;
-                new_values.push(instant);
-                offsets.push(offset);
-            } else {
-                new_values.push(inline_value(value, &mut cursor)?);
+    match source.body.as_mut() {
+        SetExpr::Values(values) => {
+            let decoded = decode_bindings(bindings)?;
+            let mut cursor = BindCursor::new(decoded);
+            let mut new_rows = Vec::with_capacity(values.rows.len());
+            for row in &values.rows {
+                if row.content.len() != targets.len() {
+                    return Err(EmulatorError::Sql(format!(
+                        "INSERT has {} values but {} target columns",
+                        row.content.len(),
+                        targets.len()
+                    )));
+                }
+                let mut new_values = Vec::with_capacity(targets.len() + tz_targets.len());
+                let mut offsets = Vec::with_capacity(tz_targets.len());
+                for (value, target) in row.content.iter().zip(targets.iter()) {
+                    if matches!(target.snowflake_type, SnowflakeType::TimestampTz { .. }) {
+                        let (instant, offset) = tz_parts(value, &mut cursor, session)?;
+                        new_values.push(instant);
+                        offsets.push(offset);
+                    } else {
+                        new_values.push(inline_value(value, &mut cursor)?);
+                    }
+                }
+                new_values.extend(offsets);
+                new_rows.push(Parens {
+                    opening_token: row.opening_token.clone(),
+                    content: new_values,
+                    closing_token: row.closing_token.clone(),
+                });
             }
+            if had_columns {
+                insert.columns = target_names
+                    .iter()
+                    .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+                    .chain(tz_targets.iter().map(|column| {
+                        ObjectName::from(vec![Ident::new(format!(
+                            "{HIDDEN_OFFSET_PREFIX}{}",
+                            column.name
+                        ))])
+                    }))
+                    .collect();
+            }
+            values.rows = new_rows;
+            Ok(true)
         }
-        new_values.extend(offsets);
-        new_rows.push(Parens {
-            opening_token: row.opening_token.clone(),
-            content: new_values,
-            closing_token: row.closing_token.clone(),
-        });
+        body => {
+            let positions = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| {
+                    matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. })
+                })
+                .map(|(index, column)| (index, format!("{HIDDEN_OFFSET_PREFIX}{}", column.name)))
+                .collect::<Vec<_>>();
+            rewrite_insert_source(engine, session, body, &positions).await?;
+            insert.columns = target_names
+                .iter()
+                .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+                .chain(
+                    positions
+                        .iter()
+                        .map(|(_, hidden)| ObjectName::from(vec![Ident::new(hidden.clone())])),
+                )
+                .collect();
+            Ok(true)
+        }
     }
-    if had_columns {
-        insert.columns = target_names
-            .iter()
-            .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
-            .chain(tz_targets.iter().map(|column| {
-                ObjectName::from(vec![Ident::new(format!(
-                    "{HIDDEN_OFFSET_PREFIX}{}",
-                    column.name
-                ))])
-            }))
-            .collect();
+}
+
+async fn rewrite_insert_source(
+    engine: &Engine,
+    session: &Session,
+    body: &mut SetExpr,
+    positions: &[(usize, String)],
+) -> Result<(), EmulatorError> {
+    if let SetExpr::SetOperation { left, right, .. } = body {
+        Box::pin(rewrite_insert_source(engine, session, left, positions)).await?;
+        Box::pin(rewrite_insert_source(engine, session, right, positions)).await?;
+        crate::engine::tz_rewrite::normalize_union_distinct(body);
+        return Ok(());
     }
-    values.rows = new_rows;
-    Ok(true)
+    match body {
+        SetExpr::Select(select) => {
+            let context = engine.tz_context_for_select(session, select).await;
+            crate::engine::tz_rewrite::rewrite_select_for_insert(select, &context, positions)
+        }
+        SetExpr::Query(query) => {
+            Box::pin(rewrite_insert_source(
+                engine,
+                session,
+                &mut query.body,
+                positions,
+            ))
+            .await
+        }
+        _ => Err(EmulatorError::Unsupported(
+            "INSERT ... SELECT source is not supported for TIMESTAMP_TZ targets".to_string(),
+        )),
+    }
 }
 
 pub async fn rewrite_update_tz(

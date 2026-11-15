@@ -1,328 +1,680 @@
-use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
+use chrono::{DateTime, NaiveDateTime, Offset, TimeZone};
+use chrono_tz::Tz;
+use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, Interval, Select, SelectItem, TimezoneInfo, Update, Value, VisitMut,
-    VisitorMut,
+    BinaryOperator, CaseWhen, CastKind, DataType as SqlDataType, Distinct, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Interval, ObjectName,
+    Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    SetQuantifier, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, Update, Value, Values,
+    VisitMut, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::engine::tz_udf;
+use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 
+/// Row source information used while rewriting offset-sensitive SQL.
 #[derive(Debug, Clone)]
 pub struct TzContext {
     pub table_key: String,
     pub table_name: String,
     pub tz_columns: Vec<String>,
+    pub visible_columns: Vec<String>,
+    pub session_timezone: Tz,
+}
+
+impl TzContext {
+    pub fn empty(session_timezone: Tz) -> Self {
+        Self {
+            table_key: String::new(),
+            table_name: String::new(),
+            tz_columns: Vec::new(),
+            visible_columns: Vec::new(),
+            session_timezone,
+        }
+    }
+}
+
+struct TzParts {
+    instant: Expr,
+    offset: Expr,
+    aggregated: bool,
 }
 
 pub fn rewrite_update(update: &mut Update, context: &TzContext) {
-    let mut visitor = TzVisitor {
-        context,
-        needed: HashMap::new(),
-    };
+    let mut visitor = TzVisitor { context };
     let _ = update.visit(&mut visitor);
 }
 
 pub fn rewrite_select(select: &mut Select, context: &TzContext) {
-    add_direct_projection_offsets(select, context);
-    let mut visitor = TzVisitor {
-        context,
-        needed: HashMap::new(),
-    };
+    expand_wildcards(select, context);
+    let mut visitor = TzVisitor { context };
     let _ = select.visit(&mut visitor);
-    add_needed_offsets(select, &visitor.needed);
-}
 
-fn add_direct_projection_offsets(select: &mut Select, context: &TzContext) {
-    let mut additions = Vec::new();
-    for item in &select.projection {
-        let (expr, output_name) = match item {
-            SelectItem::UnnamedExpr(expr) => (expr, direct_column_parts(expr)),
-            SelectItem::ExprWithAlias { expr, alias } => (
-                expr,
-                direct_column_parts(expr).map(|(q, _)| (q, Some(alias.value.clone()))),
-            ),
-            _ => continue,
+    let offsets = collect_output_offsets(select, context);
+    let distinct = matches!(
+        select.distinct,
+        Some(Distinct::Distinct) | Some(Distinct::On(_))
+    );
+    let grouped = distinct || !group_by_is_empty(&select.group_by);
+    let wildcard_remains = select.projection.iter().any(is_wildcard);
+    if distinct && !offsets.is_empty() && !wildcard_remains {
+        let _ = convert_distinct_to_group_by(select);
+    }
+
+    let mut additions = Vec::with_capacity(offsets.len());
+    for (index, expr, offset) in offsets {
+        let offset = if grouped && !expr.aggregated {
+            aggregate_expr("MIN", offset)
+        } else {
+            offset
         };
-        let Some((qualifier, output_name)) = output_name else {
-            continue;
+        let alias = if wildcard_remains {
+            format!("{HIDDEN_OFFSET_PREFIX}{}", offset_alias(select, index))
+        } else {
+            format!("{HIDDEN_OFFSET_PREFIX}#{index}")
         };
-        let Some(column) = column_name(expr) else {
-            continue;
-        };
-        if !column_matches(context, qualifier.as_deref(), &column) {
-            continue;
-        }
-        let hidden_name = format!("{HIDDEN_OFFSET_PREFIX}{}", column.to_lowercase());
-        let hidden_expr = match qualifier {
-            Some(qualifier) => {
-                Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(hidden_name)])
-            }
-            None => Expr::Identifier(Ident::new(hidden_name)),
-        };
-        let output = output_name.unwrap_or_else(|| column.to_lowercase());
         additions.push(SelectItem::ExprWithAlias {
-            expr: hidden_expr,
-            alias: Ident::new(format!("{HIDDEN_OFFSET_PREFIX}{output}")),
+            expr: offset,
+            alias: Ident::with_quote('"', alias),
         });
     }
     select.projection.extend(additions);
 }
 
-fn add_needed_offsets(select: &mut Select, needed: &HashMap<String, (String, Option<String>)>) {
-    if needed.is_empty() {
-        return;
+/// Rewrite the source projection of an `INSERT ... SELECT` so that every
+/// `TIMESTAMP_TZ` target receives a hidden offset column.
+pub fn rewrite_select_for_insert(
+    select: &mut Select,
+    context: &TzContext,
+    targets: &[(usize, String)],
+) -> Result<(), EmulatorError> {
+    expand_wildcards(select, context);
+    let mut visitor = TzVisitor { context };
+    let _ = select.visit(&mut visitor);
+
+    let distinct = matches!(
+        select.distinct,
+        Some(Distinct::Distinct) | Some(Distinct::On(_))
+    );
+    let grouped = distinct || !group_by_is_empty(&select.group_by);
+    let mut offsets = Vec::with_capacity(targets.len());
+    for (index, target_hidden) in targets {
+        let Some(item) = select.projection.get(*index) else {
+            return Err(EmulatorError::Sql(format!(
+                "INSERT ... SELECT provides {} values but {} are required",
+                select.projection.len(),
+                index + 1
+            )));
+        };
+        let Some(expr) = projection_expr(item) else {
+            return Err(EmulatorError::Unsupported(
+                "INSERT ... SELECT with a wildcard source cannot provide hidden TIMESTAMP_TZ \
+                 offsets; list the source columns explicitly"
+                    .to_string(),
+            ));
+        };
+        let Some(parts) = tz_parts(context, expr) else {
+            let target = target_hidden
+                .strip_prefix(HIDDEN_OFFSET_PREFIX)
+                .unwrap_or(target_hidden);
+            return Err(EmulatorError::Unsupported(format!(
+                "INSERT ... SELECT source for TIMESTAMP_TZ target '{target}' does not \
+                 provide an offset; use a TIMESTAMP_TZ column or an offset-bearing literal"
+            )));
+        };
+        offsets.push((parts, target_hidden.clone()));
     }
-    let has_wildcard = select.projection.iter().any(|item| {
-        matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
-        )
-    });
-    if has_wildcard {
-        return;
+    if distinct && !offsets.is_empty() {
+        let _ = convert_distinct_to_group_by(select);
     }
-    let existing = select
-        .projection
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_lowercase()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let mut additions = Vec::new();
-    for (alias, (column, qualifier)) in needed {
-        if existing.contains(alias) {
-            continue;
-        }
-        let hidden_expr = hidden_expr(qualifier.as_deref(), column);
+    let mut additions = Vec::with_capacity(offsets.len());
+    for (parts, target_hidden) in offsets {
+        let offset = if grouped && !parts.aggregated {
+            aggregate_expr("MIN", parts.offset)
+        } else {
+            parts.offset
+        };
         additions.push(SelectItem::ExprWithAlias {
-            expr: hidden_expr,
-            alias: Ident::new(alias.clone()),
+            expr: offset,
+            alias: Ident::new(target_hidden),
         });
     }
-    if let Some((column, qualifier)) = needed.values().next() {
-        for item in &select.projection {
-            if let SelectItem::ExprWithAlias { alias, expr } = item
-                && expr_mentions_tz_udf(expr)
+    select.projection.extend(additions);
+    Ok(())
+}
+
+fn collect_output_offsets(select: &Select, context: &TzContext) -> Vec<(usize, TzParts, Expr)> {
+    let mut offsets = Vec::new();
+    for (index, item) in select.projection.iter().enumerate() {
+        let Some(expr) = projection_expr(item) else {
+            continue;
+        };
+        let Some(parts) = tz_parts(context, expr) else {
+            continue;
+        };
+        let offset = parts.offset.clone();
+        offsets.push((index, parts, offset));
+    }
+    offsets
+}
+
+fn projection_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) => Some(expr),
+        SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        SelectItem::ExprWithAliases { expr, .. } => Some(expr),
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => None,
+    }
+}
+
+fn offset_alias(select: &Select, index: usize) -> String {
+    match select.projection.get(index) {
+        Some(SelectItem::ExprWithAlias { alias, .. }) => alias.value.clone(),
+        Some(item) => {
+            if let Some(expr) = projection_expr(item)
+                && let Some((_, column)) = direct_column_parts(expr)
             {
-                let alias_name = format!("{HIDDEN_OFFSET_PREFIX}{}", alias.value.to_lowercase());
-                if !existing.contains(&alias_name) {
-                    additions.push(SelectItem::ExprWithAlias {
-                        expr: hidden_expr(qualifier.as_deref(), column),
-                        alias: Ident::new(alias_name),
+                return column;
+            }
+            format!("column_{index}")
+        }
+        None => format!("column_{index}"),
+    }
+}
+
+fn group_by_is_empty(group_by: &GroupByExpr) -> bool {
+    match group_by {
+        GroupByExpr::Expressions(expressions, _) => expressions.is_empty(),
+        GroupByExpr::All(_) => false,
+    }
+}
+
+fn convert_distinct_to_group_by(select: &mut Select) -> bool {
+    let Some(expressions) = select
+        .projection
+        .iter()
+        .map(|item| projection_expr(item).cloned())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    select.group_by = GroupByExpr::Expressions(expressions, Vec::new());
+    select.distinct = None;
+    true
+}
+
+fn is_wildcard(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+    )
+}
+
+fn expand_wildcards(select: &mut Select, context: &TzContext) {
+    if context.visible_columns.is_empty() {
+        return;
+    }
+    let mut expanded = Vec::new();
+    for item in select.projection.drain(..) {
+        match item {
+            SelectItem::Wildcard(options) if !wildcard_has_options(&options) => {
+                for column in &context.visible_columns {
+                    expanded.push(SelectItem::ExprWithAlias {
+                        expr: Expr::Identifier(Ident::new(column.clone())),
+                        alias: Ident::new(column.clone()),
                     });
                 }
             }
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if !wildcard_has_options(&options) => {
+                let qualifier = name
+                    .0
+                    .iter()
+                    .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
+                    .next_back();
+                for column in &context.visible_columns {
+                    let expr = match &qualifier {
+                        Some(qualifier) => Expr::CompoundIdentifier(vec![
+                            Ident::new(qualifier.clone()),
+                            Ident::new(column.clone()),
+                        ]),
+                        None => Expr::Identifier(Ident::new(column.clone())),
+                    };
+                    expanded.push(SelectItem::ExprWithAlias {
+                        expr,
+                        alias: Ident::new(column.clone()),
+                    });
+                }
+            }
+            other => expanded.push(other),
         }
     }
-    select.projection.extend(additions);
+    select.projection = expanded;
+}
+
+fn wildcard_has_options(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_ilike.is_some()
+        || options.opt_exclude.is_some()
+        || options.opt_except.is_some()
+        || options.opt_replace.is_some()
+        || options.opt_rename.is_some()
+        || options.opt_alias.is_some()
 }
 
 struct TzVisitor<'a> {
     context: &'a TzContext,
-    needed: HashMap<String, (String, Option<String>)>,
 }
 
 impl VisitorMut for TzVisitor<'_> {
     type Break = ();
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Some(rewritten) = self.rewrite(expr) {
+        if let Some(rewritten) = rewrite_expr(expr, self.context) {
             *expr = rewritten;
         }
         ControlFlow::Continue(())
     }
 }
 
-impl TzVisitor<'_> {
-    fn rewrite(&mut self, expr: &Expr) -> Option<Expr> {
-        match expr {
-            Expr::Extract {
-                field, expr: inner, ..
-            } => {
-                let (instant, offset) = self.tz_parts(inner)?;
-                Some(tz_udf::tz_extract_expr(instant, offset, &field.to_string()))
-            }
-            Expr::Cast {
-                expr: inner,
-                data_type,
-                ..
-            } => {
-                if is_ntz(data_type) {
-                    let (instant, offset) = self.tz_parts(inner)?;
-                    Some(tz_udf::function_expr("sf_tz_to_ntz", vec![instant, offset]))
-                } else if is_date(data_type) {
-                    let (instant, offset) = self.tz_parts(inner)?;
-                    Some(tz_udf::function_expr(
-                        "sf_tz_to_date",
-                        vec![instant, offset],
-                    ))
-                } else if is_varchar(data_type) {
-                    let (instant, offset) = self.tz_parts(inner)?;
-                    Some(tz_udf::function_expr(
-                        "sf_tz_to_char",
-                        vec![instant, offset, Expr::Value(Value::Null.into())],
-                    ))
-                } else {
-                    None
+fn rewrite_expr(expr: &Expr, context: &TzContext) -> Option<Expr> {
+    match expr {
+        Expr::Extract {
+            field, expr: inner, ..
+        } => {
+            let parts = tz_parts(context, inner)?;
+            Some(tz_udf::tz_extract_expr(
+                parts.instant,
+                parts.offset,
+                &field.to_string(),
+            ))
+        }
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            if is_tz(data_type) {
+                if let Some(parts) = tz_parts(context, inner) {
+                    return Some(parts.instant);
                 }
+                if let Some((instant, offset)) = literal_parts(inner, context) {
+                    return Some(tz_from_parts(instant, offset));
+                }
+                let value = cast_to_ntz((**inner).clone());
+                let offset = ntz_offset(value.clone(), context);
+                return Some(tz_from_parts(value, offset));
             }
-            Expr::Function(function) => self.rewrite_function(function),
-            Expr::BinaryOp { left, op, right } => self.rewrite_interval(left, op, right),
-            _ => None,
+            if is_ntz(data_type) {
+                let parts = tz_parts(context, inner)?;
+                return Some(tz_udf::function_expr(
+                    "sf_tz_to_ntz",
+                    vec![parts.instant, parts.offset],
+                ));
+            }
+            if is_date(data_type) {
+                let parts = tz_parts(context, inner)?;
+                return Some(tz_udf::function_expr(
+                    "sf_tz_to_date",
+                    vec![parts.instant, parts.offset],
+                ));
+            }
+            if is_varchar(data_type) {
+                let parts = tz_parts(context, inner)?;
+                return Some(tz_udf::function_expr(
+                    "sf_tz_to_char",
+                    vec![parts.instant, parts.offset, Expr::Value(Value::Null.into())],
+                ));
+            }
+            None
         }
+        Expr::TypedString(typed) if is_tz(&typed.data_type) => {
+            let value = match &typed.value.value {
+                Value::SingleQuotedString(value) => value.clone(),
+                other => other.to_string(),
+            };
+            let (instant, offset) = parse_literal(&value, context)?;
+            Some(tz_from_parts(instant, offset))
+        }
+        Expr::Function(function) => rewrite_function(function, context),
+        Expr::BinaryOp { left, op, right } => rewrite_interval(left, op, right, context),
+        _ => None,
     }
+}
 
-    fn rewrite_interval(&mut self, left: &Expr, op: &BinaryOperator, right: &Expr) -> Option<Expr> {
-        if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
-            return None;
+fn rewrite_interval(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    context: &TzContext,
+) -> Option<Expr> {
+    if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+        return None;
+    }
+    let Expr::Interval(interval) = right else {
+        return None;
+    };
+    let parts = tz_parts(context, left)?;
+    let (part, mut amount) = interval_parts(interval)?;
+    if matches!(op, BinaryOperator::Minus) {
+        amount = negate_amount(amount);
+    }
+    Some(tz_udf::function_expr(
+        "sf_tz_dateadd",
+        vec![
+            parts.instant,
+            parts.offset,
+            Expr::Value(Value::SingleQuotedString(part).into()),
+            amount,
+        ],
+    ))
+}
+
+fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
+    let name = function.name.to_string().to_uppercase();
+    match name.as_str() {
+        "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" => {
+            let inner = function_args(function).into_iter().next()?;
+            let parts = tz_parts(context, inner)?;
+            let udf = if name == "TIMEZONE_HOUR" {
+                "sf_tz_timezone_hour"
+            } else {
+                "sf_tz_timezone_minute"
+            };
+            Some(tz_udf::function_expr(udf, vec![parts.offset]))
         }
-        let Expr::Interval(interval) = right else {
-            return None;
-        };
-        let (instant, offset) = self.tz_parts(left)?;
-        let (part, mut amount) = interval_parts(interval)?;
-        if matches!(op, BinaryOperator::Minus) {
-            amount = negate_amount(amount);
+        "DATE_PART" => {
+            let args = function_args(function);
+            let part = string_literal(args.first()?)?;
+            let inner = args.get(1)?;
+            let parts = tz_parts(context, inner)?;
+            Some(tz_udf::tz_extract_expr(parts.instant, parts.offset, &part))
         }
-        Some(tz_udf::function_expr(
-            "sf_tz_dateadd",
-            vec![
-                instant,
+        "DATE_TRUNC" => {
+            let args = function_args(function);
+            let part = string_literal(args.first()?)?;
+            let inner = args.get(1)?;
+            let parts = tz_parts(context, inner)?;
+            Some(tz_udf::function_expr(
+                "sf_tz_date_trunc",
+                vec![
+                    parts.instant,
+                    parts.offset,
+                    Expr::Value(Value::SingleQuotedString(part).into()),
+                ],
+            ))
+        }
+        "DATEADD" | "TIMESTAMPADD" => {
+            let args = function_args(function);
+            let part = string_literal(args.first()?)?;
+            let amount = args.get(1)?;
+            let inner = args.get(2)?;
+            let parts = tz_parts(context, inner)?;
+            Some(tz_udf::function_expr(
+                "sf_tz_dateadd",
+                vec![
+                    parts.instant,
+                    parts.offset,
+                    Expr::Value(Value::SingleQuotedString(part).into()),
+                    (*amount).clone(),
+                ],
+            ))
+        }
+        "DATEDIFF" | "TIMESTAMPDIFF" => {
+            let args = function_args(function);
+            let part = string_literal(args.first()?)?;
+            let left = args.get(1)?;
+            let right = args.get(2)?;
+            let left = tz_parts(context, left)?;
+            let right = tz_parts(context, right)?;
+            Some(tz_udf::function_expr(
+                "sf_tz_datediff",
+                vec![
+                    Expr::Value(Value::SingleQuotedString(part).into()),
+                    left.instant,
+                    left.offset,
+                    right.instant,
+                    right.offset,
+                ],
+            ))
+        }
+        "TO_CHAR" | "TO_VARCHAR" => {
+            let args = function_args(function);
+            let inner = args.first()?;
+            let parts = tz_parts(context, inner)?;
+            let format = match args.get(1) {
+                Some(expr) => (*expr).clone(),
+                None => Expr::Value(Value::Null.into()),
+            };
+            Some(tz_udf::function_expr(
+                "sf_tz_to_char",
+                vec![parts.instant, parts.offset, format],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Recognize expressions that produce a `TIMESTAMP_TZ` value and return the
+/// instant plus the offset that should be displayed for it.
+fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
+    match expr {
+        Expr::Identifier(identifier) => direct_parts(context, None, &identifier.value),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            direct_parts(context, Some(&parts[0].value), &parts[1].value)
+        }
+        Expr::Nested(inner) => tz_parts(context, inner),
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } if is_tz(data_type) => {
+            if let Some(parts) = tz_parts(context, inner) {
+                return Some(parts);
+            }
+            let (instant, offset) = literal_parts(inner, context)?;
+            Some(TzParts {
+                instant: tz_from_parts(instant, offset.clone()),
                 offset,
-                Expr::Value(Value::SingleQuotedString(part).into()),
-                amount,
-            ],
-        ))
-    }
-
-    fn rewrite_function(&mut self, function: &Function) -> Option<Expr> {
-        let name = function.name.to_string().to_uppercase();
-        match name.as_str() {
-            "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" => {
-                let inner = function_args(function).into_iter().next()?;
-                let (_, offset) = self.tz_parts(inner)?;
-                let udf = if name == "TIMEZONE_HOUR" {
-                    "sf_tz_timezone_hour"
-                } else {
-                    "sf_tz_timezone_minute"
-                };
-                Some(tz_udf::function_expr(udf, vec![offset]))
+                aggregated: false,
+            })
+        }
+        Expr::TypedString(typed) if is_tz(&typed.data_type) => {
+            let value = match &typed.value.value {
+                Value::SingleQuotedString(value) => value.clone(),
+                other => other.to_string(),
+            };
+            let (instant, offset) = parse_literal(&value, context)?;
+            Some(TzParts {
+                instant: tz_from_parts(instant, offset.clone()),
+                offset,
+                aggregated: false,
+            })
+        }
+        Expr::Function(function) => tz_parts_function(context, function),
+        Expr::Case {
+            case_token,
+            end_token,
+            operand,
+            conditions,
+            else_result,
+        } => tz_parts_case(
+            context,
+            case_token,
+            end_token,
+            operand.as_deref(),
+            conditions,
+            else_result.as_deref(),
+        ),
+        Expr::BinaryOp { left, op, right } => {
+            if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+                return None;
             }
-            "DATE_PART" => {
-                let args = function_args(function);
-                let part = string_literal(args.first()?)?;
-                let inner = args.get(1)?;
-                let (instant, offset) = self.tz_parts(inner)?;
-                Some(tz_udf::tz_extract_expr(instant, offset, &part))
+            let Expr::Interval(interval) = &**right else {
+                return None;
+            };
+            let parts = tz_parts(context, left)?;
+            let (part, mut amount) = interval_parts(interval)?;
+            if matches!(op, BinaryOperator::Minus) {
+                amount = negate_amount(amount);
             }
-            "DATE_TRUNC" => {
-                let args = function_args(function);
-                let part = string_literal(args.first()?)?;
-                let inner = args.get(1)?;
-                let (instant, offset) = self.tz_parts(inner)?;
-                Some(tz_udf::function_expr(
-                    "sf_tz_date_trunc",
-                    vec![
-                        instant,
-                        offset,
-                        Expr::Value(Value::SingleQuotedString(part).into()),
-                    ],
-                ))
-            }
-            "DATEADD" | "TIMESTAMPADD" => {
-                let args = function_args(function);
-                let part = string_literal(args.first()?)?;
-                let amount = args.get(1)?;
-                let inner = args.get(2)?;
-                let (instant, offset) = self.tz_parts(inner)?;
-                Some(tz_udf::function_expr(
+            Some(TzParts {
+                instant: tz_udf::function_expr(
                     "sf_tz_dateadd",
                     vec![
-                        instant,
-                        offset,
+                        parts.instant,
+                        parts.offset.clone(),
                         Expr::Value(Value::SingleQuotedString(part).into()),
-                        (*amount).clone(),
+                        amount,
                     ],
-                ))
-            }
-            "DATEDIFF" | "TIMESTAMPDIFF" => {
-                let args = function_args(function);
-                let part = string_literal(args.first()?)?;
-                let left = args.get(1)?;
-                let right = args.get(2)?;
-                let (instant1, offset1) = self.tz_parts(left)?;
-                let (instant2, offset2) = self.tz_parts(right)?;
-                Some(tz_udf::function_expr(
-                    "sf_tz_datediff",
-                    vec![
-                        Expr::Value(Value::SingleQuotedString(part).into()),
-                        instant1,
-                        offset1,
-                        instant2,
-                        offset2,
-                    ],
-                ))
-            }
-            "TO_CHAR" | "TO_VARCHAR" => {
-                let args = function_args(function);
-                let inner = args.first()?;
-                let (instant, offset) = self.tz_parts(inner)?;
-                let format = match args.get(1) {
-                    Some(expr) => (*expr).clone(),
-                    None => Expr::Value(Value::Null.into()),
-                };
-                Some(tz_udf::function_expr(
-                    "sf_tz_to_char",
-                    vec![instant, offset, format],
-                ))
-            }
-            _ => None,
+                ),
+                offset: parts.offset,
+                aggregated: false,
+            })
         }
+        _ => None,
     }
+}
 
-    fn tz_parts(&mut self, expr: &Expr) -> Option<(Expr, Expr)> {
-        match expr {
-            Expr::Identifier(identifier) => self.tz_column(None, &identifier.value),
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-                self.tz_column(Some(&parts[0].value), &parts[1].value)
-            }
-            Expr::Nested(inner) => self.tz_parts(inner),
-            _ => None,
+fn tz_parts_function(context: &TzContext, function: &Function) -> Option<TzParts> {
+    let name = function.name.to_string().to_uppercase();
+    let args = function_args(function);
+    match name.as_str() {
+        "MIN" | "MAX" => {
+            let parts = tz_parts(context, args.first()?)?;
+            Some(TzParts {
+                instant: Expr::Function(function.clone()),
+                offset: windowed_min_offset(function, parts.offset),
+                aggregated: function.over.is_none(),
+            })
         }
+        "SF_TZ_DATEADD" | "SF_TZ_DATE_TRUNC" => {
+            let offset = args.get(1)?;
+            Some(TzParts {
+                instant: Expr::Function(function.clone()),
+                offset: (*offset).clone(),
+                aggregated: false,
+            })
+        }
+        "SF_TZ_FROM_PARTS" => {
+            let offset = args.get(1)?;
+            Some(TzParts {
+                instant: Expr::Function(function.clone()),
+                offset: (*offset).clone(),
+                aggregated: false,
+            })
+        }
+        "COALESCE" | "NVL" | "IFNULL" => tz_parts_coalesce(context, &args),
+        _ => None,
     }
+}
 
-    fn tz_column(&mut self, qualifier: Option<&str>, column: &str) -> Option<(Expr, Expr)> {
-        if !column_matches(self.context, qualifier, column) {
-            return None;
-        }
-        let column = column.to_lowercase();
-        let hidden = format!("{HIDDEN_OFFSET_PREFIX}{column}");
-        self.needed.insert(
-            hidden.clone(),
-            (column.clone(), qualifier.map(str::to_string)),
-        );
-        let instant = match qualifier {
-            Some(qualifier) => {
-                Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(column)])
-            }
-            None => Expr::Identifier(Ident::new(column)),
-        };
-        let offset = match qualifier {
-            Some(qualifier) => {
-                Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(hidden)])
-            }
-            None => Expr::Identifier(Ident::new(hidden)),
-        };
-        Some((instant, offset))
+fn tz_parts_coalesce(context: &TzContext, args: &[&Expr]) -> Option<TzParts> {
+    let parts = args
+        .iter()
+        .map(|arg| tz_parts(context, arg))
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
     }
+    let instant = tz_udf::function_expr(
+        "COALESCE",
+        parts.iter().map(|part| part.instant.clone()).collect(),
+    );
+    let offset = coalesce_offset(&parts, 0);
+    Some(TzParts {
+        instant,
+        offset,
+        aggregated: false,
+    })
+}
+
+fn coalesce_offset(parts: &[TzParts], index: usize) -> Expr {
+    let part = &parts[index];
+    if index + 1 == parts.len() {
+        return part.offset.clone();
+    }
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen {
+            condition: Expr::IsNotNull(Box::new(part.instant.clone())),
+            result: part.offset.clone(),
+        }],
+        else_result: Some(Box::new(coalesce_offset(parts, index + 1))),
+    }
+}
+
+fn tz_parts_case(
+    context: &TzContext,
+    case_token: &AttachedToken,
+    end_token: &AttachedToken,
+    operand: Option<&Expr>,
+    conditions: &[CaseWhen],
+    else_result: Option<&Expr>,
+) -> Option<TzParts> {
+    let mut instant_conditions = Vec::with_capacity(conditions.len());
+    let mut offset_conditions = Vec::with_capacity(conditions.len());
+    let mut else_parts = None;
+    for when in conditions {
+        let parts = tz_parts(context, &when.result)?;
+        instant_conditions.push(CaseWhen {
+            condition: when.condition.clone(),
+            result: parts.instant,
+        });
+        offset_conditions.push(CaseWhen {
+            condition: when.condition.clone(),
+            result: parts.offset,
+        });
+    }
+    if let Some(else_result) = else_result {
+        let parts = tz_parts(context, else_result)?;
+        else_parts = Some(parts);
+    }
+    let instant = Expr::Case {
+        case_token: case_token.clone(),
+        end_token: end_token.clone(),
+        operand: operand.cloned().map(Box::new),
+        conditions: instant_conditions,
+        else_result: else_parts
+            .as_ref()
+            .map(|parts| Box::new(parts.instant.clone())),
+    };
+    let offset = Expr::Case {
+        case_token: case_token.clone(),
+        end_token: end_token.clone(),
+        operand: operand.cloned().map(Box::new),
+        conditions: offset_conditions,
+        else_result: else_parts.map(|parts| Box::new(parts.offset)),
+    };
+    Some(TzParts {
+        instant,
+        offset,
+        aggregated: false,
+    })
+}
+
+fn direct_parts(context: &TzContext, qualifier: Option<&str>, column: &str) -> Option<TzParts> {
+    if !column_matches(context, qualifier, column) {
+        return None;
+    }
+    let column = column.to_lowercase();
+    let hidden = format!("{HIDDEN_OFFSET_PREFIX}{column}");
+    Some(TzParts {
+        instant: qualified_expr(qualifier, &column),
+        offset: qualified_expr(qualifier, &hidden),
+        aggregated: false,
+    })
 }
 
 fn column_matches(context: &TzContext, qualifier: Option<&str>, column: &str) -> bool {
     if let Some(qualifier) = qualifier
+        && !context.table_key.is_empty()
         && !qualifier.eq_ignore_ascii_case(&context.table_key)
         && !qualifier.eq_ignore_ascii_case(&context.table_name)
     {
@@ -334,32 +686,128 @@ fn column_matches(context: &TzContext, qualifier: Option<&str>, column: &str) ->
         .any(|candidate| candidate.eq_ignore_ascii_case(column))
 }
 
-fn direct_column_parts(expr: &Expr) -> Option<(Option<String>, Option<String>)> {
+fn direct_column_parts(expr: &Expr) -> Option<(Option<String>, String)> {
     match expr {
-        Expr::Identifier(identifier) => Some((None, Some(identifier.value.clone()))),
+        Expr::Identifier(identifier) => Some((None, identifier.value.clone())),
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            Some((Some(parts[0].value.clone()), Some(parts[1].value.clone())))
+            Some((Some(parts[0].value.clone()), parts[1].value.clone()))
         }
         _ => None,
     }
 }
 
-fn column_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Identifier(identifier) => Some(identifier.value.clone()),
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some(parts[1].value.clone()),
-        _ => None,
-    }
-}
-
-fn hidden_expr(qualifier: Option<&str>, column: &str) -> Expr {
-    let hidden = format!("{HIDDEN_OFFSET_PREFIX}{}", column.to_lowercase());
+fn qualified_expr(qualifier: Option<&str>, column: &str) -> Expr {
     match qualifier {
         Some(qualifier) => {
-            Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(hidden)])
+            Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(column)])
         }
-        None => Expr::Identifier(Ident::new(hidden)),
+        None => Expr::Identifier(Ident::new(column)),
     }
+}
+
+fn aggregate_expr(name: &str, argument: Expr) -> Expr {
+    tz_udf::function_expr(name, vec![argument])
+}
+
+/// Build `MIN(<offset-expression>)`, preserving a window, filter, DISTINCT, or
+/// WITHIN GROUP clause from the original aggregate.
+fn windowed_min_offset(function: &Function, offset: Expr) -> Expr {
+    let mut function = function.clone();
+    function.name = ObjectName::from(vec![Ident::new("MIN")]);
+    if let FunctionArguments::List(list) = &mut function.args
+        && let Some(argument) = list
+            .args
+            .iter_mut()
+            .find(|argument| matches!(argument, FunctionArg::Unnamed(_)))
+    {
+        *argument = FunctionArg::Unnamed(FunctionArgExpr::Expr(offset));
+    }
+    Expr::Function(function)
+}
+
+fn tz_from_parts(instant: Expr, offset: Expr) -> Expr {
+    tz_udf::function_expr("sf_tz_from_parts", vec![instant, offset])
+}
+
+fn literal_parts(expr: &Expr, context: &TzContext) -> Option<(Expr, Expr)> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(value) => parse_literal(value, context),
+            _ => None,
+        },
+        Expr::TypedString(typed) => match &typed.value.value {
+            Value::SingleQuotedString(value) => parse_literal(value, context),
+            other => parse_literal(&other.to_string(), context),
+        },
+        Expr::Nested(inner) => literal_parts(inner, context),
+        _ => None,
+    }
+}
+
+fn parse_literal(value: &str, context: &TzContext) -> Option<(Expr, Expr)> {
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %z",
+    ] {
+        if let Ok(datetime) = DateTime::parse_from_str(value, format) {
+            let nanos = datetime.timestamp_nanos_opt()?;
+            let offset = datetime.offset().local_minus_utc() / 60;
+            return Some((
+                cast_to_ntz(Expr::Value(
+                    Value::SingleQuotedString(instant_string(nanos)).into(),
+                )),
+                offset_literal(offset),
+            ));
+        }
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
+            let local = context
+                .session_timezone
+                .from_local_datetime(&naive)
+                .single()?;
+            let nanos = local.timestamp_nanos_opt()?;
+            let offset = local.offset().fix().local_minus_utc() / 60;
+            return Some((
+                cast_to_ntz(Expr::Value(
+                    Value::SingleQuotedString(instant_string(nanos)).into(),
+                )),
+                offset_literal(offset),
+            ));
+        }
+    }
+    None
+}
+
+fn instant_string(nanos: i64) -> String {
+    DateTime::from_timestamp_nanos(nanos)
+        .format("%Y-%m-%d %H:%M:%S%.9f")
+        .to_string()
+}
+
+fn offset_literal(minutes: i32) -> Expr {
+    Expr::Value(Value::Number(minutes.to_string(), false).into())
+}
+
+fn cast_to_ntz(expr: Expr) -> Expr {
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(expr),
+        data_type: SqlDataType::Timestamp(None, TimezoneInfo::None),
+        array: false,
+        format: None,
+    }
+}
+
+fn ntz_offset(value: Expr, context: &TzContext) -> Expr {
+    tz_udf::function_expr(
+        "sf_tz_ntz_offset",
+        vec![
+            value,
+            Expr::Value(Value::SingleQuotedString(context.session_timezone.to_string()).into()),
+        ],
+    )
 }
 
 fn function_args(function: &Function) -> Vec<&Expr> {
@@ -465,12 +913,18 @@ fn is_ntz(data_type: &SqlDataType) -> bool {
     }
 }
 
-fn is_date(data_type: &SqlDataType) -> bool {
-    matches!(data_type, SqlDataType::Date)
+fn is_tz(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::Timestamp(_, timezone) => {
+            matches!(timezone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz)
+        }
+        SqlDataType::Custom(name, _) => name.to_string().eq_ignore_ascii_case("TIMESTAMP_TZ"),
+        _ => false,
+    }
 }
 
-fn expr_mentions_tz_udf(expr: &Expr) -> bool {
-    expr.to_string().contains("sf_tz_")
+fn is_date(data_type: &SqlDataType) -> bool {
+    matches!(data_type, SqlDataType::Date)
 }
 
 fn is_varchar(data_type: &SqlDataType) -> bool {
@@ -482,4 +936,213 @@ fn is_varchar(data_type: &SqlDataType) -> bool {
             | SqlDataType::Char(_)
             | SqlDataType::Character(_)
     )
+}
+
+/// A `UNION` / `INTERSECT` / `EXCEPT` with `DISTINCT` semantics deduplicates
+/// every output column, including the hidden offsets. Wrap the set operation in
+/// a grouping subquery so only the user-visible columns form the dedupe key and
+/// the displayed offset is the deterministic `MIN(offset)` per group.
+pub fn normalize_union_distinct(body: &mut SetExpr) {
+    let SetExpr::SetOperation {
+        left,
+        right,
+        op: SetOperator::Union,
+        set_quantifier,
+    } = body
+    else {
+        return;
+    };
+    if !matches!(
+        set_quantifier,
+        SetQuantifier::Distinct | SetQuantifier::None
+    ) {
+        return;
+    }
+    let UnionBranch {
+        visible_count,
+        names,
+        hidden,
+    } = {
+        let SetExpr::Select(select) = left.as_mut() else {
+            return;
+        };
+        let Some(shape) = prepare_union_branch(select) else {
+            return;
+        };
+        shape
+    };
+    let right_matches = {
+        let SetExpr::Select(select) = right.as_mut() else {
+            return;
+        };
+        let Some(shape) = prepare_union_branch(select) else {
+            return;
+        };
+        shape.visible_count == visible_count && shape.hidden == hidden
+    };
+    if !right_matches {
+        return;
+    }
+    if let SetExpr::SetOperation { set_quantifier, .. } = body {
+        *set_quantifier = SetQuantifier::All;
+    }
+
+    let mut projection = Vec::with_capacity(visible_count + hidden.len());
+    for (index, name) in names.iter().enumerate() {
+        projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::Identifier(Ident::new(union_column(index))),
+            alias: Ident::with_quote('"', name.clone()),
+        });
+    }
+    for hidden_name in &hidden {
+        projection.push(SelectItem::ExprWithAlias {
+            expr: aggregate_expr("MIN", Expr::Identifier(Ident::with_quote('"', hidden_name))),
+            alias: Ident::with_quote('"', hidden_name),
+        });
+    }
+    let group_by = GroupByExpr::Expressions(
+        (1..=visible_count)
+            .map(|position| Expr::Value(Value::Number(position.to_string(), false).into()))
+            .collect(),
+        Vec::new(),
+    );
+
+    let original = std::mem::replace(
+        body,
+        SetExpr::Values(Values {
+            explicit_row: false,
+            value_keyword: false,
+            rows: Vec::new(),
+        }),
+    );
+    let subquery = Query {
+        with: None,
+        body: Box::new(original),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    let select = Select {
+        select_token: AttachedToken::empty(),
+        optimizer_hints: Vec::new(),
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection,
+        exclude: None,
+        into: None,
+        from: vec![TableWithJoins {
+            relation: TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(subquery),
+                alias: Some(TableAlias {
+                    explicit: true,
+                    name: Ident::new("__sf_union"),
+                    columns: Vec::new(),
+                    at: None,
+                }),
+                sample: None,
+            },
+            joins: Vec::new(),
+        }],
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection: None,
+        connect_by: Vec::new(),
+        group_by,
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: SelectFlavor::Standard,
+    };
+    *body = SetExpr::Select(Box::new(select));
+}
+
+struct UnionBranch {
+    visible_count: usize,
+    names: Vec<String>,
+    hidden: Vec<String>,
+}
+
+fn prepare_union_branch(select: &mut Select) -> Option<UnionBranch> {
+    let visible_count = select
+        .projection
+        .iter()
+        .take_while(|item| !is_hidden_output(item))
+        .count();
+    if visible_count == 0 {
+        return None;
+    }
+    let names = select
+        .projection
+        .iter()
+        .take(visible_count)
+        .enumerate()
+        .map(|(index, item)| visible_output_name(item, index))
+        .collect::<Option<Vec<_>>>()?;
+    let hidden = select
+        .projection
+        .iter()
+        .skip(visible_count)
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. }
+                if alias.value.starts_with(HIDDEN_OFFSET_PREFIX) =>
+            {
+                Some(alias.value.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if hidden.is_empty() || hidden.len() != select.projection.len() - visible_count {
+        return None;
+    }
+    for (index, item) in select.projection.iter_mut().take(visible_count).enumerate() {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) => expr.clone(),
+            SelectItem::ExprWithAlias { expr, .. } => expr.clone(),
+            _ => return None,
+        };
+        *item = SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(union_column(index)),
+        };
+    }
+    Some(UnionBranch {
+        visible_count,
+        names,
+        hidden,
+    })
+}
+
+fn is_hidden_output(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => alias.value.starts_with(HIDDEN_OFFSET_PREFIX),
+        _ => false,
+    }
+}
+
+fn visible_output_name(item: &SelectItem, index: usize) -> Option<String> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+        SelectItem::UnnamedExpr(expr) => match direct_column_parts(expr) {
+            Some((_, column)) => Some(column),
+            None => Some(expr.to_string()),
+        },
+        _ => Some(union_column(index)),
+    }
+}
+
+fn union_column(index: usize) -> String {
+    format!("__sf_union_col_{index}")
 }
