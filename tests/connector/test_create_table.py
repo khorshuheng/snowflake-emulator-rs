@@ -242,3 +242,27 @@ def test_byteint_precision(connection):
     cursor.execute("CREATE OR REPLACE TABLE byteint_t (a BYTEINT)")
     columns = describe(cursor, "byteint_t")
     assert columns["A"][1] == "NUMBER(3,0)"
+
+
+def test_temporary_table_metadata(emulator_port):
+    connection = connect(emulator_port)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("CREATE OR REPLACE TEMPORARY TABLE temp_meta (x INT DEFAULT 4, y VARCHAR)")
+        cursor.execute("INSERT INTO temp_meta (y) VALUES ('q')")
+        cursor.execute("SELECT * FROM temp_meta")
+        assert cursor.fetchall() == [(4, "q")]
+
+        cursor.execute("CREATE OR REPLACE TEMPORARY TABLE temp_like LIKE temp_meta")
+        columns = describe(cursor, "temp_like")
+        assert columns["X"][4] == "4"
+
+        cursor.execute("CREATE OR REPLACE TEMPORARY TABLE temp_clone CLONE temp_meta")
+        cursor.execute("SELECT * FROM temp_clone")
+        assert cursor.fetchall() == [(4, "q")]
+
+        cursor.execute("CREATE OR REPLACE TABLE perm_clone CLONE temp_meta")
+        cursor.execute("SELECT * FROM perm_clone")
+        assert cursor.fetchall() == [(4, "q")]
+    finally:
+        connection.close()

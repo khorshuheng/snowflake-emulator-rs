@@ -21,7 +21,7 @@ use crate::error::EmulatorError;
 use crate::model::types::DeclaredColumn;
 
 use super::{
-    SnowflakeTable, TableProperties, create_delta_table, normalize, write_batches,
+    SnowflakeTable, TableProperties, copy_dir, create_delta_table, normalize, write_batches,
     write_schema_sidecar,
 };
 
@@ -119,6 +119,38 @@ impl TempStore {
             let _ = self.drop_table(database, schema, table).await;
             return Err(error);
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn clone_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        source: &Path,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        let schema_provider = self.ensure_schema(database, schema)?;
+        let key = normalize(table);
+        if let Some(existing) = schema_provider.table(&key).await? {
+            if !or_replace {
+                return Err(EmulatorError::TableExists(format!(
+                    "{database}.{schema}.{table}"
+                )));
+            }
+            schema_provider.deregister_table(&key)?;
+        }
+        let path = self.path(database, schema, table);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        copy_dir(source, &path)?;
+        write_schema_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
         Ok(())
     }
 

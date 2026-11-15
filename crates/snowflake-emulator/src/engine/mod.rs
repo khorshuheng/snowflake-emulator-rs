@@ -470,8 +470,7 @@ impl Engine {
             let (source_database, source_schema, source_table) =
                 resolve_table_name(&like, session)?;
             let source = self
-                .catalog
-                .table_provider(&source_database, &source_schema, &source_table)
+                .table_provider(session, &source_database, &source_schema, &source_table)
                 .await?;
             let columns = self.catalog.columns_of(&source, &source_table)?;
             self.create_table_target(
@@ -496,29 +495,48 @@ impl Engine {
             let (source_database, source_schema, source_table) =
                 resolve_table_name(clone, session)?;
             let source = self
-                .catalog
-                .table_provider(&source_database, &source_schema, &source_table)
+                .table_provider(session, &source_database, &source_schema, &source_table)
                 .await?;
-            if temporary {
-                return Err(EmulatorError::Unsupported(
-                    "CLONE into a TEMPORARY table is not implemented".to_string(),
-                ));
-            }
             let columns = self.catalog.columns_of(&source, &source_table)?;
-            let source_path =
+            let source_path = if session
+                .temp()
+                .table_provider(&source_database, &source_schema, &source_table)
+                .await
+                .is_some()
+            {
+                session
+                    .temp()
+                    .path(&source_database, &source_schema, &source_table)
+            } else {
                 self.catalog
-                    .table_path(&source_database, &source_schema, &source_table);
-            self.catalog
-                .clone_table(
-                    &database,
-                    &schema,
-                    &table,
-                    &source_path,
-                    columns,
-                    properties.clone(),
-                    create.or_replace,
-                )
-                .await?;
+                    .table_path(&source_database, &source_schema, &source_table)
+            };
+            if temporary {
+                session
+                    .temp()
+                    .clone_table(
+                        &database,
+                        &schema,
+                        &table,
+                        &source_path,
+                        columns,
+                        properties.clone(),
+                        create.or_replace,
+                    )
+                    .await?;
+            } else {
+                self.catalog
+                    .clone_table(
+                        &database,
+                        &schema,
+                        &table,
+                        &source_path,
+                        columns,
+                        properties.clone(),
+                        create.or_replace,
+                    )
+                    .await?;
+            }
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
@@ -1035,8 +1053,7 @@ impl Engine {
         };
         let (database, schema, table) = resolve_table_name(name, session)?;
         let Ok(provider) = self
-            .catalog
-            .table_provider(&database, &schema, &table)
+            .table_provider(session, &database, &schema, &table)
             .await
         else {
             return Ok(false);

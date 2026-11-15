@@ -979,7 +979,7 @@ pub(crate) async fn write_batches(
     Ok(())
 }
 
-fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {
+pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
