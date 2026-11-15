@@ -751,8 +751,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(name, session)?;
         let provider = self
-            .catalog
-            .table_provider(&database, &schema, &table)
+            .table_provider(session, &database, &schema, &table)
             .await?;
         let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
         else {
@@ -773,7 +772,7 @@ impl Engine {
                 }
             }
         }
-        self.add_columns(&database, &schema, &table, table_provider, added)
+        self.add_columns(session, &database, &schema, &table, table_provider, added)
             .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
@@ -785,6 +784,7 @@ impl Engine {
     /// Add columns to an existing table, widening the Delta schema.
     async fn add_columns(
         &self,
+        session: &Session,
         database: &str,
         schema: &str,
         table: &str,
@@ -801,7 +801,16 @@ impl Engine {
         if columns.len() == table_provider.columns().len() {
             return Ok(());
         }
-        let path = self.catalog.table_path(database, schema, table);
+        let temporary = session
+            .temp()
+            .table_provider(database, schema, table)
+            .await
+            .is_some();
+        let path = if temporary {
+            session.temp().path(database, schema, table)
+        } else {
+            self.catalog.table_path(database, schema, table)
+        };
         let delta = crate::catalog::load_table_for_alter(&path).await?;
         let fields = columns
             .iter()
@@ -814,9 +823,18 @@ impl Engine {
         }
         let replacement =
             SnowflakeTable::new(path, columns, table_provider.properties().clone()).await?;
-        self.catalog
-            .register_table_provider(database, schema, table, Arc::new(replacement))
-            .await?;
+        if temporary {
+            session.temp().register_table(
+                database,
+                schema,
+                table,
+                Arc::new(replacement) as Arc<dyn datafusion::datasource::TableProvider>,
+            )?;
+        } else {
+            self.catalog
+                .register_table_provider(database, schema, table, Arc::new(replacement))
+                .await?;
+        }
         Ok(())
     }
 

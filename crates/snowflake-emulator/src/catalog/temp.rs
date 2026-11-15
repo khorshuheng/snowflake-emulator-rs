@@ -160,6 +160,23 @@ impl TempStore {
         Ok(())
     }
 
+    /// Replace the provider registered for an existing temporary table.
+    pub fn register_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        provider: Arc<dyn TableProvider>,
+    ) -> Result<(), EmulatorError> {
+        let schema_provider = self.ensure_schema(database, schema)?;
+        let key = normalize(table);
+        if schema_provider.table_exist(&key) {
+            schema_provider.deregister_table(&key)?;
+        }
+        schema_provider.register_table(key, provider)?;
+        Ok(())
+    }
+
     pub async fn drop_table(
         &self,
         database: &str,
@@ -288,6 +305,7 @@ impl CatalogProviderList for SessionCatalogList {
         let temp = self.temp.database(name);
         match (base, temp) {
             (Some(base), Some(temp)) => Some(Arc::new(TempCatalog { base, temp })),
+            (None, Some(temp)) => Some(temp as Arc<dyn CatalogProvider>),
             (base, _) => base,
         }
     }
