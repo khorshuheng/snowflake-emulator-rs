@@ -1,0 +1,692 @@
+use std::fmt;
+use std::sync::{Arc, Weak};
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{
+    ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Result as DfResult;
+use datafusion::datasource::MemTable;
+use datafusion::logical_expr::{Expr, TableType};
+use datafusion::physical_plan::ExecutionPlan;
+use serde_json::{Value, json};
+
+use crate::catalog::{
+    CatalogSnapshot, CatalogStore, DatabaseSnapshot, DeltaStats, SchemaSnapshot, delta_stats,
+};
+use crate::error::EmulatorError;
+use crate::model::types::{DeclaredColumn, snowflake_type_for_arrow};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoSchemaView {
+    Tables,
+    Columns,
+    Schemata,
+    Views,
+    Databases,
+}
+
+impl InfoSchemaView {
+    pub const ALL: [Self; 5] = [
+        Self::Tables,
+        Self::Columns,
+        Self::Schemata,
+        Self::Views,
+        Self::Databases,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tables => "TABLES",
+            Self::Columns => "COLUMNS",
+            Self::Schemata => "SCHEMATA",
+            Self::Views => "VIEWS",
+            Self::Databases => "DATABASES",
+        }
+    }
+
+    pub fn schema(self) -> SchemaRef {
+        let fields = match self {
+            Self::Tables => vec![
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("TABLE_OWNER"),
+                text("TABLE_TYPE"),
+                text("IS_TRANSIENT"),
+                text("CLUSTERING_KEY"),
+                number("ROW_COUNT"),
+                number("BYTES"),
+                number("RETENTION_TIME"),
+                text("SELF_REFERENCING_COLUMN_NAME"),
+                text("REFERENCE_GENERATION"),
+                text("USER_DEFINED_TYPE_CATALOG"),
+                text("USER_DEFINED_TYPE_SCHEMA"),
+                text("USER_DEFINED_TYPE_NAME"),
+                text("IS_INSERTABLE_INTO"),
+                text("IS_TYPED"),
+                text("COMMIT_ACTION"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                timestamp("LAST_DDL"),
+                text("LAST_DDL_BY"),
+                boolean("AUTO_CLUSTERING_ON"),
+                text("COMMENT"),
+                text("IS_TEMPORARY"),
+                text("IS_ICEBERG"),
+                text("IS_DYNAMIC"),
+                text("IS_IMMUTABLE"),
+                text("IS_HYBRID"),
+            ],
+            Self::Columns => {
+                let mut fields = vec![
+                    text("TABLE_CATALOG"),
+                    text("TABLE_SCHEMA"),
+                    text("TABLE_NAME"),
+                    text("COLUMN_NAME"),
+                    number("ORDINAL_POSITION"),
+                    text("COLUMN_DEFAULT"),
+                    text("IS_NULLABLE"),
+                    text("DATA_TYPE"),
+                    number("CHARACTER_MAXIMUM_LENGTH"),
+                    number("CHARACTER_OCTET_LENGTH"),
+                    number("NUMERIC_PRECISION"),
+                    number("NUMERIC_PRECISION_RADIX"),
+                    number("NUMERIC_SCALE"),
+                    number("DATETIME_PRECISION"),
+                    text("INTERVAL_TYPE"),
+                    number("INTERVAL_PRECISION"),
+                    text("CHARACTER_SET_CATALOG"),
+                    text("CHARACTER_SET_SCHEMA"),
+                    text("CHARACTER_SET_NAME"),
+                    text("COLLATION_CATALOG"),
+                    text("COLLATION_SCHEMA"),
+                    text("COLLATION_NAME"),
+                    text("DOMAIN_CATALOG"),
+                    text("DOMAIN_SCHEMA"),
+                    text("DOMAIN_NAME"),
+                    text("UDT_CATALOG"),
+                    text("UDT_SCHEMA"),
+                    text("UDT_NAME"),
+                    text("SCOPE_CATALOG"),
+                    text("SCOPE_SCHEMA"),
+                    text("SCOPE_NAME"),
+                    number("MAXIMUM_CARDINALITY"),
+                    text("DTD_IDENTIFIER"),
+                    text("IS_SELF_REFERENCING"),
+                    text("IS_IDENTITY"),
+                    text("IDENTITY_GENERATION"),
+                    text("IDENTITY_START"),
+                    text("IDENTITY_INCREMENT"),
+                    text("IDENTITY_MAXIMUM"),
+                    text("IDENTITY_MINIMUM"),
+                    text("IDENTITY_CYCLE"),
+                    text("IDENTITY_ORDERED"),
+                    text("SCHEMA_EVOLUTION_RECORD"),
+                    text("COMMENT"),
+                    text("DATA_TYPE_ALIAS"),
+                    text("EXPRESSION"),
+                    text("KIND"),
+                ];
+                fields.shrink_to_fit();
+                fields
+            }
+            Self::Schemata => vec![
+                text("CATALOG_NAME"),
+                text("SCHEMA_NAME"),
+                text("SCHEMA_OWNER"),
+                text("IS_TRANSIENT"),
+                text("IS_MANAGED_ACCESS"),
+                number("RETENTION_TIME"),
+                text("DEFAULT_CHARACTER_SET_CATALOG"),
+                text("DEFAULT_CHARACTER_SET_SCHEMA"),
+                text("DEFAULT_CHARACTER_SET_NAME"),
+                text("SQL_PATH"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("COMMENT"),
+            ],
+            Self::Views => vec![
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("TABLE_OWNER"),
+                text("VIEW_DEFINITION"),
+                text("CHECK_OPTION"),
+                text("IS_UPDATABLE"),
+                text("INSERTABLE_INTO"),
+                text("IS_SECURE"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                timestamp("LAST_DDL"),
+                text("LAST_DDL_BY"),
+                text("COMMENT"),
+            ],
+            Self::Databases => vec![
+                text("DATABASE_NAME"),
+                text("DATABASE_OWNER"),
+                text("IS_TRANSIENT"),
+                text("COMMENT"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("TYPE"),
+                text("IS_DEFAULT"),
+                text("BUDGET"),
+            ],
+        };
+        Arc::new(Schema::new(fields))
+    }
+}
+
+#[derive(Debug)]
+pub struct InformationSchemaTable {
+    view: InfoSchemaView,
+    database: String,
+    catalog: Weak<CatalogStore>,
+}
+
+impl InformationSchemaTable {
+    pub fn new(view: InfoSchemaView, database: String, catalog: Weak<CatalogStore>) -> Self {
+        Self {
+            view,
+            database,
+            catalog,
+        }
+    }
+
+    async fn rows(&self, snapshot: &CatalogSnapshot) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        match self.view {
+            InfoSchemaView::Tables => self.table_rows(snapshot).await,
+            InfoSchemaView::Columns => self.column_rows(snapshot).await,
+            InfoSchemaView::Schemata => Ok(self.schemata_rows(snapshot)),
+            InfoSchemaView::Views => Ok(self.view_rows(snapshot)),
+            InfoSchemaView::Databases => Ok(self.database_rows(snapshot)),
+        }
+    }
+
+    fn database_matches(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.database)
+    }
+
+    async fn table_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for table in &schema.tables {
+                    let stats = delta_stats(&table.path).await;
+                    rows.push(table_row(database, schema, &table.name, stats));
+                }
+            }
+            for view in InfoSchemaView::ALL {
+                rows.push(information_schema_table_row(database, view));
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn column_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for table in &schema.tables {
+                    for (index, column) in table.columns.iter().enumerate() {
+                        rows.push(column_row(database, schema, &table.name, column, index + 1));
+                    }
+                }
+            }
+            for view in InfoSchemaView::ALL {
+                for (index, field) in view.schema().fields().iter().enumerate() {
+                    rows.push(information_schema_column_row(
+                        database,
+                        view,
+                        field,
+                        index + 1,
+                    ));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn schemata_rows(&self, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                rows.push(
+                    json!([
+                        database.name.to_uppercase(),
+                        schema.name.to_uppercase(),
+                        Value::Null,
+                        "N",
+                        "N",
+                        1,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ])
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                );
+            }
+        }
+        rows
+    }
+
+    fn view_rows(&self, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for view in InfoSchemaView::ALL {
+                rows.push(
+                    json!([
+                        database.name.to_uppercase(),
+                        "INFORMATION_SCHEMA",
+                        view.name(),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        "NO",
+                        "NO",
+                        "NO",
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ])
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                );
+            }
+        }
+        rows
+    }
+
+    fn database_rows(&self, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+        snapshot
+            .databases
+            .iter()
+            .map(|database| {
+                json!([
+                    database.name.to_uppercase(),
+                    Value::Null,
+                    "N",
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    "STANDARD",
+                    "N",
+                    Value::Null,
+                ])
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl TableProvider for InformationSchemaTable {
+    fn schema(&self) -> SchemaRef {
+        self.view.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            let mem = MemTable::try_new(self.view.schema(), vec![vec![]])?;
+            return mem.scan(state, projection, filters, limit).await;
+        };
+        let snapshot = catalog.metadata_snapshot().await;
+        let rows = self
+            .rows(&snapshot)
+            .await
+            .map_err(|error| datafusion::error::DataFusionError::Execution(error.to_string()))?;
+        let batch = build_batch(&self.view.schema(), rows)?;
+        let mem = MemTable::try_new(self.view.schema(), vec![vec![batch]])?;
+        mem.scan(state, projection, filters, limit).await
+    }
+}
+
+fn text(name: &str) -> Field {
+    Field::new(name.to_lowercase(), DataType::Utf8, true)
+}
+
+fn number(name: &str) -> Field {
+    Field::new(name.to_lowercase(), DataType::Int64, true)
+}
+
+fn boolean(name: &str) -> Field {
+    Field::new(name.to_lowercase(), DataType::Boolean, true)
+}
+
+fn timestamp(name: &str) -> Field {
+    Field::new(
+        name.to_lowercase(),
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        true,
+    )
+}
+
+fn build_batch(schema: &SchemaRef, rows: Vec<Vec<Value>>) -> DfResult<RecordBatch> {
+    let mut arrays = Vec::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        let values = rows
+            .iter()
+            .map(|row| row.get(index).cloned().unwrap_or(Value::Null))
+            .collect::<Vec<_>>();
+        let array: ArrayRef = match field.data_type() {
+            DataType::Utf8 => Arc::new(StringArray::from(
+                values
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_string))
+                    .collect::<Vec<Option<String>>>(),
+            )),
+            DataType::Int64 => Arc::new(Int64Array::from(
+                values
+                    .iter()
+                    .map(Value::as_i64)
+                    .collect::<Vec<Option<i64>>>(),
+            )),
+            DataType::Boolean => Arc::new(BooleanArray::from(
+                values
+                    .iter()
+                    .map(Value::as_bool)
+                    .collect::<Vec<Option<bool>>>(),
+            )),
+            DataType::Timestamp(TimeUnit::Microsecond, timezone) => {
+                let array = TimestampMicrosecondArray::from(
+                    values
+                        .iter()
+                        .map(Value::as_i64)
+                        .collect::<Vec<Option<i64>>>(),
+                );
+                let array = match timezone {
+                    Some(timezone) => array.with_timezone(timezone.clone()),
+                    None => array,
+                };
+                Arc::new(array)
+            }
+            other => {
+                return Err(datafusion::error::DataFusionError::Internal(format!(
+                    "unsupported information schema type {other}"
+                )));
+            }
+        };
+        arrays.push(array);
+    }
+    RecordBatch::try_new(Arc::clone(schema), arrays)
+        .map_err(datafusion::error::DataFusionError::from)
+}
+
+fn table_row(
+    database: &DatabaseSnapshot,
+    schema: &SchemaSnapshot,
+    table: &str,
+    stats: Option<DeltaStats>,
+) -> Vec<Value> {
+    let (row_count, bytes, created, last_altered) = match stats {
+        Some(stats) => (
+            stats.row_count.map_or(Value::Null, Value::from),
+            stats.bytes.map_or(Value::Null, Value::from),
+            stats.created_micros.map_or(Value::Null, Value::from),
+            stats.last_altered_micros.map_or(Value::Null, Value::from),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, Value::Null),
+    };
+    json!([
+        database.name.to_uppercase(),
+        schema.name.to_uppercase(),
+        table.to_uppercase(),
+        Value::Null,
+        "BASE TABLE",
+        "N",
+        Value::Null,
+        row_count,
+        bytes,
+        1,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "YES",
+        "NO",
+        created,
+        last_altered,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        false,
+        Value::Null,
+        "N",
+        "N",
+        "N",
+        "N",
+        "N",
+    ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn information_schema_table_row(database: &DatabaseSnapshot, view: InfoSchemaView) -> Vec<Value> {
+    json!([
+        database.name.to_uppercase(),
+        "INFORMATION_SCHEMA",
+        view.name(),
+        Value::Null,
+        "VIEW",
+        "N",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        1,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "NO",
+        "NO",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        false,
+        Value::Null,
+        "N",
+        "N",
+        "N",
+        "N",
+        "N",
+    ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn column_row(
+    database: &DatabaseSnapshot,
+    schema: &SchemaSnapshot,
+    table: &str,
+    column: &DeclaredColumn,
+    ordinal: usize,
+) -> Vec<Value> {
+    let (precision, scale) = column.snowflake_type.precision_scale();
+    let length = match &column.snowflake_type {
+        crate::model::types::SnowflakeType::Text { length } => {
+            Some(length.unwrap_or(crate::model::types::DEFAULT_VARCHAR_LENGTH))
+        }
+        crate::model::types::SnowflakeType::Binary { length } => {
+            Some(length.unwrap_or(crate::model::types::DEFAULT_BINARY_LENGTH))
+        }
+        _ => None,
+    };
+    let datetime_precision = column.snowflake_type.fractional_precision();
+    json!([
+        database.name.to_uppercase(),
+        schema.name.to_uppercase(),
+        table.to_uppercase(),
+        column.name.to_uppercase(),
+        ordinal as i64,
+        Value::Null,
+        "YES",
+        column.snowflake_type.sql_type(),
+        length.map_or(Value::Null, Value::from),
+        length.map_or(Value::Null, Value::from),
+        precision.map_or(Value::Null, Value::from),
+        10,
+        scale,
+        datetime_precision.map_or(Value::Null, Value::from),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "NO",
+        "NO",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "COLUMN",
+    ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn information_schema_column_row(
+    database: &DatabaseSnapshot,
+    view: InfoSchemaView,
+    field: &Field,
+    ordinal: usize,
+) -> Vec<Value> {
+    let snowflake_type = snowflake_type_for_arrow(field.data_type());
+    let (precision, scale) = snowflake_type.precision_scale();
+    let datetime_precision = snowflake_type.fractional_precision();
+    json!([
+        database.name.to_uppercase(),
+        "INFORMATION_SCHEMA",
+        view.name(),
+        field.name().to_uppercase(),
+        ordinal as i64,
+        Value::Null,
+        "YES",
+        snowflake_type.sql_type(),
+        Value::Null,
+        Value::Null,
+        precision.map_or(Value::Null, Value::from),
+        10,
+        scale,
+        datetime_precision.map_or(Value::Null, Value::from),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "NO",
+        "NO",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        "COLUMN",
+    ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+impl fmt::Display for InfoSchemaView {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}

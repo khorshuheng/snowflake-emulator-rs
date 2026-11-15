@@ -1,0 +1,540 @@
+import datetime
+import decimal
+
+import pytest
+import snowflake.connector
+
+
+def test_connect_and_select_literal(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1 AS x")
+    assert cursor.fetchall() == [(1,)]
+    assert cursor.description[0].name == "X"
+
+
+def test_current_version_is_numeric_snowflake_version(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT CURRENT_VERSION()")
+    assert cursor.fetchall() == [("8.23.1",)]
+    assert connection.snowflake_version == "8.23.1"
+
+
+def test_ddl_dml_and_typed_roundtrip(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE typed (a INT, b VARCHAR, c DOUBLE, d BOOLEAN, e DATE, f TIMESTAMP)"
+    )
+    cursor.execute(
+        "INSERT INTO typed VALUES (1, 'hello', 3.14, TRUE, '2024-01-01', '2024-01-01 10:20:30.123456')"
+    )
+    cursor.execute("SELECT * FROM typed")
+    assert cursor.fetchall() == [
+        (
+            1,
+            "hello",
+            3.14,
+            True,
+            datetime.date(2024, 1, 1),
+            datetime.datetime(2024, 1, 1, 10, 20, 30, 123456),
+        )
+    ]
+
+
+def test_dml_rowcount(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE dml_rc (id INT, v INT)")
+    cursor.execute("INSERT INTO dml_rc VALUES (1, 10), (2, 20), (3, 30)")
+    assert cursor.rowcount == 3
+    cursor.execute("UPDATE dml_rc SET v = v + 1 WHERE id < 3")
+    assert cursor.rowcount == 2
+    cursor.execute("DELETE FROM dml_rc WHERE id = 3")
+    assert cursor.rowcount == 1
+
+
+def test_describe_table_returns_snowflake_types(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE desc_t (a INT, b VARCHAR, c TIMESTAMP)")
+    cursor.execute("DESCRIBE TABLE desc_t")
+    rows = cursor.fetchall()
+    assert [row[0] for row in rows] == ["A", "B", "C"]
+    assert rows[0][1] == "NUMBER(38,0)"
+    assert rows[1][1] == "VARCHAR(16777216)"
+    assert rows[2][1] == "TIMESTAMP_NTZ(9)"
+
+
+def test_bind_shapes_roundtrip(emulator_port):
+    con = snowflake.connector.connect(
+        user="test_user",
+        password="test_password",
+        account="test_account",
+        host="127.0.0.1",
+        port=emulator_port,
+        protocol="http",
+        disable_ocsp_checks=True,
+        paramstyle="qmark",
+    )
+    try:
+        cursor = con.cursor()
+        cursor.execute("CREATE OR REPLACE TABLE bound (a INT, b VARCHAR)")
+        cursor.execute("INSERT INTO bound VALUES (?, ?)", (42, "world"))
+        cursor.execute("SELECT * FROM bound WHERE a = ?", (42,))
+        assert cursor.fetchall() == [(42, "world")]
+
+        cursor.execute("CREATE OR REPLACE TABLE batch_t (a INT, b VARCHAR)")
+        cursor.executemany("INSERT INTO batch_t VALUES (?, ?)", [(1, "x"), (2, "y"), (3, "z")])
+        assert cursor.rowcount == 3
+        cursor.execute("SELECT * FROM batch_t ORDER BY a")
+        assert cursor.fetchall() == [(1, "x"), (2, "y"), (3, "z")]
+
+        cursor.execute("CREATE OR REPLACE TABLE ts_bind (ts TIMESTAMP_NTZ)")
+        cursor.execute(
+            "INSERT INTO ts_bind VALUES (?)",
+            (datetime.datetime(2024, 1, 1, 10, 20, 30),),
+        )
+        cursor.execute("SELECT ts FROM ts_bind")
+        assert cursor.fetchall() == [(datetime.datetime(2024, 1, 1, 10, 20, 30),)]
+    finally:
+        con.close()
+
+
+def test_arrow_roundtrip(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE arrow_t (a INT, b VARCHAR, c DOUBLE)")
+    cursor.execute("INSERT INTO arrow_t VALUES (1, 'x', 1.5), (2, 'y', 2.5)")
+    cursor.execute("SELECT * FROM arrow_t ORDER BY a")
+    table = cursor.fetch_arrow_all()
+    assert table is not None
+    assert table.to_pylist() == [
+        {"A": 1, "B": "x", "C": 1.5},
+        {"A": 2, "B": "y", "C": 2.5},
+    ]
+
+
+def test_arrow_empty_result(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE arrow_empty (a INT, b VARCHAR)")
+    cursor.execute("SELECT * FROM arrow_empty")
+    assert cursor.fetch_arrow_all() is None
+
+
+def test_wide_number_arrow_keeps_precision(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE wide (n NUMBER(38,0))")
+    cursor.execute(f"INSERT INTO wide VALUES ({'9' * 38})")
+    cursor.execute("SELECT n FROM wide")
+    table = cursor.fetch_arrow_all()
+    assert table is not None
+    assert table.schema.field("N").type == pytest.importorskip("pyarrow").decimal128(38, 0)
+    assert table.column("N")[0].as_py() == decimal.Decimal("9" * 38)
+
+
+def test_use_database_updates_session(connection):
+    cursor = connection.cursor()
+    cursor.execute("USE DATABASE ALT_DB")
+    cursor.execute("CREATE TABLE t3 (a INT)")
+    cursor.execute("INSERT INTO t3 VALUES (5)")
+    cursor.execute("SELECT * FROM t3")
+    assert cursor.fetchall() == [(5,)]
+
+
+def test_invalid_sql_raises_programming_error(connection):
+    cursor = connection.cursor()
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("SELEKT * FROM nowhere")
+
+
+def test_dict_cursor(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE dict_t (a INT, b VARCHAR)")
+    cursor.execute("INSERT INTO dict_t VALUES (1, 'x')")
+    dict_cursor = connection.cursor(snowflake.connector.DictCursor)
+    dict_cursor.execute("SELECT * FROM dict_t")
+    assert dict_cursor.fetchall() == [{"A": 1, "B": "x"}]
+
+
+def test_information_schema_tables_and_columns(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE info_t (a INT, b VARCHAR, c NUMBER(10,2), d TIMESTAMP_NTZ)"
+    )
+    cursor.execute("INSERT INTO info_t VALUES (1, 'x', 1.25, '2024-01-01 00:00:00')")
+    cursor.execute(
+        "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ROW_COUNT, BYTES "
+        "FROM INFORMATION_SCHEMA.TABLES "
+        "WHERE TABLE_SCHEMA = 'PUBLIC' AND TABLE_NAME = 'INFO_T'"
+    )
+    rows = cursor.fetchall()
+    assert rows == [("EMULATOR_DB", "PUBLIC", "INFO_T", "BASE TABLE", 1, rows[0][5])]
+    assert rows[0][5] > 0
+
+    cursor.execute(
+        "SELECT COLUMN_NAME, ORDINAL_POSITION, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE "
+        "FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'INFO_T' ORDER BY ORDINAL_POSITION"
+    )
+    assert cursor.fetchall() == [
+        ("A", 1, "NUMBER(38,0)", 38, 0),
+        ("B", 2, "VARCHAR(16777216)", None, 0),
+        ("C", 3, "NUMBER(10,2)", 10, 2),
+        ("D", 4, "TIMESTAMP_NTZ(9)", None, 0),
+    ]
+
+
+def test_information_schema_row_count_tracks_dml(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE info_rc (a INT)")
+    cursor.execute("INSERT INTO info_rc VALUES (1), (2)")
+    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
+    assert cursor.fetchall() == [(2,)]
+    cursor.execute("UPDATE info_rc SET a = a + 1")
+    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
+    assert cursor.fetchall() == [(2,)]
+    cursor.execute("DELETE FROM info_rc")
+    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
+    assert cursor.fetchall() == [(0,)]
+
+
+def test_information_schema_is_self_describing(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME"
+    )
+    assert [row[0] for row in cursor.fetchall()] == ["INFORMATION_SCHEMA", "PUBLIC"]
+    cursor.execute(
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS ORDER BY TABLE_NAME"
+    )
+    assert [row[0] for row in cursor.fetchall()] == [
+        "COLUMNS",
+        "DATABASES",
+        "SCHEMATA",
+        "TABLES",
+        "VIEWS",
+    ]
+
+
+def test_information_schema_is_read_only(connection):
+    cursor = connection.cursor()
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("INSERT INTO INFORMATION_SCHEMA.TABLES (TABLE_NAME) VALUES ('x')")
+
+
+def test_numeric_precision_and_scale(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE nums ("
+        "a NUMBER(38,0), b NUMBER(28,10), c NUMBER(10), "
+        "d NUMBER(38,37), e NUMBER(5,5))"
+    )
+    cursor.execute(
+        "INSERT INTO nums VALUES (1, 1.25, 2, "
+        "0.0000000000000000000000000000000000001, 0.12345)"
+    )
+    cursor.execute("SELECT * FROM nums")
+    assert [(d.name, d.precision, d.scale) for d in cursor.description] == [
+        ("A", 38, 0),
+        ("B", 28, 10),
+        ("C", 10, 0),
+        ("D", 38, 37),
+        ("E", 5, 5),
+    ]
+    row = cursor.fetchone()
+    assert row == (
+        1,
+        decimal.Decimal("1.2500000000"),
+        2,
+        decimal.Decimal("1E-37"),
+        decimal.Decimal("0.12345"),
+    )
+    cursor.execute("DESCRIBE TABLE nums")
+    assert [r[1] for r in cursor.fetchall()] == [
+        "NUMBER(38,0)",
+        "NUMBER(28,10)",
+        "NUMBER(10,0)",
+        "NUMBER(38,37)",
+        "NUMBER(5,5)",
+    ]
+
+
+def test_invalid_numeric_precision_rejected(connection):
+    cursor = connection.cursor()
+    for sql in (
+        "CREATE TABLE bad_n1 (n NUMBER(5,10))",
+        "CREATE TABLE bad_n2 (n NUMBER(38,38))",
+        "CREATE TABLE bad_n3 (n NUMBER(0,0))",
+        "CREATE TABLE bad_n4 (n NUMBER(39,0))",
+        "CREATE TABLE bad_n5 (n INT(5))",
+    ):
+        with pytest.raises(snowflake.connector.errors.ProgrammingError):
+            cursor.execute(sql)
+
+
+def test_temporal_precision_roundtrip(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE temporal ("
+        "ts0 TIMESTAMP(0), ts3 TIMESTAMP(3), ts6 TIMESTAMP(6), ts9 TIMESTAMP(9), "
+        "ntz3 TIMESTAMP_NTZ(3), ltz6 TIMESTAMP_LTZ(6), tz6 TIMESTAMP_TZ(6), "
+        "t6 TIME(6), dt6 DATETIME(6))"
+    )
+    cursor.execute(
+        "INSERT INTO temporal VALUES ("
+        "'2024-01-01 10:20:30.123456789', '2024-01-01 10:20:30.123456789', "
+        "'2024-01-01 10:20:30.123456789', '2024-01-01 10:20:30.123456789', "
+        "'2024-01-01 10:20:30.123456789', '2024-01-01 10:20:30.123456789', "
+        "'2024-01-01 10:20:30.123456789', '10:20:30.123456789', "
+        "'2024-01-01 10:20:30.123456789')"
+    )
+    cursor.execute("DESCRIBE TABLE temporal")
+    assert [r[1] for r in cursor.fetchall()] == [
+        "TIMESTAMP_NTZ(0)",
+        "TIMESTAMP_NTZ(3)",
+        "TIMESTAMP_NTZ(6)",
+        "TIMESTAMP_NTZ(9)",
+        "TIMESTAMP_NTZ(3)",
+        "TIMESTAMP_LTZ(6)",
+        "TIMESTAMP_TZ(6)",
+        "TIME(6)",
+        "TIMESTAMP_NTZ(6)",
+    ]
+    cursor.execute(
+        "SELECT COLUMN_NAME, DATETIME_PRECISION FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_NAME = 'TEMPORAL' ORDER BY ORDINAL_POSITION"
+    )
+    assert cursor.fetchall() == [
+        ("TS0", 0),
+        ("TS3", 3),
+        ("TS6", 6),
+        ("TS9", 9),
+        ("NTZ3", 3),
+        ("LTZ6", 6),
+        ("TZ6", 6),
+        ("T6", 6),
+        ("DT6", 6),
+    ]
+    cursor.execute("SELECT * FROM temporal")
+    assert [(d.name, d.scale) for d in cursor.description] == [
+        ("TS0", 0),
+        ("TS3", 3),
+        ("TS6", 6),
+        ("TS9", 9),
+        ("NTZ3", 3),
+        ("LTZ6", 6),
+        ("TZ6", 6),
+        ("T6", 6),
+        ("DT6", 6),
+    ]
+    row = cursor.fetchone()
+    assert row[0] == datetime.datetime(2024, 1, 1, 10, 20, 30)
+    assert row[1] == datetime.datetime(2024, 1, 1, 10, 20, 30, 123000)
+    assert row[2] == datetime.datetime(2024, 1, 1, 10, 20, 30, 123456)
+    assert row[3] == datetime.datetime(2024, 1, 1, 10, 20, 30, 123456)
+    assert row[7] == datetime.time(10, 20, 30, 123456)
+
+
+def test_temporal_arrow_units_and_nanoseconds(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE temporal_arrow ("
+        "ts0 TIMESTAMP(0), ts3 TIMESTAMP(3), ts6 TIMESTAMP(6), ts9 TIMESTAMP(9), "
+        "t6 TIME(6))"
+    )
+    cursor.execute(
+        "INSERT INTO temporal_arrow VALUES ("
+        "'2024-01-01 10:20:30.123456789', '2024-01-01 10:20:30.123456789', "
+        "'2024-01-01 10:20:30.123456789', '2024-01-01 10:20:30.123456789', "
+        "'10:20:30.123456789')"
+    )
+    cursor.execute("SELECT * FROM temporal_arrow")
+    table = cursor.fetch_arrow_all()
+    assert table is not None
+    assert str(table.schema.field("TS0").type) == "timestamp[s]"
+    assert str(table.schema.field("TS3").type) == "timestamp[ms]"
+    assert str(table.schema.field("TS6").type) == "timestamp[us]"
+    assert str(table.schema.field("TS9").type) == "timestamp[ns]"
+    assert table.column("TS9")[0].value == 1_704_104_430_123_456_789
+    assert table.column("T6")[0].as_py() == datetime.time(10, 20, 30, 123456)
+
+
+def test_char_default_and_explicit_lengths(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE lengths ("
+        "c CHAR, c5 CHAR(5), v VARCHAR(20), b BINARY(16))"
+    )
+    cursor.execute("DESCRIBE TABLE lengths")
+    assert [r[1] for r in cursor.fetchall()] == [
+        "VARCHAR(1)",
+        "VARCHAR(5)",
+        "VARCHAR(20)",
+        "BINARY(16)",
+    ]
+    cursor.execute(
+        "SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_NAME = 'LENGTHS' ORDER BY ORDINAL_POSITION"
+    )
+    assert cursor.fetchall() == [
+        ("C", 1),
+        ("C5", 5),
+        ("V", 20),
+        ("B", 16),
+    ]
+
+
+def test_native_time_storage_update_delete(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE time_native (id INT, t TIME(6))")
+    cursor.execute(
+        "INSERT INTO time_native VALUES "
+        "(1, '10:20:30.123456'), (2, '11:22:33.654321')"
+    )
+    cursor.execute("UPDATE time_native SET t = '12:00:00.111111' WHERE id = 1")
+    cursor.execute("SELECT t FROM time_native WHERE id = 1")
+    assert cursor.fetchone() == (datetime.time(12, 0, 0, 111111),)
+    cursor.execute("DELETE FROM time_native WHERE t = '11:22:33.654321'")
+    cursor.execute("SELECT COUNT(*) FROM time_native")
+    assert cursor.fetchone() == (1,)
+
+
+def test_session_timezone_and_timestamp_type_mapping(connection):
+    from snowflake.connector.constants import PARAMETER_TIMEZONE
+
+    assert connection._session_parameters[PARAMETER_TIMEZONE] == "America/Los_Angeles"
+    cursor = connection.cursor()
+    cursor.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
+    cursor.execute("ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = 'TIMESTAMP_LTZ'")
+    cursor.execute("CREATE OR REPLACE TABLE mapped_ltz (a TIMESTAMP)")
+    cursor.execute("DESCRIBE TABLE mapped_ltz")
+    assert cursor.fetchall()[0][1] == "TIMESTAMP_LTZ(9)"
+
+    cursor.execute("ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = 'TIMESTAMP_TZ'")
+    cursor.execute("CREATE OR REPLACE TABLE mapped_tz (a TIMESTAMP)")
+    cursor.execute("DESCRIBE TABLE mapped_tz")
+    assert cursor.fetchall()[0][1] == "TIMESTAMP_TZ(9)"
+
+    cursor.execute("ALTER SESSION UNSET TIMESTAMP_TYPE_MAPPING")
+    cursor.execute("CREATE OR REPLACE TABLE mapped_ntz (a TIMESTAMP)")
+    cursor.execute("DESCRIBE TABLE mapped_ntz")
+    assert cursor.fetchall()[0][1] == "TIMESTAMP_NTZ(9)"
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = 'NOPE'")
+
+
+def test_type_max_lengths(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE TABLE max_varchar (v VARCHAR(134217728))")
+    cursor.execute("CREATE TABLE max_binary (b BINARY(67108864))")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("CREATE TABLE too_long_varchar (v VARCHAR(134217729))")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cursor.execute("CREATE TABLE too_long_binary (b BINARY(67108865))")
+
+
+def test_timestamp_tz_offset_display(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_show (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute(
+        "INSERT INTO tz_show VALUES (1, '2024-01-01 10:00:00.123456 +0100')"
+    )
+    cursor.execute("INSERT INTO tz_show VALUES (2, '2024-01-01 10:00:00.123456')")
+    cursor.execute("INSERT INTO tz_show VALUES (%s, %s)", (3, "2024-01-01 10:00:00 +0200"))
+
+    cursor.execute("SELECT * FROM tz_show ORDER BY id")
+    rows = cursor.fetchall()
+    assert rows[0][1].utcoffset() == datetime.timedelta(hours=1)
+    assert rows[0][1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0, 0, 123456)
+    assert rows[1][1].utcoffset() == datetime.timedelta(hours=-8)
+    assert rows[1][1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0, 0, 123456)
+    assert rows[2][1].utcoffset() == datetime.timedelta(hours=2)
+
+    cursor.execute("SELECT ts AS x FROM tz_show WHERE id = 1")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0, 0, 123456)
+
+
+def test_timestamp_tz_extract_and_casts(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_funcs (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO tz_funcs VALUES (1, '2024-01-01 00:30:00.123456 +0100')")
+    cursor.execute("INSERT INTO tz_funcs VALUES (2, '2024-01-01 23:30:00.654321 +0100')")
+    cursor.execute("INSERT INTO tz_funcs VALUES (3, '2024-01-01 00:30:00.123456 -0530')")
+
+    cursor.execute("SELECT id, EXTRACT(HOUR FROM ts) FROM tz_funcs ORDER BY id")
+    assert [r[1] for r in cursor.fetchall()] == [0, 23, 0]
+    cursor.execute("SELECT id, DATE_PART('hour', ts) FROM tz_funcs ORDER BY id")
+    assert [r[1] for r in cursor.fetchall()] == [0, 23, 0]
+    cursor.execute(
+        "SELECT id, TIMEZONE_HOUR(ts), TIMEZONE_MINUTE(ts) FROM tz_funcs ORDER BY id"
+    )
+    assert cursor.fetchall() == [(1, 1, 0), (2, 1, 0), (3, -5, -30)]
+    cursor.execute("SELECT id, CAST(ts AS TIMESTAMP_NTZ) FROM tz_funcs ORDER BY id")
+    assert cursor.fetchall() == [
+        (1, datetime.datetime(2024, 1, 1, 0, 30, 0, 123456)),
+        (2, datetime.datetime(2024, 1, 1, 23, 30, 0, 654321)),
+        (3, datetime.datetime(2024, 1, 1, 0, 30, 0, 123456)),
+    ]
+    cursor.execute("SELECT id, CAST(ts AS DATE) FROM tz_funcs ORDER BY id")
+    assert [r[1] for r in cursor.fetchall()] == [
+        datetime.date(2024, 1, 1),
+        datetime.date(2024, 1, 1),
+        datetime.date(2024, 1, 1),
+    ]
+
+
+def test_timestamp_tz_date_functions_and_formatting(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_dates (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO tz_dates VALUES (1, '2024-01-01 00:30:00.123456 +0100')")
+
+    cursor.execute("SELECT DATE_TRUNC('day', ts) AS d FROM tz_dates")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 1)
+
+    cursor.execute("SELECT DATEADD('day', 1, ts) AS d FROM tz_dates")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 0, 30, 0, 123456)
+
+    cursor.execute("SELECT ts + INTERVAL '1 day' AS d FROM tz_dates")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 0, 30, 0, 123456)
+
+    cursor.execute("SELECT DATEDIFF('hour', ts, ts) AS d FROM tz_dates")
+    assert cursor.fetchone()[0] == 0
+
+    cursor.execute("SELECT TO_CHAR(ts) AS d FROM tz_dates")
+    assert cursor.fetchone()[0] == "2024-01-01 00:30:00.123 +0100"
+    cursor.execute("SELECT CAST(ts AS VARCHAR) AS d FROM tz_dates")
+    assert cursor.fetchone()[0] == "2024-01-01 00:30:00.123 +0100"
+
+
+def test_timestamp_tz_update_offsets(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE tz_updates (id INT, ts TIMESTAMP_TZ(6))")
+    cursor.execute("INSERT INTO tz_updates VALUES (1, '2024-01-01 00:30:00 +0100')")
+    cursor.execute("INSERT INTO tz_updates VALUES (2, '2024-01-01 23:30:00 +0100')")
+
+    cursor.execute(
+        "UPDATE tz_updates SET ts = '2024-02-01 12:00:00.123456 +0200' WHERE id = 1"
+    )
+    cursor.execute("SELECT ts FROM tz_updates WHERE id = 1")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=2)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 2, 1, 12, 0, 0, 123456)
+
+    cursor.execute("UPDATE tz_updates SET ts = ts + INTERVAL '1 day' WHERE id = 2")
+    cursor.execute("SELECT ts FROM tz_updates WHERE id = 2")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=1)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 2, 23, 30)
+
+    cursor.execute(
+        "UPDATE tz_updates SET ts = '2024-03-01 01:00:00 -0500' "
+        "WHERE EXTRACT(HOUR FROM ts) = 23"
+    )
+    cursor.execute("SELECT ts FROM tz_updates WHERE id = 2")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=-5)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 3, 1, 1, 0)

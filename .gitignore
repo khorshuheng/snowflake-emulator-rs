@@ -1,0 +1,9 @@
+target/
+debug/
+**/*.rs.bk
+.sfemu-data/
+.codegraph/
+.env
+__pycache__/
+.pytest_cache/
+*.pyc

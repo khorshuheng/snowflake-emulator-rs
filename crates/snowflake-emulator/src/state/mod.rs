@@ -1,0 +1,48 @@
+use std::sync::Arc;
+
+use crate::catalog::CatalogStore;
+use crate::config::AppConfig;
+use crate::engine::Engine;
+use crate::error::EmulatorError;
+use crate::service::session::SessionManager;
+use crate::service::statement_store::StatementStore;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<AppConfig>,
+    pub catalog: Arc<CatalogStore>,
+    pub engine: Arc<Engine>,
+    pub sessions: Arc<SessionManager>,
+    pub statements: Arc<StatementStore>,
+}
+
+impl AppState {
+    pub async fn new(config: AppConfig) -> Result<Self, EmulatorError> {
+        let storage = config.storage.resolved_path()?;
+        let catalog = Arc::new(CatalogStore::open(storage).await?);
+        catalog.install_information_schema().await?;
+        let _ = catalog
+            .ensure_database(&config.snowflake.default_database)
+            .await?;
+        let _ = catalog
+            .ensure_schema(
+                &config.snowflake.default_database,
+                &config.snowflake.default_schema,
+            )
+            .await?;
+        let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
+        let sessions = Arc::new(SessionManager::new(
+            Arc::clone(&catalog),
+            config.snowflake.clone(),
+            config.sessions.max_sessions,
+        ));
+        let statements = Arc::new(StatementStore::new(config.statements.max_cached_statements));
+        Ok(Self {
+            config: Arc::new(config),
+            catalog,
+            engine,
+            sessions,
+            statements,
+        })
+    }
+}

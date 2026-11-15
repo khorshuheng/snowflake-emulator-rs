@@ -1,0 +1,609 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray,
+    StringViewArray, StructArray, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt64Array,
+};
+use datafusion::arrow::compute::{cast, concat_batches};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use datafusion::arrow::ipc::writer::StreamWriter;
+use serde_json::{Value, json};
+
+use crate::error::EmulatorError;
+use crate::model::result::QueryResult;
+use crate::model::types::ResultColumn;
+
+pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
+    if result.batches.is_empty() {
+        return Ok(String::new());
+    }
+    let source_schema = result.batches[0].schema();
+    let batch = if result.batches.len() == 1 {
+        result.batches[0].clone()
+    } else {
+        concat_batches(&source_schema, &result.batches)?
+    };
+    if batch.num_rows() == 0 {
+        return Ok(String::new());
+    }
+
+    let mut fields = Vec::with_capacity(result.columns.len());
+    let mut arrays = Vec::with_capacity(result.columns.len());
+    for (index, column) in result.columns.iter().enumerate() {
+        let source = batch.column(index).clone();
+        let shape = arrow_shape(column, source, result.tz_offsets.get(&index))?;
+        fields.push(
+            Field::new(&column.name, shape.data_type().clone(), true).with_metadata(HashMap::from(
+                [
+                    ("logicalType".to_string(), column.wire_type.to_uppercase()),
+                    (
+                        "precision".to_string(),
+                        column.precision.unwrap_or(38).to_string(),
+                    ),
+                    ("scale".to_string(), column.scale.to_string()),
+                    (
+                        "charLength".to_string(),
+                        column.length.unwrap_or(0).to_string(),
+                    ),
+                ],
+            )),
+        );
+        arrays.push(shape);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    let batch = datafusion::arrow::array::RecordBatch::try_new(schema.clone(), arrays)?;
+    let mut buffer = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut buffer, &schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
+}
+
+fn arrow_shape(
+    column: &ResultColumn,
+    array: ArrayRef,
+    offset: Option<&ArrayRef>,
+) -> Result<ArrayRef, EmulatorError> {
+    match column.wire_type.as_str() {
+        "timestamp_ntz" | "timestamp_ltz" | "timestamp_tz" => {
+            timestamp_to_arrow(column, array, offset)
+        }
+        "time" => time_to_int64(column, array),
+        "fixed" => cast_to_int64_if_unsigned(array),
+        "binary" => cast_to_binary(array),
+        "text" | "variant" | "object" | "array" => cast_to_utf8(array),
+        _ => Ok(array),
+    }
+}
+
+fn cast_to_utf8(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    match array.data_type() {
+        DataType::Utf8 => Ok(array),
+        _ => Ok(cast(&array, &DataType::Utf8)?),
+    }
+}
+
+fn cast_to_binary(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    match array.data_type() {
+        DataType::Binary => Ok(array),
+        _ => Ok(cast(&array, &DataType::Binary)?),
+    }
+}
+
+fn cast_to_int64_if_unsigned(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    match array.data_type() {
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            Ok(cast(&array, &DataType::Int64)?)
+        }
+        _ => Ok(array),
+    }
+}
+
+fn timestamp_to_arrow(
+    column: &ResultColumn,
+    array: ArrayRef,
+    offset: Option<&ArrayRef>,
+) -> Result<ArrayRef, EmulatorError> {
+    let timezone = if column.wire_type == "timestamp_ntz" {
+        None
+    } else {
+        Some("UTC".into())
+    };
+    let unit = crate::model::types::output_time_unit(column.scale);
+    let target = DataType::Timestamp(unit, timezone.clone());
+    if matches!(column.wire_type.as_str(), "timestamp_ntz" | "timestamp_ltz") && column.scale <= 6 {
+        return timestamp_to_int64(column, array);
+    }
+    let values = if array.data_type() == &target {
+        array
+    } else {
+        cast(&array, &target)?
+    };
+    let length = values.len();
+    let (epochs, fractions, nulls) = match unit {
+        TimeUnit::Second => {
+            let values: &TimestampSecondArray = values
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .ok_or_else(|| {
+                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
+                })?;
+            (
+                values.values().to_vec(),
+                vec![0; values.len()],
+                values.nulls().cloned(),
+            )
+        }
+        TimeUnit::Millisecond => {
+            let values: &TimestampMillisecondArray = values
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .ok_or_else(|| {
+                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
+                })?;
+            let mut epochs = Vec::with_capacity(length);
+            let mut fractions = Vec::with_capacity(length);
+            for value in values.values() {
+                epochs.push(value.div_euclid(1_000));
+                fractions.push((value.rem_euclid(1_000) * 1_000_000) as i32);
+            }
+            (epochs, fractions, values.nulls().cloned())
+        }
+        TimeUnit::Microsecond => {
+            let values: &TimestampMicrosecondArray = values
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or_else(|| {
+                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
+                })?;
+            let mut epochs = Vec::with_capacity(length);
+            let mut fractions = Vec::with_capacity(length);
+            for value in values.values() {
+                epochs.push(value.div_euclid(1_000_000));
+                fractions.push((value.rem_euclid(1_000_000) * 1_000) as i32);
+            }
+            (epochs, fractions, values.nulls().cloned())
+        }
+        TimeUnit::Nanosecond => {
+            let values: &TimestampNanosecondArray = values
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or_else(|| {
+                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
+                })?;
+            let mut epochs = Vec::with_capacity(length);
+            let mut fractions = Vec::with_capacity(length);
+            for value in values.values() {
+                epochs.push(value.div_euclid(1_000_000_000));
+                fractions.push(value.rem_euclid(1_000_000_000) as i32);
+            }
+            (epochs, fractions, values.nulls().cloned())
+        }
+    };
+    let epochs = Int64Array::from(epochs);
+    let fractions = Int32Array::from(fractions);
+
+    if column.wire_type == "timestamp_tz" {
+        let timezone = match offset {
+            Some(offset) if offset.len() == length => {
+                let offset = cast(offset, &DataType::Int32)?;
+                let offset = offset
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        EmulatorError::Unsupported(
+                            "timestamp_tz offset is not an Int32 array".to_string(),
+                        )
+                    })?;
+                Arc::new(Int32Array::from(
+                    offset
+                        .iter()
+                        .map(|value| value.map(|value| value + 1440))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            }
+            _ => Arc::new(Int32Array::from(vec![1440; length])) as ArrayRef,
+        };
+        let fields = Fields::from(vec![
+            Field::new("epoch", DataType::Int64, false),
+            Field::new("fraction", DataType::Int32, false),
+            Field::new("timezone", DataType::Int32, false),
+        ]);
+        Ok(Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(epochs), Arc::new(fractions), timezone],
+            nulls,
+        )))
+    } else {
+        let fields = Fields::from(vec![
+            Field::new("epoch", DataType::Int64, false),
+            Field::new("fraction", DataType::Int32, false),
+        ]);
+        Ok(Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(epochs), Arc::new(fractions)],
+            nulls,
+        )))
+    }
+}
+
+fn timestamp_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    let timezone = if column.wire_type == "timestamp_ntz" {
+        None
+    } else {
+        Some("UTC".into())
+    };
+    let target = DataType::Timestamp(TimeUnit::Nanosecond, timezone);
+    let values = if array.data_type() == &target {
+        array
+    } else {
+        cast(&array, &target)?
+    };
+    let values: &TimestampNanosecondArray = values
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .ok_or_else(|| {
+            EmulatorError::Unsupported("timestamp value could not be converted".to_string())
+        })?;
+    let units = 10_i128.pow(column.scale as u32);
+    let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+    for index in 0..values.len() {
+        if values.is_null(index) {
+            output.push(None);
+        } else {
+            let nanos = values.value(index) as i128;
+            output.push(Some((nanos * units / 1_000_000_000) as i64));
+        }
+    }
+    Ok(Arc::new(Int64Array::from(output)))
+}
+
+fn time_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    let units = 10_i128.pow(column.scale as u32);
+    let convert = |nanos: i64| -> i64 { (nanos as i128 * units / 1_000_000_000) as i64 };
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            if values.is_null(index) {
+                output.push(None);
+            } else {
+                output.push(parse_time_nanos(values.value(index)).map(convert));
+            }
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<StringViewArray>() {
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            if values.is_null(index) {
+                output.push(None);
+            } else {
+                output.push(parse_time_nanos(values.value(index)).map(convert));
+            }
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Time64MicrosecondArray>() {
+        return Ok(Arc::new(Int64Array::from(
+            values
+                .values()
+                .iter()
+                .map(|value| convert(value * 1_000))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Time64NanosecondArray>() {
+        return Ok(Arc::new(Int64Array::from(
+            values
+                .values()
+                .iter()
+                .map(|value| convert(*value))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return Ok(Arc::new(Int64Array::from(
+            values
+                .values()
+                .iter()
+                .map(|value| convert(*value))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    Ok(cast(&array, &DataType::Int64)?)
+}
+
+fn parse_time_nanos(value: &str) -> Option<i64> {
+    let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let parts = time.split(':').collect::<Vec<_>>();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hours = parts[0].parse::<i64>().ok()?;
+    let minutes = parts[1].parse::<i64>().ok()?;
+    let seconds = parts[2].parse::<i64>().ok()?;
+    let mut text = fraction.to_string();
+    while text.len() < 9 {
+        text.push('0');
+    }
+    let nanos = text[..9].parse::<i64>().ok()?;
+    Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
+}
+
+pub fn wire_rowset(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    let mut rows = Vec::with_capacity(result.num_rows());
+    for batch in &result.batches {
+        for row in 0..batch.num_rows() {
+            let mut values = Vec::with_capacity(result.columns.len());
+            for (index, column) in result.columns.iter().enumerate() {
+                values.push(wire_cell(batch.column(index), row, column));
+            }
+            rows.push(values);
+        }
+    }
+    Ok(rows)
+}
+
+fn wire_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    match column.wire_type.as_str() {
+        "fixed" => json!(fixed_text(array, row, column.scale)),
+        "real" => json!(real_text(array, row)),
+        "boolean" => {
+            json!(if boolean_value(array, row) { "1" } else { "0" })
+        }
+        "date" => json!(date_days(array, row).to_string()),
+        "time" => json!(time_seconds(array, row)),
+        "timestamp_ntz" => json!(timestamp_wire(array, row, false)),
+        "timestamp_tz" | "timestamp_ltz" => json!(timestamp_wire(array, row, true)),
+        "binary" => json!(binary_hex(array, row)),
+        _ => json!(string_value(array, row)),
+    }
+}
+
+fn fixed_text(array: &ArrayRef, row: usize, scale: u8) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>() {
+        let value = values.value(row);
+        return if scale == 0 {
+            value.to_string()
+        } else {
+            format_decimal(value, scale)
+        };
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<UInt64Array>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int16Array>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int8Array>() {
+        return values.value(row).to_string();
+    }
+    string_value(array, row)
+}
+
+fn format_decimal(value: i128, scale: u8) -> String {
+    let negative = value < 0;
+    let absolute = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let mut digits = absolute;
+    if digits.len() <= scale {
+        digits = format!("{}{}", "0".repeat(scale - digits.len() + 1), digits);
+    }
+    let split = digits.len() - scale;
+    let formatted = format!("{}.{}", &digits[..split], &digits[split..]);
+    if negative {
+        format!("-{formatted}")
+    } else {
+        formatted
+    }
+}
+
+fn real_text(array: &ArrayRef, row: usize) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
+        return format!("{}", values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
+        return format!("{}", values.value(row));
+    }
+    string_value(array, row)
+}
+
+fn boolean_value(array: &ArrayRef, row: usize) -> bool {
+    array
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .map(|values| values.value(row))
+        .unwrap_or(false)
+}
+
+fn date_days(array: &ArrayRef, row: usize) -> i64 {
+    if let Some(values) = array.as_any().downcast_ref::<Date32Array>() {
+        return values.value(row) as i64;
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return values.value(row);
+    }
+    string_value(array, row).parse::<i64>().unwrap_or(0)
+}
+
+fn time_seconds(array: &ArrayRef, row: usize) -> String {
+    if let Some(text) = string_opt(array, row) {
+        if let Some((time, _)) = text.split_once('.') {
+            let parts = time.split(':').collect::<Vec<_>>();
+            if parts.len() == 3 {
+                let seconds = parts[0].parse::<i64>().unwrap_or(0) * 3600
+                    + parts[1].parse::<i64>().unwrap_or(0) * 60
+                    + parts[2].parse::<i64>().unwrap_or(0);
+                return seconds.to_string();
+            }
+        }
+        return text.to_string();
+    }
+    format!("{}", date_days(array, row))
+}
+
+fn timestamp_wire(array: &ArrayRef, row: usize, with_timezone: bool) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+        return format_timestamp_micros(values.value(row), with_timezone);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        return format_timestamp_micros(values.value(row) / 1_000, with_timezone);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        return format_timestamp_micros(values.value(row) * 1_000, with_timezone);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<TimestampSecondArray>() {
+        return format_timestamp_micros(values.value(row) * 1_000_000, with_timezone);
+    }
+    string_value(array, row)
+}
+
+fn format_timestamp_micros(micros: i64, with_timezone: bool) -> String {
+    let seconds = micros.div_euclid(1_000_000);
+    let fraction = micros.rem_euclid(1_000_000);
+    if with_timezone {
+        format!("{seconds}.{fraction:06} 1440")
+    } else {
+        format!("{seconds}.{fraction:06}")
+    }
+}
+
+fn string_opt(array: &ArrayRef, row: usize) -> Option<&str> {
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        return Some(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<StringViewArray>() {
+        return Some(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(values.value(row));
+    }
+    None
+}
+
+fn binary_hex(array: &ArrayRef, row: usize) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
+        return hex::encode_upper(values.value(row));
+    }
+    string_value(array, row)
+}
+
+fn string_value(array: &ArrayRef, row: usize) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<StringViewArray>() {
+        return values.value(row).to_string();
+    }
+    if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return values.value(row).to_string();
+    }
+    format!("{array:?}")
+}
+
+pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    let mut rows = Vec::with_capacity(result.num_rows());
+    for batch in &result.batches {
+        for row in 0..batch.num_rows() {
+            let mut values = Vec::with_capacity(result.columns.len());
+            for (index, column) in result.columns.iter().enumerate() {
+                values.push(sql_api_cell(batch.column(index), row, column));
+            }
+            rows.push(values);
+        }
+    }
+    Ok(rows)
+}
+
+fn sql_api_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    match column.wire_type.as_str() {
+        "fixed" => {
+            if column.scale == 0 {
+                if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+                    return json!(values.value(row));
+                }
+                if let Some(values) = array.as_any().downcast_ref::<UInt64Array>() {
+                    return json!(values.value(row));
+                }
+                if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
+                    return json!(values.value(row));
+                }
+            }
+            json!(fixed_text(array, row, column.scale))
+        }
+        "real" => json!(real_text(array, row).parse::<f64>().unwrap_or(0.0)),
+        "boolean" => json!(boolean_value(array, row)),
+        "date" => json!(date_iso(array, row)),
+        "time" => json!(time_iso(array, row)),
+        "timestamp_ntz" | "timestamp_tz" | "timestamp_ltz" => {
+            json!(timestamp_iso(array, row))
+        }
+        "binary" => json!(binary_hex(array, row)),
+        "variant" | "object" | "array" => {
+            let text = string_value(array, row);
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        }
+        _ => json!(string_value(array, row)),
+    }
+}
+
+fn date_iso(array: &ArrayRef, row: usize) -> String {
+    let days = date_days(array, row);
+    let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
+        .map(|value| value.date_naive())
+        .unwrap_or_default();
+    date.format("%Y-%m-%d").to_string()
+}
+
+fn time_iso(array: &ArrayRef, row: usize) -> String {
+    if let Some(text) = string_opt(array, row) {
+        return text.to_string();
+    }
+    let seconds = time_seconds(array, row).parse::<i64>().unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    )
+}
+
+fn timestamp_iso(array: &ArrayRef, row: usize) -> String {
+    let micros = if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+        values.value(row)
+    } else if let Some(values) = array.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        values.value(row) / 1_000
+    } else if let Some(values) = array.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        values.value(row) * 1_000
+    } else if let Some(values) = array.as_any().downcast_ref::<TimestampSecondArray>() {
+        values.value(row) * 1_000_000
+    } else {
+        return string_value(array, row);
+    };
+    let seconds = micros.div_euclid(1_000_000);
+    let fraction = micros.rem_euclid(1_000_000);
+    let datetime = chrono::DateTime::from_timestamp(seconds, (fraction * 1_000) as u32)
+        .unwrap_or_default()
+        .naive_utc();
+    datetime.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}

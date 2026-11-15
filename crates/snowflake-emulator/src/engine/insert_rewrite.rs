@@ -1,0 +1,419 @@
+use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono_tz::Tz;
+use datafusion::sql::sqlparser::ast::{
+    Assignment, AssignmentTarget, Expr, Ident, Insert, ObjectName, Parens, SetExpr, TableObject,
+    Update, Value,
+};
+use serde_json::Value as JsonValue;
+
+use crate::catalog::SnowflakeTable;
+use crate::engine::bindings::{BindEntry, DecodedBindings, decode_bindings};
+use crate::engine::session::Session;
+use crate::engine::{Engine, resolve_table_name};
+use crate::error::EmulatorError;
+use crate::model::types::{DeclaredColumn, HIDDEN_OFFSET_PREFIX, SnowflakeType};
+
+pub async fn rewrite_insert_tz(
+    engine: &Engine,
+    session: &Session,
+    insert: &mut Insert,
+    bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let TableObject::TableName(table_name) = &insert.table else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(table_name, session)?;
+    let Some(provider) = engine
+        .catalog
+        .lookup_table_provider(&database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let declared = provider_table.columns();
+    let had_columns = !insert.columns.is_empty();
+    let target_names = if insert.columns.is_empty() {
+        declared
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(object_name_last)
+            .collect::<Vec<_>>()
+    };
+    let targets = target_names
+        .iter()
+        .map(|name| {
+            declared
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .cloned()
+                .ok_or_else(|| {
+                    EmulatorError::ObjectNotFound(format!("column '{name}' does not exist"))
+                })
+        })
+        .collect::<Result<Vec<DeclaredColumn>, EmulatorError>>()?;
+    let tz_targets = targets
+        .iter()
+        .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
+        .collect::<Vec<_>>();
+    if tz_targets.is_empty() {
+        return Ok(false);
+    }
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    let SetExpr::Values(values) = source.body.as_mut() else {
+        return Err(EmulatorError::Unsupported(
+            "INSERT ... SELECT into a TIMESTAMP_TZ column is not supported yet".to_string(),
+        ));
+    };
+    let decoded = decode_bindings(bindings)?;
+    let mut cursor = BindCursor::new(decoded);
+    let mut new_rows = Vec::with_capacity(values.rows.len());
+    for row in &values.rows {
+        if row.content.len() != targets.len() {
+            return Err(EmulatorError::Sql(format!(
+                "INSERT has {} values but {} target columns",
+                row.content.len(),
+                targets.len()
+            )));
+        }
+        let mut new_values = Vec::with_capacity(targets.len() + tz_targets.len());
+        let mut offsets = Vec::with_capacity(tz_targets.len());
+        for (value, target) in row.content.iter().zip(targets.iter()) {
+            if matches!(target.snowflake_type, SnowflakeType::TimestampTz { .. }) {
+                let (instant, offset) = tz_parts(value, &mut cursor, session)?;
+                new_values.push(instant);
+                offsets.push(offset);
+            } else {
+                new_values.push(inline_value(value, &mut cursor)?);
+            }
+        }
+        new_values.extend(offsets);
+        new_rows.push(Parens {
+            opening_token: row.opening_token.clone(),
+            content: new_values,
+            closing_token: row.closing_token.clone(),
+        });
+    }
+    if had_columns {
+        insert.columns = target_names
+            .iter()
+            .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+            .chain(tz_targets.iter().map(|column| {
+                ObjectName::from(vec![Ident::new(format!(
+                    "{HIDDEN_OFFSET_PREFIX}{}",
+                    column.name
+                ))])
+            }))
+            .collect();
+    }
+    values.rows = new_rows;
+    Ok(true)
+}
+
+pub async fn rewrite_update_tz(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+    bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .catalog
+        .lookup_table_provider(&database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let tz_columns = provider_table
+        .columns()
+        .iter()
+        .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    if tz_columns.is_empty() {
+        return Ok(false);
+    }
+    let decoded = decode_bindings(bindings)?;
+    let has_bindings = !matches!(decoded, DecodedBindings::None);
+    let mut cursor = BindCursor::new(decoded);
+    let mut additions = Vec::new();
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = object_name_last(target);
+        if tz_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&target))
+        {
+            let hidden = format!("{HIDDEN_OFFSET_PREFIX}{}", target.to_lowercase());
+            let (instant, offset) = if is_offset_bearing(&assignment.value) {
+                tz_parts(&assignment.value, &mut cursor, session)?
+            } else {
+                let instant = inline_value(&assignment.value, &mut cursor)?;
+                (instant, Expr::Identifier(Ident::new(hidden.clone())))
+            };
+            assignment.value = instant;
+            additions.push(Assignment {
+                target: AssignmentTarget::ColumnName(ObjectName::from(vec![Ident::new(hidden)])),
+                value: offset,
+            });
+        } else {
+            assignment.value = inline_value(&assignment.value, &mut cursor)?;
+        }
+    }
+    update.assignments.extend(additions);
+    Ok(has_bindings)
+}
+
+fn is_offset_bearing(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => matches!(
+            value.value,
+            Value::Placeholder(_) | Value::SingleQuotedString(_)
+        ),
+        Expr::TypedString(_) => true,
+        Expr::Cast { data_type, .. } => matches!(
+            data_type,
+            datafusion::sql::sqlparser::ast::DataType::Custom(name, _)
+                if name.to_string().eq_ignore_ascii_case("TIMESTAMP_TZ")
+        ),
+        _ => false,
+    }
+}
+
+fn object_name_last(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
+        .next_back()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+struct BindCursor {
+    bindings: DecodedBindings,
+    index: usize,
+}
+
+impl BindCursor {
+    fn new(bindings: DecodedBindings) -> Self {
+        Self { bindings, index: 0 }
+    }
+
+    fn next(&mut self, name: Option<&str>) -> Option<&BindEntry> {
+        match &self.bindings {
+            DecodedBindings::None | DecodedBindings::Batch(_) => None,
+            DecodedBindings::Positional(entries) => {
+                let entry = entries.get(self.index);
+                if entry.is_some() {
+                    self.index += 1;
+                }
+                entry
+            }
+            DecodedBindings::Named(entries) => {
+                if let Some(name) = name
+                    && !name.is_empty()
+                    && !name.chars().all(|character| character.is_ascii_digit())
+                {
+                    return entries
+                        .iter()
+                        .find(|(candidate, _)| candidate == name)
+                        .map(|(_, entry)| entry);
+                }
+                let entry = entries.get(self.index).map(|(_, entry)| entry);
+                if entry.is_some() {
+                    self.index += 1;
+                }
+                entry
+            }
+        }
+    }
+}
+
+fn inline_value(expr: &Expr, cursor: &mut BindCursor) -> Result<Expr, EmulatorError> {
+    if let Expr::Value(value) = expr
+        && let Value::Placeholder(name) = &value.value
+    {
+        let entry = cursor.next(Some(name)).ok_or_else(|| {
+            EmulatorError::Sql(format!("missing binding for placeholder '{name}'"))
+        })?;
+        return Ok(bind_entry_expr(entry));
+    }
+    Ok(expr.clone())
+}
+
+fn bind_entry_expr(entry: &BindEntry) -> Expr {
+    let text = entry
+        .value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| entry.value.to_string());
+    match entry.type_name.as_str() {
+        "FIXED" | "REAL" => Expr::Value(Value::Number(text, false).into()),
+        "BOOLEAN" => Expr::Value(
+            Value::Boolean(
+                entry
+                    .value
+                    .as_bool()
+                    .unwrap_or_else(|| text.eq_ignore_ascii_case("true") || text == "1"),
+            )
+            .into(),
+        ),
+        _ => Expr::Value(Value::SingleQuotedString(text).into()),
+    }
+}
+
+fn tz_parts(
+    expr: &Expr,
+    cursor: &mut BindCursor,
+    session: &Session,
+) -> Result<(Expr, Expr), EmulatorError> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Placeholder(name) => {
+                let entry = cursor.next(Some(name)).ok_or_else(|| {
+                    EmulatorError::Sql(format!("missing binding for placeholder '{name}'"))
+                })?;
+                tz_parts_from_bind(entry, session)
+            }
+            Value::SingleQuotedString(text) => tz_parts_from_string(text, session),
+            _ => Ok((
+                expr.clone(),
+                offset_literal(current_session_offset(session)),
+            )),
+        },
+        Expr::TypedString(typed) => match &typed.value.value {
+            Value::SingleQuotedString(value) => tz_parts_from_string(value, session),
+            other => tz_parts_from_string(&other.to_string(), session),
+        },
+        Expr::Cast { expr, .. } => tz_parts(expr, cursor, session),
+        _ => Ok((
+            expr.clone(),
+            offset_literal(current_session_offset(session)),
+        )),
+    }
+}
+
+fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Expr), EmulatorError> {
+    let text = entry
+        .value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| entry.value.to_string());
+    match entry.type_name.as_str() {
+        "TIMESTAMP_TZ" => {
+            let (nanos, encoded) = text.split_once(' ').ok_or_else(|| {
+                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
+            })?;
+            let nanos = nanos.parse::<i64>().map_err(|_| {
+                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
+            })?;
+            let encoded = encoded.parse::<i64>().map_err(|_| {
+                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
+            })?;
+            Ok((
+                instant_literal(nanos),
+                offset_literal((encoded - 1440) as i32),
+            ))
+        }
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
+            let nanos = text
+                .parse::<i64>()
+                .map_err(|_| EmulatorError::Sql(format!("invalid timestamp binding '{text}'")))?;
+            Ok((
+                instant_literal(nanos),
+                offset_literal(offset_at_instant(nanos, session)),
+            ))
+        }
+        "TEXT" => tz_parts_from_string(&text, session),
+        _ => tz_parts_from_string(&text, session),
+    }
+}
+
+fn tz_parts_from_string(value: &str, session: &Session) -> Result<(Expr, Expr), EmulatorError> {
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %z",
+    ] {
+        if let Ok(datetime) = DateTime::parse_from_str(value, format) {
+            let nanos = datetime.timestamp_nanos_opt().ok_or_else(|| {
+                EmulatorError::Sql(format!("timestamp '{value}' is out of range"))
+            })?;
+            let offset = datetime.offset().local_minus_utc() / 60;
+            return Ok((instant_literal(nanos), offset_literal(offset)));
+        }
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
+            let zone = session_timezone(session);
+            let local = zone.from_local_datetime(&naive).single().ok_or_else(|| {
+                EmulatorError::Sql(format!("timestamp '{value}' is ambiguous in {zone}"))
+            })?;
+            let nanos = local.timestamp_nanos_opt().ok_or_else(|| {
+                EmulatorError::Sql(format!("timestamp '{value}' is out of range"))
+            })?;
+            let offset = local.offset().fix().local_minus_utc() / 60;
+            return Ok((instant_literal(nanos), offset_literal(offset)));
+        }
+    }
+    Err(EmulatorError::Sql(format!(
+        "cannot parse TIMESTAMP_TZ value '{value}'"
+    )))
+}
+
+fn session_timezone(session: &Session) -> Tz {
+    session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC)
+}
+
+fn current_session_offset(session: &Session) -> i32 {
+    let zone = session_timezone(session);
+    Utc::now()
+        .with_timezone(&zone)
+        .offset()
+        .fix()
+        .local_minus_utc()
+        / 60
+}
+
+fn offset_at_instant(nanos: i64, session: &Session) -> i32 {
+    let zone = session_timezone(session);
+    Utc.timestamp_nanos(nanos)
+        .with_timezone(&zone)
+        .offset()
+        .fix()
+        .local_minus_utc()
+        / 60
+}
+
+fn instant_literal(nanos: i64) -> Expr {
+    let value = DateTime::from_timestamp_nanos(nanos)
+        .format("%Y-%m-%d %H:%M:%S%.9f")
+        .to_string();
+    Expr::Value(Value::SingleQuotedString(value).into())
+}
+
+fn offset_literal(minutes: i32) -> Expr {
+    Expr::Value(Value::Number(minutes.to_string(), false).into())
+}

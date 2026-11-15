@@ -1,0 +1,513 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{RecordBatch, UInt64Array};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Result as DfResult, ScalarValue};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::{BinaryExpr, Cast, Expr, Operator, TableType};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{CastExpr, Column as PhysicalColumn};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+};
+use deltalake::DeltaTable;
+use futures::future::BoxFuture;
+use url::Url;
+
+use crate::error::EmulatorError;
+use crate::model::types::{DeclaredColumn, SnowflakeType};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappingKind {
+    Plain,
+    Time,
+    TimestampTz { offset_index: usize },
+}
+
+#[derive(Debug, Clone)]
+struct ColumnMapping {
+    storage_index: usize,
+    user_name: String,
+    storage_name: String,
+    user_type: DataType,
+    storage_type: DataType,
+    kind: MappingKind,
+}
+
+#[derive(Debug, Clone)]
+struct HiddenField {
+    name: String,
+    storage_name: String,
+    storage_index: usize,
+}
+
+#[derive(Debug)]
+pub struct SnowflakeTable {
+    path: PathBuf,
+    columns: Vec<DeclaredColumn>,
+    planner_schema: SchemaRef,
+    mappings: Vec<ColumnMapping>,
+    hidden_fields: Vec<HiddenField>,
+    visible_count: usize,
+}
+
+impl SnowflakeTable {
+    pub async fn new(path: PathBuf, columns: Vec<DeclaredColumn>) -> Result<Self, EmulatorError> {
+        let storage_schema = match load_delta_schema(&path).await {
+            Some(schema) => schema,
+            None => Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .flat_map(DeclaredColumn::storage_fields)
+                    .collect::<Vec<_>>(),
+            )),
+        };
+        let mut mappings = Vec::with_capacity(columns.len());
+        let mut hidden_fields = Vec::new();
+        for column in columns.iter() {
+            let storage_index = storage_schema
+                .fields()
+                .iter()
+                .position(|field| field.name() == &column.name)
+                .ok_or_else(|| {
+                    EmulatorError::Sql(format!(
+                        "column '{}' is missing from the Delta storage schema",
+                        column.name
+                    ))
+                })?;
+            let storage_field = storage_schema.field(storage_index);
+            let storage_type = storage_field.data_type().clone();
+            let declared_type = column.snowflake_type.arrow_type();
+            let (user_type, kind) = match &column.snowflake_type {
+                SnowflakeType::Time { .. } => {
+                    if storage_type == DataType::Int64 {
+                        (DataType::Time64(TimeUnit::Nanosecond), MappingKind::Time)
+                    } else {
+                        (storage_type.clone(), MappingKind::Plain)
+                    }
+                }
+                SnowflakeType::TimestampTz { .. } => {
+                    let offset_name = column.hidden_offset_name();
+                    if let Some(offset_index) = storage_schema
+                        .fields()
+                        .iter()
+                        .position(|field| field.name() == &offset_name)
+                    {
+                        let offset_field = storage_schema.field(offset_index);
+                        hidden_fields.push(HiddenField {
+                            name: offset_name,
+                            storage_name: offset_field.name().clone(),
+                            storage_index: offset_index,
+                        });
+                        (declared_type, MappingKind::TimestampTz { offset_index })
+                    } else {
+                        (declared_type, MappingKind::Plain)
+                    }
+                }
+                _ => (declared_type, MappingKind::Plain),
+            };
+            mappings.push(ColumnMapping {
+                storage_index,
+                user_name: column.name.clone(),
+                storage_name: storage_field.name().clone(),
+                user_type,
+                storage_type,
+                kind,
+            });
+        }
+        let visible_count = mappings.len();
+        let mut planner_fields = mappings
+            .iter()
+            .map(|mapping| Field::new(&mapping.user_name, mapping.user_type.clone(), true))
+            .collect::<Vec<_>>();
+        planner_fields.extend(
+            hidden_fields
+                .iter()
+                .map(|hidden| Field::new(&hidden.name, DataType::Int32, true)),
+        );
+        let planner_schema = Arc::new(Schema::new(planner_fields));
+        Ok(Self {
+            path,
+            columns,
+            planner_schema,
+            mappings,
+            hidden_fields,
+            visible_count,
+        })
+    }
+
+    pub fn columns(&self) -> &[DeclaredColumn] {
+        &self.columns
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.visible_count
+    }
+
+    pub fn hidden_field_names(&self) -> Vec<String> {
+        self.hidden_fields
+            .iter()
+            .map(|hidden| hidden.name.clone())
+            .collect()
+    }
+
+    pub async fn load_delta_table(&self) -> Result<DeltaTable, EmulatorError> {
+        Ok(self.load_delta().await?)
+    }
+
+    async fn load_delta(&self) -> DfResult<DeltaTable> {
+        let url = Url::from_file_path(&self.path).map_err(|_| {
+            DataFusionError::Plan(format!("cannot convert {:?} to a file URL", self.path))
+        })?;
+        DeltaTable::try_from_url(url)
+            .await
+            .map_err(DataFusionError::from)
+    }
+
+    fn time_columns(&self) -> HashSet<String> {
+        self.mappings
+            .iter()
+            .filter(|mapping| mapping.kind == MappingKind::Time)
+            .map(|mapping| mapping.user_name.clone())
+            .collect()
+    }
+
+    fn to_storage_expr(&self, expr: Expr, time_columns: &HashSet<String>) -> DfResult<Expr> {
+        let transformed = expr.transform(|expr| match expr {
+            Expr::Column(column) if time_columns.contains(&column.name) => Ok(Transformed::yes(
+                Expr::Cast(Cast::new(Box::new(Expr::Column(column)), DataType::Int64)),
+            )),
+            Expr::Literal(value, metadata) => {
+                if let Some(nanos) = time_literal_to_nanos(&value) {
+                    Ok(Transformed::yes(Expr::Literal(
+                        ScalarValue::Int64(Some(nanos)),
+                        metadata,
+                    )))
+                } else {
+                    Ok(Transformed::no(Expr::Literal(value, metadata)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })?;
+        Ok(transformed.data)
+    }
+
+    fn planner_projection(&self, projection: Option<&Vec<usize>>) -> Vec<usize> {
+        projection
+            .cloned()
+            .unwrap_or_else(|| (0..self.planner_schema.fields().len()).collect())
+    }
+}
+
+fn time_literal_to_nanos(value: &ScalarValue) -> Option<i64> {
+    match value {
+        ScalarValue::Time64Nanosecond(Some(value)) => Some(*value),
+        ScalarValue::Time64Microsecond(Some(value)) => Some(value.saturating_mul(1_000)),
+        ScalarValue::Time32Second(Some(value)) => {
+            Some((*value as i64).saturating_mul(1_000_000_000))
+        }
+        ScalarValue::Time32Millisecond(Some(value)) => {
+            Some((*value as i64).saturating_mul(1_000_000))
+        }
+        _ => None,
+    }
+}
+
+async fn load_delta_schema(path: &std::path::Path) -> Option<SchemaRef> {
+    let url = Url::from_file_path(path).ok()?;
+    let table = DeltaTable::try_from_url(url).await.ok()?;
+    let provider = table.table_provider().build().await.ok()?;
+    Some(provider.schema())
+}
+
+#[async_trait]
+impl TableProvider for SnowflakeTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.planner_schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let table = self.load_delta().await?;
+        table.update_datafusion_session(state)?;
+        let provider = table.table_provider().build().await?;
+        let planner_indices = self.planner_projection(projection);
+        let mut storage_projection = Vec::with_capacity(planner_indices.len());
+        for index in &planner_indices {
+            if *index < self.visible_count {
+                storage_projection.push(self.mappings[*index].storage_index);
+            } else {
+                let hidden = &self.hidden_fields[*index - self.visible_count];
+                storage_projection.push(hidden.storage_index);
+            }
+        }
+        let scan = provider
+            .scan(state, Some(&storage_projection), &[], limit)
+            .await?;
+        let expressions = planner_indices
+            .iter()
+            .enumerate()
+            .map(|(scan_index, planner_index)| {
+                if *planner_index < self.visible_count {
+                    let mapping = &self.mappings[*planner_index];
+                    let column: Arc<dyn PhysicalExpr> =
+                        Arc::new(PhysicalColumn::new(&mapping.storage_name, scan_index));
+                    let expression: Arc<dyn PhysicalExpr> = match mapping.kind {
+                        MappingKind::Time => Arc::new(CastExpr::new(
+                            Arc::clone(&column),
+                            mapping.user_type.clone(),
+                            None,
+                        )),
+                        _ => column,
+                    };
+                    (expression, mapping.user_name.clone())
+                } else {
+                    let hidden = &self.hidden_fields[*planner_index - self.visible_count];
+                    let column: Arc<dyn PhysicalExpr> =
+                        Arc::new(PhysicalColumn::new(&hidden.storage_name, scan_index));
+                    (column, hidden.name.clone())
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Arc::new(ProjectionExec::try_new(expressions, scan)?))
+    }
+
+    async fn insert_into(
+        &self,
+        state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let table = self.load_delta().await?;
+        table.update_datafusion_session(state)?;
+        let provider = table.table_provider().build().await?;
+        let expressions = self
+            .mappings
+            .iter()
+            .enumerate()
+            .map(|(index, mapping)| {
+                let column: Arc<dyn PhysicalExpr> =
+                    Arc::new(PhysicalColumn::new(&mapping.user_name, index));
+                let expression: Arc<dyn PhysicalExpr> = if mapping.user_type != mapping.storage_type
+                {
+                    Arc::new(CastExpr::new(column, mapping.storage_type.clone(), None))
+                } else {
+                    column
+                };
+                (expression, mapping.storage_name.clone())
+            })
+            .chain(
+                self.hidden_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, hidden)| {
+                        let input_index = self.visible_count + index;
+                        let column: Arc<dyn PhysicalExpr> =
+                            Arc::new(PhysicalColumn::new(&hidden.name, input_index));
+                        (column, hidden.storage_name.clone())
+                    }),
+            )
+            .collect::<Vec<_>>();
+        let projected = Arc::new(ProjectionExec::try_new(expressions, input)?);
+        provider.insert_into(state, projected, insert_op).await
+    }
+
+    async fn delete_from(
+        &self,
+        state: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let table = self.load_delta().await?;
+        table.update_datafusion_session(state)?;
+        let time_columns = self.time_columns();
+        let filters = filters
+            .into_iter()
+            .map(|expr| self.to_storage_expr(expr, &time_columns))
+            .collect::<DfResult<Vec<_>>>()?;
+        let predicate = combine_filters(filters);
+        let session = delta_session();
+        let future: BoxFuture<'static, DfResult<u64>> = Box::pin(async move {
+            let mut builder = table.delete().with_session_state(session);
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(predicate);
+            }
+            let (_, metrics) = builder.await.map_err(DataFusionError::from)?;
+            Ok(metrics.num_deleted_rows.unwrap_or(0) as u64)
+        });
+        Ok(Arc::new(DeltaMutationExec::new(future)))
+    }
+
+    async fn update(
+        &self,
+        state: &dyn Session,
+        assignments: Vec<(String, Expr)>,
+        filters: Vec<Expr>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let table = self.load_delta().await?;
+        table.update_datafusion_session(state)?;
+        let time_columns = self.time_columns();
+        let filters = filters
+            .into_iter()
+            .map(|expr| self.to_storage_expr(expr, &time_columns))
+            .collect::<DfResult<Vec<_>>>()?;
+        let predicate = combine_filters(filters);
+        let assignments = assignments
+            .into_iter()
+            .map(|(name, expr)| {
+                let expr = self.to_storage_expr(expr, &time_columns)?;
+                let expr = if time_columns.contains(&name) {
+                    Expr::Cast(Cast::new(Box::new(expr), DataType::Int64))
+                } else {
+                    expr
+                };
+                Ok((name, expr))
+            })
+            .collect::<DfResult<Vec<_>>>()?;
+        let session = delta_session();
+        let future: BoxFuture<'static, DfResult<u64>> = Box::pin(async move {
+            let mut builder = table.update().with_session_state(session);
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(predicate);
+            }
+            for (column, expression) in assignments {
+                builder = builder.with_update(column, expression);
+            }
+            let (_, metrics) = builder.await.map_err(DataFusionError::from)?;
+            Ok(metrics.num_updated_rows as u64)
+        });
+        Ok(Arc::new(DeltaMutationExec::new(future)))
+    }
+}
+
+fn combine_filters(filters: Vec<Expr>) -> Option<Expr> {
+    filters.into_iter().reduce(|left, right| {
+        Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(left),
+            op: Operator::And,
+            right: Box::new(right),
+        })
+    })
+}
+
+fn delta_session() -> Arc<dyn Session> {
+    Arc::new(deltalake::delta_datafusion::create_session_state_with_spill_config(None, None))
+}
+
+struct DeltaMutationExec {
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+    future: Mutex<Option<BoxFuture<'static, DfResult<u64>>>>,
+}
+
+impl DeltaMutationExec {
+    fn new(future: BoxFuture<'static, DfResult<u64>>) -> Self {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::UInt64,
+            false,
+        )]));
+        let properties = PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        );
+        Self {
+            schema,
+            properties: Arc::new(properties),
+            future: Mutex::new(Some(future)),
+        }
+    }
+}
+
+impl fmt::Debug for DeltaMutationExec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeltaMutationExec")
+    }
+}
+
+impl DisplayAs for DeltaMutationExec {
+    fn fmt_as(&self, _type: DisplayFormatType, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeltaMutationExec")
+    }
+}
+
+impl ExecutionPlan for DeltaMutationExec {
+    fn name(&self) -> &str {
+        "DeltaMutationExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn PhysicalExpr>,
+        ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let future = self
+            .future
+            .lock()
+            .expect("mutation future lock is not poisoned")
+            .take()
+            .ok_or_else(|| {
+                DataFusionError::Internal("DeltaMutationExec has already been executed".to_string())
+            })?;
+        let schema = Arc::clone(&self.schema);
+        let output_schema = Arc::clone(&self.schema);
+        let stream = futures::stream::once(async move {
+            let count = future.await?;
+            let batch = RecordBatch::try_new(
+                output_schema,
+                vec![Arc::new(UInt64Array::from(vec![count]))],
+            )?;
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}

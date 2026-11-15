@@ -1,0 +1,644 @@
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::sql::sqlparser::ast::{DataType as SqlDataType, ObjectName};
+
+use crate::error::EmulatorError;
+
+pub const DEFAULT_VARCHAR_LENGTH: u64 = 16_777_216;
+pub const DEFAULT_BINARY_LENGTH: u64 = 8_388_608;
+pub const MAX_PRECISION: u8 = 38;
+pub const MAX_SCALE: u8 = 37;
+pub const DEFAULT_TEMPORAL_PRECISION: u8 = 9;
+pub const MAX_VARCHAR_LENGTH: u64 = 134_217_728;
+pub const MAX_BINARY_LENGTH: u64 = 67_108_864;
+pub const HIDDEN_OFFSET_PREFIX: &str = "__sf_offset_";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimestampTypeMapping {
+    #[default]
+    Ntz,
+    Ltz,
+    Tz,
+}
+
+impl TimestampTypeMapping {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_uppercase().as_str() {
+            "TIMESTAMP_NTZ" | "NTZ" => Some(Self::Ntz),
+            "TIMESTAMP_LTZ" | "LTZ" => Some(Self::Ltz),
+            "TIMESTAMP_TZ" | "TZ" => Some(Self::Tz),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ntz => "TIMESTAMP_NTZ",
+            Self::Ltz => "TIMESTAMP_LTZ",
+            Self::Tz => "TIMESTAMP_TZ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnowflakeType {
+    Integer,
+    Number { precision: u8, scale: u8 },
+    Float,
+    Text { length: Option<u64> },
+    Binary { length: Option<u64> },
+    Boolean,
+    Date,
+    Time { precision: u8 },
+    TimestampNtz { precision: u8 },
+    TimestampLtz { precision: u8 },
+    TimestampTz { precision: u8 },
+    Variant,
+    Object,
+    Array,
+    Geography,
+    Geometry,
+}
+
+impl SnowflakeType {
+    pub fn from_sql(data_type: &SqlDataType) -> Result<Self, EmulatorError> {
+        Self::from_sql_with_mapping(data_type, TimestampTypeMapping::Ntz)
+    }
+
+    pub fn from_sql_with_mapping(
+        data_type: &SqlDataType,
+        timestamp_mapping: TimestampTypeMapping,
+    ) -> Result<Self, EmulatorError> {
+        match data_type {
+            SqlDataType::TinyInt(length)
+            | SqlDataType::SmallInt(length)
+            | SqlDataType::Int(length)
+            | SqlDataType::Integer(length)
+            | SqlDataType::BigInt(length)
+            | SqlDataType::MediumInt(length) => {
+                if length.is_some() {
+                    return Err(EmulatorError::Unsupported(
+                        "integer aliases cannot specify precision or scale".to_string(),
+                    ));
+                }
+                Ok(Self::Integer)
+            }
+            SqlDataType::Decimal(info) | SqlDataType::Numeric(info) | SqlDataType::Dec(info) => {
+                let (precision, scale) = extract_precision_scale(info)?;
+                Ok(Self::Number { precision, scale })
+            }
+            SqlDataType::Float(_)
+            | SqlDataType::Real
+            | SqlDataType::Double(_)
+            | SqlDataType::DoublePrecision => Ok(Self::Float),
+            SqlDataType::Char(length) | SqlDataType::Character(length) => Ok(Self::Text {
+                length: validate_text_length(Some(extract_character_length(length).unwrap_or(1)))?,
+            }),
+            SqlDataType::Varchar(length)
+            | SqlDataType::CharVarying(length)
+            | SqlDataType::CharacterVarying(length)
+            | SqlDataType::Nvarchar(length) => Ok(Self::Text {
+                length: validate_text_length(extract_character_length(length))?,
+            }),
+            SqlDataType::String(length) => Ok(Self::Text {
+                length: validate_text_length(*length)?,
+            }),
+            SqlDataType::Text => Ok(Self::Text { length: None }),
+            SqlDataType::Binary(length) | SqlDataType::Blob(length) => Ok(Self::Binary {
+                length: validate_binary_length(*length)?,
+            }),
+            SqlDataType::Varbinary(length) => Ok(Self::Binary {
+                length: validate_binary_length(extract_binary_length(length))?,
+            }),
+            SqlDataType::Boolean | SqlDataType::Bool => Ok(Self::Boolean),
+            SqlDataType::Date => Ok(Self::Date),
+            SqlDataType::Time(precision, _) => Ok(Self::Time {
+                precision: parse_temporal_precision(*precision, "TIME")?,
+            }),
+            SqlDataType::Datetime(precision) => Ok(Self::TimestampNtz {
+                precision: parse_temporal_precision(*precision, "DATETIME")?,
+            }),
+            SqlDataType::Timestamp(precision, timezone) => {
+                let precision = parse_temporal_precision(*precision, "TIMESTAMP")?;
+                if matches!(
+                    timezone,
+                    datafusion::sql::sqlparser::ast::TimezoneInfo::WithTimeZone
+                        | datafusion::sql::sqlparser::ast::TimezoneInfo::Tz
+                ) {
+                    return Ok(Self::TimestampTz { precision });
+                }
+                match timestamp_mapping {
+                    TimestampTypeMapping::Ntz => Ok(Self::TimestampNtz { precision }),
+                    TimestampTypeMapping::Ltz => Ok(Self::TimestampLtz { precision }),
+                    TimestampTypeMapping::Tz => Ok(Self::TimestampTz { precision }),
+                }
+            }
+            SqlDataType::TimestampNtz(precision) => Ok(Self::TimestampNtz {
+                precision: parse_temporal_precision(*precision, "TIMESTAMP_NTZ")?,
+            }),
+            SqlDataType::Custom(name, arguments) => Self::from_custom(name, arguments),
+            SqlDataType::Array(_) => Ok(Self::Array),
+            SqlDataType::Uuid => Ok(Self::Text { length: None }),
+            SqlDataType::JSON => Ok(Self::Variant),
+            other => Err(EmulatorError::Unsupported(format!(
+                "SQL type {other} is not supported by the emulator"
+            ))),
+        }
+    }
+
+    fn from_custom(name: &ObjectName, arguments: &[String]) -> Result<Self, EmulatorError> {
+        let canonical = name.to_string().to_uppercase();
+        match canonical.as_str() {
+            "NUMBER" | "DECIMAL" | "DEC" | "NUMERIC" => {
+                let precision = arguments
+                    .first()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(MAX_PRECISION as u64);
+                let scale = arguments
+                    .get(1)
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(0);
+                parse_number_type(precision, scale)
+            }
+            "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" | "FLOAT" => Ok(Self::Float),
+            "CHAR" | "CHARACTER" => Ok(Self::Text {
+                length: validate_text_length(Some(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(1),
+                ))?,
+            }),
+            "STRING" | "TEXT" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" => Ok(Self::Text {
+                length: validate_text_length(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok()),
+                )?,
+            }),
+            "BYTEINT" => {
+                if arguments.is_empty() {
+                    Ok(Self::Integer)
+                } else {
+                    Err(EmulatorError::Unsupported(
+                        "BYTEINT cannot specify precision or scale".to_string(),
+                    ))
+                }
+            }
+            "VARBINARY" => Ok(Self::Binary { length: None }),
+            "TIME" => Ok(Self::Time {
+                precision: parse_temporal_precision(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok()),
+                    "TIME",
+                )?,
+            }),
+            "TIMESTAMP_NTZ" => Ok(Self::TimestampNtz {
+                precision: parse_temporal_precision(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok()),
+                    "TIMESTAMP_NTZ",
+                )?,
+            }),
+            "TIMESTAMP_LTZ" => Ok(Self::TimestampLtz {
+                precision: parse_temporal_precision(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok()),
+                    "TIMESTAMP_LTZ",
+                )?,
+            }),
+            "TIMESTAMP_TZ" => Ok(Self::TimestampTz {
+                precision: parse_temporal_precision(
+                    arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok()),
+                    "TIMESTAMP_TZ",
+                )?,
+            }),
+            "VARIANT" => Ok(Self::Variant),
+            "OBJECT" => Ok(Self::Object),
+            "ARRAY" => Ok(Self::Array),
+            "GEOGRAPHY" => Ok(Self::Geography),
+            "GEOMETRY" => Ok(Self::Geometry),
+            other => Err(EmulatorError::Unsupported(format!(
+                "Snowflake type {other} is not supported by the emulator"
+            ))),
+        }
+    }
+
+    pub fn arrow_type(&self) -> DataType {
+        match self {
+            Self::Integer => DataType::Int64,
+            Self::Number { precision, scale } => {
+                let storage_precision = (*precision).max(*scale).min(MAX_PRECISION);
+                DataType::Decimal128(storage_precision, *scale as i8)
+            }
+            Self::Float => DataType::Float64,
+            Self::Text { .. } => DataType::Utf8,
+            Self::Binary { .. } => DataType::Binary,
+            Self::Boolean => DataType::Boolean,
+            Self::Date => DataType::Date32,
+            Self::Time { .. } => DataType::Time64(TimeUnit::Nanosecond),
+            Self::TimestampNtz { precision } => {
+                DataType::Timestamp(storage_time_unit(*precision), None)
+            }
+            Self::TimestampLtz { precision } | Self::TimestampTz { precision } => {
+                DataType::Timestamp(storage_time_unit(*precision), Some("UTC".into()))
+            }
+            Self::Variant | Self::Object | Self::Array | Self::Geography | Self::Geometry => {
+                DataType::Utf8
+            }
+        }
+    }
+
+    pub fn storage_arrow_type(&self) -> DataType {
+        match self {
+            Self::Time { .. } => DataType::Int64,
+            _ => self.arrow_type(),
+        }
+    }
+
+    pub fn wire_type(&self) -> &'static str {
+        match self {
+            Self::Integer | Self::Number { .. } => "fixed",
+            Self::Float => "real",
+            Self::Text { .. } => "text",
+            Self::Binary { .. } => "binary",
+            Self::Boolean => "boolean",
+            Self::Date => "date",
+            Self::Time { .. } => "time",
+            Self::TimestampNtz { .. } => "timestamp_ntz",
+            Self::TimestampLtz { .. } => "timestamp_ltz",
+            Self::TimestampTz { .. } => "timestamp_tz",
+            Self::Variant => "variant",
+            Self::Object => "object",
+            Self::Array => "array",
+            Self::Geography => "geography",
+            Self::Geometry => "geometry",
+        }
+    }
+
+    pub fn sql_type(&self) -> String {
+        match self {
+            Self::Integer => "NUMBER(38,0)".to_string(),
+            Self::Number { precision, scale } => format!("NUMBER({precision},{scale})"),
+            Self::Float => "FLOAT".to_string(),
+            Self::Text { length } => {
+                format!("VARCHAR({})", length.unwrap_or(DEFAULT_VARCHAR_LENGTH))
+            }
+            Self::Binary { length } => {
+                format!("BINARY({})", length.unwrap_or(DEFAULT_BINARY_LENGTH))
+            }
+            Self::Boolean => "BOOLEAN".to_string(),
+            Self::Date => "DATE".to_string(),
+            Self::Time { precision } => format!("TIME({precision})"),
+            Self::TimestampNtz { precision } => format!("TIMESTAMP_NTZ({precision})"),
+            Self::TimestampLtz { precision } => format!("TIMESTAMP_LTZ({precision})"),
+            Self::TimestampTz { precision } => format!("TIMESTAMP_TZ({precision})"),
+            Self::Variant => "VARIANT".to_string(),
+            Self::Object => "OBJECT".to_string(),
+            Self::Array => "ARRAY".to_string(),
+            Self::Geography => "GEOGRAPHY".to_string(),
+            Self::Geometry => "GEOMETRY".to_string(),
+        }
+    }
+
+    pub fn precision_scale(&self) -> (Option<u8>, u8) {
+        match self {
+            Self::Integer => (Some(MAX_PRECISION), 0),
+            Self::Number { precision, scale } => (Some(*precision), *scale),
+            _ => (None, 0),
+        }
+    }
+
+    pub fn fractional_precision(&self) -> Option<u8> {
+        match self {
+            Self::Time { precision }
+            | Self::TimestampNtz { precision }
+            | Self::TimestampLtz { precision }
+            | Self::TimestampTz { precision } => Some(*precision),
+            _ => None,
+        }
+    }
+
+    pub fn output_time_unit(&self) -> Option<TimeUnit> {
+        self.fractional_precision().map(output_time_unit)
+    }
+
+    pub fn length(&self) -> Option<u64> {
+        match self {
+            Self::Text { length } | Self::Binary { length } => *length,
+            _ => None,
+        }
+    }
+
+    pub fn field(&self, name: &str) -> Field {
+        Field::new(name, self.arrow_type(), true)
+    }
+}
+
+fn validate_text_length(length: Option<u64>) -> Result<Option<u64>, EmulatorError> {
+    if let Some(length) = length
+        && length > MAX_VARCHAR_LENGTH
+    {
+        return Err(EmulatorError::Unsupported(format!(
+            "VARCHAR length must not exceed {MAX_VARCHAR_LENGTH}, got {length}"
+        )));
+    }
+    Ok(length)
+}
+
+fn validate_binary_length(length: Option<u64>) -> Result<Option<u64>, EmulatorError> {
+    if let Some(length) = length
+        && length > MAX_BINARY_LENGTH
+    {
+        return Err(EmulatorError::Unsupported(format!(
+            "BINARY length must not exceed {MAX_BINARY_LENGTH}, got {length}"
+        )));
+    }
+    Ok(length)
+}
+
+fn parse_number_type(precision: u64, scale: i64) -> Result<SnowflakeType, EmulatorError> {
+    if !(1..=MAX_PRECISION as u64).contains(&precision) {
+        return Err(EmulatorError::Unsupported(format!(
+            "NUMBER precision must be between 1 and {MAX_PRECISION}, got {precision}"
+        )));
+    }
+    if !(0..=MAX_SCALE as i64).contains(&scale) {
+        return Err(EmulatorError::Unsupported(format!(
+            "NUMBER scale must be between 0 and {MAX_SCALE}, got {scale}"
+        )));
+    }
+    if scale > precision as i64 {
+        return Err(EmulatorError::Unsupported(format!(
+            "NUMBER scale ({scale}) cannot exceed precision ({precision})"
+        )));
+    }
+    Ok(SnowflakeType::Number {
+        precision: precision as u8,
+        scale: scale as u8,
+    })
+}
+
+fn parse_temporal_precision(precision: Option<u64>, type_name: &str) -> Result<u8, EmulatorError> {
+    let precision = precision.unwrap_or(DEFAULT_TEMPORAL_PRECISION as u64);
+    if precision > DEFAULT_TEMPORAL_PRECISION as u64 {
+        return Err(EmulatorError::Unsupported(format!(
+            "{type_name} precision must be between 0 and {DEFAULT_TEMPORAL_PRECISION}, got {precision}"
+        )));
+    }
+    Ok(precision as u8)
+}
+
+pub fn storage_time_unit(precision: u8) -> TimeUnit {
+    if precision >= 7 {
+        TimeUnit::Nanosecond
+    } else {
+        TimeUnit::Microsecond
+    }
+}
+
+pub fn output_time_unit(precision: u8) -> TimeUnit {
+    match precision {
+        0 => TimeUnit::Second,
+        1..=3 => TimeUnit::Millisecond,
+        4..=6 => TimeUnit::Microsecond,
+        _ => TimeUnit::Nanosecond,
+    }
+}
+
+fn extract_precision_scale(
+    info: &datafusion::sql::sqlparser::ast::ExactNumberInfo,
+) -> Result<(u8, u8), EmulatorError> {
+    use datafusion::sql::sqlparser::ast::ExactNumberInfo;
+    let (precision, scale) = match info {
+        ExactNumberInfo::None => (MAX_PRECISION as u64, 0),
+        ExactNumberInfo::Precision(precision) => (*precision, 0),
+        ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
+    };
+    let snowflake_type = parse_number_type(precision, scale)?;
+    match snowflake_type {
+        SnowflakeType::Number { precision, scale } => Ok((precision, scale)),
+        _ => unreachable!("parse_number_type returns NUMBER"),
+    }
+}
+
+fn extract_character_length(
+    length: &Option<datafusion::sql::sqlparser::ast::CharacterLength>,
+) -> Option<u64> {
+    use datafusion::sql::sqlparser::ast::CharacterLength;
+    match length {
+        Some(CharacterLength::IntegerLength { length, .. }) => Some(*length),
+        Some(CharacterLength::Max) | None => None,
+    }
+}
+
+fn extract_binary_length(
+    length: &Option<datafusion::sql::sqlparser::ast::BinaryLength>,
+) -> Option<u64> {
+    use datafusion::sql::sqlparser::ast::BinaryLength;
+    match length {
+        Some(BinaryLength::IntegerLength { length }) => Some(*length),
+        Some(BinaryLength::Max) | None => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeclaredColumn {
+    pub name: String,
+    pub snowflake_type: SnowflakeType,
+}
+
+impl DeclaredColumn {
+    pub fn field(&self) -> Field {
+        self.snowflake_type.field(&self.name)
+    }
+
+    pub fn storage_field(&self) -> Field {
+        Field::new(&self.name, self.snowflake_type.storage_arrow_type(), true)
+    }
+
+    pub fn hidden_offset_name(&self) -> String {
+        format!("{HIDDEN_OFFSET_PREFIX}{}", self.name)
+    }
+
+    pub fn storage_fields(&self) -> Vec<Field> {
+        match &self.snowflake_type {
+            SnowflakeType::TimestampTz { .. } => vec![
+                self.storage_field(),
+                Field::new(self.hidden_offset_name(), DataType::Int32, true),
+            ],
+            _ => vec![self.storage_field()],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultColumn {
+    pub name: String,
+    pub wire_type: String,
+    pub precision: Option<u8>,
+    pub scale: u8,
+    pub length: Option<u64>,
+    pub nullable: bool,
+    pub arrow_type: DataType,
+}
+
+impl ResultColumn {
+    pub fn from_arrow(name: &str, data_type: &DataType, nullable: bool) -> Self {
+        let name = snowflake_name(name);
+        let (wire_type, precision, scale, length) = match data_type {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => ("fixed".to_string(), Some(MAX_PRECISION), 0, None),
+            DataType::Float32 | DataType::Float64 => ("real".to_string(), None, 0, None),
+            DataType::Decimal128(precision, scale) => (
+                "fixed".to_string(),
+                Some(*precision),
+                (*scale).max(0) as u8,
+                None,
+            ),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                ("text".to_string(), None, 0, None)
+            }
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                ("binary".to_string(), None, 0, None)
+            }
+            DataType::Boolean => ("boolean".to_string(), None, 0, None),
+            DataType::Date32 | DataType::Date64 => ("date".to_string(), None, 0, None),
+            DataType::Time32(unit) => ("time".to_string(), None, time32_precision(unit), None),
+            DataType::Time64(unit) => ("time".to_string(), None, unit_precision(unit), None),
+            DataType::Timestamp(unit, timezone) => (
+                if timezone.is_some() {
+                    "timestamp_tz".to_string()
+                } else {
+                    "timestamp_ntz".to_string()
+                },
+                None,
+                unit_precision(unit),
+                None,
+            ),
+            DataType::Null => ("text".to_string(), None, 0, None),
+            _ => ("text".to_string(), None, 0, None),
+        };
+        Self {
+            name,
+            wire_type,
+            precision,
+            scale,
+            length,
+            nullable,
+            arrow_type: data_type.clone(),
+        }
+    }
+
+    pub fn dml_column(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            wire_type: "fixed".to_string(),
+            precision: Some(MAX_PRECISION),
+            scale: 0,
+            length: None,
+            nullable: false,
+            arrow_type: DataType::UInt64,
+        }
+    }
+
+    pub fn from_declared(column: &DeclaredColumn) -> Self {
+        Self::from_declared_named(column, &column.name)
+    }
+
+    pub fn from_declared_named(column: &DeclaredColumn, output_name: &str) -> Self {
+        let (precision, scale) = match column.snowflake_type.fractional_precision() {
+            Some(fractional) => (None, fractional),
+            None => column.snowflake_type.precision_scale(),
+        };
+        Self {
+            name: snowflake_name(output_name),
+            wire_type: column.snowflake_type.wire_type().to_string(),
+            precision,
+            scale,
+            length: column.snowflake_type.length(),
+            nullable: true,
+            arrow_type: column.snowflake_type.arrow_type(),
+        }
+    }
+}
+
+pub fn snowflake_name(name: &str) -> String {
+    if name.chars().any(|character| character.is_ascii_uppercase()) {
+        return name.to_string();
+    }
+    if name
+        .chars()
+        .all(|character| !character.is_ascii_lowercase())
+    {
+        return name.to_string();
+    }
+    name.to_uppercase()
+}
+
+pub fn snowflake_type_for_arrow(data_type: &DataType) -> SnowflakeType {
+    match data_type {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => SnowflakeType::Integer,
+        DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
+        DataType::Decimal128(precision, scale) => SnowflakeType::Number {
+            precision: *precision,
+            scale: (*scale).max(0) as u8,
+        },
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            SnowflakeType::Text { length: None }
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            SnowflakeType::Binary { length: None }
+        }
+        DataType::Boolean => SnowflakeType::Boolean,
+        DataType::Date32 | DataType::Date64 => SnowflakeType::Date,
+        DataType::Time32(unit) => SnowflakeType::Time {
+            precision: time32_precision(unit),
+        },
+        DataType::Time64(unit) => SnowflakeType::Time {
+            precision: unit_precision(unit),
+        },
+        DataType::Timestamp(unit, timezone) => {
+            let precision = unit_precision(unit);
+            if timezone.is_some() {
+                SnowflakeType::TimestampTz { precision }
+            } else {
+                SnowflakeType::TimestampNtz { precision }
+            }
+        }
+        _ => SnowflakeType::Text { length: None },
+    }
+}
+
+pub fn unit_precision(unit: &TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
+
+fn time32_precision(unit: &TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        _ => 3,
+    }
+}
