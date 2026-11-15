@@ -228,6 +228,44 @@ fn time_literal_to_nanos(value: &ScalarValue) -> Option<i64> {
     }
 }
 
+fn time_assignment_expr(expr: Expr) -> DfResult<Expr> {
+    if let Expr::Literal(ScalarValue::Utf8(Some(text)), metadata) = &expr
+        && let Some(nanos) = parse_time_nanos(text)
+    {
+        return Ok(Expr::Literal(
+            ScalarValue::Int64(Some(nanos)),
+            metadata.clone(),
+        ));
+    }
+    if let Expr::Literal(ScalarValue::Utf8(Some(_)), _) = &expr {
+        return Ok(Expr::Cast(Cast::new(
+            Box::new(expr),
+            DataType::Time64(TimeUnit::Nanosecond),
+        )));
+    }
+    // Literal Time64 values are converted to their Int64 nanosecond storage
+    // representation by `to_storage_expr`; other expressions pass through
+    // unchanged.
+    Ok(expr)
+}
+
+fn parse_time_nanos(value: &str) -> Option<i64> {
+    let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let parts = time.split(':').collect::<Vec<_>>();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hours = parts[0].parse::<i64>().ok()?;
+    let minutes = parts[1].parse::<i64>().ok()?;
+    let seconds = parts[2].parse::<i64>().ok()?;
+    let mut text = fraction.to_string();
+    while text.len() < 9 {
+        text.push('0');
+    }
+    let nanos = text[..9].parse::<i64>().ok()?;
+    Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
+}
+
 async fn load_delta_schema(path: &std::path::Path) -> Option<SchemaRef> {
     let url = Url::from_file_path(path).ok()?;
     let table = DeltaTable::try_from_url(url).await.ok()?;
@@ -314,7 +352,9 @@ impl TableProvider for SnowflakeTable {
                     Arc::new(PhysicalColumn::new(&mapping.user_name, index));
                 let expression: Arc<dyn PhysicalExpr> = if mapping.user_type != mapping.storage_type
                 {
-                    Arc::new(CastExpr::new(column, mapping.storage_type.clone(), None))
+                    let user_cast: Arc<dyn PhysicalExpr> =
+                        Arc::new(CastExpr::new(column, mapping.user_type.clone(), None));
+                    Arc::new(CastExpr::new(user_cast, mapping.storage_type.clone(), None))
                 } else {
                     column
                 };
@@ -378,11 +418,11 @@ impl TableProvider for SnowflakeTable {
         let assignments = assignments
             .into_iter()
             .map(|(name, expr)| {
-                let expr = self.to_storage_expr(expr, &time_columns)?;
                 let expr = if time_columns.contains(&name) {
+                    let expr = time_assignment_expr(expr)?;
                     Expr::Cast(Cast::new(Box::new(expr), DataType::Int64))
                 } else {
-                    expr
+                    self.to_storage_expr(expr, &time_columns)?
                 };
                 Ok((name, expr))
             })

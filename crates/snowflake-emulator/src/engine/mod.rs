@@ -28,7 +28,7 @@ use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
     DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType, TimestampTypeMapping,
-    snowflake_name, snowflake_type_for_arrow,
+    snowflake_name,
 };
 
 use self::bindings::{
@@ -93,7 +93,9 @@ impl Engine {
                 .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
                 .await;
         }
-        Ok(last.expect("at least one statement was parsed"))
+        let mut last = last.expect("at least one statement was parsed");
+        last.timezone = Some(session.timezone.clone());
+        Ok(last)
     }
 
     async fn execute_statement(
@@ -444,16 +446,19 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(&create.name, session)?;
         if let Some(query) = &create.query {
-            let (columns, batches) = self
+            let mut query = query.as_ref().clone();
+            self.rewrite_set_expr(session, &mut query.body).await?;
+            let (columns, batches, tz_offsets) = self
                 .execute_query_data(session, query.to_string().as_str(), request)
                 .await?;
             let declared = columns
                 .iter()
                 .map(|column| DeclaredColumn {
                     name: column.name.to_lowercase(),
-                    snowflake_type: snowflake_type_for_arrow(&column.arrow_type),
+                    snowflake_type: SnowflakeType::from_result_column(column),
                 })
                 .collect();
+            let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
             self.catalog
                 .create_table_from_batches(
                     &database,
@@ -595,7 +600,7 @@ impl Engine {
         let fields = columns
             .iter()
             .skip(table_provider.columns().len())
-            .map(DeclaredColumn::field)
+            .flat_map(DeclaredColumn::storage_fields)
             .collect::<Vec<_>>();
         if !fields.is_empty() {
             let fields = fields
@@ -796,12 +801,17 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut insert = insert.clone();
-        let bindings_inlined = matches!(
+        let source_is_values = matches!(
             insert.source.as_ref().map(|source| source.body.as_ref()),
             Some(SetExpr::Values(_))
         );
-        let rewritten =
+        let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, &mut insert, request.bindings).await?;
+        let binary_rewritten =
+            insert_rewrite::rewrite_insert_binary(self, session, &mut insert, request.bindings)
+                .await?;
+        let rewritten = tz_rewritten || binary_rewritten;
+        let bindings_inlined = tz_rewritten && source_is_values;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
         if rewritten {
@@ -1027,7 +1037,14 @@ impl Engine {
         session: &mut Session,
         sql: &str,
         request: &ExecuteRequest<'_>,
-    ) -> Result<(Vec<ResultColumn>, Vec<RecordBatch>), EmulatorError> {
+    ) -> Result<
+        (
+            Vec<ResultColumn>,
+            Vec<RecordBatch>,
+            HashMap<usize, ArrayRef>,
+        ),
+        EmulatorError,
+    > {
         let (sql, bind_count) = rewrite_parameters(sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -1047,7 +1064,7 @@ impl Engine {
                 handle,
             )
             .await?;
-        Ok((output.columns, output.batches))
+        Ok((output.columns, output.batches, output.tz_offsets))
     }
 
     async fn run_sql(
@@ -1267,6 +1284,39 @@ fn strip_hidden_columns(
         }
     }
     Ok((vec![visible_batch], offsets))
+}
+
+fn attach_tz_offsets(
+    batches: Vec<RecordBatch>,
+    columns: &[ResultColumn],
+    offsets: &HashMap<usize, ArrayRef>,
+) -> Result<Vec<RecordBatch>, EmulatorError> {
+    if offsets.is_empty() {
+        return Ok(batches);
+    }
+    let mut output = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let schema = batch.schema();
+        let mut fields = schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        let mut arrays = batch.columns().to_vec();
+        for (index, offset) in offsets {
+            let Some(column) = columns.get(*index) else {
+                continue;
+            };
+            let name = format!("{HIDDEN_OFFSET_PREFIX}{}", column.name.to_lowercase());
+            if batch.column_by_name(&name).is_some() {
+                continue;
+            }
+            fields.push(Field::new(name, offset.data_type().clone(), true));
+            arrays.push(offset.clone());
+        }
+        output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
+    }
+    Ok(output)
 }
 
 fn tz_context(session: &Session) -> tz_rewrite::TzContext {

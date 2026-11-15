@@ -2,9 +2,9 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, Days, Duration, Months, Offset, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::{
-    Array, ArrayRef, Date32Array, Int32Array, Int64Array, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
+    Array, ArrayRef, BinaryArray, Date32Array, Int32Array, Int64Array, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
@@ -29,6 +29,7 @@ pub enum TzFunction {
     ToChar,
     FromParts,
     NtzOffset,
+    BinaryFromHex,
 }
 
 impl TzFunction {
@@ -45,6 +46,7 @@ impl TzFunction {
             Self::ToChar => "sf_tz_to_char",
             Self::FromParts => "sf_tz_from_parts",
             Self::NtzOffset => "sf_tz_ntz_offset",
+            Self::BinaryFromHex => "sf_binary_from_hex",
         }
     }
 }
@@ -76,6 +78,7 @@ impl ScalarUDFImpl for TzUdf {
                 DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
             }
             TzFunction::ToChar => DataType::Utf8,
+            TzFunction::BinaryFromHex => DataType::Binary,
         })
     }
 
@@ -241,6 +244,27 @@ impl ScalarUDFImpl for TzUdf {
             TzFunction::FromParts => {
                 let instants = timestamp_nanos(&arrays[0])?;
                 Ok(timestamp_ns_array(instants))
+            }
+            TzFunction::BinaryFromHex => {
+                let values = string_values(&arrays[0])?;
+                let mut output = Vec::with_capacity(length);
+                for value in values {
+                    output.push(match value {
+                        Some(text) => Some(hex::decode(&text).map_err(|error| {
+                            DataFusionError::Execution(format!(
+                                "not a legal hex-encoded value: '{text}' ({error})"
+                            ))
+                        })?),
+                        None => None,
+                    });
+                }
+                let values = output
+                    .iter()
+                    .map(|value| value.as_deref())
+                    .collect::<Vec<Option<&[u8]>>>();
+                Ok(ColumnarValue::Array(std::sync::Arc::new(
+                    BinaryArray::from(values),
+                )))
             }
             TzFunction::NtzOffset => {
                 let instants = timestamp_nanos(&arrays[0])?;
@@ -549,6 +573,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         TzFunction::ToChar,
         TzFunction::FromParts,
         TzFunction::NtzOffset,
+        TzFunction::BinaryFromHex,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(TzUdf { function }))

@@ -228,9 +228,64 @@ impl SnowflakeType {
         }
     }
 
+    /// Recover the declared Snowflake type from a query result column. Used by
+    /// CTAS so source declarations are preserved instead of being inferred from
+    /// the Arrow representation alone.
+    pub fn from_result_column(column: &ResultColumn) -> Self {
+        match column.wire_type.as_str() {
+            "fixed" => {
+                if matches!(
+                    column.arrow_type,
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                ) {
+                    Self::Integer
+                } else {
+                    Self::Number {
+                        precision: column.precision.unwrap_or(MAX_PRECISION),
+                        scale: column.scale,
+                    }
+                }
+            }
+            "real" => Self::Float,
+            "text" => Self::Text {
+                length: column.length,
+            },
+            "binary" => Self::Binary {
+                length: column.length,
+            },
+            "boolean" => Self::Boolean,
+            "date" => Self::Date,
+            "time" => Self::Time {
+                precision: column.scale,
+            },
+            "timestamp_ntz" => Self::TimestampNtz {
+                precision: column.scale,
+            },
+            "timestamp_ltz" => Self::TimestampLtz {
+                precision: column.scale,
+            },
+            "timestamp_tz" => Self::TimestampTz {
+                precision: column.scale,
+            },
+            "variant" => Self::Variant,
+            "object" => Self::Object,
+            "array" => Self::Array,
+            "geography" => Self::Geography,
+            "geometry" => Self::Geometry,
+            _ => snowflake_type_for_arrow(&column.arrow_type),
+        }
+    }
+
     pub fn arrow_type(&self) -> DataType {
         match self {
-            Self::Integer => DataType::Int64,
+            Self::Integer => DataType::Decimal128(MAX_PRECISION, 0),
             Self::Number { precision, scale } => {
                 let storage_precision = (*precision).max(*scale).min(MAX_PRECISION);
                 DataType::Decimal128(storage_precision, *scale as i8)

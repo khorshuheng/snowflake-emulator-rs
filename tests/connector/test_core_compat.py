@@ -1,5 +1,7 @@
 import datetime
 import decimal
+import json
+import urllib.request
 
 import pytest
 import snowflake.connector
@@ -822,3 +824,134 @@ def test_timestamp_tz_insert_select_union_distinct(connection):
     value = cursor.fetchone()[0]
     assert value.utcoffset() == datetime.timedelta(hours=-5)
     assert value.replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 4, 0)
+
+
+
+def test_sql_api_time_binary_and_timezone_rendering(emulator_port):
+    connection = snowflake.connector.connect(
+        user="test_user",
+        password="test_password",
+        account="test_account",
+        host="127.0.0.1",
+        port=emulator_port,
+        protocol="http",
+        disable_ocsp_checks=True,
+    )
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            "CREATE OR REPLACE TABLE api_types "
+            "(t TIME(6), bin BINARY(8), tz TIMESTAMP_TZ(6), ltz TIMESTAMP_LTZ(6))"
+        )
+        cursor.execute(
+            "INSERT INTO api_types VALUES "
+            "('10:20:30.123456', '0A0B', '2024-01-01 10:00:00 +0100', "
+            "'2024-01-01 10:00:00 +0100')"
+        )
+    finally:
+        connection.close()
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{emulator_port}/api/v2/statements",
+        data=json.dumps({"statement": "SELECT t, bin, tz, ltz FROM api_types"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request) as response:
+        payload = json.load(response)
+    row = payload["data"][0]
+    assert row[0] == "10:20:30.123456"
+    assert row[1] == "0A0B"
+    assert row[2] == "2024-01-01 10:00:00.000 +0100"
+    assert row[3] == "2024-01-01 01:00:00.000"
+
+
+def test_time_and_binary_bind_paths(emulator_port):
+    con = snowflake.connector.connect(
+        user="test_user",
+        password="test_password",
+        account="test_account",
+        host="127.0.0.1",
+        port=emulator_port,
+        protocol="http",
+        disable_ocsp_checks=True,
+        paramstyle="qmark",
+    )
+    try:
+        cursor = con.cursor()
+        cursor.execute("CREATE OR REPLACE TABLE bind_types (id INT, t TIME(6), b BINARY(8))")
+        cursor.execute(
+            "INSERT INTO bind_types VALUES (?, ?, ?)",
+            (1, "11:22:33.654321", "0A0B"),
+        )
+        cursor.execute(
+            "INSERT INTO bind_types VALUES (?, ?, ?)",
+            (2, datetime.time(12, 0, 0, 111111), b"\xab\xcd"),
+        )
+        cursor.execute("SELECT * FROM bind_types ORDER BY id")
+        rows = cursor.fetchall()
+        assert rows[0] == (1, datetime.time(11, 22, 33, 654321), bytearray(b"\x0a\x0b"))
+        assert rows[1] == (2, datetime.time(12, 0, 0, 111111), bytearray(b"\xab\xcd"))
+
+        cursor.execute("UPDATE bind_types SET t = ? WHERE id = ?", ("13:14:15.222222", 1))
+        cursor.execute("SELECT t FROM bind_types WHERE id = 1")
+        assert cursor.fetchone()[0] == datetime.time(13, 14, 15, 222222)
+    finally:
+        con.close()
+
+
+def test_alter_table_temporal_columns(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE alter_types (id INT)")
+    cursor.execute("ALTER TABLE alter_types ADD COLUMN ts TIMESTAMP_TZ(6)")
+    cursor.execute("ALTER TABLE alter_types ADD COLUMN t TIME(6)")
+    cursor.execute(
+        "INSERT INTO alter_types VALUES "
+        "(1, '2024-01-01 10:00:00 +0100', '10:20:30.123456')"
+    )
+    cursor.execute("SELECT * FROM alter_types")
+    row = cursor.fetchone()
+    assert row[1].utcoffset() == datetime.timedelta(hours=1)
+    assert row[1].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0)
+    assert row[2] == datetime.time(10, 20, 30, 123456)
+
+    cursor.execute("DESCRIBE TABLE alter_types")
+    assert [row[1] for row in cursor.fetchall()] == [
+        "NUMBER(38,0)",
+        "TIMESTAMP_TZ(6)",
+        "TIME(6)",
+    ]
+
+
+def test_ctas_preserves_declared_types_and_tz_offsets(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE ctas_source "
+        "(t TIME(6), bin BINARY(8), v VARIANT, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute(
+        "INSERT INTO ctas_source VALUES "
+        "('10:20:30.123456', '0A0B', '{\"a\":1}', '2024-01-01 10:00:00 +0100')"
+    )
+    cursor.execute("CREATE OR REPLACE TABLE ctas_copy AS SELECT t, bin, v, ts FROM ctas_source")
+    cursor.execute("DESCRIBE TABLE ctas_copy")
+    assert [row[1] for row in cursor.fetchall()] == [
+        "TIME(6)",
+        "BINARY(8)",
+        "VARIANT",
+        "TIMESTAMP_TZ(6)",
+    ]
+    cursor.execute("SELECT t, bin, v, ts FROM ctas_copy")
+    row = cursor.fetchone()
+    assert row[0] == datetime.time(10, 20, 30, 123456)
+    assert row[1] == bytearray(b"\x0a\x0b")
+    assert row[3].utcoffset() == datetime.timedelta(hours=1)
+
+
+def test_int_supports_full_number_38_0_range(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE int_range (i INT, n NUMBER(38,0))")
+    cursor.execute(
+        "INSERT INTO int_range VALUES (10000000000000000000, 10000000000000000000)"
+    )
+    cursor.execute("SELECT i, n FROM int_range")
+    assert cursor.fetchone() == (10_000_000_000_000_000_000, 10_000_000_000_000_000_000)

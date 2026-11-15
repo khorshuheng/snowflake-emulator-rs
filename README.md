@@ -151,6 +151,12 @@ metadata, `INFORMATION_SCHEMA.COLUMNS`, and `SELECT` result metadata.
   the declared precision.
 - `NUMBER(5,10)` and `NUMBER(38,38)` are rejected, matching Snowflake’s documented
   limits (`s <= 37`, and SnowConvert documents that `s > p` is unsupported).
+- Text values inserted into `BINARY` columns use Snowflake's default hex binary
+  input format; binary binds carry already-decoded bytes.
+- `ALTER TABLE ... ADD COLUMN` supports `TIME` and `TIMESTAMP_TZ`, including the
+  `TIME` nanosecond storage and hidden `TIMESTAMP_TZ` offset fields.
+- CTAS preserves declared type metadata (`TIME` precision, `VARIANT`, binary
+  length, timestamp kind) and per-row `TIMESTAMP_TZ` offsets.
 
 `TIMESTAMP_TZ` storage and behavior:
 

@@ -135,6 +135,7 @@ pub struct QueryResult {
     pub message: String,
     pub number_of_binds: usize,
     pub tz_offsets: HashMap<usize, ArrayRef>,
+    pub timezone: Option<String>,
 }
 
 impl QueryResult {
@@ -153,6 +154,7 @@ impl QueryResult {
             message: "Statement executed successfully.".to_string(),
             number_of_binds: 0,
             tz_offsets: HashMap::new(),
+            timezone: None,
         }
     }
 

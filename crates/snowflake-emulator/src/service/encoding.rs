@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray,
-    StringViewArray, StructArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, StringArray, StringViewArray, StructArray, Time32MillisecondArray,
+    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
 };
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
@@ -443,20 +443,30 @@ fn date_days(array: &ArrayRef, row: usize) -> i64 {
     string_value(array, row).parse::<i64>().unwrap_or(0)
 }
 
-fn time_seconds(array: &ArrayRef, row: usize) -> String {
-    if let Some(text) = string_opt(array, row) {
-        if let Some((time, _)) = text.split_once('.') {
-            let parts = time.split(':').collect::<Vec<_>>();
-            if parts.len() == 3 {
-                let seconds = parts[0].parse::<i64>().unwrap_or(0) * 3600
-                    + parts[1].parse::<i64>().unwrap_or(0) * 60
-                    + parts[2].parse::<i64>().unwrap_or(0);
-                return seconds.to_string();
-            }
-        }
-        return text.to_string();
+fn time_nanos(array: &ArrayRef, row: usize) -> Option<i64> {
+    if let Some(values) = array.as_any().downcast_ref::<Time64NanosecondArray>() {
+        return Some(values.value(row));
     }
-    format!("{}", date_days(array, row))
+    if let Some(values) = array.as_any().downcast_ref::<Time64MicrosecondArray>() {
+        return Some(values.value(row).saturating_mul(1_000));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Time32SecondArray>() {
+        return Some((values.value(row) as i64).saturating_mul(1_000_000_000));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Time32MillisecondArray>() {
+        return Some((values.value(row) as i64).saturating_mul(1_000_000));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return Some(values.value(row));
+    }
+    string_opt(array, row).and_then(parse_time_nanos)
+}
+
+fn time_seconds(array: &ArrayRef, row: usize) -> String {
+    if let Some(nanos) = time_nanos(array, row) {
+        return nanos.div_euclid(1_000_000_000).to_string();
+    }
+    string_value(array, row)
 }
 
 fn timestamp_wire(array: &ArrayRef, row: usize, with_timezone: bool) -> String {
@@ -502,6 +512,12 @@ fn binary_hex(array: &ArrayRef, row: usize) -> String {
     if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
         return hex::encode_upper(values.value(row));
     }
+    if let Some(values) = array.as_any().downcast_ref::<BinaryViewArray>() {
+        return hex::encode_upper(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        return hex::encode_upper(values.value(row));
+    }
     string_value(array, row)
 }
 
@@ -524,7 +540,13 @@ pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErr
         for row in 0..batch.num_rows() {
             let mut values = Vec::with_capacity(result.columns.len());
             for (index, column) in result.columns.iter().enumerate() {
-                values.push(sql_api_cell(batch.column(index), row, column));
+                values.push(sql_api_cell(
+                    batch.column(index),
+                    row,
+                    column,
+                    result.tz_offsets.get(&index),
+                    result.timezone.as_deref(),
+                ));
             }
             rows.push(values);
         }
@@ -532,7 +554,13 @@ pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErr
     Ok(rows)
 }
 
-fn sql_api_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
+fn sql_api_cell(
+    array: &ArrayRef,
+    row: usize,
+    column: &ResultColumn,
+    offset: Option<&ArrayRef>,
+    session_timezone: Option<&str>,
+) -> Value {
     if array.is_null(row) {
         return Value::Null;
     }
@@ -548,15 +576,27 @@ fn sql_api_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
                 if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
                     return json!(values.value(row));
                 }
+                if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>() {
+                    let value = values.value(row);
+                    if let Ok(value) = i64::try_from(value) {
+                        return json!(value);
+                    }
+                }
             }
             json!(fixed_text(array, row, column.scale))
         }
         "real" => json!(real_text(array, row).parse::<f64>().unwrap_or(0.0)),
         "boolean" => json!(boolean_value(array, row)),
         "date" => json!(date_iso(array, row)),
-        "time" => json!(time_iso(array, row)),
+        "time" => json!(time_iso(array, row, column.scale)),
         "timestamp_ntz" | "timestamp_tz" | "timestamp_ltz" => {
-            json!(timestamp_iso(array, row))
+            json!(timestamp_iso(
+                array,
+                row,
+                &column.wire_type,
+                offset,
+                session_timezone
+            ))
         }
         "binary" => json!(binary_hex(array, row)),
         "variant" | "object" | "array" => {
@@ -575,20 +615,34 @@ fn date_iso(array: &ArrayRef, row: usize) -> String {
     date.format("%Y-%m-%d").to_string()
 }
 
-fn time_iso(array: &ArrayRef, row: usize) -> String {
-    if let Some(text) = string_opt(array, row) {
-        return text.to_string();
+fn time_iso(array: &ArrayRef, row: usize, scale: u8) -> String {
+    if string_opt(array, row).is_some() {
+        return string_value(array, row);
     }
-    let seconds = time_seconds(array, row).parse::<i64>().unwrap_or(0);
-    format!(
+    let nanos = time_nanos(array, row).unwrap_or(0);
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let time = format!(
         "{:02}:{:02}:{:02}",
         seconds / 3600,
         (seconds % 3600) / 60,
         seconds % 60
-    )
+    );
+    if scale == 0 {
+        return time;
+    }
+    let digits = scale.min(9) as u32;
+    let fraction = fraction / 10_i64.pow(9 - digits);
+    format!("{time}.{:0width$}", fraction, width = digits as usize)
 }
 
-fn timestamp_iso(array: &ArrayRef, row: usize) -> String {
+fn timestamp_iso(
+    array: &ArrayRef,
+    row: usize,
+    wire_type: &str,
+    offset: Option<&ArrayRef>,
+    session_timezone: Option<&str>,
+) -> String {
     let micros = if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
         values.value(row)
     } else if let Some(values) = array.as_any().downcast_ref::<TimestampNanosecondArray>() {
@@ -600,10 +654,51 @@ fn timestamp_iso(array: &ArrayRef, row: usize) -> String {
     } else {
         return string_value(array, row);
     };
-    let seconds = micros.div_euclid(1_000_000);
-    let fraction = micros.rem_euclid(1_000_000);
-    let datetime = chrono::DateTime::from_timestamp(seconds, (fraction * 1_000) as u32)
-        .unwrap_or_default()
-        .naive_utc();
-    datetime.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    let instant = chrono::DateTime::from_timestamp(
+        micros.div_euclid(1_000_000),
+        (micros.rem_euclid(1_000_000) * 1_000) as u32,
+    )
+    .unwrap_or_default();
+    match wire_type {
+        "timestamp_tz" => {
+            let minutes = offset
+                .and_then(|offset| offset_minutes(offset, row))
+                .unwrap_or(0);
+            let local = instant + chrono::Duration::minutes(minutes as i64);
+            format!(
+                "{} {}",
+                local.format("%Y-%m-%d %H:%M:%S%.3f"),
+                offset_string(minutes)
+            )
+        }
+        "timestamp_ltz" => {
+            let zone = session_timezone
+                .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
+                .unwrap_or(chrono_tz::UTC);
+            instant
+                .with_timezone(&zone)
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string()
+        }
+        _ => instant
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+    }
+}
+
+fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
+    if let Some(values) = offset.as_any().downcast_ref::<Int32Array>() {
+        return (!values.is_null(row)).then(|| values.value(row));
+    }
+    if let Some(values) = offset.as_any().downcast_ref::<Int64Array>() {
+        return (!values.is_null(row)).then(|| values.value(row) as i32);
+    }
+    None
+}
+
+fn offset_string(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let absolute = minutes.unsigned_abs();
+    format!("{sign}{:02}{:02}", absolute / 60, absolute % 60)
 }

@@ -1,8 +1,8 @@
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    Assignment, AssignmentTarget, Expr, Ident, Insert, ObjectName, Parens, SetExpr, TableObject,
-    Update, Value,
+    Assignment, AssignmentTarget, Expr, Ident, Insert, ObjectName, Parens, Select, SelectItem,
+    SetExpr, TableObject, Update, Value,
 };
 use serde_json::Value as JsonValue;
 
@@ -171,6 +171,161 @@ async fn rewrite_insert_source(
             "INSERT ... SELECT source is not supported for TIMESTAMP_TZ targets".to_string(),
         )),
     }
+}
+
+/// Convert text values inserted into BINARY columns from Snowflake's default
+/// `BINARY_INPUT_FORMAT = HEX` representation to bytes. Binary binds already
+/// carry decoded bytes and are left untouched.
+pub async fn rewrite_insert_binary(
+    engine: &Engine,
+    session: &Session,
+    insert: &mut Insert,
+    bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let TableObject::TableName(table_name) = &insert.table else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(table_name, session)?;
+    let Some(provider) = engine
+        .catalog
+        .lookup_table_provider(&database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let declared = provider_table.columns();
+    let target_names = if insert.columns.is_empty() {
+        declared
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(object_name_last)
+            .collect::<Vec<_>>()
+    };
+    let targets = target_names
+        .iter()
+        .map(|name| {
+            declared
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    let binary_positions = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            target
+                .as_ref()
+                .is_some_and(|target| matches!(target.snowflake_type, SnowflakeType::Binary { .. }))
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if binary_positions.is_empty() {
+        return Ok(false);
+    }
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    if let SetExpr::Values(values) = source.body.as_mut() {
+        let mut cursor = BindCursor::new(decode_bindings(bindings)?);
+        let mut rewritten = false;
+        for row in &mut values.rows {
+            for (index, value) in row.content.iter_mut().enumerate() {
+                let binary = binary_positions.contains(&index);
+                let placeholder = match value {
+                    Expr::Value(value) => match &value.value {
+                        Value::Placeholder(name) => Some(name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let entry = placeholder
+                    .as_deref()
+                    .and_then(|name| cursor.next(Some(name)));
+                if !binary {
+                    continue;
+                }
+                let is_string = matches!(
+                    &*value,
+                    Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
+                );
+                if is_string {
+                    *value = binary_hex_expr(value.clone());
+                    rewritten = true;
+                    continue;
+                }
+                if placeholder.is_some() {
+                    let is_binary_bind =
+                        entry.is_some_and(|entry| entry.type_name.eq_ignore_ascii_case("BINARY"));
+                    if !is_binary_bind {
+                        *value = binary_hex_expr(value.clone());
+                        rewritten = true;
+                    }
+                }
+            }
+        }
+        return Ok(rewritten);
+    }
+    let mut rewritten = false;
+    rewrite_binary_source(&mut source.body, &binary_positions, &mut rewritten).await?;
+    Ok(rewritten)
+}
+
+async fn rewrite_binary_source(
+    body: &mut SetExpr,
+    positions: &[usize],
+    rewritten: &mut bool,
+) -> Result<(), EmulatorError> {
+    if let SetExpr::SetOperation { left, right, .. } = body {
+        Box::pin(rewrite_binary_source(left, positions, rewritten)).await?;
+        Box::pin(rewrite_binary_source(right, positions, rewritten)).await?;
+        return Ok(());
+    }
+    match body {
+        SetExpr::Select(select) => {
+            rewrite_binary_projection(select, positions, rewritten);
+            Ok(())
+        }
+        SetExpr::Query(query) => {
+            Box::pin(rewrite_binary_source(&mut query.body, positions, rewritten)).await
+        }
+        _ => Ok(()),
+    }
+}
+
+fn rewrite_binary_projection(select: &mut Select, positions: &[usize], rewritten: &mut bool) {
+    for position in positions {
+        let Some(item) = select.projection.get_mut(*position) else {
+            continue;
+        };
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) => expr,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        let is_string = matches!(
+            &*expr,
+            Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
+        );
+        if is_string {
+            *expr = binary_hex_expr(expr.clone());
+            *rewritten = true;
+        }
+    }
+}
+
+fn binary_hex_expr(expr: Expr) -> Expr {
+    crate::engine::tz_udf::function_expr("sf_binary_from_hex", vec![expr])
 }
 
 pub async fn rewrite_update_tz(
