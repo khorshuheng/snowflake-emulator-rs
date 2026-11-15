@@ -46,10 +46,9 @@ Implemented:
 Not implemented yet:
 
 - `MERGE`
-- Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`) and `AUTOINCREMENT`
-  continuity: the next value is derived from the column maximum, so values are
-  reused after the row holding the maximum is deleted, and concurrent inserts
-  into one table are not serialized
+- Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`). `AUTOINCREMENT` values are
+  tracked in memory per table column (seeded once from the column maximum), so
+  they survive deletes but not a restart
 - Governance clauses on `CREATE TABLE` (`WITH ROW ACCESS POLICY`, `WITH TAG`,
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator

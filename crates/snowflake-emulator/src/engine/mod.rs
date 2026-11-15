@@ -1173,8 +1173,8 @@ impl Engine {
         enum Fill {
             /// The same expression for every row.
             Constant(Box<SqlExpr>),
-            /// `AUTOINCREMENT`/`IDENTITY`: one value per row, `last + step * n`.
-            Sequence { last: i64, step: i64 },
+            /// `AUTOINCREMENT`/`IDENTITY`: one value per row from `first`.
+            Sequence { first: i64, step: i64 },
         }
 
         let TableObject::TableName(name) = &insert.table else {
@@ -1200,6 +1200,22 @@ impl Engine {
             .map(object_name_last)
             .collect::<Vec<_>>();
         let declared = table_provider.columns().to_vec();
+        // A sequence has to know how many values this statement consumes before
+        // it can reserve them.
+        let values_rows = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Values(values)) => Some(values.rows.len() as i64),
+            _ => None,
+        };
+        let fill_count = match values_rows {
+            Some(rows) => rows,
+            None => match insert.source.as_deref() {
+                Some(source) => {
+                    self.count_query_rows(session, request, &source.to_string())
+                        .await?
+                }
+                None => return Ok(false),
+            },
+        };
         let mut fills: Vec<(String, Fill)> = Vec::new();
         for column in &declared {
             if explicit.iter().any(|name| name == &column.name) {
@@ -1217,21 +1233,15 @@ impl Engine {
                     })?;
                 fills.push((column.name.clone(), Fill::Constant(Box::new(expr))));
             } else if let Some(identity) = &column.identity {
-                // Internal lookups address storage keys (always lower case) and
-                // bypass the quoted-identifier lowering pass, so quote the key.
-                let qualified = format!(
-                    "{}.{}.{}",
-                    crate::model::ident::quote(&crate::catalog::normalize(&database)),
-                    crate::model::ident::quote(&crate::catalog::normalize(&schema)),
-                    crate::model::ident::quote(&crate::catalog::normalize(&table))
-                );
                 let base = self
-                    .next_identity_value(session, request, &qualified, column, identity)
+                    .reserve_identity_block(
+                        session, request, &database, &schema, &table, column, identity, fill_count,
+                    )
                     .await?;
                 fills.push((
                     column.name.clone(),
                     Fill::Sequence {
-                        last: base,
+                        first: base,
                         step: identity.step,
                     },
                 ));
@@ -1256,8 +1266,8 @@ impl Engine {
                 for (_, fill) in &fills {
                     row.push(match fill {
                         Fill::Constant(expr) => expr.as_ref().clone(),
-                        Fill::Sequence { last, step } => {
-                            sequence_literal(*last + *step * (row_index as i64 + 1))
+                        Fill::Sequence { first, step } => {
+                            sequence_literal(*first + *step * row_index as i64)
                         }
                     });
                 }
@@ -1269,8 +1279,8 @@ impl Engine {
             .map(|(_, fill)| match fill {
                 Fill::Constant(expr) => expr.to_string(),
                 // One value per row for set-based inserts.
-                Fill::Sequence { last, step } => {
-                    format!("{last} + {step} * (ROW_NUMBER() OVER ())")
+                Fill::Sequence { first, step } => {
+                    format!("{first} + {step} * (ROW_NUMBER() OVER () - 1)")
                 }
             })
             .collect::<Vec<_>>()
@@ -1284,26 +1294,15 @@ impl Engine {
         Ok(false)
     }
 
-    /// Current high-water mark of an `AUTOINCREMENT`/`IDENTITY` column.
-    ///
-    /// The emulator derives it from the column maximum instead of keeping a
-    /// separate sequence, so a generated value can be reused after the row that
-    /// held it is deleted.
-    async fn next_identity_value(
+    async fn count_query_rows(
         &self,
         session: &mut Session,
         request: &ExecuteRequest<'_>,
-        qualified_table: &str,
-        column: &DeclaredColumn,
-        identity: &ColumnIdentity,
+        source: &str,
     ) -> Result<i64, EmulatorError> {
-        let floor = identity.start - identity.step;
-        let sql = format!(
-            "SELECT CAST(COALESCE(MAX({column}), {floor}) AS BIGINT) FROM {qualified_table}",
-            column = crate::model::ident::quote(&column.name),
-        );
+        let sql = format!("SELECT COUNT(*) FROM ({source}) AS __sf_count");
         let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
-        let last = batches
+        let count = batches
             .first()
             .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
             .and_then(|batch| {
@@ -1313,7 +1312,74 @@ impl Engine {
                     .downcast_ref::<datafusion::arrow::array::Int64Array>()
                     .map(|values| values.value(0))
             })
-            .unwrap_or(floor);
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    /// Reserve `count` values of an `AUTOINCREMENT`/`IDENTITY` column and return
+    /// the first one.
+    ///
+    /// The sequence is seeded from the column maximum the first time it is used,
+    /// then advanced in memory, so two sessions inserting at the same time cannot
+    /// draw the same value.
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_identity_block(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        database: &str,
+        schema: &str,
+        table: &str,
+        column: &DeclaredColumn,
+        identity: &ColumnIdentity,
+        count: i64,
+    ) -> Result<i64, EmulatorError> {
+        let key = crate::catalog::sequence_key(database, schema, table, &column.name);
+        let floor = identity.start - identity.step;
+        if !self.catalog.has_sequence(&key) {
+            // Internal lookups address storage keys (always lower case) and skip
+            // the quoted-identifier lowering pass, so quote the key.
+            let qualified = format!(
+                "{}.{}.{}",
+                crate::model::ident::quote(&crate::catalog::normalize(database)),
+                crate::model::ident::quote(&crate::catalog::normalize(schema)),
+                crate::model::ident::quote(&crate::catalog::normalize(table))
+            );
+            let observed = self
+                .identity_max(session, request, &qualified, column)
+                .await?;
+            self.catalog.seed_sequence(&key, floor, observed);
+        }
+        Ok(self
+            .catalog
+            .reserve_sequence(&key, floor, identity.step, count.max(1)))
+    }
+
+    /// Highest value currently stored in an `AUTOINCREMENT`/`IDENTITY` column.
+    async fn identity_max(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        qualified_table: &str,
+        column: &DeclaredColumn,
+    ) -> Result<Option<i64>, EmulatorError> {
+        let sql = format!(
+            "SELECT CAST(MAX({column}) AS BIGINT) FROM {qualified_table}",
+            column = crate::model::ident::quote(&column.name),
+        );
+        let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
+        let last = batches
+            .first()
+            .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
+            .and_then(|batch| {
+                use datafusion::arrow::array::Array;
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .filter(|values| values.null_count() == 0)
+                    .map(|values| values.value(0))
+            });
         Ok(last)
     }
 
@@ -2052,6 +2118,18 @@ fn declared_column(
     declared.display = Some(crate::model::ident::display_ident(&column.name));
     for option in &column.options {
         apply_column_option(&mut declared, &option.option)?;
+    }
+    if declared.identity.is_some()
+        && !matches!(
+            declared.snowflake_type,
+            SnowflakeType::Integer | SnowflakeType::Number { .. }
+        )
+    {
+        return Err(EmulatorError::Unsupported(format!(
+            "AUTOINCREMENT/IDENTITY requires a NUMBER column, '{}' is {}",
+            declared.display_name(),
+            declared.snowflake_type.sql_type()
+        )));
     }
     Ok(declared)
 }

@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::memory::{
@@ -177,6 +177,10 @@ pub struct CatalogStore {
     catalogs: Arc<dyn CatalogProviderList>,
     databases: Arc<RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
+    /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
+    /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
+    /// generate the same value twice.
+    sequences: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl CatalogStore {
@@ -189,9 +193,52 @@ impl CatalogStore {
             catalogs,
             databases: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
+            sequences: Arc::new(Mutex::new(HashMap::new())),
         };
         store.load_existing().await?;
         Ok(store)
+    }
+
+    /// `true` once the sequence for a column has been seeded from the table.
+    pub fn has_sequence(&self, key: &str) -> bool {
+        self.sequences
+            .lock()
+            .map(|sequences| sequences.contains_key(key))
+            .unwrap_or(false)
+    }
+
+    /// Seed a sequence with the highest value the table already contains.
+    pub fn seed_sequence(&self, key: &str, floor: i64, observed: Option<i64>) {
+        if let Ok(mut sequences) = self.sequences.lock() {
+            let last = sequences.entry(key.to_string()).or_insert(floor);
+            if let Some(observed) = observed {
+                *last = (*last).max(observed);
+            }
+        }
+    }
+
+    /// Reserve `count` values and return the first one.
+    pub fn reserve_sequence(&self, key: &str, floor: i64, step: i64, count: i64) -> i64 {
+        let Ok(mut sequences) = self.sequences.lock() else {
+            return floor + step;
+        };
+        let last = sequences.entry(key.to_string()).or_insert(floor);
+        let first = *last + step;
+        *last = first + step * (count - 1).max(0);
+        first
+    }
+
+    /// Forget the sequences of a table that was dropped or replaced.
+    pub fn clear_sequences(&self, database: &str, schema: &str, table: &str) {
+        let prefix = format!(
+            "{}.{}.{}.",
+            normalize(database),
+            normalize(schema),
+            normalize(table)
+        );
+        if let Ok(mut sequences) = self.sequences.lock() {
+            sequences.retain(|key, _| !key.starts_with(&prefix));
+        }
     }
 
     pub fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
@@ -676,6 +723,7 @@ impl CatalogStore {
                 )));
             }
             schema_provider.deregister_table(&key)?;
+            self.clear_sequences(database, schema, table);
         }
         let path = self.table_path(database, schema, table);
         if path.exists() {
@@ -732,6 +780,7 @@ impl CatalogStore {
         let schema_provider = self.schema_provider(database, schema).await?;
         let key = normalize(table);
         let removed = schema_provider.deregister_table(&key)?.is_some();
+        self.clear_sequences(database, schema, table);
         let path = self.table_path(database, schema, table);
         if path.exists() {
             std::fs::remove_dir_all(path)?;
@@ -785,6 +834,17 @@ impl CatalogStore {
     fn database_path(&self, database: &str) -> PathBuf {
         self.root.join(normalize(database))
     }
+}
+
+/// Key of an `AUTOINCREMENT`/`IDENTITY` sequence.
+pub fn sequence_key(database: &str, schema: &str, table: &str, column: &str) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        normalize(database),
+        normalize(schema),
+        normalize(table),
+        normalize(column)
+    )
 }
 
 pub fn normalize(identifier: &str) -> String {

@@ -1,5 +1,7 @@
 """CREATE TABLE parity tests: column metadata, LIKE/CLONE, CTAS, identifiers."""
 
+import threading
+
 import snowflake.connector
 import pytest
 
@@ -266,3 +268,97 @@ def test_temporary_table_metadata(emulator_port):
         assert cursor.fetchall() == [(4, "q")]
     finally:
         connection.close()
+
+
+def test_autoincrement_generates_values(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE seq_t (id INT AUTOINCREMENT START 100 INCREMENT 5, v INT)")
+    cursor.execute("INSERT INTO seq_t (v) VALUES (1), (2)")
+    cursor.execute("INSERT INTO seq_t (v) SELECT v FROM seq_t")
+    cursor.execute("SELECT id FROM seq_t ORDER BY id")
+    assert cursor.fetchall() == [(100,), (105,), (110,), (115,)]
+    # Values are not reused after the rows that held them are deleted.
+    cursor.execute("DELETE FROM seq_t")
+    cursor.execute("INSERT INTO seq_t (v) VALUES (9)")
+    cursor.execute("SELECT id FROM seq_t")
+    assert cursor.fetchall() == [(120,)]
+
+
+def test_autoincrement_requires_a_number_column(connection):
+    cursor = connection.cursor()
+    with pytest.raises(snowflake.connector.errors.Error) as error:
+        cursor.execute("CREATE OR REPLACE TABLE seq_bad (id VARCHAR AUTOINCREMENT)")
+    assert "requires a NUMBER column" in str(error.value)
+
+
+def test_autoincrement_is_unique_across_sessions(emulator_port, connection):
+    setup = connect(emulator_port)
+    setup.cursor().execute("CREATE OR REPLACE TABLE seq_conc (id INT AUTOINCREMENT, v VARCHAR)")
+    setup.close()
+
+    errors = []
+
+    def worker(name):
+        session = connect(emulator_port)
+        try:
+            cursor = session.cursor()
+            for index in range(5):
+                cursor.execute(f"INSERT INTO seq_conc (v) VALUES ('{name}-{index}')")
+        except Exception as error:  # pragma: no cover - reported below
+            errors.append(str(error))
+        finally:
+            session.close()
+
+    threads = [threading.Thread(target=worker, args=(f"w{n}",)) for n in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    cursor = connection.cursor()
+    cursor.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM seq_conc")
+    assert cursor.fetchall() == [(10, 10)]
+
+
+def test_create_or_alter_table(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE TABLE oa_t (a INT)")
+    cursor.execute("CREATE OR ALTER TABLE oa_t (a INT, b VARCHAR DEFAULT 'x')")
+    assert list(describe(cursor, "oa_t")) == ["A", "B"]
+    cursor.execute("INSERT INTO oa_t (a) VALUES (1)")
+    cursor.execute("SELECT * FROM oa_t")
+    assert cursor.fetchall() == [(1, "x")]
+
+    # A string literal that happens to spell the clause must not steal the flag.
+    cursor.execute("SELECT 'CREATE OR ALTER TABLE stolen (a INT)'")
+    cursor.execute("CREATE TABLE stolen (a INT)")
+    with pytest.raises(snowflake.connector.errors.Error):
+        cursor.execute("CREATE TABLE stolen (a INT)")
+
+
+def test_ctas_column_list_without_types(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE TABLE ctas_names (p, q) AS SELECT 1, 'abc'")
+    columns = describe(cursor, "ctas_names")
+    assert list(columns) == ["P", "Q"]
+    assert columns["P"][1] == "NUMBER(38,0)"
+    assert columns["Q"][1] == "VARCHAR(16777216)"
+    cursor.execute("SELECT * FROM ctas_names")
+    assert cursor.fetchall() == [(1, "abc")]
+
+
+def test_create_table_requires_an_existing_namespace(connection):
+    cursor = connection.cursor()
+    with pytest.raises(snowflake.connector.errors.Error) as error:
+        cursor.execute("CREATE TABLE no_such_db.no_such_schema.t (a INT)")
+    assert "does not exist" in str(error.value)
+
+    cursor.execute("CREATE OR REPLACE DATABASE ns_db")
+    cursor.execute("CREATE TABLE ns_db.public.t (a INT)")
+    with pytest.raises(snowflake.connector.errors.Error) as error:
+        cursor.execute("CREATE TABLE ns_db.missing_schema.t (a INT)")
+    assert "does not exist" in str(error.value)
+    with pytest.raises(snowflake.connector.errors.Error) as error:
+        cursor.execute("USE DATABASE no_such_db")
+    assert "does not exist" in str(error.value)
