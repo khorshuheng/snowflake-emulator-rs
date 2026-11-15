@@ -543,6 +543,9 @@ pub struct DeclaredColumn {
     pub unique: bool,
     pub check_sql: Option<String>,
     pub references: Option<String>,
+    /// Set for the placeholder type of a `CREATE TABLE t (a, b) AS SELECT ...`
+    /// column list, which takes its type from the query.
+    pub inferred_type: bool,
 }
 
 impl Default for DeclaredColumn {
@@ -560,6 +563,7 @@ impl Default for DeclaredColumn {
             unique: false,
             check_sql: None,
             references: None,
+            inferred_type: false,
         }
     }
 }

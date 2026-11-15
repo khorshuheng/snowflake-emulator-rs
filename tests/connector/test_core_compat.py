@@ -132,6 +132,9 @@ def test_wide_number_arrow_keeps_precision(connection):
 
 def test_use_database_updates_session(connection):
     cursor = connection.cursor()
+    # CREATE TABLE no longer creates a missing namespace implicitly, and
+    # Snowflake refuses to switch to a database that does not exist.
+    cursor.execute("CREATE DATABASE IF NOT EXISTS ALT_DB")
     cursor.execute("USE DATABASE ALT_DB")
     cursor.execute("CREATE TABLE t3 (a INT)")
     cursor.execute("INSERT INTO t3 VALUES (5)")

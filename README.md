@@ -25,6 +25,12 @@ Implemented:
   `ALTER TABLE ... ADD COLUMN`, `TRUNCATE TABLE`
 - `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
   `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them
+- `AUTOINCREMENT`/`IDENTITY` columns generate their next value when a column is
+  omitted from an `INSERT`
+- `CREATE OR ALTER TABLE` (creates the table, or adds the columns it declares)
+  and `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
+- `CREATE TABLE` requires the database and schema to exist, and `USE` validates
+  the namespace; `CREATE DATABASE` creates the `PUBLIC` schema like Snowflake
 - `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by
   `SHOW TABLES`: table kind, `COMMENT`, `CLUSTER BY`, `DATA_RETENTION_TIME_IN_DAYS`
 - Session-scoped `TEMPORARY` tables, kept outside the permanent storage tree and
@@ -40,8 +46,10 @@ Implemented:
 Not implemented yet:
 
 - `MERGE`
-- `AUTOINCREMENT`/`IDENTITY` sequences (omitting such a column raises an error
-  instead of generating a value)
+- Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`) and `AUTOINCREMENT`
+  continuity: the next value is derived from the column maximum, so values are
+  reused after the row holding the maximum is deleted, and concurrent inserts
+  into one table are not serialized
 - Governance clauses on `CREATE TABLE` (`WITH ROW ACCESS POLICY`, `WITH TAG`,
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator

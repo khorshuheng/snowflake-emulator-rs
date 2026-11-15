@@ -37,7 +37,8 @@ def test_column_metadata_roundtrip(connection):
         "  id INT NOT NULL,"
         "  qty INT DEFAULT 5,"
         "  label VARCHAR COMMENT 'the label',"
-        "  seq INT AUTOINCREMENT START 10 INCREMENT 2"
+        "  seq INT AUTOINCREMENT START 10 INCREMENT 2,"
+        "  query_col INT"
         ")"
     )
     columns = describe(cursor, "meta_t")
@@ -46,11 +47,10 @@ def test_column_metadata_roundtrip(connection):
     assert columns["LABEL"][9] == "the label"  # comment
     assert columns["SEQ"][4].startswith("AUTOINCREMENT START 10 INCREMENT 2")
 
-    # AUTOINCREMENT sequences are not implemented, so omitting the column fails
-    # with an explicit error instead of silently writing NULL.
-    with pytest.raises(snowflake.connector.errors.Error) as error:
-        cursor.execute("INSERT INTO meta_t (id) VALUES (1)")
-    assert "AUTOINCREMENT" in str(error.value)
+    # Omitting an AUTOINCREMENT column generates the next sequence value.
+    cursor.execute("INSERT INTO meta_t (id) VALUES (1), (2)")
+    cursor.execute("SELECT id, seq FROM meta_t ORDER BY id")
+    assert cursor.fetchall() == [(1, 10), (2, 12)]
 
 
 def test_column_defaults_are_applied(connection):

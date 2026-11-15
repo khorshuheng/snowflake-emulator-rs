@@ -90,6 +90,8 @@ struct SidecarColumn {
     check_sql: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     references: Option<String>,
+    #[serde(default)]
+    inferred_type: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +301,7 @@ impl CatalogStore {
                 unique: column.unique,
                 check_sql: column.check_sql,
                 references: column.references,
+                inferred_type: column.inferred_type,
             });
         }
         Some((columns, sidecar.properties.unwrap_or_default()))
@@ -340,6 +343,7 @@ pub(crate) fn write_schema_sidecar(
                 unique: column.unique,
                 check_sql: column.check_sql.clone(),
                 references: column.references.clone(),
+                inferred_type: column.inferred_type,
             })
             .collect(),
     };

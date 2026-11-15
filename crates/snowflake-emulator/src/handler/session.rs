@@ -48,10 +48,20 @@ pub async fn login(
     let token = session.lock().await.token.clone();
     {
         let mut session = session.lock().await;
-        if let Some(database) = &query.database_name {
+        // Clients send empty `databaseName`/`schemaName` when they do not pin a
+        // namespace; an empty value must not wipe the configured default.
+        if let Some(database) = query
+            .database_name
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             session.database = database.to_uppercase();
         }
-        if let Some(schema) = &query.schema_name {
+        if let Some(schema) = query
+            .schema_name
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             session.schema = schema.to_uppercase();
         }
         if let Some(warehouse) = &query.warehouse {
