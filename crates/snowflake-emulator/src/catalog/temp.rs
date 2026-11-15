@@ -136,6 +136,12 @@ impl TempStore {
         let schema_provider = self.ensure_schema(database, schema)?;
         let key = normalize(table);
         if let Some(existing) = schema_provider.table(&key).await? {
+            if !super::is_emulator_table(&existing) {
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW.",
+                    properties.display(table)
+                )));
+            }
             if !or_replace {
                 return Err(EmulatorError::TableExists(format!(
                     "{database}.{schema}.{table}"
