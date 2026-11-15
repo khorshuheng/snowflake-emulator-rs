@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use url::Url;
 
 use crate::error::EmulatorError;
-use crate::model::types::{DeclaredColumn, SnowflakeType};
+use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
 mod table;
@@ -53,10 +53,13 @@ pub struct TableSnapshot {
     pub name: String,
     pub columns: Vec<DeclaredColumn>,
     pub path: PathBuf,
+    pub properties: TableProperties,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SchemaSidecar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    properties: Option<TableProperties>,
     columns: Vec<SidecarColumn>,
 }
 
@@ -65,6 +68,103 @@ struct SidecarColumn {
     name: String,
     #[serde(rename = "type")]
     sql_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<String>,
+    #[serde(default = "default_true")]
+    nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<SidecarIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collation: Option<String>,
+    #[serde(default)]
+    primary_key: bool,
+    #[serde(default)]
+    unique: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    references: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SidecarIdentity {
+    start: i64,
+    step: i64,
+    order: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Physical table kind, mirroring the Snowflake `kind` column of `SHOW TABLES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableKind {
+    #[default]
+    Permanent,
+    Transient,
+    Temporary,
+}
+
+impl TableKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Permanent => "TABLE",
+            Self::Transient => "TRANSIENT",
+            Self::Temporary => "TEMPORARY",
+        }
+    }
+}
+
+/// Table-level DDL metadata that Snowflake surfaces through `SHOW TABLES`,
+/// `DESCRIBE TABLE`, and `INFORMATION_SCHEMA`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TableProperties {
+    /// Snowflake display name (quoted identifiers keep their case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub kind: TableKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_retention_time_in_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_extension_time_in_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_tracking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ddl_collation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_schema_evolution: Option<bool>,
+}
+
+impl TableProperties {
+    pub fn display(&self, name: &str) -> String {
+        match &self.display_name {
+            Some(display) => display.clone(),
+            None => crate::model::types::snowflake_name(name),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.kind.label()
+    }
+
+    /// Clustering key rendered the way Snowflake shows it in `SHOW TABLES`.
+    pub fn cluster_by_display(&self) -> String {
+        if self.cluster_by.is_empty() {
+            return String::new();
+        }
+        format!("LINEAR({})", self.cluster_by.join(", "))
+    }
 }
 
 #[derive(Clone)]
@@ -133,44 +233,43 @@ impl CatalogStore {
         }
 
         for (database, schema, table_name, path) in pending {
-            let columns = match self.read_sidecar(&path) {
-                Some(columns) => Some(columns),
+            let (columns, properties) = match self.read_sidecar(&path) {
+                Some(sidecar) => sidecar,
                 None => match load_table(&path).await {
                     Ok(table) => match table.table_provider().build().await {
                         Ok(provider) => {
                             let arrow_schema = provider.schema();
-                            Some(
+                            (
                                 arrow_schema
                                     .fields()
                                     .iter()
-                                    .map(|field| DeclaredColumn {
-                                        name: field.name().clone(),
-                                        snowflake_type:
+                                    .map(|field| {
+                                        DeclaredColumn::new(
+                                            field.name().clone(),
                                             crate::model::types::snowflake_type_for_arrow(
                                                 field.data_type(),
                                             ),
+                                        )
                                     })
                                     .collect(),
+                                TableProperties::default(),
                             )
                         }
-                        Err(_) => None,
+                        Err(_) => continue,
                     },
-                    Err(_) => None,
+                    Err(_) => continue,
                 },
-            };
-            let Some(columns) = columns else {
-                continue;
             };
             self.ensure_database(&database).await?;
             self.ensure_schema(&database, &schema).await?;
-            let provider = SnowflakeTable::new(path, columns).await?;
+            let provider = SnowflakeTable::new(path, columns, properties).await?;
             self.register_table_provider(&database, &schema, &table_name, Arc::new(provider))
                 .await?;
         }
         Ok(())
     }
 
-    fn read_sidecar(&self, path: &Path) -> Option<Vec<DeclaredColumn>> {
+    fn read_sidecar(&self, path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
         let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
         let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
         let mut columns = Vec::with_capacity(sidecar.columns.len());
@@ -178,19 +277,53 @@ impl CatalogStore {
             let snowflake_type = parse_sql_type(&column.sql_type)?;
             columns.push(DeclaredColumn {
                 name: column.name,
+                display: column.display,
                 snowflake_type,
+                nullable: column.nullable,
+                default_sql: column.default_sql,
+                identity: column.identity.map(|identity| ColumnIdentity {
+                    start: identity.start,
+                    step: identity.step,
+                    order: identity.order,
+                }),
+                comment: column.comment,
+                collation: column.collation,
+                primary_key: column.primary_key,
+                unique: column.unique,
+                check_sql: column.check_sql,
+                references: column.references,
             });
         }
-        Some(columns)
+        Some((columns, sidecar.properties.unwrap_or_default()))
     }
 
-    fn write_sidecar(&self, path: &Path, columns: &[DeclaredColumn]) -> Result<(), EmulatorError> {
+    fn write_sidecar(
+        &self,
+        path: &Path,
+        columns: &[DeclaredColumn],
+        properties: &TableProperties,
+    ) -> Result<(), EmulatorError> {
         let sidecar = SchemaSidecar {
+            properties: Some(properties.clone()),
             columns: columns
                 .iter()
                 .map(|column| SidecarColumn {
                     name: column.name.clone(),
                     sql_type: column.snowflake_type.sql_type(),
+                    display: column.display.clone(),
+                    nullable: column.nullable,
+                    default_sql: column.default_sql.clone(),
+                    identity: column.identity.as_ref().map(|identity| SidecarIdentity {
+                        start: identity.start,
+                        step: identity.step,
+                        order: identity.order,
+                    }),
+                    comment: column.comment.clone(),
+                    collation: column.collation.clone(),
+                    primary_key: column.primary_key,
+                    unique: column.unique,
+                    check_sql: column.check_sql.clone(),
+                    references: column.references.clone(),
                 })
                 .collect(),
         };
@@ -284,6 +417,7 @@ impl CatalogStore {
                                 name: table_name,
                                 columns: table.columns().to_vec(),
                                 path: table.path().to_path_buf(),
+                                properties: table.properties().clone(),
                             });
                         }
                     }
@@ -365,13 +499,76 @@ impl CatalogStore {
             .ok_or_else(|| EmulatorError::ObjectNotFound(format!("{database}.{schema}.{table}")))
     }
 
+    /// Declared columns of an existing table, used by `CREATE TABLE ... LIKE`
+    /// and `CREATE TABLE ... CLONE`.
+    pub fn columns_of(
+        &self,
+        provider: &Arc<dyn TableProvider>,
+        table: &str,
+    ) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+        (provider.as_ref() as &dyn Any)
+            .downcast_ref::<SnowflakeTable>()
+            .map(|table| table.columns().to_vec())
+            .ok_or_else(|| {
+                EmulatorError::Unsupported(format!(
+                    "'{table}' is not a table created by this emulator"
+                ))
+            })
+    }
+
+    /// Copy an existing Delta table directory into a new catalog entry.
+    ///
+    /// `CREATE TABLE ... CLONE` copies the column definitions and every row, so
+    /// copying the Delta directory keeps the data, the transaction log, and the
+    /// hidden `TIMESTAMP_TZ` offset columns intact.
+    pub async fn clone_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        source: &Path,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if normalize(schema) == "information_schema" {
+            return Err(EmulatorError::Unsupported(
+                "INFORMATION_SCHEMA is read-only".to_string(),
+            ));
+        }
+        let schema_provider = self.ensure_schema(database, schema).await?;
+        let key = normalize(table);
+        if let Some(existing) = schema_provider.table(&key).await? {
+            if !is_emulator_table(&existing) {
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW.",
+                    properties.display(table)
+                )));
+            }
+            if !or_replace {
+                return Err(EmulatorError::TableExists(format!(
+                    "{database}.{schema}.{table}"
+                )));
+            }
+            schema_provider.deregister_table(&key)?;
+        }
+        let path = self.table_path(database, schema, table);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        copy_dir(source, &path)?;
+        self.write_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        Ok(())
+    }
+
     pub async fn lookup_table_provider(
         &self,
         database: &str,
         schema: &str,
         table: &str,
-    ) -> Option<Arc<dyn TableProvider>> {
-        let key = normalize(database);
+    ) -> Option<Arc<dyn TableProvider>> {        let key = normalize(database);
         let catalog = self.databases.read().await.get(&key).cloned()?;
         let schema_provider = catalog.schema(&normalize(schema))?;
         schema_provider
@@ -403,6 +600,7 @@ impl CatalogStore {
         schema: &str,
         table: &str,
         columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
         if normalize(schema) == "information_schema" {
@@ -410,9 +608,22 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
+        if columns.is_empty() {
+            return Err(EmulatorError::Unsupported(format!(
+                "no columns were defined for table {database}.{schema}.{table}"
+            )));
+        }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
-        if schema_provider.table_exist(&key) {
+        if let Some(existing) = schema_provider.table(&key).await? {
+            if !is_emulator_table(&existing) {
+                // Snowflake keeps tables and views in one namespace and refuses to
+                // replace a view with a table, even with OR REPLACE.
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW.",
+                    properties.display(table)
+                )));
+            }
             if !or_replace {
                 return Err(EmulatorError::TableExists(format!(
                     "{database}.{schema}.{table}"
@@ -443,8 +654,8 @@ impl CatalogStore {
             );
         }
         let _ = builder.await?;
-        self.write_sidecar(&path, &columns)?;
-        let provider = SnowflakeTable::new(path, columns).await?;
+        self.write_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
         schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
         Ok(())
     }
@@ -455,11 +666,21 @@ impl CatalogStore {
         schema: &str,
         table: &str,
         columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
         batches: Vec<datafusion::arrow::array::RecordBatch>,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
-        self.create_table(database, schema, table, columns.clone(), or_replace)
-            .await?;
+        // The table is registered first and populated afterwards so that a write
+        // failure can be rolled back instead of leaving a half-built table behind.
+        self.create_table(
+            database,
+            schema,
+            table,
+            columns.clone(),
+            properties.clone(),
+            or_replace,
+        )
+        .await?;
         let path = self.table_path(database, schema, table);
         let storage_schema = Arc::new(Schema::new(
             columns
@@ -467,12 +688,25 @@ impl CatalogStore {
                 .flat_map(DeclaredColumn::storage_fields)
                 .collect::<Vec<Field>>(),
         ));
-        let batches = cast_batches_to_schema(&batches, &storage_schema)?;
-        let delta = load_table(&path).await?;
-        let _ = delta
-            .write(batches)
-            .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
-            .await?;
+        let result = async {
+            let batches = cast_batches_to_schema(&batches, &storage_schema)?;
+            if batches.is_empty() {
+                // A `CREATE TABLE ... AS SELECT` that returns no rows still creates
+                // an empty table, and an empty Delta commit is not needed for that.
+                return Ok(());
+            }
+            let delta = load_table(&path).await?;
+            let _ = delta
+                .write(batches)
+                .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = self.drop_table(database, schema, table).await;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -652,14 +886,19 @@ fn cast_batches_to_schema(
 ) -> Result<Vec<datafusion::arrow::array::RecordBatch>, EmulatorError> {
     let mut output = Vec::with_capacity(batches.len());
     for batch in batches {
+        if batch.num_columns() != schema.fields().len() {
+            return Err(EmulatorError::Sql(format!(
+                "the query returns {} columns but {} columns were declared",
+                batch.num_columns(),
+                schema.fields().len()
+            )));
+        }
         let mut arrays = Vec::with_capacity(schema.fields().len());
-        for field in schema.fields() {
-            let column = batch.column_by_name(field.name()).ok_or_else(|| {
-                EmulatorError::Sql(format!(
-                    "column '{}' is missing from the CTAS result",
-                    field.name()
-                ))
-            })?;
+        // Positional mapping: a CTAS column takes the name of the projected
+        // expression, which is not always a resolvable name (`SELECT 1` yields
+        // `Int64(1)`, a `TIMESTAMP_TZ` projection carries a hidden offset column).
+        for (index, field) in schema.fields().iter().enumerate() {
+            let column = batch.column(index);
             arrays.push(if column.data_type() == field.data_type() {
                 Arc::clone(column)
             } else {
@@ -672,6 +911,28 @@ fn cast_batches_to_schema(
         )?);
     }
     Ok(output)
+}
+
+/// `true` when the registered provider is an emulator table (as opposed to a
+/// DataFusion view, which shares the namespace).
+pub fn is_emulator_table(provider: &Arc<dyn TableProvider>) -> bool {
+    (provider.as_ref() as &dyn Any)
+        .downcast_ref::<SnowflakeTable>()
+        .is_some()
+}
+
+fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &destination)?;
+        } else {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn delta_struct_field(field: &Field) -> Result<deltalake::kernel::StructField, EmulatorError> {

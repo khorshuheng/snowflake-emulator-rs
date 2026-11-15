@@ -501,19 +501,113 @@ fn extract_binary_length(
     }
 }
 
+/// Snowflake `AUTOINCREMENT` / `IDENTITY` sequence parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnIdentity {
+    pub start: i64,
+    pub step: i64,
+    /// `ORDER` (true, the Snowflake default) or `NOORDER`.
+    pub order: bool,
+}
+
+impl Default for ColumnIdentity {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            step: 1,
+            order: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeclaredColumn {
+    /// Storage key: the lowercased identifier used for Delta fields, arrow
+    /// schemas, and DataFusion name resolution.
     pub name: String,
+    /// Snowflake display name: exactly as written when the identifier was
+    /// quoted, upper-cased when it was not. `None` means "derive from `name`".
+    pub display: Option<String>,
     pub snowflake_type: SnowflakeType,
+    pub nullable: bool,
+    /// Rendered `DEFAULT` expression, applied when the column is omitted.
+    pub default_sql: Option<String>,
+    pub identity: Option<ColumnIdentity>,
+    pub comment: Option<String>,
+    pub collation: Option<String>,
+    pub primary_key: bool,
+    pub unique: bool,
+    pub check_sql: Option<String>,
+    pub references: Option<String>,
+}
+
+impl Default for DeclaredColumn {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            display: None,
+            snowflake_type: SnowflakeType::Integer,
+            nullable: true,
+            default_sql: None,
+            identity: None,
+            comment: None,
+            collation: None,
+            primary_key: false,
+            unique: false,
+            check_sql: None,
+            references: None,
+        }
+    }
 }
 
 impl DeclaredColumn {
+    pub fn new(name: impl Into<String>, snowflake_type: SnowflakeType) -> Self {
+        Self {
+            name: name.into(),
+            snowflake_type,
+            ..Default::default()
+        }
+    }
+
+    /// Snowflake-visible column name.
+    pub fn display_name(&self) -> String {
+        match &self.display {
+            Some(display) => display.clone(),
+            None => snowflake_name(&self.name),
+        }
+    }
+
+    /// `true` when a `DEFAULT` expression exists; `AUTOINCREMENT`/`IDENTITY`
+    /// columns report the sequence as their default, like Snowflake does.
+    pub fn default_display(&self) -> Option<String> {
+        if let Some(default) = &self.default_sql {
+            return Some(default.clone());
+        }
+        self.identity.as_ref().map(|identity| {
+            if identity.order {
+                format!(
+                    "AUTOINCREMENT START {} INCREMENT {}",
+                    identity.start, identity.step
+                )
+            } else {
+                format!(
+                    "AUTOINCREMENT START {} INCREMENT {} NOORDER",
+                    identity.start, identity.step
+                )
+            }
+        })
+    }
+
     pub fn field(&self) -> Field {
         self.snowflake_type.field(&self.name)
     }
 
     pub fn storage_field(&self) -> Field {
-        Field::new(&self.name, self.snowflake_type.storage_arrow_type(), true)
+        Field::new(
+            &self.name,
+            self.snowflake_type.storage_arrow_type(),
+            self.nullable,
+        )
     }
 
     pub fn hidden_offset_name(&self) -> String {
@@ -616,13 +710,18 @@ impl ResultColumn {
             Some(fractional) => (None, fractional),
             None => column.snowflake_type.precision_scale(),
         };
+        let name = if output_name == column.name {
+            column.display_name()
+        } else {
+            snowflake_name(output_name)
+        };
         Self {
-            name: snowflake_name(output_name),
+            name,
             wire_type: column.snowflake_type.wire_type().to_string(),
             precision,
             scale,
             length: column.snowflake_type.length(),
-            nullable: true,
+            nullable: column.nullable,
             arrow_type: column.snowflake_type.arrow_type(),
         }
     }
