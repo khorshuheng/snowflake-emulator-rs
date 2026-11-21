@@ -555,21 +555,28 @@ impl Accumulator {
 }
 
 /// Consume up to `digits` fractional digits (none is legal).
+///
+/// The digits are a fraction of a second, so their scale comes from how many
+/// digits were *actually consumed*: `.123` under `FF3` is 123 ms, and `.1` under
+/// `FF3` is 100 ms (Snowflake pads on the right).
 fn take_optional_fraction(rest: &mut String, digits: u8) -> i64 {
     if digits == 0 {
         return 0;
     }
-    let text: String = rest
+    // Consume every digit; only the first `digits` are used, so extra precision
+    // is truncated rather than rejected.
+    let all: String = rest
         .chars()
         .take_while(|character| character.is_ascii_digit())
-        .take(usize::from(digits))
         .collect();
-    rest.drain(..text.len());
-    let mut nanos: i64 = text.parse().unwrap_or(0);
-    for _ in text.len()..usize::from(digits) {
-        nanos *= 10;
+    rest.drain(..all.len());
+    let used = &all[..all.len().min(usize::from(digits))];
+    if used.is_empty() {
+        return 0;
     }
-    nanos
+    let value: i64 = used.parse().unwrap_or(0);
+    let consumed = used.len() as u32;
+    value.saturating_mul(10_i64.pow(9 - consumed))
 }
 
 fn take_digits(rest: &mut String, min: usize, max: usize, original: &str) -> Result<i64, String> {
@@ -965,6 +972,29 @@ mod tests {
             parsed.wallclock.time(),
             NaiveTime::from_hms_opt(23, 22, 33).unwrap()
         );
+    }
+
+    #[test]
+    fn fractional_seconds_scale_from_the_digits_consumed() {
+        let cases = [
+            ("HH24:MI:SS.FF3", "11:22:33.123", 123_000_000),
+            ("HH24:MI:SS.FF3", "11:22:33.1", 100_000_000),
+            ("HH24:MI:SS.FF9", "11:22:33.123456789", 123_456_789),
+            ("HH24:MI:SS.FF", "11:22:33.5", 500_000_000),
+            ("HH24:MI:SS.FF3", "11:22:33", 0),
+            ("HH24:MI:SS.FF3", "11:22:33.123456", 123_000_000),
+        ];
+        for (format, text, expected) in cases {
+            let parsed = Format::parse(format)
+                .unwrap()
+                .parse_text(text, Century::default())
+                .unwrap_or_else(|error| panic!("{format} / {text}: {error}"));
+            assert_eq!(
+                parsed.wallclock.time().nanosecond(),
+                expected,
+                "{format} / {text}"
+            );
+        }
     }
 
     #[test]

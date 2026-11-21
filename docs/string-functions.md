@@ -398,7 +398,7 @@ operator or literal-level handling.
 | `LTRIM`, `RTRIM`, `TRIM` | `ok` | verified identical |
 | `RTRIMMED_LENGTH` | `udf` | ODBC semantics, not `LENGTH` |
 | `PARSE_IP`, `PARSE_URL` | `udf` | fixed-key OBJECT results |
-| `REPEAT` | `ok` | add Snowflake's size cap |
+| `REPEAT` | `udf` | 16 MiB cap enforced before allocating |
 | `REVERSE` | `ok` | |
 | `SOUNDEX`, `SOUNDEX_P123` | `udf` | classic algorithm, no DF equivalent |
 | `SPACE` | `udf` | trivial |
@@ -766,11 +766,168 @@ test suite is the natural place to pin it.
 - Result metadata no longer claims `FIXED` for text: the connector used to
   segfault decoding that payload.
 
+### What landed — phase 1 (string literals)
+
+| File | Change |
+|---|---|
+| `engine/str_lex.rs` | New: `decode_literals` owns Snowflake's full escape table (`\b \f \n \r \t \0 \ooo \xhh \uhhhh \Uhhhhhhhh`, unknown escape drops the backslash) and re-emits each literal canonically; `escape_literals` re-escapes backslashes after an AST is rendered to text. |
+| `engine/mod.rs` | The inbound pass runs in `Engine::execute` before the other normalisers; the outbound pass runs at every `to_string()` → parse boundary (`execute_query`, `describe_statement`, CTAS, `execute_query_data`). |
+
+Before this phase, the engine decoded escapes **twice** — once from the user's
+SQL, once after rendering the AST back to text — so `'a\\b'` became `a` + U+0008
+(the `b` eaten by `\b`) and `LENGTH('a\\b')` returned 2 instead of 3.
+
+### What landed — phase 2 (regex, LIKE, position)
+
+| File | Change |
+|---|---|
+| `engine/str_semantics.rs` | R3/R4: `RegexOptions` + `parse_regex_parameters` (rejects `g`), `compile_regex`, `anchor_pattern`, `like_match`, `position_of`, `char_to_byte`/`byte_to_char`. |
+| `engine/str_udf.rs` | `POSITION`/`CHARINDEX`, `RLIKE`/`REGEXP_LIKE`/`REGEXP`, `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR`, `REGEXP_SUBSTR_ALL`, `REGEXP_REPLACE`, `LIKE`, `ILIKE`. Compiled patterns are cached per invocation (bounded), matches are streamed rather than collected, and replacement/array results are size-capped. |
+| `engine/str_rewrite.rs` | `Expr::Like`/`ILike`/`RLike`/`Position` nodes rewritten (they never arrive as function calls), `LIKE ANY`/`LIKE ALL` expanded to `OR`/`AND` chains inside `Expr::Nested`, `CHARINDEX` folded into `POSITION`. |
+
+Two defects were found by these tests before they shipped: an expanded
+`LIKE ANY` chain rendered without parentheses (so `a LIKE ANY (…) AND b` became
+`A OR B AND b`, a different result), and the optional-argument paths treated an
+*omitted* argument as NULL.
+
+### What landed — phase 3a (split family, scalar)
+
+| File | Change |
+|---|---|
+| `engine/str_semantics.rs` | `split_all` (keeps empty parts, empty separator does not split), `split_part_nth` (negative counts from the end, `0` and out-of-range are empty), `strtok_all`/`strtok_nth` (character-set delimiters, empties dropped, `''` set leaves a non-empty subject whole). |
+| `engine/str_udf.rs` | `SPLIT`, `SPLIT_PART`, `STRTOK`, `STRTOK_TO_ARRAY`, `ARRAY_TO_STRING`. ARRAY results are canonical JSON text, so `ARRAY_TO_STRING(SPLIT(…), …)` round-trips through the same representation `FLATTEN` reads. |
+
+`STRTOK_SPLIT_TO_TABLE` / `SPLIT_TO_TABLE` are **not** in this phase: they are a
+row-source rewrite (the `FLATTEN` machinery in `engine/flatten_rewrite.rs`), not
+a scalar function, and land as phase 3b.
+
+### What landed — phase 3b (split table functions)
+
+`flatten_rewrite.rs` is now a general **row-source** rewriter: a `RowSourceKind`
+describes a row-generating table function (names, output columns, and a
+`RowShape` that says how its struct fields map to those columns), and the
+rewriter instantiates one derived `UNNEST` level per factor.
+
+`SPLIT_TO_TABLE` and `STRTOK_SPLIT_TO_TABLE` are `RowShape::Split`: they unnest
+the ARRAY that `SPLIT` / `STRTOK_TO_ARRAY` already produce, so there is still one
+`UNNEST` generator (`sf_flatten_list`) and one accessor family in the engine. Two
+field adjustments make the shape correct: `INDEX` is the 0-based unnest index + 1,
+and `VALUE` is `sf_json_text(...)` so the token text comes back rather than its
+JSON encoding.
+
+The whole statement gate (`mentions_row_source`) was previously the literal
+`flatten`, so `SPLIT_TO_TABLE` never reached the rewriter; it now matches any
+registered row source. Bare `value`/`index`/`seq` resolve to the row source when
+it is the only one and the base relation has no column of that name.
+
+### What landed — phase 4 (codecs, digests, compression, generators, similarity)
+
+| File | Change |
+|---|---|
+| `engine/str_codec.rs` | New: `BASE64_*` (3-arg encode with `max_line_length` and a custom alphabet, `TRY_*` variants), `HEX_*` (case argument), `MD5`/`MD5_BINARY`/`MD5_NUMBER_*`, `SHA1`/`SHA2` (+`_BINARY`, `_HEX` aliases, `digest_size`), `COMPRESS`/`DECOMPRESS_BINARY`/`DECOMPRESS_STRING` over SNAPPY/ZLIB/ZSTD/BZ2, `UUID_STRING` (v4 and v5), `RANDSTR`, `HASH`. |
+| `engine/str_misc.rs` | New: `EDITDISTANCE` (with `max_distance` and the negative→0 rule), `JAROWINKLER_SIMILARITY`, `RTRIMMED_LENGTH`, `SOUNDEX`/`SOUNDEX_P123`, `PARSE_URL`, `PARSE_IP`. |
+| `engine/str_rewrite.rs` | Name dispatch for the above, and `STARTSWITH`/`ENDSWITH` mapped onto DataFusion's `starts_with`/`ends_with` (the documented spelling has no underscore). |
+
+Defects caught in this phase by its own tests: `UUID_STRING()` failed because
+`variadic_any` rejects a zero-argument call (now a dedicated signature, marked
+volatile so a random UUID is not constant-folded); `HASH` was order-sensitive
+until the per-argument hashes were combined commutatively; `SOUNDEX_P123` was
+indistinguishable from `SOUNDEX` until the "keep the second letter's code" rule
+was implemented.
+
+### What landed — phase 5a (conversion and conditionals)
+
+| File | Change |
+|---|---|
+| `engine/str_udf.rs` | `TO_CHAR`/`TO_VARCHAR` dispatching on the runtime type (VARCHAR pass-through, BOOLEAN → `true`/`false`, numbers → decimal text, DATE/`TIMESTAMP_NTZ` through the shared formatter), `TO_BINARY`/`TRY_TO_BINARY` (HEX default, BASE64, UTF-8), and the internal `sf_str_check_length` guard. |
+| `engine/str_rewrite.rs` | `EQUAL_NULL` → `IS NOT DISTINCT FROM`, `IFF`/`NVL2`/`DECODE` → `CASE` (`DECODE` compares with `IS NOT DISTINCT FROM` so NULL matches NULL), `IFNULL` → `COALESCE`, `TO_CHAR`/`TO_VARCHAR`/`TO_BINARY`/`TRY_TO_BINARY` dispatch. |
+| `catalog/mod.rs`, `engine/mod.rs`, `error.rs` | `VARCHAR(n)` is enforced on write with Snowflake's error 100078 (`String '…' is too long and would be truncated`, SQLSTATE 22001). `INSERT` bypasses `catalog::write_batches` (DataFusion writes through the Delta provider), so the limit is also guarded on the insert value expressions; CTAS and other writes are caught in `write_batches`. |
+
+`VARCHAR(n)` is enforced by **character** count, never truncating, and only for an
+explicit length below the 16 MB default — `VARCHAR` without a length is not
+scanned on every write.
+
+### What landed — phase 5b (aggregates and collation)
+
+| File | Change |
+|---|---|
+| `engine/str_rewrite.rs` | `LISTAGG` → `string_agg` with Snowflake's default delimiter and its all-NULL rule; `HASH_AGG` → the registered UDAF; `COLLATE` accepted for the binary/case-sensitive specs and rejected otherwise; `COLLATION(expr)` → NULL. |
+| `engine/str_codec.rs` | `HASH_AGG` implemented as an `AggregateUDFImpl` + `Accumulator` (the first UDAF in the emulator): order-insensitive, NULL-participating, `0` for an empty group. |
+| `engine/str_udf.rs` | `sf_str_collate_unsupported`, which raises at evaluation time with a clear message instead of leaving an AST node the planner rejects. |
+
+`LISTAGG` is rewritten to `CASE WHEN COUNT(1) > 0 THEN COALESCE(string_agg(…), '')
+ELSE NULL END` so the two Snowflake rules that differ from `string_agg` both
+hold: an **all-NULL group returns `''`**, while a **group with no rows returns
+NULL**. `COLLATE` is honoured only where the emulator already matches Snowflake
+(`utf8`, `en-cs`, `binary`); a spec that would change comparison results
+(`en-ci`, any UTF-8 collation) raises instead of silently comparing byte-wise.
+
+### What landed — phase 5c (error typing and cast targets)
+
+| File | Change |
+|---|---|
+| `error.rs` | `TextTooLong` is now recovered **by type**: the guard returns `DataFusionError::External(EmulatorError::TextTooLong)`, and `EmulatorError::code`/`sql_state` walk the `source()` chain for the variant. The message match is kept only as a fallback for `deltalake`, which stringifies some write-path errors. |
+| `engine/cast_rewrite.rs` | New: casts whose target is a `DataType::Custom` — `NUMBER`/`NUMBER(p[,s])`, `BYTEINT`, `VARCHAR2(n)`, `NVARCHAR2(n)` — and `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` become planable types. `NUMBER` maps to `DECIMAL(38,0)`, `NUMBER(p)` to `DECIMAL(p,0)`. Names the parser already knows (`STRING`, `INT`, `DOUBLE`, `NUMERIC`, `DATETIME`, …) are left alone. |
+
+So `TO_CHAR(CAST(123.45 AS NUMBER(5,2)))` — the case that motivated the phase —
+now returns `123.45`, and `INSERT` into a `VARCHAR(n)` reports
+`100078 (22001)` on both the `VALUES` and `INSERT … SELECT` paths.
+
+### What landed — phase 6 (review fixes)
+
+Five defects found by a review pass over the whole branch (constructed inputs,
+not the suite):
+
+| # | Sev | Finding | Fix |
+|---|---|---|---|
+| R1 | high | `LISTAGG(…) OVER (…)` and `HASH_AGG(…) OVER (…)` dropped the window spec, turning a windowed aggregate into a plain one — the query then failed with a misleading "must be in GROUP BY" error. | `over` is preserved; a windowed `LISTAGG` skips the `COUNT(1)` wrapper, which cannot coexist with a window. |
+| R2 | high | A bare `value` in `ORDER BY` was resolved to the row source even when the base table had a `value` column, silently reordering the result. The `ORDER BY` visitor never received the base column list. | `FlattenContext` carries `base_columns`; the visitor is given them (a base column always wins). |
+| R3 | high | `DECOMPRESS_*` with `ZSTD` used `decode_all`, allocating the whole output **before** the 16 MiB check — a small highly-compressible payload was a memory bomb. | Streams through `Decoder` + `take(MAX + 1)`, like the ZLIB/BZ2 paths. |
+| R4 | medium | `*_DECODE_STRING` replaced invalid UTF-8 with U+FFFD, silently corrupting the value. | Raises (and returns NULL for `TRY_*`); `*_DECODE_BINARY` is unaffected. The old unit test had enshrined the lossy behaviour. |
+| R5 | high | `REPEAT` delegated to DataFusion, which only bounds at `i32::MAX` — `REPEAT('x', 20000000)` returned 20 MB, past Snowflake's 16 MiB VARCHAR limit. | `sf_str_repeat` enforces the cap before allocating; negative counts return `''`. |
+
+### What landed — phase 7 (structural follow-ups)
+
+| File | Change |
+|---|---|
+| `engine/str_regexp.rs` | New (466 lines): the regex family's implementation — five public functions, the bounded pattern cache, streaming match enumeration, `occurrence`/`group_num` extraction and replacement expansion. `str_udf` dispatches to it in one line per function. |
+| `engine/str_split.rs` | New (145 lines): `SPLIT`/`STRTOK_TO_ARRAY` (shared, one `tokenize` flag), `SPLIT_PART`, `STRTOK`, `ARRAY_TO_STRING`. |
+| `engine/str_udf.rs` | 2 373 → 1 853 lines; keeps the enum, arity/return-type tables, dispatch, the column helpers and the remaining families. |
+| `error.rs` | `is_too_long` is now provably text-independent on the typed path, tested with an error whose `Display` does **not** contain Snowflake's phrase; the fallback is documented as specific to `deltalake`'s `DeltaTableError::Generic(String)`. |
+
+The tests did not move with the code: they drive the public `sf_str_*`
+dispatch, so they cover the split without being duplicated.
+
+### What landed — phase 8 (conversion completeness)
+
+| File | Change |
+|---|---|
+| `engine/str_convert.rs` | New: `TO_BOOLEAN`/`TRY_TO_BOOLEAN` (Snowflake's fixed accept list; non-zero numerics true, `NaN`/`INF` rejected), `TO_DATE`/`DATE`/`TRY_TO_DATE` (format tokens, timestamp strings keep their date, magnitude-based integer epochs), `TO_TIME`/`TIME`/`TRY_TO_TIME`, `TRY_TO_TIMESTAMP` (+`_LTZ`/`_NTZ`/`_TZ` aliases), `FORMAT_STRING_TEMPLATE` (`{}`/`{N}`, `{{`/`}}` escapes). |
+| `engine/json_udf.rs` | `IS_VARCHAR`, `IS_NUMBER`, `IS_INTEGER`, `IS_DECIMAL`, `IS_DOUBLE`, `IS_BOOLEAN` alongside the existing `IS_OBJECT`/`IS_ARRAY`/`IS_NULL_VALUE`. |
+| `engine/str_udf.rs` | `any_text_values`, so `FORMAT_STRING_TEMPLATE` formats numeric and boolean arguments instead of requiring text. |
+| `service/encoding.rs` | **Pre-existing bug found by this phase:** the `TIME` encoder read the Arrow value buffer with `values()`, ignoring the null bitmap, so every NULL `TIME` reached the client as `00:00:00`. Now null-aware in all three time branches. |
+
+With this, every callable name in the researched surface either works or is a
+deliberate, documented exclusion (`SEARCH`, `SEARCH_IP`, `MD5_NUMBER`).
+
+### What landed — phase 9 (review of the delta)
+
+Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
+
+| # | Sev | Finding | Fix |
+|---|---|---|---|
+| S1 | high | `FORMAT_STRING_TEMPLATE('{}', 'a', 'b')` returned `'a'` — an extra value was silently dropped, contradicting `functions/format_string_template` ("if the number of placeholders does not match the number of provided values, the function returns an error"). | Placeholder positions are tracked and both under- and over-count are errors. |
+| S2 | high | `.FF3` in a format model mapped to `%.3f`, which *includes* a leading dot: `SS.FF3` became `%S.%.3f`, so fractional-second formats never parsed (`TRY_` returned NULL). | `.FFn` maps to chrono's `%.f`, which consumes the dot itself. |
+| S3 | medium | Any non-token *character* in a format model was rejected, so `'YYYY,MM,DD'` failed even though Snowflake treats separators as literals. | Separators pass through as literals; an unrecognised alphabetic run is still rejected by name (`'QQQQ'`). |
+| S4 | medium | Bare `HH` (HH12) was rejected. | Added, along with `MON`/`MONTH`, `FF`. |
+| S5 | medium | `FORMAT_STRING_TEMPLATE` could not render DATE/TIME/TIMESTAMP arguments, and the first attempt at the DATE branch passed **nanoseconds to `from_timestamp`** (which takes seconds) and swallowed the failure as `''`. | Date/time rendering added with range errors propagated, not defaulted. |
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
    `SUBSTR`, `LEFT`, `RIGHT`, `INSERT`, `LENGTH`, `TRIM`.
-2. `NUMBER`/`DECIMAL` arguments are rejected (`SUBSTR(s, CAST(1 AS NUMBER))`).
+2. ~~`NUMBER`/`DECIMAL` arguments are rejected~~ — fixed: a whole-number decimal
+   is a valid position, a fractional one is an error (not truncated).
 3. Computed text columns still report `charLength: 0` (§7); only table columns
    carry a declared length.
 4. `ASCII` of a non-ASCII character returns the code point; the docs only state
@@ -779,6 +936,72 @@ test suite is the natural place to pin it.
    count raise errors — the docs specify the ranges but not the outcome.
 6. `CONCAT`/`||` reject non-string operands, per `functions/concat`
    ("must be all strings, or all binary values").
+7. Tagged dollar quotes (`$tag$…$tag$`) are accepted; Snowflake documents only
+   `$$…$$`.
+8. A malformed unicode escape (`\u` with fewer than four hex digits) consumes
+   the hex digits it finds instead of raising; a surrogate code point falls back
+   to the literal letter.
+9. Regex patterns are POSIX-ERE-compatible in practice (the `regex` crate), but
+   patterns Snowflake rejects (non-greedy quantifiers) are accepted rather than
+   refused.
+10. `LIKE ANY (subquery)` is left unrewritten — the planner rejects it rather
+    than this layer expanding a subquery into an `OR` chain.
+11. `REGEXP_INSTR`/`REGEXP_SUBSTR` evaluate `position` as "start searching here",
+    so `^` still anchors to the beginning of the subject unless `m` is set.
+12. `SPLIT`/`SPLIT_PART` require a constant separator in Snowflake; this
+    implementation accepts a column separator too, and an omitted one is an error
+    rather than a parse failure.
+13. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
+    cannot see JSON `undefined` elements (the documented `ARRAY_CONSTRUCT(NULL)`
+    deviation).
+14. `SPLIT_TO_TABLE.SEQ` is constant `1`: Snowflake reports the *input record's*
+    sequence, which the per-row unnest cannot see. `INDEX` is correct.
+15. `SPLIT_TO_TABLE` requires its delimiter like Snowflake does; the rewriter
+    leaves a call without one to the planner to reject.
+16. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit
+    value; above 2^63-1 the emulator's `Int64` carries it negative.
+17. `HASH` is self-consistent and order-insensitive, but not bit-compatible with
+    Snowflake's unpublished algorithm.
+18. `RANDSTR` is deterministic per `gen` (xorshift) rather than reproducing
+    Snowflake's MT19937-64 sequence.
+19. `PARSE_URL.port` is text and `PARSE_IP` implements the documented key set
+    (family, ip_type, host, ip_fields, ranges, `hex_ipv6`) but not
+    `entity_analyzer`-based fields.
+20. `LIKE ANY (subquery)`/`REGEXP_*` `position` follow the emulator's own
+    scanning rules where Snowflake's docs are silent.
+21. `TO_CHAR` supports numeric values only *without* a format model; a numeric
+    format string (`'999,990.00'`) is rejected with a clear error rather than
+    silently ignored. `TO_CHAR` of a `VARIANT` is handled by `json_rewrite`
+    (`sf_json_text`), not here. `CAST(x AS NUMBER(p,s))` is supported through
+    `cast_rewrite`, so a cast decimal formats with its scale intact.
+22. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; the
+    `ON OVERFLOW` clause is not modelled.
+23. `HASH_AGG` is self-consistent (see deviation 17) and reports `0` for an empty
+    group.
+24. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
+    Snowflake's own precision/scale *limits* are not enforced beyond `DECIMAL`'s.
+25. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as
+    metadata and enforced on `INSERT`, but a cast returns the full value. The
+    docs are ambiguous about CAST, so this needs a live probe before changing.
+26. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
+    so a typed error cannot survive `INSERT … SELECT`; the 100078 mapping there
+    falls back to Snowflake's own message, pinned by a wire test. Fixing it
+    properly means owning the write execution instead of delegating to the Delta
+    provider.
+27. `IS_DATE`/`IS_TIME`/`IS_TIMESTAMP_*` are not implemented: a value stored in a
+    `VARIANT` is JSON text here, so the SQL type it arrived with is not
+    recoverable. The `IS_*` family covers the shapes JSON can represent.
+28. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
+    format specifications (`{:…}`) are rejected rather than ignored.
+29. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
+    AM/PM TZH`-free tokens plus literal separators; unsupported alphabetic tokens
+    error by name.
+30. Collation is *accepted* only for the binary/case-sensitive specs.
+31. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
+    remain unimplemented and are rejected with a clear error; they are a
+    subsystem of their own and nothing else in the surface depends on them. Case- or
+    accent-insensitive collations raise rather than silently comparing bytes, so
+    a query that needs them must fail rather than return wrong results.
 
 ---
 

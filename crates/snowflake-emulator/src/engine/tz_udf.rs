@@ -554,7 +554,11 @@ fn diff_part(part: &str, instant1: i64, offset1: i64, instant2: i64, offset2: i6
     }
 }
 
-fn format_timestamp(instant_nanos: i64, offset_minutes: i64, format: Option<&str>) -> String {
+pub(crate) fn format_timestamp(
+    instant_nanos: i64,
+    offset_minutes: i64,
+    format: Option<&str>,
+) -> String {
     let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
     let offset = offset_string(offset_minutes);
     match format {

@@ -11,8 +11,10 @@
 
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, ArrayRef, Int64Array, StringArray, StringViewArray};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, StringArray, StringViewArray,
+};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
@@ -24,7 +26,7 @@ use crate::model::types::SnowflakeType;
 use super::str_semantics;
 
 /// Snowflake's limit on a single VARCHAR value (16 MiB).
-const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
@@ -41,6 +43,28 @@ pub enum StrFunction {
     Unicode,
     Chr,
     Space,
+    Position,
+    Rlike,
+    Like,
+    ILike,
+    RegexpCount,
+    RegexpInstr,
+    RegexpSubstr,
+    RegexpSubstrAll,
+    RegexpReplace,
+    Split,
+    SplitPart,
+    Strtok,
+    StrtokToArray,
+    ArrayToString,
+    /// Internal: validates a `VARCHAR(n)` write and passes the value through.
+    CheckLength,
+    ToChar,
+    ToBinary,
+    TryToBinary,
+    /// Internal: raises for a collation specification this emulator cannot honour.
+    CollateUnsupported,
+    Repeat,
 }
 
 impl StrFunction {
@@ -56,6 +80,26 @@ impl StrFunction {
             Self::Unicode => "sf_str_unicode",
             Self::Chr => "sf_str_chr",
             Self::Space => "sf_str_space",
+            Self::Position => "sf_str_position",
+            Self::Rlike => "sf_str_rlike",
+            Self::Like => "sf_str_like",
+            Self::ILike => "sf_str_ilike",
+            Self::RegexpCount => "sf_str_regexp_count",
+            Self::RegexpInstr => "sf_str_regexp_instr",
+            Self::RegexpSubstr => "sf_str_regexp_substr",
+            Self::RegexpSubstrAll => "sf_str_regexp_substr_all",
+            Self::RegexpReplace => "sf_str_regexp_replace",
+            Self::Split => "sf_str_split",
+            Self::SplitPart => "sf_str_split_part",
+            Self::Strtok => "sf_str_strtok",
+            Self::StrtokToArray => "sf_str_strtok_to_array",
+            Self::ArrayToString => "sf_str_array_to_string",
+            Self::CheckLength => "sf_str_check_length",
+            Self::ToChar => "sf_str_to_char",
+            Self::ToBinary => "sf_str_to_binary",
+            Self::TryToBinary => "sf_str_try_to_binary",
+            Self::CollateUnsupported => "sf_str_collate_unsupported",
+            Self::Repeat => "sf_str_repeat",
         }
     }
 
@@ -71,6 +115,26 @@ impl StrFunction {
             "sf_str_unicode" => Self::Unicode,
             "sf_str_chr" => Self::Chr,
             "sf_str_space" => Self::Space,
+            "sf_str_position" => Self::Position,
+            "sf_str_rlike" => Self::Rlike,
+            "sf_str_like" => Self::Like,
+            "sf_str_ilike" => Self::ILike,
+            "sf_str_regexp_count" => Self::RegexpCount,
+            "sf_str_regexp_instr" => Self::RegexpInstr,
+            "sf_str_regexp_substr" => Self::RegexpSubstr,
+            "sf_str_regexp_substr_all" => Self::RegexpSubstrAll,
+            "sf_str_regexp_replace" => Self::RegexpReplace,
+            "sf_str_split" => Self::Split,
+            "sf_str_split_part" => Self::SplitPart,
+            "sf_str_strtok" => Self::Strtok,
+            "sf_str_strtok_to_array" => Self::StrtokToArray,
+            "sf_str_array_to_string" => Self::ArrayToString,
+            "sf_str_check_length" => Self::CheckLength,
+            "sf_str_to_char" => Self::ToChar,
+            "sf_str_to_binary" => Self::ToBinary,
+            "sf_str_try_to_binary" => Self::TryToBinary,
+            "sf_str_collate_unsupported" => Self::CollateUnsupported,
+            "sf_str_repeat" => Self::Repeat,
             _ => return None,
         })
     }
@@ -84,6 +148,34 @@ impl StrFunction {
             Self::Initcap => (1, Some(2)),
             Self::Concat => (1, None),
             Self::Ascii | Self::Unicode | Self::Chr | Self::Space => (1, Some(1)),
+            Self::Position => (2, Some(3)),
+            // subject, pattern[, parameters] / [, escape]
+            Self::Rlike | Self::Like | Self::ILike => (2, Some(3)),
+            // subject, pattern[, position[, parameters]]
+            Self::RegexpCount => (2, Some(4)),
+            // subject, pattern[, position[, occurrence[, option[, parameters[, group_num]]]]]
+            Self::RegexpInstr => (2, Some(7)),
+            // subject, pattern[, position[, occurrence[, parameters[, group_num]]]]
+            Self::RegexpSubstr | Self::RegexpSubstrAll => (2, Some(6)),
+            // subject, pattern[, replacement[, position[, occurrence[, parameters]]]]
+            Self::RegexpReplace => (2, Some(6)),
+            // string, separator
+            Self::Split | Self::SplitPart => (2, Some(3)),
+            // string[, delimiter[, partNumber]]
+            Self::Strtok => (1, Some(3)),
+            // string[, delimiter]
+            Self::StrtokToArray => (1, Some(2)),
+            // array, separator
+            Self::ArrayToString => (2, Some(2)),
+            // value, declared length
+            Self::CheckLength => (2, Some(2)),
+            // value[, format]
+            Self::ToChar => (1, Some(2)),
+            // value[, format]
+            Self::ToBinary => (1, Some(2)),
+            Self::TryToBinary => (1, Some(2)),
+            Self::CollateUnsupported => (2, Some(2)),
+            Self::Repeat => (2, Some(2)),
         }
     }
 }
@@ -105,7 +197,14 @@ impl ScalarUDFImpl for StrUdf {
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match self.function {
             // SPACE returns blanks, not a number: it only *takes* an integer.
-            StrFunction::Ascii | StrFunction::Unicode => DataType::Int64,
+            StrFunction::Ascii | StrFunction::Unicode | StrFunction::Position => DataType::Int64,
+            StrFunction::RegexpCount | StrFunction::RegexpInstr => DataType::Int64,
+            StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => DataType::Boolean,
+            // ARRAY is stored as canonical JSON text everywhere in this emulator.
+            StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
+                DataType::Utf8
+            }
+            StrFunction::ToBinary | StrFunction::TryToBinary => DataType::Binary,
             _ => DataType::Utf8,
         })
     }
@@ -283,6 +382,310 @@ impl ScalarUDFImpl for StrUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
+            StrFunction::Position => {
+                let needles = text_column(&arrays[0])?;
+                let haystacks = text_column(&arrays[1])?;
+                let starts = opt_int_column(&arrays, 2)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    // An omitted `start` is 1; a NULL one makes the row NULL.
+                    let start = optional_value(&starts, row).unwrap_or(Some(1));
+                    output.push(match (needles.value(row), haystacks.value(row), start) {
+                        (Some(needle), Some(haystack), Some(start)) => Some(
+                            str_semantics::position_of(haystack, needle, start)
+                                .map_err(DataFusionError::Execution)?,
+                        ),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+            StrFunction::Like | StrFunction::ILike => {
+                let values = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let escapes = opt_text_column(&arrays, 2)?;
+                let ignore_case = self.function == StrFunction::ILike;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let escape = match optional_value(&escapes, row) {
+                        Some(None) => {
+                            output.push(None);
+                            continue;
+                        }
+                        Some(Some(escape)) => parse_escape(escape)?,
+                        None => None,
+                    };
+                    output.push(match (values.value(row), patterns.value(row)) {
+                        (Some(value), Some(pattern)) => Some(str_semantics::like_match(
+                            value,
+                            pattern,
+                            escape,
+                            ignore_case,
+                        )),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
+            }
+            StrFunction::Rlike => super::str_regexp::rlike(&arrays, length),
+            StrFunction::RegexpCount => super::str_regexp::regexp_count(&arrays, length),
+            StrFunction::RegexpInstr => super::str_regexp::regexp_instr(&arrays, length),
+            StrFunction::RegexpSubstr | StrFunction::RegexpSubstrAll => {
+                super::str_regexp::regexp_substr(
+                    &arrays,
+                    length,
+                    self.function == StrFunction::RegexpSubstrAll,
+                )
+            }
+            StrFunction::RegexpReplace => super::str_regexp::regexp_replace(&arrays, length),
+            StrFunction::Split | StrFunction::StrtokToArray => super::str_split::split_tokens(
+                &arrays,
+                length,
+                self.function == StrFunction::StrtokToArray,
+            ),
+            StrFunction::SplitPart => super::str_split::split_part(&arrays, length),
+            StrFunction::Strtok => super::str_split::strtok(&arrays, length),
+            StrFunction::ToChar => {
+                // Dispatch on the runtime type: STRING/VARIANT pass through,
+                // BOOLEAN renders true/false, numbers use the (documented
+                // subset) format model, and date/time types share the TIMESTAMP
+                // formatter with `SF_TZ_TO_CHAR`.
+                let value = &arrays[0];
+                let formats = opt_text_column(&arrays, 1)?;
+                let mut output = Vec::with_capacity(length);
+                match value.data_type() {
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                        let values = text_column(value)?;
+                        for row in 0..length {
+                            output.push(values.value(row).map(str::to_string));
+                        }
+                    }
+                    DataType::Boolean => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .ok_or_else(|| type_error(value))?;
+                        for row in 0..length {
+                            output.push((!values.is_null(row)).then(|| {
+                                if values.value(row) { "true" } else { "false" }.to_string()
+                            }));
+                        }
+                    }
+                    // Temporal values render through the date/time layer's
+                    // format model: the argument is a Snowflake picture
+                    // (`YYYY-MM-DD HH24:MI:SS.FF3`), not a chrono format string.
+                    DataType::Date32 => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::Date32Array>()
+                            .ok_or_else(|| type_error(value))?;
+                        for row in 0..length {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(if values.is_null(row) {
+                                None
+                            } else {
+                                let days = i64::from(values.value(row));
+                                let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
+                                    .map(|instant| instant.date_naive())
+                                    .unwrap_or_default();
+                                Some(temporal_text(
+                                    Some(date),
+                                    None,
+                                    None,
+                                    format,
+                                    super::dt_format::DATE_OUTPUT_FORMAT,
+                                )?)
+                            });
+                        }
+                    }
+                    DataType::Time32(_) | DataType::Time64(_) => {
+                        let nanos = time_nanos_column(value)?;
+                        for (row, nanos) in nanos.iter().enumerate().take(length) {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(match nanos {
+                                None => None,
+                                Some(nanos) => {
+                                    let time =
+                                        chrono::NaiveTime::from_num_seconds_from_midnight_opt(
+                                            u32::try_from(nanos.div_euclid(1_000_000_000))
+                                                .unwrap_or(0),
+                                            u32::try_from(nanos.rem_euclid(1_000_000_000))
+                                                .unwrap_or(0),
+                                        )
+                                        .unwrap_or_default();
+                                    Some(temporal_text(
+                                        None,
+                                        Some(time),
+                                        None,
+                                        format,
+                                        super::dt_format::TIME_OUTPUT_FORMAT,
+                                    )?)
+                                }
+                            });
+                        }
+                    }
+                    DataType::Timestamp(_, _) => {
+                        let values = timestamp_micros_column(value)?;
+                        for (row, micros) in values.iter().enumerate().take(length) {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(match micros {
+                                None => None,
+                                Some(micros) => {
+                                    let instant = chrono::DateTime::from_timestamp(
+                                        micros.div_euclid(1_000_000),
+                                        (micros.rem_euclid(1_000_000) * 1_000) as u32,
+                                    )
+                                    .unwrap_or_default();
+                                    Some(temporal_text(
+                                        Some(instant.date_naive()),
+                                        Some(instant.time()),
+                                        None,
+                                        format,
+                                        super::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT,
+                                    )?)
+                                }
+                            });
+                        }
+                    }
+                    // Numbers render as their plain decimal text. Snowflake's
+                    // numeric format models are a subsystem of their own; a
+                    // format argument here is rejected rather than ignored.
+                    other if is_numeric(other) => {
+                        let values = numeric_text_column(value)?;
+                        for row in 0..length {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            let Some(text_value) =
+                                values.get(row).and_then(|value| value.as_deref())
+                            else {
+                                output.push(None);
+                                continue;
+                            };
+                            if let Some(format) = format
+                                && !format.is_empty()
+                            {
+                                return Err(DataFusionError::Execution(format!(
+                                    "numeric format model '{format}' is not supported by TO_CHAR yet"
+                                )));
+                            }
+                            output.push(Some(text_value.to_string()));
+                        }
+                    }
+                    other => {
+                        return Err(DataFusionError::Execution(format!(
+                            "TO_CHAR/TO_VARCHAR does not support {other} values yet"
+                        )));
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            StrFunction::ToBinary | StrFunction::TryToBinary => {
+                let values = text_column(&arrays[0])?;
+                let formats = opt_text_column(&arrays, 1)?;
+                let tolerated = self.function == StrFunction::TryToBinary;
+                let mut output: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
+                for row in 0..length {
+                    let format = optional_value(&formats, row).unwrap_or(Some("HEX"));
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(format) = format else {
+                        output.push(None);
+                        continue;
+                    };
+                    let decoded = match format.to_ascii_uppercase().as_str() {
+                        // `HEX` is Snowflake's default binary input format.
+                        "HEX" => hex::decode(value)
+                            .map_err(|error| format!("invalid hexadecimal input: {error}")),
+                        "BASE64" => {
+                            use base64::Engine as _;
+                            base64::engine::general_purpose::STANDARD.decode(value.as_bytes())
+                        }
+                        .map_err(|error| format!("invalid base64 input: {error}")),
+                        "UTF-8" | "UTF8" => Ok(value.as_bytes().to_vec()),
+                        other => Err(format!(
+                            "'{other}' is not a supported binary format; expected HEX, BASE64 or UTF-8"
+                        )),
+                    };
+                    match decoded {
+                        Ok(bytes) => output.push(Some(bytes)),
+                        Err(error) if tolerated => {
+                            let _ = error;
+                            output.push(None);
+                        }
+                        Err(error) => return Err(DataFusionError::Execution(error)),
+                    }
+                }
+                let borrowed: Vec<Option<&[u8]>> =
+                    output.iter().map(|value| value.as_deref()).collect();
+                Ok(ColumnarValue::Array(Arc::new(
+                    datafusion::arrow::array::BinaryArray::from(borrowed),
+                )))
+            }
+            StrFunction::Repeat => {
+                // DataFusion's `repeat` only guards `i32::MAX`; Snowflake caps a
+                // VARCHAR at 16 MiB, so the limit is enforced before allocating.
+                let values = text_column(&arrays[0])?;
+                let counts = int_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(count) = counts.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    if count <= 0 {
+                        output.push(Some(String::new()));
+                        continue;
+                    }
+                    let bytes = value.len() as u64 * count as u64;
+                    if bytes > MAX_TEXT_BYTES {
+                        return Err(DataFusionError::Execution(format!(
+                            "REPEAT result of {bytes} bytes exceeds the {MAX_TEXT_BYTES}-byte limit"
+                        )));
+                    }
+                    output.push(Some(value.repeat(count as usize)));
+                }
+                text_output(output, &arrays[0])
+            }
+            StrFunction::CollateUnsupported => {
+                // `COLLATE` is honoured for the binary/case-sensitive defaults;
+                // anything else would change comparison results, so it fails
+                // loudly instead of silently comparing byte-wise.
+                let spec = text_column(&arrays[1])?;
+                let spec = spec.value(0).unwrap_or("").to_string();
+                Err(DataFusionError::Execution(format!(
+                    "Collation specification '{spec}' is not supported by this emulator"
+                )))
+            }
+            StrFunction::CheckLength => {
+                // `INSERT` reaches the Delta provider without passing through
+                // `catalog::write_batches`, so the declared `VARCHAR(n)` limit is
+                // enforced here, on the value itself.
+                let values = text_column(&arrays[0])?;
+                let limits = int_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    if let Some(limit) = limits.value(row) {
+                        let limit = limit.max(0) as usize;
+                        if value.chars().count() > limit {
+                            return Err(crate::error::EmulatorError::too_long_datafusion(
+                                &truncate_for_message(value),
+                            ));
+                        }
+                    }
+                    output.push(Some(value.to_string()));
+                }
+                text_output(output, &arrays[0])
+            }
+            StrFunction::ArrayToString => super::str_split::array_to_string(&arrays, length),
             StrFunction::Space => {
                 let counts = int_column(&arrays[0])?;
                 let mut output = Vec::with_capacity(length);
@@ -309,6 +712,91 @@ impl ScalarUDFImpl for StrUdf {
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
         }
+    }
+}
+
+/// Keep the offending value in the message bounded.
+fn truncate_for_message(value: &str) -> String {
+    const LIMIT: usize = 64;
+    if value.chars().count() <= LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(LIMIT).collect();
+    format!("{prefix}…")
+}
+
+/// Canonical JSON text for an ARRAY value, which is how this emulator stores
+/// `ARRAY` everywhere (see `docs/semi-structured-types.md`).
+pub(crate) fn json_array(values: impl Iterator<Item = String>) -> Result<String> {
+    let values = values
+        .map(serde_json::Value::String)
+        .collect::<Vec<serde_json::Value>>();
+    let text = crate::model::json::canonical(&serde_json::Value::Array(values));
+    if text.len() as u64 > MAX_TEXT_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "ARRAY result exceeds the {MAX_TEXT_BYTES}-byte limit"
+        )));
+    }
+    Ok(text)
+}
+
+/// The `ESCAPE` character of a `LIKE`, which must be exactly one character.
+fn parse_escape(text: &str) -> Result<Option<char>> {
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (None, _) => Ok(None),
+        (Some(character), None) => Ok(Some(character)),
+        _ => Err(DataFusionError::Execution(format!(
+            "LIKE escape must be a single character, got '{text}'"
+        ))),
+    }
+}
+
+/// Per-row view of an optional argument column.
+pub(crate) trait OptionalColumn {
+    type Value;
+    fn at(&self, row: usize) -> Option<Self::Value>;
+}
+
+impl OptionalColumn for IntColumn {
+    type Value = i64;
+
+    fn at(&self, row: usize) -> Option<i64> {
+        self.value(row)
+    }
+}
+
+impl<'a> OptionalColumn for TextColumn<'a> {
+    type Value = &'a str;
+
+    fn at(&self, row: usize) -> Option<&'a str> {
+        self.value(row)
+    }
+}
+
+/// `Some(value)` when the argument was supplied (value may be NULL), `None` when
+/// the call omitted it.
+pub(crate) fn optional_value<T: OptionalColumn>(
+    column: &Option<T>,
+    row: usize,
+) -> Option<Option<T::Value>> {
+    column.as_ref().map(|column| column.at(row))
+}
+
+pub(crate) fn opt_int_column(arrays: &[ArrayRef], index: usize) -> Result<Option<IntColumn>> {
+    match arrays.get(index) {
+        Some(array) => Ok(Some(int_column(array)?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn opt_text_column<'a>(
+    arrays: &'a [ArrayRef],
+    index: usize,
+) -> Result<Option<TextColumn<'a>>> {
+    match arrays.get(index) {
+        Some(array) => Ok(Some(text_column(array)?)),
+        None => Ok(None),
     }
 }
 
@@ -340,19 +828,194 @@ fn initcap(value: &str, delimiters: Option<&str>) -> String {
     output
 }
 
+fn is_numeric(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
+}
+
+/// Render any scalar as text: the form `FORMAT_STRING_TEMPLATE` and `TO_CHAR`
+/// need, since Snowflake formats whatever type the argument has.
+pub(crate) fn any_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    match array.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let column = text_column(array)?;
+            Ok((0..array.len())
+                .map(|row| column.value(row).map(str::to_string))
+                .collect())
+        }
+        DataType::Boolean => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| type_error(array))?;
+            Ok((0..values.len())
+                .map(|row| {
+                    (!values.is_null(row))
+                        .then(|| if values.value(row) { "true" } else { "false" }.to_string())
+                })
+                .collect())
+        }
+        other if is_numeric(other) => numeric_text_column(array),
+        // Dates and times render in their ISO form, which is what Snowflake
+        // shows for a value formatted by a template. `from_timestamp` takes
+        // seconds, so a day count is multiplied by 86 400, not by nanoseconds.
+        DataType::Date32 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Date32Array>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let seconds = i64::from(values.value(row)) * 86_400;
+                    let stamp = chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
+                        DataFusionError::Execution(format!("date {seconds}s is out of range"))
+                    })?;
+                    Ok(Some(stamp.format("%Y-%m-%d").to_string()))
+                })
+                .collect()
+        }
+        DataType::Time64(_) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Time64NanosecondArray>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let nanos = values.value(row);
+                    let stamp = chrono::DateTime::from_timestamp(
+                        nanos.div_euclid(1_000_000_000),
+                        nanos.rem_euclid(1_000_000_000) as u32,
+                    )
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!("time {nanos}ns is out of range"))
+                    })?;
+                    Ok(Some(stamp.format("%H:%M:%S%.f").to_string()))
+                })
+                .collect()
+        }
+        DataType::Timestamp(_, _) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::TimestampNanosecondArray>()
+                .ok_or_else(|| type_error(array))?;
+            Ok((0..values.len())
+                .map(|row| {
+                    (!values.is_null(row)).then(|| {
+                        chrono::DateTime::from_timestamp_nanos(values.value(row))
+                            .format("%Y-%m-%d %H:%M:%S%.f")
+                            .to_string()
+                    })
+                })
+                .collect())
+        }
+        DataType::Null => Ok(vec![None; array.len()]),
+        other => Err(type_error(array).context(format!("cannot render {other} as text"))),
+    }
+}
+
+/// Render numbers as text, preserving a decimal's scale.
+fn numeric_text_column(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    use datafusion::arrow::datatypes::{
+        Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    let render = |value: &dyn std::fmt::Display| value.to_string();
+    let values: Vec<Option<String>> = match array.data_type() {
+        DataType::Int8 => collect_numeric::<Int8Type>(array, |value| render(&value))?,
+        DataType::Int16 => collect_numeric::<Int16Type>(array, |value| render(&value))?,
+        DataType::Int32 => collect_numeric::<Int32Type>(array, |value| render(&value))?,
+        DataType::Int64 => collect_numeric::<Int64Type>(array, |value| render(&value))?,
+        DataType::UInt8 => collect_numeric::<UInt8Type>(array, |value| render(&value))?,
+        DataType::UInt16 => collect_numeric::<UInt16Type>(array, |value| render(&value))?,
+        DataType::UInt32 => collect_numeric::<UInt32Type>(array, |value| render(&value))?,
+        DataType::UInt64 => collect_numeric::<UInt64Type>(array, |value| render(&value))?,
+        DataType::Float32 => collect_numeric::<Float32Type>(array, |value| render(&value))?,
+        DataType::Float64 => collect_numeric::<Float64Type>(array, |value| render(&value))?,
+        DataType::Decimal128(_, scale) => {
+            let scale = *scale as i32;
+            collect_numeric::<Decimal128Type>(array, move |value| {
+                format_decimal_i128(value, scale)
+            })?
+        }
+        other => return Err(type_error(array).context(format!("numeric type {other}"))),
+    };
+    Ok(values)
+}
+
+/// Render every non-null value of a primitive numeric array.
+fn collect_numeric<T>(
+    array: &ArrayRef,
+    render: impl Fn(T::Native) -> String,
+) -> Result<Vec<Option<String>>>
+where
+    T: datafusion::arrow::array::ArrowPrimitiveType,
+    T::Native: Copy,
+    datafusion::arrow::array::PrimitiveArray<T>: Array,
+{
+    let values = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::PrimitiveArray<T>>()
+        .ok_or_else(|| type_error(array))?;
+    Ok((0..values.len())
+        .map(|row| (!values.is_null(row)).then(|| render(values.value(row))))
+        .collect())
+}
+
+/// `12345` with scale 2 renders as `123.45`.
+fn format_decimal_i128(value: i128, scale: i32) -> String {
+    if scale <= 0 {
+        return value.to_string();
+    }
+    let negative = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let (whole, fraction) = if digits.len() > scale {
+        digits.split_at(digits.len() - scale)
+    } else {
+        ("0", digits.as_str())
+    };
+    let padding = "0".repeat(scale.saturating_sub(fraction.len()));
+    format!(
+        "{}{}.{}{}",
+        if negative { "-" } else { "" },
+        whole,
+        padding,
+        fraction
+    )
+}
+
 /// Per-row borrowed view over the logical string types.
 ///
 /// Borrowing matters: a `SUBSTR` over a 1M-row column would otherwise copy every
 /// value into a fresh `String` before slicing it.
-enum TextColumn<'a> {
+pub(crate) enum TextColumn<'a> {
     Utf8(&'a StringArray),
     Large(&'a datafusion::arrow::array::LargeStringArray),
     View(&'a StringViewArray),
     Null,
 }
 
-impl TextColumn<'_> {
-    fn value(&self, row: usize) -> Option<&str> {
+impl<'a> TextColumn<'a> {
+    pub(crate) fn value(&self, row: usize) -> Option<&'a str> {
         match self {
             Self::Utf8(array) => (!array.is_null(row)).then(|| array.value(row)),
             Self::Large(array) => (!array.is_null(row)).then(|| array.value(row)),
@@ -362,7 +1025,7 @@ impl TextColumn<'_> {
     }
 }
 
-fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
+pub(crate) fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
     Ok(match array.data_type() {
         // A bare NULL literal is typed `Null`; every row is NULL, which is what
         // Snowflake does for any nullable argument.
@@ -391,7 +1054,7 @@ fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
 
 /// Keep the input string flavour (`Utf8`/`LargeUtf8`) so a projection does not
 /// silently change wire types just because a string function touched it.
-fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<ColumnarValue> {
+pub(crate) fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<ColumnarValue> {
     if *source.data_type() == DataType::LargeUtf8 {
         let array: datafusion::arrow::array::LargeStringArray = values.into();
         return Ok(ColumnarValue::Array(Arc::new(array)));
@@ -401,17 +1064,17 @@ fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<Columna
 
 /// Per-row integer view: integer types only, so `SUBSTR(s, 1.9)` is an error
 /// rather than a silent truncation.
-struct IntColumn {
+pub(crate) struct IntColumn {
     values: Vec<Option<i64>>,
 }
 
 impl IntColumn {
-    fn value(&self, row: usize) -> Option<i64> {
+    pub(crate) fn value(&self, row: usize) -> Option<i64> {
         self.values.get(row).copied().flatten()
     }
 }
 
-fn int_column(array: &ArrayRef) -> Result<IntColumn> {
+pub(crate) fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     macro_rules! collect {
         ($array_type:ty) => {{
             let array = array
@@ -425,6 +1088,56 @@ fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     }
     let values = match array.data_type() {
         DataType::Null => vec![None; array.len()],
+        // A decimal with no fractional part is a valid position, and Snowflake
+        // accepts one (`SUBSTR(s, TO_NUMBER('2'))`). A fractional argument is
+        // rejected rather than truncated.
+        DataType::Decimal128(_, scale) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+                .ok_or_else(|| type_error(array))?;
+            let scale = *scale;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let raw = values.value(row);
+                    if scale > 0 && raw % 10_i128.pow(scale as u32) != 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "position argument must be an integer, got {}.{:0width$}",
+                            raw / 10_i128.pow(scale as u32),
+                            (raw % 10_i128.pow(scale as u32)).abs(),
+                            width = scale as usize
+                        )));
+                    }
+                    let scaled = raw / 10_i128.pow(scale.max(0) as u32);
+                    i64::try_from(scaled).map(Some).map_err(|_| {
+                        DataFusionError::Execution("position argument is out of range".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        DataType::Float64 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let value = values.value(row);
+                    if value.fract() != 0.0 || !value.is_finite() {
+                        return Err(DataFusionError::Execution(format!(
+                            "position argument must be an integer, got {value}"
+                        )));
+                    }
+                    Ok(Some(value as i64))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
         DataType::Int64 => collect!(datafusion::arrow::array::Int64Array),
         DataType::Int32 => collect!(datafusion::arrow::array::Int32Array),
         DataType::Int16 => collect!(datafusion::arrow::array::Int16Array),
@@ -460,7 +1173,7 @@ fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     Ok(IntColumn { values })
 }
 
-fn type_error(array: &ArrayRef) -> DataFusionError {
+pub(crate) fn type_error(array: &ArrayRef) -> DataFusionError {
     DataFusionError::Execution(format!(
         "string function requires a VARCHAR or integer argument, got {}",
         array.data_type()
@@ -479,10 +1192,123 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::Unicode,
         StrFunction::Chr,
         StrFunction::Space,
+        StrFunction::Position,
+        StrFunction::Rlike,
+        StrFunction::Like,
+        StrFunction::ILike,
+        StrFunction::RegexpCount,
+        StrFunction::RegexpInstr,
+        StrFunction::RegexpSubstr,
+        StrFunction::RegexpSubstrAll,
+        StrFunction::RegexpReplace,
+        StrFunction::Split,
+        StrFunction::SplitPart,
+        StrFunction::Strtok,
+        StrFunction::StrtokToArray,
+        StrFunction::ArrayToString,
+        StrFunction::CheckLength,
+        StrFunction::ToChar,
+        StrFunction::ToBinary,
+        StrFunction::TryToBinary,
+        StrFunction::CollateUnsupported,
+        StrFunction::Repeat,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
     .collect()
+}
+
+/// Render one temporal value with a Snowflake picture (or the default).
+///
+/// `datetime_value` is wallclock text; the offset tokens render empty because a
+/// `TO_CHAR` on a non-TZ value has no offset to show.
+fn temporal_text(
+    date: Option<chrono::NaiveDate>,
+    time: Option<chrono::NaiveTime>,
+    offset_minutes: Option<i32>,
+    format: Option<&str>,
+    default: &str,
+) -> Result<String> {
+    let text = format.map(str::trim).filter(|text| !text.is_empty());
+    let parsed = match text {
+        Some(text) => super::dt_format::Format::parse(text).map_err(|error| {
+            DataFusionError::Execution(format!("invalid format '{text}': {error}"))
+        })?,
+        None => super::dt_format::Format::parse(default)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?,
+    };
+    Ok(parsed.render(date, time, offset_minutes))
+}
+
+/// Time values as nanoseconds since midnight.
+fn time_nanos_column(value: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    use datafusion::arrow::array::{
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    };
+    let mut output = Vec::with_capacity(value.len());
+    for row in 0..value.len() {
+        if value.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let nanos = match value.data_type() {
+            DataType::Time32(TimeUnit::Second) => value
+                .as_any()
+                .downcast_ref::<Time32SecondArray>()
+                .map(|values| i64::from(values.value(row)) * 1_000_000_000),
+            DataType::Time32(TimeUnit::Millisecond) => value
+                .as_any()
+                .downcast_ref::<Time32MillisecondArray>()
+                .map(|values| i64::from(values.value(row)) * 1_000_000),
+            DataType::Time64(TimeUnit::Microsecond) => value
+                .as_any()
+                .downcast_ref::<Time64MicrosecondArray>()
+                .map(|values| values.value(row) * 1_000),
+            DataType::Time64(TimeUnit::Nanosecond) => value
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .map(|values| values.value(row)),
+            _ => None,
+        };
+        output.push(nanos);
+    }
+    Ok(output)
+}
+
+/// Timestamp values as microseconds since the epoch.
+fn timestamp_micros_column(value: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    use datafusion::arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    let mut output = Vec::with_capacity(value.len());
+    for row in 0..value.len() {
+        if value.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let micros = match value.data_type() {
+            DataType::Timestamp(TimeUnit::Second, _) => value
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .map(|values| values.value(row) * 1_000_000),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .map(|values| values.value(row) * 1_000),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .map(|values| values.value(row)),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|values| values.value(row) / 1_000),
+            _ => None,
+        };
+        output.push(micros);
+    }
+    Ok(output)
 }
 
 /// Snowflake type of a string function's result, used for result metadata
@@ -492,7 +1318,15 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         // Only the code-point functions return a number. SPACE takes a number
         // and returns blanks; declaring it FIXED while returning Utf8 makes the
         // wire metadata lie about the payload (see `service/encoding.rs`).
-        StrFunction::Ascii | StrFunction::Unicode => Some(SnowflakeType::Integer),
+        StrFunction::Ascii
+        | StrFunction::Unicode
+        | StrFunction::Position
+        | StrFunction::RegexpCount
+        | StrFunction::RegexpInstr => Some(SnowflakeType::Integer),
+        StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => Some(SnowflakeType::Boolean),
+        StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
+            Some(SnowflakeType::Array)
+        }
         _ => Some(SnowflakeType::Text { length: None }),
     }
 }
@@ -564,6 +1398,21 @@ mod tests {
             .expect("expected Utf8");
         (0..array.len())
             .map(|row| (!array.is_null(row)).then(|| array.value(row).to_string()))
+            .collect()
+    }
+
+    fn bytes(value: ColumnarValue) -> Vec<Option<String>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+            .expect("expected Binary");
+        (0..array.len())
+            .map(|row| {
+                (!array.is_null(row)).then(|| String::from_utf8_lossy(array.value(row)).to_string())
+            })
             .collect()
     }
 
@@ -754,5 +1603,566 @@ mod tests {
     fn arity_is_validated() {
         assert!(run(StrFunction::Left, vec![strings(vec![Some("a")])]).is_err());
         assert!(run(StrFunction::Concat, vec![]).is_err());
+    }
+
+    fn booleans(value: ColumnarValue) -> Vec<Option<bool>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("expected Boolean");
+        (0..array.len())
+            .map(|row| (!array.is_null(row)).then(|| array.value(row)))
+            .collect()
+    }
+
+    fn strings_of(values: &[&str]) -> Arc<dyn Array> {
+        Arc::new(StringArray::from(
+            values.iter().map(|value| Some(*value)).collect::<Vec<_>>(),
+        ))
+    }
+
+    fn optional_strings(values: Vec<Option<&str>>) -> Arc<dyn Array> {
+        Arc::new(StringArray::from(values))
+    }
+
+    #[test]
+    fn rlike_anchors_both_ends() {
+        let out = run(
+            StrFunction::Rlike,
+            vec![
+                strings_of(&["ABC", "xABCx", "abc"]),
+                strings_of(&["ABC", "ABC", "ABC"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true), Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn rlike_honours_the_parameters_argument() {
+        let out = run(
+            StrFunction::Rlike,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["ABC"]),
+                optional_strings(vec![Some("i")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true)]);
+        // `g` is not a Snowflake parameter.
+        assert!(
+            run(
+                StrFunction::Rlike,
+                vec![
+                    strings_of(&["abc"]),
+                    strings_of(&["b"]),
+                    optional_strings(vec![Some("g")])
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn regexp_count_starts_at_position() {
+        let out = run(
+            StrFunction::RegexpCount,
+            vec![
+                strings_of(&["aXbXc", "aXbXc"]),
+                strings_of(&["X", "X"]),
+                ints(vec![Some(1), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn regexp_instr_occurrence_and_option() {
+        // occurrence selects the match, option 1 reports the offset after it.
+        let out = run(
+            StrFunction::RegexpInstr,
+            vec![
+                strings_of(&["aXbXc", "aXbXc", "aXbXc"]),
+                strings_of(&["X", "X", "X"]),
+                ints(vec![Some(1), Some(1), Some(1)]),
+                ints(vec![Some(1), Some(2), Some(1)]),
+                ints(vec![Some(0), Some(0), Some(1)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(2), Some(4), Some(3)]);
+    }
+
+    #[test]
+    fn regexp_instr_returns_zero_when_nothing_matches() {
+        let out = run(
+            StrFunction::RegexpInstr,
+            vec![strings_of(&["abc"]), strings_of(&["z"])],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(0)]);
+    }
+
+    #[test]
+    fn regexp_substr_occurrence_and_group() {
+        // Occurrence 2 without a `parameters` argument.
+        let second = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["a1b22c"]),
+                strings_of(&["[0-9]+"]),
+                ints(vec![Some(1)]),
+                ints(vec![Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(second), vec![Some("22".to_string())]);
+
+        // `e` with `group_num` extracts that group.
+        let grouped = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["(a)(b)"]),
+                ints(vec![Some(1)]),
+                ints(vec![Some(1)]),
+                optional_strings(vec![Some("ce")]),
+                ints(vec![Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(grouped), vec![Some("b".to_string())]);
+
+        // `e` alone defaults to group 1; a NULL parameter list is NULL.
+        let extracted = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["abc", "abc"]),
+                strings_of(&["(a)(b)", "(a)(b)"]),
+                ints(vec![Some(1), Some(1)]),
+                ints(vec![Some(1), Some(1)]),
+                optional_strings(vec![Some("e"), None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(extracted), vec![Some("a".to_string()), None]);
+    }
+
+    #[test]
+    fn regexp_substr_is_null_when_nothing_matches() {
+        let out = run(
+            StrFunction::RegexpSubstr,
+            vec![strings_of(&["abc"]), strings_of(&["z"])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
+    }
+
+    #[test]
+    fn regexp_substr_all_returns_a_json_array() {
+        let out = run(
+            StrFunction::RegexpSubstrAll,
+            vec![strings_of(&["a1b22c"]), strings_of(&["[0-9]+"])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("[\"1\",\"22\"]".to_string())]);
+    }
+
+    #[test]
+    fn regexp_replace_defaults_to_every_occurrence() {
+        let out = run(
+            StrFunction::RegexpReplace,
+            vec![
+                strings_of(&["aaa", "aaa"]),
+                strings_of(&["a", "a"]),
+                strings_of(&["b", "b"]),
+                ints(vec![Some(1), Some(1)]),
+                // occurrence omitted (all) vs occurrence 2.
+                ints(vec![None, Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("bbb".to_string()), Some("aba".to_string())]
+        );
+    }
+
+    #[test]
+    fn regexp_replace_expands_snowflake_back_references() {
+        let out = run(
+            StrFunction::RegexpReplace,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["(b)"]),
+                strings_of(&["[\\1]"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("a[b]c".to_string())]);
+    }
+
+    #[test]
+    fn like_uses_snowflake_escape_rules() {
+        // No ESCAPE: a backslash is not special, `%` stays a wildcard.
+        let plain = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["a%c", "a\\%c"]),
+                strings_of(&["a\\%c", "a\\%c"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(plain), vec![Some(false), Some(true)]);
+        // With ESCAPE, `!%` is a literal percent.
+        let escaped = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["a%c", "abc"]),
+                strings_of(&["a!%c", "a!%c"]),
+                optional_strings(vec![Some("!"), Some("!")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(escaped), vec![Some(true), Some(false)]);
+        // A NULL escape makes the row NULL.
+        let null_escape = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["a%"]),
+                optional_strings(vec![None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(null_escape), vec![None]);
+    }
+
+    #[test]
+    fn ilike_is_case_insensitive() {
+        let out = run(
+            StrFunction::ILike,
+            vec![strings_of(&["ABC"]), strings_of(&["abc"])],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true)]);
+    }
+
+    #[test]
+    fn position_defaults_to_the_start_and_returns_zero() {
+        // Without a `start` argument the search begins at 1.
+        let absent = run(
+            StrFunction::Position,
+            vec![
+                strings_of(&["b", "z", "", "é"]),
+                strings_of(&["abc", "abc", "abc", "héllo"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(absent), vec![Some(2), Some(0), Some(1), Some(2)]);
+        // A supplied `start` is honoured; past the end there is no match.
+        let supplied = run(
+            StrFunction::Position,
+            vec![
+                strings_of(&["b", "b"]),
+                strings_of(&["abc", "abc"]),
+                ints(vec![Some(3), Some(1)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(supplied), vec![Some(0), Some(2)]);
+    }
+
+    #[test]
+    fn position_with_a_null_argument_is_null() {
+        let out = run(
+            StrFunction::Position,
+            vec![strings_of(&["b"]), strings_of(&["abc"]), ints(vec![None])],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![None]);
+    }
+
+    #[test]
+    fn split_returns_a_json_array() {
+        let out = run(
+            StrFunction::Split,
+            vec![
+                strings_of(&["127.0.0.1", ",a,", "abc"]),
+                strings_of(&[".", ",", ""]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("[\"127\",\"0\",\"0\",\"1\"]".to_string()),
+                Some("[\"\",\"a\",\"\"]".to_string()),
+                Some("[\"abc\"]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_part_counts_from_either_end_and_is_empty_out_of_range() {
+        let out = run(
+            StrFunction::SplitPart,
+            vec![
+                strings_of(&["a,b,c", "a,b,c", "a,b,c", "a::b"]),
+                strings_of(&[",", ",", ",", "::"]),
+                ints(vec![Some(1), Some(-1), Some(9), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("a".to_string()),
+                Some("c".to_string()),
+                Some(String::new()),
+                Some("b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn strtok_takes_a_delimiter_set() {
+        let out = run(
+            StrFunction::Strtok,
+            vec![
+                strings_of(&["a@b.c", "a@b.c"]),
+                strings_of(&["@.", "@."]),
+                ints(vec![Some(1), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("a".to_string()), Some("b".to_string())]
+        );
+        // Omitted `delimiter` and `partNumber` default to ' ' and 1.
+        let defaults = run(StrFunction::Strtok, vec![strings_of(&["a b c"])]).unwrap();
+        assert_eq!(text(defaults), vec![Some("a".to_string())]);
+        // Out of range, negative, and NULL arguments are NULL.
+        let nulls = run(
+            StrFunction::Strtok,
+            vec![
+                strings_of(&["a b c", "a b c", "a b c"]),
+                strings_of(&[" ", " ", " "]),
+                ints(vec![Some(9), Some(-1), None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(nulls), vec![None, None, None]);
+    }
+
+    #[test]
+    fn strtok_to_array_defaults_to_a_space() {
+        let out = run(StrFunction::StrtokToArray, vec![strings_of(&["a b  c"])]).unwrap();
+        assert_eq!(text(out), vec![Some("[\"a\",\"b\",\"c\"]".to_string())]);
+    }
+
+    #[test]
+    fn array_to_string_renders_null_and_scalar_elements() {
+        let out = run(
+            StrFunction::ArrayToString,
+            vec![
+                strings_of(&["[\"a\",\"b\"]", "[1, true, \"Abc\", null]", "[]"]),
+                strings_of(&["-", "|", ","]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("a-b".to_string()),
+                Some("1|true|Abc|".to_string()),
+                Some(String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_functions_propagate_null() {
+        let out = run(
+            StrFunction::Split,
+            vec![strings_of(&["abc"]), optional_strings(vec![None])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
+        let out = run(
+            StrFunction::ArrayToString,
+            vec![optional_strings(vec![None]), strings_of(&[","])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
+    }
+
+    #[test]
+    fn to_char_dispatches_on_type() {
+        let booleans =
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false)])) as Arc<dyn Array>;
+        let out = run(StrFunction::ToChar, vec![booleans]).unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("true".to_string()), Some("false".to_string())]
+        );
+        let numbers = Arc::new(Int64Array::from(vec![Some(42), Some(-7)])) as Arc<dyn Array>;
+        let out = run(StrFunction::ToChar, vec![numbers]).unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("42".to_string()), Some("-7".to_string())]
+        );
+        // A VARCHAR passes through.
+        let out = run(StrFunction::ToChar, vec![strings(vec![Some("as-is")])]).unwrap();
+        assert_eq!(text(out), vec![Some("as-is".to_string())]);
+        // A numeric format model is rejected rather than ignored.
+        assert!(
+            run(
+                StrFunction::ToChar,
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(42)])) as Arc<dyn Array>,
+                    strings(vec![Some("999")]),
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn to_binary_decodes_each_format() {
+        let hex_out = run(StrFunction::ToBinary, vec![strings(vec![Some("414243")])]).unwrap();
+        assert_eq!(bytes(hex_out), vec![Some("ABC".to_string())]);
+        let base64_out = run(
+            StrFunction::ToBinary,
+            vec![strings(vec![Some("QUJD")]), strings(vec![Some("BASE64")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(base64_out), vec![Some("ABC".to_string())]);
+        let utf8_out = run(
+            StrFunction::ToBinary,
+            vec![strings(vec![Some("abc")]), strings(vec![Some("UTF-8")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(utf8_out), vec![Some("abc".to_string())]);
+        // TRY_ returns NULL; the plain form raises.
+        assert!(
+            run(
+                StrFunction::ToBinary,
+                vec![strings(vec![Some("zz")]), strings(vec![Some("HEX")])],
+            )
+            .is_err()
+        );
+        let tolerated = run(
+            StrFunction::TryToBinary,
+            vec![strings(vec![Some("zz")]), strings(vec![Some("HEX")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(tolerated), vec![None]);
+    }
+
+    #[test]
+    fn repeat_enforces_the_snowflake_size_cap() {
+        let ok = run(
+            StrFunction::Repeat,
+            vec![
+                strings(vec![Some("ab"), Some("x")]),
+                ints(vec![Some(2), Some(0)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(ok),
+            vec![Some("abab".to_string()), Some(String::new())]
+        );
+        // Negative counts repeat nothing.
+        let negative = run(
+            StrFunction::Repeat,
+            vec![strings(vec![Some("ab")]), ints(vec![Some(-3)])],
+        )
+        .unwrap();
+        assert_eq!(text(negative), vec![Some(String::new())]);
+        // Over the 16 MiB VARCHAR limit the query fails before allocating.
+        assert!(
+            run(
+                StrFunction::Repeat,
+                vec![strings(vec![Some("x")]), ints(vec![Some(20_000_000)])],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn decimal_arguments_are_positions_when_they_are_whole() {
+        // `TO_NUMBER('2')` is DECIMAL(38,0); `2.0` is a double.
+        let decimal = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![Some(2_i128)])
+                .with_precision_and_scale(38, 0)
+                .expect("valid decimal"),
+        ) as Arc<dyn Array>;
+        let out = run(
+            StrFunction::Left,
+            vec![strings(vec![Some("abcdef")]), decimal],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("ab".to_string())]);
+
+        let double = Arc::new(datafusion::arrow::array::Float64Array::from(vec![Some(
+            2.0,
+        )])) as Arc<dyn Array>;
+        let out = run(
+            StrFunction::Left,
+            vec![strings(vec![Some("abcdef")]), double],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("ab".to_string())]);
+
+        // A fractional position is rejected, not truncated.
+        let fractional = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![Some(25_i128)])
+                .with_precision_and_scale(38, 1)
+                .expect("valid decimal"),
+        ) as Arc<dyn Array>;
+        assert!(
+            run(
+                StrFunction::Left,
+                vec![strings(vec![Some("abcdef")]), fractional],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn check_length_passes_short_values_and_rejects_long_ones() {
+        let ok = run(
+            StrFunction::CheckLength,
+            vec![
+                strings(vec![Some("abc"), Some("héé")]),
+                ints(vec![Some(3), Some(3)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(ok),
+            vec![Some("abc".to_string()), Some("héé".to_string())]
+        );
+        // Character-counted, so 'héél' is four characters and overflows.
+        let over = run(
+            StrFunction::CheckLength,
+            vec![strings(vec![Some("héél")]), ints(vec![Some(3)])],
+        );
+        assert!(over.is_err());
+        // NULL passes through.
+        let null = run(
+            StrFunction::CheckLength,
+            vec![strings(vec![None]), ints(vec![Some(3)])],
+        )
+        .unwrap();
+        assert_eq!(text(null), vec![None]);
     }
 }

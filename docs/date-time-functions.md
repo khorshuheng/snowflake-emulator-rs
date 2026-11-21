@@ -794,3 +794,35 @@ Verified with `snowflake-connector-python` 5.2:
   is **not viable**: the connector fails with `InterfaceError 252005: Failed to
   convert rows` when a field declares `logicalType=TIMESTAMP_TZ` but carries
   `Utf8`. The struct layout stays.
+
+
+---
+
+## 11. Fourth phase: merging the string layer, and one format model
+
+`feat/string-functions` had moved 16 commits ahead and grown a second, chrono
+based conversion layer (`sf_conv_to_date/to_time/try_to_timestamp`, its own
+`chrono_format` translator, and a `TO_CHAR` that rendered dates with chrono
+directives). Merging it left two implementations of the same functions; the
+decision taken was that **this layer owns temporal conversion**, so:
+
+- `str_convert` keeps `TO_BOOLEAN`/`TRY_TO_BOOLEAN` and `FORMAT_STRING_TEMPLATE`;
+  its temporal conversions, `chrono_format`, `parse_date`, `parse_time` and
+  `parse_timestamp_nanos` are gone, and `str_rewrite` no longer maps
+  `TO_DATE`/`DATE`/`TO_TIME`/`TIME`/`TRY_TO_*` (they fall through to
+  `dt_rewrite`, which owns the documented element set, the session input
+  formats, the epoch-integer rule and the TZ offsets).
+- `TO_CHAR`/`TO_VARCHAR` on a DATE, TIME or TIMESTAMP renders through
+  `dt_format` with the Snowflake picture the caller wrote, and falls back to the
+  documented default for the value's type. Numbers keep the string layer's
+  dispatch (a numeric picture is still rejected rather than ignored).
+- The merge also brought two behaviours worth keeping: literal escape decoding
+  runs before every text-level normalisation (`str_lex::decode_literals`), and
+  `str_lex::escape_literals` re-escapes backslashes at every `to_string()` →
+  parse boundary.
+
+The merge caught a genuine bug in this layer that its own tests had missed:
+`FF<n>` parsing never scaled the digits to nanoseconds, so
+`TRY_TO_TIMESTAMP('…00.123', '…SS.FF3')` produced 123 *nanoseconds* instead of
+123 ms. Fractional parsing now scales by the digits actually consumed (`.1`
+under `FF3` is 100 ms), truncates extra precision, and is pinned by a unit test.

@@ -1135,3 +1135,25 @@ def test_tz_offsets_survive_the_row_path(session):
     session.execute("SELECT ts FROM tz_rows ORDER BY id")
     offsets = [row[0].utcoffset() for row in session.fetchall()]
     assert offsets == [datetime.timedelta(hours=2), datetime.timedelta(hours=5)]
+
+
+# --- TO_CHAR renders temporal pictures through the date/time layer ----------
+
+
+def test_to_char_renders_temporal_pictures(session):
+    # `TO_CHAR` takes a Snowflake picture, not a chrono format string.
+    assert one(session, "SELECT TO_CHAR('2024-02-15'::DATE, 'YYYY/MM/DD')") == "2024/02/15"
+    assert one(session, "SELECT TO_CHAR('2024-02-15'::DATE, 'MMMM D, YYYY')") == (
+        "February 15, 2024"
+    )
+    assert one(
+        session,
+        "SELECT TO_CHAR('2024-02-15 13:05:07'::TIMESTAMP_NTZ, 'DD-MON-YYYY HH24:MI:SS')",
+    ) == "15-Feb-2024 13:05:07"
+    assert one(session, "SELECT TO_CHAR(TO_TIME('13:05:07'), 'HH12:MI:SS AM')") == "01:05:07 PM"
+    # Without a picture the documented default for the value's type applies.
+    assert one(session, "SELECT TO_CHAR('2024-02-15'::DATE)") == "2024-02-15"
+    assert one(session, "SELECT TO_CHAR(TO_TIME('08:50:48'))") == "08:50:48"
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT TO_CHAR('2024-02-15'::DATE, 'WW')")
+    assert "format element" in str(error.value)
