@@ -44,6 +44,7 @@ mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
+mod window_rewrite;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -52,7 +53,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::{ParamValues, TableReference};
+use datafusion::common::{DFSchema, ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
@@ -1554,59 +1555,12 @@ impl Engine {
                 if let Some(snowflake_type) = json_udf::function_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
-                let is_sum = function.func.name().eq_ignore_ascii_case("sum");
-                let is_avg = function.func.name().eq_ignore_ascii_case("avg");
-                // `MEDIAN` and `PERCENTILE_CONT` declare `s + 3` for a fixed-point
-                // argument (`functions/median` prints `20.00000` for
-                // `DECIMAL(10,2)`); DataFusion keeps the input scale for the
-                // median and returns a double for the percentile.
-                let is_statistic = function.func.name().eq_ignore_ascii_case("median")
-                    || function.func.name().eq_ignore_ascii_case("percentile_cont");
-                if !is_sum && !is_avg && !is_statistic {
-                    return None;
-                }
                 let argument = function.params.args.first()?;
-                let data_type = match argument {
-                    LogicalExpr::Column(column) => aggregate
-                        .input
-                        .schema()
-                        .qualified_field_from_column(column)
-                        .ok()?
-                        .1
-                        .data_type()
-                        .clone(),
-                    // `AVG(a + b)` and friends: ask the planner for the
-                    // argument's type instead of giving up.
-                    other => other.get_type(aggregate.input.schema()).ok()?,
-                };
-                let snowflake_type = match data_type {
-                    // `SUM` keeps the argument's scale; `AVG` adds six digits
-                    // (docs example tables: AVG(INT) prints six decimals,
-                    // AVG(DECIMAL(10,5)) prints eleven).
-                    DataType::Decimal128(_, scale) => SnowflakeType::Number {
-                        precision: crate::model::types::MAX_PRECISION,
-                        scale: if is_avg {
-                            (scale.max(0) as u8)
-                                .saturating_add(6)
-                                .min(crate::model::types::MAX_SCALE)
-                        } else if is_statistic {
-                            agg_udf::statistics_scale(scale)
-                        } else {
-                            scale.max(0) as u8
-                        },
-                    },
-                    DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
-                    _ => SnowflakeType::Number {
-                        precision: crate::model::types::MAX_PRECISION,
-                        scale: if is_avg {
-                            6
-                        } else if is_statistic {
-                            3
-                        } else {
-                            0
-                        },
-                    },
-                };
+                let snowflake_type = numeric_aggregate_type(
+                    function.func.name(),
+                    argument,
+                    aggregate.input.schema(),
+                )?;
                 Some(DeclaredColumn::new(function.func.name(), snowflake_type))
             }
             LogicalPlan::Union(union) => {
@@ -1630,14 +1584,24 @@ impl Engine {
                 if let LogicalExpr::WindowFunction(function) = expression
                     && let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(udaf) =
                         &function.fun
-                    && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
+                {
+                    if let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
                         .or_else(|| json_udf::function_type(udaf.name()))
                         .or_else(|| {
                             agg_udf::aggregate_type(udaf.name(), function.params.args.len())
                         })
                         .or_else(|| agg_sketch::aggregate_type(udaf.name()))
-                {
-                    return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
+                    {
+                        return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
+                    }
+                    // The window form of `SUM`/`AVG`/`MEDIAN`/`PERCENTILE_CONT`
+                    // reports what the aggregate form does.
+                    if let Some(argument) = function.params.args.first()
+                        && let Some(snowflake_type) =
+                            numeric_aggregate_type(udaf.name(), argument, window.input.schema())
+                    {
+                        return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
+                    }
                 }
                 Box::pin(self.declared_from_plan(session, &window.input, index)).await
             }
@@ -1900,6 +1864,7 @@ impl Engine {
         self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
+        window_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) =
@@ -2483,6 +2448,7 @@ impl Engine {
         self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
+        window_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
@@ -2638,10 +2604,11 @@ impl Engine {
     /// count helper) rather than an AST, so the rewrites that every other path
     /// applies to the statement have to be applied here too; without them the
     /// same expression would behave differently inside a `CREATE TABLE AS
-    /// SELECT`. The chain matches `execute_query`: row sources (FLATTEN /
-    /// SPLIT_TO_TABLE), the semi-structured rewrite, then the string, date/time
-    /// and cast rewrites. An unparseable statement is passed through unchanged so
-    /// the normal error path still reports the parse error with better context.
+    /// SELECT`. The chain is the same one `execute_query` runs: row sources
+    /// (FLATTEN / SPLIT_TO_TABLE), the semi-structured rewrite, then the string,
+    /// aggregate, window, date/time and cast rewrites. An unparseable statement is
+    /// passed through unchanged so the normal error path still reports the parse
+    /// error with better context.
     async fn rewrite_statement_sql(
         &self,
         session: &Session,
@@ -2661,6 +2628,7 @@ impl Engine {
             json_rewrite::rewrite_statement(statement, &context)?;
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
+            window_rewrite::rewrite_statement(statement)?;
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
         }
@@ -3458,6 +3426,66 @@ fn is_text_arrow_type(data_type: &DataType) -> bool {
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
+}
+
+/// The declared Snowflake type of `SUM`/`AVG`/`MEDIAN`/`PERCENTILE_CONT`, which
+/// the argument decides.
+///
+/// `SUM` keeps the argument's scale where DataFusion widens the precision and
+/// `AVG` adds six digits (docs example tables: `AVG(INT)` prints six decimals,
+/// `AVG(DECIMAL(10,5))` prints eleven). `MEDIAN` and `PERCENTILE_CONT` declare
+/// `s + 3` for a fixed-point argument (`functions/median` prints `20.00000` for
+/// `DECIMAL(10,2)`); DataFusion keeps the input scale for the median and returns
+/// a double for the percentile. Both the aggregate and the window form of these
+/// functions report this type, so the two call sites share the rule.
+fn numeric_aggregate_type(
+    name: &str,
+    argument: &LogicalExpr,
+    schema: &DFSchema,
+) -> Option<SnowflakeType> {
+    let is_sum = name.eq_ignore_ascii_case("sum");
+    let is_avg = name.eq_ignore_ascii_case("avg");
+    let is_statistic =
+        name.eq_ignore_ascii_case("median") || name.eq_ignore_ascii_case("percentile_cont");
+    if !is_sum && !is_avg && !is_statistic {
+        return None;
+    }
+    let data_type = match argument {
+        LogicalExpr::Column(column) => schema
+            .qualified_field_from_column(column)
+            .ok()?
+            .1
+            .data_type()
+            .clone(),
+        // `AVG(a + b)` and friends: ask the planner for the argument's type
+        // instead of giving up.
+        other => other.get_type(schema).ok()?,
+    };
+    Some(match data_type {
+        DataType::Decimal128(_, scale) => SnowflakeType::Number {
+            precision: crate::model::types::MAX_PRECISION,
+            scale: if is_avg {
+                (scale.max(0) as u8)
+                    .saturating_add(6)
+                    .min(crate::model::types::MAX_SCALE)
+            } else if is_statistic {
+                agg_udf::statistics_scale(scale)
+            } else {
+                scale.max(0) as u8
+            },
+        },
+        DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
+        _ => SnowflakeType::Number {
+            precision: crate::model::types::MAX_PRECISION,
+            scale: if is_avg {
+                6
+            } else if is_statistic {
+                3
+            } else {
+                0
+            },
+        },
+    })
 }
 
 /// Snowflake allows a single-quoted variant key directly after `:`

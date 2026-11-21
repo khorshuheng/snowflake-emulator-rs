@@ -1359,3 +1359,383 @@ async fn semantic_definitions_cannot_reference_semantic_names() {
         .expect_err("metric-on-metric is not implemented, and must not be guessed");
     assert!(error.to_string().contains("semantic name"), "{error}");
 }
+
+#[tokio::test]
+async fn ranking_window_functions_default_to_the_whole_window() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ranked (id INTEGER, g VARCHAR, o INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO ranked VALUES (1,'A',1,10),(2,'A',2,20),(3,'A',3,30),(4,'B',1,40)")
+        .await;
+
+    // `functions-window-syntax`: for FIRST_VALUE, LAST_VALUE and NTH_VALUE "the
+    // default is the entire window … this behavior does not comply with the ANSI
+    // standard", so LAST_VALUE is the last row of the partition rather than the
+    // current one, and NTH_VALUE sees rows the current-row frame has not reached.
+    let result = harness
+        .exec("SELECT id, LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o) FROM ranked ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "30"],
+            vec!["2", "30"],
+            vec!["3", "30"],
+            vec!["4", "40"],
+        ]
+    );
+
+    let result = harness
+        .exec("SELECT id, NTH_VALUE(v, 2) OVER (PARTITION BY g ORDER BY o) FROM ranked ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "20"],
+            vec!["2", "20"],
+            vec!["3", "20"],
+            vec!["4", ""],
+        ],
+        "the partition with a single row has no second value"
+    );
+
+    // FIRST_VALUE is the same under either default, and an explicit frame still
+    // wins.
+    let result = harness
+        .exec("SELECT id, FIRST_VALUE(v) OVER (PARTITION BY g ORDER BY o) FROM ranked ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10"],
+            vec!["2", "10"],
+            vec!["3", "10"],
+            vec!["4", "40"],
+        ]
+    );
+
+    let result = harness
+        .exec(
+            "SELECT id, LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ranked ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10"],
+            vec!["2", "20"],
+            vec!["3", "30"],
+            vec!["4", "40"],
+        ],
+        "an explicit frame is not replaced by the default"
+    );
+
+    // An expression this pass rewrote reports the text the user wrote; the
+    // explicit-frame call above was left alone, so it keeps DataFusion's own
+    // naming, as every untouched window projection does.
+    let result = harness
+        .exec("SELECT id, LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o) FROM ranked ORDER BY id")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["ID", "LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o)"]
+    );
+}
+
+#[tokio::test]
+async fn ordered_set_aggregates_have_a_window_form() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE grouped (id INTEGER, g VARCHAR, v INTEGER)")
+        .await;
+    // Deliberately out of `id` order, so a missing WITHIN GROUP ordering shows.
+    harness
+        .exec("INSERT INTO grouped VALUES (3,'A',30),(1,'A',10),(2,'A',10),(4,'B',40)")
+        .await;
+
+    // LISTAGG's window form is `WITHIN GROUP (ORDER BY …) OVER ( [PARTITION BY] )`
+    // (`functions/listagg`); the ordering decides the element order.
+    let result = harness
+        .exec(
+            "SELECT id, LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) \
+             OVER (PARTITION BY g) FROM grouped ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10,10,30"],
+            vec!["2", "10,10,30"],
+            vec!["3", "10,10,30"],
+            vec!["4", "40"],
+        ]
+    );
+
+    let result = harness
+        .exec(
+            "SELECT id, LISTAGG(v, '-') WITHIN GROUP (ORDER BY id DESC) \
+             OVER (PARTITION BY g) FROM grouped ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result)[0],
+        vec!["1", "30-10-10"],
+        "a descending WITHIN GROUP reverses the element order"
+    );
+
+    // "When this function is called as a window function, it does not support an
+    // ORDER BY clause within the OVER clause" nor explicit window frames.
+    for sql in [
+        "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) OVER (PARTITION BY g ORDER BY id) FROM grouped",
+        "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) \
+         OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM grouped",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the window form takes PARTITION BY only");
+        assert!(error.to_string().contains("LISTAGG"), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn percentile_window_forms_match_the_aggregate_form() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE spread (id INTEGER, g VARCHAR, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO spread VALUES (1,'A',10),(2,'A',20),(3,'A',30),(4,'B',40)")
+        .await;
+
+    // `PERCENTILE_CONT( <p> ) WITHIN GROUP (ORDER BY …) OVER ( [PARTITION BY] )`
+    // (`functions/percentile_cont`), linear interpolation between neighbours.
+    let result = harness
+        .exec(
+            "SELECT id, PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v) \
+             OVER (PARTITION BY g) FROM spread ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "15.000"],
+            vec!["2", "15.000"],
+            vec!["3", "15.000"],
+            vec!["4", "40.000"],
+        ]
+    );
+    // Both forms declare `s + 3` for a fixed-point argument
+    // (`functions/median`), so the window form must not fall back to DOUBLE.
+    let column = &result.columns[1];
+    assert_eq!(column.wire_type, "fixed");
+    assert_eq!(
+        (column.precision, column.scale),
+        (Some(38), 3),
+        "{column:?}"
+    );
+
+    // The lowered call reports the Snowflake text, not the plan expression it
+    // became (`percentile_cont(v, Decimal128(0.25,1,1)) PARTITION BY [g] ...`).
+    assert_eq!(
+        column_names(&result)[1],
+        "PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY g)"
+    );
+
+    // A descending ordering counts the percentile from the other end.
+    let result = harness
+        .exec(
+            "SELECT id, PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v DESC) \
+             OVER (PARTITION BY g) FROM spread ORDER BY id",
+        )
+        .await;
+    assert_eq!(rows(&result)[0], vec!["1", "25.000"]);
+
+    // `PERCENTILE_DISC` returns the value at rank `ceil(p * n)`, and keeps the
+    // argument's type.
+    let result = harness
+        .exec(
+            "SELECT id, PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY v) \
+             OVER (PARTITION BY g) FROM spread ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10"],
+            vec!["2", "10"],
+            vec!["3", "10"],
+            vec!["4", "40"],
+        ]
+    );
+    assert_eq!(result.columns[1].wire_type, "fixed");
+
+    // The range is checked on the value the user wrote, before it is reversed
+    // for a descending ordering.
+    let error = harness
+        .try_exec(
+            "SELECT PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY v DESC) \
+             OVER (PARTITION BY g) FROM spread",
+        )
+        .await
+        .expect_err("the percentile is out of range");
+    assert!(
+        error.to_string().contains("1.5"),
+        "the message must name the written value: {error}"
+    );
+
+    // The plain aggregate form is unchanged.
+    let result = harness
+        .exec("SELECT g, MEDIAN(v) FROM spread GROUP BY g ORDER BY g")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["A", "20.000"], vec!["B", "40.000"]]
+    );
+}
+
+#[tokio::test]
+async fn qualify_filters_after_window_functions() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE qt (i INTEGER, p VARCHAR, o INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO qt (i, p, o) VALUES (1,'A',1),(2,'A',2),(3,'B',1),(4,'B',2)")
+        .await;
+
+    // The `constructs/qualify` examples: filtering on a window function, and the
+    // same result by nesting.
+    let result = harness
+        .exec("SELECT i, p, o FROM qt QUALIFY ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) = 1")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "A", "1"], vec!["3", "B", "1"]]
+    );
+
+    // "Expressions in the SELECT list, including window functions, can be
+    // referred to by the column alias defined in the SELECT list."
+    let result = harness
+        .exec(
+            "SELECT i, p, o, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS row_num \
+             FROM qt QUALIFY row_num = 1",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "A", "1", "1"], vec!["3", "B", "1", "1"],]
+    );
+
+    // A window function in the select list is enough on its own: the predicate
+    // does not have to repeat it.
+    let result = harness
+        .exec(
+            "SELECT i, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS row_num \
+             FROM qt QUALIFY i > 1 ORDER BY i",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["2", "2"], vec!["3", "1"], vec!["4", "2"],]
+    );
+
+    // QUALIFY is evaluated before DISTINCT and before ORDER BY.
+    let result = harness
+        .exec(
+            "SELECT DISTINCT p, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS row_num \
+             FROM qt QUALIFY o = 1 ORDER BY p",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["A", "1"], vec!["B", "1"]],
+        "the duplicate partition labels collapse after the filter"
+    );
+
+    // "QUALIFY supports aggregates and subqueries in the predicate."
+    let result = harness
+        .exec(
+            "SELECT p, SUM(o) OVER (PARTITION BY p) AS r FROM qt WHERE o < 4 \
+             GROUP BY p, o HAVING SUM(i) > 3 \
+             QUALIFY r IN (SELECT MIN(i) FROM qt GROUP BY p HAVING MIN(i) > 3)",
+        )
+        .await;
+    assert!(
+        rows(&result).is_empty(),
+        "the subquery has no row above the HAVING threshold"
+    );
+
+    // The clause requires a window function in one of the two places, and
+    // QUALIFY is a reserved word — in every alias position.
+    for sql in [
+        "SELECT i FROM qt QUALIFY i > 1",
+        "SELECT 1 AS qualify",
+        "SELECT 1 qualify",
+        "SELECT * FROM qt AS qualify",
+        "SELECT qt.i FROM qt JOIN qt AS qualify ON qt.i = qualify.i",
+        "SELECT * FROM (SELECT i FROM qt) AS q(qualify)",
+        "SELECT * FROM (qt JOIN qt AS u ON qt.i = u.i) AS qualify",
+    ] {
+        let error = harness.try_exec(sql).await.expect_err("rejected");
+        assert!(
+            error.to_string().to_lowercase().contains("qualify"),
+            "{sql}: {error}"
+        );
+    }
+    // Quoting makes it an ordinary identifier again. (What the wire makes of a
+    // quoted alias's case is `snowflake_name`'s business, not this test's.)
+    let result = harness
+        .exec("SELECT i AS \"qualify\" FROM qt ORDER BY i")
+        .await;
+    assert_eq!(rows(&result).len(), 4);
+    assert_eq!(column_names(&result)[0].to_lowercase(), "qualify");
+}
+
+#[tokio::test]
+async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE reversed (id INTEGER, g VARCHAR, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO reversed VALUES (1,'A',10),(2,'A',20)")
+        .await;
+
+    // `functions/listagg` and `functions/hash_agg` both say the window form "does
+    // not support an ORDER BY clause within the OVER clause". Both names are
+    // replaced before the aggregate rules run, which used to let the clause
+    // through.
+    for (sql, name) in [
+        (
+            "SELECT LISTAGG(v, ',') OVER (PARTITION BY g ORDER BY id) FROM reversed",
+            "LISTAGG",
+        ),
+        (
+            "SELECT HASH_AGG(v) OVER (PARTITION BY g ORDER BY id) FROM reversed",
+            "HASH_AGG",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the window form takes no ORDER BY");
+        assert!(
+            error.to_string().contains(name) && error.to_string().contains("ORDER BY"),
+            "{sql}: {error}"
+        );
+    }
+
+    // Without the clause both still answer.
+    let result = harness
+        .exec("SELECT DISTINCT LISTAGG(v, ',') OVER (PARTITION BY g) FROM reversed")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["10,20"]]);
+    let result = harness
+        .exec("SELECT DISTINCT HASH_AGG(v) OVER (PARTITION BY g) FROM reversed")
+        .await;
+    assert_eq!(rows(&result).len(), 1);
+}

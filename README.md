@@ -867,6 +867,15 @@ SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(id))) FROM events;
 - `LISTAGG` is an aggregate of its own, so `DISTINCT`, `WITHIN GROUP` and the
   empty delimiter all work, and an all-NULL group returns the empty string while a
   group with no rows stays NULL.
+- `LISTAGG`, `PERCENTILE_CONT` and `PERCENTILE_DISC` also have their documented
+  *window* form, `WITHIN GROUP (ORDER BY …) OVER ( [PARTITION BY …] )`. DataFusion
+  refuses that combination outright, so `engine/window_rewrite.rs` moves the
+  ordering into the `OVER` clause and pins the frame to the whole partition —
+  which is why the window form is the one place a `LISTAGG` may carry several
+  ordering keys. The two sub-clauses the pages rule out there (`ORDER BY` inside
+  `OVER`, an explicit frame) are rejected. A descending `WITHIN GROUP` for the
+  percentiles becomes `1 - p`, the same inversion the aggregate accumulators do,
+  so both forms agree.
 - `MEDIAN`/`PERCENTILE_CONT` declare `NUMBER(38, s + 3)` for a fixed-point
   argument, which is the scale the doc examples print.
 - `AVG`, `SUM`, `STDDEV`, `VAR_*`, `MEDIAN`, `CORR`, `COVAR_*` and `REGR_*` apply
@@ -898,6 +907,20 @@ rewrites follow the documentation under `sql-reference/constructs`:
   binary/case-sensitive specs the emulator already implements are accepted, and a
   case-insensitive spec fails instead of silently ordering differently.
 - `MINUS` is treated as `EXCEPT`; `FETCH FIRST/NEXT` becomes `LIMIT`.
+- `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` default to *the whole window* as
+  their frame, not the ANSI `UNBOUNDED PRECEDING … CURRENT ROW`: the page calls
+  the default out as non-compliant, and under the ANSI one `LAST_VALUE` silently
+  degrades to the current row's value. The frame is written out explicitly by
+  `engine/window_rewrite.rs`, so an explicit frame of the user's still wins.
+- `QUALIFY` filters after the window functions and before `DISTINCT` and
+  `ORDER BY`, and may name a select-list alias. The same module settles the two
+  points DataFusion gets wrong: it rejects a query whose only window function is
+  in the select list (Snowflake accepts it, so a tautological
+  `ROW_NUMBER() OVER () > 0` is added to satisfy the check), and it reads
+  `QUALIFY` as an ordinary column or table alias although
+  `sql-reference/reserved-keywords` reserves the word — every alias position is
+  checked, and a double-quoted `"qualify"` stays legal. A query with no window
+  function in either place is still rejected, as documented.
 - `$<col_position>` reads the n-th column of the `FROM` clause.
 - `SAMPLE`/`TABLESAMPLE` sample per row: a percentage is a hash predicate, and
   `n ROWS` orders by the same hash and takes `n`. `SEED` is deterministic per

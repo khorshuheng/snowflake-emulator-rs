@@ -48,6 +48,7 @@ Evidence markers, as in `docs/string-functions.md`:
 | `BITMAP_*` | `engine/bitmap.rs` (`BITMAP_TO_ARRAY` stays in `engine/array_udf.rs`, where its slot already was) |
 | `HLL(*)`, `MINHASH(k, *)`, `HASH_AGG(*)`, `APPROXIMATE_SIMILARITY(*)` | `engine/agg_wildcard.rs` |
 | `AGG(<metric>)` over a semantic view | `engine/semantic_view.rs::rewrite_metric_aggregates` |
+| `WITHIN GROUP (…) OVER (…)` lowering, and the whole-window default frame of `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` | `engine/window_rewrite.rs` |
 | Declared types (`s + 3` for the statistics, `ARRAY`, `OBJECT`, `BINARY`) | `engine/mod.rs::declared_from_plan`, `align_declared_numerics` |
 | Tests | `crates/snowflake-emulator/tests/aggregates.rs` |
 
@@ -173,7 +174,45 @@ Compile errors, matching the pages that say so:
 Messages are shaped like the emulator's other compile errors:
 `SQL compilation error: MEDIAN does not support DISTINCT`.
 
-### 4.8 `AGG` in a semantic view query
+The `ORDER BY` rule is keyed on the *documented* name rather than the one the
+planner will see: `str_rewrite` runs first and installs `sf_agg_listagg` and
+`sf_codec_hash_agg`, and the visitor used to bail out on those unknown names
+before reaching the check — so `LISTAGG(x) OVER (PARTITION BY g ORDER BY y)` was
+accepted although `functions/listagg` says the window form has no `ORDER BY` in
+its `OVER` clause. `agg_rewrite::documented_name` maps the two back.
+
+### 4.8 The window forms of the ordered-set aggregates
+
+`LISTAGG`, `PERCENTILE_CONT` and `PERCENTILE_DISC` each document a window form
+whose ordering stays in `WITHIN GROUP` and whose `OVER` takes only `PARTITION BY`
+(`functions/listagg`, `functions/percentile_cont`, `functions/percentile_disc`).
+DataFusion rejects the combination outright — "OVER and WITHIN GROUP clause cannot
+be used together" — so `engine/window_rewrite.rs` lowers it:
+`WITHIN GROUP (ORDER BY o) OVER (PARTITION BY g)` becomes
+`OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED
+FOLLOWING)`. The whole-partition frame is what the pages describe, and it is also
+what makes the ordering visible to the accumulator, which sees rows in frame
+order.
+
+- The percentiles read their ordering expression as the *value* argument
+  (`PERCENTILE_CONT(v, 0.5)`), which is the shape DataFusion's own `WITHIN GROUP`
+  lowering produces for the aggregate form.
+- A descending `WITHIN GROUP` becomes `1 - p` for the percentiles — the same
+  inversion both accumulators apply — so the window and aggregate forms agree.
+- `LISTAGG`'s window form is the only place several ordering keys are accepted;
+  the aggregate form still goes through DataFusion's single-expression rule.
+- The window form declares the aggregate form's type (`s + 3` for a fixed-point
+  `PERCENTILE_CONT`, the argument's type for `PERCENTILE_DISC`), so the two forms
+  describe their columns identically.
+
+`FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` are not aggregates, but they carry
+the same kind of Snowflake-vs-ANSI difference: their default frame is *the whole
+window* ("this behavior does not comply with the ANSI standard",
+`functions-window-syntax`), where DataFusion applies `UNBOUNDED PRECEDING …
+CURRENT ROW` and turns `LAST_VALUE` into the current row's value. The same module
+writes the frame out.
+
+### 4.9 `AGG` in a semantic view query
 
 `functions/agg` returns a metric of a semantic view. The view expansion already
 aggregates each requested metric, so `AGG(<metric>)` names its column;

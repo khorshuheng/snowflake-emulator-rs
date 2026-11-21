@@ -282,35 +282,55 @@ fn numeric_arguments(name: &str) -> Option<&'static [usize]> {
     })
 }
 
+/// The documented spelling of a function that an earlier rewrite has already
+/// replaced with its internal name.
+///
+/// The rules below are stated about the names the pages use, but
+/// [`super::str_rewrite`] runs first and installs `sf_agg_listagg` for `LISTAGG`
+/// and `sf_codec_hash_agg` for `HASH_AGG`. Without this mapping their rules
+/// never fired: the visitor bailed out on the unknown name before reaching them,
+/// so `LISTAGG(x) OVER (PARTITION BY g ORDER BY y)` was accepted although
+/// `functions/listagg` says the window form has no `ORDER BY` in `OVER`.
+fn documented_name(upper: &str) -> Option<&'static str> {
+    Some(match upper {
+        "SF_AGG_LISTAGG" => "LISTAGG",
+        "SF_CODEC_HASH_AGG" => "HASH_AGG",
+        _ => return None,
+    })
+}
+
 fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     let Expr::Function(function) = expr else {
         return Ok(None);
     };
     let name = object_name_last(function);
     let upper = name.to_ascii_uppercase();
-    if !is_known(&upper) {
+    // `upper` is what the planner will resolve; `documented` is what the rules
+    // and their messages talk about.
+    let documented = documented_name(&upper).unwrap_or(upper.as_str());
+    if !is_known(&upper) && documented == upper {
         return Ok(None);
     }
     let distinct = matches!(
         &function.args,
         FunctionArguments::List(list) if list.duplicate_treatment.is_some()
     );
-    if distinct && DISTINCT_FORBIDDEN.contains(&upper.as_str()) {
+    if distinct && DISTINCT_FORBIDDEN.contains(&documented) {
         return Err(EmulatorError::Sql(format!(
-            "SQL compilation error: {upper} does not support DISTINCT"
+            "SQL compilation error: {documented} does not support DISTINCT"
         )));
     }
-    if function.over.is_some() && AGGREGATE_ONLY.contains(&upper.as_str()) {
+    if function.over.is_some() && AGGREGATE_ONLY.contains(&documented) {
         return Err(EmulatorError::Sql(format!(
-            "SQL compilation error: {upper} cannot be used as a window function"
+            "SQL compilation error: {documented} cannot be used as a window function"
         )));
     }
     if function.over.is_some()
-        && OVER_ORDER_FORBIDDEN.contains(&upper.as_str())
+        && OVER_ORDER_FORBIDDEN.contains(&documented)
         && over_has_order_by(function)
     {
         return Err(EmulatorError::Sql(format!(
-            "SQL compilation error: {upper} does not support an ORDER BY clause within the OVER clause"
+            "SQL compilation error: {documented} does not support an ORDER BY clause within the OVER clause"
         )));
     }
     let mut rewritten = function.clone();
@@ -328,7 +348,7 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
         rewritten.name = ObjectName::from(vec![Ident::new(alias)]);
         return Ok(Some(Expr::Function(rewritten)));
     }
-    if let Some(positions) = numeric_arguments(&upper)
+    if let Some(positions) = numeric_arguments(documented)
         && wrap_numeric_arguments(&mut rewritten, positions)
     {
         return Ok(Some(Expr::Function(rewritten)));
@@ -405,4 +425,34 @@ fn object_name_last(function: &Function) -> String {
         .and_then(|part| part.as_ident())
         .map(|ident| ident.value.clone())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    use super::*;
+
+    fn error(sql: &str) -> String {
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("parses");
+        rewrite_statement(&mut statements[0])
+            .expect_err("rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn the_rules_see_through_the_internal_names() {
+        // `str_rewrite` runs first and installs these names, so the rules above
+        // have to recognise them: `functions/listagg` and `functions/hash_agg`
+        // both say the window form has no ORDER BY in its OVER clause.
+        assert_eq!(
+            error("SELECT LISTAGG(v, ',') OVER (PARTITION BY g ORDER BY id) FROM t"),
+            "SQL compilation error: LISTAGG does not support an ORDER BY clause within the OVER clause"
+        );
+        assert_eq!(
+            error("SELECT HASH_AGG(v) OVER (PARTITION BY g ORDER BY id) FROM t"),
+            "SQL compilation error: HASH_AGG does not support an ORDER BY clause within the OVER clause"
+        );
+    }
 }
