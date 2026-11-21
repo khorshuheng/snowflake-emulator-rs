@@ -1029,13 +1029,20 @@ impl ScalarUDFImpl for NumRoundingUdf {
                         output.push(None);
                         continue;
                     };
-                    output.push(Some(round_decimal(
+                    let rounded = round_decimal(
                         self.function,
                         i256::from_i128(value),
                         input_scale,
                         argument,
                         half_to_even,
-                    )?));
+                    )?;
+                    // A non-constant scale argument declares the *input* scale
+                    // (Snowflake: "if the input scale isn't constant, the
+                    // returned type's scale is the same as the input
+                    // expression's"), so the rounded integer has to be put back
+                    // at that scale.
+                    let actual = argument.clamp(0, i128::from(input_scale)) as u8;
+                    output.push(Some(present_at_scale(rounded, actual, *scale as u8)?));
                 }
                 decimal_output(output, *precision, *scale)
             }
@@ -1100,6 +1107,20 @@ fn float_round(function: NumRounding, value: f64, scale: i128, half_to_even: boo
         NumRounding::Trunc => scaled.trunc(),
     };
     rounded / factor
+}
+
+/// Re-express an unscaled value from `actual` scale at `declared` scale.
+fn present_at_scale(value: i256, actual: u8, declared: u8) -> Result<i256> {
+    if declared == actual {
+        return Ok(value);
+    }
+    if declared > actual {
+        return scale_up(value, u32::from(declared - actual));
+    }
+    let divisor = power_of_ten(u32::from(actual - declared))?;
+    value
+        .checked_div(divisor)
+        .ok_or_else(|| overflow().into())
 }
 
 /// Round an unscaled value written at `input_scale` to the position `argument`
@@ -1208,6 +1229,58 @@ mod rounding_tests {
         assert_eq!(round(NumRounding::Round, 3333, 2, -1, false), 30);
         // A scale above the input scale has no effect.
         assert_eq!(round(NumRounding::Round, 135135, 3, 50, false), 135135);
+    }
+
+    #[test]
+    fn rounded_value_is_presented_at_the_declared_scale() {
+        // ROUND(1.2345, 2): rounded at scale 2 -> 123; a non-constant scale
+        // declares scale 4, so it must be presented as 12300 (1.2300), not 123.
+        assert_eq!(
+            present_at_scale(i256::from_i128(123), 2, 4).expect("present"),
+            i256::from_i128(12300)
+        );
+        // ROUND(1234.5, -2): 1200 at scale 0, declared scale 1 -> 12000.
+        assert_eq!(
+            present_at_scale(i256::from_i128(1200), 0, 1).expect("present"),
+            i256::from_i128(12000)
+        );
+        assert_eq!(
+            present_at_scale(i256::from_i128(12300), 4, 4).expect("present"),
+            i256::from_i128(12300)
+        );
+    }
+
+    #[test]
+    fn variant_numbers_are_classified_from_raw_json() {
+        assert!(matches!(
+            classify_variant_number("-17"),
+            Some(VariantNumber::Integer)
+        ));
+        assert!(matches!(
+            classify_variant_number("123.12"),
+            Some(VariantNumber::Decimal)
+        ));
+        assert!(matches!(
+            classify_variant_number("1.912e+2"),
+            Some(VariantNumber::Double)
+        ));
+        for not_a_number in ["true", "false", "null", "\"abc\"", "[1]", "{}", "abc", ""] {
+            assert!(
+                classify_variant_number(not_a_number).is_none(),
+                "{not_a_number}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_direction_handles_the_extreme_negative_shift() {
+        // `-i64::MIN` overflows; the result must be a clamp, not a panic.
+        // A negative shift reverses direction: left by i64::MIN is a huge
+        // right shift, which saturates to the sign, and vice versa.
+        assert_eq!(shift_bits(NumBit::ShiftLeft, 1, i64::MIN).expect("shift"), 0);
+        assert_eq!(shift_bits(NumBit::ShiftLeft, -1, i64::MIN).expect("shift"), -1);
+        assert_eq!(shift_bits(NumBit::ShiftRight, -1, i64::MIN).expect("shift"), 0);
+        assert_eq!(shift_bits(NumBit::ShiftRight, 1, i64::MIN).expect("shift"), 0);
     }
 
     #[test]
@@ -1401,6 +1474,21 @@ fn format_decimal(value: i128, scale: u32) -> String {
         magnitude % divisor.unsigned_abs(),
         width = scale as usize
     )
+}
+
+/// The text a value holds, without the TO_NUMBER normalisation.
+fn raw_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    use datafusion::arrow::array::StringArray;
+    if matches!(array.data_type(), DataType::Null) {
+        return Ok(vec![None; array.len()]);
+    }
+    let cast = cast(array, &DataType::Utf8)?;
+    let values = cast.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+        DataFusionError::Plan(format!("cannot convert {} to text", array.data_type()))
+    })?;
+    Ok((0..values.len())
+        .map(|index| values.is_valid(index).then(|| values.value(index).trim().to_string()))
+        .collect())
 }
 
 /// VARIANT is JSON text: unwrap a quoted string, map `true`/`false`, and JSON
@@ -1614,7 +1702,8 @@ fn shift_bits(function: NumBit, value: i64, shift: i64) -> Result<i64> {
             NumBit::ShiftLeft => NumBit::ShiftRight,
             _ => NumBit::ShiftLeft,
         };
-        (opposite, -shift)
+        // `-i64::MIN` overflows; any magnitude that large shifts everything out.
+        (opposite, shift.checked_neg().unwrap_or(i64::MAX))
     } else {
         (function, shift)
     };
@@ -1677,7 +1766,10 @@ impl ScalarUDFImpl for NumVariantTypeUdf {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let texts = text_values(&arrays[0])?;
+        // Classify the raw VARIANT text: the TO_NUMBER normalisation below
+        // rewrites JSON `true`/`false` to 1/0, which would make the predicates
+        // report a boolean as an integer.
+        let texts = raw_text_values(&arrays[0])?;
         let mut output: Vec<Option<bool>> = Vec::with_capacity(args.number_rows);
         for text in &texts {
             let Some(text) = text else {
