@@ -817,6 +817,10 @@ impl Engine {
 
     /// Execute one statement of a request: the `OR ALTER` recovery, `@stage`
     /// tables, and the statement itself.
+    // The DDL side of a statement (the `OR ALTER` and `CLONE` recoveries, and the
+    // `ADD COLUMN IF NOT EXISTS` names) arrives as separate slices the caller
+    // already has; bundling them would only move the unpacking elsewhere.
+    #[allow(clippy::too_many_arguments)]
     async fn run_statement(
         &self,
         session: &mut Session,
@@ -853,6 +857,7 @@ impl Engine {
 
     /// Run the statements of one request statement, including the ordering and
     /// validation a rewrite needs.
+    #[allow(clippy::too_many_arguments)]
     async fn run_piece(
         &self,
         session: &mut Session,
