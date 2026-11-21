@@ -210,7 +210,7 @@ SELECT src['salesperson']['name']  FROM car_sales;
 
 | Function | Shape | Semantics |
 |---|---|---|
-| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Value arguments are wrapped like array elements (a VARCHAR `'[1]'` stays the string), and a variant expression keeps its value. `(*)` / `(* ILIKE …)` / `(* EXCLUDE …)` are **not** implemented. |
+| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Value arguments are wrapped like array elements (a VARCHAR `'[1]'` stays the string), and a variant expression keeps its value. Keys are read as values too: a variant string key loses its JSON quotes (`v:k` → `role`), a non-string key is coerced to its text, a JSON-null key drops the pair. `(*)` / `(* ILIKE …)` / `(* EXCLUDE …)` are **not** implemented. |
 | `OBJECT_CONSTRUCT_KEEP_NULL` | → `OBJECT` | SQL-NULL value is kept as JSON null [docs: `functions/object_construct_keep_null#usage-notes`]; SQL-NULL key still omitted. Value typing as above. |
 | `ARRAY_CONSTRUCT([e, …])` | → `ARRAY` | N args → N elements; SQL NULL becomes `undefined`, `PARSE_JSON('null')` becomes `null`; `ARRAY_CONSTRUCT()` → `[]`. |
 | `ARRAY_AGG([DISTINCT] e) [WITHIN GROUP (ORDER BY …)]` | → `ARRAY` | 128 MB cap per call; empty input → `[]`; without `WITHIN GROUP` the order is unpredictable. |

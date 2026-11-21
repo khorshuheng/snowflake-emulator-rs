@@ -377,7 +377,7 @@ impl ScalarUDFImpl for JsonUdf {
                     let mut map = Map::new();
                     let mut index = 0;
                     while index + 1 < arrays.len() {
-                        let key = text_argument(&arrays[index], row);
+                        let key = key_argument(&arrays[index], row);
                         let value = &arrays[index + 1];
                         if let Some(key) = key {
                             if is_null_argument(value, row) {
@@ -550,7 +550,7 @@ impl ScalarUDFImpl for JsonUdf {
                         output.push(None);
                         continue;
                     };
-                    let key = text_argument(&arrays[1], row);
+                    let key = key_argument(&arrays[1], row);
                     let value = canonical_argument(&arrays[2], row);
                     let update = arrays
                         .get(3)
@@ -910,6 +910,20 @@ pub(crate) fn canonical_argument(array: &ArrayRef, row: usize) -> Option<Value> 
         .ok()
         .flatten()
         .or_else(|| json_argument(array, row))
+}
+
+/// Read an object key argument.
+///
+/// A VARCHAR key is used as-is, a *variant* string loses its JSON quotes
+/// (`v:k` holding `"role"` is the key `role`, where reading the cell as text
+/// would give `"\"role\""`), a non-string value is coerced to its JSON text the
+/// way Snowflake coerces keys to VARCHAR, and a NULL key drops the pair.
+fn key_argument(array: &ArrayRef, row: usize) -> Option<String> {
+    match canonical_argument(array, row)? {
+        Value::Null => None,
+        Value::String(text) => Some(text),
+        other => Some(json::text_value(&other)),
+    }
 }
 
 /// `true` when the cell is SQL NULL. The untyped `NULL` literal arrives as a

@@ -735,3 +735,39 @@ async fn distinct_within_group_on_another_column_is_rejected() {
         "[\"b\",\"a\"]"
     );
 }
+
+/// Object keys are read as values, not as raw cell text: a variant string key
+/// must not keep its JSON quotes, and a NULL key still drops the pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn object_keys_are_read_as_values() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\"k\":1}"),
+        // A SQL number key is coerced to its text, as Snowflake does.
+        ("SELECT OBJECT_CONSTRUCT(1, 'x')", "{\"1\":\"x\"}"),
+        // A variant string key loses its quotes.
+        (
+            "SELECT OBJECT_CONSTRUCT(v:k, 1) FROM (SELECT PARSE_JSON('{\"k\":\"role\"}') v)",
+            "{\"role\":1}",
+        ),
+        // A variant NULL key drops the pair; a variant number key is coerced.
+        (
+            "SELECT OBJECT_CONSTRUCT(v:nil, 1) FROM (SELECT PARSE_JSON('{\"nil\":null}') v)",
+            "{}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(v:n, 1) FROM (SELECT PARSE_JSON('{\"n\":7}') v)",
+            "{\"7\":1}",
+        ),
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), v:k, 2) FROM (SELECT PARSE_JSON('{\"k\":\"b\"}') v)",
+            "{\"a\":1,\"b\":2}",
+        ),
+        (
+            "SELECT OBJECT_KEYS(OBJECT_CONSTRUCT(v:k, 1)) FROM (SELECT PARSE_JSON('{\"k\":\"role\"}') v)",
+            "[\"role\"]",
+        ),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+}
