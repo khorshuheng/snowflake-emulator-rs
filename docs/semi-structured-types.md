@@ -230,9 +230,9 @@ SELECT src['salesperson']['name']  FROM car_sales;
 ### Array functions (`engine/array_udf.rs`)
 
 Every documented `ARRAY_*`/`ARRAYS_*` function is implemented as a JSON-text
-UDF except `BITMAP_TO_ARRAY`, which needs Snowflake's bitmap binary format and
-the `BITMAP_*` producers (neither exists here) and is registered as a clear
-error instead.
+UDF. `BITMAP_TO_ARRAY` decodes the payload the `BITMAP_*` aggregates produce; the
+bitmap family itself lives in `engine/bitmap.rs` (see
+`docs/aggregate-functions.md`).
 
 | Function | Shape | Semantics implemented |
 |---|---|---|
@@ -258,7 +258,7 @@ error instead.
 | `ARRAYS_OVERLAP(a, b)` | → `BOOLEAN` | Either NULL → NULL; objects must be identical to match. |
 | `ARRAYS_TO_OBJECT(keys, values)` | → `OBJECT` | NULL key drops the pair, NULL value kept; non-string key / unequal lengths raise. |
 | `ARRAYS_ZIP([arr, …])` | → `ARRAY` | One object per index with keys `$1`…`$n`; shorter inputs padded with JSON null. |
-| `BITMAP_TO_ARRAY` | → error | Not available without Snowflake's bitmap format. |
+| `BITMAP_TO_ARRAY` | → `ARRAY` | Set bits as absolute positions; the optional second argument converts bucket-relative positions back to values. |
 
 Aggregates (`array_agg`, `array_unique_agg`, `array_union_agg`, `array_sum`) are
 `AggregateUDF`s returning canonical JSON text:
@@ -746,8 +746,9 @@ Two cases the docs leave open, decided here and pinned by tests:
 4. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
    `ARRAY_CONSTRUCT_STRUCTURED` returns a semi-structured array and `ARRAY_SUM`
    accepts any numeric array rather than requiring `ARRAY(FLOAT)`.
-5. `BITMAP_TO_ARRAY` raises: there is no bitmap binary format and no `BITMAP_*`
-   aggregate to produce one.
+5. `BITMAP_TO_ARRAY`/`BITMAP_COUNT`/`BITMAP_AND`/`BITMAP_OR` read a payload whose
+   layout is an implementation detail of the bitmap functions
+   (`docs/aggregate-functions.md`), not Snowflake's internal bytes.
 6. `ARRAY_MAX`/`ARRAY_MIN` order mixed element types by Snowflake's VARIANT
    type ranking (NULL < BOOLEAN < NUMBER < VARCHAR < ARRAY < OBJECT) instead of
    raising the way Snowflake does for incomparable types.

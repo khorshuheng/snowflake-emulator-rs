@@ -602,8 +602,8 @@ Known limitations:
 - Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled:
   `ARRAY_CONSTRUCT_STRUCTURED` builds a mixed-type semi-structured array and
   `ARRAY_SUM` accepts any numeric array.
-- `BITMAP_TO_ARRAY` raises — there is no bitmap binary format, and no `BITMAP_*`
-  aggregate that could produce one.
+- `BITMAP_TO_ARRAY` reads the payload the `BITMAP_*` aggregates produce
+  (`docs/aggregate-functions.md`).
 - A single array result is capped at 10 M elements. `ARRAY_REPEAT`,
   `ARRAY_INSERT` (padding) and `ARRAY_GENERATE_RANGE` raise above that instead of
   materialising the array, because the 128 MB value limit is only checked once
