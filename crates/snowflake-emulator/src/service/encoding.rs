@@ -37,6 +37,7 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
     for (index, column) in result.columns.iter().enumerate() {
         let source = batch.column(index).clone();
         let shape = arrow_shape(column, source, result.tz_offsets.get(&index))?;
+        check_declared_shape(column, &shape)?;
         fields.push(
             Field::new(&column.name, shape.data_type().clone(), true).with_metadata(HashMap::from(
                 [
@@ -65,6 +66,53 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         writer.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
+}
+
+/// Reject a result column whose declared wire type disagrees with the array it
+/// ships.
+///
+/// The IPC field type comes from the array while `logicalType` comes from the
+/// column metadata, so a mismatch produces a payload that *looks* valid and
+/// lies about its type -- the Snowflake connector's arrow reader then faults
+/// while decoding it instead of reporting an error. A wrong `function_type`
+/// entry for a UDF is enough to reach this, so the check belongs here rather
+/// than in a reviewer's head.
+fn check_declared_shape(column: &ResultColumn, shape: &ArrayRef) -> Result<(), EmulatorError> {
+    use datafusion::arrow::datatypes::DataType;
+    let data_type = shape.data_type();
+    let matches = match column.wire_type.as_str() {
+        "text" | "variant" | "object" | "array" => matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ),
+        "fixed" => matches!(
+            data_type,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        ),
+        "real" => matches!(data_type, DataType::Float32 | DataType::Float64),
+        "boolean" => matches!(data_type, DataType::Boolean),
+        "binary" => matches!(data_type, DataType::Binary | DataType::LargeBinary),
+        // Date/time encoders own their own representation (`timestamp_to_arrow`
+        // legitimately emits `Timestamp`, `Int64` or a struct depending on the
+        // offset plumbing), so they are not re-checked here.
+        _ => true,
+    };
+    if matches {
+        return Ok(());
+    }
+    Err(EmulatorError::Sql(format!(
+        "result column '{}' declares wire type {} but carries an Arrow {} value",
+        column.name, column.wire_type, data_type
+    )))
 }
 
 fn arrow_shape(

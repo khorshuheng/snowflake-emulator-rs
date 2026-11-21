@@ -5,6 +5,9 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 pub mod session;
+mod str_rewrite;
+mod str_semantics;
+mod str_udf;
 mod tz_rewrite;
 mod tz_udf;
 
@@ -1040,10 +1043,12 @@ impl Engine {
             LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
                 Box::pin(self.declared_expression(session, &cast.expr)).await
             }
-            LogicalExpr::ScalarFunction(function) => json_udf::function_type(function.func.name())
-                .map(|snowflake_type| {
-                    DeclaredColumn::new(function.func.name().to_string(), snowflake_type)
-                }),
+            LogicalExpr::ScalarFunction(function) => {
+                let name = function.func.name();
+                json_udf::function_type(name)
+                    .or_else(|| str_udf::function_type(name))
+                    .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
+            }
             _ => None,
         }
     }
@@ -1205,6 +1210,7 @@ impl Engine {
         self.rewrite_flatten_statement(session, &mut statement)
             .await;
         self.apply_json_rewrite(session, &mut statement).await;
+        str_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
@@ -1661,6 +1667,7 @@ impl Engine {
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
+        str_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
@@ -1784,7 +1791,8 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let (sql, bind_count) = rewrite_parameters(sql);
+        let sql = self.rewrite_string_functions_in_sql(sql)?;
+        let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let params = match decoded {
@@ -1804,6 +1812,33 @@ impl Engine {
             )
             .await?;
         Ok((output.columns, output.batches, output.tz_offsets))
+    }
+
+    /// Apply the string-function rewrite to a raw SQL statement.
+    ///
+    /// [`execute_query_data`] is handed text by the CTAS and `INSERT … SELECT`
+    /// paths rather than an AST, so the rewrite that every other path gets from
+    /// [`str_rewrite::rewrite_statement`] has to be re-applied here; without it
+    /// the same expression would behave differently inside a CTAS. An
+    /// unparseable statement is passed through unchanged so the normal error
+    /// path still reports it.
+    fn rewrite_string_functions_in_sql(&self, sql: &str) -> Result<String, EmulatorError> {
+        let dialect = SnowflakeDialect {};
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(sql));
+        let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
+            // Leave unparseable SQL untouched: the normal planning path reports
+            // the parse error with better context than this helper could.
+            tracing::debug!("string rewrite skipped; SQL does not parse: {sql}");
+            return Ok(sql.to_string());
+        };
+        for statement in &mut statements {
+            str_rewrite::rewrite_statement(statement);
+        }
+        Ok(statements
+            .iter()
+            .map(|statement| statement.to_string())
+            .collect::<Vec<_>>()
+            .join("; "))
     }
 
     async fn run_sql(

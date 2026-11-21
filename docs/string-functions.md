@@ -740,12 +740,45 @@ test suite is the natural place to pin it.
 
 ## 13. Implementation status
 
-Nothing has landed. This document is the plan; `engine/str_*` does not exist and
-every string call in the emulator is still DataFusion's built-in.
+### What landed — phase 0 (scanffolding + substring / case / character codes)
 
-When phases land, this section should follow the `semi-structured-types.md` §14
-shape: a `What landed` file table, `Verified behaviour` bullets, and an explicit
-`Remaining deviations` list.
+| File | Change |
+|---|---|
+| `engine/str_semantics.rs` | New: rule R1 (1-based positions, `0` → `1`, negatives count from the end, negative length ⇒ empty) plus `INSERT` bounds. Unit-tested in isolation; no UDF re-derives an index. |
+| `engine/str_udf.rs` | New: `StrFunction`/`StrUdf` with `SUBSTR`, `LEFT`, `RIGHT`, `INSERT`, `INITCAP`, `CONCAT`, `ASCII`, `UNICODE`, `CHR`/`CHAR`, `SPACE`, registered as `sf_str_*`; `function_type` for result metadata. |
+| `engine/str_rewrite.rs` | New: `Expr::Substring` → `sf_str_substr`, `||`/`CONCAT` → NULL-poisoning `sf_str_concat`, name-only rewrites for the rest; rewritten projections keep the SQL text as their column name. |
+| `engine/mod.rs` | Rewrite wired into `execute_query`, `describe_statement`, and (via parse + normalise) `execute_query_data`; `declared_expression` consults `str_udf::function_type`. |
+| `engine/session.rs` | `str_udf::udfs()` registered next to `tz_udf`/`json_udf`. |
+| `service/encoding.rs` | `check_declared_shape`: a declared wire type that disagrees with the shipped array is now an error instead of a payload the connector's arrow reader faults on. |
+| `tests/connector/test_string_functions.py` | New: 41 wire-level tests across SELECT, CTAS, UPDATE, `INSERT … VALUES` and `INSERT … SELECT`. |
+
+### Verified behaviour
+
+- `SUBSTR`/`SUBSTRING` with negative start, `0` start, negative length, and
+  out-of-range start all match `functions/substr`; characters, not bytes.
+- `LEFT`/`RIGHT` return `''` for a negative length (PostgreSQL drops trailing
+  characters instead — this is the divergence that matters).
+- `CONCAT` and `||` return NULL when any operand is NULL (DataFusion skips NULLs).
+- `INITCAP` uses Snowflake's separator set, honours an explicit list, and treats
+  `''` as "no delimiters".
+- Unaliased projections are named after the SQL text (`SUBSTR('abcdef', 1, 2)`),
+  not after the rewritten expression, including inside set operations.
+- Result metadata no longer claims `FIXED` for text: the connector used to
+  segfault decoding that payload.
+
+### Remaining deviations
+
+1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
+   `SUBSTR`, `LEFT`, `RIGHT`, `INSERT`, `LENGTH`, `TRIM`.
+2. `NUMBER`/`DECIMAL` arguments are rejected (`SUBSTR(s, CAST(1 AS NUMBER))`).
+3. Computed text columns still report `charLength: 0` (§7); only table columns
+   carry a declared length.
+4. `ASCII` of a non-ASCII character returns the code point; the docs only state
+   the ASCII case.
+5. `INSERT` with an out-of-range position/length and `SPACE` with a negative
+   count raise errors — the docs specify the ranges but not the outcome.
+6. `CONCAT`/`||` reject non-string operands, per `functions/concat`
+   ("must be all strings, or all binary values").
 
 ---
 

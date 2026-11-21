@@ -161,6 +161,9 @@ fn build_context(
     for udf in crate::engine::json_udf::udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::str_udf::udfs() {
+        context.register_udf(udf);
+    }
     Ok(context)
 }
 
