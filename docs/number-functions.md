@@ -563,10 +563,11 @@ Three caveats, one of them a live bug:
   and Snowflake treats every NaN as greater than everything. `LN(-1)` already
   produces a negative NaN [probe]: `LN(-1) > 1.0::FLOAT` → **FALSE** and
   `LN(-1) < 1.0::FLOAT` → **TRUE**, while `LN(-1) = 'NaN'::FLOAT` → **FALSE**.
-  `ACOS(2)` produces a positive NaN and behaves correctly. Two fixes, both
-  needed: `LN` must raise for `expr ≤ 0` (§4.7, which removes today's source of
-  `-NaN`), and every numeric UDF should canonicalise NaN on output so no other
-  path can reintroduce a negative one. See §9 phase 8.
+  `ACOS(2)` produces a positive NaN and behaves correctly. **Closed in phase 3:**
+  `LN` now raises for `expr ≤ 0`, which was the only path that produced a
+  negative NaN; no `sf_num_*` UDF can return NaN (`/` and `%` by zero raise), so
+  there is nothing left to canonicalise. A future NaN-producing UDF must
+  canonicalise on output.
 - **Signed zero is a contract mismatch.** The same doc comment says totalOrder
   "treats positive and negative zeros as different", i.e. `-0.0 = 0.0` is
   FALSE, while IEEE/Snowflake treat them as equal. Observed:
@@ -1180,10 +1181,26 @@ Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
   rather than with a conversion error. Snowflake errors too, so the behaviour
   matches; the message is the remaining gap.
 
+### Phase 8 status: closed by construction
+
+- `LN(-1)` now raises `001003 Invalid argument to LN: -1`, so the negative-NaN
+  source is gone; `LN(-1) > 1.0::FLOAT` is an error rather than FALSE.
+- `'-0.0'::FLOAT = '0.0'::FLOAT` → TRUE, `1.0::FLOAT / '-0.0'::FLOAT` →
+  `100051 (22012)`, `ACOS(2) > 1.0::FLOAT` → TRUE, `'NaN' = 'NaN'` → TRUE.
+- Remaining in this area: an unparseable string cast (`'abc'::NUMBER(10,2)`)
+  still fails inside the optimizer's `simplify_expressions` rather than with a
+  conversion error. That is conversion-surface work (phase 6), not NaN work.
+
 ### Next
 
-Phase 5 (aggregate result metadata: `SUM`/`AVG`/`MEDIAN`), then 6 (conversions
-and predicates), 7 (DECFLOAT) and 8 (NaN/signed zero).
+- **Phase 5 is blocked on an open question.** `SUM`/`AVG`/`MEDIAN` result types
+  are not documented in any snapshot (§12 Q5), and the values are already
+  exact, so implementing a guessed metadata rule would be worse than leaving
+  DataFusion's. One `SYSTEM$TYPEOF(SUM(x))` / `(AVG(x))` probe unblocks it.
+- **Phase 6 (conversions, predicates, data generation, bitwise)** and **phase 7
+  (DECFLOAT)** are untouched: both are subsystems rather than rewrites.
+  `TO_NUMBER`/`TRY_TO_*` would also fix the string→`NUMBER` column case left in
+  §13's remaining deviations.
 
 ---
 
