@@ -1073,7 +1073,19 @@ impl Engine {
         }
 
         if let Some(query) = &create.query {
-            let mut query = query.as_ref().clone();
+            // The same query normalisation `execute_query` applies, and for a
+            // reason: the wildcard expansion and the derived/CTE/view output
+            // names it settles have to agree with what the planner will call
+            // those fields. Without this pass `SELECT * FROM (SELECT UPPER(g)
+            // FROM t) q` expanded to `"upper"` while the plan named the field
+            // `upper(t.g)`, so the statement failed with "No field named upper".
+            let mut statement = Statement::Query(query.clone());
+            let registered =
+                Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+            let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+            let Statement::Query(mut query) = statement else {
+                unreachable!("a CREATE TABLE AS query rewrites to a query")
+            };
             self.rewrite_set_expr(session, &mut query.body).await?;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self

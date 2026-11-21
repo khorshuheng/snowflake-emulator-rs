@@ -1806,6 +1806,15 @@ async fn derived_tables_and_views_name_an_expression() {
         .exec("SELECT * FROM (SELECT src.v FROM src) q")
         .await;
     assert_eq!(column_names(&result), vec!["V"]);
+
+    // `CREATE TABLE AS` reaches the planner through a text path of its own, so it
+    // is the third place the same names have to agree.
+    harness
+        .exec("CREATE OR REPLACE TABLE named_ctas AS SELECT * FROM (SELECT UPPER(g) FROM src) q")
+        .await;
+    let result = harness.exec("SELECT * FROM named_ctas").await;
+    assert_eq!(column_names(&result), vec!["UPPER(G)"]);
+    assert_eq!(rows(&result), vec![vec!["A"], vec!["A"]]);
 }
 
 #[tokio::test]
