@@ -330,47 +330,72 @@ fn parse_timestamp_nanos(value: &str, format: Option<&str>) -> Result<i64, Strin
 
 /// Snowflake's format-model tokens translated to `chrono`'s.
 ///
-/// Only the tokens the conversion functions document are accepted; anything else
-/// is an error rather than being passed to `chrono` as literal text, which would
-/// silently parse the wrong shape.
+/// Unrecognised *characters* are literals (Snowflake allows separators such as
+/// `,` or `/`), but an unrecognised alphabetic run is rejected: silently treating
+/// `QQQQ` as literal text would parse the wrong shape and report success.
 fn chrono_format(format: &str) -> Result<String, String> {
-    let uppercase = format.to_ascii_uppercase();
+    let characters: Vec<char> = format.chars().collect();
     let mut output = String::with_capacity(format.len());
     let mut index = 0;
-    let bytes = uppercase.as_bytes();
-    while index < bytes.len() {
-        let rest = &uppercase[index..];
-        let (token, replacement) = [
+    while index < characters.len() {
+        // `.FFn`: chrono's `%.f` consumes the leading dot itself, so the literal
+        // dot must not be emitted as well.
+        if characters[index] == '.' {
+            let rest: String = characters[index + 1..].iter().collect();
+            let uppercase = rest.to_ascii_uppercase();
+            if let Some(token) = ["FF9", "FF6", "FF3", "FF"]
+                .into_iter()
+                .find(|token| uppercase.starts_with(token))
+            {
+                output.push_str("%.f");
+                index += 1 + token.len();
+                continue;
+            }
+        }
+        let rest: String = characters[index..].iter().collect();
+        let uppercase = rest.to_ascii_uppercase();
+        let matched = [
             ("YYYY", "%Y"),
             ("YY", "%y"),
+            ("MONTH", "%B"),
+            ("MON", "%b"),
             ("MM", "%m"),
             ("DD", "%d"),
             ("HH24", "%H"),
             ("HH12", "%I"),
+            ("HH", "%I"),
             ("MI", "%M"),
             ("SS", "%S"),
-            ("FF3", "%.3f"),
-            ("FF6", "%.6f"),
-            ("FF9", "%.9f"),
+            ("FF9", "%.f"),
+            ("FF6", "%.f"),
+            ("FF3", "%.f"),
+            ("FF", "%.f"),
             ("AM", "%p"),
             ("PM", "%p"),
-            ("T", "T"),
-            (" ", " "),
-            ("-", "-"),
-            (":", ":"),
-            ("/", "/"),
-            (".", "."),
         ]
         .into_iter()
-        .find(|(token, _)| rest.starts_with(token))
-        .ok_or_else(|| format!("unsupported format element in '{format}'"))?;
-        if token == "T" {
-            // `T` is a literal separator only when followed by a time.
-            output.push('T');
-        } else {
+        .find(|(token, _)| uppercase.starts_with(token));
+        if let Some((token, replacement)) = matched {
             output.push_str(replacement);
+            index += token.len();
+            continue;
         }
-        index += token.len();
+        let character = characters[index];
+        if character.is_alphabetic() {
+            // Collect the run so the error names the whole token.
+            let run: String = characters[index..]
+                .iter()
+                .take_while(|character| character.is_alphabetic())
+                .collect();
+            return Err(format!("unsupported format element '{run}' in '{format}'"));
+        }
+        // Separators and punctuation are literals.
+        if character == '%' {
+            output.push_str("%%");
+        } else {
+            output.push(character);
+        }
+        index += 1;
     }
     Ok(output)
 }
@@ -381,6 +406,7 @@ fn chrono_format(format: &str) -> Result<String, String> {
 fn format_template(template: &str, values: &[&str]) -> Result<String, String> {
     let mut output = String::with_capacity(template.len());
     let mut next = 0usize;
+    let mut used: Vec<usize> = Vec::new();
     let characters: Vec<char> = template.chars().collect();
     let mut index = 0;
     while index < characters.len() {
@@ -418,6 +444,9 @@ fn format_template(template: &str, values: &[&str]) -> Result<String, String> {
                         values.len()
                     ));
                 };
+                if !used.contains(&position) {
+                    used.push(position);
+                }
                 output.push_str(value);
                 index += end + 1;
             }
@@ -428,9 +457,13 @@ fn format_template(template: &str, values: &[&str]) -> Result<String, String> {
             }
         }
     }
-    if next < values.len() && !template.contains('{') {
+    // `functions/format_string_template`: a placeholder/value count mismatch is an
+    // error; silently dropping the extras loses data.
+    let referenced = used.iter().copied().max().map_or(0, |max| max + 1);
+    let consumed = used.len().max(referenced);
+    if consumed != values.len() {
         return Err(format!(
-            "template has no placeholders but {} values were given",
+            "template has {consumed} placeholder(s) but {} value(s) were given",
             values.len()
         ));
     }
@@ -700,5 +733,51 @@ mod tests {
                 .value(0),
             "{}"
         );
+    }
+
+    #[test]
+    fn format_tokens_cover_literals_and_fractions() {
+        // Separators are literals, not errors.
+        assert_eq!(chrono_format("YYYY,MM,DD").unwrap(), "%Y,%m,%d");
+        assert_eq!(chrono_format("YYYY/MM/DD").unwrap(), "%Y/%m/%d");
+        // `HH` is HH12, and `.FF3` consumes its own dot.
+        assert_eq!(chrono_format("HH:MI").unwrap(), "%I:%M");
+        assert_eq!(chrono_format("SS.FF3").unwrap(), "%S%.f");
+        // A letter run that is not a token is rejected by name.
+        let error = chrono_format("QQQQ").unwrap_err();
+        assert!(error.contains("QQQQ"), "{error}");
+    }
+
+    #[test]
+    fn template_placeholder_count_must_match_the_values() {
+        // One placeholder, two values: the extra value is an error, not dropped.
+        assert!(format_template("{}", &["a", "b"]).is_err());
+        // Two placeholders, one value.
+        assert!(format_template("{}{}", &["a"]).is_err());
+        // Indexed placeholders may reuse nothing and must match exactly.
+        assert_eq!(format_template("{1} {0}", &["a", "b"]).unwrap(), "b a");
+        assert!(format_template("{0}", &["a", "b"]).is_err());
+        // Escaped braces are not placeholders.
+        assert_eq!(format_template("{{}}", &[]).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_fractional_format_parses() {
+        let out = run(
+            ConvertFunction::TryToTimestamp,
+            vec![
+                strings(vec![Some("2024-01-02 00:00:00.123")]),
+                strings(vec![Some("YYYY-MM-DD HH24:MI:SS.FF3")]),
+            ],
+        )
+        .unwrap();
+        let ColumnarValue::Array(array) = &out else {
+            panic!("expected an array")
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampNanosecondArray>()
+            .expect("timestamp");
+        assert_eq!(array.value(0) % 1_000_000_000, 123_000_000);
     }
 }

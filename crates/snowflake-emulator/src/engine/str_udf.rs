@@ -813,6 +813,64 @@ pub(crate) fn any_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .collect())
         }
         other if is_numeric(other) => numeric_text_column(array),
+        // Dates and times render in their ISO form, which is what Snowflake
+        // shows for a value formatted by a template. `from_timestamp` takes
+        // seconds, so a day count is multiplied by 86 400, not by nanoseconds.
+        DataType::Date32 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Date32Array>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let seconds = i64::from(values.value(row)) * 86_400;
+                    let stamp = chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
+                        DataFusionError::Execution(format!("date {seconds}s is out of range"))
+                    })?;
+                    Ok(Some(stamp.format("%Y-%m-%d").to_string()))
+                })
+                .collect()
+        }
+        DataType::Time64(_) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Time64NanosecondArray>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let nanos = values.value(row);
+                    let stamp = chrono::DateTime::from_timestamp(
+                        nanos.div_euclid(1_000_000_000),
+                        nanos.rem_euclid(1_000_000_000) as u32,
+                    )
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!("time {nanos}ns is out of range"))
+                    })?;
+                    Ok(Some(stamp.format("%H:%M:%S%.f").to_string()))
+                })
+                .collect()
+        }
+        DataType::Timestamp(_, _) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::TimestampNanosecondArray>()
+                .ok_or_else(|| type_error(array))?;
+            Ok((0..values.len())
+                .map(|row| {
+                    (!values.is_null(row)).then(|| {
+                        chrono::DateTime::from_timestamp_nanos(values.value(row))
+                            .format("%Y-%m-%d %H:%M:%S%.f")
+                            .to_string()
+                    })
+                })
+                .collect())
+        }
         DataType::Null => Ok(vec![None; array.len()]),
         other => Err(type_error(array).context(format!("cannot render {other} as text"))),
     }

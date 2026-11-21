@@ -910,6 +910,18 @@ dispatch, so they cover the split without being duplicated.
 With this, every callable name in the researched surface either works or is a
 deliberate, documented exclusion (`SEARCH`, `SEARCH_IP`, `MD5_NUMBER`).
 
+### What landed — phase 9 (review of the delta)
+
+Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
+
+| # | Sev | Finding | Fix |
+|---|---|---|---|
+| S1 | high | `FORMAT_STRING_TEMPLATE('{}', 'a', 'b')` returned `'a'` — an extra value was silently dropped, contradicting `functions/format_string_template` ("if the number of placeholders does not match the number of provided values, the function returns an error"). | Placeholder positions are tracked and both under- and over-count are errors. |
+| S2 | high | `.FF3` in a format model mapped to `%.3f`, which *includes* a leading dot: `SS.FF3` became `%S.%.3f`, so fractional-second formats never parsed (`TRY_` returned NULL). | `.FFn` maps to chrono's `%.f`, which consumes the dot itself. |
+| S3 | medium | Any non-token *character* in a format model was rejected, so `'YYYY,MM,DD'` failed even though Snowflake treats separators as literals. | Separators pass through as literals; an unrecognised alphabetic run is still rejected by name (`'QQQQ'`). |
+| S4 | medium | Bare `HH` (HH12) was rejected. | Added, along with `MON`/`MONTH`, `FF`. |
+| S5 | medium | `FORMAT_STRING_TEMPLATE` could not render DATE/TIME/TIMESTAMP arguments, and the first attempt at the DATE branch passed **nanoseconds to `from_timestamp`** (which takes seconds) and swallowed the failure as `''`. | Date/time rendering added with range errors propagated, not defaulted. |
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -980,7 +992,10 @@ deliberate, documented exclusion (`SEARCH`, `SEARCH_IP`, `MD5_NUMBER`).
     recoverable. The `IS_*` family covers the shapes JSON can represent.
 28. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
     format specifications (`{:…}`) are rejected rather than ignored.
-29. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+29. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
+    AM/PM TZH`-free tokens plus literal separators; unsupported alphabetic tokens
+    error by name.
+30. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 

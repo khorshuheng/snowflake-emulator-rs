@@ -949,3 +949,46 @@ def test_null_time_survives_the_wire(connection):
         assert cursor.fetchall() == [(None, datetime.date(2024, 1, 2))]
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_time")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # Separators are literals in a format model, not errors.
+        ("SELECT TO_DATE('2024,01,02', 'YYYY,MM,DD')", datetime.date(2024, 1, 2)),
+        ("SELECT TO_DATE('2024/01/02', 'YYYY/MM/DD')", datetime.date(2024, 1, 2)),
+        # A full timestamp format still yields a date.
+        (
+            "SELECT TO_DATE('2024-01-02 10:11:12', 'YYYY-MM-DD HH24:MI:SS')",
+            datetime.date(2024, 1, 2),
+        ),
+    ],
+)
+def test_date_format_models(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_fractional_seconds_in_a_format_model(connection):
+    """`.FF3` must consume its own dot; a double dot silently parsed as NULL."""
+    value = one(
+        connection,
+        "SELECT TRY_TO_TIMESTAMP('2024-01-02 00:00:00.123', "
+        "'YYYY-MM-DD HH24:MI:SS.FF3')",
+    )
+    assert value is not None and value.microsecond == 123000
+
+
+def test_format_template_counts_must_match(connection):
+    # An extra value is an error, not silently dropped.
+    with pytest.raises(Exception) as too_many:
+        one(connection, "SELECT FORMAT_STRING_TEMPLATE('{}', 'a', 'b')")
+    assert "placeholder" in str(too_many.value)
+    with pytest.raises(Exception):
+        one(connection, "SELECT FORMAT_STRING_TEMPLATE('{}{}', 'a')")
+
+
+def test_format_template_renders_dates(connection):
+    assert (
+        one(connection, "SELECT FORMAT_STRING_TEMPLATE('{}', TO_DATE('2024-01-02'))")
+        == "2024-01-02"
+    )
