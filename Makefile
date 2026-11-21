@@ -9,6 +9,13 @@ UV ?= uv
 # 3.0-3.2 s at 8-16 workers. Default to half the cores, clamped to 4..16; pin it
 # with `make test-python PYTEST_WORKERS=8`.
 PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (n > 16) n = 16; print n}')
+# `cargo test` spawns one thread per test, and a spawned thread's stack defaults to
+# 2 MiB. The deepest DDL statement (`ALTER TABLE … SWAP`) needs ~2.0-2.5 MB of
+# DataFusion's planner frames in a debug build, so that one test aborts on the
+# default and passes at 2.5 MB. 32 MB is headroom, not a measurement: the whole
+# suite stays green at a quarter of it. Only the *test* threads are affected — the
+# server's own runtime is untouched.
+RUST_MIN_STACK ?= 33554432
 # `uv run --frozen` uses the locked environment from pyproject.toml/uv.lock;
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
 # The module form avoids a stale console-script shebang in a copied venv.
@@ -17,7 +24,7 @@ PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
 help:
 	@echo "build            build the binary"
 	@echo "check            cargo check all targets"
-	@echo "test             run Rust tests"
+	@echo "test             run Rust tests (RUST_MIN_STACK, see the note above)"
 	@echo "setup-python     create the connector test environment with uv"
 	@echo "test-python      run the connector suite (pytest-xdist, PYTEST_WORKERS=half the cores)"
 	@echo "run              run the server"
@@ -31,7 +38,7 @@ check:
 	cargo check --all-targets --locked
 
 test:
-	cargo test --all-targets --locked
+	RUST_MIN_STACK=$(RUST_MIN_STACK) cargo test --all-targets --locked
 
 setup-python:
 	$(UV) sync

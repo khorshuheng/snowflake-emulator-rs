@@ -1063,8 +1063,16 @@ rewrites follow the documentation under `sql-reference/constructs`:
 Rust-side (engine in-process, ~450 tests in ~2 s):
 
 ```bash
+make test            # cargo test, with RUST_MIN_STACK (see below)
 cargo test --all-targets
 ```
+
+`make test` sets `RUST_MIN_STACK=32M`. A `cargo test` thread gets the default 2 MiB
+stack, and in a debug build the deepest DDL statement needs slightly more than
+that inside DataFusion's planner, so `tests/ddl` aborts on the default alone. The
+demand is ~2.0-2.5 MB (it passes at 2.5 MB and fails at 2 MiB, deterministically);
+32 MB is headroom. Nothing else in the suite is close, and the server's own
+runtime is unaffected.
 
 Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 `pyproject.toml` declares the dev group and `uv.lock` pins it.
