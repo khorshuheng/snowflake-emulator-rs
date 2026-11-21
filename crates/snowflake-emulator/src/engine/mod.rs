@@ -153,7 +153,9 @@ impl Engine {
         // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
         // blanked out and the intent is handed to the engine.
         let normalized_sql = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
-            &stage_file_format::normalize_inline_options(request.sql),
+            &select_rewrite::strip_limit_from_clause(&stage_file_format::normalize_inline_options(
+                request.sql,
+            )),
         ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);

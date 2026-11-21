@@ -48,10 +48,7 @@ impl ScalarUDFImpl for SampleUdf {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
         let columnar = ColumnarValue::values_to_arrays(&args.args)?;
-        let seed = columnar
-            .first()
-            .map(|array| hash_seed(array))
-            .unwrap_or_default();
+        let seed = columnar.first().map(hash_seed).unwrap_or_default();
         let mut out = Vec::with_capacity(rows);
         for row in 0..rows {
             let mut hash = seed;
@@ -65,7 +62,9 @@ impl ScalarUDFImpl for SampleUdf {
             // the hash is avalanched before taking the top 53 bits.
             out.push((avalanche(hash) >> 11) as f64 / (1u64 << 53) as f64);
         }
-        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(out)) as ArrayRef))
+        Ok(ColumnarValue::Array(
+            Arc::new(Float64Array::from(out)) as ArrayRef
+        ))
     }
 }
 

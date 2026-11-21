@@ -40,6 +40,8 @@ Implemented:
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
+- Snowflake query syntax, normalised onto DataFusion's planner (see
+  [Query syntax](#query-syntax))
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
@@ -77,7 +79,11 @@ Not implemented yet:
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
-  `IFF` or `QUALIFY`)
+  `IFF`)
+- Time Travel (`AT`/`BEFORE`), `CHANGES` (change tracking), `RESAMPLE`,
+  `MATCH_RECOGNIZE`, `SEMANTIC_VIEW`, `TABLE(RESULT_SCAN(...))`, and correlated
+  `LATERAL` subqueries. These report an error instead of being ignored; an
+  `AT`/`BEFORE` clause used to be dropped silently and return the current rows
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -509,6 +515,45 @@ nothing is materialized. This matches Snowflake's documented
   (and only that session). A temporary table that shadows a permanent one is
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
+
+## Query syntax
+
+`SELECT` is normalised before planning (`engine/select_rewrite.rs`), because
+`sqlparser`'s Snowflake dialect parses more than DataFusion can plan. The
+rewrites follow the documentation under `sql-reference/constructs`:
+
+- `SELECT *` with `ILIKE`, `EXCLUDE`, `REPLACE`, and `RENAME`, expanded from the
+  row source's *own* columns (a derived table's projection, not its base table's
+  catalog columns). The keyword order is `ILIKE`, `EXCLUDE`, `REPLACE`,
+  `RENAME`, and combining `ILIKE` with `EXCLUDE` is rejected.
+- `TOP <n>` becomes `LIMIT`; `TOP ... PERCENT` and `TOP ... WITH TIES` (and the
+  `FETCH` equivalents) become a row-number wrapper. Percentage row counts round
+  up, ties include every row sharing the boundary rank, and `NULL`/`''`/`$$$$`
+  mean "no limit".
+- `ORDER BY ALL` expands to the select list; it is rejected when the list
+  aggregates, as Snowflake does. `ORDER BY ... COLLATE` is accepted and the
+  collation is ignored — ordering stays byte-wise.
+- `MINUS` is treated as `EXCEPT`; `FETCH FIRST/NEXT` becomes `LIMIT`.
+- `$<col_position>` reads the n-th column of the `FROM` clause.
+- `SAMPLE`/`TABLESAMPLE` sample per row: a percentage is a hash predicate, and
+  `n ROWS` orders by the same hash and takes `n`. `SEED` is deterministic per
+  row; without it a fresh seed is drawn per execution. `SYSTEM`/`BLOCK` share
+  the per-row implementation, so block-level sampling is approximated.
+- `CONNECT BY` becomes a recursive CTE carrying `LEVEL`, `CONNECT_BY_ROOT` and
+  `SYS_CONNECT_BY_PATH`; `WHERE` filters the hierarchy (documented order), and
+  recursion stops at level 1000. Only a single table or view is supported as the
+  hierarchical source.
+- `PIVOT` becomes conditional aggregation (`SUM(CASE WHEN ...)`), including the
+  documented `_<aggregate alias>` suffix and `DEFAULT ON NULL`. `FOR ... IN
+  (ANY | <subquery>)` is rejected. `UNPIVOT` becomes `UNION ALL`, with
+  `EXCLUDE NULLS` as the default.
+- `ASOF JOIN ... MATCH_CONDITION` becomes a left join plus a row-number filter.
+  It needs a single join in the `FROM` clause and cannot be combined with
+  `DISTINCT`, `GROUP BY` or aggregates.
+- `TABLE(GENERATOR(ROWCOUNT => n))` becomes a recursive CTE; `SEQ4()`/`SEQ8()`
+  read its row counter. `IDENTIFIER('...')` resolves the object name at rewrite
+  time. `LIMIT <n> FROM '<query_id>'` drops the resumption clause.
+- `SELECT ... INTO :var` reports that it is Snowflake Scripting only.
 
 ## Tests
 

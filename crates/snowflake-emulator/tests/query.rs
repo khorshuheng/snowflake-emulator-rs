@@ -161,10 +161,7 @@ async fn select_star_rename_expands_the_documented_way() {
              FROM employee_table",
         )
         .await;
-    assert_eq!(
-        column_names(&result),
-        vec!["ID", "LAST_NAME", "DEPARTMENT"]
-    );
+    assert_eq!(column_names(&result), vec!["ID", "LAST_NAME", "DEPARTMENT"]);
 
     let result = harness
         .exec(
@@ -277,9 +274,7 @@ async fn top_with_ties_keeps_every_tied_row() {
 #[tokio::test]
 async fn minus_is_a_synonym_of_except() {
     let mut harness = Harness::new().await;
-    let result = harness
-        .exec("SELECT 1 AS n MINUS SELECT 2 AS n")
-        .await;
+    let result = harness.exec("SELECT 1 AS n MINUS SELECT 2 AS n").await;
     assert_eq!(rows(&result), vec![vec!["1"]]);
 }
 
@@ -355,7 +350,9 @@ async fn select_into_is_rejected_with_a_scripting_message() {
 #[tokio::test]
 async fn sample_returns_a_deterministic_subset_for_a_seed() {
     let mut harness = Harness::new().await;
-    harness.exec("CREATE OR REPLACE TABLE big (id INTEGER)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE big (id INTEGER)")
+        .await;
     harness
         .exec(
             "INSERT INTO big WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) \
@@ -462,4 +459,183 @@ async fn connect_by_walks_the_hierarchy() {
         rows(&result)[2],
         vec!["20", "President -> VP HR", "President"]
     );
+}
+
+#[tokio::test]
+async fn pivot_and_unpivot_reshape_rows() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sales (emp INTEGER, month VARCHAR, amount INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO sales VALUES (1, 'JAN', 10), (1, 'FEB', 20), (2, 'JAN', 30), (2, 'FEB', 40)",
+        )
+        .await;
+
+    let result = harness
+        .exec("SELECT * FROM sales PIVOT (SUM(amount) FOR month IN ('JAN', 'FEB')) ORDER BY emp")
+        .await;
+    assert_eq!(column_names(&result), vec!["EMP", "JAN", "FEB"]);
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "10", "20"], vec!["2", "30", "40"]]
+    );
+
+    // An aggregate alias is appended to the pivot value, as documented.
+    let result = harness
+        .exec(
+            "SELECT * FROM sales PIVOT (SUM(amount) AS total FOR month IN ('JAN' AS jan)) \
+             ORDER BY emp",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["EMP", "JAN_TOTAL"]);
+    assert_eq!(rows(&result), vec![vec!["1", "10"], vec!["2", "30"]]);
+
+    harness
+        .exec("CREATE OR REPLACE TABLE wide (id INTEGER, a INTEGER, b INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO wide VALUES (1, 10, 100), (2, NULL, 200)")
+        .await;
+
+    // EXCLUDE NULLS is the default.
+    let result = harness
+        .exec("SELECT * FROM wide UNPIVOT (val FOR col IN (a, b)) ORDER BY id, col")
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "VAL", "COL"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10", "a"],
+            vec!["1", "100", "b"],
+            vec!["2", "200", "b"],
+        ]
+    );
+
+    let result = harness
+        .exec("SELECT * FROM wide UNPIVOT INCLUDE NULLS (val FOR col IN (a, b)) ORDER BY id, col")
+        .await;
+    assert_eq!(rows(&result).len(), 4);
+}
+
+#[tokio::test]
+async fn asof_join_takes_the_closest_preceding_row() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE quotes (sym VARCHAR, ts INTEGER, px INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO quotes VALUES ('A', 1, 10), ('A', 3, 30), ('B', 2, 20)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE trades (sym VARCHAR, ts INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO trades VALUES ('A', 2), ('A', 3), ('B', 1)")
+        .await;
+
+    let result = harness
+        .exec(
+            "SELECT t.sym, t.ts, q.px FROM trades t \
+             ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym \
+             ORDER BY t.sym, t.ts",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["A", "2", "10"],
+            vec!["A", "3", "30"],
+            vec!["B", "1", ""],
+        ],
+        "unmatched rows keep their null right-hand columns"
+    );
+}
+
+#[tokio::test]
+async fn generator_and_identifier_are_queryable() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE gen_target (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO gen_target VALUES (1), (2)").await;
+
+    let result = harness
+        .exec("SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 3))")
+        .await;
+    assert_eq!(column_names(&result), vec!["SEQ4"]);
+    assert_eq!(rows(&result), vec![vec!["0"], vec!["1"], vec!["2"]]);
+
+    let result = harness
+        .exec("SELECT id FROM IDENTIFIER('gen_target') ORDER BY id")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+
+    // The generator also works as an INSERT source.
+    harness
+        .exec("INSERT INTO gen_target SELECT SEQ4() + 10 FROM TABLE(GENERATOR(ROWCOUNT => 2))")
+        .await;
+    let result = harness.exec("SELECT COUNT(*) FROM gen_target").await;
+    assert_eq!(rows(&result), vec![vec!["4"]]);
+}
+
+#[tokio::test]
+async fn unimplemented_query_clauses_report_an_error() {
+    let mut harness = Harness::new().await;
+    harness.setup_employee().await;
+
+    for (sql, expected) in [
+        (
+            "SELECT * FROM employee_table AT(TIMESTAMP => '2024-01-01'::TIMESTAMP_NTZ)",
+            "Time Travel",
+        ),
+        (
+            "SELECT * FROM employee_table BEFORE(STATEMENT => '00000000-0000-0000-0000-000000000000')",
+            "Time Travel",
+        ),
+        (
+            "SELECT * FROM employee_table CHANGES(INFORMATION => DEFAULT) \
+             AT(TIMESTAMP => '2024-01-01'::TIMESTAMP_NTZ)",
+            "CHANGES",
+        ),
+        (
+            "SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))",
+            "RESULT_SCAN",
+        ),
+        (
+            "SELECT * FROM employee_table MATCH_RECOGNIZE (ORDER BY employee_id \
+             MEASURES FIRST(employee_id) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE)",
+            "MATCH_RECOGNIZE",
+        ),
+        (
+            "SELECT * FROM SEMANTIC_VIEW(model METRICS m DIMENSIONS d)",
+            "SEMANTIC_VIEW",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the clause must be rejected instead of ignored");
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}: unexpected error {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_lateral_flatten_is_a_row_source() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE docs (id INTEGER, tags ARRAY)")
+        .await;
+    harness
+        .exec("INSERT INTO docs SELECT 1, PARSE_JSON('[\"a\",\"b\"]')")
+        .await;
+
+    let result = harness
+        .exec("SELECT d.id, f.value FROM docs d JOIN LATERAL FLATTEN(INPUT => d.tags) f ORDER BY f.value")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "\"a\""], vec!["1", "\"b\""]]);
 }
