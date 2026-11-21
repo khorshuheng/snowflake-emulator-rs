@@ -262,11 +262,13 @@ impl ScalarUDFImpl for ArrayUdf {
             )));
         }
         match self.function {
-            ArrayFunction::BitmapToArray => Err(DataFusionError::Execution(
-                "BITMAP_TO_ARRAY is not available: the emulator does not implement Snowflake's \
-                 bitmap binary format, so there is no BITMAP_CONSTRUCT_AGG/BITMAP_OR_AGG value to read"
-                    .to_string(),
-            )),
+            ArrayFunction::BitmapToArray => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    output.push(bitmap_to_array_row(&arrays, row)?);
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
             ArrayFunction::ArraySize | ArrayFunction::ArrayPosition => {
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
@@ -588,6 +590,34 @@ impl ArrayFunction {
             }
         })
     }
+}
+
+/// `BITMAP_TO_ARRAY(<bitmap>[, <bucket_number>])`: the set bits as absolute
+/// positions (`functions/bitmap_to_array`). The bucket defaults to 1, and the doc
+/// example turns bucket 2's bit 0 into the value 32769.
+fn bitmap_to_array_row(arrays: &[ArrayRef], row: usize) -> Result<Option<String>> {
+    use crate::engine::bitmap::{absolute_position, bitmap_bytes, decode_positions, integer_at};
+
+    let Some(array) = arrays.first() else {
+        return Ok(None);
+    };
+    let Some(bytes) = bitmap_bytes(array, row)? else {
+        return Ok(None);
+    };
+    let bucket = match arrays.get(1) {
+        Some(array) => match integer_at(array, row)? {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+        None => 1,
+    };
+    let values = decode_positions(&bytes)?
+        .iter()
+        .map(|position| serde_json::Value::from(absolute_position(bucket, *position as i128)))
+        .collect::<Vec<_>>();
+    Ok(Some(crate::model::json::canonical(
+        &serde_json::Value::Array(values),
+    )))
 }
 
 /// One `ARRAY_CONSTRUCT` row. SQL NULL arguments become JSON null because JSON
@@ -2224,10 +2254,10 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_to_array_reports_the_missing_bitmap_format() {
+    fn bitmap_to_array_rejects_a_value_that_is_not_a_bitmap() {
         assert!(
             error(ArrayFunction::BitmapToArray, vec![text(vec![Some("abc")])])
-                .contains("BITMAP_TO_ARRAY is not available")
+                .contains("must be a BINARY value")
         );
     }
 

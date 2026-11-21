@@ -1,6 +1,7 @@
 mod agg_rewrite;
 mod agg_udf;
 mod array_udf;
+mod bitmap;
 pub mod bindings;
 mod cast_rewrite;
 mod copy_into;

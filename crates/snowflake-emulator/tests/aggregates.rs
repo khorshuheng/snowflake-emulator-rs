@@ -459,3 +459,115 @@ async fn rewritten_aggregates_keep_their_sql_name() {
         .collect::<Vec<_>>();
     assert_eq!(names, vec!["COUNT_IF(x > 1)", "MAX_BY(x, y)", "MODE(x)"]);
 }
+
+#[tokio::test]
+async fn bitmap_functions_round_trip_positions() {
+    // `functions/bitmap_absolute_position` example table, and the worked example
+    // on `user-guide/querying-bitmaps-for-distinct-counts`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT BITMAP_BUCKET_NUMBER(1)", "1"),
+        ("SELECT BITMAP_BIT_POSITION(1)", "0"),
+        ("SELECT BITMAP_BUCKET_NUMBER(32768)", "1"),
+        ("SELECT BITMAP_BIT_POSITION(32768)", "32767"),
+        ("SELECT BITMAP_BUCKET_NUMBER(32769)", "2"),
+        ("SELECT BITMAP_BIT_POSITION(32769)", "0"),
+        ("SELECT BITMAP_BUCKET_NUMBER(123456)", "4"),
+        ("SELECT BITMAP_BIT_POSITION(123456)", "25151"),
+        ("SELECT BITMAP_BUCKET_NUMBER(1234567)", "38"),
+        ("SELECT BITMAP_BIT_POSITION(1234567)", "22150"),
+        (
+            "SELECT BITMAP_ABSOLUTE_POSITION(BITMAP_BUCKET_NUMBER(123456), BITMAP_BIT_POSITION(123456))",
+            "123456",
+        ),
+        // The physical payload of a one-bit bitmap is the doc's example output
+        // (`00010000000000000000` in hex).
+        (
+            "SELECT HEX_ENCODE(BITMAP_CONSTRUCT_AGG(0))",
+            "00010000000000000000",
+        ),
+        (
+            "SELECT HEX_ENCODE(BITMAP_CONSTRUCT_AGG(3)) || ' ' || HEX_ENCODE(BITMAP_CONSTRUCT_AGG(0))",
+            "00010300000000000000 00010000000000000000",
+        ),
+    ];
+    check(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn bitmap_aggregates_count_distinct_values() {
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE bt (v INTEGER)").await;
+    harness
+        .exec("INSERT INTO bt VALUES (1), (1), (5), (5), (100), (50000)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        // The page's own idiom: one bitmap per bucket, then BITMAP_COUNT.
+        (
+            "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v))) FROM bt \
+             WHERE BITMAP_BUCKET_NUMBER(v) = 1",
+            "3",
+        ),
+        (
+            "SELECT SUM(cnt) FROM (SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v))) cnt \
+             FROM bt GROUP BY BITMAP_BUCKET_NUMBER(v))",
+            "4",
+        ),
+        (
+            "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v))) FROM bt \
+             WHERE BITMAP_BUCKET_NUMBER(v) = 2",
+            "[17232]",
+        ),
+        // `functions/bitmap_to_array`: the second argument converts the relative
+        // positions of bucket 2 back to absolute values.
+        (
+            "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v)), 2) FROM bt \
+             WHERE BITMAP_BUCKET_NUMBER(v) = 2",
+            "[50000]",
+        ),
+        ("SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(0))", "[1]"),
+        ("SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM (SELECT 1 v WHERE 1 = 0)", ""),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn bitmap_and_or_aggregate_over_rows() {
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE bmp AS SELECT BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v)) b \
+                FROM (SELECT 1 v UNION ALL SELECT 2 UNION ALL SELECT 3) GROUP BY v")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT BITMAP_COUNT(BITMAP_OR_AGG(b)) FROM bmp", "3"),
+        // Three bitmaps holding one bit each: the AND is empty.
+        ("SELECT BITMAP_TO_ARRAY(BITMAP_AND_AGG(b)) FROM bmp", "[]"),
+        (
+            "SELECT BITMAP_COUNT(BITMAP_AND(BITMAP_OR(BITMAP_CONSTRUCT_AGG(0), BITMAP_CONSTRUCT_AGG(1)), \
+             BITMAP_CONSTRUCT_AGG(1)))",
+            "1",
+        ),
+        (
+            "SELECT BITMAP_COUNT(BITMAP_OR(BITMAP_CONSTRUCT_AGG(0), BITMAP_CONSTRUCT_AGG(1)))",
+            "2",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn bitmap_payloads_cover_dense_ranges() {
+    // More positions than the index vector holds, so the bitset form is used.
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE dense (v INTEGER)").await;
+    harness
+        .exec("INSERT INTO dense SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 5000))")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM dense", "5000"),
+        (
+            "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(v))[4999]::INT FROM dense",
+            "5000",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
