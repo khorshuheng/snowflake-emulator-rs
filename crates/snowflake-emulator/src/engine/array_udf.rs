@@ -662,25 +662,23 @@ fn bool_argument(array: &ArrayRef, row: usize) -> Result<Option<bool>> {
 /// Remove duplicates, keeping the first occurrence. JSON null counts as a value
 /// (Snowflake: "NULL is not a duplicate of any other value X besides NULL").
 fn distinct(items: Vec<Value>) -> Vec<Value> {
-    let mut output: Vec<Value> = Vec::with_capacity(items.len());
+    let mut bag = JsonBag::default();
     for item in items {
-        if !output.iter().any(|seen| json_equal(seen, &item)) {
-            output.push(item);
-        }
+        bag.increment(item);
     }
-    output
+    bag.into_values()
 }
 
 /// Multiset difference: each copy in `exclude` removes one copy from `source`.
 fn except(source: Vec<Value>, exclude: &[Value]) -> Vec<Value> {
-    let mut remaining = exclude.to_vec();
+    let mut remaining = JsonBag::default();
+    for item in exclude {
+        remaining.increment(item.clone());
+    }
     let mut output = Vec::with_capacity(source.len());
     for item in source {
-        match remaining.iter().position(|other| json_equal(other, &item)) {
-            Some(index) => {
-                remaining.remove(index);
-            }
-            None => output.push(item),
+        if !remaining.take_one(&item) {
+            output.push(item);
         }
     }
     output
@@ -688,15 +686,130 @@ fn except(source: Vec<Value>, exclude: &[Value]) -> Vec<Value> {
 
 /// Multiset intersection: a value appears `min(count lhs, count rhs)` times.
 fn intersection(left: Vec<Value>, right: &[Value]) -> Vec<Value> {
-    let mut remaining = right.to_vec();
+    let mut remaining = JsonBag::default();
+    for item in right {
+        remaining.increment(item.clone());
+    }
     let mut output = Vec::with_capacity(left.len());
     for item in left {
-        if let Some(index) = remaining.iter().position(|other| json_equal(other, &item)) {
-            remaining.remove(index);
+        if remaining.take_one(&item) {
             output.push(item);
         }
     }
     output
+}
+
+/// A multiset of JSON values with a bucket index, so the set operations are
+/// linear in the array length instead of comparing every pair.
+///
+/// The bucket key must agree with [`json_equal`]: a value that compares equal has
+/// to land in the same bucket, or a match would be missed. Numbers therefore use
+/// a normalised key (`5`, `5.0` and `1e2` agree), and containers are keyed by
+/// canonical text of their *normalised* contents so that `[1]` and `[1.0]` share
+/// a bucket. Candidates are still re-checked with `json_equal`, so a bucket can
+/// hold unequal values without producing a wrong answer.
+#[derive(Debug, Default)]
+struct JsonBag {
+    /// Distinct values in first-seen order, with their multiplicities.
+    entries: Vec<(Value, u64)>,
+    buckets: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl JsonBag {
+    fn find(&self, value: &Value) -> Option<usize> {
+        self.buckets
+            .get(&json_key(value))?
+            .iter()
+            .copied()
+            .find(|index| json_equal(&self.entries[*index].0, value))
+    }
+
+    /// Add one copy, creating the entry if needed.
+    fn increment(&mut self, value: Value) {
+        match self.find(&value) {
+            Some(index) => self.entries[index].1 += 1,
+            None => self.insert(value, 1),
+        }
+    }
+
+    /// Keep the larger of the current and the given multiplicity
+    /// (`ARRAY_UNION_AGG`'s multiset union).
+    fn raise(&mut self, value: Value, count: u64) {
+        match self.find(&value) {
+            Some(index) => self.entries[index].1 = self.entries[index].1.max(count),
+            None => self.insert(value, count),
+        }
+    }
+
+    /// Remove one copy if present; `true` when a copy was removed.
+    fn take_one(&mut self, value: &Value) -> bool {
+        // Emptied entries stay in `entries` so the bucket indices remain valid,
+        // so a match with no copies left is not a hit.
+        match self
+            .find(value)
+            .filter(|index| self.entries[*index].1 > 0)
+        {
+            Some(index) => {
+                self.entries[index].1 -= 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn insert(&mut self, value: Value, count: u64) {
+        let key = json_key(&value);
+        self.buckets.entry(key).or_default().push(self.entries.len());
+        self.entries.push((value, count));
+    }
+
+    /// Distinct values in first-seen order, with `count` copies each.
+    fn repeated_values(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .flat_map(|(value, count)| std::iter::repeat_n(value.clone(), *count as usize))
+            .collect()
+    }
+
+    fn into_values(self) -> Vec<Value> {
+        self.entries.into_iter().map(|(value, _)| value).collect()
+    }
+}
+
+/// The bucket key for a value: canonical JSON with every number normalised the
+/// way [`crate::engine::json_udf::json_equal`] compares them.
+fn json_key(value: &Value) -> String {
+    crate::model::json::canonical(&normalise_numbers(value))
+}
+
+fn normalise_numbers(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            let text = number.to_string();
+            if let Ok(integer) = text.parse::<i128>() {
+                return Value::Number(integer.into());
+            }
+            match text.parse::<f64>() {
+                // `5.0`, `5.00` and `1e2` compare equal to an integer. The cast
+                // saturates, so values outside the `i128` range share a bucket
+                // and are told apart by `json_equal` afterwards.
+                Ok(float) if float.fract() == 0.0 && float.is_finite() => {
+                    Value::Number((float as i128).into())
+                }
+                Ok(float) => serde_json::Number::from_f64(float)
+                    .map(Value::Number)
+                    .unwrap_or(Value::String(text)),
+                Err(_) => Value::String(text),
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(normalise_numbers).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), normalise_numbers(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn generate_range(start: i64, stop: i64, step: i64) -> Result<Vec<Value>> {
@@ -1013,7 +1126,7 @@ impl AggregateUDFImpl for ArrayUdaf {
             distinct: args.is_distinct,
             sort,
             pairs: Vec::new(),
-            counts: Vec::new(),
+            counts: JsonBag::default(),
             sums: None,
             touched: Vec::new(),
         }))
@@ -1049,7 +1162,7 @@ struct ArrayAccumulator {
     pairs: Vec<(Value, Value)>,
     /// `ARRAY_UNION_AGG`: distinct value and the largest number of copies seen
     /// in one input array (Snowflake's multiset semantics).
-    counts: Vec<(Value, u64)>,
+    counts: JsonBag,
     /// `ARRAY_SUM`: the running element-wise sum.
     sums: Option<Vec<f64>>,
     /// `ARRAY_SUM`: positions that have seen at least one non-NULL value.
@@ -1074,15 +1187,9 @@ impl ArrayAccumulator {
                 let Value::Array(items) = value else {
                     return;
                 };
-                let mut occurrences: Vec<(Value, u64)> = Vec::new();
+                let mut occurrences = JsonBag::default();
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    match occurrences
-                        .iter_mut()
-                        .find(|(seen, _)| json_equal(seen, item))
-                    {
-                        Some((_, count)) => *count += 1,
-                        None => occurrences.push((item.clone(), 1)),
-                    }
+                    occurrences.increment(item.clone());
                 }
                 self.union_max(occurrences);
             }
@@ -1090,16 +1197,9 @@ impl ArrayAccumulator {
         }
     }
 
-    fn union_max(&mut self, occurrences: Vec<(Value, u64)>) {
-        for (value, count) in occurrences {
-            match self
-                .counts
-                .iter_mut()
-                .find(|(seen, _)| json_equal(seen, &value))
-            {
-                Some((_, current)) => *current = (*current).max(count),
-                None => self.counts.push((value, count)),
-            }
+    fn union_max(&mut self, occurrences: JsonBag) {
+        for (value, count) in occurrences.entries {
+            self.counts.raise(value, count);
         }
     }
 
@@ -1161,12 +1261,9 @@ impl ArrayAccumulator {
             ArrayAggregate::ArrayAgg | ArrayAggregate::ArrayUniqueAgg => {
                 Value::Array(self.pairs.iter().map(|(_, value)| value.clone()).collect())
             }
-            ArrayAggregate::ArrayUnionAgg => Value::Array(
-                self.counts
-                    .iter()
-                    .flat_map(|(value, count)| std::iter::repeat_n(value.clone(), *count as usize))
-                    .collect(),
-            ),
+            ArrayAggregate::ArrayUnionAgg => {
+                Value::Array(self.counts.repeated_values())
+            }
             ArrayAggregate::ArraySum => Value::Array(
                 self.sums
                     .iter()
@@ -1208,15 +1305,9 @@ impl ArrayAccumulator {
                 }
             }
             ArrayAggregate::ArrayUnionAgg => {
-                let mut occurrences: Vec<(Value, u64)> = Vec::new();
+                let mut occurrences = JsonBag::default();
                 for value in items {
-                    match occurrences
-                        .iter_mut()
-                        .find(|(seen, _)| json_equal(seen, &value))
-                    {
-                        Some((_, count)) => *count += 1,
-                        None => occurrences.push((value, 1)),
-                    }
+                    occurrences.increment(value);
                 }
                 self.union_max(occurrences);
             }
@@ -1293,12 +1384,7 @@ impl Accumulator for ArrayAccumulator {
             ArrayAggregate::ArrayUniqueAgg => Value::Array(distinct(
                 self.pairs.iter().map(|(_, value)| value.clone()).collect(),
             )),
-            ArrayAggregate::ArrayUnionAgg => Value::Array(
-                self.counts
-                    .iter()
-                    .flat_map(|(value, count)| std::iter::repeat_n(value.clone(), *count as usize))
-                    .collect(),
-            ),
+            ArrayAggregate::ArrayUnionAgg => Value::Array(self.counts.repeated_values()),
             ArrayAggregate::ArraySum => {
                 let Some(sums) = &self.sums else {
                     return Ok(ScalarValue::Utf8(None));
@@ -1325,7 +1411,7 @@ impl Accumulator for ArrayAccumulator {
     fn size(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.pairs.capacity() * std::mem::size_of::<(Value, Value)>()
-            + self.counts.capacity() * std::mem::size_of::<(Value, u64)>()
+            + self.counts.entries.capacity() * std::mem::size_of::<(Value, u64)>()
             + self.sums.as_ref().map_or(0, |sums| sums.capacity() * 8)
             + self.touched.capacity()
     }
@@ -1618,6 +1704,109 @@ mod tests {
             .as_deref(),
             Some("[\"A\",\"B\",null]")
         );
+    }
+
+    /// The bucket key has to agree with `json_equal` exactly; a mismatch would
+    /// silently lose a match (a value that compares equal but hashes
+    /// differently). These are the cases where the two could drift: numbers in
+    /// different spellings, and numbers nested inside containers.
+    #[test]
+    fn set_operations_agree_with_json_equality() {
+        for (sql_array, expected) in [
+            ("[1,1.0,1.00]", "[1]"),
+            ("[[1],[1.0],[1.00]]", "[[1]]"),
+            ("[{\"a\":1},{\"a\":1.0}]", "[{\"a\":1}]"),
+            ("[\"1\",1]", "[\"1\",1]"),
+            ("[null,null]", "[null]"),
+            ("[true,true]", "[true]"),
+        ] {
+            assert_eq!(
+                one(ArrayFunction::ArrayDistinct, vec![text(vec![Some(sql_array)])]).as_deref(),
+                Some(expected),
+                "ARRAY_DISTINCT({sql_array})"
+            );
+        }
+        // Scientific notation is the same value: one element survives, and the
+        // first spelling seen is the one reported.
+        let exponent = one(
+            ArrayFunction::ArrayDistinct,
+            vec![text(vec![Some("[1e2,100.0,100]")])],
+        )
+        .expect("distinct result");
+        assert_eq!(exponent.matches(',').count() + 1, 1, "{exponent}");
+
+        // A number and its other spelling cancel in a multiset difference.
+        assert_eq!(
+            one(
+                ArrayFunction::ArrayExcept,
+                vec![
+                    text(vec![Some("[1,1.0,2]")]),
+                    text(vec![Some("[1.00]")]),
+                ]
+            )
+            .as_deref(),
+            Some("[1.0,2]")
+        );
+        assert_eq!(
+            one(
+                ArrayFunction::ArrayIntersection,
+                vec![
+                    text(vec![Some("[[1],[2]]")]),
+                    text(vec![Some("[[1.0]]")]),
+                ]
+            )
+            .as_deref(),
+            Some("[[1]]")
+        );
+    }
+
+    /// The set operations used to compare every pair, i.e. quadratic. At this
+    /// size the old implementation would need ~4e8 deep comparisons; the bucket
+    /// index makes it linear, so the assertions are really "this finishes".
+    #[test]
+    fn set_operations_are_linear_in_the_array_length() {
+        let count = 20_000usize;
+        let joined = |repeat: usize| {
+            (0..count * repeat)
+                .map(|index| (index % count).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Every value twice, and every value once.
+        let duplicated = format!("[{}]", joined(2));
+        let single = format!("[{}]", joined(1));
+        let excluded = single.clone();
+
+        let elements = |json: String| json.matches(',').count() + 1;
+
+        let distinct = one(
+            ArrayFunction::ArrayDistinct,
+            vec![text(vec![Some(&duplicated)])],
+        )
+        .expect("distinct result");
+        assert_eq!(elements(distinct), count);
+
+        // One copy of each value is excluded, so one copy of each remains.
+        let except = one(
+            ArrayFunction::ArrayExcept,
+            vec![text(vec![Some(&duplicated)]), text(vec![Some(&excluded)])],
+        )
+        .expect("except result");
+        assert_eq!(elements(except), count);
+        let except = one(
+            ArrayFunction::ArrayExcept,
+            vec![text(vec![Some(&single)]), text(vec![Some(&excluded)])],
+        )
+        .expect("except result");
+        assert_eq!(except, "[]");
+
+        // min(2 copies, 1 copy) = 1 copy per value.
+        let intersection = one(
+            ArrayFunction::ArrayIntersection,
+            vec![text(vec![Some(&duplicated)]), text(vec![Some(&excluded)])],
+        )
+        .expect("intersection result");
+        assert_eq!(elements(intersection), count);
     }
 
     #[test]
@@ -2125,7 +2314,7 @@ mod tests {
             distinct: false,
             sort: None,
             pairs: Vec::new(),
-            counts: Vec::new(),
+            counts: JsonBag::default(),
             sums: None,
             touched: Vec::new(),
         };
