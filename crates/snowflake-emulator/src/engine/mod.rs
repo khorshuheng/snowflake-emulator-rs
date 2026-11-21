@@ -10,6 +10,10 @@ mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod num_format;
+mod num_rewrite;
+mod num_semantics;
+mod num_udf;
 mod query_names;
 pub mod session;
 mod stage;
@@ -38,7 +42,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
-use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
+use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
     CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
@@ -177,6 +181,14 @@ impl Engine {
                 None => return Err(EmulatorError::Parser(original)),
             },
         };
+        // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
+        // cast targets, exponent literals, temporal cast targets, the numeric
+        // operators and the functions the planner has no signature for. Applied
+        // once here so every statement path (select, insert, update, CTAS,
+        // describe) sees it.
+        for statement in statements.iter_mut() {
+            num_rewrite::rewrite_statement(statement)?;
+        }
         if statements.is_empty() {
             return Ok(QueryResult::empty(
                 Uuid::new_v4().to_string(),
@@ -1230,7 +1242,79 @@ impl Engine {
         match plan {
             LogicalPlan::Projection(projection) => {
                 let expression = projection.expr.get(index)?;
-                Box::pin(self.declared_expression(session, expression)).await
+                if let Some(declared) =
+                    Box::pin(self.declared_expression(session, expression)).await
+                {
+                    return Some(declared);
+                }
+                // A projection over an aggregate refers to the aggregate's
+                // output column by name; resolve it and look one level down.
+                let mut expression = expression;
+                while let LogicalExpr::Alias(alias) = expression {
+                    expression = &alias.expr;
+                }
+                if let LogicalExpr::Column(column) = expression {
+                    let position = projection
+                        .input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .position(|field| field.name() == &column.name)?;
+                    return Box::pin(self.declared_from_plan(session, &projection.input, position))
+                        .await;
+                }
+                None
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                // `SUM(NUMBER)` is `NUMBER(38, s)` in Snowflake (the docs'
+                // example prints `SUM(DECIMAL(10,5))` with five decimals);
+                // DataFusion widens the precision instead. `AVG` needs the
+                // value itself recast to `s + 6`, so it is not declared here.
+                let position = index.checked_sub(aggregate.group_expr.len())?;
+                let expression = aggregate.aggr_expr.get(position)?;
+                let LogicalExpr::AggregateFunction(function) = expression else {
+                    return None;
+                };
+                let is_sum = function.func.name().eq_ignore_ascii_case("sum");
+                let is_avg = function.func.name().eq_ignore_ascii_case("avg");
+                if !is_sum && !is_avg {
+                    return None;
+                }
+                let argument = function.params.args.first()?;
+                let data_type = match argument {
+                    LogicalExpr::Column(column) => aggregate
+                        .input
+                        .schema()
+                        .qualified_field_from_column(column)
+                        .ok()?
+                        .1
+                        .data_type()
+                        .clone(),
+                    // `AVG(a + b)` and friends: ask the planner for the
+                    // argument's type instead of giving up.
+                    other => other.get_type(aggregate.input.schema()).ok()?,
+                };
+                let snowflake_type = match data_type {
+                    // `SUM` keeps the argument's scale; `AVG` adds six digits
+                    // (docs example tables: AVG(INT) prints six decimals,
+                    // AVG(DECIMAL(10,5)) prints eleven).
+                    DataType::Decimal128(_, scale) => SnowflakeType::Number {
+                        precision: crate::model::types::MAX_PRECISION,
+                        scale: if is_avg {
+                            (scale.max(0) as u8)
+                                .saturating_add(6)
+                                .min(crate::model::types::MAX_SCALE)
+                        } else {
+                            scale.max(0) as u8
+                        },
+                    },
+                    DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
+                    _ => SnowflakeType::Number {
+                        precision: crate::model::types::MAX_PRECISION,
+                        scale: if is_avg { 6 } else { 0 },
+                    },
+                };
+                Some(DeclaredColumn::new(function.func.name(), snowflake_type))
             }
             LogicalPlan::Union(union) => {
                 for input in &union.inputs {
@@ -2279,7 +2363,8 @@ impl Engine {
         } else {
             let _ = bind_count;
             let _ = handle;
-            let (batches, tz_offsets) = strip_hidden_columns(batches)?;
+            let (mut batches, tz_offsets) = strip_hidden_columns(batches)?;
+            align_declared_decimals(&columns, &mut batches)?;
             Ok(SqlOutput {
                 columns,
                 batches,
@@ -2602,6 +2687,60 @@ struct SqlOutput {
     columns: Vec<ResultColumn>,
     batches: Vec<RecordBatch>,
     tz_offsets: HashMap<usize, ArrayRef>,
+}
+
+/// Make decimal batch columns match the declared `NUMBER(p, s)`.
+///
+/// `cursor.description` reports the declared type while the driver parses the
+/// value string against that scale, so the two must agree. `AVG` is the case
+/// that needs it: Snowflake declares `NUMBER(38, s + 6)` but DataFusion returns
+/// scale `s + 4`, and widening is exact (padding zeros).
+fn align_declared_decimals(
+    columns: &[ResultColumn],
+    batches: &mut [RecordBatch],
+) -> Result<(), EmulatorError> {
+    for (index, column) in columns.iter().enumerate() {
+        let target = &column.arrow_type;
+        if !matches!(target, DataType::Decimal128(..)) {
+            continue;
+        }
+        for batch in batches.iter_mut() {
+            if index >= batch.num_columns() {
+                break;
+            }
+            let array = batch.column(index);
+            if array.data_type() == target || !matches!(array.data_type(), DataType::Decimal128(..))
+            {
+                continue;
+            }
+            let casted = datafusion::arrow::compute::cast(array, target)?;
+            let mut arrays = batch.columns().to_vec();
+            arrays[index] = casted;
+            let fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(position, field)| {
+                    if position == index {
+                        Arc::new(Field::new(
+                            field.name(),
+                            target.clone(),
+                            field.is_nullable(),
+                        ))
+                    } else {
+                        Arc::clone(field)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                batch.schema().metadata().clone(),
+            ));
+            *batch = RecordBatch::try_new(schema, arrays)?;
+        }
+    }
+    Ok(())
 }
 
 fn strip_hidden_columns(

@@ -826,3 +826,35 @@ The merge caught a genuine bug in this layer that its own tests had missed:
 `TRY_TO_TIMESTAMP('…00.123', '…SS.FF3')` produced 123 *nanoseconds* instead of
 123 ms. Fractional parsing now scales by the digits actually consumed (`.1`
 under `FF3` is 100 ms), truncates extra precision, and is pinned by a unit test.
+
+
+---
+
+## 12. Fifth phase: merging the numeric layer, and the cast boundary
+
+`main` then absorbed `feat/number-functions`, which had also claimed part of the
+cast path (`num_rewrite::normalize_temporal_type`: `TIMESTAMP_NTZ`/`DATETIME`
+→ a plain `TIMESTAMP` cast, and a hard *"CAST to TIMESTAMP_LTZ is not
+supported"* error). With this branch, that turned `CAST(… AS TIMESTAMP_LTZ)`
+into a regression and gave `TIMESTAMP_NTZ` two different semantics.
+
+The boundary is now explicit and enforced by a test:
+
+| Cast | Owner | Behaviour |
+|---|---|---|
+| `TIMESTAMP_NTZ[(p)]`, `DATETIME[(p)]` | date/time layer | conversion with the session zone and epoch rules; `p` narrows the value, not just the rendering |
+| `TIMESTAMP_LTZ` | date/time layer | conversion; the wallclock is read in the session zone |
+| `TIMESTAMP_TZ` | `tz_rewrite` | keeps the hidden offset column |
+| `TIME[(p)]` | date/time layer | conversion; `p` narrows the value |
+| `NUMBER`/`NUMERIC`/`DECIMAL`, integer and float spellings | numeric layer | type normalisation and numeric semantics |
+
+`num_rewrite` keeps only the numeric spellings; its unit test now asserts that
+temporal casts pass through untouched and that a numeric cast still names the
+numeric type.
+
+Applying the cast precision to the *value* closed the last fidelity gap this
+merge exposed: `CAST('…10:20:30.123456' AS TIMESTAMP_NTZ(3))` used to keep
+microseconds in the typed (Arrow) fetch while the JSON rendering showed `.123`,
+so the two fetch paths disagreed. The precision now travels with the cast as a
+numeric second argument and truncates the value (the docs are silent on rounding
+[open]; truncation matches what the format model does).

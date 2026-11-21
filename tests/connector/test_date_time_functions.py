@@ -1157,3 +1157,49 @@ def test_to_char_renders_temporal_pictures(session):
     with pytest.raises(Exception) as error:
         one(session, "SELECT TO_CHAR('2024-02-15'::DATE, 'WW')")
     assert "format element" in str(error.value)
+
+
+# --- cross-layer contract: who owns which cast and which conversion ---------
+
+
+def test_temporal_casts_belong_to_the_date_time_layer(session):
+    # The numeric layer normalises type spellings, but temporal casts carry
+    # conversion semantics (session zone, epoch rule, precision), so they are
+    # the date/time layer's.
+    cases = [
+        ("SELECT CAST('2024-01-15 10:20:30' AS TIMESTAMP_NTZ)", TIMESTAMP_NTZ, datetime.datetime(2024, 1, 15, 10, 20, 30)),
+        ("SELECT '2024-01-15 10:20:30'::DATETIME", TIMESTAMP_NTZ, datetime.datetime(2024, 1, 15, 10, 20, 30)),
+        ("SELECT CAST('2024-01-15 10:20:30' AS TIMESTAMP_LTZ)", TIMESTAMP_LTZ, datetime.datetime(2024, 1, 15, 10, 20, 30)),
+    ]
+    for sql, expected_type, expected_value in cases:
+        session.execute(sql)
+        row = session.fetchone()[0]
+        assert type_code(session, sql) == expected_type, sql
+        # LTZ is rendered in the session zone; compare the wallclock it was given.
+        assert row.replace(tzinfo=None) == expected_value, sql
+    # A cast to a precision keeps the digits the precision allows.
+    assert one(session, "SELECT CAST('2024-01-15 10:20:30.123456' AS TIMESTAMP_NTZ(3))") == (
+        datetime.datetime(2024, 1, 15, 10, 20, 30, 123000)
+    )
+    # TIME(p) is a temporal cast too.
+    session.execute("ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    assert one(session, "SELECT CAST('10:20:30.123456789' AS TIME(9))") == datetime.time(
+        10, 20, 30, 123456
+    )
+    session.execute("ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH24:MI:SS'")
+
+
+def test_numeric_casts_and_pictures_stay_with_the_numeric_layer(session):
+    assert one(session, "SELECT CAST('1.5' AS NUMBER(10,2))") == __import__("decimal").Decimal("1.50")
+    assert one(session, "SELECT CAST(7 AS NUMBER(38,0))") == 7
+    # The numeric operator semantics are theirs: 1/2 is a decimal division.
+    assert float(one(session, "SELECT 1/2")) == 0.5
+    assert float(one(session, "SELECT ROUND(3.14159, 2)")) == 3.14
+    # `TO_CHAR` dispatches by value type: dates use the date/time format model,
+    # numbers use the numeric rendering.
+    assert one(session, "SELECT TO_CHAR('2024-02-15'::DATE, 'MMMM D, YYYY')") == (
+        "February 15, 2024"
+    )
+    assert one(session, "SELECT TO_CHAR(1234.5)") == "1234.5"
+    # And `TO_NUMBER` is unaffected by the date/time work.
+    assert one(session, "SELECT TO_NUMBER('1234.5', '9,999.9')") == 1235

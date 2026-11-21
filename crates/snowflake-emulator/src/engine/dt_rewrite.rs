@@ -197,20 +197,28 @@ fn extract_call(
 /// rewriting it would hide the offset that `tz_rewrite` extracts from the
 /// literal.
 fn cast_call(inner: &Expr, data_type: &SqlDataType, context: &DtContext) -> Option<Expr> {
-    let function = match data_type {
-        SqlDataType::TimestampNtz(_) => DtFunction::ToTimestampNtz,
+    let (function, precision) = match data_type {
+        SqlDataType::TimestampNtz(precision) => (DtFunction::ToTimestampNtz, *precision),
         // `DATETIME` is documented as a synonym of TIMESTAMP_NTZ.
-        SqlDataType::Datetime(_) => DtFunction::ToTimestampNtz,
+        SqlDataType::Datetime(precision) => (DtFunction::ToTimestampNtz, *precision),
         // `TIME`/`TIME(p)` has no DataFusion equivalent either.
-        SqlDataType::Time(_, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => {
-            DtFunction::ToTime
+        SqlDataType::Time(precision, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => {
+            (DtFunction::ToTime, *precision)
         }
         SqlDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("TIMESTAMP_LTZ") => {
-            DtFunction::ToTimestampLtz
+            (DtFunction::ToTimestampLtz, None)
         }
         _ => return None,
     };
     let mut args = vec![inner.clone()];
+    // A cast to a precision also narrows the value, not just its rendering: the
+    // precision rides along as a numeric second argument (the conversions take a
+    // zone or a format there, which is always text).
+    if let Some(precision) = precision {
+        args.push(Expr::Value(
+            Value::Number(precision.to_string(), false).into(),
+        ));
+    }
     args.extend(context.session_args());
     Some(function_expr(function, args))
 }

@@ -1734,8 +1734,12 @@ fn to_time(
     let formats = FormatArgument::new(args.get(1), settings, InputFamily::Time);
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
+        let precision = cast_precision(args, row)?;
         match convert_to_time(&args[0], row, session_tz, settings, &formats) {
-            Ok(value) => out.push(value),
+            Ok(value) => out.push(value.map(|time| match precision {
+                Some(precision) => truncate_time_to_precision(time, precision),
+                None => time,
+            })),
             Err(error) if strict => return Err(error),
             Err(_) => out.push(None),
         }
@@ -1885,30 +1889,74 @@ fn to_timestamp(
         // NTZ keeps the wallclock (or the UTC one when the input was an
         // instant); LTZ/TZ store the instant, and `timestamp_array` re-anchors
         // the session wallclock it is handed.
-        out.push(converted.map(|converted| {
-            match (kind, converted) {
-                // NTZ has no zone: it keeps the wallclock as written, dropping any
-                // offset (functions/to_timestamp: "the time zone information is
-                // lost").
-                (Kind::Ntz, Converted::Instant(instant)) => instant.naive_utc(),
-                (Kind::Ntz, Converted::Wall { wallclock, .. }) => wallclock,
-                (_, Converted::Instant(instant)) => {
-                    instant.with_timezone(&session_tz).naive_local()
-                }
-                // An offset already fixes the instant; without one the wallclock
-                // belongs to the requested zone (or the session zone).
-                (_, Converted::Wall { wallclock, offset }) => match offset {
-                    Some(minutes) => (wallclock.and_utc() - Duration::minutes(i64::from(minutes)))
+        let precision = cast_precision(args, row)?;
+        out.push(
+            converted
+                .map(|converted| match (kind, converted) {
+                    // NTZ has no zone: it keeps the wallclock as written, dropping any
+                    // offset (functions/to_timestamp: "the time zone information is
+                    // lost").
+                    (Kind::Ntz, Converted::Instant(instant)) => instant.naive_utc(),
+                    (Kind::Ntz, Converted::Wall { wallclock, .. }) => wallclock,
+                    (_, Converted::Instant(instant)) => {
+                        instant.with_timezone(&session_tz).naive_local()
+                    }
+                    // An offset already fixes the instant; without one the wallclock
+                    // belongs to the requested zone (or the session zone).
+                    (_, Converted::Wall { wallclock, offset }) => match offset {
+                        Some(minutes) => (wallclock.and_utc()
+                            - Duration::minutes(i64::from(minutes)))
                         .with_timezone(&session_tz)
                         .naive_local(),
-                    None => localize(wallclock, zone.unwrap_or(session_tz))
-                        .with_timezone(&session_tz)
-                        .naive_local(),
-                },
-            }
-        }));
+                        None => localize(wallclock, zone.unwrap_or(session_tz))
+                            .with_timezone(&session_tz)
+                            .naive_local(),
+                    },
+                })
+                // A cast to a precision narrows the value itself.
+                .map(|wallclock| match precision {
+                    Some(precision) => truncate_to_precision(wallclock, precision),
+                    None => wallclock,
+                }),
+        );
     }
     Ok(timestamp_array(kind, out, session_tz))
+}
+
+/// Narrow a wallclock to `precision` fractional digits, truncating (Snowflake's
+/// docs are silent on rounding; truncation matches what the format model does).
+fn truncate_to_precision(value: NaiveDateTime, precision: u8) -> NaiveDateTime {
+    if precision >= 9 {
+        return value;
+    }
+    let keep = 10_u32.pow(u32::from(precision));
+    let nanos = (value.and_utc().timestamp_subsec_nanos() / (1_000_000_000 / keep))
+        * (1_000_000_000 / keep);
+    value.with_nanosecond(nanos).unwrap_or(value)
+}
+
+/// Narrow a time of day to `precision` fractional digits, truncating.
+fn truncate_time_to_precision(time: NaiveTime, precision: u8) -> NaiveTime {
+    if precision >= 9 {
+        return time;
+    }
+    let unit = 10_u32.pow(9 - u32::from(precision));
+    let nanos = (time.nanosecond() / unit) * unit;
+    NaiveTime::from_hms_nano_opt(time.hour(), time.minute(), time.second(), nanos).unwrap_or(time)
+}
+
+/// The cast precision a conversion was given, if any.
+///
+/// The second payload argument is a zone or a format for the SQL spellings, and
+/// a number only when a cast carries its precision.
+fn cast_precision(args: &[ArrayRef], row: usize) -> Result<Option<u8>> {
+    let Some(array) = args.get(1) else {
+        return Ok(None);
+    };
+    if !is_numeric_type(array.data_type()) {
+        return Ok(None);
+    }
+    Ok(integer_at(array, row)?.and_then(|value| u8::try_from(value).ok()))
 }
 
 /// What a conversion produced.

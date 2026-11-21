@@ -305,6 +305,21 @@ fn build_context(
     for udf in crate::engine::dt_udf::udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::num_udf::udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::num_udf::scalar_udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::num_udf::rounding_udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::num_udf::conversion_udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::num_udf::extra_udfs() {
+        context.register_udf(udf);
+    }
     for udf in crate::engine::str_udf::udfs() {
         context.register_udf(udf);
     }
