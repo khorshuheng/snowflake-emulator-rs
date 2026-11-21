@@ -1060,7 +1060,65 @@ impl Engine {
         match plan {
             LogicalPlan::Projection(projection) => {
                 let expression = projection.expr.get(index)?;
-                Box::pin(self.declared_expression(session, expression)).await
+                if let Some(declared) =
+                    Box::pin(self.declared_expression(session, expression)).await
+                {
+                    return Some(declared);
+                }
+                // A projection over an aggregate refers to the aggregate's
+                // output column by name; resolve it and look one level down.
+                let mut expression = expression;
+                while let LogicalExpr::Alias(alias) = expression {
+                    expression = &alias.expr;
+                }
+                if let LogicalExpr::Column(column) = expression {
+                    let position = projection
+                        .input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .position(|field| field.name() == &column.name)?;
+                    return Box::pin(self.declared_from_plan(session, &projection.input, position))
+                        .await;
+                }
+                None
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                // `SUM(NUMBER)` is `NUMBER(38, s)` in Snowflake (the docs'
+                // example prints `SUM(DECIMAL(10,5))` with five decimals);
+                // DataFusion widens the precision instead. `AVG` needs the
+                // value itself recast to `s + 6`, so it is not declared here.
+                let position = index.checked_sub(aggregate.group_expr.len())?;
+                let expression = aggregate.aggr_expr.get(position)?;
+                let LogicalExpr::AggregateFunction(function) = expression else {
+                    return None;
+                };
+                if !function.func.name().eq_ignore_ascii_case("sum") {
+                    return None;
+                }
+                let LogicalExpr::Column(column) = function.params.args.first()? else {
+                    return None;
+                };
+                let data_type = aggregate
+                    .input
+                    .schema()
+                    .qualified_field_from_column(column)
+                    .ok()?
+                    .1
+                    .data_type()
+                    .clone();
+                let snowflake_type = match data_type {
+                    DataType::Decimal128(_, scale) => SnowflakeType::Number {
+                        precision: crate::model::types::MAX_PRECISION,
+                        scale: scale.max(0) as u8,
+                    },
+                    DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
+                    _ => SnowflakeType::Number {
+                        precision: crate::model::types::MAX_PRECISION,
+                        scale: 0,
+                    },
+                };
+                Some(DeclaredColumn::new(function.func.name(), snowflake_type))
             }
             LogicalPlan::Union(union) => {
                 for input in &union.inputs {

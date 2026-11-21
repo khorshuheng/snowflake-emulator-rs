@@ -1032,12 +1032,20 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    `COT(0)` no page (current or archived) states the behaviour; `acos` only
    constrains the argument to `[-1.0, +1.0]` [docs-archive: `functions/acos`,
    2020]. Proposal for those: keep NaN/±inf, document the choice.
-5. **`SUM`/`AVG`/`MEDIAN` result types — never documented.** Neither the 2020,
-   2023 nor the current pages state a numeric result type; `SUM` only says
-   "summed into an equivalent or larger data type" and `MEDIAN` only "FLOAT or
-   DECIMAL … depending upon the input" [docs: `functions/sum`, `functions/median`;
-   `docs-archive`: 2020 snapshots, same text]. Proposal: `SUM(NUMBER(p,s))` →
-   `NUMBER(38,s)`, `AVG` → scale `max(s, 6)`, both probed before asserting.
+5. **`SUM`/`AVG` result types — RESOLVED from the docs' example tables.** The
+   prose never states a type, but the outputs do: `SUM(DECIMAL(10,5))` prints
+   `22.30000` (five decimals) and `AVG(DECIMAL(10,5))` prints `5.85000000000`
+   (eleven), while `AVG(INT)` prints `1.800000` (six) [docs: `functions/sum`,
+   `functions/avg` example tables]. So:
+   - `SUM(NUMBER(p,s))` → `NUMBER(38, s)` — **landed** for column arguments.
+   - `AVG(NUMBER(p,s))` → `NUMBER(38, s + 6)` — **not landed**: the value
+     must be rescaled to `s + 6` as well (DataFusion returns scale 4 for
+     `AVG(INT)` and 9 for `AVG(NUMBER(10,5))`), and this emulator only rewrites
+     metadata, not values, at that layer. Declaring the type without recasting
+     the batch would make `cursor.description` disagree with the string the
+     driver parses.
+   - `MEDIAN` remains unverified: the docs example prints `MEDIAN(DECIMAL(10,2))`
+     as `20.00000` (five decimals), which does not follow from either rule.
 6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
    below `-inf`, violating R5; `-0.0 = 0.0` is FALSE under `totalOrder` while
    IEEE/Snowflake treat the two as equal (the docs only show `-0.0::FLOAT` as a
@@ -1058,7 +1066,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phases 0–4 and 6
+### What landed: phases 0–6, phase 5 partial
 
 | File | Change |
 |---|---|
@@ -1075,6 +1083,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable, NULL for the `TRY_` forms.
 | `engine/num_rewrite.rs` | name dispatch for that family; an empty format string is dropped, a non-empty format model is rejected explicitly, and non-constant precision/scale is left unrewritten.
 | `engine/num_udf.rs` | `sf_num_bitand/bitor/bitxor/bitnot/bitshiftleft/bitshiftright/bin` (64-bit, negative shift reverses direction); `sf_num_is_integer/is_decimal/is_double` on VARIANT text; `sf_num_normal/uniform` seeded by `gen` (deterministic per seed and row, splitmix64; `UNIFORM` returns an integer when both bounds are integers).
+| `engine/mod.rs` | aggregate result typing: `declared_from_plan` now resolves a projection column back to the aggregate output (`SUM(d) AS total` included) and declares `SUM(NUMBER(p,s))` as `NUMBER(38,s)` — Snowflake's type, where DataFusion reports the widened precision. `AVG` is not declared yet: its scale is `s + 6`, so metadata and value must move together (§13).
 | `engine/session.rs` | registers the six `sf_num_*` UDF sets.
 | `error.rs` | `NumberOutOfRange` → `100046 (22003)`, `DivisionByZero` → `100051 (22012)`; `From<DataFusionError>` now unwraps emulator errors carried out of a UDF via `DataFusionError::External`, and `From<EmulatorError> for DataFusionError` wraps them. |
 
@@ -1225,10 +1234,11 @@ Phase 6b [probe]:
 
 ### Next
 
-- **Phase 5 is blocked on an open question.** `SUM`/`AVG`/`MEDIAN` result types
-  are not documented in any snapshot (§12 Q5), and the values are already
-  exact, so implementing a guessed metadata rule would be worse than leaving
-  DataFusion's. One `SYSTEM$TYPEOF(SUM(x))` / `(AVG(x))` probe unblocks it.
+- **Phase 5 is half landed.** `SUM` now reports `NUMBER(38, s)`; `AVG` is
+  `NUMBER(38, s + 6)` per the docs' example tables but needs the batch value
+  rescaled too, which is a post-execution cast rather than a metadata tweak.
+  `MEDIAN`'s example output (`20.00000` for a `NUMBER(10,2)` input) still does
+  not follow a rule and is left on DataFusion's type.
 - **Phase 6 remaining:** format models (`TO_NUMBER(x, '99.9')`) are rejected
   rather than implemented, `IS_NUMERIC` does not exist in Snowflake's reference
   (the plan listed it speculatively; the real predicates are `IS_INTEGER`,
