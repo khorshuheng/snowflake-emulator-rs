@@ -1058,7 +1058,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | File | Change |
 |---|---|
 | `engine/num_semantics.rs` (new) | R2 operator table (`binary_result`) with the 38/37 caps, scale-argument clamping (`scale_arg_output`), the `ROUND` vs `CEIL`/`FLOOR`/`TRUNC` output-precision helpers, literal typing (`literal_precision_scale`) and exponent normalisation (`positional_number`). Pure functions, 9 unit tests. |
-| `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER` and `NUMBER(p)` become scale 0, which is Snowflake's default and *not* DataFusion's `(38,10)`); exponent literals → positional; literals outside `NUMBER(38,37)` → `100046 (22003)`. 7 unit tests. |
+| `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER`/`DECIMAL` and the `(p)` form become scale 0, i.e. `(38,0)`/`(p,0)` — Snowflake's default, *not* DataFusion's `(38,10)`, so all four spellings agree); exponent literals → positional; literals outside `NUMBER(38,37)` → `100046 (22003)`. 7 unit tests. |
 | `engine/mod.rs` | declares both modules and applies the pass once to every parsed statement, so `SELECT`, `INSERT`, `UPDATE`, CTAS and `DESCRIBE` all see it. |
 | `engine/json_rewrite.rs` | new `numeric_type_parts` helper so variant casts still route to `sf_cast_decimal` after `num_rewrite` has normalised the type — the two rewrites now commute. |
 | `error.rs` | `NumberOutOfRange` → code `100046`, SQL state `22003`. |
@@ -1072,6 +1072,12 @@ Verified behaviour [probe, `target/debug/snowflake-emulator`]:
 - `1::NUMBER` → `NUMBER(38,0)`, `1::NUMBER(3,2)` → `1.00` `NUMBER(3,2)`,
   `CAST(1 AS NUMBER(3,2))` → same, `1::NUMBER(10)` → `NUMBER(10,0)`.
 - Variant regression: `PARSE_JSON('{"n": 1.005}'):n::NUMBER(3,2)` → `1.01`.
+- All four spellings agree: `1.5::NUMBER`, `1.5::DECIMAL`, `1.5::NUMERIC` and
+  `1.5::DEC` all return `2` (`NUMBER(38,0)`), while `::DECIMAL(10,2)` is `1.50`.
+- Review pass: the AST pass was exercised against `VALUES`, `LIMIT`, `DEFAULT`,
+  `INSERT`, `UPDATE`, CTAS, `TRY_CAST`, `WHERE`, and the `.5e1`/`5.e1`/`0e0`/
+  `-1e3` literal forms; `tests/connector` is 121 passed / 1 pre-existing
+  environment failure (the connector removed `PARAMETER_TIMEZONE`).
 - `cargo test --lib`: 55 passed. `cargo clippy --all-targets`: clean.
 
 ### Remaining deviations

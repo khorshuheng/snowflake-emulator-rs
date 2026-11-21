@@ -72,35 +72,56 @@ impl VisitorMut for NumVisitor {
 /// (`json_rewrite::numeric_type_parts`), so the two rewrites are order
 /// independent.
 fn normalize_numeric_type(data_type: &mut DataType) {
-    let DataType::Custom(name, arguments) = data_type else {
-        return;
-    };
-    let canonical = name.to_string().to_uppercase();
-    if !matches!(
-        canonical.as_str(),
-        "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC"
-    ) {
-        return;
+    match data_type {
+        DataType::Custom(name, arguments) => {
+            let canonical = name.to_string().to_uppercase();
+            if !matches!(
+                canonical.as_str(),
+                "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC"
+            ) {
+                return;
+            }
+            if arguments.len() > 2 {
+                return;
+            }
+            let numbers = arguments
+                .iter()
+                .map(|argument| argument.parse::<u64>())
+                .collect::<Result<Vec<_>, _>>();
+            let Ok(numbers) = numbers else {
+                return;
+            };
+            let info = match numbers.as_slice() {
+                [] => ExactNumberInfo::None,
+                [precision] => ExactNumberInfo::Precision(*precision),
+                [precision, scale] => ExactNumberInfo::PrecisionAndScale(*precision, *scale as i64),
+                _ => return,
+            };
+            *data_type = DataType::Numeric(default_scale_zero(info));
+        }
+        // `DECIMAL`/`NUMERIC`/`DEC` already parse into these variants, so they
+        // bypassed the `Custom` path above and kept DataFusion's default
+        // `(38, 10)` for a bare `DECIMAL`. Snowflake treats all four spellings
+        // as NUMBER, whose default scale is 0.
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
+            *info = default_scale_zero(*info);
+            *data_type = DataType::Numeric(*info);
+        }
+        _ => {}
     }
-    if arguments.len() > 2 {
-        return;
+}
+
+/// Snowflake's `NUMBER` defaults: no precision argument means 38, no scale
+/// argument means 0. DataFusion's own default scale is 10.
+fn default_scale_zero(info: ExactNumberInfo) -> ExactNumberInfo {
+    let max_precision = crate::model::types::MAX_PRECISION as u64;
+    match info {
+        ExactNumberInfo::None => ExactNumberInfo::PrecisionAndScale(max_precision, 0),
+        ExactNumberInfo::Precision(precision) => {
+            ExactNumberInfo::PrecisionAndScale(precision, 0)
+        }
+        other => other,
     }
-    let numbers = arguments
-        .iter()
-        .map(|argument| argument.parse::<u64>())
-        .collect::<Result<Vec<_>, _>>();
-    let Ok(numbers) = numbers else {
-        return;
-    };
-    // Bare `NUMBER` and `NUMBER(p)` both mean scale 0; DataFusion's own default
-    // for `Numeric(None)` is `(38, 10)`, which is not Snowflake's rule.
-    let info = match numbers.as_slice() {
-        [] => ExactNumberInfo::PrecisionAndScale(crate::model::types::MAX_PRECISION as u64, 0),
-        [precision] => ExactNumberInfo::PrecisionAndScale(*precision, 0),
-        [precision, scale] => ExactNumberInfo::PrecisionAndScale(*precision, *scale as i64),
-        _ => return,
-    };
-    *data_type = DataType::Numeric(info);
 }
 
 #[cfg(test)]
@@ -161,11 +182,19 @@ mod tests {
             projection_data_type("SELECT 1::NUMBER"),
             DataType::Numeric(ExactNumberInfo::PrecisionAndScale(38, 0))
         );
-        // `DECIMAL` is already a type the planner understands, so it is left in
-        // the parser's own form rather than normalised.
+        // `DECIMAL` bypasses the `Custom` path but must still get Snowflake's
+        // scale-0 default rather than DataFusion's `(38, 10)`.
+        assert_eq!(
+            projection_data_type("SELECT 1::DECIMAL"),
+            DataType::Numeric(ExactNumberInfo::PrecisionAndScale(38, 0))
+        );
         assert_eq!(
             projection_data_type("SELECT 1::DECIMAL(10)"),
-            DataType::Decimal(ExactNumberInfo::Precision(10))
+            DataType::Numeric(ExactNumberInfo::PrecisionAndScale(10, 0))
+        );
+        assert_eq!(
+            projection_data_type("SELECT 1::NUMERIC(5,2)"),
+            DataType::Numeric(ExactNumberInfo::PrecisionAndScale(5, 2))
         );
     }
 
