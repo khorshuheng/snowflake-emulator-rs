@@ -136,7 +136,10 @@ async fn update_enforces_declared_text_length() {
     exec(&mut h, "CREATE TABLE ulen (id INTEGER, s VARCHAR(3))").await;
     exec(&mut h, "INSERT INTO ulen VALUES (1, 'ab')").await;
     let error = failure(&mut h, "UPDATE ulen SET s = 'toolong'").await;
-    assert!(matches!(error, EmulatorError::DataFusion(_)), "{error}");
+    // The limit is enforced inside Delta's writer, so what matters is the code
+    // and message a client sees — not which variant carried them there.
+    assert_eq!(error.code(), "100078", "{error}");
+    assert_eq!(error.sql_state(), "22001", "{error}");
     assert!(
         error
             .to_string()

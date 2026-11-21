@@ -50,12 +50,16 @@ INSERT OVERWRITE INTO t [AS a] [USING (q) AS d] DELETING WHERE (p) [(cols)] <sou
 
 Deletion and insertion are independent, so a source that returns no rows still
 removes the matching rows, and the predicate never applies to the new rows. The
-`USING` relation is inlined as a derived table at every reference to its alias,
-so the predicate and the source can both see it without a temporary object. A
-`USING` query that references its own alias is refused (Snowflake refuses it too,
-and inlining it would expand the query into itself), and the inlining has a
-budget as a backstop. The target alias is replaced by the table name because
-DataFusion cannot resolve an alias in a `DELETE`.
+`USING` relation is inlined as a derived table wherever a query references it as a
+row source, so subqueries in the predicate and the insertion query can both read
+it without a temporary object: the page's `t.id IN (SELECT id FROM delta)` form.
+It is *not* an implicit row source in the predicate itself — `t.id = delta.id` is
+refused, as it is on `sql-reference/sql/insert` ("The relation isn't an implicit
+row source in the deletion predicate"). A `USING` query that references its own
+alias is refused (Snowflake refuses it too, and inlining it would expand the query
+into itself), and the inlining has a budget as a backstop. The target alias is
+replaced by the table name because DataFusion cannot resolve an alias in a
+`DELETE`.
 
 **Ordering.** The two halves are separate Delta commits, so the rewrite runs the
 insertion *first*, with the rows to delete pinned by value (every matched row's
