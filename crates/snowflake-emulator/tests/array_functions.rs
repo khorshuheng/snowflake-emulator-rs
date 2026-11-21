@@ -524,3 +524,67 @@ async fn arrays_zip_requires_an_argument() {
             .contains("arrays_zip")
     );
 }
+
+/// `CAST(x AS VARIANT)` / `x::VARIANT` is the `::` spelling of `TO_VARIANT`
+/// (wrap, never parse), and `VARIANT`/`JSON` are not Arrow types DataFusion can
+/// plan, so this only works if the rewriter handles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_casts_wrap_values_and_keep_their_type() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        ("SELECT 'abc'::VARIANT", "\"abc\""),
+        ("SELECT CAST('abc' AS VARIANT)", "\"abc\""),
+        ("SELECT 54::VARIANT", "54"),
+        // The difference from PARSE_JSON: text stays text.
+        ("SELECT '[1,2]'::VARIANT", "\"[1,2]\""),
+        ("SELECT PARSE_JSON('[1,2]')", "[1,2]"),
+        ("SELECT '[1,2]'::VARIANT = PARSE_JSON('[1,2]')", "false"),
+        ("SELECT CAST(NULL AS VARIANT)", ""),
+        // JSON is an alias for the same target.
+        ("SELECT '{\"a\":1}'::JSON", r#""{\"a\":1}""#),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+    assert_eq!(h.wire_type("SELECT 'abc'::VARIANT").await, "variant");
+    // Round trip: a variant value casts to itself, keeping its type.
+    assert_eq!(
+        h.rows("SELECT TYPEOF(TO_VARIANT(54)::VARIANT), TO_VARIANT(54)::VARIANT")
+            .await,
+        vec![vec!["INTEGER".to_string(), "54".to_string()]]
+    );
+    // Chaining off the cast works, because the rewrite leaves a variant expression.
+    assert_eq!(
+        h.value("SELECT (PARSE_JSON('{\"a\":1}')::VARIANT):a").await,
+        "1"
+    );
+    // The documented ARRAY_CONTAINS idiom for a string element.
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS('role_a'::VARIANT, ARRAY_CONSTRUCT('role_a'))")
+            .await,
+        "true"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS('role_a'::VARIANT, ARRAY_CONSTRUCT('role_b'))")
+            .await,
+        "false"
+    );
+    // Against a variant column: the cast is an identity, not a re-wrap.
+    h.rows("CREATE TABLE roles (v VARIANT)").await;
+    h.rows("INSERT INTO roles VALUES ('{\"role\":\"role_a\",\"n\":7}')")
+        .await;
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(v:role::VARIANT, ARRAY_CONSTRUCT('role_a')) FROM roles")
+            .await,
+        "true"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(v:n::VARIANT, ARRAY_CONSTRUCT(7)) FROM roles")
+            .await,
+        "true"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(v:n::VARIANT, ARRAY_CONSTRUCT('7')) FROM roles")
+            .await,
+        "false"
+    );
+}

@@ -391,7 +391,12 @@ SELECT v['customer'][0]['name']  FROM t;   -- bracket notation
 SELECT v:"company name"          FROM t;   -- quoted keys, case sensitive
 SELECT v:salesperson.name::VARCHAR, v:price::NUMBER FROM t;
 SELECT GET_PATH(v, 'customer[0].name') FROM t;
+SELECT '[1,2]'::VARIANT, '{"a":1}'::OBJECT;   -- casts *to* a semi-structured type
 ```
+
+`::VARIANT` (and `::JSON`) is the `::` spelling of `TO_VARIANT`: it wraps the
+value, so `'[1,2]'::VARIANT` is the string `"[1,2]"` and **not** equal to
+`PARSE_JSON('[1,2]')`. `::ARRAY`/`::OBJECT` validate the document shape.
 
 `v:key` returns `VARIANT`, so string values keep their quotes until you cast
 them (`::VARCHAR` strips them and maps JSON null to SQL NULL). A missing key or

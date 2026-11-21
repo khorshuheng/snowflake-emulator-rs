@@ -177,6 +177,18 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             if let Some(function) = container_cast_function(data_type) {
                 return Some(json_udf_expr(function, vec![(**inner).clone()]));
             }
+            if is_variant_cast(data_type) {
+                // `CAST(x AS VARIANT)` / `x::VARIANT` is the `::` spelling of
+                // TO_VARIANT: the value is *wrapped* as a VARIANT, never parsed
+                // [docs: `sql-reference/data-types-semistructured`]. A SQL value
+                // is wrapped as its JSON counterpart (a string stays a string, a
+                // number a number); a variant operand already holds canonical
+                // JSON text, so the cast is an identity and costs nothing.
+                if is_variant_expression(inner, context) {
+                    return Some((**inner).clone());
+                }
+                return Some(json_udf_expr("to_variant", vec![(**inner).clone()]));
+            }
             if !is_variant_expression(inner, context) {
                 return None;
             }
@@ -506,6 +518,19 @@ fn container_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
     }
 }
 
+/// `true` for a cast target that names the VARIANT type: sqlparser knows neither
+/// `VARIANT` (a custom type) nor `JSON` as a semi-structured type, and
+/// DataFusion rejects both (`Unsupported SQL type VARIANT`).
+fn is_variant_cast(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::JSON => true,
+        SqlDataType::Custom(name, arguments) if arguments.is_empty() => {
+            matches!(name.to_string().to_uppercase().as_str(), "VARIANT" | "JSON")
+        }
+        _ => false,
+    }
+}
+
 fn is_text_cast(data_type: &SqlDataType) -> bool {
     matches!(
         data_type,
@@ -764,6 +789,41 @@ mod tests {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
             "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn variant_casts_wrap_a_sql_value_and_pass_a_variant_through() {
+        assert_eq!(
+            rewrite("SELECT 'abc'::VARIANT FROM t", &[]),
+            "SELECT to_variant('abc') AS \"'abc'::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT 54::VARIANT FROM t", &[]),
+            "SELECT to_variant(54) AS \"54::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(x AS VARIANT) FROM t", &[]),
+            "SELECT to_variant(x) AS \"CAST(x AS VARIANT)\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT '[1,2]'::JSON FROM t", &[]),
+            "SELECT to_variant('[1,2]') AS \"'[1,2]'::JSON\" FROM t"
+        );
+        // A variant operand is already canonical JSON: no re-wrapping, so the
+        // value keeps its type instead of becoming a string.
+        assert_eq!(
+            rewrite("SELECT v:a::VARIANT FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a') AS \"v:a::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT PARSE_JSON('{}')::VARIANT FROM t", &[]),
+            "SELECT PARSE_JSON('{}') AS \"PARSE_JSON('{}')::VARIANT\" FROM t"
+        );
+        // `AS VARIANT` on a column is a wrap too, not a parse.
+        assert_eq!(
+            rewrite("SELECT s::VARIANT FROM t", &[]),
+            "SELECT to_variant(s) AS \"s::VARIANT\" FROM t"
         );
     }
 

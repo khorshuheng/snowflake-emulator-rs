@@ -179,6 +179,22 @@ strips the quotes. `::VARCHAR/::NUMBER/::BOOLEAN/::DATE/::TIMESTAMP` are ordinar
 `CAST`s, not special path operators — the JSON text must be parseable by the
 target type.
 
+Casts *to* a semi-structured type are shape checks, not conversions:
+
+| Form | Rewritten to | Meaning |
+|---|---|---|
+| `x::ARRAY` / `CAST(x AS ARRAY)` | `sf_json_array(x)` | must be an array, else raise |
+| `x::OBJECT` / `CAST(x AS OBJECT)` | `sf_json_object(x)` | must be object, else raise |
+| `x::VARIANT` / `x::JSON` / `CAST(… AS VARIANT)` | `to_variant(x)`, or `x` unchanged when the operand is already a variant expression | **wrap**, never parse |
+
+`VARIANT` is sqlparser's `Custom` type and `JSON` its `JSON`, neither of which
+DataFusion can plan, so the rewrite is what makes the cast runnable at all.
+`x::VARIANT` is the `::` spelling of `TO_VARIANT`:
+`'[1,2]'::VARIANT` is the VARCHAR `"[1,2]"`, while `PARSE_JSON('[1,2]')` is an
+ARRAY and the two do not compare equal
+[docs: `functions/parse_json#comparing_parse_json-and-to_variant`]. A variant
+operand keeps its type, so `TO_VARIANT(54)::VARIANT` is still `INTEGER`.
+
 Equivalent forms the emulator should all accept:
 
 ```sql

@@ -709,3 +709,21 @@ def test_array_aggregates(connection):
         "FROM (SELECT 1 x UNION ALL SELECT 2)), LATERAL FLATTEN(INPUT => a) f"
     )
     assert cursor.fetchall() == [("1",), ("2",)]
+
+
+def test_variant_cast_is_a_wrap_not_a_parse(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT 'abc'::VARIANT, 54::VARIANT, '[1,2]'::VARIANT, "
+        "PARSE_JSON('[1,2]'), '[1,2]'::VARIANT = PARSE_JSON('[1,2]')"
+    )
+    assert cursor.fetchall() == [
+        ('"abc"', "54", '"[1,2]"', "[1,2]", False)
+    ]
+    assert cursor.description[0].type_code == VARIANT
+
+    # The documented idiom for a VARIANT-typed element argument.
+    cursor.execute(
+        "SELECT ARRAY_CONTAINS('role_a'::VARIANT, ARRAY_CONSTRUCT('role_a'))"
+    )
+    assert cursor.fetchall() == [(True,)]
