@@ -1,5 +1,10 @@
+mod agg_rewrite;
+mod agg_sketch;
+mod agg_udf;
+mod agg_wildcard;
 mod array_udf;
 pub mod bindings;
+mod bitmap;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
@@ -1537,13 +1542,27 @@ impl Engine {
                 if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
+                if let Some(snowflake_type) =
+                    agg_udf::aggregate_type(function.func.name(), function.params.args.len())
+                {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
+                if let Some(snowflake_type) = agg_sketch::aggregate_type(function.func.name()) {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
                 // `OBJECT_AGG` is the semi-structured aggregate.
                 if let Some(snowflake_type) = json_udf::function_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
                 let is_sum = function.func.name().eq_ignore_ascii_case("sum");
                 let is_avg = function.func.name().eq_ignore_ascii_case("avg");
-                if !is_sum && !is_avg {
+                // `MEDIAN` and `PERCENTILE_CONT` declare `s + 3` for a fixed-point
+                // argument (`functions/median` prints `20.00000` for
+                // `DECIMAL(10,2)`); DataFusion keeps the input scale for the
+                // median and returns a double for the percentile.
+                let is_statistic = function.func.name().eq_ignore_ascii_case("median")
+                    || function.func.name().eq_ignore_ascii_case("percentile_cont");
+                if !is_sum && !is_avg && !is_statistic {
                     return None;
                 }
                 let argument = function.params.args.first()?;
@@ -1570,6 +1589,8 @@ impl Engine {
                             (scale.max(0) as u8)
                                 .saturating_add(6)
                                 .min(crate::model::types::MAX_SCALE)
+                        } else if is_statistic {
+                            agg_udf::statistics_scale(scale)
                         } else {
                             scale.max(0) as u8
                         },
@@ -1577,7 +1598,13 @@ impl Engine {
                     DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
                     _ => SnowflakeType::Number {
                         precision: crate::model::types::MAX_PRECISION,
-                        scale: if is_avg { 6 } else { 0 },
+                        scale: if is_avg {
+                            6
+                        } else if is_statistic {
+                            3
+                        } else {
+                            0
+                        },
                     },
                 };
                 Some(DeclaredColumn::new(function.func.name(), snowflake_type))
@@ -1605,6 +1632,10 @@ impl Engine {
                         &function.fun
                     && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
                         .or_else(|| json_udf::function_type(udaf.name()))
+                        .or_else(|| {
+                            agg_udf::aggregate_type(udaf.name(), function.params.args.len())
+                        })
+                        .or_else(|| agg_sketch::aggregate_type(udaf.name()))
                 {
                     return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
                 }
@@ -1672,7 +1703,8 @@ impl Engine {
                     }
                     return Some(inherited);
                 }
-                json_udf::function_type(name)
+                agg_sketch::aggregate_type(name)
+                    .or_else(|| json_udf::function_type(name))
                     .or_else(|| array_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| dt_udf::function_type(name))
@@ -1689,6 +1721,7 @@ impl Engine {
                     return None;
                 };
                 array_udf::aggregate_type(function.name())
+                    .or_else(|| agg_sketch::aggregate_type(function.name()))
                     .map(|snowflake_type| DeclaredColumn::new(function.name(), snowflake_type))
             }
             _ => None,
@@ -1866,6 +1899,7 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
+        agg_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) =
@@ -2448,6 +2482,7 @@ impl Engine {
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
+        agg_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
@@ -2625,6 +2660,7 @@ impl Engine {
             let context = self.json_context(session, statement).await;
             json_rewrite::rewrite_statement(statement, &context)?;
             str_rewrite::rewrite_statement(statement);
+            agg_rewrite::rewrite_statement(statement)?;
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
         }
@@ -2695,7 +2731,7 @@ impl Engine {
             let _ = bind_count;
             let _ = handle;
             let (mut batches, tz_offsets) = strip_hidden_columns(batches)?;
-            align_declared_decimals(&columns, &mut batches)?;
+            align_declared_numerics(&columns, &mut batches)?;
             Ok(SqlOutput {
                 columns,
                 batches,
@@ -3091,13 +3127,16 @@ fn validate_batch_schemas(
     Ok(())
 }
 
-/// Make decimal batch columns match the declared `NUMBER(p, s)`.
+/// Make numeric batch columns match the declared `NUMBER(p, s)`.
 ///
 /// `cursor.description` reports the declared type while the driver parses the
 /// value string against that scale, so the two must agree. `AVG` is the case
-/// that needs it: Snowflake declares `NUMBER(38, s + 6)` but DataFusion returns
-/// scale `s + 4`, and widening is exact (padding zeros).
-fn align_declared_decimals(
+/// that needs the widening: Snowflake declares `NUMBER(38, s + 6)` but
+/// DataFusion returns scale `s + 4`, and widening is exact (padding zeros).
+/// `PERCENTILE_CONT` and `MEDIAN` need the other direction: Snowflake declares a
+/// fixed-point type where DataFusion returns a double (or the narrower input
+/// scale), and the docs' own examples print the extra decimals.
+fn align_declared_numerics(
     columns: &[ResultColumn],
     batches: &mut [RecordBatch],
 ) -> Result<(), EmulatorError> {
@@ -3111,7 +3150,11 @@ fn align_declared_decimals(
                 break;
             }
             let array = batch.column(index);
-            if array.data_type() == target || !matches!(array.data_type(), DataType::Decimal128(..))
+            if array.data_type() == target
+                || !matches!(
+                    array.data_type(),
+                    DataType::Decimal128(..) | DataType::Float32 | DataType::Float64
+                )
             {
                 continue;
             }

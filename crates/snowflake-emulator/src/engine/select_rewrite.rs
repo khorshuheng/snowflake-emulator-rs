@@ -386,6 +386,10 @@ async fn rewrite_select(
     select: &mut Select,
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
+    // `AGG(<metric>)` over a semantic view names the metric's expanded column.
+    // This runs before `rewrite_from`, which replaces the factor with a derived
+    // table and would hide the semantic view from the check.
+    super::semantic_view::rewrite_metric_aggregates(select);
     let hoisted = rewrite_from(session, &mut select.from, scope).await?;
     rewrite_lateral_join(select)?;
     if !hoisted.is_empty() {
@@ -409,6 +413,15 @@ async fn rewrite_select(
     rewrite_asof_join(select).await?;
     reject_select_into(select)?;
     expand_wildcards(session, select, scope).await?;
+    // `HLL(*)`, `MINHASH(k, *)` and `HASH_AGG(*)` need the same column list, and
+    // they can only be expanded once `SELECT *` has been.
+    super::agg_wildcard::expand_aggregate_wildcards(
+        session,
+        &select.from,
+        &mut select.projection,
+        scope,
+    )
+    .await?;
     rewrite_column_positions(session, select, scope).await?;
     Ok(())
 }

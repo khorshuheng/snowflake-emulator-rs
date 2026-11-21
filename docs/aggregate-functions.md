@@ -1,0 +1,263 @@
+# Aggregate functions: the full Snowflake aggregate surface
+
+Every page listed by `sql-reference/functions-aggregation` on
+`docs.snowflake.com` — **88 function pages** — answers a query in this emulator,
+except the ones excluded below. This document records what was implemented,
+which doc statement each behaviour comes from, and where the emulator
+deliberately differs.
+
+Evidence markers, as in `docs/string-functions.md`:
+
+- **[docs]** — read on `docs.snowflake.com` (page named).
+- **[code]** — read in this repository (`file:line`).
+- **[inferred]** — read off a doc *example* rather than a stated rule.
+- **[open]** — not settled by the docs; the choice is stated here.
+
+---
+
+## 1. Coverage
+
+| Sub-category | Functions | Status |
+|---|---|---|
+| General | `ANY_VALUE` `AVG` `CORR` `COUNT` `COUNT_IF` `COVAR_POP` `COVAR_SAMP` `LISTAGG` `MAX` `MAX_BY` `MEDIAN` `MIN` `MIN_BY` `MODE` `PERCENTILE_CONT` `PERCENTILE_DISC` `STDDEV`/`STDDEV_SAMP` `STDDEV_POP` `SUM` `VAR_POP` `VAR_SAMP` `VARIANCE`/`VARIANCE_SAMP` `VARIANCE_POP` | all |
+| Bitwise | `BITAND_AGG` `BITOR_AGG` `BITXOR_AGG` | all |
+| Boolean | `BOOLAND_AGG` `BOOLOR_AGG` `BOOLXOR_AGG` | all |
+| Hash | `HASH_AGG` | yes, with a new implementation (§4.6) |
+| Semi-structured | `ARRAY_AGG` `ARRAY_SUM` `OBJECT_AGG` | already existed |
+| Linear regression | `REGR_AVGX` `REGR_AVGY` `REGR_COUNT` `REGR_INTERCEPT` `REGR_R2` `REGR_SLOPE` `REGR_SXX` `REGR_SXY` `REGR_SYY` | already existed |
+| Statistics | `KURTOSIS` `SKEW` | added |
+| Counting distinct | `ARRAY_UNION_AGG` `ARRAY_UNIQUE_AGG`, `BITMAP_ABSOLUTE_POSITION` `BITMAP_AND` `BITMAP_AND_AGG` `BITMAP_BIT_POSITION` `BITMAP_BUCKET_NUMBER` `BITMAP_COUNT` `BITMAP_CONSTRUCT_AGG` `BITMAP_OR` `BITMAP_OR_AGG` `BITMAP_TO_ARRAY` | all |
+| Cardinality estimation | `APPROX_COUNT_DISTINCT` `HLL` `HLL_ACCUMULATE` `HLL_COMBINE` `HLL_ESTIMATE` `HLL_EXPORT` `HLL_IMPORT` `DATASKETCHES_HLL` `DATASKETCHES_HLL_ACCUMULATE` `DATASKETCHES_HLL_COMBINE` `DATASKETCHES_HLL_ESTIMATE` | all |
+| Similarity estimation | `APPROXIMATE_SIMILARITY` `APPROXIMATE_JACCARD_INDEX` `MINHASH` `MINHASH_COMBINE` | all |
+| Frequency estimation | `APPROX_TOP_K` `APPROX_TOP_K_ACCUMULATE` `APPROX_TOP_K_COMBINE` `APPROX_TOP_K_ESTIMATE` | all |
+| Percentile estimation | `APPROX_PERCENTILE` `APPROX_PERCENTILE_ACCUMULATE` `APPROX_PERCENTILE_COMBINE` `APPROX_PERCENTILE_ESTIMATE` | all |
+| Aggregation utilities | `GROUPING` `GROUPING_ID` | `GROUPING_ID` is an alias page |
+| Semantic views | `AGG` | added (§4.8) |
+| AI | `AI_AGG` `AI_SUMMARIZE_AGG` | **out of scope** (§5) |
+| Vector | `VECTOR_AVG` `VECTOR_MAX` `VECTOR_MIN` `VECTOR_SUM` | **out of scope** (§5) |
+
+---
+
+## 2. Where the code is
+
+| Piece | Location |
+|---|---|
+| Snowflake spelling → implementation, alias pages, forbidden syntax | `engine/agg_rewrite.rs` |
+| `COUNT_IF`, `MAX_BY`, `MIN_BY`, `MODE`, `PERCENTILE_DISC`, `KURTOSIS`, `SKEW`, `BOOL*_AGG`, `BIT*_AGG`, `LISTAGG`, and the implicit-cast wrapper | `engine/agg_udf.rs` |
+| `HLL*`, `DATASKETCHES_HLL*`, `MINHASH*`, `APPROX_*` and their scalar state readers | `engine/agg_sketch.rs` |
+| `BITMAP_*` | `engine/bitmap.rs` (`BITMAP_TO_ARRAY` stays in `engine/array_udf.rs`, where its slot already was) |
+| `HLL(*)`, `MINHASH(k, *)`, `HASH_AGG(*)`, `APPROXIMATE_SIMILARITY(*)` | `engine/agg_wildcard.rs` |
+| `AGG(<metric>)` over a semantic view | `engine/semantic_view.rs::rewrite_metric_aggregates` |
+| Declared types (`s + 3` for the statistics, `ARRAY`, `OBJECT`, `BINARY`) | `engine/mod.rs::declared_from_plan`, `align_declared_numerics` |
+| Tests | `crates/snowflake-emulator/tests/aggregates.rs` |
+
+Two implementation layers are in play. A call whose *shape* DataFusion cannot
+plan is changed at rewrite time (`agg_rewrite`, the same `VisitorMut` pattern as
+`str_rewrite`); a call whose *behaviour* is missing is a `ScalarUDF` or
+`AggregateUDF`. A rewritten projection keeps the text the user wrote, so
+`cursor.description` reports `COUNT_IF(x > 1)` rather than `sf_agg_count_if`.
+
+---
+
+## 3. Semantics that were already right
+
+Kept as they were, verified against the pages: `SUM`/`AVG` scales (AVG of a
+fixed-point argument is `s + 6`); `COUNT(*)`/`COUNT(expr)`/`COUNT(a, b)`; NULL
+group behaviour for every numeric aggregate; `STDDEV`/`VAR_SAMP` returning NULL
+for a single row and `STDDEV_POP`/`VAR_POP` returning 0; `CORR`/`COVAR_*`/`REGR_*`
+returning NULL for fewer than two pairs and `REGR_COUNT` returning 0;
+`ARRAY_AGG` (empty input `[]`, NULLs omitted, `DISTINCT`, `WITHIN GROUP`);
+`ARRAY_SUM`; `OBJECT_AGG`'s duplicate-key error; `GROUPING` with one or several
+arguments over `ROLLUP`/`CUBE`.
+
+---
+
+## 4. Fixes to what already answered
+
+### 4.1 `LISTAGG(DISTINCT …)` was rejected
+
+`functions/listagg` has `LISTAGG( [ DISTINCT ] … )` in its syntax and states that
+`DISTINCT` and `WITHIN GROUP` "must refer to the same column". The old rewrite
+went through `string_agg`, which cannot express either rule: its `DISTINCT` +
+`ORDER BY` path compares the ordering expression against the *cast* value and so
+rejects every non-text argument.
+
+`LISTAGG` is now its own aggregate (`sf_agg_listagg`), which owns:
+
+- the default empty-string delimiter;
+- "If all input expressions evaluate to NULL, the output is an empty string",
+  while a group with no rows at all keeps the aggregate's NULL (see §6.3) —
+  the previous `CASE WHEN COUNT(1) > 0` wrapper handled only the second case;
+- `DISTINCT`, deduplicated on the aggregated value;
+- `WITHIN GROUP (ORDER BY …)`, sorted on the accumulated key.
+
+The "same column" rule is checked in `json_rewrite::distinct_order_error`, which
+now covers `LISTAGG` as well as `ARRAY_AGG`.
+[code: `engine/str_rewrite.rs::listagg_expr`, `engine/agg_udf.rs`]
+
+### 4.2 `MEDIAN` and `PERCENTILE_CONT` declared the wrong type
+
+`functions/median` prints `20.00000` for a `DECIMAL(10,2)` argument and
+`functions/percentile_cont` prints `10.00000`, i.e. fixed-point with scale
+`s + 3` — not the input scale (what DataFusion's median returns) and not a double
+(what its percentile returns). Both now declare `NUMBER(38, s + 3)`, and
+`align_declared_numerics` casts the batch column to the declared scale, which is
+the same mechanism `AVG` already used. [inferred from the doc examples; neither
+page states the rule]
+
+### 4.3 The implicit VARCHAR cast of the numeric aggregates
+
+`functions/avg`, `functions/sum` and `functions/stddev` say: "When passed a
+VARCHAR expression, this function implicitly casts the input to floating point
+values. If the cast cannot be performed, an error is returned." DataFusion
+rejects text for all of them, and for `MEDIAN`, `CORR`, `COVAR_*` and `REGR_*` as
+well.
+
+`agg_rewrite` wraps those arguments in `sf_agg_numeric`, a no-op for every
+non-text type (its return type is the argument's own type, so the arithmetic
+types the emulator already had are unchanged) and a float parse for text. An
+unparsable value reports Snowflake's `100038 (22018): Numeric value '…' is not
+recognized`.
+
+### 4.4 `COUNT_IF`, `MODE`, `MAX_BY`/`MIN_BY`, `PERCENTILE_DISC`, `KURTOSIS`, `SKEW`
+
+All new, from their pages:
+
+- `COUNT_IF` counts rows whose condition is TRUE; NULL and FALSE do not count.
+- `MAX_BY`/`MIN_BY` ignore NULL `by` values, return NULL when every `by` value is
+  NULL, keep the returned column's value (which may itself be NULL), and with a
+  third argument return an ARRAY sorted by the `by` column.
+- `MODE` ignores NULLs ("Even if NULL is the most frequent value, the function
+  does not return NULL") and returns one of the tied values — this
+  implementation returns the first one seen.
+- `PERCENTILE_DISC` picks rank `ceil(p · n)`, which is what the page's own
+  example requires (`0.25` of `(0, 10, 20, 30, 40)` is `10.00`, and of
+  `(10, 20, 25, 30)` also `10.00`; interpolating would give `17.50`).
+- `KURTOSIS` and `SKEW` use the formulas printed on their pages, from one pass of
+  raw power sums.
+
+### 4.5 Bitwise and boolean aggregates, and the alias pages
+
+`BOOL*_AGG` convert numbers to TRUE when non-zero and read text through
+`TO_BOOLEAN`'s accept list (`functions/booland_agg`); `BIT*_AGG` round their
+input to the nearest integer and return `NUMBER(38, 0)`
+(`functions/bitand_agg`). `VARIANCE`/`VARIANCE_SAMP` → `VAR_SAMP`,
+`VARIANCE_POP` → `VAR_POP`, and `GROUPING_ID` → `GROUPING` are pure alias pages.
+
+### 4.6 `HASH_AGG` only ever hashed its first column, and only accepted text
+
+Three defects, all visible on `functions/hash_agg`:
+
+- it hashed argument 0 only, so `HASH_AGG(a, b)` ignored `b`, while the page
+  says "Returns an aggregated hash value over all columns for all records";
+- it went through the string codec's VARCHAR-only reader, so every INTEGER,
+  DECIMAL, DATE and BOOLEAN column failed with "string function requires a
+  VARCHAR or integer argument" — the page allows "any Snowflake data type, except
+  GEOGRAPHY and GEOMETRY";
+- `HASH_AGG(*)` reached the planner unexpanded.
+
+It now hashes every argument with a type tag, keeps NULL rows (the page says the
+hash never returns NULL), handles `DISTINCT` itself, and `HASH_AGG(*)` expands to
+the visible columns.
+
+### 4.7 Syntax the pages forbid is now rejected
+
+Compile errors, matching the pages that say so:
+
+| Syntax | Pages |
+|---|---|
+| `DISTINCT` | `CORR` `COVAR_POP` `COVAR_SAMP` `MEDIAN` `MODE` `PERCENTILE_CONT` `PERCENTILE_DISC` `REGR_*` |
+| `ORDER BY` inside `OVER` | `ANY_VALUE` `APPROX_COUNT_DISTINCT` `APPROX_PERCENTILE` `APPROX_TOP_K` `BITAND_AGG` `BITOR_AGG` `BITXOR_AGG` `BOOLAND_AGG` `BOOLOR_AGG` `BOOLXOR_AGG` `CORR` `COVAR_*` `DATASKETCHES_HLL` `HASH_AGG` `HLL` `KURTOSIS` `LISTAGG` `MEDIAN` `MODE` `OBJECT_AGG` `PERCENTILE_*` `REGR_*` |
+| `OVER` at all | `MAX_BY` `MIN_BY` `SKEW` (no window form on their pages) |
+
+Messages are shaped like the emulator's other compile errors:
+`SQL compilation error: MEDIAN does not support DISTINCT`.
+
+### 4.8 `AGG` in a semantic view query
+
+`functions/agg` returns a metric of a semantic view. The view expansion already
+aggregates each requested metric, so `AGG(<metric>)` names its column;
+`rewrite_metric_aggregates` does that, and only when the row source is a
+`SEMANTIC_VIEW`. Outside one, `AGG` stays unregistered and reports
+`Invalid function 'agg'`.
+
+---
+
+## 5. Excluded
+
+- **`AI_AGG`, `AI_SUMMARIZE_AGG`** ([docs: both pages]) call Snowflake Cortex.
+  There is no model behind the emulator, and inventing a summary would be a wrong
+  answer rather than a missing one.
+- **`VECTOR_AVG`, `VECTOR_MAX`, `VECTOR_MIN`, `VECTOR_SUM`** ([docs: all four])
+  take and return `VECTOR(FLOAT, N)`. The emulator has no VECTOR type, and
+  accepting a semi-structured ARRAY instead would answer under a signature
+  Snowflake rejects. `ARRAY_SUM` already covers the array case.
+
+Both groups report `Invalid function '…'`, as any unregistered function does.
+
+---
+
+## 6. Deliberate deviations
+
+### 6.1 Sketch states hold exact values
+
+`HLL`, `DATASKETCHES_HLL`, `MINHASH`, `APPROX_TOP_K` and `APPROX_PERCENTILE`
+return an approximation over an opaque state — "The state is a binary of at most
+4096 Bytes" (`functions/hll_accumulate`), "the internal representation of the
+t-Digest state (as a JSON object)" (`functions/approx_percentile_accumulate`),
+DataSketches-compatible binary (`functions/datasketches_hll_accumulate`).
+
+The emulator stores the **exact** distinct values / values / counts instead of
+emulating a sketch format that only Snowflake and the Apache DataSketches library
+can read. Consequences:
+
+- Estimates are exact. `HLL(x) = HLL_ESTIMATE(HLL_ACCUMULATE(x))` and the
+  `HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(x))))` identity on
+  `functions/hll_export` hold exactly, and `APPROXIMATE_SIMILARITY` is the true
+  Jaccard index rather than a `1/√k` estimate.
+- State size grows with cardinality instead of staying at a few kilobytes, and
+  the binary payloads are not readable by DataSketches. State *shapes* follow the
+  pages: `MINHASH` emits `{"state": […k hashes…], "type": "minhash", "version": 1}`,
+  `APPROX_TOP_K` an ARRAY of `[value, count]` pairs, `HLL_EXPORT` an OBJECT that
+  `HLL_IMPORT` reads back.
+- `MINHASH`'s `k` still selects the length of the documented hash array, and
+  `APPROXIMATE_SIMILARITY` prefers the exact ratio; the documented estimator (the
+  fraction of agreeing positions) is used only for a hand-written state that
+  carries no values.
+- `APPROX_TOP_K`'s `counters` argument is validated (1..100000) but nothing is
+  evicted.
+
+### 6.2 Bitmap payload
+
+`BITMAP_CONSTRUCT_AGG`/`BITMAP_OR_AGG`/`BITMAP_AND_AGG` return a BINARY payload
+whose layout is Snowflake's *physical* representation — the bitmap user guide
+says it "is not necessarily the actual bitmap" and that the size "can vary from
+10 bytes to 4108 bytes". The emulator writes the index vector that guide's own
+examples print (`00010000000000000000` for bit 0) as
+`[u16 big-endian count][count × u16 little-endian positions]`, padded to 10
+bytes, for up to 2048 positions; beyond that it writes a 4096-byte bitset behind
+a `0xFF` marker. Bucket and bit arithmetic match the documented examples exactly.
+
+### 6.3 Smaller choices
+
+| Behaviour | Emulator | Doc |
+|---|---|---|
+| `COUNT_IF` with rows but no match | `0` | `functions/count_if`'s summary says "or NULL if no records satisfy the condition", which reads as the empty-group case; COUNT semantics are used. [open] |
+| `KURTOSIS` scale for fixed-point input | 12 | The page's example prints twelve decimals for both INTEGER and `DECIMAL(10,2)` input, and only says "DECIMAL". [inferred] |
+| `SKEW` last digits | the formula's exact value | The page's example prints `-2.236069766`; the formula gives `-2.2360680`. The test asserts the leading digits. [inferred] |
+| `OBJECT_AGG` key type | a non-VARCHAR key is coerced to its text | `functions/object_agg`: "key must be a VARCHAR" |
+| `MINHASH(k, DISTINCT expr)` | parse error | The syntax allows a leading `DISTINCT` inside the argument list; sqlparser cannot read it there, and the page says it has no effect, so `MINHASH(k, expr)` is equivalent. |
+| `HASH_AGG` value and precision | a deterministic 64-bit hash of the type-tagged values; `NUMBER(38, 0)` | Not Snowflake's specific hash (not reproducible); the page declares `NUMBER(19, 0)`. |
+| `MAX_BY`/`MIN_BY` state | the `(by, value)` pairs as text, so a merge can compare them | Affects only a multi-partition merge, which the engine does not run (`target_partitions = 1`). |
+| `LISTAGG` with a zero-row group | `''` for an all-NULL group, NULL when the group has no rows | "If the input is empty, an empty string is returned". A zero-row group is the aggregate's NULL, which the pre-existing `tests/connector/test_string_functions.py::test_listagg` pins; the sentence reads as the all-NULL case. [open] |
+
+---
+
+## 7. Tests
+
+`crates/snowflake-emulator/tests/aggregates.rs` holds every aggregate case: 33
+tests, table-driven where the expectation is one value (`check`) and explicit
+where the wire type matters. Semantics only — the Rust suite cannot see
+`cursor.description`, so the `ARRAY`/`OBJECT`/`BINARY` declarations are asserted
+through `TYPEOF` and `column.wire_type` where they are readable, and
+`tests/connector` remains the place to pin the driver's decoding.

@@ -396,10 +396,12 @@ async fn documented_argument_errors_are_reported() {
             .to_ascii_lowercase()
             .contains("array_size")
     );
+    // `BITMAP_TO_ARRAY` reads a value produced by `BITMAP_CONSTRUCT_AGG`, so a
+    // plain string is not a bitmap.
     assert!(
         h.error("SELECT BITMAP_TO_ARRAY('x')")
             .await
-            .contains("BITMAP_TO_ARRAY is not available")
+            .contains("must be a BINARY value")
     );
 }
 

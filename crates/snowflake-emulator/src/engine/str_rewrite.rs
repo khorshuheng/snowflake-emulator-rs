@@ -66,7 +66,7 @@ impl VisitorMut for StrVisitor {
 /// own `Select`, and those branches never produce their own `Query` event), but
 /// nested queries are not: the visitor emits a separate `pre_visit_query` frame
 /// for those, and recursing here would consume their names twice.
-fn projection_names(body: &SetExpr) -> Vec<Option<String>> {
+pub(crate) fn projection_names(body: &SetExpr) -> Vec<Option<String>> {
     let mut names = Vec::new();
     collect_projection_names(body, &mut names);
     names
@@ -90,7 +90,11 @@ fn collect_projection_names(body: &SetExpr, names: &mut Vec<Option<String>>) {
 ///
 /// Only an expression the rewrite actually changed gets an alias; untouched
 /// projections keep DataFusion's own naming.
-fn apply_projection_names(body: &mut SetExpr, originals: &[Option<String>], cursor: &mut usize) {
+pub(crate) fn apply_projection_names(
+    body: &mut SetExpr,
+    originals: &[Option<String>],
+    cursor: &mut usize,
+) {
     match body {
         SetExpr::Select(select) => {
             for item in &mut select.projection {
@@ -554,35 +558,45 @@ fn collate_expr(expr: &Expr, collation: &ObjectName) -> Option<Expr> {
     }
 }
 
-/// `LISTAGG` as `string_agg`, keeping Snowflake's delimiter default and its
-/// all-NULL rule.
+/// `LISTAGG` as `sf_agg_listagg`, keeping Snowflake's delimiter default.
+///
+/// The aggregate itself (see [`super::agg_udf`]) owns the documented edge cases —
+/// the empty string for an empty or all-NULL group, `DISTINCT`, and ordering —
+/// because `string_agg` cannot express them: its `DISTINCT` + `ORDER BY` path
+/// compares the ordering expression against the *cast* value and rejects every
+/// non-text argument.
 fn listagg_expr(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Expr> {
-    use datafusion::sql::sqlparser::ast::{
-        FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-    };
+    use datafusion::sql::sqlparser::ast::{FunctionArgumentList, FunctionArguments};
     let FunctionArguments::List(list) = &function.args else {
         return None;
     };
-    if !list.clauses.is_empty() {
+    if !list.args.is_empty() && list.args.len() > 2 {
         return None;
     }
-    let mut args = plain_args(function)?;
-    if args.is_empty() || args.len() > 2 {
-        return None;
-    }
-    // Default delimiter is '' (not string_agg's required argument).
+    let mut args: Vec<Expr> = list
+        .args
+        .iter()
+        .map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Default delimiter is '' (Snowflake's default, not a required argument).
     if args.len() == 1 {
         args.push(Expr::Value(Value::SingleQuotedString(String::new()).into()));
     }
-    let value = args[0].clone();
-    let mut clauses = Vec::new();
-    if !function.within_group.is_empty() {
-        clauses.push(FunctionArgumentClause::OrderBy(
-            function.within_group.clone(),
-        ));
+    // `LISTAGG(x ORDER BY y)` (the inline spelling) means the same as
+    // `WITHIN GROUP`; it is normalised here because DataFusion's inline path
+    // reads the ordering expression as argument 0, which would put the value and
+    // the delimiter in a different place.
+    let mut within_group = function.within_group.clone();
+    for clause in &list.clauses {
+        if let datafusion::sql::sqlparser::ast::FunctionArgumentClause::OrderBy(ordering) = clause {
+            within_group.extend(ordering.iter().cloned());
+        }
     }
-    let aggregate = Expr::Function(datafusion::sql::sqlparser::ast::Function {
-        name: ObjectName::from(vec![Ident::new("string_agg")]),
+    Some(Expr::Function(datafusion::sql::sqlparser::ast::Function {
+        name: ObjectName::from(vec![Ident::new("sf_agg_listagg")]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
@@ -591,50 +605,14 @@ fn listagg_expr(function: &datafusion::sql::sqlparser::ast::Function) -> Option<
                 .into_iter()
                 .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
                 .collect(),
-            clauses,
+            clauses: Vec::new(),
         }),
         filter: function.filter.clone(),
         null_treatment: function.null_treatment,
         // Dropping `OVER` would turn a windowed aggregate into a plain one.
         over: function.over.clone(),
-        within_group: Vec::new(),
-    });
-    if function.over.is_some() {
-        // A windowed LISTAGG keeps the aggregate's own frame; the row-count
-        // wrapper below is an aggregate and cannot appear beside a window.
-        return Some(aggregate);
-    }
-    let grouping_marker = function_expr("count", vec![Expr::Value(Value::Null.into())]);
-    let rows = function_expr("count", vec![Expr::Value(Value::Null.into())]);
-    let coalesced = function_expr(
-        "coalesce",
-        vec![
-            aggregate,
-            Expr::Value(Value::SingleQuotedString(String::new()).into()),
-        ],
-    );
-    // `COUNT(NULL)` is always 0; use `COUNT(*)`-style `COUNT(1)` for the row test.
-    let _ = grouping_marker;
-    let row_count = function_expr(
-        "count",
-        vec![Expr::Value(Value::Number("1".to_string(), false).into())],
-    );
-    let _ = rows;
-    let _ = value;
-    Some(case_expr(
-        None,
-        vec![(greater_than_zero(&row_count), coalesced)],
-        Some(Expr::Value(Value::Null.into())),
-    ))
-}
-
-/// `expr > 0` for a numeric expression.
-fn greater_than_zero(expr: &Expr) -> Expr {
-    Expr::BinaryOp {
-        left: Box::new(expr.clone()),
-        op: BinaryOperator::Gt,
-        right: Box::new(Expr::Value(Value::Number("0".to_string(), false).into())),
-    }
+        within_group,
+    }))
 }
 
 /// Build a `CASE` expression; `operand` makes it a simple (`CASE x WHEN …`) form.
@@ -971,44 +949,41 @@ mod tests {
     }
 
     #[test]
-    fn listagg_defaults_its_delimiter_and_preserves_the_all_null_rule() {
-        // No delimiter: Snowflake concatenates with ''.
-        let sql = rewrite("SELECT LISTAGG(v) FROM t");
-        assert!(sql.contains("string_agg(v, '')"), "{sql}");
-        // An empty group is NULL, an all-NULL group is ''.
-        assert!(
-            sql.to_ascii_lowercase()
-                .starts_with("select case when count(1) > 0"),
-            "{sql}"
+    fn listagg_defaults_its_delimiter() {
+        // No delimiter: Snowflake concatenates with ''. The empty-group and
+        // all-NULL rules live in the aggregate (`agg_udf`), not in the rewrite.
+        assert_eq!(
+            rewrite("SELECT LISTAGG(v) FROM t"),
+            "SELECT sf_agg_listagg(v, '') AS \"LISTAGG(v)\" FROM t"
         );
-        assert!(sql.contains("ELSE NULL END"), "{sql}");
         assert_eq!(
             rewrite("SELECT LISTAGG(v, '-') FROM t"),
-            "SELECT CASE WHEN count(1) > 0 THEN coalesce(string_agg(v, '-'), '') ELSE NULL END \
-             AS \"LISTAGG(v, '-')\" FROM t"
+            "SELECT sf_agg_listagg(v, '-') AS \"LISTAGG(v, '-')\" FROM t"
         );
     }
 
     #[test]
-    fn listagg_within_group_becomes_the_aggregate_order_by() {
+    fn listagg_within_group_is_kept_for_the_aggregate() {
         assert_eq!(
             rewrite("SELECT LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC) FROM t"),
-            "SELECT CASE WHEN count(1) > 0 THEN \
-             coalesce(string_agg(v, '-' ORDER BY v DESC), '') ELSE NULL END \
+            "SELECT sf_agg_listagg(v, '-') WITHIN GROUP (ORDER BY v DESC) \
              AS \"LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC)\" FROM t"
+        );
+        // The inline spelling means the same thing.
+        assert_eq!(
+            rewrite("SELECT LISTAGG(v ORDER BY v) FROM t"),
+            "SELECT sf_agg_listagg(v, '') WITHIN GROUP (ORDER BY v) \
+             AS \"LISTAGG(v ORDER BY v)\" FROM t"
         );
     }
 
     #[test]
     fn a_windowed_listagg_keeps_its_over_clause() {
-        // The row-count wrapper is an aggregate and cannot coexist with a window,
-        // so a windowed LISTAGG is emitted as the plain aggregate.
-        let sql = rewrite("SELECT LISTAGG(v, ',') OVER (PARTITION BY g) FROM t");
         assert_eq!(
-            sql,
-            "SELECT string_agg(v, ',') OVER (PARTITION BY g) AS \"LISTAGG(v, ',') OVER (PARTITION BY g)\" FROM t"
+            rewrite("SELECT LISTAGG(v, ',') OVER (PARTITION BY g) FROM t"),
+            "SELECT sf_agg_listagg(v, ',') OVER (PARTITION BY g) \
+             AS \"LISTAGG(v, ',') OVER (PARTITION BY g)\" FROM t"
         );
-        assert!(!sql.contains("COUNT"), "{sql}");
     }
 
     #[test]

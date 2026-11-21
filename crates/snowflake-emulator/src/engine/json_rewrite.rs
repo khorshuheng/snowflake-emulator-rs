@@ -130,9 +130,10 @@ pub fn rewrite_statement(
 /// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)` — with `y` different from
 /// `x` — is a compile error in Snowflake: "[y] is not a valid order by
 /// expression". Accepting it would quietly return an array whose deduplication
-/// and ordering disagree, so it is rejected here, before planning.
+/// and ordering disagree, so it is rejected here, before planning. `LISTAGG`
+/// states the same rule ("both must refer to the same column").
 ///
-/// [docs: `functions/array_agg#usage-notes`]
+/// [docs: `functions/array_agg#usage-notes`, `functions/listagg#usage-notes`]
 fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
     let Expr::Function(function) = expr else {
         return None;
@@ -144,7 +145,7 @@ fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
         .and_then(|part| part.as_ident())?
         .value
         .to_ascii_lowercase();
-    if name != "array_agg" {
+    if name != "array_agg" && name != "listagg" {
         return None;
     }
     let FunctionArguments::List(list) = &function.args else {
@@ -180,8 +181,9 @@ fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
         }
         let rendered = ordering.expr.to_string();
         return Some(EmulatorError::Sql(format!(
-            "ARRAY_AGG with DISTINCT: [{rendered}] is not a valid order by expression; \
-             the ordering must name the aggregated argument"
+            "{} with DISTINCT: [{rendered}] is not a valid order by expression; \
+             the ordering must name the aggregated argument",
+            name.to_uppercase()
         )));
     }
     None

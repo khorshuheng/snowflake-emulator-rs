@@ -155,7 +155,7 @@ impl ScalarUDFImpl for ConvertUdf {
 }
 
 /// `functions/to_boolean`: a fixed accept list, everything else is an error.
-fn parse_boolean(value: &str) -> Result<bool, String> {
+pub(crate) fn parse_boolean(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
         "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
