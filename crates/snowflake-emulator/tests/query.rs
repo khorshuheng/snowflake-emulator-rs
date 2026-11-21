@@ -351,3 +351,115 @@ async fn select_into_is_rejected_with_a_scripting_message() {
         "unexpected error: {error}"
     );
 }
+
+#[tokio::test]
+async fn sample_returns_a_deterministic_subset_for_a_seed() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE big (id INTEGER)").await;
+    harness
+        .exec(
+            "INSERT INTO big WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) \
+             SELECT n FROM r",
+        )
+        .await;
+
+    let first = harness
+        .exec("SELECT COUNT(*) FROM big SAMPLE (10) SEED (42)")
+        .await;
+    let second = harness
+        .exec("SELECT COUNT(*) FROM big SAMPLE (10) SEED (42)")
+        .await;
+    assert_eq!(rows(&first), rows(&second), "a seed makes SAMPLE stable");
+    let sampled: i64 = rows(&first)[0][0].parse().unwrap();
+    assert!(
+        (50..=150).contains(&sampled),
+        "10% of 1000 rows should be near 100, got {sampled}"
+    );
+
+    let all = harness
+        .exec("SELECT COUNT(*) FROM big SAMPLE (100) SEED (1)")
+        .await;
+    assert_eq!(rows(&all), vec![vec!["1000"]]);
+    let none = harness
+        .exec("SELECT COUNT(*) FROM big SAMPLE (0) SEED (1)")
+        .await;
+    assert_eq!(rows(&none), vec![vec!["0"]]);
+
+    let exactly = harness
+        .exec("SELECT COUNT(*) FROM big SAMPLE ROW (5 ROWS)")
+        .await;
+    assert_eq!(rows(&exactly), vec![vec!["5"]]);
+
+    // Block sampling is documented as row sampling in this emulator.
+    let block = harness
+        .exec("SELECT COUNT(*) FROM big TABLESAMPLE SYSTEM (50) SEED (7)")
+        .await;
+    let count: i64 = rows(&block)[0][0].parse().unwrap();
+    assert!((400..=600).contains(&count), "got {count}");
+}
+
+#[tokio::test]
+async fn connect_by_walks_the_hierarchy() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE employees (employee_id INTEGER, manager_id INTEGER, title VARCHAR)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO employees VALUES (1, NULL, 'President'), (10, 1, 'VP Eng'), \
+             (20, 1, 'VP HR'), (100, 10, 'Eng 1'), (101, 10, 'Eng 2')",
+        )
+        .await;
+
+    let result = harness
+        .exec(
+            "SELECT employee_id, LEVEL FROM employees \
+             START WITH manager_id IS NULL CONNECT BY PRIOR employee_id = manager_id \
+             ORDER BY LEVEL, employee_id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "1"],
+            vec!["10", "2"],
+            vec!["20", "2"],
+            vec!["100", "3"],
+            vec!["101", "3"],
+        ]
+    );
+
+    // A subtree, with the root of that subtree at level 1.
+    let result = harness
+        .exec(
+            "SELECT employee_id, LEVEL FROM employees START WITH employee_id = 10 \
+             CONNECT BY PRIOR employee_id = manager_id ORDER BY employee_id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["10", "1"], vec!["100", "2"], vec!["101", "2"]]
+    );
+
+    // WHERE filters the hierarchy, not the input (documented).
+    let result = harness
+        .exec(
+            "SELECT COUNT(*) FROM employees WHERE LEVEL > 1 \
+             START WITH manager_id IS NULL CONNECT BY PRIOR employee_id = manager_id",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["4"]]);
+
+    let result = harness
+        .exec(
+            "SELECT employee_id, SYS_CONNECT_BY_PATH(title, ' -> ') AS path, \
+             CONNECT_BY_ROOT(title) AS root FROM employees \
+             START WITH manager_id IS NULL CONNECT BY PRIOR employee_id = manager_id \
+             ORDER BY employee_id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result)[2],
+        vec!["20", "President -> VP HR", "President"]
+    );
+}

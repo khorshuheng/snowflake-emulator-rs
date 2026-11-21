@@ -28,13 +28,16 @@ use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, Expr, Fetch, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, GroupByExpr, Ident, LimitClause, NullTreatment, ObjectName, OrderBy,
-    OrderByExpr, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr,
     SetOperator, Statement, TableAlias, TableFactor, TableWithJoins, Top, TopQuantity, Value,
     VisitMut, VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
     visit_expressions,
 };
 use datafusion::sql::sqlparser::ast::{
-    ExcludeSelectItem, IlikeSelectItem, RenameSelectItem, ReplaceSelectElement,
+    ConnectByKind, Cte, ExcludeSelectItem, IlikeSelectItem, RenameSelectItem,
+    ReplaceSelectElement, SetQuantifier, TableAliasColumnDef, TableSample, TableSampleKind,
+    TableSampleQuantity, TableSampleUnit, With,
 };
 
 use crate::catalog::SnowflakeTable;
@@ -165,6 +168,20 @@ fn rewrite_query<'a>(
     rewrite_set_expr(session, &mut body, &scope).await?;
     let mut consumed = false;
     if let SetExpr::Select(select) = &mut body {
+        if !select.connect_by.is_empty() {
+            let cte = build_connect_by(session, select, query.order_by.as_mut(), &scope).await?;
+            query.with = Some(match query.with.take() {
+                Some(mut with) => {
+                    with.cte_tables.push(cte);
+                    with
+                }
+                None => With {
+                    with_token: AttachedToken::empty(),
+                    recursive: true,
+                    cte_tables: vec![cte],
+                },
+            });
+        }
         consumed = apply_top(session, query, select, &scope).await?;
         if !consumed {
             apply_fetch(session, query, select, &scope).await?;
@@ -242,6 +259,7 @@ fn rewrite_factor<'a>(
 {
     Box::pin(async move {
         match factor {
+            _ if table_sample(factor).is_some() => rewrite_sample(session, factor, scope).await,
             TableFactor::Derived { subquery, .. } => rewrite_query(session, subquery, scope).await,
             TableFactor::NestedJoin {
                 table_with_joins, ..
@@ -255,6 +273,911 @@ fn rewrite_factor<'a>(
             _ => Ok(()),
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// CONNECT BY
+// ---------------------------------------------------------------------------
+
+const CONNECT_BY_CTE: &str = "__sf_connect_by";
+const CONNECT_BY_LEVEL: &str = "__sf_hidden_level";
+const CONNECT_BY_ROOT: &str = "__sf_hidden_root_";
+const CONNECT_BY_PATH: &str = "__sf_hidden_path";
+
+/// Rewrite `SELECT ... START WITH ... CONNECT BY ...` into a recursive CTE
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/connect-by>).
+///
+/// The CTE carries the source columns plus a hidden `LEVEL`, so the original
+/// select list, `WHERE`, `GROUP BY` and `ORDER BY` keep working unchanged once
+/// the hierarchy has been materialised. `WHERE` filters the hierarchy, which is
+/// what the documentation specifies ("filters in a WHERE clause are processed
+/// after the CONNECT BY").
+async fn build_connect_by(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) -> Result<Cte, EmulatorError> {
+    let clauses = std::mem::take(&mut select.connect_by);
+    let mut start_with = None;
+    let mut relationships = Vec::new();
+    for clause in clauses {
+        match clause {
+            ConnectByKind::StartWith { condition, .. } => start_with = Some(*condition),
+            ConnectByKind::ConnectBy {
+                relationships: conditions,
+                ..
+            } => relationships.extend(conditions),
+        }
+    }
+    if relationships.is_empty() {
+        return Err(EmulatorError::Sql(
+            "CONNECT BY requires at least one relationship".to_string(),
+        ));
+    }
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return Err(EmulatorError::Unsupported(
+            "CONNECT BY is only implemented for a single table or view; joins inside the \
+             hierarchical source are not supported"
+                .to_string(),
+        ));
+    }
+    let relation = relation_columns(session, &select.from[0].relation, scope)
+        .await
+        .ok_or_else(|| {
+            EmulatorError::Unsupported(
+                "CONNECT BY needs the row source's column list, which cannot be resolved for \
+                 this FROM clause"
+                    .to_string(),
+            )
+        })?;
+    let source_alias = relation.qualifier.clone();
+    let columns = relation.columns.clone();
+    let parent = "p";
+
+    // Pseudo-columns referenced by the query become hidden CTE columns.
+    let roots = connect_by_roots(select);
+    let paths = connect_by_paths(select);
+
+
+    let source_columns = || -> Vec<SelectItem> {
+        columns
+            .iter()
+            .map(|column| {
+                // Always qualified: the recursive term joins the source to the
+                // CTE, so an unqualified column would be ambiguous.
+                SelectItem::ExprWithAlias {
+                    expr: column_ident(source_alias.as_deref(), column, true),
+                    alias: ident::quote(column),
+                }
+            })
+            .collect()
+    };
+
+    let mut anchor = plain_select();
+    anchor.projection = source_columns();
+    anchor.projection.push(SelectItem::ExprWithAlias {
+        expr: number("1"),
+        alias: Ident::new(CONNECT_BY_LEVEL),
+    });
+    for root in &roots {
+        anchor.projection.push(SelectItem::ExprWithAlias {
+            expr: column_ident(source_alias.as_deref(), root, false),
+            alias: Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+        });
+    }
+    for (index, path) in paths.iter().enumerate() {
+        anchor.projection.push(SelectItem::ExprWithAlias {
+            expr: column_ident(source_alias.as_deref(), &path.column, false),
+            alias: Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        });
+    }
+    anchor.from = select.from.clone();
+    anchor.selection = start_with;
+
+    let mut recursive = plain_select();
+    recursive.projection = source_columns();
+    recursive.projection.push(SelectItem::ExprWithAlias {
+        expr: binary(
+            Expr::CompoundIdentifier(vec![
+                Ident::new(parent),
+                Ident::new(CONNECT_BY_LEVEL),
+            ]),
+            BinaryOperator::Plus,
+            number("1"),
+        ),
+        alias: Ident::new(CONNECT_BY_LEVEL),
+    });
+    for root in &roots {
+        recursive.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![
+                Ident::new(parent),
+                Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+            ]),
+            alias: Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+        });
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let separator = path.separator.clone();
+        let mut step = Expr::CompoundIdentifier(vec![
+            Ident::new(parent),
+            Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        ]);
+        step = binary(step, BinaryOperator::StringConcat, separator);
+        step = binary(
+            step,
+            BinaryOperator::StringConcat,
+            column_ident(source_alias.as_deref(), &path.column, true),
+        );
+        recursive.projection.push(SelectItem::ExprWithAlias {
+            expr: step,
+            alias: Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        });
+    }
+    recursive.from = select.from.clone();
+    recursive.from.push(TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(CONNECT_BY_CTE)]),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(parent),
+                columns: Vec::new(),
+                at: None,
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    });
+    // `PRIOR x` refers to the parent row; `LEVEL` bounds the recursion so that
+    // cyclic data terminates instead of looping forever.
+    let mut conditions = Vec::new();
+    for relationship in relationships {
+        let mut condition = prior_to_parent(relationship, parent);
+        // The side of the predicate without `PRIOR` belongs to the source row,
+        // which shares its column names with the parent CTE row.
+        if let Some(alias) = source_alias.as_deref() {
+            qualify_source_side(&mut condition, alias);
+        }
+        conditions.push(condition);
+    }
+    conditions.push(binary(
+        Expr::CompoundIdentifier(vec![Ident::new(parent), Ident::new(CONNECT_BY_LEVEL)]),
+        BinaryOperator::Lt,
+        number("1000"),
+    ));
+    // `conditions` always contains at least the recursion guard.
+    recursive.selection = Some(conditions.into_iter().reduce(|left, right| {
+        binary(
+            Expr::Nested(Box::new(left)),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(right)),
+        )
+    }).expect("CONNECT BY conditions"));
+
+    let mut cte_columns: Vec<TableAliasColumnDef> = columns
+        .iter()
+        .map(|column| TableAliasColumnDef::from_name(column.clone()))
+        .collect();
+    cte_columns.push(TableAliasColumnDef::from_name(CONNECT_BY_LEVEL));
+    for root in &roots {
+        cte_columns.push(TableAliasColumnDef::from_name(format!("{CONNECT_BY_ROOT}{root}")));
+    }
+    for index in 0..paths.len() {
+        cte_columns.push(TableAliasColumnDef::from_name(format!(
+            "{CONNECT_BY_PATH}_{index}"
+        )));
+    }
+
+    // The outer query now reads the hierarchy through the CTE, keeping the
+    // original qualifier so `t.col` references still resolve.
+    rewrite_pseudo_columns(select, order_by, source_alias.as_deref(), &roots, &paths);
+    select.from = vec![TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(CONNECT_BY_CTE)]),
+            alias: source_alias.clone().map(|name| TableAlias {
+                explicit: false,
+                name: Ident::new(name),
+                columns: Vec::new(),
+                at: None,
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    }];
+
+    Ok(Cte {
+        alias: TableAlias {
+            explicit: false,
+            name: Ident::new(CONNECT_BY_CTE),
+            columns: cte_columns,
+            at: None,
+        },
+        query: Box::new(Query {
+            with: None,
+            body: Box::new(SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier: SetQuantifier::All,
+                left: Box::new(SetExpr::Select(Box::new(anchor))),
+                right: Box::new(SetExpr::Select(Box::new(recursive))),
+            }),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        from: None,
+        materialized: None,
+        closing_paren_token: AttachedToken::empty(),
+    })
+}
+
+
+/// Column names referenced as `CONNECT_BY_ROOT <column>`.
+fn connect_by_roots(select: &Select) -> Vec<String> {
+    pseudo_column_arguments(select, "CONNECT_BY_ROOT")
+}
+
+/// `SYS_CONNECT_BY_PATH(<column>, <separator>)` occurrences.
+fn connect_by_paths(select: &Select) -> Vec<PathSpec> {
+    struct Collector {
+        paths: Vec<PathSpec>,
+    }
+    impl VisitorMut for Collector {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            if !object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") {
+                return ControlFlow::Continue(());
+            }
+            let FunctionArguments::List(list) = &function.args else {
+                return ControlFlow::Continue(());
+            };
+            let mut arguments = list.args.iter().filter_map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident))) => {
+                    Some(Some(ident.value.clone()))
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expression_text(expr)),
+                _ => None,
+            });
+            let Some(Some(column)) = arguments.next() else {
+                return ControlFlow::Continue(());
+            };
+            let separator = arguments
+                .next()
+                .flatten()
+                .map(|text| Expr::Value(Value::SingleQuotedString(text).into()))
+                .unwrap_or_else(|| Expr::Value(Value::SingleQuotedString(" -> ".to_string()).into()));
+            let separator_text = expression_text(&separator).unwrap_or_else(|| " -> ".to_string());
+            self.paths.push(PathSpec {
+                column,
+                separator,
+                separator_text,
+            });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collector = Collector { paths: Vec::new() };
+    let mut copy = select.clone();
+    let _ = copy.visit(&mut collector);
+    collector.paths
+}
+
+#[derive(Clone)]
+struct PathSpec {
+    column: String,
+    separator: Expr,
+    separator_text: String,
+}
+
+/// `CONNECT_BY_ROOT (x)` keeps the parentheses as an `Expr::Nested`.
+fn unwrap_nested(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unwrap_nested(inner),
+        other => other,
+    }
+}
+
+fn expression_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text.clone()),
+            _ => None,
+        },
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        _ => None,
+    }
+}
+
+fn pseudo_column_arguments(select: &Select, name: &str) -> Vec<String> {
+    struct Collector {
+        name: String,
+        columns: Vec<String>,
+    }
+    impl VisitorMut for Collector {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            // `CONNECT_BY_ROOT x` parses as a prefix operator, not a call.
+            if let Expr::Prefixed { prefix, value } = expr
+                && prefix.value.eq_ignore_ascii_case(&self.name)
+                && let Expr::Identifier(ident) = unwrap_nested(value)
+            {
+                self.columns.push(ident.value.clone());
+                return ControlFlow::Continue(());
+            }
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            if !object_name_last(&function.name).eq_ignore_ascii_case(&self.name) {
+                return ControlFlow::Continue(());
+            }
+            if let FunctionArguments::List(list) = &function.args
+                && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = list.args.first()
+                && let Expr::Identifier(ident) = expr
+            {
+                self.columns.push(ident.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collector = Collector {
+        name: name.to_string(),
+        columns: Vec::new(),
+    };
+    let mut copy = select.clone();
+    let _ = copy.visit(&mut collector);
+    collector.columns.sort();
+    collector.columns.dedup();
+    collector.columns
+}
+
+/// `PRIOR x` in a `CONNECT BY` predicate becomes `p.x` (the parent row).
+fn prior_to_parent(expr: Expr, parent: &str) -> Expr {
+    struct PriorRewriter {
+        parent: String,
+    }
+    impl VisitorMut for PriorRewriter {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Prior(inner) = expr {
+                let mut replacement = inner.as_ref().clone();
+                qualify_columns(&mut replacement, &self.parent);
+                *expr = replacement;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expression = expr;
+    let _ = expression.visit(&mut PriorRewriter {
+        parent: parent.to_string(),
+    });
+    expression
+}
+
+/// Qualify bare column references with the source alias, leaving the parent
+/// (`p.`) side alone.
+fn qualify_source_side(expr: &mut Expr, qualifier: &str) {
+    struct Qualifier {
+        qualifier: String,
+    }
+    impl VisitorMut for Qualifier {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr
+                && !ident.value.eq_ignore_ascii_case("level")
+            {
+                *expr = Expr::CompoundIdentifier(vec![
+                    Ident::new(self.qualifier.clone()),
+                    ident.clone(),
+                ]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = expr.visit(&mut Qualifier {
+        qualifier: qualifier.to_string(),
+    });
+}
+
+fn qualify_columns(expr: &mut Expr, qualifier: &str) {
+    struct Qualifier {
+        qualifier: String,
+    }
+    impl VisitorMut for Qualifier {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr {
+                *expr = Expr::CompoundIdentifier(vec![
+                    Ident::new(self.qualifier.clone()),
+                    ident.clone(),
+                ]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = expr.visit(&mut Qualifier {
+        qualifier: qualifier.to_string(),
+    });
+}
+
+/// `LEVEL`, `CONNECT_BY_ROOT x` and `SYS_CONNECT_BY_PATH` now read the CTE's
+/// hidden columns.
+fn rewrite_pseudo_columns(
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    alias: Option<&str>,
+    roots: &[String],
+    paths: &[PathSpec],
+) {
+    let alias = alias.map(|alias| alias.to_string());
+    for (index, item) in select.projection.iter_mut().enumerate() {
+        let mut visitor = PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: true,
+            level_output: None,
+            path_output: 0,
+        };
+        let _ = item.visit(&mut visitor);
+        // A pseudo-column that is projected bare would be stripped as an
+        // implementation detail, so it is given back its documented name.
+        if let SelectItem::UnnamedExpr(expr) = item
+            && let Some(name) = hidden_pseudo_alias(expr, roots, paths)
+        {
+            let expr = expr.clone();
+            *item = SelectItem::ExprWithAlias {
+                expr,
+                alias: ident::quote(&name),
+            };
+        }
+        let _ = index;
+    }
+    if let Some(order_by) = order_by {
+        let _ = order_by.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        let _ = selection.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(having) = select.having.as_mut() {
+        let _ = having.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(qualify) = select.qualify.as_mut() {
+        let _ = qualify.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+        for expression in expressions {
+            let _ = expression.visit(&mut PseudoColumns {
+                alias: alias.clone(),
+                roots,
+                paths,
+                projected: false,
+                level_output: None,
+                path_output: 0,
+            });
+        }
+    }
+}
+
+/// The documented output name of a rewritten pseudo-column reference.
+fn hidden_pseudo_alias(expr: &Expr, roots: &[String], paths: &[PathSpec]) -> Option<String> {
+    let Expr::CompoundIdentifier(idents) = expr else {
+        return None;
+    };
+    let name = idents.last()?.value.clone();
+    if name == CONNECT_BY_LEVEL {
+        return Some("LEVEL".to_string());
+    }
+    if let Some(root) = name.strip_prefix(CONNECT_BY_ROOT)
+        && roots.iter().any(|column| column == root)
+    {
+        return Some(root.to_string());
+    }
+    if let Some(index) = name.strip_prefix(&format!("{CONNECT_BY_PATH}_"))
+        && let Ok(index) = index.parse::<usize>()
+        && let Some(path) = paths.get(index)
+    {
+        return Some(format!("SYS_CONNECT_BY_PATH({}, {})", path.column, path.separator_text));
+    }
+    None
+}
+
+struct PseudoColumns<'a> {
+    alias: Option<String>,
+    roots: &'a [String],
+    paths: &'a [PathSpec],
+    projected: bool,
+    level_output: Option<Expr>,
+    path_output: usize,
+}
+
+impl VisitorMut for PseudoColumns<'_> {
+    type Break = ();
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let mut path_index = 0;
+        let reference = |column: &str, alias: &Option<String>| match alias {
+            Some(alias) => Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(column)]),
+            None => Expr::Identifier(Ident::new(column)),
+        };
+        match expr {
+            Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("level") && ident.quote_style.is_none() => {
+                let reference = reference(CONNECT_BY_LEVEL, &self.alias);
+                if self.projected {
+                    self.level_output = Some(reference.clone());
+                }
+                *expr = reference;
+            }
+            Expr::CompoundIdentifier(idents)
+                if idents
+                    .last()
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("level"))
+                    && idents.len() == 2 =>
+            {
+                let reference = reference(CONNECT_BY_LEVEL, &self.alias);
+                if self.projected {
+                    self.level_output = Some(reference.clone());
+                }
+                *expr = reference;
+            }
+            // sqlparser reads `CONNECT_BY_ROOT x` as a prefix operator.
+            Expr::Prefixed { prefix, value }
+                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                let Expr::Identifier(ident) = unwrap_nested(value) else {
+                    return ControlFlow::Continue(());
+                };
+                let column = ident.value.clone();
+                if !self.roots.iter().any(|root| root == &column) {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
+            }
+            Expr::Function(function)
+                if object_name_last(&function.name).eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                let column = match &function.args {
+                    FunctionArguments::List(list) => list.args.first().and_then(|argument| match argument {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident))) => {
+                            Some(ident.value.clone())
+                        }
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                let Some(column) = column else {
+                    return ControlFlow::Continue(());
+                };
+                if !self.roots.iter().any(|root| root == &column) {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
+            }
+            Expr::Function(function)
+                if object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
+            {
+                let _ = &mut path_index;
+                let index = self.path_output;
+                self.path_output += 1;
+                if index >= self.paths.len() {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_PATH}_{index}"), &self.alias);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SAMPLE / TABLESAMPLE
+// ---------------------------------------------------------------------------
+
+/// The `SAMPLE`/`TABLESAMPLE` clause of a row source, if any.
+fn table_sample(factor: &TableFactor) -> Option<TableSample> {
+    match factor {
+        TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. } => sample
+            .as_ref()
+            .map(|kind| match kind {
+                TableSampleKind::BeforeTableAlias(sample)
+                | TableSampleKind::AfterTableAlias(sample) => (**sample).clone(),
+            }),
+        _ => None,
+    }
+}
+
+fn clear_table_sample(factor: &mut TableFactor) {
+    match factor {
+        TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. } => *sample = None,
+        _ => {}
+    }
+}
+
+/// Snowflake `SAMPLE` (<https://docs.snowflake.com/en/sql-reference/constructs/sample>):
+/// a percentage keeps each row with that probability, `n ROWS` returns exactly
+/// `n` rows, and `SEED` makes both deterministic. `BERNOULLI`/`ROW` and
+/// `SYSTEM`/`BLOCK` are both implemented as per-row sampling, the only
+/// difference being that block sampling is approximated (documented in the
+/// README).
+async fn rewrite_sample(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let Some(sample) = table_sample(factor) else {
+        return Ok(());
+    };
+    let columns = match relation_columns(session, factor, scope).await {
+        Some(relation) => relation.columns,
+        None => {
+            return Err(EmulatorError::Unsupported(
+                "SAMPLE needs the row source's column list, which cannot be resolved for this \
+                 FROM clause"
+                    .to_string(),
+            ));
+        }
+    };
+    let TableSampleQuantity {
+        value, unit, ..
+    } = sample.quantity.ok_or_else(|| {
+        EmulatorError::Sql("SAMPLE requires a percentage or a row count".to_string())
+    })?;
+    let seed = match sample.seed.as_ref() {
+        Some(seed) => match &seed.value.value {
+            Value::Number(text, _) => text
+                .parse::<i64>()
+                .map_err(|_| EmulatorError::Sql(format!("invalid SAMPLE seed '{text}'")))?,
+            other => {
+                return Err(EmulatorError::Sql(format!(
+                    "invalid SAMPLE seed '{other}': expected an integer"
+                )));
+            }
+        },
+        // Snowflake draws a fresh random seed for every execution when none is
+        // given, so the emulator does the same.
+        None => fresh_seed(),
+    };
+    let alias = factor_alias(factor);
+    let mut inner = factor.clone();
+    clear_table_sample(&mut inner);
+
+    let sample_call = |values: &[String]| {
+        let mut arguments = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+            Value::Number(seed.to_string(), false).into(),
+        )))];
+        arguments.extend(values.iter().map(|column| {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident::quote(column))))
+        }));
+        Expr::Function(Function {
+            name: ObjectName::from(vec![Ident::new(crate::engine::sample_udf::SAMPLE_FUNCTION)]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: arguments,
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        })
+    };
+
+    let mut select = plain_select();
+    select.projection = columns
+        .iter()
+        .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(ident::quote(column))))
+        .collect();
+    select.from = vec![TableWithJoins {
+        relation: inner,
+        joins: Vec::new(),
+    }];
+    let mut query = Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+
+    let rows = matches!(unit, Some(TableSampleUnit::Rows));
+    if rows {
+        let count = match &value {
+            Expr::Value(value) => match &value.value {
+                Value::Number(text, _) => text.parse::<u64>().map_err(|_| {
+                    EmulatorError::Sql(format!("invalid SAMPLE row count '{text}'"))
+                })?,
+                other => {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SAMPLE row count '{other}'"
+                    )));
+                }
+            },
+            _ => {
+                return Err(EmulatorError::Sql(
+                    "invalid SAMPLE row count: expected a non-negative integer constant"
+                        .to_string(),
+                ));
+            }
+        };
+        // Exactly `n` rows, chosen deterministically by the row hash.
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: sample_call(&columns),
+                alias: Ident::new("__sf_hidden_sample_key"),
+            });
+        }
+        query.order_by = Some(OrderBy {
+            kind: OrderByKind::Expressions(vec![OrderByExpr {
+                expr: Expr::Identifier(Ident::new("__sf_hidden_sample_key")),
+                options: OrderByOptions::default(),
+                with_fill: None,
+            }]),
+            interpolate: None,
+        });
+        set_limit(&mut query, Some(number(count.to_string())));
+        // The hash column is an implementation detail: project the source
+        // columns again from the sampled rows.
+        query = strip_hidden_projection(&columns, query);
+    } else {
+        let percent = match &value {
+            Expr::Value(value) => match &value.value {
+                Value::Number(text, _) => text.parse::<f64>().map_err(|_| {
+                    EmulatorError::Sql(format!("invalid SAMPLE percentage '{text}'"))
+                })?,
+                other => {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SAMPLE percentage '{other}'"
+                    )));
+                }
+            },
+            _ => {
+                return Err(EmulatorError::Sql(
+                    "invalid SAMPLE percentage: expected a numeric constant".to_string(),
+                ));
+            }
+        };
+        if !(0.0..=100.0).contains(&percent) {
+            return Err(EmulatorError::Sql(format!(
+                "SAMPLE percentage {percent} must be between 0 and 100"
+            )));
+        }
+        let threshold = Expr::Value(
+            Value::Number(format!("{}", percent / 100.0), false).into(),
+        );
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.selection = Some(binary(sample_call(&columns), BinaryOperator::Lt, threshold));
+        }
+    }
+
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: Ident::new(alias.unwrap_or_else(|| "__sf_sample".to_string())),
+            columns: Vec::new(),
+            at: None,
+        }),
+        sample: None,
+    };
+    Ok(())
+}
+
+/// Re-project the visible columns of a wrapped query so the hidden sampling key
+/// does not leak into the result.
+fn strip_hidden_projection(columns: &[String], inner: Query) -> Query {
+    const INNER_ALIAS: &str = "__sf_hidden_sample";
+    let mut select = plain_select();
+    select.projection = columns
+        .iter()
+        .map(|column| {
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                Ident::new(INNER_ALIAS),
+                ident::quote(column),
+            ]))
+        })
+        .collect();
+    select.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(INNER_ALIAS),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
+fn factor_alias(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { alias, name, .. } => Some(
+            alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| object_name_last(name)),
+        ),
+        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
+        _ => None,
+    }
+}
+
+fn fresh_seed() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or(42)
 }
 
 /// `SELECT ... INTO :var` is Snowflake Scripting only
