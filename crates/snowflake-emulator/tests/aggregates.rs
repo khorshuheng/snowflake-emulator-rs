@@ -1,0 +1,461 @@
+//! Snowflake aggregate semantics, exercised through the engine.
+//!
+//! The expectations come from the doc pages named per test — the list of
+//! functions itself is `sql-reference/functions-aggregation`, and each behaviour
+//! quoted below was read on its own page (`functions/count_if`,
+//! `functions/max_by`, `functions/mode`, `functions/percentile_disc`,
+//! `functions/kurtosis`, `functions/skew`, `functions/booland_agg`,
+//! `functions/bitand_agg`, `functions/listagg`, `functions/median`,
+//! `functions/percentile_cont`, `functions/var_samp`).
+//!
+//! Deviations from the pages are collected in `docs/aggregate-functions.md`.
+
+mod common;
+
+use common::{Harness, rows};
+
+/// Assert every `(sql, expected single value)` case.
+async fn check(harness: &mut Harness, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        let result = harness.try_exec(sql).await.unwrap_or_else(|error| {
+            panic!("statement failed: {sql}\n  {error}");
+        });
+        let values = rows(&result);
+        assert_eq!(values.len(), 1, "{sql} returned {} rows", values.len());
+        assert_eq!(
+            values[0].len(),
+            1,
+            "{sql} returned {} columns",
+            values[0].len()
+        );
+        assert_eq!(
+            values[0][0], *expected,
+            "{sql}\n  got      {}\n  expected {}",
+            values[0][0], expected
+        );
+    }
+}
+
+/// Assert every `(sql, expected message fragment)` case raises.
+async fn check_errors(harness: &mut Harness, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        let error = match harness.try_exec(sql).await {
+            Ok(result) => panic!("{sql} was accepted, returned {:?}", rows(&result)),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains(expected),
+            "{sql}\n  got      {error}\n  expected a message containing {expected}"
+        );
+    }
+}
+
+/// `t` has a NULL in `x` and a row whose `y` is the maximum but whose `x` is
+/// NULL, so `MAX_BY`'s NULL-preserving rule is observable.
+async fn harness() -> Harness {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE t (x INTEGER, y INTEGER, ny INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO t VALUES (1, 10, NULL), (2, 20, NULL), (3, 30, NULL), (NULL, 40, NULL)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE d (v DECIMAL(10,2))")
+        .await;
+    harness
+        .exec("INSERT INTO d VALUES (10.00), (20.00), (21.00)")
+        .await;
+    harness.exec("CREATE OR REPLACE TABLE s (c VARCHAR)").await;
+    harness
+        .exec("INSERT INTO s VALUES ('1.5'), ('2.5'), ('one')")
+        .await;
+    harness
+}
+
+#[tokio::test]
+async fn count_if_counts_only_true_conditions() {
+    // `functions/count_if`: "The condition is an expression that should evaluate
+    // to a BOOLEAN value"; NULL does not satisfy it (ternary logic).
+    let cases: &[(&str, &str)] = &[
+        ("SELECT COUNT_IF(x > 1) FROM t", "2"),
+        ("SELECT COUNT_IF(TRUE) FROM t", "4"),
+        ("SELECT COUNT_IF(x > 100) FROM t", "0"),
+        ("SELECT COUNT_IF(NULL) FROM t", "0"),
+        ("SELECT COUNT_IF(x IS NOT NULL AND y IS NOT NULL) FROM t", "3"),
+    ];
+    check(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn count_if_is_a_window_function() {
+    let mut harness = harness().await;
+    let values = rows(
+        &harness
+            .exec("SELECT COUNT_IF(x > 1) OVER (ORDER BY y) FROM t")
+            .await,
+    );
+    assert_eq!(
+        values,
+        vec![
+            vec!["0".to_string()],
+            vec!["1".to_string()],
+            vec!["2".to_string()],
+            vec!["2".to_string()]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn max_by_and_min_by_pick_the_extreme_row() {
+    // `functions/max_by`: NULLs in the `by` column are ignored; the returned
+    // column keeps its own value, including NULL.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT MIN_BY(x, y) FROM t", "1"),
+        ("SELECT MAX_BY(y, x) FROM t", "30"),
+        // The greatest y belongs to the row whose x is NULL.
+        ("SELECT MAX_BY(x, y) IS NULL FROM t", "true"),
+        // All-NULL `by` column: NULL, whatever the third argument says.
+        ("SELECT MAX_BY(x, ny) IS NULL FROM t", "true"),
+        ("SELECT MIN_BY(x, ny) IS NULL FROM t", "true"),
+        ("SELECT MAX_BY(x, ny, 2) IS NULL FROM t", "true"),
+        // With a count the result is an ARRAY ordered by the `by` column.
+        ("SELECT MAX_BY(x, y, 2)::VARCHAR FROM t", "[null,3]"),
+        ("SELECT MIN_BY(x, y, 2)::VARCHAR FROM t", "[1,2]"),
+    ];
+    check(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn max_by_is_aggregate_only() {
+    // The page has no window-function form.
+    check_errors(
+        &mut harness().await,
+        &[
+            ("SELECT MAX_BY(x, y) OVER () FROM t", "MAX_BY cannot be used as a window function"),
+            ("SELECT MIN_BY(x, y) OVER () FROM t", "MIN_BY cannot be used as a window function"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mode_returns_the_most_frequent_value() {
+    // `functions/mode`: NULLs are ignored and "Even if NULL is the most
+    // frequent value, the function does not return NULL"; ties return one of the
+    // tied values, so only the unambiguous cases are asserted here.
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE m (v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO m VALUES (1), (2), (2), (NULL), (NULL), (NULL)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT MODE(v) FROM m", "2"),
+        ("SELECT MODE(c) FROM s", "1.5"),
+        ("SELECT MODE(ny) IS NULL FROM t", "true"),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn percentile_disc_chooses_the_nearest_rank() {
+    // `functions/percentile_disc` example: 0.25 of `(0, 10, 20, 30, 40)` is
+    // `10.00`, and of `(10, 20, 25, 30)` also `10.00` — `ceil(p * n)`, not
+    // interpolation.
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE p (k INT, v DECIMAL(10,2))").await;
+    harness
+        .exec(
+            "INSERT INTO p VALUES (0, 0), (0, 10), (0, 20), (0, 30), (0, 40), \
+             (2, 10), (2, 20), (2, 25), (2, 30), (4, NULL)",
+        )
+        .await;
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY v) FROM p WHERE k = 0",
+            "10.00",
+        ),
+        (
+            "SELECT PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY v) FROM p WHERE k = 2",
+            "10.00",
+        ),
+        (
+            "SELECT PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY v) FROM p WHERE k = 0",
+            "40.00",
+        ),
+        (
+            "SELECT PERCENTILE_DISC(0) WITHIN GROUP (ORDER BY v) FROM p WHERE k = 0",
+            "0.00",
+        ),
+        // Descending order mirrors the percentile.
+        (
+            "SELECT PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY v DESC) FROM p WHERE k = 0",
+            "30.00",
+        ),
+        // A single value is returned for any percentile.
+        (
+            "SELECT PERCENTILE_DISC(0.3) WITHIN GROUP (ORDER BY x) FROM t WHERE x = 2",
+            "2",
+        ),
+        ("SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY ny) IS NULL FROM t", "true"),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn percentile_disc_requires_a_constant_percentile() {
+    check_errors(
+        &mut harness().await,
+        &[(
+            "SELECT PERCENTILE_DISC(x) WITHIN GROUP (ORDER BY y) FROM t",
+            "Percentile value for 'PERCENTILE_DISC' must be a literal",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn kurtosis_and_skew_match_the_documented_formulas() {
+    // `functions/kurtosis` example: the table's k, v columns give
+    // 5.000000000000 and -2.324218750000; `functions/skew` example gives
+    // -2.236069766 for the same k.
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE aggr (k INT, v DECIMAL(10,2))").await;
+    harness
+        .exec("INSERT INTO aggr VALUES (1,10), (2,10), (2,20), (2,25), (2,30)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT KURTOSIS(k) FROM aggr", "5.000000000000"),
+        ("SELECT KURTOSIS(v) FROM aggr", "-2.324218750000"),
+        // The page prints -2.236069766; the formula below gives -2.2360680, a
+        // ~2e-6 difference in Snowflake's own accumulation, so this asserts the
+        // leading digits only.
+        ("SELECT ROUND(SKEW(k), 5) FROM aggr", "-2.23607"),
+        // Fewer than four records: NULL (`functions/kurtosis`), three for SKEW.
+        ("SELECT KURTOSIS(x) IS NULL FROM t", "true"),
+        ("SELECT SKEW(x) IS NULL FROM t WHERE x < 3", "true"),
+        ("SELECT SKEW(x) FROM t", "0.0"),
+        ("SELECT KURTOSIS(ny) IS NULL FROM t", "true"),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn boolean_aggregates_convert_numbers_and_ignore_nulls() {
+    // `functions/booland_agg`: "Numeric values are converted to TRUE if they are
+    // non-zero", strings go through `TO_BOOLEAN`'s accept list.
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE b (v BOOLEAN)").await;
+    harness
+        .exec("INSERT INTO b VALUES (TRUE), (TRUE), (FALSE), (NULL)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT BOOLAND_AGG(v) FROM b", "false"),
+        ("SELECT BOOLOR_AGG(v) FROM b", "true"),
+        // Two TRUE values: an even number, so BOOLXOR_AGG is FALSE.
+        ("SELECT BOOLXOR_AGG(v) FROM b", "false"),
+        ("SELECT BOOLXOR_AGG(x > 2) FROM t", "true"),
+        ("SELECT BOOLAND_AGG(x) FROM t", "true"),
+        ("SELECT BOOLOR_AGG(x) FROM t", "true"),
+        ("SELECT BOOLAND_AGG(ny) IS NULL FROM t", "true"),
+        ("SELECT BOOLOR_AGG(ny) IS NULL FROM t", "true"),
+        ("SELECT BOOLXOR_AGG(ny) IS NULL FROM t", "true"),
+    ];
+    check(&mut harness, cases).await;
+    check_errors(
+        &mut harness,
+        &[(
+            "SELECT BOOLAND_AGG('invalid type') FROM t",
+            "Boolean value 'invalid type' is not recognized",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bitwise_aggregates_fold_the_integers() {
+    // `functions/bitand_agg`: "Numeric values are aggregated to the nearest
+    // INTEGER"; "The data type of the returned value is NUMBER(38, 0)".
+    let mut harness = harness().await;
+    harness.exec("CREATE OR REPLACE TABLE bits (v INTEGER)").await;
+    harness.exec("INSERT INTO bits VALUES (6), (3), (NULL)").await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT BITAND_AGG(v) FROM bits", "2"),
+        ("SELECT BITOR_AGG(v) FROM bits", "7"),
+        ("SELECT BITXOR_AGG(v) FROM bits", "5"),
+        ("SELECT BITAND_AGG(v + 0.4) FROM bits", "2"),
+        ("SELECT BITOR_AGG(ny) IS NULL FROM t", "true"),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn variance_aliases_resolve_to_their_pages() {
+    // `functions/variance` and `functions/variance_pop` are alias pages.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT VAR_POP(x) FROM t", "0.6666666666666666"),
+        ("SELECT VARIANCE_POP(x) FROM t", "0.6666666666666666"),
+        ("SELECT VAR_SAMP(x) FROM t", "1.0"),
+        ("SELECT VARIANCE(x) FROM t", "1.0"),
+        ("SELECT VARIANCE_SAMP(x) FROM t", "1.0"),
+    ];
+    check(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn grouping_id_is_an_alias_for_grouping() {
+    let mut harness = harness().await;
+    let by_grouping = rows(&harness.exec("SELECT GROUPING(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1").await);
+    let by_alias = rows(&harness.exec("SELECT GROUPING_ID(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1").await);
+    assert_eq!(by_grouping, by_alias);
+    assert_eq!(by_alias.first().unwrap()[0], "0");
+    assert_eq!(by_alias.last().unwrap()[0], "1");
+}
+
+#[tokio::test]
+async fn listagg_keeps_distinct_and_its_empty_string_rules() {
+    // `functions/listagg`: DISTINCT is in the syntax; "If the input is empty, an
+    // empty string is returned" and "If all input expressions evaluate to NULL,
+    // the output is an empty string"; the delimiter is optional and defaults to
+    // ''.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT LISTAGG(x) FROM t", "123"),
+        ("SELECT LISTAGG(x, '|') FROM t", "1|2|3"),
+        ("SELECT LISTAGG(DISTINCT x) FROM t", "123"),
+        ("SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM t", "123"),
+        ("SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x DESC) FROM t", "321"),
+        ("SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x DESC) FROM t", "3,2,1"),
+        // NULLs are skipped, so the all-NULL group is the empty string.
+        ("SELECT LISTAGG(ny) FROM t", ""),
+        ("SELECT LISTAGG(x) FROM t WHERE 1 = 0", ""),
+        // A non-string expression is cast, as the page requires.
+        ("SELECT LISTAGG(v, '-') FROM d", "10.00-20.00-21.00"),
+    ];
+    check(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn listagg_distinct_must_order_by_the_aggregated_column() {
+    // `functions/listagg`: "both must refer to the same column".
+    check_errors(
+        &mut harness().await,
+        &[(
+            "SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY y) FROM t",
+            "LISTAGG with DISTINCT: [y] is not a valid order by expression",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn listagg_is_a_window_function() {
+    let mut harness = harness().await;
+    let values = rows(
+        &harness
+            .exec("SELECT LISTAGG(x, ',') OVER (PARTITION BY y) FROM t")
+            .await,
+    );
+    assert_eq!(
+        values,
+        vec![
+            vec!["1".to_string()],
+            vec!["2".to_string()],
+            vec!["3".to_string()],
+            vec![String::new()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn median_and_percentile_cont_declare_the_documented_scale() {
+    // `functions/median` prints `20.00000` for a `DECIMAL(10,2)` argument, and
+    // `functions/percentile_cont` prints `10.00000` for the same type: scale
+    // `s + 3`, not the input scale and not a float.
+    let mut harness = harness().await;
+    let result = harness.exec("SELECT MEDIAN(v), PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM d").await;
+    assert_eq!(result.columns[0].scale, 5, "{:?}", result.columns[0]);
+    assert_eq!(result.columns[1].scale, 5, "{:?}", result.columns[1]);
+    let values = rows(&result);
+    assert_eq!(values[0], vec!["20.00000", "20.00000"]);
+}
+
+#[tokio::test]
+async fn numeric_aggregates_implicitly_cast_varchar() {
+    // `functions/avg`, `functions/sum` and `functions/stddev`: "When passed a
+    // VARCHAR expression, this function implicitly casts the input to floating
+    // point values. If the cast cannot be performed, an error is returned."
+    let cases: &[(&str, &str)] = &[
+        ("SELECT SUM('1.5')", "1.5"),
+        ("SELECT AVG('2.5')", "2.5"),
+        ("SELECT SUM(c) FROM (SELECT '1.5' c UNION ALL SELECT '2.5')", "4.0"),
+        ("SELECT STDDEV(c) FROM (SELECT '1' c UNION ALL SELECT '3')", "1.4142135623730951"),
+    ];
+    check(&mut harness().await, cases).await;
+    check_errors(
+        &mut harness().await,
+        &[
+            ("SELECT SUM(c) FROM s", "Numeric value 'one' is not recognized"),
+            ("SELECT AVG('abc')", "Numeric value 'abc' is not recognized"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn aggregates_reject_the_syntax_their_pages_forbid() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT MEDIAN(DISTINCT x) FROM t",
+            "MEDIAN does not support DISTINCT",
+        ),
+        (
+            "SELECT PERCENTILE_CONT(DISTINCT 0.5) WITHIN GROUP (ORDER BY x) FROM t",
+            "PERCENTILE_CONT does not support DISTINCT",
+        ),
+        (
+            "SELECT MODE(DISTINCT x) FROM t",
+            "MODE does not support DISTINCT",
+        ),
+        (
+            "SELECT CORR(DISTINCT x, y) FROM t",
+            "CORR does not support DISTINCT",
+        ),
+        (
+            "SELECT REGR_SLOPE(DISTINCT y, x) FROM t",
+            "REGR_SLOPE does not support DISTINCT",
+        ),
+        (
+            "SELECT MEDIAN(x) OVER (ORDER BY y) FROM t",
+            "MEDIAN does not support an ORDER BY clause within the OVER clause",
+        ),
+        (
+            "SELECT ANY_VALUE(x) OVER (ORDER BY y) FROM t",
+            "ANY_VALUE does not support an ORDER BY clause within the OVER clause",
+        ),
+        (
+            "SELECT MODE(x) OVER (PARTITION BY y ORDER BY x) FROM t",
+            "MODE does not support an ORDER BY clause within the OVER clause",
+        ),
+        (
+            "SELECT SKEW(x) OVER () FROM t",
+            "SKEW cannot be used as a window function",
+        ),
+    ];
+    check_errors(&mut harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn rewritten_aggregates_keep_their_sql_name() {
+    // `cursor.description` should report the call the user wrote, not the
+    // internal name the emulator registers.
+    let mut harness = harness().await;
+    let result = harness.exec("SELECT COUNT_IF(x > 1), MAX_BY(x, y), MODE(x) FROM t").await;
+    let names = result
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["COUNT_IF(x > 1)", "MAX_BY(x, y)", "MODE(x)"]);
+}
