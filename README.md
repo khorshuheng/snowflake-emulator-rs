@@ -204,13 +204,16 @@ builds keep their declared types.
 
 `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES` report a table's row count, size and
 creation/changed timestamps. Those numbers are kept in a sidecar next to the table
-(`.sfemu_stats.json`), refreshed whenever a statement writes to the table and while
-the catalog loads at startup.
+(`.sfemu_stats.json`), which records the transaction-log version it describes; the
+sidecar is rewritten whenever a statement writes to the table and while the catalog
+loads at startup (where the table handle is already open).
 
 They used to be derived by parsing the table's Delta transaction log on every
 metadata query, which cost ~5 ms per table and grew with the number of commits: 20
-tables made `SHOW TABLES` take 104 ms and `INFORMATION_SCHEMA.TABLES` 133 ms. With
-the sidecar the same queries cost 13 ms and 6 ms, and 50 tables stay at ~30 ms.
+tables made `SHOW TABLES` take 104 ms and `INFORMATION_SCHEMA.TABLES` 133 ms. The
+sidecar brings that to 15 ms / 7 ms, and a per-process map keyed on the sidecar file
+it read makes repeat queries 2 ms. A sidecar whose version does not match the log
+is recomputed, so a missed refresh costs speed rather than correctness.
 
 ## Table kinds
 
@@ -677,8 +680,9 @@ SELECT * FROM orders AT(OFFSET => -3600);          -- seconds relative to now
   not selected, as in Snowflake.
 - The retention window is the table's `DATA_RETENTION_TIME_IN_DAYS` (one day for
   permanent tables, zero for transient and temporary ones). Expired versions
-  fail with "Time Travel data has expired", and the emulator purges data files
-  outside the window after each write.
+  fail with "Time Travel data has expired". Files outside the window are purged
+  when Time Travel resolves a version — vacuuming lists the whole table directory,
+  so it is not paid on every write.
 - `CHANGES(...) AT(...) [END(...)]` returns the rows that differ between two
   versions with `_METADATA$ACTION`, `_METADATA$ISUPDATE` and
   `_METADATA$ROW_ID`. Tables have no enforced primary keys, so — as Snowflake

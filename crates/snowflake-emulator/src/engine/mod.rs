@@ -342,11 +342,10 @@ impl Engine {
             else {
                 continue;
             };
-            // Keep the table's statistics sidecar current so `SHOW TABLES` and
-            // `INFORMATION_SCHEMA` never have to parse its transaction log.
-            self.catalog.refresh_stats(snowflake.path()).await;
-            if let Err(error) = snowflake.vacuum().await {
-                tracing::debug!("vacuum of {table} skipped: {error}");
+            // Keep the statistics sidecar current so `SHOW TABLES` and
+            // `INFORMATION_SCHEMA` never have to parse this table's log.
+            if let Err(error) = snowflake.refresh_stats().await {
+                tracing::debug!("statistics refresh of {table} skipped: {error}");
             }
         }
     }

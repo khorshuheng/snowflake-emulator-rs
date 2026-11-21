@@ -301,13 +301,32 @@ impl SnowflakeTable {
     /// window, the way Snowflake expires Time Travel history.
     pub async fn vacuum(&self) -> Result<(), EmulatorError> {
         let delta = self.load_delta().await?;
+        self.vacuum_table(delta).await
+    }
+
+    /// Vacuum using a handle the caller already loaded.
+    async fn vacuum_table(&self, delta: DeltaTable) -> Result<(), EmulatorError> {
         let retention = self.retention();
-        let (_, metrics) = delta
+        delta
             .vacuum()
             .with_retention_period(retention)
             .await
             .map_err(|error| EmulatorError::Sql(format!("vacuum failed for table: {error}")))?;
-        let _ = metrics;
+        Ok(())
+    }
+
+    /// Refresh the statistics sidecar after a write.
+    ///
+    /// `SHOW TABLES` and `INFORMATION_SCHEMA` read these, and deriving them on
+    /// demand meant parsing a transaction log per table per query. Vacuuming is
+    /// *not* done here: it lists the whole table directory, and paying that on
+    /// every write is worse than paying it when Time Travel is actually used
+    /// (`time_travel::check_retention`).
+    pub async fn refresh_stats(&self) -> Result<(), EmulatorError> {
+        let delta = self.load_delta().await?;
+        if let Some(stats) = crate::catalog::stats_from_table(&delta) {
+            crate::catalog::write_stats(self.path(), &stats);
+        }
         Ok(())
     }
 

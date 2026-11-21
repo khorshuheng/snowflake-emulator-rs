@@ -47,8 +47,50 @@ pub struct DeltaStats {
 /// Statistics as stored next to a table (`.sfemu_stats.json`).
 const STATS_SIDECAR: &str = ".sfemu_stats.json";
 
+/// Identity of a statistics file (mtime in nanoseconds, length) and the numbers
+/// read from it.
+type CachedStats = ((u128, u64), DeltaStats);
+
+/// Write a table's statistics sidecar (shared with `SnowflakeTable`).
+pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
+    if let Some(version) = latest_log_version(path) {
+        StatsSidecar::of(stats, version).write(path).ok();
+    }
+}
+
+/// Highest `NNNNN.json` commit in the transaction log; a directory scan, used to
+/// decide whether a statistics sidecar is current.
+fn latest_log_version(path: &Path) -> Option<u64> {
+    let mut latest = None;
+    for entry in std::fs::read_dir(path.join("_delta_log")).ok()? {
+        let name = entry.ok()?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(stem) = name.strip_suffix(".json")
+            && let Ok(version) = stem.parse::<u64>()
+        {
+            latest = Some(latest.map_or(version, |current: u64| current.max(version)));
+        }
+    }
+    latest
+}
+
+/// Identity of a table's statistics file: last write time and length.
+fn sidecar_identity(path: &Path) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path.join(STATS_SIDECAR)).ok()?;
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StatsSidecar {
+    /// Transaction-log version these numbers describe, so a sidecar written by an
+    /// older build (or one a write failed to refresh) is detected and recomputed
+    /// instead of being served stale.
+    version: u64,
     row_count: Option<i64>,
     bytes: Option<i64>,
     created_micros: Option<i64>,
@@ -66,9 +108,10 @@ impl StatsSidecar {
     }
 }
 
-impl From<&DeltaStats> for StatsSidecar {
-    fn from(stats: &DeltaStats) -> Self {
+impl StatsSidecar {
+    fn of(stats: &DeltaStats, version: u64) -> Self {
         Self {
+            version,
             row_count: stats.row_count,
             bytes: stats.bytes,
             created_micros: stats.created_micros,
@@ -328,6 +371,9 @@ pub struct CatalogStore {
     sequences: Arc<Mutex<HashMap<String, i64>>>,
     /// `"<db>.<schema>"` -> normalized view name -> definition.
     views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
+    /// Fast path over the statistics sidecars, keyed by the file each entry was
+    /// read from. Never used as an invalidation signal.
+    stats_cache: Arc<RwLock<HashMap<PathBuf, CachedStats>>>,
     /// `"<db>.<schema>"` -> normalized semantic view name -> definition.
     semantic_views: Arc<RwLock<HashMap<String, HashMap<String, SemanticViewDefinition>>>>,
     /// Databases and schemas created with `TRANSIENT`, mirrored in
@@ -349,6 +395,7 @@ impl CatalogStore {
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
+            stats_cache: Arc::new(RwLock::new(HashMap::new())),
             semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
@@ -683,7 +730,7 @@ impl CatalogStore {
             if let Some(table) = &delta
                 && let Some(stats) = stats_from_table(table)
             {
-                StatsSidecar::from(&stats).write(&path).ok();
+                write_stats(&path, &stats);
             }
             let storage_schema = match &delta {
                 Some(table) => table
@@ -1071,29 +1118,51 @@ impl CatalogStore {
     /// written or opened; the log is read only for a table that has no sidecar
     /// yet, and the result is written back.
     pub async fn stats_by_path(&self, path: &Path) -> Option<DeltaStats> {
-        if let Some(stats) = StatsSidecar::read(path) {
-            return Some(stats.into());
+        // The sidecar is the source of truth; this map only avoids re-reading the
+        // file, and is keyed on the file it read (mtime + length), so a rewritten
+        // sidecar or a different process wins. It carries no invalidation rule of
+        // its own.
+        let identity = sidecar_identity(path);
+        if let Some(identity) = identity
+            && let Some((cached, stats)) = self.stats_cache.read().await.get(path)
+            && *cached == identity
+        {
+            return Some(stats.clone());
+        }
+        let latest = latest_log_version(path);
+        if let Some(sidecar) = StatsSidecar::read(path)
+            && Some(sidecar.version) == latest
+        {
+            let stats: DeltaStats = sidecar.into();
+            if let Some(identity) = identity {
+                self.stats_cache
+                    .write()
+                    .await
+                    .insert(path.to_path_buf(), (identity, stats.clone()));
+            }
+            return Some(stats);
         }
         let stats = delta_stats(path).await?;
-        StatsSidecar::from(&stats).write(path).ok();
+        write_stats(path, &stats);
         Some(stats)
     }
 
     /// Recompute a table's statistics from its transaction log and store them.
     ///
-    /// Called after a statement wrote to the table and while the catalog is
-    /// loading (where the handle is already open), so the read path never parses
-    /// a log.
+    /// Called after a statement wrote to the table, so the next metadata query
+    /// reads the sidecar instead of parsing a log. The read path also verifies the
+    /// sidecar's version, so a missed refresh costs correctness nothing.
     pub async fn refresh_stats(&self, path: &Path) {
         if let Some(table) = load_table(path).await.ok()
             && let Some(stats) = stats_from_table(&table)
         {
-            StatsSidecar::from(&stats).write(path).ok();
+            write_stats(path, &stats);
         }
     }
 
     /// Forget a table's cached statistics (after it is dropped).
     pub async fn forget_stats(&self, path: &Path) {
+        self.stats_cache.write().await.remove(path);
         let _ = std::fs::remove_file(path.join(STATS_SIDECAR));
     }
 
