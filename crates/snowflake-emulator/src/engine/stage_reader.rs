@@ -180,6 +180,30 @@ fn decode_text(
     }
 }
 
+/// One parsed field, kept with the information Snowflake's options need:
+/// whether it was enclosed (a quoted empty field is an empty string, not
+/// `NULL`) and whether the record was an empty line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CsvField {
+    /// Field text with escape sequences still in place; `NULL_IF` matches the
+    /// value as written, exactly like Snowflake.
+    raw: String,
+    enclosed: bool,
+}
+
+impl CsvField {
+    fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Record {
+    fields: Vec<CsvField>,
+    /// The record carried no characters at all (a blank line).
+    blank: bool,
+}
+
 /// Parse a CSV/TSV file into text rows, honouring the format options.
 pub(crate) fn read_delimited(
     path: &Path,
@@ -187,37 +211,16 @@ pub(crate) fn read_delimited(
 ) -> Result<StagedFile, EmulatorError> {
     let bytes = decode_file_bytes(path, format)?;
     let text = decode_text(bytes, format, path)?;
-    let terminator = record_terminator(format)?;
-    let mut builder = csv::ReaderBuilder::new();
-    builder
-        .has_headers(false)
-        .flexible(true)
-        .delimiter(format.delimiter() as u8)
-        .quoting(format.enclosure().is_some())
-        .quote(format.enclosure().unwrap_or('"') as u8)
-        .escape(format.escape().map(|character| character as u8))
-        .double_quote(format.escape().is_none())
-        .terminator(terminator);
+    let records = parse_records(&text, format, path)?;
     let null_sequences = format.null_sequences();
-    let mut reader = builder.from_reader(text.as_bytes());
-
-    let mut records: Vec<Vec<String>> = Vec::new();
-    for record in reader.records() {
-        let record = record.map_err(|error| {
-            EmulatorError::Sql(format!(
-                "cannot parse staged file {}: {error}",
-                path.display()
-            ))
-        })?;
-        records.push(record.iter().map(str::to_string).collect());
-    }
-
     let skip = usize::try_from(format.skip_header).unwrap_or(usize::MAX);
-    let header = if skip > 0 {
+
+    let header = if format.has_header() {
         records.first().map(|record| {
             record
+                .fields
                 .iter()
-                .map(|name| name.trim().to_string())
+                .map(|field| field.raw.trim().to_string())
                 .collect::<Vec<_>>()
         })
     } else {
@@ -226,16 +229,17 @@ pub(crate) fn read_delimited(
     let expected_width = records
         .get(skip.min(records.len()))
         .or_else(|| records.first())
-        .map(Vec::len);
+        .map(|record| record.fields.len());
 
     let mut rows = Vec::new();
     for record in records.into_iter().skip(skip) {
-        if format.skip_blank_lines && record.iter().all(|cell| cell.trim().is_empty()) {
+        if format.skip_blank_lines && record.blank {
             continue;
         }
         let mut row = record
-            .into_iter()
-            .map(|cell| normalize_cell(&cell, format, &null_sequences))
+            .fields
+            .iter()
+            .map(|field| normalize_field(field, format, &null_sequences))
             .collect::<Vec<_>>();
         if let Some(width) = expected_width
             && row.len() != width
@@ -253,38 +257,199 @@ pub(crate) fn read_delimited(
     Ok(StagedFile { header, rows })
 }
 
-fn normalize_cell(
-    cell: &str,
+/// Split a delimited file into records.
+///
+/// This is a hand-written scanner rather than a CSV library because Snowflake's
+/// options need information that a conforming reader drops: whether a field was
+/// enclosed, which line breaks count as blank, escape sequences in unenclosed
+/// fields (`ESCAPE_UNENCLOSED_FIELD`), and multi-character record delimiters.
+fn parse_records(
+    text: &str,
+    format: &StageFileFormat,
+    path: &Path,
+) -> Result<Vec<Record>, EmulatorError> {
+    let characters: Vec<char> = text.chars().collect();
+    let delimiter = format.delimiter();
+    let enclosure = format.enclosure();
+    let escape = format.escape();
+    let escape_unenclosed = format.escape_unenclosed();
+    let terminators = record_terminators(format);
+    let mut records = Vec::new();
+    let mut index = 0usize;
+
+    while index < characters.len() {
+        let mut fields = Vec::new();
+        let mut raw = String::new();
+        let mut enclosed = false;
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+        let mut blank = true;
+
+        loop {
+            if index >= characters.len() {
+                fields.push(CsvField { raw, enclosed });
+                break;
+            }
+            if !in_quotes
+                && let Some(length) = terminators
+                    .iter()
+                    .find(|terminator| starts_with(&characters, index, terminator))
+            {
+                index += length.len();
+                fields.push(CsvField { raw, enclosed });
+                break;
+            }
+            let character = characters[index];
+            blank = false;
+            if in_quotes {
+                if Some(character) == escape {
+                    // Keep the escape sequence; it is resolved after `NULL_IF`
+                    // has been matched on the raw text.
+                    raw.push(character);
+                    if let Some(next) = characters.get(index + 1).copied() {
+                        raw.push(next);
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if Some(character) == enclosure {
+                    // A doubled enclosure is an escaped one; anything else
+                    // closes the field.
+                    if escape.is_none() && characters.get(index + 1).copied() == enclosure {
+                        raw.push(character);
+                        raw.push(character);
+                        index += 2;
+                        continue;
+                    }
+                    in_quotes = false;
+                    index += 1;
+                    continue;
+                }
+                raw.push(character);
+                index += 1;
+                continue;
+            }
+            if character == delimiter {
+                fields.push(CsvField { raw, enclosed });
+                raw = String::new();
+                enclosed = false;
+                at_field_start = true;
+                index += 1;
+                continue;
+            }
+            if Some(character) == escape_unenclosed {
+                raw.push(character);
+                if let Some(next) = characters.get(index + 1).copied() {
+                    raw.push(next);
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                at_field_start = false;
+                continue;
+            }
+            if at_field_start && Some(character) == enclosure && raw.is_empty() {
+                in_quotes = true;
+                enclosed = true;
+                at_field_start = false;
+                index += 1;
+                continue;
+            }
+            at_field_start = false;
+            raw.push(character);
+            index += 1;
+        }
+        // A record that consumed no characters is an empty line.
+        let blank = blank && fields.len() == 1 && fields[0].is_empty();
+        records.push(Record { fields, blank });
+    }
+    let _ = path;
+    Ok(records)
+}
+
+fn starts_with(characters: &[char], index: usize, needle: &[char]) -> bool {
+    index + needle.len() <= characters.len() && characters[index..index + needle.len()] == *needle
+}
+
+/// Accepted record terminators, longest first so `\r\n` wins over `\n`.
+fn record_terminators(format: &StageFileFormat) -> Vec<Vec<char>> {
+    let declared = format.record_delimiter();
+    let mut terminators = Vec::new();
+    // Snowflake's default terminator also accepts Windows line endings.
+    if declared == "\n" || declared == "\r\n" || declared.is_empty() {
+        terminators.push("\r\n".chars().collect::<Vec<char>>());
+        terminators.push("\n".chars().collect::<Vec<char>>());
+        terminators.push("\r".chars().collect::<Vec<char>>());
+    } else {
+        terminators.push(declared.chars().collect());
+    }
+    terminators
+}
+
+fn normalize_field(
+    field: &CsvField,
     format: &StageFileFormat,
     null_sequences: &[String],
 ) -> Option<String> {
-    let trimmed = cell.trim();
-    let candidate = if format.trim_space { trimmed } else { cell };
-    if candidate.is_empty() && format.empty_field_as_null {
+    let trimmed = field.raw.trim();
+    let candidate = if format.trim_space {
+        trimmed
+    } else {
+        field.raw.as_str()
+    };
+    let matched_null = null_sequences.iter().any(|null| null == candidate)
+        || null_sequences.iter().any(|null| null == trimmed);
+    if matched_null {
         return None;
     }
-    // `NULL_IF` is compared after trimming so that `' \\N '` still matches.
-    if null_sequences.iter().any(|null| null == candidate)
-        || null_sequences.iter().any(|null| null == trimmed)
-    {
+    // Only an *unenclosed* empty field is NULL; `""` is an empty string.
+    if !field.enclosed && candidate.is_empty() && format.empty_field_as_null {
         return None;
     }
-    Some(candidate.to_string())
+    let unescaped = if field.enclosed {
+        unescape_enclosed(candidate, format.escape(), format.enclosure())
+    } else {
+        unescape_enclosed(candidate, format.escape_unenclosed(), None)
+    };
+    Some(unescaped)
 }
 
-fn record_terminator(format: &StageFileFormat) -> Result<csv::Terminator, EmulatorError> {
-    let delimiter = format.record_delimiter();
-    match delimiter.as_str() {
-        "\n" | "\r\n" | "\r" | "" => Ok(csv::Terminator::CRLF),
-        other if other.chars().count() == 1 => {
-            Ok(csv::Terminator::Any(other.chars().next().unwrap() as u8))
+/// Resolve `ESCAPE`/`ESCAPE_UNENCLOSED_FIELD` sequences, or doubled enclosures.
+fn unescape_enclosed(value: &str, escape: Option<char>, enclosure: Option<char>) -> String {
+    let Some(escape) = escape.or(enclosure) else {
+        return value.to_string();
+    };
+    if !value.contains(escape) {
+        return value.to_string();
+    }
+    let characters: Vec<char> = value.chars().collect();
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == escape && index + 1 < characters.len() {
+            // A doubled enclosure only collapses when no explicit escape is set.
+            if enclosure == Some(character) && escape == character {
+                if characters[index + 1] == character {
+                    output.push(character);
+                    index += 2;
+                    continue;
+                }
+                output.push(character);
+                index += 1;
+                continue;
+            }
+            output.push(characters[index + 1]);
+            index += 2;
+            continue;
         }
-        other => Err(EmulatorError::Unsupported(format!(
-            "stage RECORD_DELIMITER={other:?}"
-        ))),
+        output.push(character);
+        index += 1;
     }
+    output
 }
-
 /// Parse a JSON file into one row per top-level value.
 ///
 /// `MULTI_LINE = FALSE` (the default) requires one value per line; `TRUE`
@@ -531,6 +696,105 @@ mod tests {
         let format = StageFileFormat::default();
         let file = read_delimited(&path, &format).unwrap();
         assert_eq!(file.rows.len(), 2);
+    }
+
+    #[test]
+    fn quoted_empty_fields_are_empty_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "quoted.csv", "\"\",,\"x\"\n");
+        let format = StageFileFormat::default();
+        let file = read_delimited(&path, &format).unwrap();
+        // `""` is an empty string; the unenclosed field and the trimmed one are
+        // NULL.
+        assert_eq!(
+            file.rows,
+            vec![vec![Some(String::new()), None, Some("x".to_string())]]
+        );
+
+        let keep_empties = StageFileFormat {
+            empty_field_as_null: false,
+            ..StageFileFormat::default()
+        };
+        let file = read_delimited(&path, &keep_empties).unwrap();
+        assert_eq!(
+            file.rows[0],
+            vec![Some(String::new()), Some(String::new()), Some("x".into())]
+        );
+    }
+
+    #[test]
+    fn blank_lines_are_not_empty_field_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "blank.csv", "x,y\n\n,\nz,w\n");
+        let format = StageFileFormat {
+            skip_blank_lines: true,
+            ..StageFileFormat::default()
+        };
+        let file = read_delimited(&path, &format).unwrap();
+        assert_eq!(
+            file.rows,
+            vec![
+                vec![Some("x".into()), Some("y".into())],
+                vec![None, None],
+                vec![Some("z".into()), Some("w".into())],
+            ]
+        );
+
+        // Without the option a blank line is an (empty) record.
+        let path = write(dir.path(), "blank1.csv", "x\n\ny\n");
+        let keep = StageFileFormat::default();
+        let file = read_delimited(&path, &keep).unwrap();
+        assert_eq!(
+            file.rows,
+            vec![vec![Some("x".into())], vec![None], vec![Some("y".into())],]
+        );
+    }
+
+    #[test]
+    fn supports_unicode_and_multi_character_delimiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "unicode.csv", "one\u{20ac}two\n");
+        let format = StageFileFormat {
+            field_delimiter: Some("\u{20ac}".to_string()),
+            ..StageFileFormat::default()
+        };
+        let file = read_delimited(&path, &format).unwrap();
+        assert_eq!(
+            file.rows,
+            vec![vec![Some("one".into()), Some("two".into())]]
+        );
+
+        let path = write(dir.path(), "records.csv", "a,b;;;c,d;;;");
+        let format = StageFileFormat {
+            record_delimiter: Some(";;;".to_string()),
+            ..StageFileFormat::default()
+        };
+        let file = read_delimited(&path, &format).unwrap();
+        assert_eq!(
+            file.rows,
+            vec![
+                vec![Some("a".into()), Some("b".into())],
+                vec![Some("c".into()), Some("d".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn unenclosed_escapes_and_null_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "escaped.csv", "a\\,b,\\N,c\\\\d\n");
+        let format = StageFileFormat::default();
+        let file = read_delimited(&path, &format).unwrap();
+        // `\,` keeps the delimiter inside the value, `\N` is the NULL sequence
+        // before unescaping, and `\\` becomes a single backslash.
+        assert_eq!(
+            file.rows,
+            vec![vec![
+                Some("a,b".to_string()),
+                None,
+                Some("c\\d".to_string()),
+            ]]
+        );
     }
 
     #[test]

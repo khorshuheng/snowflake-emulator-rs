@@ -57,11 +57,14 @@ impl StageFileType {
         }
     }
 
+    /// Whether a file name looks like this format. The suffix must be preceded
+    /// by a dot: `mycsv` is not a CSV file, and loading a stray backup would
+    /// insert garbage rows.
     pub fn matches_file(self, name: &str) -> bool {
         let lower = name.to_lowercase();
-        self.extensions().iter().any(|extension| {
-            lower.ends_with(&format!(".{extension}")) || lower.ends_with(extension)
-        })
+        self.extensions()
+            .iter()
+            .any(|extension| lower.ends_with(&format!(".{extension}")))
     }
 }
 
@@ -164,7 +167,8 @@ impl StageFileFormat {
             .unwrap_or(',')
     }
 
-    /// Default `\n`; `CRLF` and single characters are supported.
+    /// Default `\n`; `CRLF`, single characters, and multi-character sequences
+    /// are supported.
     pub fn record_delimiter(&self) -> String {
         self.record_delimiter
             .clone()

@@ -202,15 +202,22 @@ Behaviour worth knowing:
   `TRUE`, so files are uploaded as `.csv.gz`) and `OVERWRITE`/`PARALLEL`.
 - Stage paths are supported everywhere (`@stage/sub/dir`), and stage names may be
   schema- or database-qualified (`@db.schema.stage`).
-- `COPY INTO` supports `FILES = (...)`, `PATTERN = '...'`, `FILE_FORMAT`
-  overrides, and the full `ON_ERROR` set: `CONTINUE` (the default), `SKIP_FILE`,
-  `SKIP_FILE_<n>`, `SKIP_FILE_<n>%`, and `ABORT_STATEMENT`. CSV columns are
-  matched to table columns by position, Parquet columns by name; `COPY INTO t
-  (a, b)` selects and reorders target columns.
+- `COPY INTO` supports `FILES = (...)`, `PATTERN = '...'`, `SIZE_LIMIT`,
+  `FILE_FORMAT` overrides, and the full `ON_ERROR` set: `CONTINUE` (the
+  default), `SKIP_FILE`, `SKIP_FILE_<n>`, `SKIP_FILE_<n>%`, and
+  `ABORT_STATEMENT`. CSV columns are matched to table columns by position,
+  Parquet columns by name; `COPY INTO t (a, b)` selects and reorders target
+  columns. Copy options the emulator does not implement (`VALIDATION_MODE`,
+  `PURGE`, `FORCE`, `INCLUDE_QUERY_ID`, ...) are rejected instead of ignored.
 - Staged values are cast strictly: a value that does not fit the target type
   rejects that row (`CONTINUE`), the whole file (`SKIP_FILE*`), or the statement
   (`ABORT_STATEMENT`) instead of becoming `NULL`. A partially loaded file reports
   `PARTIALLY_LOADED` with `rows_parsed`/`rows_loaded`/`errors_seen`.
+- Structural mismatches are file-level failures, not row errors: a file with
+  more or fewer columns than the target is reported as `LOAD_FAILED` (or aborts
+  the statement under `ABORT_STATEMENT`) unless
+  `ERROR_ON_COLUMN_COUNT_MISMATCH=FALSE` asks for truncation. Only files whose
+  name ends in the format's extension are loaded (`mycsv` is ignored).
 - `FILE_FORMAT` understands `TYPE`, `SKIP_HEADER`, `FIELD_DELIMITER`,
   `RECORD_DELIMITER`, `FIELD_OPTIONALLY_ENCLOSED_BY`, `ESCAPE`,
   `ESCAPE_UNENCLOSED_FIELD`, `NULL_IF`, `EMPTY_FIELD_AS_NULL`, `TRIM_SPACE`,
@@ -220,7 +227,8 @@ Behaviour worth knowing:
   `TIMESTAMP_FORMAT`, `ENCODING`, `FILE_EXTENSION`, and the JSON options
   `MULTI_LINE`, `STRIP_OUTER_ARRAY`, `STRIP_NULL_VALUES`. Snowflake date pictures
   (`YYYY-MM-DD`, `DD/MM/YYYY`, `HH24:MI:SS`, `FF3`, ...) are translated to the
-  equivalent `chrono` format.
+  equivalent `chrono` format, including offset pictures (`TZHTZM`, `TZH:TZM`),
+  whose values keep their own UTC offset in `TIMESTAMP_TZ` columns.
 - Staged files are relations: `SELECT ... FROM @stage[/path]` reads the stage's
   files with the stage's file format (or an inline
   `(FILE_FORMAT => (TYPE=CSV, SKIP_HEADER=1))` override, comma- or space
@@ -228,9 +236,11 @@ Behaviour worth knowing:
   position (`$1`, `$2`), by header name, or by Parquet column name.
   `METADATA$FILENAME` (the file path relative to the stage) and
   `METADATA$FILE_ROW_NUMBER` are available per row, and are only loaded when the
-  statement mentions them. `$n` refers to the first stage in the statement when
-  several are joined, and every file of a stage is read with the first file's
-  column names.
+  statement mentions them. `$n` always refers to the *first* stage in the
+  statement when several are joined, and every file of a stage is read with the
+  first file's column names. An existing stage with no matching files reads as an
+  empty relation (`SELECT COUNT(*)` is `0`, `COPY INTO` loads nothing); a stage
+  path that does not exist is an error.
 - `COPY INTO <table> FROM (SELECT ...)` loads a query over a stage, so
   `$1::INT`, `UPPER($2)`, `WHERE`, and joins all work; the result is projected
   onto the target columns by position or by an explicit column list.
@@ -239,11 +249,23 @@ Behaviour worth knowing:
   `TRUE`), `SINGLE`, `MAX_FILE_SIZE` (CSV/JSON, split on batch boundaries),
   `OVERWRITE`, and `COMPRESSION`. It reports `file`/`size`/`row_count`/`row_parsed`.
   A single-column JSON unload writes the raw value per line; a wider source is
-  written as one JSON object per row with `TEXT` values.
+  written as one JSON object per row with `TEXT` values. Only `SINGLE`,
+  `OVERWRITE`, `HEADER`, and `MAX_FILE_SIZE` apply; other copy options are
+  rejected.
 - `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` columns interpret staged timestamps in the
   session `TIMEZONE`, and `TIMESTAMP_TZ` also stores the resulting offset.
 - `LIST`/`REMOVE`/`COPY INTO` report the staged path (`STAGE/file.csv`), and
   `md5` is emitted as an empty string rather than computed.
+- Each staged file is read into memory in full (and parsed into rows), so a very
+  large file needs multiples of its size; `SIZE_LIMIT` bounds how much a single
+  `COPY INTO` reads.
+- A quoted empty field (`""`) stays an empty string; `EMPTY_FIELD_AS_NULL` only
+  converts *unenclosed* empty fields, and `SKIP_BLANK_LINES` skips only truly
+  empty lines, not records whose fields are all empty.
+- `FIELD_DELIMITER` accepts any single character (including non-ASCII), and
+  `RECORD_DELIMITER` any string; `ESCAPE_UNENCLOSED_FIELD` applies inside
+  unenclosed fields (Snowflake's default backslash is honoured, so `\N` is still
+  the default `NULL_IF` value).
 - Files the emulator itself keeps (`.sfemu_*.json`) are hidden from listings.
 - `SHOW STAGES` ignores an `IN SCHEMA`/`IN DATABASE` qualifier and lists the
   stages of the session schema.

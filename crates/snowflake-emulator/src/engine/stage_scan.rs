@@ -149,6 +149,8 @@ pub(crate) async fn attach(
 
     let mut tables = StageTables::default();
     let mut registered: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    // Statement order matters: `$n` refers to the first stage named.
+    let mut order = Vec::with_capacity(references.len());
     for (index, (reference, options)) in references.into_iter().enumerate() {
         let outcome = register_reference(
             catalog,
@@ -162,6 +164,7 @@ pub(crate) async fn attach(
         .await;
         match outcome {
             Ok((name, columns)) => {
+                order.push(reference.clone());
                 registered.insert(reference, (name, columns));
             }
             Err(error) => {
@@ -171,7 +174,7 @@ pub(crate) async fn attach(
         }
     }
 
-    rewrite_statement(statement, &registered, metadata);
+    rewrite_statement(statement, &registered, &order, metadata)?;
     Ok(tables)
 }
 
@@ -195,12 +198,30 @@ async fn register_reference(
     };
     let files = stage_files(&stage, &format)?;
     if files.is_empty() {
-        return Err(EmulatorError::Sql(format!(
-            "No files found matching the stage path '{reference}'"
-        )));
+        // A stage path that does not exist at all is an error; an existing
+        // stage without matching files reads as an empty relation, like
+        // Snowflake.
+        if !stage.directory.exists() {
+            return Err(EmulatorError::Sql(format!(
+                "No files found matching the stage path '{reference}'"
+            )));
+        }
+        let name = format!("__sfemu_stage_{}", uuid::Uuid::new_v4().simple());
+        let loaded = empty_stage(format.file_type, metadata);
+        let memory = MemTable::try_new(Arc::clone(&loaded.schema), vec![vec![]])?;
+        let provider = Arc::new(StageTableProvider {
+            inner: memory,
+            variant_columns: loaded.variant_columns.clone(),
+        });
+        session.context.register_table(name.as_str(), provider)?;
+        tables.names.push(name.clone());
+        return Ok((name, loaded.columns));
     }
     let loaded = load_stage(session, &format, &files, metadata, &stage).await?;
-    let name = format!("__sfemu_stage_{index}");
+    // A unique name cannot collide with a user table, which would otherwise
+    // disable stage queries for the rest of the session.
+    let _ = index;
+    let name = format!("__sfemu_stage_{}", uuid::Uuid::new_v4().simple());
     let memory = MemTable::try_new(Arc::clone(&loaded.schema), vec![loaded.batches])?;
     let provider = Arc::new(StageTableProvider {
         inner: memory,
@@ -256,8 +277,9 @@ fn collect_references(statement: &Statement) -> Vec<(String, Option<Expr>)> {
 fn rewrite_statement(
     statement: &mut Statement,
     registered: &HashMap<String, (String, Vec<String>)>,
+    order: &[String],
     metadata: MetadataRequest,
-) {
+) -> Result<(), EmulatorError> {
     struct Rewriter<'a> {
         registered: &'a HashMap<String, (String, Vec<String>)>,
         metadata: MetadataRequest,
@@ -339,9 +361,9 @@ fn rewrite_statement(
         }
     }
 
-    let columns = registered
-        .values()
-        .next()
+    let columns = order
+        .first()
+        .and_then(|reference| registered.get(reference))
         .map(|(_, columns)| columns.clone());
     let mut rewriter = Rewriter {
         registered,
@@ -350,6 +372,10 @@ fn rewrite_statement(
         error: None,
     };
     let _ = statement.visit(&mut rewriter);
+    match rewriter.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn placeholder_position(name: &str) -> Option<usize> {
@@ -364,6 +390,28 @@ fn is_metadata_column(name: &str, expected: &str) -> bool {
     name.eq_ignore_ascii_case(expected)
 }
 
+/// An empty stage reads as a relation with no rows: `$1` is the only column we
+/// can name without files, which keeps `SELECT COUNT(*)` and `SELECT *` working.
+fn empty_stage(file_type: StageFileType, metadata: MetadataRequest) -> LoadedStage {
+    let mut fields = vec![Field::new("$1", DataType::Utf8, true)];
+    let mut variant_columns = Vec::new();
+    if file_type == StageFileType::Json {
+        variant_columns.push("$1".to_string());
+    }
+    if metadata.filename {
+        fields.push(Field::new(METADATA_FILENAME, DataType::Utf8, false));
+    }
+    if metadata.row_number {
+        fields.push(Field::new(METADATA_ROW_NUMBER, DataType::Int64, false));
+    }
+    LoadedStage {
+        columns: vec!["$1".to_string()],
+        variant_columns,
+        schema: Arc::new(Schema::new(fields)),
+        batches: Vec::new(),
+    }
+}
+
 /// Load every file of a stage into batches.
 pub(crate) async fn load_stage(
     session: &Session,
@@ -375,14 +423,43 @@ pub(crate) async fn load_stage(
     let mut columns: Option<Vec<String>> = None;
     let mut variant_columns: Vec<String> = Vec::new();
     let mut batches: Vec<RecordBatch> = Vec::new();
+    let mut parquet_schema: Option<(String, SchemaRef)> = None;
     for (relative, path) in files {
         // Every file is projected onto the first file's column names, so a
         // stage whose files have different CSV headers still has one schema.
         let names = columns.clone();
         let file_batches = match format.file_type {
-            StageFileType::Parquet => load_parquet_file(session, path, relative, metadata).await?,
+            StageFileType::Parquet => {
+                let (file_batches, file_schema) =
+                    load_parquet_file(session, path, relative, metadata).await?;
+                match &parquet_schema {
+                    None => parquet_schema = Some((relative.clone(), file_schema)),
+                    Some((first, expected)) if !same_fields(expected, &file_schema) => {
+                        return Err(EmulatorError::Sql(format!(
+                            "stage file '{relative}' has a different schema than '{first}': \
+                             [{}] vs [{}]",
+                            field_summary(&file_schema),
+                            field_summary(expected)
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                file_batches
+            }
             StageFileType::Csv | StageFileType::Json => {
-                load_text_file(path, format, relative, metadata, names.as_deref())?
+                // Reading and parsing a staged file is synchronous work; keep it
+                // off the runtime's worker threads.
+                let path = path.clone();
+                let format = format.clone();
+                let relative = relative.clone();
+                let names = names.clone();
+                tokio::task::spawn_blocking(move || {
+                    load_text_file(&path, &format, &relative, metadata, names.as_deref())
+                })
+                .await
+                .map_err(|error| {
+                    EmulatorError::Sql(format!("staged file read failed: {error}"))
+                })??
             }
         };
         if file_batches.batches.is_empty() {
@@ -476,7 +553,7 @@ async fn load_parquet_file(
     path: &std::path::Path,
     relative: &str,
     metadata: MetadataRequest,
-) -> Result<FileBatches, EmulatorError> {
+) -> Result<(FileBatches, SchemaRef), EmulatorError> {
     let batches = stage_reader::parquet_batches(&session.context, path).await?;
     let columns = batches
         .first()
@@ -489,17 +566,44 @@ async fn load_parquet_file(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let schema = batches
+        .first()
+        .map(RecordBatch::schema)
+        .ok_or_else(|| EmulatorError::Sql(format!("staged file '{relative}' has no rows")))?;
     let mut output = Vec::with_capacity(batches.len());
     let mut row_offset = 0i64;
     for batch in &batches {
         output.push(append_metadata(batch, relative, row_offset, metadata)?);
         row_offset += batch.num_rows() as i64;
     }
-    Ok(FileBatches {
-        columns,
-        variant_columns: Vec::new(),
-        batches: output,
-    })
+    Ok((
+        FileBatches {
+            columns,
+            variant_columns: Vec::new(),
+            batches: output,
+        },
+        schema,
+    ))
+}
+
+fn same_fields(left: &SchemaRef, right: &SchemaRef) -> bool {
+    left.fields().len() == right.fields().len()
+        && left
+            .fields()
+            .iter()
+            .zip(right.fields())
+            .all(|(left, right)| {
+                left.name() == right.name() && left.data_type() == right.data_type()
+            })
+}
+
+fn field_summary(schema: &SchemaRef) -> String {
+    schema
+        .fields()
+        .iter()
+        .map(|field| format!("{} {}", field.name(), field.data_type()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn append_metadata(
@@ -595,11 +699,13 @@ mod tests {
         rewrite_statement(
             &mut statement,
             &registered,
+            &["@s".to_string()],
             MetadataRequest {
                 filename: true,
                 row_number: false,
             },
-        );
+        )
+        .unwrap();
         let text = statement.to_string();
         assert!(text.contains("__sfemu_stage_0"), "{text}");
         assert!(text.contains("\"col_a\""), "{text}");
@@ -611,7 +717,13 @@ mod tests {
     #[test]
     fn keeps_placeholders_without_a_stage() {
         let mut statement = parse("SELECT * FROM t WHERE a = $1");
-        rewrite_statement(&mut statement, &HashMap::new(), MetadataRequest::default());
+        rewrite_statement(
+            &mut statement,
+            &HashMap::new(),
+            &[],
+            MetadataRequest::default(),
+        )
+        .unwrap();
         assert!(statement.to_string().contains("$1"));
     }
 }

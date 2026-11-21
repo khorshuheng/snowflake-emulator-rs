@@ -286,6 +286,7 @@ impl Engine {
             file_format,
             copy_options,
             partition,
+            validation_mode,
             ..
         } = statement
         else {
@@ -296,8 +297,24 @@ impl Engine {
                 "COPY INTO ... PARTITION_BY is not implemented".to_string(),
             ));
         }
+        if validation_mode.is_some() {
+            return Err(EmulatorError::Unsupported(
+                "COPY INTO ... VALIDATION_MODE is not implemented; no rows were loaded".to_string(),
+            ));
+        }
         match kind {
             CopyIntoSnowflakeKind::Table => {
+                check_copy_options(
+                    copy_options,
+                    &[
+                        "ON_ERROR",
+                        "FILES",
+                        "PATTERN",
+                        "SIZE_LIMIT",
+                        // Parsed into dedicated fields, accepted for tolerance.
+                        "VALIDATION_MODE",
+                    ],
+                )?;
                 if from_query.is_some() || from_transformations.is_some() {
                     return Err(EmulatorError::Unsupported(
                         "COPY INTO ... FROM (SELECT ...) is handled before parsing".to_string(),
@@ -319,10 +336,20 @@ impl Engine {
                 .await
             }
             CopyIntoSnowflakeKind::Location => {
+                check_copy_options(
+                    copy_options,
+                    &["SINGLE", "OVERWRITE", "HEADER", "MAX_FILE_SIZE"],
+                )?;
                 let (names, rows) = match (from_query, from_obj) {
                     (Some(query), _) => {
                         self.unload_source_query(session, &Statement::Query(query.clone()))
                             .await?
+                    }
+                    (None, Some(source)) if object_name_text(source).starts_with('@') => {
+                        return Err(EmulatorError::Unsupported(
+                            "COPY INTO <location> requires a table or a query as its source"
+                                .to_string(),
+                        ));
                     }
                     (None, Some(source)) => {
                         let sql = format!("SELECT * FROM {}", object_name_text(source));
@@ -427,10 +454,15 @@ impl Engine {
             .await?;
         let targets = copy_source_files(&stage, &format, files, pattern)?;
         if targets.is_empty() {
-            return Err(EmulatorError::Sql(format!(
-                "No files found matching the stage location '{}'",
-                stage.reference.display_name()
-            )));
+            // An existing stage with no matching files loads nothing, as in
+            // Snowflake; a path that does not exist is an error.
+            if !stage.directory.exists() {
+                return Err(EmulatorError::Sql(format!(
+                    "No files found matching the stage location '{}'",
+                    stage.reference.display_name()
+                )));
+            }
+            return Ok(copy_report(Vec::new()));
         }
         let Some(snowflake_table) =
             (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
@@ -442,11 +474,24 @@ impl Engine {
         let declared = snowflake_table.columns().to_vec();
         let planner_schema = provider.schema();
         let on_error = OnError::parse(copy_options)?;
+        let size_limit = option_value(copy_options, "SIZE_LIMIT")
+            .map(|value| {
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| EmulatorError::Sql(format!("invalid SIZE_LIMIT value '{value}'")))
+            })
+            .transpose()?;
         let timezone = session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
 
         let mut accepted: Vec<RecordBatch> = Vec::new();
         let mut report = Vec::new();
+        let mut bytes_read = 0u64;
         for (relative, path) in &targets {
+            // Snowflake stops loading once `SIZE_LIMIT` bytes were read.
+            if size_limit.is_some_and(|limit| bytes_read >= limit) {
+                break;
+            }
             let display = crate::engine::stage::staged_display_name(&stage, relative);
             let batches = self.staged_batches(session, path, &format).await;
             let batches = match batches {
@@ -459,6 +504,25 @@ impl Engine {
                     }
                 },
             };
+            // A file whose shape does not fit is a file-level failure, not one
+            // rejected row per line: Snowflake reports LOAD_FAILED and keeps
+            // going under CONTINUE/SKIP_FILE.
+            let expected_width = into_columns.map_or(declared.len(), <[Ident]>::len);
+            if format.file_type != StageFileType::Parquet
+                && format.error_on_column_count_mismatch
+                && let Some(first) = batches.first()
+                && first.num_columns() != expected_width
+            {
+                let error = EmulatorError::Sql(format!(
+                    "Number of columns in file ({}) does not match the target ({expected_width})",
+                    first.num_columns()
+                ));
+                if on_error == OnError::AbortStatement {
+                    return Err(error);
+                }
+                report.push(FileReport::failed(display, error.to_string(), on_error));
+                continue;
+            }
             let mut outcome = FileOutcome::default();
             let mut file_batches: Vec<RecordBatch> = Vec::new();
             let mut needs_concat = false;
@@ -526,6 +590,9 @@ impl Engine {
                 .iter()
                 .map(RecordBatch::num_rows)
                 .sum::<usize>();
+            bytes_read += std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
             accepted.extend(file_batches);
             report.push(FileReport {
                 file: display,
@@ -703,17 +770,24 @@ impl Engine {
                 )));
             }
             let rows_written = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-            let file = std::fs::File::create(&path)?;
-            let mut writer =
-                datafusion::parquet::arrow::ArrowWriter::try_new(file, Arc::clone(&columns), None)
-                    .map_err(parquet_error)?;
-            for batch in &batches {
-                writer.write(batch).map_err(parquet_error)?;
-            }
-            writer.close().map_err(parquet_error)?;
-            let size = std::fs::metadata(&path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
+            let path_inner = path.clone();
+            let columns_inner = Arc::clone(&columns);
+            let batches_inner = batches.clone();
+            let size = tokio::task::spawn_blocking(move || -> Result<u64, EmulatorError> {
+                let file = std::fs::File::create(&path_inner)?;
+                let mut writer =
+                    datafusion::parquet::arrow::ArrowWriter::try_new(file, columns_inner, None)
+                        .map_err(parquet_error)?;
+                for batch in &batches_inner {
+                    writer.write(batch).map_err(parquet_error)?;
+                }
+                writer.close().map_err(parquet_error)?;
+                Ok(std::fs::metadata(&path_inner)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0))
+            })
+            .await
+            .map_err(|error| EmulatorError::Sql(format!("unload failed: {error}")))??;
             let rows = vec![vec![
                 format!("{}/{}", stage.reference.display_name(), name),
                 size.to_string(),
@@ -734,53 +808,35 @@ impl Engine {
         // CSV and JSON files are buffered so `MAX_FILE_SIZE` can split them; the
         // split happens on batch boundaries, so a file may exceed the limit by
         // one batch.
-        let mut written: Vec<(String, u64, usize, usize)> = Vec::new();
+        let mut buffers: Vec<(Vec<u8>, usize)> = Vec::new();
         let mut buffer: Vec<u8> = Vec::new();
         let mut rows_in_file = 0usize;
-        let flush = |buffer: &mut Vec<u8>,
-                     rows_in_file: &mut usize,
-                     written: &mut Vec<(String, u64, usize, usize)>|
-         -> Result<(), EmulatorError> {
-            if buffer.is_empty() {
-                return Ok(());
-            }
-            let index = written.len();
-            let contents = std::mem::take(buffer);
-            written.push(write_unload_file(
-                &stage,
-                index,
-                &contents,
-                *rows_in_file,
-                compression,
-                &format,
-                overwrite,
-            )?);
-            *rows_in_file = 0;
-            Ok(())
-        };
         for batch in &batches {
             let mut encoded = plan.encode(batch, buffer.is_empty())?;
             if !single
                 && max_file_size
                     .is_some_and(|limit| !buffer.is_empty() && buffer.len() + encoded.len() > limit)
             {
-                flush(&mut buffer, &mut rows_in_file, &mut written)?;
+                buffers.push((std::mem::take(&mut buffer), rows_in_file));
+                rows_in_file = 0;
                 encoded = plan.encode(batch, true)?;
             }
             buffer.append(&mut encoded);
             rows_in_file += batch.num_rows();
         }
-        flush(&mut buffer, &mut rows_in_file, &mut written)?;
-        let files = written
-            .into_iter()
-            .map(|(name, size, rows, _)| {
-                (
-                    format!("{}/{}", stage.reference.display_name(), name),
-                    size,
-                    rows,
-                )
-            })
-            .collect::<Vec<_>>();
+        if !buffer.is_empty() || buffers.is_empty() {
+            buffers.push((buffer, rows_in_file));
+        }
+        let mut files = Vec::with_capacity(buffers.len());
+        for (index, (contents, rows)) in buffers.into_iter().enumerate() {
+            let (name, size) =
+                write_unload_file(&stage, index, contents, compression, &format, overwrite).await?;
+            files.push((
+                format!("{}/{}", stage.reference.display_name(), name),
+                size,
+                rows,
+            ));
+        }
         Ok(unload_report(files))
     }
 
@@ -799,7 +855,16 @@ impl Engine {
         match format.file_type {
             StageFileType::Parquet => stage_reader::parquet_batches(&session.context, path).await,
             StageFileType::Csv | StageFileType::Json => {
-                let file = stage_reader::load_file(path, format)?;
+                // Reading and parsing is blocking work; keep it off the runtime.
+                let read_path = path.to_path_buf();
+                let read_format = format.clone();
+                let file = tokio::task::spawn_blocking(move || {
+                    stage_reader::load_file(&read_path, &read_format)
+                })
+                .await
+                .map_err(|error| {
+                    EmulatorError::Sql(format!("staged file read failed: {error}"))
+                })??;
                 let names = match &file.header {
                     Some(header)
                         if format.file_type == StageFileType::Csv && !header.is_empty() =>
@@ -1022,7 +1087,21 @@ fn option_bool(options: &KeyValueOptions, name: &str) -> Result<Option<bool>, Em
     }
 }
 
-/// Staged files matched by `COPY INTO`: `FILES = (...)` or the whole stage.
+/// Reject copy options the emulator would otherwise accept and ignore.
+fn check_copy_options(options: &KeyValueOptions, allowed: &[&str]) -> Result<(), EmulatorError> {
+    for option in &options.options {
+        let name = option.option_name.to_uppercase();
+        if !allowed.iter().any(|allowed| *allowed == name) {
+            return Err(EmulatorError::Unsupported(format!(
+                "COPY INTO option {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Staged files matched by `COPY INTO`: `FILES = (...)`, `PATTERN`, or the
+/// whole stage.
 fn copy_source_files(
     stage: &ResolvedStage,
     format: &StageFileFormat,
@@ -1156,15 +1235,14 @@ impl UnloadPlan<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_unload_file(
+async fn write_unload_file(
     stage: &ResolvedStage,
     index: usize,
-    contents: &[u8],
-    rows_written: usize,
+    contents: Vec<u8>,
     compression: Compression,
     format: &StageFileFormat,
     overwrite: bool,
-) -> Result<(String, u64, usize, usize), EmulatorError> {
+) -> Result<(String, u64), EmulatorError> {
     let extension = match format.file_type {
         StageFileType::Parquet => "parquet".to_string(),
         StageFileType::Json => "json".to_string(),
@@ -1180,9 +1258,15 @@ fn write_unload_file(
             "File already exists: {name}; set OVERWRITE=TRUE to replace it"
         )));
     }
-    let bytes = compress(contents, compression)?;
-    std::fs::write(&path, &bytes)?;
-    Ok((name, bytes.len() as u64, rows_written, rows_written))
+    // Compression and the write are blocking; keep them off the runtime.
+    let size = tokio::task::spawn_blocking(move || -> Result<u64, EmulatorError> {
+        let bytes = compress(&contents, compression)?;
+        std::fs::write(&path, &bytes)?;
+        Ok(bytes.len() as u64)
+    })
+    .await
+    .map_err(|error| EmulatorError::Sql(format!("unload failed: {error}")))??;
+    Ok((name, size))
 }
 
 fn compress(contents: &[u8], compression: Compression) -> Result<Vec<u8>, EmulatorError> {
@@ -1241,7 +1325,13 @@ fn project_to_target(
         .iter()
         .map(|field| field.as_ref().clone())
         .collect::<Vec<Field>>();
-    let sources = column_sources(declared, into_columns, &source_fields, file_type)?;
+    let sources = column_sources(
+        declared,
+        into_columns,
+        &source_fields,
+        file_type,
+        format.error_on_column_count_mismatch,
+    )?;
     project_with_sources(batch, planner_schema, declared, &sources, format, timezone)
 }
 
@@ -1256,7 +1346,7 @@ fn project_query_to_target(
 ) -> Result<RecordBatch, EmulatorError> {
     let sources = match into_columns {
         Some(columns) => {
-            if columns.len() > batch.num_columns() {
+            if columns.len() != batch.num_columns() {
                 return Err(EmulatorError::Sql(format!(
                     "COPY INTO lists {} column(s) but the query produced {}",
                     columns.len(),
@@ -1344,6 +1434,7 @@ fn column_sources(
     into_columns: Option<&[Ident]>,
     source_fields: &[Field],
     file_type: StageFileType,
+    format_errors_on_column_count: bool,
 ) -> Result<Vec<Option<usize>>, EmulatorError> {
     let targets: Vec<&DeclaredColumn> = match into_columns {
         Some(columns) => {
@@ -1378,6 +1469,13 @@ fn column_sources(
         }
         Ok(sources)
     } else {
+        if source_fields.len() != targets.len() && format_errors_on_column_count {
+            return Err(EmulatorError::Sql(format!(
+                "Number of columns in file ({}) does not match the target ({})",
+                source_fields.len(),
+                targets.len()
+            )));
+        }
         if source_fields.len() < targets.len() {
             return Err(EmulatorError::Sql(format!(
                 "staged file has {} column(s) but the target needs {}",
@@ -1422,7 +1520,9 @@ fn convert_column(
         }
         SnowflakeType::TimestampNtz { .. } => {
             let naive = match format.timestamp_format.as_deref() {
-                Some(picture) => parse_timestamp_text(array, picture, &column.name)?,
+                // The wall clock as written, even when the value carries an
+                // offset: NTZ has no zone to apply it to.
+                Some(picture) => parse_timestamp_text(array, picture, &column.name)?.wall,
                 None => array.clone(),
             };
             Ok((cast_or_error(&naive, &target, &column.name)?, None))
@@ -1525,19 +1625,43 @@ fn parse_time_text(
     Ok(Arc::new(Time64NanosecondArray::from(times)))
 }
 
+/// Timestamps parsed with an explicit picture: the wall-clock value, plus the
+/// UTC offset when the picture describes one.
+struct ParsedTimestamps {
+    wall: ArrayRef,
+    zoned: Option<(ArrayRef, ArrayRef)>,
+}
+
 fn parse_timestamp_text(
     array: &ArrayRef,
     picture: &str,
     column: &str,
-) -> Result<ArrayRef, EmulatorError> {
+) -> Result<ParsedTimestamps, EmulatorError> {
     let chrono_picture = stage_file_format::snowflake_picture_to_chrono(picture)?;
+    let has_offset = stage_file_format::snowflake_picture_has_offset(picture);
     let values = string_values(array, column)?;
+    let mut wall = Vec::with_capacity(values.len());
     let mut instants = Vec::with_capacity(values.len());
+    let mut offsets = Vec::with_capacity(values.len());
     for value in values {
         let Some(value) = value else {
+            wall.push(None);
             instants.push(None);
+            offsets.push(None);
             continue;
         };
+        if has_offset {
+            let parsed = chrono::DateTime::parse_from_str(&value, &chrono_picture)
+                .map_err(|error| {
+                    EmulatorError::Sql(format!(
+                        "cannot parse '{value}' in column '{column}' with TIMESTAMP_FORMAT '{picture}': {error}"
+                    ))
+                })?;
+            wall.push(Some(parsed.naive_local().and_utc().timestamp_micros()));
+            instants.push(Some(parsed.timestamp_micros()));
+            offsets.push(Some(parsed.offset().local_minus_utc() / 60));
+            continue;
+        }
         let parsed = NaiveDateTime::parse_from_str(&value, &chrono_picture)
             .or_else(|_| {
                 NaiveDate::parse_from_str(&value, &chrono_picture)
@@ -1548,9 +1672,18 @@ fn parse_timestamp_text(
                     "cannot parse '{value}' in column '{column}' with TIMESTAMP_FORMAT '{picture}': {error}"
                 ))
             })?;
-        instants.push(Some(parsed.and_utc().timestamp_micros()));
+        wall.push(Some(parsed.and_utc().timestamp_micros()));
+        instants.push(None);
+        offsets.push(None);
     }
-    Ok(Arc::new(TimestampMicrosecondArray::from(instants)))
+    let wall = Arc::new(TimestampMicrosecondArray::from(wall)) as ArrayRef;
+    let zoned = has_offset.then(|| {
+        (
+            Arc::new(TimestampMicrosecondArray::from(instants).with_timezone("UTC")) as ArrayRef,
+            Arc::new(Int32Array::from(offsets)) as ArrayRef,
+        )
+    });
+    Ok(ParsedTimestamps { wall, zoned })
 }
 
 fn hex_array(array: &ArrayRef, column: &str) -> Result<ArrayRef, EmulatorError> {
@@ -1674,8 +1807,17 @@ fn timestamp_with_offset(
     timezone: Tz,
     picture: Option<&str>,
 ) -> Result<(ArrayRef, ArrayRef), EmulatorError> {
-    let naive = match picture {
-        Some(picture) => parse_timestamp_text(array, picture, "timestamp")?,
+    let parsed = match picture {
+        Some(picture) => Some(parse_timestamp_text(array, picture, "timestamp")?),
+        None => None,
+    };
+    if let Some((instant, offset)) = parsed.as_ref().and_then(|parsed| parsed.zoned.clone()) {
+        // The value carried its own UTC offset: store that instant and offset
+        // instead of interpreting it in the session time zone.
+        return Ok((instant, offset));
+    }
+    let naive = match parsed {
+        Some(parsed) => parsed.wall,
         None => strict_cast(array, &DataType::Timestamp(TimeUnit::Microsecond, None))?,
     };
     let has_zone = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));

@@ -249,6 +249,13 @@ pub(crate) fn normalize_inline_options(sql: &str) -> String {
     let mut output = String::with_capacity(sql.len());
     let mut index = 0;
     while index < characters.len() {
+        // String literals and comments are copied verbatim: options inside them
+        // are data, not syntax.
+        if let Some(length) = literal_or_comment_length(&characters, index) {
+            output.extend(characters[index..index + length].iter());
+            index += length;
+            continue;
+        }
         if starts_with_word(&characters, index, "FILE_FORMAT") {
             let mut cursor = index + "FILE_FORMAT".len();
             cursor = skip_space(&characters, cursor);
@@ -277,6 +284,45 @@ pub(crate) fn normalize_inline_options(sql: &str) -> String {
         index += 1;
     }
     output
+}
+
+/// Length of a string literal, quoted identifier, or comment starting at
+/// `index`, or `None` when the character starts an ordinary token.
+fn literal_or_comment_length(characters: &[char], index: usize) -> Option<usize> {
+    let quote = match characters[index] {
+        '\'' => '\'',
+        '"' => '"',
+        '-' if characters.get(index + 1) == Some(&'-') => {
+            let mut cursor = index + 2;
+            while cursor < characters.len() && characters[cursor] != '\n' {
+                cursor += 1;
+            }
+            return Some(cursor - index);
+        }
+        '/' if characters.get(index + 1) == Some(&'*') => {
+            let mut cursor = index + 2;
+            while cursor + 1 < characters.len() {
+                if characters[cursor] == '*' && characters[cursor + 1] == '/' {
+                    return Some(cursor + 2 - index);
+                }
+                cursor += 1;
+            }
+            return Some(characters.len() - index);
+        }
+        _ => return None,
+    };
+    let mut cursor = index + 1;
+    while cursor < characters.len() {
+        if characters[cursor] == quote {
+            if characters.get(cursor + 1) == Some(&quote) {
+                cursor += 2;
+                continue;
+            }
+            return Some(cursor + 1 - index);
+        }
+        cursor += 1;
+    }
+    Some(characters.len() - index)
 }
 
 fn starts_with_word(characters: &[char], index: usize, word: &str) -> bool {
@@ -469,12 +515,22 @@ pub(crate) fn snowflake_picture_to_chrono(picture: &str) -> Result<String, Emula
         } else if remaining.len() >= 2 && upper(2) == "FF" {
             output.push_str("%.f");
             index += 2;
-        } else if remaining.len() >= 4 && upper(4) == "TZHT" {
-            output.push_str("%:z");
-            index += 4;
+        } else if remaining.len() >= 7 && upper(7) == "TZH:TZM" {
+            // Snowflake `TZH:TZM` is `+08:00`; `chrono` accepts either form for
+            // `%z`, so both pictures map to the same specifier.
+            output.push_str("%z");
+            index += 7;
+        } else if remaining.len() >= 6 && upper(6) == "TZHTZM" {
+            output.push_str("%z");
+            index += 6;
         } else if remaining.len() >= 3 && upper(3) == "TZH" {
-            output.push_str("%:z");
-            index += 3;
+            return Err(EmulatorError::Unsupported(
+                "date format element TZH without TZM".to_string(),
+            ));
+        } else if remaining.len() >= 3 && upper(3) == "TZM" {
+            return Err(EmulatorError::Unsupported(
+                "date format element TZM without TZH".to_string(),
+            ));
         } else if remaining.len() >= 2 && (upper(2) == "AM" || upper(2) == "PM") {
             output.push_str("%p");
             index += 2;
@@ -505,6 +561,11 @@ pub(crate) fn snowflake_picture_to_chrono(picture: &str) -> Result<String, Emula
         }
     }
     Ok(output)
+}
+
+/// Whether a Snowflake picture describes a value with a UTC offset.
+pub(crate) fn snowflake_picture_has_offset(picture: &str) -> bool {
+    picture.to_uppercase().contains("TZH")
 }
 
 #[cfg(test)]
@@ -560,6 +621,43 @@ mod tests {
         assert!(format.trim_space);
         assert_eq!(format.enclosure(), None);
         assert!(format.has_header());
+    }
+
+    #[test]
+    fn inline_options_are_normalised_but_literals_are_not() {
+        // Space-separated options gain the commas sqlparser needs.
+        assert_eq!(
+            normalize_inline_options("SELECT * FROM @s (FILE_FORMAT => (TYPE=CSV SKIP_HEADER=1))"),
+            "SELECT * FROM @s (FILE_FORMAT => (TYPE=CSV, SKIP_HEADER=1))"
+        );
+        // Text inside literals and comments is data and must not change.
+        assert_eq!(
+            normalize_inline_options("SELECT 'FILE_FORMAT = (A=1 B=2)' AS note"),
+            "SELECT 'FILE_FORMAT = (A=1 B=2)' AS note"
+        );
+        assert_eq!(
+            normalize_inline_options("SELECT 1 /* FILE_FORMAT = (A=1 B=2) */"),
+            "SELECT 1 /* FILE_FORMAT = (A=1 B=2) */"
+        );
+        assert_eq!(
+            normalize_inline_options("SELECT \"FILE_FORMAT = (A=1 B=2)\""),
+            "SELECT \"FILE_FORMAT = (A=1 B=2)\""
+        );
+    }
+
+    #[test]
+    fn translates_timezone_pictures() {
+        assert_eq!(
+            snowflake_picture_to_chrono("YYYY-MM-DD HH24:MI:SS TZHTZM").unwrap(),
+            "%Y-%m-%d %H:%M:%S %z"
+        );
+        assert_eq!(
+            snowflake_picture_to_chrono("YYYY-MM-DD HH24:MI:SS TZH:TZM").unwrap(),
+            "%Y-%m-%d %H:%M:%S %z"
+        );
+        assert!(snowflake_picture_to_chrono("HH24 TZH").is_err());
+        assert!(snowflake_picture_has_offset("YYYY-MM-DD HH24:MI:SS TZHTZM"));
+        assert!(!snowflake_picture_has_offset("YYYY-MM-DD"));
     }
 
     #[test]
