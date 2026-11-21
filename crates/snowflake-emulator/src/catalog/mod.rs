@@ -1499,6 +1499,7 @@ pub(crate) async fn write_batches(
             .collect::<Vec<Field>>(),
     ));
     let batches = cast_batches_to_schema(batches, &storage_schema)?;
+    enforce_text_lengths(columns, &batches)?;
     if batches.is_empty() {
         // A `CREATE TABLE ... AS SELECT` that returns no rows still creates an
         // empty table, and an empty Delta commit is not needed for that.
@@ -1510,6 +1511,64 @@ pub(crate) async fn write_batches(
         .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
         .await?;
     Ok(())
+}
+
+/// Reject a value longer than its declared `VARCHAR(n)`.
+///
+/// Snowflake raises error 100078 ("String '…' is too long and would be
+/// truncated") rather than truncating, and it does so on write — so this runs on
+/// the single funnel every insert and `CREATE TABLE … AS SELECT` passes through,
+/// not in the encoders where the row has already been stored.
+fn enforce_text_lengths(
+    columns: &[DeclaredColumn],
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> Result<(), EmulatorError> {
+    use datafusion::arrow::array::Array;
+
+    for (index, column) in columns.iter().enumerate() {
+        let SnowflakeType::Text {
+            length: Some(length),
+        } = column.snowflake_type
+        else {
+            continue;
+        };
+        // `VARCHAR` without an explicit length carries the 16 MB default and is
+        // not worth scanning on every write.
+        if length >= crate::model::types::DEFAULT_VARCHAR_LENGTH {
+            continue;
+        }
+        for batch in batches {
+            let Some(array) = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+            else {
+                continue;
+            };
+            for row in 0..array.len() {
+                if array.is_null(row) {
+                    continue;
+                }
+                let value = array.value(row);
+                if value.chars().count() as u64 > length {
+                    return Err(EmulatorError::TextTooLong {
+                        value: truncate_for_message(value),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snowflake quotes the offending value; keep the message bounded.
+fn truncate_for_message(value: &str) -> String {
+    const LIMIT: usize = 64;
+    if value.chars().count() <= LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(LIMIT).collect();
+    format!("{prefix}…")
 }
 
 pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {

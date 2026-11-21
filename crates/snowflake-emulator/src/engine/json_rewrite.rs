@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, Expr, JsonPath, JsonPathElem,
-    Statement, Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, ExactNumberInfo, Expr, JsonPath,
+    JsonPathElem, Statement, Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::engine::json_udf;
@@ -267,27 +267,50 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
     }
 }
 
+/// Precision and scale of a numeric cast target, in either the `Custom` form the
+/// Snowflake dialect produces (`NUMBER(10,2)`) or the `Numeric` form
+/// `engine::num_rewrite` normalises it to. `None` means "not a numeric type";
+/// the inner options are "argument absent".
+fn numeric_type_parts(data_type: &SqlDataType) -> Option<(Option<u64>, Option<u64>)> {
+    match data_type {
+        SqlDataType::Custom(name, arguments) => {
+            let canonical = name.to_string().to_uppercase();
+            if !matches!(canonical.as_str(), "NUMBER" | "DECIMAL" | "NUMERIC") {
+                return None;
+            }
+            let precision = arguments.first().and_then(|value| value.parse().ok());
+            let scale = arguments.get(1).and_then(|value| value.parse().ok());
+            Some((precision, scale))
+        }
+        SqlDataType::Numeric(info) | SqlDataType::Decimal(info) | SqlDataType::Dec(info) => {
+            match info {
+                ExactNumberInfo::None => Some((None, None)),
+                ExactNumberInfo::Precision(precision) => Some((Some(*precision), None)),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                    Some((Some(*precision), u64::try_from(*scale).ok()))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `NUMBER(p,s)` with an explicit scale keeps exact precision through
 /// `sf_cast_decimal`, whose return type is derived from the literal arguments.
 fn decimal_cast_expr(data_type: &SqlDataType, text: &Expr) -> Option<Expr> {
-    let SqlDataType::Custom(name, arguments) = data_type else {
-        return None;
-    };
-    let canonical = name.to_string().to_uppercase();
-    if !matches!(canonical.as_str(), "NUMBER" | "DECIMAL" | "NUMERIC") || arguments.is_empty() {
+    let (precision, scale) = numeric_type_parts(data_type)?;
+    if precision.is_none() && scale.is_none() {
         return None;
     }
-    let precision = arguments
-        .first()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(crate::model::types::MAX_PRECISION as i64);
-    let scale = arguments
-        .get(1)
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(0);
+    let precision = precision.unwrap_or(crate::model::types::MAX_PRECISION as u64);
+    let scale = scale.unwrap_or(0);
     Some(json_udf_expr(
         "sf_cast_decimal",
-        vec![text.clone(), int_literal(precision), int_literal(scale)],
+        vec![
+            text.clone(),
+            int_literal(precision as i64),
+            int_literal(scale as i64),
+        ],
     ))
 }
 
@@ -297,6 +320,12 @@ fn int_literal(value: i64) -> Expr {
 
 /// Dedicated function for a Snowflake cast target that DataFusion cannot plan.
 fn variant_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
+    // Bare `NUMBER` (no arguments) is a dedicated function; with arguments it
+    // is handled by `decimal_cast_expr`. Accept both the `Custom` form and the
+    // `Numeric` form that `num_rewrite` normalises to.
+    if let Some((precision, scale)) = numeric_type_parts(data_type) {
+        return (precision.is_none() && scale.is_none()).then_some("sf_cast_number");
+    }
     match data_type {
         SqlDataType::Custom(name, arguments) => match name.to_string().to_uppercase().as_str() {
             "NUMBER" | "DECIMAL" | "NUMERIC" if arguments.is_empty() => Some("sf_cast_number"),

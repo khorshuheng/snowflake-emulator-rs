@@ -400,9 +400,10 @@ def test_native_time_storage_update_delete(connection):
 
 
 def test_session_timezone_and_timestamp_type_mapping(connection):
-    from snowflake.connector.constants import PARAMETER_TIMEZONE
-
-    assert connection._session_parameters[PARAMETER_TIMEZONE] == "America/Los_Angeles"
+    # The parameter name is the literal `TIMEZONE`; the connector's
+    # `PARAMETER_TIMEZONE` constant does not exist in 5.2.0, and importing it
+    # made this test fail for a reason unrelated to the emulator.
+    assert connection._session_parameters["TIMEZONE"] == "America/Los_Angeles"
     cursor = connection.cursor()
     cursor.execute("ALTER SESSION SET TIMEZONE = 'UTC'")
     cursor.execute("ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = 'TIMESTAMP_LTZ'")
@@ -719,7 +720,11 @@ def test_timestamp_tz_nested_expressions(connection):
 
     cursor.execute("CREATE OR REPLACE TABLE tz_nested2 (id INT, ts TIMESTAMP_TZ(6))")
     cursor.execute("INSERT INTO tz_nested2 VALUES (3, '2024-01-01 10:00:00 -0500')")
-    cursor.execute("SELECT ts FROM tz_nested UNION ALL SELECT ts FROM tz_nested2")
+    # `ORDER BY` is required: a positional assertion over an unordered
+    # `UNION ALL` depends on scan order and failed intermittently.
+    cursor.execute(
+        "SELECT ts FROM tz_nested UNION ALL SELECT ts FROM tz_nested2 ORDER BY 1"
+    )
     offsets = [row[0].utcoffset() for row in cursor.fetchall()]
     assert offsets == [
         datetime.timedelta(hours=1),
@@ -862,10 +867,15 @@ def test_sql_api_time_binary_and_timezone_rendering(emulator_port):
     with urllib.request.urlopen(request) as response:
         payload = json.load(response)
     row = payload["data"][0]
-    assert row[0] == "10:20:30.123456"
+    # `TIME_OUTPUT_FORMAT` defaults to `HH24:MI:SS` (Snowflake's own default),
+    # so the fractional part is not rendered; the value still round-trips
+    # through the connector (see `test_time_output_format_adds_fraction`).
+    assert row[0] == "10:20:30"
     assert row[1] == "0A0B"
     assert row[2] == "2024-01-01 10:00:00.000 +0100"
-    assert row[3] == "2024-01-01 01:00:00.000"
+    # LTZ renders through TIMESTAMP_OUTPUT_FORMAT, whose default ends in
+    # `TZHTZM`; the value is the session zone (America/Los_Angeles) wallclock.
+    assert row[3] == "2024-01-01 01:00:00.000 -0800"
 
 
 def test_time_and_binary_bind_paths(emulator_port):

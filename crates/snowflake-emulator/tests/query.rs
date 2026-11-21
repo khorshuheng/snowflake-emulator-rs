@@ -332,14 +332,24 @@ async fn column_position_reads_the_from_columns() {
 }
 
 #[tokio::test]
-async fn collate_is_accepted_and_ignored() {
+async fn collate_follows_the_string_layer() {
     let mut harness = Harness::new().await;
     harness.setup_employee().await;
 
+    // Case-sensitive and binary specs match what the emulator already does, so
+    // they are accepted...
     let result = harness
-        .exec("SELECT last_name FROM employee_table ORDER BY last_name COLLATE 'en-ci'")
+        .exec("SELECT last_name FROM employee_table ORDER BY last_name COLLATE 'en-cs'")
         .await;
     assert_eq!(rows(&result).len(), 3);
+
+    // ...while a case-insensitive spec would silently change ordering, and the
+    // string layer rejects it.
+    let error = harness
+        .try_exec("SELECT last_name FROM employee_table ORDER BY last_name COLLATE 'en-ci'")
+        .await
+        .expect_err("a case-insensitive collation must fail loudly");
+    assert!(error.to_string().contains("not supported"), "{error}");
 }
 
 #[tokio::test]

@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""sf-import — put already-downloaded .md pages into the sf-doc cache.
+
+    sf-import /tmp/sf-string-research/fn /tmp/sf-string-research/fcore
+
+Snowflake doc `.md` files do not carry their own URL, and dumps are usually
+named by basename only (`lpad.md`). This resolves each basename against the
+cached section indexes (`sf-index sql-reference` fetches them) and copies the
+file to `$SF_DOC_CACHE/pages/en/<doc path>.md`. Files whose basename is missing
+from the indexes, or matches more than one page, are reported and skipped
+rather than guessed.
+
+Options:
+    --dry-run   report the mapping without copying
+    --fetch-missing-indexes
+                download the sql-reference and top-level indexes first
+"""
+import argparse
+import pathlib
+import shutil
+import subprocess
+import sys
+
+CACHE = pathlib.Path.home() / ".cache" / "sf-docs"
+PREFIX = "https://docs.snowflake.com/en/"
+
+
+def cache_root() -> pathlib.Path:
+    import os
+
+    return pathlib.Path(os.environ.get("SF_DOC_CACHE", CACHE))
+
+
+def index_files(root: pathlib.Path):
+    yield from sorted((root / "index").rglob("llms.txt"))
+
+
+def load_map(root: pathlib.Path):
+    """basename -> [doc path, ...] built from every cached index file."""
+    mapping: dict[str, list[str]] = {}
+    for path in index_files(root):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            start = line.find(PREFIX)
+            if start < 0:
+                continue
+            end = line.find(")", start)
+            url = line[start:end if end > 0 else None].strip()
+            if not url.endswith(".md"):
+                continue
+            doc_path = url[len(PREFIX) : -len(".md")]
+            # Key on the file name as it appears on disk (`lpad.md`), because
+            # dumps are named by basename including the extension.
+            mapping.setdefault(doc_path.rsplit("/", 1)[-1] + ".md", []).append(doc_path)
+    return mapping
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("dirs", nargs="+", help="directories containing .md dumps")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--fetch-missing-indexes", action="store_true")
+    args = ap.parse_args()
+
+    root = cache_root()
+    here = pathlib.Path(__file__).resolve().parent
+
+    if args.fetch_missing_indexes and not list(index_files(root)):
+        for section in ("sql-reference",):
+            subprocess.run([str(here / "sf-index"), section], check=False)
+        subprocess.run([str(here / "sf-index")], check=False)
+
+    mapping = load_map(root)
+    if not mapping:
+        print(
+            "sf-import: no cached indexes — run `sf-index sql-reference` "
+            "(and `sf-index`) first, or pass --fetch-missing-indexes",
+            file=sys.stderr,
+        )
+        return 1
+
+    imported = skipped = ambiguous = 0
+    for directory in args.dirs:
+        for src in sorted(pathlib.Path(directory).rglob("*.md")):
+            candidates = mapping.get(src.name, [])
+            if len(candidates) == 1:
+                dest = root / "pages" / "en" / (candidates[0] + ".md")
+                imported += 1
+                if args.dry_run:
+                    print(f"{src} -> {dest.relative_to(root)}")
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dest)
+            elif not candidates:
+                skipped += 1
+                print(f"sf-import: no indexed page for {src.name}, skipped", file=sys.stderr)
+            else:
+                ambiguous += 1
+                print(
+                    f"sf-import: {src.name} matches {len(candidates)} pages, skipped",
+                    file=sys.stderr,
+                )
+
+    verb = "would import" if args.dry_run else "imported"
+    print(
+        f"sf-import: {verb} {imported}, skipped {skipped} unknown, "
+        f"{ambiguous} ambiguous, cache {root}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

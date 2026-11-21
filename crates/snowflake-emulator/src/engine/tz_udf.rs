@@ -22,6 +22,8 @@ pub enum TzFunction {
     TimezoneHour,
     TimezoneMinute,
     ToNtz,
+    /// Wallclock → UTC instant: the inverse of [`Self::ToNtz`].
+    ToInstant,
     ToDate,
     DateTrunc,
     DateAdd,
@@ -39,6 +41,7 @@ impl TzFunction {
             Self::TimezoneHour => "sf_tz_timezone_hour",
             Self::TimezoneMinute => "sf_tz_timezone_minute",
             Self::ToNtz => "sf_tz_to_ntz",
+            Self::ToInstant => "sf_tz_to_instant",
             Self::ToDate => "sf_tz_to_date",
             Self::DateTrunc => "sf_tz_date_trunc",
             Self::DateAdd => "sf_tz_dateadd",
@@ -73,6 +76,7 @@ impl ScalarUDFImpl for TzUdf {
             | TzFunction::DateDiff
             | TzFunction::NtzOffset => DataType::Int64,
             TzFunction::ToNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
+            TzFunction::ToInstant => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             TzFunction::ToDate => DataType::Date32,
             TzFunction::DateTrunc | TzFunction::DateAdd | TzFunction::FromParts => {
                 DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
@@ -122,6 +126,26 @@ impl ScalarUDFImpl for TzUdf {
                         .map(|value| value.map(|value| value % 60))
                         .collect::<Vec<_>>(),
                 ))))
+            }
+            TzFunction::ToInstant => {
+                let wallclocks = timestamp_nanos(&arrays[0])?;
+                let offsets = int_values(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(match (wallclocks[index], offsets[index]) {
+                        (Some(wallclock), Some(offset)) => {
+                            // `timestamp_nanos` reads a naive timestamp as UTC.
+                            Some(
+                                wallclock.saturating_sub(offset.saturating_mul(60_000_000_000))
+                                    / 1_000,
+                            )
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(std::sync::Arc::new(
+                    TimestampMicrosecondArray::from(output).with_timezone("UTC"),
+                )))
             }
             TzFunction::ToNtz => {
                 let instants = timestamp_nanos(&arrays[0])?;
@@ -530,7 +554,11 @@ fn diff_part(part: &str, instant1: i64, offset1: i64, instant2: i64, offset2: i6
     }
 }
 
-fn format_timestamp(instant_nanos: i64, offset_minutes: i64, format: Option<&str>) -> String {
+pub(crate) fn format_timestamp(
+    instant_nanos: i64,
+    offset_minutes: i64,
+    format: Option<&str>,
+) -> String {
     let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
     let offset = offset_string(offset_minutes);
     match format {
@@ -566,6 +594,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         TzFunction::TimezoneHour,
         TzFunction::TimezoneMinute,
         TzFunction::ToNtz,
+        TzFunction::ToInstant,
         TzFunction::ToDate,
         TzFunction::DateTrunc,
         TzFunction::DateAdd,

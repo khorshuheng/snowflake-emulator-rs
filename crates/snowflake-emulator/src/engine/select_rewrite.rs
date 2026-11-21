@@ -355,7 +355,6 @@ fn rewrite_query<'a>(
             }
             *query.body = body;
         }
-        strip_collate_query(query);
         Ok(())
     })
 }
@@ -377,10 +376,7 @@ async fn rewrite_set_expr(
             Box::pin(rewrite_set_expr(session, right, scope)).await
         }
         SetExpr::Query(query) => Box::pin(rewrite_query(session, query, scope)).await,
-        SetExpr::Values(values) => {
-            strip_collate_values(&mut values.rows);
-            Ok(())
-        }
+        SetExpr::Values(_) => Ok(()),
         _ => Ok(()),
     }
 }
@@ -414,7 +410,6 @@ async fn rewrite_select(
     reject_select_into(select)?;
     expand_wildcards(session, select, scope).await?;
     rewrite_column_positions(session, select, scope).await?;
-    strip_collate_select(select);
     Ok(())
 }
 
@@ -4234,59 +4229,6 @@ impl VisitorMut for ColumnPosition<'_> {
         };
         *expr = column_ident(qualifier.as_deref(), column, self.multiple);
         ControlFlow::Continue(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// COLLATE
-// ---------------------------------------------------------------------------
-
-/// The emulator has no collation support: `COLLATE` is accepted and the
-/// expression is used as-is, so ordering stays byte-wise.
-struct CollateStripper;
-
-impl VisitorMut for CollateStripper {
-    type Break = ();
-    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        if let Expr::Collate { expr: inner, .. } = expr {
-            let replacement = inner.as_ref().clone();
-            *expr = replacement;
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn strip_collate_values(rows: &mut [datafusion::sql::sqlparser::ast::Parens<Vec<Expr>>]) {
-    for row in rows {
-        for expr in row.iter_mut() {
-            let _ = expr.visit(&mut CollateStripper);
-        }
-    }
-}
-
-fn strip_collate_select(select: &mut Select) {
-    if let Some(selection) = select.selection.as_mut() {
-        let _ = selection.visit(&mut CollateStripper);
-    }
-    if let Some(having) = select.having.as_mut() {
-        let _ = having.visit(&mut CollateStripper);
-    }
-    if let Some(qualify) = select.qualify.as_mut() {
-        let _ = qualify.visit(&mut CollateStripper);
-    }
-    for item in &mut select.projection {
-        let _ = item.visit(&mut CollateStripper);
-    }
-    if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
-        for expression in expressions {
-            let _ = expression.visit(&mut CollateStripper);
-        }
-    }
-}
-
-fn strip_collate_query(query: &mut Query) {
-    if let Some(order_by) = query.order_by.as_mut() {
-        let _ = order_by.visit(&mut CollateStripper);
     }
 }
 

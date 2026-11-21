@@ -44,6 +44,19 @@ Implemented:
   [Query syntax](#query-syntax))
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
+- The date and time function family: `DATEADD`/`DATEDIFF` (with `TIMEADD`,
+  `TIMEDIFF`, `TIMESTAMPADD`, `TIMESTAMPDIFF`), `DATE_TRUNC`, `TRUNC` on
+  date/time values, `DATE_PART`/`EXTRACT` and the named part functions
+  (`YEAR`, `DAYOFWEEK`, `WEEKISO`, …), `ADD_MONTHS`, `MONTHS_BETWEEN`,
+  `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY`, `DAYNAME`, `MONTHNAME`, `TIME_SLICE`,
+  the `*_FROM_PARTS` constructors, `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP[_LTZ|_NTZ|_TZ]`
+  with their `TRY_` variants, `CONVERT_TIMEZONE`, and the `CURRENT_*`/`SYSDATE`
+  clock functions — all with Snowflake's documented return types, part aliases,
+  ISO-like week semantics, and the `WEEK_START`, `WEEK_OF_YEAR_POLICY`,
+  `TWO_DIGIT_CENTURY_START`, `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` session
+  parameters (output formats apply to the JSON API; drivers fetch typed values)
+- `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` casts (`'…'::TIMESTAMP_NTZ`,
+  `CAST(… AS TIMESTAMP_LTZ)`), which `sqlparser` cannot hand to DataFusion
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
@@ -78,8 +91,13 @@ Not implemented yet:
   coexist
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
-- Snowflake-specific functions outside the semi-structured family (for example
-  `IFF`)
+- Snowflake-specific functions outside the semi-structured, date/time and string
+  families (for example `IFF`)
+- The full Snowflake format model (`YYYY`/`MON`/`FF[n]`/`TZHTZM`/quoted
+  literals are supported; `TZD` zone abbreviations and locale-dependent forms
+  are not)
+- `INTERVAL` data types and interval constants; `DATE ± integer` works, and
+  `DATEADD` covers the arithmetic that intervals would express
 - Correlated `LATERAL` subqueries outside the top-N-per-group shape (`JOIN
   LATERAL FLATTEN` works)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
@@ -674,8 +692,9 @@ rewrites follow the documentation under `sql-reference/constructs`:
   up, ties include every row sharing the boundary rank, and `NULL`/`''`/`$$$$`
   mean "no limit".
 - `ORDER BY ALL` expands to the select list; it is rejected when the list
-  aggregates, as Snowflake does. `ORDER BY ... COLLATE` is accepted and the
-  collation is ignored — ordering stays byte-wise.
+  aggregates, as Snowflake does. `COLLATE` is policed by the string layer: the
+  binary/case-sensitive specs the emulator already implements are accepted, and a
+  case-insensitive spec fails instead of silently ordering differently.
 - `MINUS` is treated as `EXCEPT`; `FETCH FIRST/NEXT` becomes `LIMIT`.
 - `$<col_position>` reads the n-th column of the `FROM` clause.
 - `SAMPLE`/`TABLESAMPLE` sample per row: a percentage is a hash predicate, and

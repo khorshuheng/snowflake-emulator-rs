@@ -15,6 +15,9 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use serde_json::{Value, json};
 
 use crate::error::EmulatorError;
+use chrono::Offset as _;
+
+use crate::engine::dt_format::{DateTimeSettings, Format};
 use crate::model::result::QueryResult;
 use crate::model::types::ResultColumn;
 
@@ -37,6 +40,7 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
     for (index, column) in result.columns.iter().enumerate() {
         let source = batch.column(index).clone();
         let shape = arrow_shape(column, source, result.tz_offsets.get(&index))?;
+        check_declared_shape(column, &shape)?;
         fields.push(
             Field::new(&column.name, shape.data_type().clone(), true).with_metadata(HashMap::from(
                 [
@@ -65,6 +69,53 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         writer.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
+}
+
+/// Reject a result column whose declared wire type disagrees with the array it
+/// ships.
+///
+/// The IPC field type comes from the array while `logicalType` comes from the
+/// column metadata, so a mismatch produces a payload that *looks* valid and
+/// lies about its type -- the Snowflake connector's arrow reader then faults
+/// while decoding it instead of reporting an error. A wrong `function_type`
+/// entry for a UDF is enough to reach this, so the check belongs here rather
+/// than in a reviewer's head.
+fn check_declared_shape(column: &ResultColumn, shape: &ArrayRef) -> Result<(), EmulatorError> {
+    use datafusion::arrow::datatypes::DataType;
+    let data_type = shape.data_type();
+    let matches = match column.wire_type.as_str() {
+        "text" | "variant" | "object" | "array" => matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ),
+        "fixed" => matches!(
+            data_type,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        ),
+        "real" => matches!(data_type, DataType::Float32 | DataType::Float64),
+        "boolean" => matches!(data_type, DataType::Boolean),
+        "binary" => matches!(data_type, DataType::Binary | DataType::LargeBinary),
+        // Date/time encoders own their own representation (`timestamp_to_arrow`
+        // legitimately emits `Timestamp`, `Int64` or a struct depending on the
+        // offset plumbing), so they are not re-checked here.
+        _ => true,
+    };
+    if matches {
+        return Ok(());
+    }
+    Err(EmulatorError::Sql(format!(
+        "result column '{}' declares wire type {} but carries an Arrow {} value",
+        column.name, column.wire_type, data_type
+    )))
 }
 
 fn arrow_shape(
@@ -291,32 +342,28 @@ fn time_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, Emu
         }
         return Ok(Arc::new(Int64Array::from(output)));
     }
+    // `values()` reads the raw buffer and ignores the null bitmap, which turns a
+    // NULL time into midnight. Every branch below has to respect it.
     if let Some(values) = array.as_any().downcast_ref::<Time64MicrosecondArray>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(value * 1_000))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index) * 1_000)));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     if let Some(values) = array.as_any().downcast_ref::<Time64NanosecondArray>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(*value))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index))));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(*value))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index))));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     Ok(cast(&array, &DataType::Int64)?)
 }
@@ -534,7 +581,59 @@ fn string_value(array: &ArrayRef, row: usize) -> String {
     format!("{array:?}")
 }
 
+/// The output formats a result renders with, parsed once per query.
+struct RenderFormats {
+    date: Format,
+    time: Format,
+    timestamp_ntz: Format,
+    timestamp_ltz: Format,
+    timestamp_tz: Format,
+}
+
+impl RenderFormats {
+    fn resolve(settings: Option<&DateTimeSettings>) -> Self {
+        let defaults = DateTimeSettings::default();
+        let settings = settings.unwrap_or(&defaults);
+        let parse = |text: &str, fallback: &str| {
+            Format::parse(text).unwrap_or_else(|_| {
+                Format::parse(fallback).expect("the built-in default formats parse")
+            })
+        };
+        Self {
+            date: parse(
+                &settings.date_output,
+                crate::engine::dt_format::DATE_OUTPUT_FORMAT,
+            ),
+            time: parse(
+                &settings.time_output,
+                crate::engine::dt_format::TIME_OUTPUT_FORMAT,
+            ),
+            timestamp_ntz: parse(
+                settings.timestamp_output("timestamp_ntz"),
+                crate::engine::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT,
+            ),
+            timestamp_ltz: parse(
+                settings.timestamp_output("timestamp_ltz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+            timestamp_tz: parse(
+                settings.timestamp_output("timestamp_tz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+        }
+    }
+
+    fn for_wire_type(&self, wire_type: &str) -> &Format {
+        match wire_type {
+            "timestamp_ltz" => &self.timestamp_ltz,
+            "timestamp_tz" => &self.timestamp_tz,
+            _ => &self.timestamp_ntz,
+        }
+    }
+}
+
 pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    let formats = RenderFormats::resolve(result.date_time.as_ref());
     let mut rows = Vec::with_capacity(result.num_rows());
     for batch in &result.batches {
         for row in 0..batch.num_rows() {
@@ -546,6 +645,7 @@ pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErr
                     column,
                     result.tz_offsets.get(&index),
                     result.timezone.as_deref(),
+                    &formats,
                 ));
             }
             rows.push(values);
@@ -560,6 +660,7 @@ fn sql_api_cell(
     column: &ResultColumn,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
+    formats: &RenderFormats,
 ) -> Value {
     if array.is_null(row) {
         return Value::Null;
@@ -587,15 +688,16 @@ fn sql_api_cell(
         }
         "real" => json!(real_text(array, row).parse::<f64>().unwrap_or(0.0)),
         "boolean" => json!(boolean_value(array, row)),
-        "date" => json!(date_iso(array, row)),
-        "time" => json!(time_iso(array, row, column.scale)),
+        "date" => json!(date_iso(array, row, &formats.date)),
+        "time" => json!(time_iso(array, row, &formats.time)),
         "timestamp_ntz" | "timestamp_tz" | "timestamp_ltz" => {
             json!(timestamp_iso(
                 array,
                 row,
                 &column.wire_type,
                 offset,
-                session_timezone
+                session_timezone,
+                formats.for_wire_type(&column.wire_type)
             ))
         }
         "binary" => json!(binary_hex(array, row)),
@@ -607,33 +709,24 @@ fn sql_api_cell(
     }
 }
 
-fn date_iso(array: &ArrayRef, row: usize) -> String {
+fn date_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     let days = date_days(array, row);
     let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
         .map(|value| value.date_naive())
         .unwrap_or_default();
-    date.format("%Y-%m-%d").to_string()
+    format.render(Some(date), None, None)
 }
 
-fn time_iso(array: &ArrayRef, row: usize, scale: u8) -> String {
+fn time_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     if string_opt(array, row).is_some() {
         return string_value(array, row);
     }
     let nanos = time_nanos(array, row).unwrap_or(0);
-    let seconds = nanos.div_euclid(1_000_000_000);
-    let fraction = nanos.rem_euclid(1_000_000_000);
-    let time = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        (seconds % 3600) / 60,
-        seconds % 60
-    );
-    if scale == 0 {
-        return time;
-    }
-    let digits = scale.min(9) as u32;
-    let fraction = fraction / 10_i64.pow(9 - digits);
-    format!("{time}.{:0width$}", fraction, width = digits as usize)
+    let seconds = u32::try_from(nanos.div_euclid(1_000_000_000)).unwrap_or(0);
+    let nanos_of_second = u32::try_from(nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+    let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos_of_second)
+        .unwrap_or_default();
+    format.render(None, Some(time), None)
 }
 
 fn timestamp_iso(
@@ -642,6 +735,7 @@ fn timestamp_iso(
     wire_type: &str,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
+    format: &Format,
 ) -> String {
     let micros = if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
         values.value(row)
@@ -659,32 +753,30 @@ fn timestamp_iso(
         (micros.rem_euclid(1_000_000) * 1_000) as u32,
     )
     .unwrap_or_default();
-    match wire_type {
+    // The wallclock each wire type shows, plus the offset its format may render.
+    let (local, display_offset) = match wire_type {
         "timestamp_tz" => {
             let minutes = offset
                 .and_then(|offset| offset_minutes(offset, row))
                 .unwrap_or(0);
-            let local = instant + chrono::Duration::minutes(minutes as i64);
-            format!(
-                "{} {}",
-                local.format("%Y-%m-%d %H:%M:%S%.3f"),
-                offset_string(minutes)
+            (
+                (instant + chrono::Duration::minutes(i64::from(minutes))).naive_utc(),
+                Some(minutes),
             )
         }
         "timestamp_ltz" => {
             let zone = session_timezone
                 .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
                 .unwrap_or(chrono_tz::UTC);
-            instant
-                .with_timezone(&zone)
-                .format("%Y-%m-%d %H:%M:%S%.3f")
-                .to_string()
+            let local = instant.with_timezone(&zone);
+            (
+                local.naive_local(),
+                Some(local.offset().fix().local_minus_utc() / 60),
+            )
         }
-        _ => instant
-            .naive_utc()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string(),
-    }
+        _ => (instant.naive_utc(), None),
+    };
+    format.render(Some(local.date()), Some(local.time()), display_offset)
 }
 
 fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
@@ -695,10 +787,4 @@ fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
         return (!values.is_null(row)).then(|| values.value(row) as i32);
     }
     None
-}
-
-fn offset_string(minutes: i32) -> String {
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let absolute = minutes.unsigned_abs();
-    format!("{sign}{:02}{:02}", absolute / 60, absolute % 60)
 }

@@ -61,6 +61,12 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
     if stripped.is_empty() {
         return Ok(None);
     }
+    // This runs before `sqlparser` on *every* statement, so a query is not
+    // tokenized at all: the tokenizer is not a SQL lexer, and a `'` inside a
+    // comment used to make it reject the statement outright.
+    if !starts_with_stage_command(stripped) {
+        return Ok(None);
+    }
     let tokens = tokenize(stripped)?;
     let Some(head) = tokens.first() else {
         return Ok(None);
@@ -138,42 +144,118 @@ pub(crate) fn strip_leading_comments(sql: &str) -> &str {
     }
 }
 
+/// Whether the statement's first word is a stage command.
+fn starts_with_stage_command(sql: &str) -> bool {
+    let head: String = sql
+        .chars()
+        .take_while(|character| !character.is_whitespace())
+        .collect();
+    matches!(
+        head.to_uppercase().as_str(),
+        "PUT" | "GET" | "DESC" | "DESCRIBE"
+    )
+}
+
+/// Split a stage command into whitespace-separated tokens, honouring the
+/// dialect's literal forms.
+///
+/// `PUT`/`GET` are recognised from the raw request text, before the engine's
+/// literal normalisation runs, so this scanner has to accept what Snowflake
+/// accepts: `''` doubling, backslash escapes (`\'`), and `$$…$$` dollar quoting.
+/// A naive quote toggle rejects a plain `SELECT 'a\'b'` as "unterminated".
 fn tokenize(sql: &str) -> Result<Vec<String>, EmulatorError> {
+    let characters: Vec<char> = sql.chars().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for character in sql.chars() {
-        match quote {
-            Some(active) => {
-                if character == active {
-                    quote = None;
-                } else if character == ';' && active == '\0' {
-                    tokens.push(current.clone());
-                } else {
-                    current.push(character);
+    let mut index = 0;
+
+    while index < characters.len() {
+        let character = characters[index];
+        match character {
+            '\'' | '"' => {
+                // The delimiters are removed and the content kept, which is what
+                // the option parser downstream expects (`PATTERN='a b'` becomes
+                // `PATTERN=a b`).
+                let quote = character;
+                index += 1;
+                loop {
+                    let Some(&inside) = characters.get(index) else {
+                        return Err(EmulatorError::Sql(
+                            "unterminated quoted string in stage command".to_string(),
+                        ));
+                    };
+                    if inside == '\\' {
+                        // `\'` and friends: the escaped character is the value.
+                        if let Some(&escaped) = characters.get(index + 1) {
+                            current.push(escaped);
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    if inside == quote {
+                        // `''` is an escaped quote, not the end of the literal.
+                        if characters.get(index + 1) == Some(&quote) {
+                            current.push(quote);
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    current.push(inside);
+                    index += 1;
                 }
             }
-            None => match character {
-                '\'' | '"' => quote = Some(character),
-                ';' => {
-                    if !current.is_empty() {
-                        tokens.push(std::mem::take(&mut current));
+            '$' => {
+                // `$$ … $$` (or `$tag$ … $tag$`): opaque until the same fence.
+                let mut fence = String::from("$");
+                let mut cursor = index + 1;
+                while let Some(&next) = characters.get(cursor) {
+                    if next == '$' {
+                        fence.push('$');
+                        cursor += 1;
+                        break;
                     }
-                    tokens.push(";".to_string());
-                }
-                c if c.is_whitespace() => {
-                    if !current.is_empty() {
-                        tokens.push(std::mem::take(&mut current));
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        fence.push(next);
+                        cursor += 1;
+                        continue;
                     }
+                    break;
                 }
-                c => current.push(c),
-            },
+                if !fence.ends_with('$') || fence == "$" {
+                    current.push(character);
+                    index += 1;
+                    continue;
+                }
+                let rest: String = characters[cursor..].iter().collect();
+                let Some(position) = rest.find(&fence) else {
+                    return Err(EmulatorError::Sql(
+                        "unterminated quoted string in stage command".to_string(),
+                    ));
+                };
+                let end = cursor + position + fence.len();
+                current.extend(characters[cursor..cursor + position].iter());
+                index = end;
+            }
+            ';' => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                tokens.push(";".to_string());
+                index += 1;
+            }
+            other if other.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                index += 1;
+            }
+            other => {
+                current.push(other);
+                index += 1;
+            }
         }
-    }
-    if quote.is_some() {
-        return Err(EmulatorError::Sql(
-            "unterminated quoted string in stage command".to_string(),
-        ));
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -913,6 +995,30 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("only statement")
+        );
+    }
+
+    #[test]
+    fn tokenizes_dialect_literals() {
+        // `PUT`/`GET` are detected from the raw SQL, before literal
+        // normalisation, so the scanner must accept Snowflake's escapes and
+        // dollar quoting instead of reporting "unterminated".
+        let escaped = tokenize("SELECT 'a\\'b'").expect("a backslash escape is balanced");
+        assert_eq!(escaped, vec!["SELECT".to_string(), "a'b".to_string()]);
+        let doubled = tokenize("SELECT 'a''b'").expect("doubling is balanced");
+        assert_eq!(doubled, vec!["SELECT".to_string(), "a'b".to_string()]);
+        let dollar = tokenize("SELECT $$a'b$$").expect("dollar quoting is opaque");
+        assert_eq!(dollar, vec!["SELECT".to_string(), "a'b".to_string()]);
+        // A quoted option value keeps its space but loses its delimiters.
+        let option = tokenize("PUT file:///t/a.csv @s PATTERN='a b'").unwrap();
+        assert_eq!(
+            option,
+            vec![
+                "PUT".to_string(),
+                "file:///t/a.csv".to_string(),
+                "@s".to_string(),
+                "PATTERN=a b".to_string(),
+            ]
         );
     }
 
