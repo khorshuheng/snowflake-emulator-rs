@@ -319,6 +319,9 @@ DataFusion/arrow source, and a live emulator probe.
 
 ### 4.1 Arithmetic and scale
 
+*The "emulator" column below is the pre-phase-2 baseline; §13 records what
+changed when the `sf_num_*` operators landed.*
+
 The operator table in R2 is the single most consequential rule in this document,
 because it decides the **type** of every numeric expression, and the type is on
 the wire. DataFusion uses SQL-standard wide rules, which differ in both
@@ -1053,7 +1056,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phase 0 + the AST half of phase 1
+### What landed: phases 0–2
 
 | File | Change |
 |---|---|
@@ -1061,7 +1064,10 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER`/`DECIMAL` and the `(p)` form become scale 0, i.e. `(38,0)`/`(p,0)` — Snowflake's default, *not* DataFusion's `(38,10)`, so all four spellings agree); precision/scale validated with the same `parse_number_type` rule as DDL, so `NUMBER(39,0)` is an error instead of a `Decimal256` that the wire reports as text; exponent literals → positional, including numeric *string* literals in a numeric cast (`'1e3'::NUMBER(10,2)`); literals outside `NUMBER(38,37)` → `100046 (22003)`. 11 unit tests. |
 | `engine/mod.rs` | declares both modules and applies the pass once to every parsed statement, so `SELECT`, `INSERT`, `UPDATE`, CTAS and `DESCRIBE` all see it. |
 | `engine/json_rewrite.rs` | new `numeric_type_parts` helper so variant casts still route to `sf_cast_decimal` after `num_rewrite` has normalised the type — the two rewrites now commute. |
-| `error.rs` | `NumberOutOfRange` → code `100046`, SQL state `22003`. |
+| `engine/num_udf.rs` (new) | `sf_num_{add,sub,mul,div,mod}`, the five Snowflake arithmetic operators as UDFs. Each reports Snowflake's `(precision, scale)` from the operand types at plan time (`return_type`, so `cursor.description` is right) and computes at that scale in `i256`: exact division with half-away-from-zero rounding, division/`%` by zero → `100051 (22012)`, range-checked against the computed precision → `100046 (22003)`. `FLOAT` on either side short-circuits to `FLOAT`, and integer operands are `NUMBER(38,0)`.
+| `engine/num_rewrite.rs` | `* / %` always become `sf_num_*`; `+`/`-` only when both operands are *statically* numeric, because `DATE ± INTEGER` and `DATE ± INTERVAL` are valid and a context-free rewrite cannot see column types. Integer-literal operands are wrapped in `CAST(… AS DECIMAL(p,0))` so the literal's digit count feeds the result type (`1 + 1` is `NUMBER(2,0)`).
+| `engine/session.rs` | registers the `sf_num_*` UDFs.
+| `error.rs` | `NumberOutOfRange` → `100046 (22003)`, `DivisionByZero` → `100051 (22012)`; `From<DataFusionError>` now unwraps emulator errors carried out of a UDF via `DataFusionError::External`, and `From<EmulatorError> for DataFusionError` wraps them. |
 
 Verified behaviour [probe, `target/debug/snowflake-emulator`]:
 
@@ -1085,14 +1091,38 @@ Verified behaviour [probe, `target/debug/snowflake-emulator`]:
   `INSERT`, `UPDATE`, CTAS, `TRY_CAST`, `WHERE`, and the `.5e1`/`5.e1`/`0e0`/
   `-1e3` literal forms; `tests/connector` is 121 passed / 1 pre-existing
   environment failure (the connector removed `PARAMETER_TIMEZONE`).
-- `cargo test --lib`: 55 passed. `cargo clippy --all-targets`: clean.
+- `cargo test --lib`: 62 passed. `cargo clippy --all-targets`: clean.
+
+Phase 1b/2 operators [probe]:
+
+| expression | result | `NUMBER(p,s)` |
+|---|---|---|
+| `1/2` | `0.500000` | `(7,6)` |
+| `7/2*2` | `7.000000` | `(8,6)` |
+| `1+1` | `2` | `(2,0)` |
+| `1.5+2.25` | `3.75` | `(4,2)` |
+| `10.1/2.1` | `4.8095238` | `(10,7)` |
+| `10.001/0.001` | `10001.000000000` | `(14,9)` |
+| `0.1*0.0000000000001` | `0E-13` | `(13,13)` |
+| `12.5 % 0.5` | `0.0` | `(3,1)` |
+| `-3 % 2` | `-1` | `(1,0)` |
+| `1/0`, `5 % 0`, `1.0/0.0` | error `100051 (22012)` | — |
+| `1.0::FLOAT/2` | `0.5` | FLOAT |
+| `SUM(x)/COUNT(*)` over `(1),(2)` | `1.500000` | `(38,6)` |
+| `DATE + 1`, `DATE - DATE`, `DATE - INTERVAL` | unchanged | — |
 
 ### Remaining deviations
 
-- Integer literals are still `Int64`, so `SELECT 1` reports `NUMBER(38,0)`
-  (Snowflake: `NUMBER(1,0)`) and arithmetic operands use precision 38 (D4).
-- `/`, `*`, `%` still use DataFusion's decimal scale rules; no `sf_num_*` UDFs
-  yet (phase 2).
+- Outside an arithmetic operand, an integer literal is still `Int64`, so
+  `SELECT 1` reports `NUMBER(38,0)` (Snowflake: `NUMBER(1,0)`). D4's global
+  literal typing is not landed; only operator operands get the digit-count cast.
+- `+`/`-` are only rewritten when both operands are statically numeric, so
+  `column + 1` and `column + column` keep DataFusion's precision (values are
+  correct). A typed planner hook would be needed to do better without breaking
+  `DATE ± INTEGER`.
+- An integer operand that reaches a `sf_num_*` call without the cast (for example
+  a `COUNT(*)`) is typed `NUMBER(38,0)`, which matches Snowflake for aggregates
+  but not for a bare unary literal such as `-1 / 2`'s dividend.
 - `CEIL`/`FLOOR`/`TRUNC` result types, `ROUND`'s third argument, and `MOD`,
   `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, `LOG`/`LN` domains are
   not implemented (phases 3–4).
@@ -1106,8 +1136,8 @@ Verified behaviour [probe, `target/debug/snowflake-emulator`]:
 
 ### Next
 
-Phase 1b (integer-literal typing with the exemption list), then phase 2
-(`sf_num_{add,sub,mul,div,mod}` plus the division-by-zero error identity).
+Phase 3 (the missing functions and the `LOG`/`LN` domains), then phase 4
+(scale-aware `CEIL`/`FLOOR`/`ROUND`/`TRUNC`).
 
 ---
 

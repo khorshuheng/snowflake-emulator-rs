@@ -15,12 +15,14 @@ pub enum EmulatorError {
     Unsupported(String),
     #[error("Number out of representable range: {0}")]
     NumberOutOfRange(String),
+    #[error("Division by zero")]
+    DivisionByZero,
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,
     #[error(transparent)]
-    DataFusion(#[from] DataFusionError),
+    DataFusion(DataFusionError),
     #[error(transparent)]
     Arrow(#[from] ArrowError),
     #[error(transparent)]
@@ -42,6 +44,7 @@ impl EmulatorError {
             Self::TableExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::NumberOutOfRange(_) => "22003",
+            Self::DivisionByZero => "22012",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
@@ -55,10 +58,34 @@ impl EmulatorError {
             Self::TableExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::NumberOutOfRange(_) => "100046",
+            Self::DivisionByZero => "100051",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             _ => "100132",
         }
+    }
+}
+
+impl From<DataFusionError> for EmulatorError {
+    /// Keep emulator errors raised inside a UDF: `DataFusionError::External`
+    /// carries them out of the execution engine, so unwrap it instead of
+    /// flattening it into a generic `100132` data error.
+    fn from(error: DataFusionError) -> Self {
+        match error {
+            DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {
+                Ok(inner) => *inner,
+                Err(other) => Self::DataFusion(DataFusionError::External(other)),
+            },
+            other => Self::DataFusion(other),
+        }
+    }
+}
+
+impl From<EmulatorError> for DataFusionError {
+    /// Carry an emulator error out of a UDF; `From<DataFusionError>` unwraps it
+    /// again so the wire keeps Snowflake's error code.
+    fn from(error: EmulatorError) -> Self {
+        DataFusionError::External(Box::new(error))
     }
 }
 

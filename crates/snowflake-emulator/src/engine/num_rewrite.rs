@@ -20,10 +20,12 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    DataType, ExactNumberInfo, Expr, Statement, Value, VisitMut, VisitorMut,
+    BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Statement, UnaryOperator, Value,
+    VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
+use crate::engine::num_udf::{self, NumFunction};
 use crate::error::EmulatorError;
 
 /// Apply every context-free numeric rewrite to `statement`.
@@ -71,6 +73,22 @@ impl VisitorMut for NumVisitor {
                     }
                 }
             }
+            Expr::BinaryOp { left, op, right } => {
+                let function = match op {
+                    BinaryOperator::Plus => NumFunction::Add,
+                    BinaryOperator::Minus => NumFunction::Sub,
+                    BinaryOperator::Multiply => NumFunction::Mul,
+                    BinaryOperator::Divide => NumFunction::Div,
+                    BinaryOperator::Modulo => NumFunction::Mod,
+                    _ => return ControlFlow::Continue(()),
+                };
+                if !rewrite_operator(op, left, right) {
+                    return ControlFlow::Continue(());
+                }
+                let left = arithmetic_operand((**left).clone());
+                let right = arithmetic_operand((**right).clone());
+                *expr = num_udf::binary_expr(function, left, right);
+            }
             Expr::Value(value) => {
                 let Value::Number(text, _) = &mut value.value else {
                     return ControlFlow::Continue(());
@@ -100,6 +118,79 @@ fn is_numeric_type(data_type: &DataType) -> bool {
         data_type,
         DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)
     )
+}
+
+/// Whether an operator may be replaced by its `sf_num_*` UDF.
+///
+/// `+`/`-` are also `DATE ± INTEGER` and `DATE ± INTERVAL` in this emulator, and
+/// operand types are not available in a context-free rewrite, so those two are
+/// only rewritten when both sides are *statically* numeric. `*`, `/` and `%` have
+/// no temporal form; interval operands are still left alone.
+fn rewrite_operator(op: &BinaryOperator, left: &Expr, right: &Expr) -> bool {
+    match op {
+        BinaryOperator::Plus | BinaryOperator::Minus => {
+            is_statically_numeric(left) && is_statically_numeric(right)
+        }
+        _ => !matches!(left, Expr::Interval(_)) && !matches!(right, Expr::Interval(_)),
+    }
+}
+
+/// A numeric literal, a numeric cast, a negation of one, or an expression this
+/// rewriter already produced.
+fn is_statically_numeric(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => matches!(value.value, Value::Number(..)),
+        Expr::Cast { data_type, .. } => is_numeric_type(data_type),
+        Expr::Nested(inner) => is_statically_numeric(inner),
+        Expr::UnaryOp { op, expr } => {
+            matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) && is_statically_numeric(expr)
+        }
+        Expr::Function(function) => {
+            NumFunction::from_name(&function.name.to_string()).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Snowflake types an integer literal by its digit count (`1` is
+/// `NUMBER(1,0)`), which is what feeds the operator's result type. Wrap it so
+/// the UDF sees that precision instead of `Int64`'s 38.
+fn arithmetic_operand(expr: Expr) -> Expr {
+    match expr {
+        Expr::UnaryOp { op, expr } if matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) => {
+            Expr::UnaryOp {
+                op,
+                expr: Box::new(arithmetic_operand(*expr)),
+            }
+        }
+        other => wrap_integer_literal(other),
+    }
+}
+
+fn wrap_integer_literal(expr: Expr) -> Expr {
+    let Expr::Value(value) = &expr else {
+        return expr;
+    };
+    let Value::Number(text, _) = &value.value else {
+        return expr;
+    };
+    let Some((precision, scale)) = num_semantics::literal_precision_scale(text) else {
+        return expr;
+    };
+    if scale != 0 {
+        // Decimal literals already plan as `Decimal128(p,s)`.
+        return expr;
+    }
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(expr),
+        data_type: DataType::Numeric(ExactNumberInfo::PrecisionAndScale(
+            u64::from(precision),
+            0,
+        )),
+        format: None,
+        array: false,
+    }
 }
 
 /// `NUMBER` / `DECIMAL` / `NUMERIC` / `DEC` are parsed as custom types; the SQL
@@ -343,7 +434,54 @@ mod tests {
     fn casts_inside_expressions_and_predicates_are_rewritten() {
         assert_eq!(
             rewrite("SELECT 1 + 2::NUMBER(5,2) FROM t WHERE t.a > 0::NUMBER(38,0)"),
-            "SELECT 1 + 2::NUMERIC(5,2) FROM t WHERE t.a > 0::NUMERIC(38,0)"
+            "SELECT sf_num_add(CAST(1 AS NUMERIC(1,0)), 2::NUMERIC(5,2)) FROM t WHERE t.a > 0::NUMERIC(38,0)"
         );
+    }
+
+    #[test]
+    fn arithmetic_operators_become_numeric_udfs() {
+        assert_eq!(
+            rewrite("SELECT 1/2"),
+            "SELECT sf_num_div(CAST(1 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
+        );
+        assert_eq!(
+            rewrite("SELECT a * 2 FROM t"),
+            "SELECT sf_num_mul(a, CAST(2 AS NUMERIC(1,0))) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a % 2 FROM t"),
+            "SELECT sf_num_mod(a, CAST(2 AS NUMERIC(1,0))) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT 1 + 2"),
+            "SELECT sf_num_add(CAST(1 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
+        );
+        // A negation keeps its sign and still types the literal by its digits.
+        assert_eq!(
+            rewrite("SELECT -1 / 2"),
+            "SELECT sf_num_div(-CAST(1 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
+        );
+        // Nested arithmetic: the inner call is numeric, so the outer one is too.
+        assert_eq!(
+            rewrite("SELECT 1 + 2 * 3"),
+            "SELECT sf_num_add(CAST(1 AS NUMERIC(1,0)), sf_num_mul(CAST(2 AS NUMERIC(1,0)), CAST(3 AS NUMERIC(1,0))))"
+        );
+    }
+
+    #[test]
+    fn temporal_arithmetic_is_left_alone() {
+        // `DATE + INTEGER` and `DATE - INTERVAL` work today; a context-free
+        // rewrite cannot see the column types, so `+`/`-` are only rewritten
+        // when both operands are statically numeric.
+        for sql in [
+            "SELECT CAST('2024-01-15' AS DATE) + 1",
+            "SELECT d + 1 FROM t",
+            "SELECT d - INTERVAL '1 day' FROM t",
+            "SELECT INTERVAL '1 day' * 2",
+            "SELECT 'a' + 'b'",
+        ] {
+            let rewritten = rewrite(sql);
+            assert!(!rewritten.contains("sf_num_"), "{sql} -> {rewritten}");
+        }
     }
 }
