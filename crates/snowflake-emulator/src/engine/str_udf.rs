@@ -63,6 +63,8 @@ pub enum StrFunction {
     ToChar,
     ToBinary,
     TryToBinary,
+    /// Internal: raises for a collation specification this emulator cannot honour.
+    CollateUnsupported,
 }
 
 impl StrFunction {
@@ -96,6 +98,7 @@ impl StrFunction {
             Self::ToChar => "sf_str_to_char",
             Self::ToBinary => "sf_str_to_binary",
             Self::TryToBinary => "sf_str_try_to_binary",
+            Self::CollateUnsupported => "sf_str_collate_unsupported",
         }
     }
 
@@ -129,6 +132,7 @@ impl StrFunction {
             "sf_str_to_char" => Self::ToChar,
             "sf_str_to_binary" => Self::ToBinary,
             "sf_str_try_to_binary" => Self::TryToBinary,
+            "sf_str_collate_unsupported" => Self::CollateUnsupported,
             _ => return None,
         })
     }
@@ -168,6 +172,7 @@ impl StrFunction {
             // value[, format]
             Self::ToBinary => (1, Some(2)),
             Self::TryToBinary => (1, Some(2)),
+            Self::CollateUnsupported => (2, Some(2)),
         }
     }
 }
@@ -827,6 +832,16 @@ impl ScalarUDFImpl for StrUdf {
                     output.iter().map(|value| value.as_deref()).collect();
                 Ok(ColumnarValue::Array(Arc::new(
                     datafusion::arrow::array::BinaryArray::from(borrowed),
+                )))
+            }
+            StrFunction::CollateUnsupported => {
+                // `COLLATE` is honoured for the binary/case-sensitive defaults;
+                // anything else would change comparison results, so it fails
+                // loudly instead of silently comparing byte-wise.
+                let spec = text_column(&arrays[1])?;
+                let spec = spec.value(0).unwrap_or("").to_string();
+                Err(DataFusionError::Execution(format!(
+                    "Collation specification '{spec}' is not supported by this emulator"
                 )))
             }
             StrFunction::CheckLength => {
@@ -1501,6 +1516,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::ToChar,
         StrFunction::ToBinary,
         StrFunction::TryToBinary,
+        StrFunction::CollateUnsupported,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))

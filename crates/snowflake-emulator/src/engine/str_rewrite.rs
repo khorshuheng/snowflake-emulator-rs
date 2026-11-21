@@ -17,8 +17,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, Ident, Query, SelectItem, SetExpr,
-    Statement, Value, ValueWithSpan, VisitMut, VisitorMut,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+    Query, SelectItem, SetExpr, Statement, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
 use super::str_udf::{StrFunction, function_expr};
@@ -120,6 +120,10 @@ fn apply_projection_names(body: &mut SetExpr, originals: &[Option<String>], curs
 
 fn rewrite_expr(expr: &Expr) -> Option<Expr> {
     match expr {
+        // `expr COLLATE 'spec'`: collation is accepted only where the emulator
+        // can honour it (the case-sensitive defaults), and rejected otherwise
+        // rather than silently returning case-sensitive results.
+        Expr::Collate { expr, collation } => collate_expr(expr, collation),
         // `x || y` concatenates in Snowflake and returns NULL if either side is
         // NULL; DataFusion's own concat operator agrees, but routing it through
         // `sf_str_concat` also covers the 3+ operand chains sqlparser leaves as
@@ -194,6 +198,20 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
             StrFunction::Position.name(),
             vec![(**expr).clone(), (**r#in).clone()],
         )),
+        // `LISTAGG(expr[, delim]) [WITHIN GROUP (ORDER BY …)]`.
+        //
+        // Mapped onto DataFusion's `string_agg`, with two Snowflake differences
+        // handled here: the delimiter defaults to the empty string, and a group
+        // whose values are *all* NULL yields `''` (an empty group still yields
+        // NULL, which `COUNT(*)` distinguishes).
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("LISTAGG") => {
+            listagg_expr(function)
+        }
+        // `COLLATION(expr)` reports the collation attached to a value. This
+        // emulator only carries the binary default, so the answer is NULL.
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("COLLATION") => {
+            Some(Expr::Value(Value::Null.into()))
+        }
         // `EQUAL_NULL(a, b)` is NULL-safe equality.
         Expr::Function(function)
             if function.name.to_string().eq_ignore_ascii_case("EQUAL_NULL") =>
@@ -315,10 +333,34 @@ fn codec_function(
         "UUID_STRING" => CodecFunction::UuidString,
         "RANDSTR" => CodecFunction::RandStr,
         "HASH" => CodecFunction::Hash,
+        // `HASH_AGG` is an aggregate, rewritten to the registered UDAF.
+        "HASH_AGG" => return aggregate_call(function, name, "sf_codec_hash_agg"),
         _ => return misc_function(function, name),
     };
     let args = plain_args(function)?;
     Some(function_expr(target.name(), args))
+}
+
+/// Rename an aggregate call while keeping its argument list, `DISTINCT`, filter
+/// and `ORDER BY` clauses.
+fn aggregate_call(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    _name: &str,
+    target: &str,
+) -> Option<Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    Some(Expr::Function(datafusion::sql::sqlparser::ast::Function {
+        name: ObjectName::from(vec![Ident::new(target)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(list.clone()),
+        filter: function.filter.clone(),
+        null_treatment: function.null_treatment,
+        over: None,
+        within_group: Vec::new(),
+    }))
 }
 
 /// Similarity, phonetic and URL/IP parsers live in [`super::str_misc`].
@@ -454,6 +496,105 @@ fn like_all_patterns(pattern: &Expr) -> Option<Vec<Expr>> {
                 })
                 .collect::<Option<Vec<_>>>()
         })
+}
+
+/// `COLLATE`: `en-cs`/`utf8` are the binary comparisons this emulator already
+/// performs, so they are no-ops; every other spec would change comparison
+/// results and is rejected instead of being ignored.
+fn collate_expr(expr: &Expr, collation: &ObjectName) -> Option<Expr> {
+    let spec = collation
+        .to_string()
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    match spec.as_str() {
+        "en-cs" | "utf8" | "binary" | "" => Some(expr.clone()),
+        // Raised at evaluation time with a clear message instead of leaving a
+        // `Collate` node for the planner to reject.
+        _ => Some(function_expr(
+            StrFunction::CollateUnsupported.name(),
+            vec![
+                expr.clone(),
+                Expr::Value(Value::SingleQuotedString(spec).into()),
+            ],
+        )),
+    }
+}
+
+/// `LISTAGG` as `string_agg`, keeping Snowflake's delimiter default and its
+/// all-NULL rule.
+fn listagg_expr(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Expr> {
+    use datafusion::sql::sqlparser::ast::{
+        FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if !list.clauses.is_empty() {
+        return None;
+    }
+    let mut args = plain_args(function)?;
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    // Default delimiter is '' (not string_agg's required argument).
+    if args.len() == 1 {
+        args.push(Expr::Value(Value::SingleQuotedString(String::new()).into()));
+    }
+    let value = args[0].clone();
+    let mut clauses = Vec::new();
+    if !function.within_group.is_empty() {
+        clauses.push(FunctionArgumentClause::OrderBy(
+            function.within_group.clone(),
+        ));
+    }
+    let aggregate = Expr::Function(datafusion::sql::sqlparser::ast::Function {
+        name: ObjectName::from(vec![Ident::new("string_agg")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: list.duplicate_treatment,
+            args: args
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+            clauses,
+        }),
+        filter: function.filter.clone(),
+        null_treatment: function.null_treatment,
+        over: None,
+        within_group: Vec::new(),
+    });
+    let grouping_marker = function_expr("count", vec![Expr::Value(Value::Null.into())]);
+    let rows = function_expr("count", vec![Expr::Value(Value::Null.into())]);
+    let coalesced = function_expr(
+        "coalesce",
+        vec![
+            aggregate,
+            Expr::Value(Value::SingleQuotedString(String::new()).into()),
+        ],
+    );
+    // `COUNT(NULL)` is always 0; use `COUNT(*)`-style `COUNT(1)` for the row test.
+    let _ = grouping_marker;
+    let row_count = function_expr(
+        "count",
+        vec![Expr::Value(Value::Number("1".to_string(), false).into())],
+    );
+    let _ = rows;
+    let _ = value;
+    Some(case_expr(
+        None,
+        vec![(greater_than_zero(&row_count), coalesced)],
+        Some(Expr::Value(Value::Null.into())),
+    ))
+}
+
+/// `expr > 0` for a numeric expression.
+fn greater_than_zero(expr: &Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(expr.clone()),
+        op: BinaryOperator::Gt,
+        right: Box::new(Expr::Value(Value::Number("0".to_string(), false).into())),
+    }
 }
 
 /// Build a `CASE` expression; `operand` makes it a simple (`CASE x WHEN …`) form.
@@ -786,6 +927,66 @@ mod tests {
             rewrite("SELECT TO_BINARY(a, 'BASE64'), TRY_TO_BINARY(a) FROM t"),
             "SELECT sf_str_to_binary(a, 'BASE64') AS \"TO_BINARY(a, 'BASE64')\", \
              sf_str_try_to_binary(a) AS \"TRY_TO_BINARY(a)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn listagg_defaults_its_delimiter_and_preserves_the_all_null_rule() {
+        // No delimiter: Snowflake concatenates with ''.
+        let sql = rewrite("SELECT LISTAGG(v) FROM t");
+        assert!(sql.contains("string_agg(v, '')"), "{sql}");
+        // An empty group is NULL, an all-NULL group is ''.
+        assert!(
+            sql.to_ascii_lowercase()
+                .starts_with("select case when count(1) > 0"),
+            "{sql}"
+        );
+        assert!(sql.contains("ELSE NULL END"), "{sql}");
+        assert_eq!(
+            rewrite("SELECT LISTAGG(v, '-') FROM t"),
+            "SELECT CASE WHEN count(1) > 0 THEN coalesce(string_agg(v, '-'), '') ELSE NULL END \
+             AS \"LISTAGG(v, '-')\" FROM t"
+        );
+    }
+
+    #[test]
+    fn listagg_within_group_becomes_the_aggregate_order_by() {
+        assert_eq!(
+            rewrite("SELECT LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC) FROM t"),
+            "SELECT CASE WHEN count(1) > 0 THEN \
+             coalesce(string_agg(v, '-' ORDER BY v DESC), '') ELSE NULL END \
+             AS \"LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn hash_agg_is_renamed_to_its_udaf() {
+        assert_eq!(
+            rewrite("SELECT HASH_AGG(v) FROM t"),
+            "SELECT sf_codec_hash_agg(v) AS \"HASH_AGG(v)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn collation_is_a_no_op_only_for_binary_specs() {
+        // The binary defaults are what this emulator already does.
+        assert_eq!(
+            rewrite("SELECT a COLLATE 'utf8' FROM t"),
+            "SELECT a AS \"a COLLATE 'utf8'\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a COLLATE 'en-cs' FROM t"),
+            "SELECT a AS \"a COLLATE 'en-cs'\" FROM t"
+        );
+        // Anything else fails at evaluation with a clear message.
+        assert_eq!(
+            rewrite("SELECT a COLLATE 'en-ci' FROM t"),
+            "SELECT sf_str_collate_unsupported(a, 'en-ci') AS \"a COLLATE 'en-ci'\" FROM t"
+        );
+        // COLLATION reports nothing because only the binary default is carried.
+        assert_eq!(
+            rewrite("SELECT COLLATION(a) FROM t"),
+            "SELECT NULL AS \"COLLATION(a)\" FROM t"
         );
     }
 }

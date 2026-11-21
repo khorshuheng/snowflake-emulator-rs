@@ -847,6 +847,21 @@ was implemented.
 explicit length below the 16 MB default — `VARCHAR` without a length is not
 scanned on every write.
 
+### What landed — phase 5b (aggregates and collation)
+
+| File | Change |
+|---|---|
+| `engine/str_rewrite.rs` | `LISTAGG` → `string_agg` with Snowflake's default delimiter and its all-NULL rule; `HASH_AGG` → the registered UDAF; `COLLATE` accepted for the binary/case-sensitive specs and rejected otherwise; `COLLATION(expr)` → NULL. |
+| `engine/str_codec.rs` | `HASH_AGG` implemented as an `AggregateUDFImpl` + `Accumulator` (the first UDAF in the emulator): order-insensitive, NULL-participating, `0` for an empty group. |
+| `engine/str_udf.rs` | `sf_str_collate_unsupported`, which raises at evaluation time with a clear message instead of leaving an AST node the planner rejects. |
+
+`LISTAGG` is rewritten to `CASE WHEN COUNT(1) > 0 THEN COALESCE(string_agg(…), '')
+ELSE NULL END` so the two Snowflake rules that differ from `string_agg` both
+hold: an **all-NULL group returns `''`**, while a **group with no rows returns
+NULL**. `COLLATE` is honoured only where the emulator already matches Snowflake
+(`utf8`, `en-cs`, `binary`); a spec that would change comparison results
+(`en-ci`, any UTF-8 collation) raises instead of silently comparing byte-wise.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -897,8 +912,13 @@ scanned on every write.
     format string (`'999,990.00'`) is rejected with a clear error rather than
     silently ignored. `TO_CHAR` of a `VARIANT` is handled by `json_rewrite`
     (`sf_json_text`), not here.
-22. `LISTAGG`/`HASH_AGG` and collation (`COLLATE`/`COLLATION`) are not
-    implemented yet; they are the remaining items of the researched surface.
+22. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; the
+    `ON OVERFLOW` clause is not modelled.
+23. `HASH_AGG` is self-consistent (see deviation 17) and reports `0` for an empty
+    group.
+24. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+    accent-insensitive collations raise rather than silently comparing bytes, so
+    a query that needs them must fail rather than return wrong results.
 
 ---
 

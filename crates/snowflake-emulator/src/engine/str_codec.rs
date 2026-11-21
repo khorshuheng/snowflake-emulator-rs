@@ -861,6 +861,123 @@ fn hash_tag(value: Option<&str>) -> Vec<u8> {
     }
 }
 
+/// `HASH_AGG`: the group's hash, order-insensitive and never NULL.
+///
+/// Implemented as a DataFusion aggregate UDF rather than a rewrite because the
+/// state has to accumulate across rows. An empty group yields `0`, which is what
+/// `functions/hash_agg` documents; NULL values participate through their type
+/// tag instead of being skipped.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct HashAgg {
+    signature: Arc<datafusion::logical_expr::Signature>,
+}
+
+impl HashAgg {
+    pub fn new() -> Self {
+        Self {
+            signature: Arc::new(datafusion::logical_expr::Signature::variadic_any(
+                Volatility::Immutable,
+            )),
+        }
+    }
+}
+
+impl Default for HashAgg {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl datafusion::logical_expr::AggregateUDFImpl for HashAgg {
+    fn name(&self) -> &str {
+        "sf_codec_hash_agg"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn accumulator(
+        &self,
+        _args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        Ok(Box::new(HashAccumulator {
+            sum: 0,
+            saw_row: false,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct HashAccumulator {
+    sum: u64,
+    saw_row: bool,
+}
+
+impl datafusion::logical_expr::Accumulator for HashAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let rows = values[0].len();
+        let column = text_column(&values[0])?;
+        for row in 0..rows {
+            self.sum = self
+                .sum
+                .wrapping_add(fnv1a(FNV_OFFSET, &hash_tag(column.value(row))));
+            self.saw_row = true;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
+        let value = if self.saw_row { avalanche(self.sum) } else { 0 };
+        Ok(datafusion::common::ScalarValue::Int64(Some(value as i64)))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+
+    fn state(&mut self) -> Result<Vec<datafusion::common::ScalarValue>> {
+        Ok(vec![
+            datafusion::common::ScalarValue::Int64(Some(self.sum as i64)),
+            datafusion::common::ScalarValue::Boolean(Some(self.saw_row)),
+        ])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        if states.len() < 2 {
+            return Ok(());
+        }
+        let state_rows = states[0].len();
+        let sums = int_column(&states[0])?;
+        let seen = states[1]
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+            .ok_or_else(|| DataFusionError::Execution("hash_agg state is malformed".into()))?;
+        for row in 0..state_rows {
+            if let Some(sum) = sums.value(row) {
+                self.sum = self.sum.wrapping_add(sum as u64);
+            }
+            if seen.value(row) {
+                self.saw_row = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn udafs() -> Vec<datafusion::logical_expr::AggregateUDF> {
+    vec![datafusion::logical_expr::AggregateUDF::new_from_impl(
+        HashAgg::new(),
+    )]
+}
+
 pub fn udfs() -> Vec<ScalarUDF> {
     [
         CodecFunction::Base64Encode,

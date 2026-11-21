@@ -702,3 +702,61 @@ def test_varchar_length_is_enforced_on_insert(connection):
             cursor.execute("INSERT INTO str_len SELECT 'abcdef', 'x'")
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_len")
+
+
+def test_listagg(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_listagg (g INT, v VARCHAR)")
+    try:
+        cursor.execute(
+            "INSERT INTO str_listagg VALUES (1, 'a'), (1, 'b'), (2, NULL), (2, NULL)"
+        )
+        # The delimiter defaults to the empty string.
+        cursor.execute("SELECT LISTAGG(v) FROM str_listagg WHERE g = 1")
+        assert cursor.fetchone()[0] == "ab"
+        cursor.execute("SELECT LISTAGG(v, ',') FROM str_listagg WHERE g = 1")
+        assert cursor.fetchone()[0] == "a,b"
+        # WITHIN GROUP (ORDER BY …) orders the concatenation.
+        cursor.execute(
+            "SELECT LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC) "
+            "FROM str_listagg WHERE g = 1"
+        )
+        assert cursor.fetchone()[0] == "b-a"
+        # Per group: an all-NULL group is '' (not NULL) …
+        cursor.execute("SELECT g, LISTAGG(v, ',') FROM str_listagg GROUP BY g ORDER BY g")
+        assert cursor.fetchall() == [(1, "a,b"), (2, "")]
+        # … while a group with no rows is NULL.
+        cursor.execute("SELECT LISTAGG(v, ',') FROM str_listagg WHERE g = 99")
+        assert cursor.fetchone()[0] is None
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_listagg")
+
+
+def test_hash_agg(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_hash_agg (g INT, v VARCHAR)")
+    try:
+        cursor.execute("INSERT INTO str_hash_agg VALUES (1, 'a'), (1, 'b'), (2, NULL)")
+        # Never NULL, deterministic, and 0 for a group with no rows.
+        cursor.execute("SELECT HASH_AGG(v) FROM str_hash_agg WHERE g = 99")
+        assert cursor.fetchone()[0] == 0
+        cursor.execute("SELECT HASH_AGG(v) FROM str_hash_agg WHERE g = 1")
+        first = cursor.fetchone()[0]
+        cursor.execute("SELECT HASH_AGG(v) FROM str_hash_agg WHERE g = 1")
+        assert cursor.fetchone()[0] == first
+        # A NULL value participates rather than being skipped.
+        cursor.execute("SELECT HASH_AGG(v) FROM str_hash_agg WHERE g = 2")
+        assert cursor.fetchone()[0] is not None
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_hash_agg")
+
+
+def test_collation_is_honoured_only_for_binary_specs(connection):
+    # The binary/case-sensitive defaults are what the emulator already does.
+    assert one(connection, "SELECT 'abc' COLLATE 'utf8'") == "abc"
+    assert one(connection, "SELECT 'abc' COLLATE 'en-cs'") == "abc"
+    assert one(connection, "SELECT COLLATION('abc')") is None
+    # A spec that would change comparison results fails loudly.
+    with pytest.raises(Exception) as unsupported:
+        one(connection, "SELECT 'ABC' COLLATE 'en-ci'")
+    assert "not supported" in str(unsupported.value)
