@@ -1,0 +1,1290 @@
+//! Snowflake encoders, digests, compression and generators.
+//!
+//! These are the self-contained string functions: no row-source rewrites, no
+//! cross-cutting semantics, just a per-value transformation. They are kept in
+//! their own module so `str_udf` stays about manipulation.
+//!
+//! Framing rules worth remembering (all from the doc pages named per function):
+//! `MD5`/`SHA1`/`SHA2` return **hex VARCHAR**, their `_BINARY` siblings return
+//! raw `BINARY`, and `MD5_NUMBER_*` reinterprets digest bytes as an unsigned
+//! 64-bit integer.
+
+use std::sync::{Arc, LazyLock};
+
+use base64::Engine as _;
+use datafusion::arrow::array::{Array, ArrayRef, BinaryArray, Int64Array, StringArray};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::Result;
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
+
+use crate::model::types::SnowflakeType;
+
+use super::str_udf::{
+    MAX_TEXT_BYTES, int_column, opt_int_column, opt_text_column, optional_value, text_column,
+};
+
+static VARIADIC: LazyLock<Signature> =
+    LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
+
+/// `variadic_any` rejects a zero-argument call, and a random UUID must not be
+/// constant-folded, so `UUID_STRING` gets its own signature.
+static UUID_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+    Signature::one_of(
+        vec![
+            datafusion::logical_expr::TypeSignature::Nullary,
+            datafusion::logical_expr::TypeSignature::VariadicAny,
+        ],
+        Volatility::Volatile,
+    )
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodecFunction {
+    Base64Encode,
+    Base64DecodeBinary,
+    Base64DecodeString,
+    TryBase64DecodeBinary,
+    TryBase64DecodeString,
+    HexEncode,
+    HexDecodeBinary,
+    HexDecodeString,
+    TryHexDecodeBinary,
+    TryHexDecodeString,
+    Md5,
+    Md5Binary,
+    Md5NumberLower64,
+    Md5NumberUpper64,
+    Sha1,
+    Sha1Binary,
+    Sha2,
+    Sha2Binary,
+    Compress,
+    DecompressBinary,
+    DecompressString,
+    UuidString,
+    RandStr,
+    Hash,
+}
+
+impl CodecFunction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Base64Encode => "sf_codec_base64_encode",
+            Self::Base64DecodeBinary => "sf_codec_base64_decode_binary",
+            Self::Base64DecodeString => "sf_codec_base64_decode_string",
+            Self::TryBase64DecodeBinary => "sf_codec_try_base64_decode_binary",
+            Self::TryBase64DecodeString => "sf_codec_try_base64_decode_string",
+            Self::HexEncode => "sf_codec_hex_encode",
+            Self::HexDecodeBinary => "sf_codec_hex_decode_binary",
+            Self::HexDecodeString => "sf_codec_hex_decode_string",
+            Self::TryHexDecodeBinary => "sf_codec_try_hex_decode_binary",
+            Self::TryHexDecodeString => "sf_codec_try_hex_decode_string",
+            Self::Md5 => "sf_codec_md5",
+            Self::Md5Binary => "sf_codec_md5_binary",
+            Self::Md5NumberLower64 => "sf_codec_md5_number_lower64",
+            Self::Md5NumberUpper64 => "sf_codec_md5_number_upper64",
+            Self::Sha1 => "sf_codec_sha1",
+            Self::Sha1Binary => "sf_codec_sha1_binary",
+            Self::Sha2 => "sf_codec_sha2",
+            Self::Sha2Binary => "sf_codec_sha2_binary",
+            Self::Compress => "sf_codec_compress",
+            Self::DecompressBinary => "sf_codec_decompress_binary",
+            Self::DecompressString => "sf_codec_decompress_string",
+            Self::UuidString => "sf_codec_uuid_string",
+            Self::RandStr => "sf_codec_randstr",
+            Self::Hash => "sf_codec_hash",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "sf_codec_base64_encode" => Self::Base64Encode,
+            "sf_codec_base64_decode_binary" => Self::Base64DecodeBinary,
+            "sf_codec_base64_decode_string" => Self::Base64DecodeString,
+            "sf_codec_try_base64_decode_binary" => Self::TryBase64DecodeBinary,
+            "sf_codec_try_base64_decode_string" => Self::TryBase64DecodeString,
+            "sf_codec_hex_encode" => Self::HexEncode,
+            "sf_codec_hex_decode_binary" => Self::HexDecodeBinary,
+            "sf_codec_hex_decode_string" => Self::HexDecodeString,
+            "sf_codec_try_hex_decode_binary" => Self::TryHexDecodeBinary,
+            "sf_codec_try_hex_decode_string" => Self::TryHexDecodeString,
+            "sf_codec_md5" => Self::Md5,
+            "sf_codec_md5_binary" => Self::Md5Binary,
+            "sf_codec_md5_number_lower64" => Self::Md5NumberLower64,
+            "sf_codec_md5_number_upper64" => Self::Md5NumberUpper64,
+            "sf_codec_sha1" => Self::Sha1,
+            "sf_codec_sha1_binary" => Self::Sha1Binary,
+            "sf_codec_sha2" => Self::Sha2,
+            "sf_codec_sha2_binary" => Self::Sha2Binary,
+            "sf_codec_compress" => Self::Compress,
+            "sf_codec_decompress_binary" => Self::DecompressBinary,
+            "sf_codec_decompress_string" => Self::DecompressString,
+            "sf_codec_uuid_string" => Self::UuidString,
+            "sf_codec_randstr" => Self::RandStr,
+            "sf_codec_hash" => Self::Hash,
+            _ => return None,
+        })
+    }
+
+    fn arity(self) -> (usize, Option<usize>) {
+        match self {
+            Self::Base64Encode => (1, Some(3)),
+            Self::Base64DecodeBinary
+            | Self::Base64DecodeString
+            | Self::TryBase64DecodeBinary
+            | Self::TryBase64DecodeString => (1, Some(2)),
+            Self::HexEncode => (1, Some(2)),
+            // The decode family takes an optional `case` argument Snowflake
+            // accepts and ignores for input that is already hex digits.
+            Self::HexDecodeBinary
+            | Self::HexDecodeString
+            | Self::TryHexDecodeBinary
+            | Self::TryHexDecodeString => (1, Some(2)),
+            Self::Md5 | Self::Md5Binary | Self::Md5NumberLower64 | Self::Md5NumberUpper64 => {
+                (1, Some(1))
+            }
+            Self::Sha1 | Self::Sha1Binary => (1, Some(1)),
+            Self::Sha2 | Self::Sha2Binary => (1, Some(2)),
+            Self::Compress => (2, Some(2)),
+            Self::DecompressBinary | Self::DecompressString => (2, Some(2)),
+            Self::UuidString => (0, Some(2)),
+            Self::RandStr => (1, Some(2)),
+            Self::Hash => (1, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CodecUdf {
+    pub function: CodecFunction,
+}
+
+impl ScalarUDFImpl for CodecUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        match self.function {
+            CodecFunction::UuidString => &UUID_SIGNATURE,
+            _ => &VARIADIC,
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match self.function {
+            CodecFunction::Base64DecodeBinary
+            | CodecFunction::TryBase64DecodeBinary
+            | CodecFunction::HexDecodeBinary
+            | CodecFunction::TryHexDecodeBinary
+            | CodecFunction::Md5Binary
+            | CodecFunction::Sha1Binary
+            | CodecFunction::Sha2Binary
+            | CodecFunction::Compress
+            | CodecFunction::DecompressBinary => DataType::Binary,
+            CodecFunction::Md5NumberLower64
+            | CodecFunction::Md5NumberUpper64
+            | CodecFunction::Hash => DataType::Int64,
+            _ => DataType::Utf8,
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (minimum, maximum) = self.function.arity();
+        if args.args.len() < minimum || maximum.is_some_and(|maximum| args.args.len() > maximum) {
+            return Err(DataFusionError::Execution(format!(
+                "{} expects {} arguments, got {}",
+                self.function.name(),
+                match maximum {
+                    Some(maximum) if maximum == minimum => format!("{minimum}"),
+                    Some(maximum) => format!("{minimum} to {maximum}"),
+                    None => format!("at least {minimum}"),
+                },
+                args.args.len()
+            )));
+        }
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        match self.function {
+            CodecFunction::Base64Encode => {
+                let inputs = bytes_column(&arrays[0])?;
+                let line_lengths = opt_int_column(&arrays, 1)?;
+                let alphabets = opt_text_column(&arrays, 2)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let line_length = optional_value(&line_lengths, row).unwrap_or(Some(0));
+                    let alphabet_arg = optional_value(&alphabets, row).unwrap_or(Some(""));
+                    let Some(input) = inputs.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    match (line_length, alphabet_arg) {
+                        (Some(line_length), Some(alphabet_arg)) => output.push(Some(
+                            base64_encode(input, line_length, alphabet_arg)
+                                .map_err(DataFusionError::Execution)?,
+                        )),
+                        _ => output.push(None),
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            CodecFunction::Base64DecodeBinary
+            | CodecFunction::Base64DecodeString
+            | CodecFunction::TryBase64DecodeBinary
+            | CodecFunction::TryBase64DecodeString => {
+                let inputs = text_column(&arrays[0])?;
+                let alphabets = opt_text_column(&arrays, 1)?;
+                let to_string = matches!(
+                    self.function,
+                    CodecFunction::Base64DecodeString | CodecFunction::TryBase64DecodeString
+                );
+                let tolerated = matches!(
+                    self.function,
+                    CodecFunction::TryBase64DecodeBinary | CodecFunction::TryBase64DecodeString
+                );
+                let mut binary = Vec::with_capacity(length);
+                let mut text = Vec::with_capacity(length);
+                for row in 0..length {
+                    let alphabet_arg = optional_value(&alphabets, row).unwrap_or(Some(""));
+                    let Some(input) = inputs.value(row) else {
+                        binary.push(None);
+                        text.push(None);
+                        continue;
+                    };
+                    let Some(alphabet_arg) = alphabet_arg else {
+                        binary.push(None);
+                        text.push(None);
+                        continue;
+                    };
+                    match base64_decode(input, alphabet_arg) {
+                        Ok(decoded) => {
+                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
+                            binary.push(Some(decoded));
+                        }
+                        Err(error) if tolerated => {
+                            let _ = error;
+                            text.push(None);
+                            binary.push(None);
+                        }
+                        Err(error) => return Err(DataFusionError::Execution(error)),
+                    }
+                }
+                if to_string {
+                    Ok(ColumnarValue::Array(Arc::new(StringArray::from(text))))
+                } else {
+                    Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                }
+            }
+            CodecFunction::HexEncode => {
+                let inputs = bytes_column(&arrays[0])?;
+                let cases = opt_int_column(&arrays, 1)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let case = optional_value(&cases, row).unwrap_or(Some(1));
+                    let Some(input) = inputs.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(case) = case else {
+                        output.push(None);
+                        continue;
+                    };
+                    output.push(Some(match case {
+                        0 => hex::encode(input),
+                        1 => hex::encode_upper(input),
+                        other => {
+                            return Err(DataFusionError::Execution(format!(
+                                "HEX_ENCODE case argument must be 0 or 1, got {other}"
+                            )));
+                        }
+                    }));
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            CodecFunction::HexDecodeBinary
+            | CodecFunction::HexDecodeString
+            | CodecFunction::TryHexDecodeBinary
+            | CodecFunction::TryHexDecodeString => {
+                let inputs = text_column(&arrays[0])?;
+                let to_string = matches!(
+                    self.function,
+                    CodecFunction::HexDecodeString | CodecFunction::TryHexDecodeString
+                );
+                let tolerated = matches!(
+                    self.function,
+                    CodecFunction::TryHexDecodeBinary | CodecFunction::TryHexDecodeString
+                );
+                let mut binary = Vec::with_capacity(length);
+                let mut text = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(input) = inputs.value(row) else {
+                        binary.push(None);
+                        text.push(None);
+                        continue;
+                    };
+                    match hex::decode(input) {
+                        Ok(decoded) => {
+                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
+                            binary.push(Some(decoded));
+                        }
+                        Err(error) if tolerated => {
+                            let _ = error;
+                            text.push(None);
+                            binary.push(None);
+                        }
+                        Err(error) => {
+                            return Err(DataFusionError::Execution(format!(
+                                "invalid hexadecimal input: {error}"
+                            )));
+                        }
+                    }
+                }
+                if to_string {
+                    Ok(ColumnarValue::Array(Arc::new(StringArray::from(text))))
+                } else {
+                    Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                }
+            }
+            CodecFunction::Md5
+            | CodecFunction::Md5Binary
+            | CodecFunction::Md5NumberLower64
+            | CodecFunction::Md5NumberUpper64 => {
+                use md5::Digest as _;
+                let inputs = bytes_column(&arrays[0])?;
+                let mut text = Vec::with_capacity(length);
+                let mut binary = Vec::with_capacity(length);
+                let mut numbers = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(input) = inputs.value(row) else {
+                        text.push(None);
+                        binary.push(None);
+                        numbers.push(None);
+                        continue;
+                    };
+                    let digest = md5::Md5::digest(input);
+                    text.push(Some(hex::encode(digest)));
+                    binary.push(Some(digest.to_vec()));
+                    numbers.push(Some(match self.function {
+                        // The digest bytes are reinterpreted as an unsigned
+                        // 64-bit integer; see docs/string-functions.md §13 for
+                        // the sign caveat above 2^63-1.
+                        CodecFunction::Md5NumberUpper64 => {
+                            u64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) as i64
+                        }
+                        _ => u64::from_be_bytes(digest[8..].try_into().expect("8 bytes")) as i64,
+                    }));
+                }
+                match self.function {
+                    CodecFunction::Md5Binary => {
+                        Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                    }
+                    CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 => {
+                        Ok(ColumnarValue::Array(Arc::new(Int64Array::from(numbers))))
+                    }
+                    _ => Ok(ColumnarValue::Array(Arc::new(StringArray::from(text)))),
+                }
+            }
+            CodecFunction::Sha1 | CodecFunction::Sha1Binary => {
+                use sha1::Digest as _;
+                let inputs = bytes_column(&arrays[0])?;
+                let mut text = Vec::with_capacity(length);
+                let mut binary = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(input) = inputs.value(row) else {
+                        text.push(None);
+                        binary.push(None);
+                        continue;
+                    };
+                    let digest = sha1::Sha1::digest(input);
+                    text.push(Some(hex::encode(digest)));
+                    binary.push(Some(digest.to_vec()));
+                }
+                if self.function == CodecFunction::Sha1Binary {
+                    Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                } else {
+                    Ok(ColumnarValue::Array(Arc::new(StringArray::from(text))))
+                }
+            }
+            CodecFunction::Sha2 | CodecFunction::Sha2Binary => {
+                let inputs = bytes_column(&arrays[0])?;
+                let sizes = opt_int_column(&arrays, 1)?;
+                let mut text = Vec::with_capacity(length);
+                let mut binary = Vec::with_capacity(length);
+                for row in 0..length {
+                    let size = optional_value(&sizes, row).unwrap_or(Some(256));
+                    let Some(input) = inputs.value(row) else {
+                        text.push(None);
+                        binary.push(None);
+                        continue;
+                    };
+                    let Some(size) = size else {
+                        text.push(None);
+                        binary.push(None);
+                        continue;
+                    };
+                    let digest = sha2_digest(input, size).map_err(DataFusionError::Execution)?;
+                    text.push(Some(hex::encode(&digest)));
+                    binary.push(Some(digest));
+                }
+                if self.function == CodecFunction::Sha2Binary {
+                    Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                } else {
+                    Ok(ColumnarValue::Array(Arc::new(StringArray::from(text))))
+                }
+            }
+            CodecFunction::Compress => {
+                let inputs = bytes_column(&arrays[0])?;
+                let methods = text_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    output.push(match (inputs.value(row), methods.value(row)) {
+                        (Some(input), Some(method)) => {
+                            Some(compress(input, method).map_err(DataFusionError::Execution)?)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(binary_array(output))))
+            }
+            CodecFunction::DecompressBinary | CodecFunction::DecompressString => {
+                let inputs = bytes_column(&arrays[0])?;
+                let methods = text_column(&arrays[1])?;
+                let to_string = self.function == CodecFunction::DecompressString;
+                let mut binary = Vec::with_capacity(length);
+                let mut text = Vec::with_capacity(length);
+                for row in 0..length {
+                    match (inputs.value(row), methods.value(row)) {
+                        (Some(input), Some(method)) => {
+                            let decoded =
+                                decompress(input, method).map_err(DataFusionError::Execution)?;
+                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
+                            binary.push(Some(decoded));
+                        }
+                        _ => {
+                            text.push(None);
+                            binary.push(None);
+                        }
+                    }
+                }
+                if to_string {
+                    Ok(ColumnarValue::Array(Arc::new(StringArray::from(text))))
+                } else {
+                    Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
+                }
+            }
+            CodecFunction::UuidString => {
+                let namespaces = opt_text_column(&arrays, 0)?;
+                let names = opt_text_column(&arrays, 1)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    match (
+                        optional_value(&namespaces, row),
+                        optional_value(&names, row),
+                    ) {
+                        // No arguments: a random v4 UUID.
+                        (None, _) => output.push(Some(uuid::Uuid::new_v4().to_string())),
+                        (Some(None), _) | (_, Some(None)) => output.push(None),
+                        (Some(Some(namespace)), Some(Some(name))) => {
+                            let namespace = uuid::Uuid::parse_str(namespace).map_err(|error| {
+                                DataFusionError::Execution(format!(
+                                    "UUID_STRING namespace is not a valid UUID: {error}"
+                                ))
+                            })?;
+                            output.push(Some(
+                                uuid::Uuid::new_v5(&namespace, name.as_bytes()).to_string(),
+                            ));
+                        }
+                        (Some(Some(_)), None) => {
+                            return Err(DataFusionError::Execution(
+                                "UUID_STRING requires both a namespace and a name".to_string(),
+                            ));
+                        }
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            CodecFunction::RandStr => {
+                let lengths = int_column(&arrays[0])?;
+                let generators = opt_int_column(&arrays, 1)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let generator = optional_value(&generators, row).unwrap_or(Some(0));
+                    let Some(length_arg) = lengths.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(generator) = generator else {
+                        output.push(None);
+                        continue;
+                    };
+                    if length_arg < 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "RANDSTR length {length_arg} must not be negative"
+                        )));
+                    }
+                    output.push(Some(randstr(length_arg as usize, generator)));
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            CodecFunction::Hash => {
+                // Snowflake's algorithm is not published; this is a stable,
+                // order-insensitive hash of the argument list, never NULL.
+                let mut columns = Vec::with_capacity(arrays.len());
+                for array in &arrays {
+                    columns.push(text_column(array)?);
+                }
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    // Order-insensitive across arguments, like Snowflake's
+                    // HASH(*): combine with addition so column order cannot
+                    // change the result, then avalanche the sum.
+                    let mut combined = 0u64;
+                    for column in &columns {
+                        combined =
+                            combined.wrapping_add(fnv1a(FNV_OFFSET, &hash_tag(column.value(row))));
+                    }
+                    output.push(Some(avalanche(combined) as i64));
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+        }
+    }
+}
+
+/// Per-row bytes view over a `BINARY` or string argument.
+pub(crate) struct BytesColumn {
+    values: Vec<Option<Vec<u8>>>,
+}
+
+impl BytesColumn {
+    pub(crate) fn value(&self, row: usize) -> Option<&[u8]> {
+        self.values.get(row).and_then(|value| value.as_deref())
+    }
+}
+
+pub(crate) fn bytes_column(array: &ArrayRef) -> Result<BytesColumn> {
+    let values = match array.data_type() {
+        DataType::Binary => {
+            let array = array
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| type_error(array))?;
+            (0..array.len())
+                .map(|row| (!array.is_null(row)).then(|| array.value(row).to_vec()))
+                .collect()
+        }
+        DataType::LargeBinary => {
+            let array = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::LargeBinaryArray>()
+                .ok_or_else(|| type_error(array))?;
+            (0..array.len())
+                .map(|row| (!array.is_null(row)).then(|| array.value(row).to_vec()))
+                .collect()
+        }
+        DataType::Null => vec![None; array.len()],
+        // Snowflake accepts a string wherever it accepts binary.
+        _ => {
+            let text = text_column(array)?;
+            (0..array.len())
+                .map(|row| text.value(row).map(|value| value.as_bytes().to_vec()))
+                .collect()
+        }
+    };
+    Ok(BytesColumn { values })
+}
+
+fn binary_array(values: Vec<Option<Vec<u8>>>) -> BinaryArray {
+    let borrowed: Vec<Option<&[u8]>> = values.iter().map(|value| value.as_deref()).collect();
+    BinaryArray::from(borrowed)
+}
+
+fn type_error(array: &ArrayRef) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "expected a VARCHAR or BINARY argument, got {}",
+        array.data_type()
+    ))
+}
+
+/// The two trailing symbols (indexes 62 and 63) and the padding character from
+/// `BASE64_ENCODE`'s `alphabet` argument (`functions/base64_encode`).
+fn base64_symbols(alphabet_arg: &str) -> Result<(char, char, char), String> {
+    let characters: Vec<char> = alphabet_arg.chars().collect();
+    match characters.as_slice() {
+        [] => Ok(('+', '/', '=')),
+        [first, second] => Ok((*first, *second, '=')),
+        [first, second, padding] => Ok((*first, *second, *padding)),
+        _ => Err("base64 alphabet must name both of its last two symbols".to_string()),
+    }
+}
+
+/// `BASE64_ENCODE(input[, max_line_length[, alphabet]])`.
+fn base64_encode(input: &[u8], max_line_length: i64, alphabet_arg: &str) -> Result<String, String> {
+    let (last, second_last, padding) = base64_symbols(alphabet_arg)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(input);
+    let translated: String = encoded
+        .chars()
+        .map(|character| match character {
+            '+' => last,
+            '/' => second_last,
+            '=' => padding,
+            other => other,
+        })
+        .collect();
+    if max_line_length <= 0 {
+        return Ok(translated);
+    }
+    let width = max_line_length as usize;
+    let mut output = String::with_capacity(translated.len() + translated.len() / width + 1);
+    for (index, chunk) in translated.as_bytes().chunks(width).enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        output.push_str(std::str::from_utf8(chunk).map_err(|error| error.to_string())?);
+    }
+    // A line break follows the final line as well.
+    output.push('\n');
+    Ok(output)
+}
+
+/// `BASE64_DECODE_*`: translate the caller's alphabet back to the standard one
+/// before decoding, ignoring line breaks.
+fn base64_decode(input: &str, alphabet_arg: &str) -> Result<Vec<u8>, String> {
+    let (last, second_last, padding) = base64_symbols(alphabet_arg)?;
+    let translated: String = input
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| {
+            if character == last {
+                '+'
+            } else if character == second_last {
+                '/'
+            } else if character == padding {
+                '='
+            } else {
+                character
+            }
+        })
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(translated.as_bytes())
+        .map_err(|error| format!("invalid base64 input: {error}"))
+}
+
+fn sha2_digest(input: &[u8], size: i64) -> Result<Vec<u8>, String> {
+    use sha2::Digest as _;
+    Ok(match size {
+        224 => sha2::Sha224::digest(input).to_vec(),
+        256 => sha2::Sha256::digest(input).to_vec(),
+        384 => sha2::Sha384::digest(input).to_vec(),
+        512 => sha2::Sha512::digest(input).to_vec(),
+        other => {
+            return Err(format!(
+                "SHA2 digest size {other} is not supported; expected 224, 256, 384 or 512"
+            ));
+        }
+    })
+}
+
+/// `(method, level)` from `COMPRESS`'s method argument, e.g. `zlib(1)`.
+fn compression_method(method: &str) -> Result<(String, Option<i64>), String> {
+    let method = method.trim();
+    let (name, level) = match method.split_once('(') {
+        Some((name, rest)) => {
+            let rest = rest
+                .strip_suffix(')')
+                .ok_or_else(|| format!("compression method '{method}' is malformed"))?;
+            let level = rest
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("compression level '{rest}' is not an integer"))?;
+            if level < 0 {
+                return Err(format!("compression level {level} must not be negative"));
+            }
+            (name, Some(level))
+        }
+        None => (method, None),
+    };
+    Ok((name.to_ascii_uppercase(), level))
+}
+
+fn compress(input: &[u8], method: &str) -> Result<Vec<u8>, String> {
+    let (name, level) = compression_method(method)?;
+    let level = level.filter(|level| *level > 0);
+    match name.as_str() {
+        "SNAPPY" => snap::raw::Encoder::new()
+            .compress_vec(input)
+            .map_err(|error| format!("snappy compression failed: {error}")),
+        "ZLIB" => {
+            use flate2::write::ZlibEncoder;
+            use std::io::Write as _;
+            let mut encoder = ZlibEncoder::new(
+                Vec::new(),
+                flate2::Compression::new(level.map_or(6, |level| level as u32)),
+            );
+            encoder
+                .write_all(input)
+                .map_err(|error| format!("zlib compression failed: {error}"))?;
+            encoder
+                .finish()
+                .map_err(|error| format!("zlib compression failed: {error}"))
+        }
+        "ZSTD" => zstd::stream::encode_all(input, level.map_or(0, |level| level as i32))
+            .map_err(|error| format!("zstd compression failed: {error}")),
+        "BZ2" => {
+            use bzip2::write::BzEncoder;
+            use std::io::Write as _;
+            let mut encoder = BzEncoder::new(
+                Vec::new(),
+                bzip2::Compression::new(level.map_or(6, |level| level as u32)),
+            );
+            encoder
+                .write_all(input)
+                .map_err(|error| format!("bzip2 compression failed: {error}"))?;
+            encoder
+                .finish()
+                .map_err(|error| format!("bzip2 compression failed: {error}"))
+        }
+        other => Err(format!(
+            "'{other}' is not a supported compression method; expected SNAPPY, ZLIB, ZSTD or BZ2"
+        )),
+    }
+}
+
+fn decompress(input: &[u8], method: &str) -> Result<Vec<u8>, String> {
+    let (name, _) = compression_method(method)?;
+    match name.as_str() {
+        "SNAPPY" => {
+            let length = snap::raw::decompress_len(input)
+                .map_err(|error| format!("snappy decompression failed: {error}"))?;
+            check_decompressed_length(length)?;
+            snap::raw::Decoder::new()
+                .decompress_vec(input)
+                .map_err(|error| format!("snappy decompression failed: {error}"))
+        }
+        "ZLIB" => {
+            use std::io::Read as _;
+            let decoder = flate2::read::ZlibDecoder::new(input);
+            let mut output = Vec::new();
+            decoder
+                .take(MAX_TEXT_BYTES + 1)
+                .read_to_end(&mut output)
+                .map_err(|error| format!("zlib decompression failed: {error}"))?;
+            check_decompressed_length(output.len())?;
+            Ok(output)
+        }
+        "ZSTD" => {
+            let output = zstd::stream::decode_all(input)
+                .map_err(|error| format!("zstd decompression failed: {error}"))?;
+            check_decompressed_length(output.len())?;
+            Ok(output)
+        }
+        "BZ2" => {
+            use std::io::Read as _;
+            let decoder = bzip2::read::BzDecoder::new(input);
+            let mut output = Vec::new();
+            decoder
+                .take(MAX_TEXT_BYTES + 1)
+                .read_to_end(&mut output)
+                .map_err(|error| format!("bzip2 decompression failed: {error}"))?;
+            check_decompressed_length(output.len())?;
+            Ok(output)
+        }
+        other => Err(format!(
+            "'{other}' is not a supported compression method; expected SNAPPY, ZLIB, ZSTD or BZ2"
+        )),
+    }
+}
+
+/// Decompression is the one place an attacker-supplied length can allocate
+/// unbounded memory, so every path checks before and after.
+fn check_decompressed_length(length: usize) -> Result<(), String> {
+    if length as u64 > MAX_TEXT_BYTES {
+        return Err(format!(
+            "decompressed value of {length} bytes exceeds the {MAX_TEXT_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
+
+const RANDSTR_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `RANDSTR(length, gen)`.
+///
+/// Snowflake seeds a Mersenne twister from `gen`; this uses a small xorshift
+/// instead, so results are deterministic per `gen` (testable) without matching
+/// Snowflake's exact sequence — see `docs/string-functions.md` §12.
+fn randstr(length: usize, generator: i64) -> String {
+    let mut state = (generator as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            RANDSTR_ALPHABET[(state % RANDSTR_ALPHABET.len() as u64) as usize] as char
+        })
+        .collect()
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// SplitMix64 finalizer: spreads the summed per-argument hashes.
+fn avalanche(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Type-tagged bytes so `HASH(1)` and `HASH('1')` differ, and NULL gets a tag
+/// rather than being skipped (`HASH` never returns NULL).
+fn hash_tag(value: Option<&str>) -> Vec<u8> {
+    match value {
+        Some(text) => {
+            let mut bytes = Vec::with_capacity(text.len() + 1);
+            bytes.push(b's');
+            bytes.extend_from_slice(text.as_bytes());
+            bytes
+        }
+        None => vec![b'n'],
+    }
+}
+
+pub fn udfs() -> Vec<ScalarUDF> {
+    [
+        CodecFunction::Base64Encode,
+        CodecFunction::Base64DecodeBinary,
+        CodecFunction::Base64DecodeString,
+        CodecFunction::TryBase64DecodeBinary,
+        CodecFunction::TryBase64DecodeString,
+        CodecFunction::HexEncode,
+        CodecFunction::HexDecodeBinary,
+        CodecFunction::HexDecodeString,
+        CodecFunction::TryHexDecodeBinary,
+        CodecFunction::TryHexDecodeString,
+        CodecFunction::Md5,
+        CodecFunction::Md5Binary,
+        CodecFunction::Md5NumberLower64,
+        CodecFunction::Md5NumberUpper64,
+        CodecFunction::Sha1,
+        CodecFunction::Sha1Binary,
+        CodecFunction::Sha2,
+        CodecFunction::Sha2Binary,
+        CodecFunction::Compress,
+        CodecFunction::DecompressBinary,
+        CodecFunction::DecompressString,
+        CodecFunction::UuidString,
+        CodecFunction::RandStr,
+        CodecFunction::Hash,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(CodecUdf { function }))
+    .collect()
+}
+
+pub fn function_type(name: &str) -> Option<SnowflakeType> {
+    Some(match CodecFunction::from_name(name)? {
+        CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 | CodecFunction::Hash => {
+            SnowflakeType::Integer
+        }
+        CodecFunction::Base64DecodeBinary
+        | CodecFunction::TryBase64DecodeBinary
+        | CodecFunction::HexDecodeBinary
+        | CodecFunction::TryHexDecodeBinary
+        | CodecFunction::Md5Binary
+        | CodecFunction::Sha1Binary
+        | CodecFunction::Sha2Binary
+        | CodecFunction::Compress
+        | CodecFunction::DecompressBinary => SnowflakeType::Binary { length: None },
+        _ => SnowflakeType::Text { length: None },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::logical_expr::ScalarFunctionArgs;
+
+    use super::*;
+    use crate::engine::str_udf::IntColumn;
+
+    fn strings(values: Vec<Option<&str>>) -> Arc<dyn Array> {
+        Arc::new(StringArray::from(values))
+    }
+
+    fn ints(values: Vec<Option<i64>>) -> Arc<dyn Array> {
+        Arc::new(Int64Array::from(values))
+    }
+
+    fn run(function: CodecFunction, args: Vec<Arc<dyn Array>>) -> Result<ColumnarValue> {
+        let number_rows = args.first().map_or(1, |array| array.len());
+        let arg_fields = args
+            .iter()
+            .map(|array| Arc::new(Field::new("arg", array.data_type().clone(), true)))
+            .collect();
+        CodecUdf { function }.invoke_with_args(ScalarFunctionArgs {
+            number_rows,
+            arg_fields,
+            args: args.into_iter().map(ColumnarValue::Array).collect(),
+            return_field: Arc::new(Field::new("out", DataType::Utf8, true)),
+            config_options: Arc::new(datafusion::common::config::ConfigOptions::default()),
+        })
+    }
+
+    fn text(value: &ColumnarValue) -> Vec<Option<String>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            return (0..array.len())
+                .map(|row| (!array.is_null(row)).then(|| array.value(row).to_string()))
+                .collect();
+        }
+        let array = array
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("expected Utf8 or Binary");
+        (0..array.len())
+            .map(|row| {
+                (!array.is_null(row)).then(|| String::from_utf8_lossy(array.value(row)).to_string())
+            })
+            .collect()
+    }
+
+    fn numbers(value: &ColumnarValue) -> Vec<Option<i64>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("expected Int64");
+        (0..array.len())
+            .map(|row| (!array.is_null(row)).then(|| array.value(row)))
+            .collect()
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        let encoded = run(
+            CodecFunction::Base64Encode,
+            vec![strings(vec![Some("hello")])],
+        )
+        .unwrap();
+        assert_eq!(text(&encoded), vec![Some("aGVsbG8=".to_string())]);
+        let decoded = run(
+            CodecFunction::Base64DecodeString,
+            vec![strings(vec![Some("aGVsbG8=")])],
+        )
+        .unwrap();
+        assert_eq!(text(&decoded), vec![Some("hello".to_string())]);
+    }
+
+    #[test]
+    fn base64_max_line_length_inserts_breaks() {
+        let encoded = run(
+            CodecFunction::Base64Encode,
+            vec![strings(vec![Some("hello world")]), ints(vec![Some(4)])],
+        )
+        .unwrap();
+        assert_eq!(
+            text(&encoded),
+            vec![Some("aGVs\nbG8g\nd29y\nbGQ=\n".to_string())]
+        );
+    }
+
+    #[test]
+    fn base64_custom_alphabet_round_trips() {
+        // `-_` replaces `+/`, `.` replaces `=`.
+        let encoded = run(
+            CodecFunction::Base64Encode,
+            vec![
+                strings(vec![Some("subjects?_d")]),
+                ints(vec![Some(0)]),
+                strings(vec![Some("-_.")]),
+            ],
+        )
+        .unwrap();
+        let encoded_value = text(&encoded)[0].clone().expect("encoded");
+        assert!(!encoded_value.contains('+'), "{encoded_value}");
+        assert!(!encoded_value.contains('/'), "{encoded_value}");
+        let decoded = run(
+            CodecFunction::Base64DecodeString,
+            vec![
+                strings(vec![Some(&encoded_value)]),
+                strings(vec![Some("-_.")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(&decoded), vec![Some("subjects?_d".to_string())]);
+    }
+
+    #[test]
+    fn try_base64_returns_null_instead_of_raising() {
+        assert!(
+            run(
+                CodecFunction::Base64DecodeString,
+                vec![strings(vec![Some("!!not base64!!")])],
+            )
+            .is_err()
+        );
+        let tolerated = run(
+            CodecFunction::TryBase64DecodeString,
+            vec![strings(vec![Some("!!not base64!!")])],
+        )
+        .unwrap();
+        assert_eq!(text(&tolerated), vec![None]);
+    }
+
+    #[test]
+    fn hex_encode_case_argument() {
+        // U+00AF is C2 AF, so the case of the hex letters is observable.
+        let upper = run(CodecFunction::HexEncode, vec![strings(vec![Some("¯")])]).unwrap();
+        assert_eq!(text(&upper), vec![Some("C2AF".to_string())]);
+        let explicit_upper = run(
+            CodecFunction::HexEncode,
+            vec![strings(vec![Some("¯")]), ints(vec![Some(1)])],
+        )
+        .unwrap();
+        assert_eq!(text(&explicit_upper), vec![Some("C2AF".to_string())]);
+        let lower = run(
+            CodecFunction::HexEncode,
+            vec![strings(vec![Some("¯")]), ints(vec![Some(0)])],
+        )
+        .unwrap();
+        assert_eq!(text(&lower), vec![Some("c2af".to_string())]);
+        // Only 0 and 1 are legal.
+        assert!(
+            run(
+                CodecFunction::HexEncode,
+                vec![strings(vec![Some("¯")]), ints(vec![Some(2)])],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hex_decode_variants() {
+        let binary = run(
+            CodecFunction::HexDecodeBinary,
+            vec![strings(vec![Some("616263")])],
+        )
+        .unwrap();
+        assert_eq!(text(&binary), vec![Some("abc".to_string())]);
+        let text_value = run(
+            CodecFunction::HexDecodeString,
+            vec![strings(vec![Some("e9")])],
+        )
+        .unwrap();
+        assert_eq!(text(&text_value), vec![Some("\u{fffd}".to_string())]);
+        assert!(
+            run(
+                CodecFunction::HexDecodeString,
+                vec![strings(vec![Some("zz")])],
+            )
+            .is_err()
+        );
+        let tolerated = run(
+            CodecFunction::TryHexDecodeString,
+            vec![strings(vec![Some("zz")])],
+        )
+        .unwrap();
+        assert_eq!(text(&tolerated), vec![None]);
+    }
+
+    #[test]
+    fn digests_are_hex_and_stable() {
+        let md5 = run(CodecFunction::Md5, vec![strings(vec![Some("abc")])]).unwrap();
+        assert_eq!(
+            text(&md5),
+            vec![Some("900150983cd24fb0d6963f7d28e17f72".to_string())]
+        );
+        let sha1 = run(CodecFunction::Sha1, vec![strings(vec![Some("abc")])]).unwrap();
+        assert_eq!(
+            text(&sha1),
+            vec![Some("a9993e364706816aba3e25717850c26c9cd0d89d".to_string())]
+        );
+        let sha256 = run(CodecFunction::Sha2, vec![strings(vec![Some("abc")])]).unwrap();
+        assert_eq!(
+            text(&sha256),
+            vec![Some(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string()
+            )]
+        );
+        // An unsupported digest size is an error, not a silent default.
+        assert!(
+            run(
+                CodecFunction::Sha2,
+                vec![strings(vec![Some("abc")]), ints(vec![Some(100)])],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn md5_number_uses_the_digest_bytes() {
+        // MD5("abc") = 9001 5098 3cd2 4fb0 d696 3f7d 28e1 7f72
+        let lower = run(
+            CodecFunction::Md5NumberLower64,
+            vec![strings(vec![Some("abc")])],
+        )
+        .unwrap();
+        assert_eq!(
+            numbers(&lower),
+            vec![Some(
+                u64::from_be_bytes([0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72]) as i64
+            )]
+        );
+        let upper = run(
+            CodecFunction::Md5NumberUpper64,
+            vec![strings(vec![Some("abc")])],
+        )
+        .unwrap();
+        assert_eq!(
+            numbers(&upper),
+            vec![Some(
+                u64::from_be_bytes([0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0]) as i64
+            )]
+        );
+    }
+
+    #[test]
+    fn compression_round_trips_every_method() {
+        for method in [
+            "SNAPPY", "ZLIB", "ZLIB(9)", "ZSTD", "ZSTD(3)", "BZ2", "snappy",
+        ] {
+            let compressed = run(
+                CodecFunction::Compress,
+                vec![
+                    strings(vec![Some("hello hello hello")]),
+                    strings(vec![Some(method)]),
+                ],
+            )
+            .unwrap();
+            let ColumnarValue::Array(array) = &compressed else {
+                panic!("expected an array");
+            };
+            let binary = array
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("binary");
+            let decoded = run(
+                CodecFunction::DecompressString,
+                vec![
+                    Arc::new(binary_array(vec![Some(binary.value(0).to_vec())])) as Arc<dyn Array>,
+                    strings(vec![Some(method)]),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                text(&decoded),
+                vec![Some("hello hello hello".to_string())],
+                "method {method}"
+            );
+        }
+        // An unknown method fails the query.
+        assert!(
+            run(
+                CodecFunction::Compress,
+                vec![strings(vec![Some("x")]), strings(vec![Some("LZ4")])],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn uuid_string_is_v4_or_v5() {
+        let random = run(CodecFunction::UuidString, vec![]).unwrap();
+        let value = text(&random)[0].clone().expect("uuid");
+        assert_eq!(value.len(), 36);
+        assert_eq!(value.as_bytes()[14], b'4', "{value}");
+
+        let named = run(
+            CodecFunction::UuidString,
+            vec![
+                strings(vec![Some("00000000-0000-0000-0000-000000000000")]),
+                strings(vec![Some("abc")]),
+            ],
+        )
+        .unwrap();
+        let value = text(&named)[0].clone().expect("uuid");
+        assert_eq!(value.as_bytes()[14], b'5', "{value}");
+        // Deterministic for a given namespace + name.
+        let again = run(
+            CodecFunction::UuidString,
+            vec![
+                strings(vec![Some("00000000-0000-0000-0000-000000000000")]),
+                strings(vec![Some("abc")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(&again), vec![Some(value)]);
+    }
+
+    #[test]
+    fn randstr_is_deterministic_per_generator() {
+        let first = run(
+            CodecFunction::RandStr,
+            vec![ints(vec![Some(8)]), ints(vec![Some(42)])],
+        )
+        .unwrap();
+        let second = run(
+            CodecFunction::RandStr,
+            vec![ints(vec![Some(8)]), ints(vec![Some(42)])],
+        )
+        .unwrap();
+        assert_eq!(text(&first), text(&second));
+        let value = text(&first)[0].clone().expect("value");
+        assert_eq!(value.chars().count(), 8);
+        assert!(run(CodecFunction::RandStr, vec![ints(vec![Some(-1)])]).is_err());
+    }
+
+    #[test]
+    fn hash_never_returns_null_and_is_order_insensitive() {
+        let first = run(
+            CodecFunction::Hash,
+            vec![strings(vec![Some("a")]), strings(vec![None])],
+        )
+        .unwrap();
+        assert!(numbers(&first)[0].is_some(), "HASH never returns NULL");
+        let swapped = run(
+            CodecFunction::Hash,
+            vec![strings(vec![None]), strings(vec![Some("a")])],
+        )
+        .unwrap();
+        assert_eq!(numbers(&first), numbers(&swapped));
+        let different = run(CodecFunction::Hash, vec![strings(vec![Some("b")])]).unwrap();
+        assert_ne!(numbers(&first), numbers(&different));
+    }
+
+    #[test]
+    fn nulls_propagate() {
+        for function in [
+            CodecFunction::Base64Encode,
+            CodecFunction::HexEncode,
+            CodecFunction::Md5,
+            CodecFunction::Sha2,
+        ] {
+            let out = run(function, vec![strings(vec![None])]).unwrap();
+            assert_eq!(text(&out), vec![None], "{function:?}");
+        }
+    }
+
+    #[test]
+    fn int_column_is_reachable_for_tests() {
+        // Keep the shared helper honest: the codec module relies on it.
+        let column: IntColumn = int_column(&ints(vec![Some(3)])).unwrap();
+        assert_eq!(column.value(0), Some(3));
+    }
+}

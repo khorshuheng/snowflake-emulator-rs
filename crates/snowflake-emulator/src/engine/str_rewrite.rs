@@ -221,13 +221,52 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "STRTOK" => StrFunction::Strtok,
                 "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
                 "ARRAY_TO_STRING" => StrFunction::ArrayToString,
-                _ => return None,
+                _ => return codec_function(function, &name),
             };
             let args = plain_args(function)?;
             Some(function_expr(target.name(), args))
         }
         _ => None,
     }
+}
+
+/// Codec/digest functions live in [`super::str_codec`]; their names are mapped
+/// there so this module never duplicates the table.
+fn codec_function(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    name: &str,
+) -> Option<Expr> {
+    use super::str_codec::CodecFunction;
+    let target = match name {
+        "BASE64_ENCODE" => CodecFunction::Base64Encode,
+        "BASE64_DECODE_BINARY" => CodecFunction::Base64DecodeBinary,
+        "BASE64_DECODE_STRING" => CodecFunction::Base64DecodeString,
+        "TRY_BASE64_DECODE_BINARY" => CodecFunction::TryBase64DecodeBinary,
+        "TRY_BASE64_DECODE_STRING" => CodecFunction::TryBase64DecodeString,
+        "HEX_ENCODE" => CodecFunction::HexEncode,
+        "HEX_DECODE_BINARY" => CodecFunction::HexDecodeBinary,
+        "HEX_DECODE_STRING" => CodecFunction::HexDecodeString,
+        "TRY_HEX_DECODE_BINARY" => CodecFunction::TryHexDecodeBinary,
+        "TRY_HEX_DECODE_STRING" => CodecFunction::TryHexDecodeString,
+        // MD5_HEX / SHA1_HEX / SHA2_HEX are documented aliases.
+        "MD5" | "MD5_HEX" => CodecFunction::Md5,
+        "MD5_BINARY" => CodecFunction::Md5Binary,
+        "MD5_NUMBER_LOWER64" => CodecFunction::Md5NumberLower64,
+        "MD5_NUMBER_UPPER64" => CodecFunction::Md5NumberUpper64,
+        "SHA1" | "SHA1_HEX" => CodecFunction::Sha1,
+        "SHA1_BINARY" => CodecFunction::Sha1Binary,
+        "SHA2" | "SHA2_HEX" => CodecFunction::Sha2,
+        "SHA2_BINARY" => CodecFunction::Sha2Binary,
+        "COMPRESS" => CodecFunction::Compress,
+        "DECOMPRESS_BINARY" => CodecFunction::DecompressBinary,
+        "DECOMPRESS_STRING" => CodecFunction::DecompressString,
+        "UUID_STRING" => CodecFunction::UuidString,
+        "RANDSTR" => CodecFunction::RandStr,
+        "HASH" => CodecFunction::Hash,
+        _ => return None,
+    };
+    let args = plain_args(function)?;
+    Some(function_expr(target.name(), args))
 }
 
 /// Pull the positional arguments out of a plain function call.

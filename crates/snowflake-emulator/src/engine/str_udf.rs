@@ -27,7 +27,7 @@ use crate::model::types::SnowflakeType;
 use super::str_semantics;
 
 /// Snowflake's limit on a single VARCHAR value (16 MiB).
-const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
@@ -730,7 +730,7 @@ impl ScalarUDFImpl for StrUdf {
 
 /// Canonical JSON text for an ARRAY value, which is how this emulator stores
 /// `ARRAY` everywhere (see `docs/semi-structured-types.md`).
-fn json_array(values: impl Iterator<Item = String>) -> Result<String> {
+pub(crate) fn json_array(values: impl Iterator<Item = String>) -> Result<String> {
     let values = values
         .map(serde_json::Value::String)
         .collect::<Vec<serde_json::Value>>();
@@ -1003,7 +1003,7 @@ fn replace_matches(
 }
 
 /// Per-row view of an optional argument column.
-trait OptionalColumn {
+pub(crate) trait OptionalColumn {
     type Value;
     fn at(&self, row: usize) -> Option<Self::Value>;
 }
@@ -1026,18 +1026,24 @@ impl<'a> OptionalColumn for TextColumn<'a> {
 
 /// `Some(value)` when the argument was supplied (value may be NULL), `None` when
 /// the call omitted it.
-fn optional_value<T: OptionalColumn>(column: &Option<T>, row: usize) -> Option<Option<T::Value>> {
+pub(crate) fn optional_value<T: OptionalColumn>(
+    column: &Option<T>,
+    row: usize,
+) -> Option<Option<T::Value>> {
     column.as_ref().map(|column| column.at(row))
 }
 
-fn opt_int_column(arrays: &[ArrayRef], index: usize) -> Result<Option<IntColumn>> {
+pub(crate) fn opt_int_column(arrays: &[ArrayRef], index: usize) -> Result<Option<IntColumn>> {
     match arrays.get(index) {
         Some(array) => Ok(Some(int_column(array)?)),
         None => Ok(None),
     }
 }
 
-fn opt_text_column<'a>(arrays: &'a [ArrayRef], index: usize) -> Result<Option<TextColumn<'a>>> {
+pub(crate) fn opt_text_column<'a>(
+    arrays: &'a [ArrayRef],
+    index: usize,
+) -> Result<Option<TextColumn<'a>>> {
     match arrays.get(index) {
         Some(array) => Ok(Some(text_column(array)?)),
         None => Ok(None),
@@ -1076,7 +1082,7 @@ fn initcap(value: &str, delimiters: Option<&str>) -> String {
 ///
 /// Borrowing matters: a `SUBSTR` over a 1M-row column would otherwise copy every
 /// value into a fresh `String` before slicing it.
-enum TextColumn<'a> {
+pub(crate) enum TextColumn<'a> {
     Utf8(&'a StringArray),
     Large(&'a datafusion::arrow::array::LargeStringArray),
     View(&'a StringViewArray),
@@ -1084,7 +1090,7 @@ enum TextColumn<'a> {
 }
 
 impl<'a> TextColumn<'a> {
-    fn value(&self, row: usize) -> Option<&'a str> {
+    pub(crate) fn value(&self, row: usize) -> Option<&'a str> {
         match self {
             Self::Utf8(array) => (!array.is_null(row)).then(|| array.value(row)),
             Self::Large(array) => (!array.is_null(row)).then(|| array.value(row)),
@@ -1094,7 +1100,7 @@ impl<'a> TextColumn<'a> {
     }
 }
 
-fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
+pub(crate) fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
     Ok(match array.data_type() {
         // A bare NULL literal is typed `Null`; every row is NULL, which is what
         // Snowflake does for any nullable argument.
@@ -1123,7 +1129,7 @@ fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
 
 /// Keep the input string flavour (`Utf8`/`LargeUtf8`) so a projection does not
 /// silently change wire types just because a string function touched it.
-fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<ColumnarValue> {
+pub(crate) fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<ColumnarValue> {
     if *source.data_type() == DataType::LargeUtf8 {
         let array: datafusion::arrow::array::LargeStringArray = values.into();
         return Ok(ColumnarValue::Array(Arc::new(array)));
@@ -1133,17 +1139,17 @@ fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<Columna
 
 /// Per-row integer view: integer types only, so `SUBSTR(s, 1.9)` is an error
 /// rather than a silent truncation.
-struct IntColumn {
+pub(crate) struct IntColumn {
     values: Vec<Option<i64>>,
 }
 
 impl IntColumn {
-    fn value(&self, row: usize) -> Option<i64> {
+    pub(crate) fn value(&self, row: usize) -> Option<i64> {
         self.values.get(row).copied().flatten()
     }
 }
 
-fn int_column(array: &ArrayRef) -> Result<IntColumn> {
+pub(crate) fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     macro_rules! collect {
         ($array_type:ty) => {{
             let array = array
@@ -1192,7 +1198,7 @@ fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     Ok(IntColumn { values })
 }
 
-fn type_error(array: &ArrayRef) -> DataFusionError {
+pub(crate) fn type_error(array: &ArrayRef) -> DataFusionError {
     DataFusionError::Execution(format!(
         "string function requires a VARCHAR or integer argument, got {}",
         array.data_type()

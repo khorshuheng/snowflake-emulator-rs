@@ -5,6 +5,7 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 pub mod session;
+mod str_codec;
 mod str_lex;
 mod str_rewrite;
 mod str_semantics;
@@ -1056,6 +1057,7 @@ impl Engine {
                 let name = function.func.name();
                 json_udf::function_type(name)
                     .or_else(|| str_udf::function_type(name))
+                    .or_else(|| str_codec::function_type(name))
                     .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
             }
             _ => None,

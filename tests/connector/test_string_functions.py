@@ -11,6 +11,7 @@ import pytest
 
 TEXT_TYPE_CODE = 2
 ARRAY_TYPE_CODE = 10
+BINARY_TYPE_CODE = 11
 
 
 def one(connection, sql):
@@ -445,3 +446,99 @@ def test_split_to_table_lateral_join(connection):
         assert cursor.fetchone()[0] == 3
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_split_src")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT BASE64_ENCODE('hello')", "aGVsbG8="),
+        ("SELECT BASE64_DECODE_STRING('aGVsbG8=')", "hello"),
+        # A custom alphabet replaces the last two symbols and the padding.
+        ("SELECT BASE64_DECODE_STRING('aGVsbG8.', '-_.')", "hello"),
+        # TRY_* returns NULL instead of raising.
+        ("SELECT TRY_BASE64_DECODE_STRING('!!not base64!!')", None),
+        ("SELECT HEX_ENCODE('\u00af')", "C2AF"),
+        ("SELECT HEX_ENCODE('\u00af', 0)", "c2af"),
+        ("SELECT HEX_DECODE_STRING('616263')", "abc"),
+        ("SELECT TRY_HEX_DECODE_STRING('zz')", None),
+    ],
+)
+def test_base64_and_hex(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/md5, functions/sha1, functions/sha2: hex VARCHAR output.
+        ("SELECT MD5('abc')", "900150983cd24fb0d6963f7d28e17f72"),
+        ("SELECT MD5_HEX('abc')", "900150983cd24fb0d6963f7d28e17f72"),
+        ("SELECT SHA1('abc')", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        (
+            "SELECT SHA2('abc', 256)",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        ("SELECT SHA2_HEX('abc')", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    ],
+)
+def test_digests(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_digest_binary_variants_return_bytes(connection):
+    """`MD5_BINARY` emits raw digest bytes; `MD5` emits 32 hex characters."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT MD5_BINARY('abc') AS b, MD5('abc') AS h")
+    binary, text = cursor.fetchone()
+    # The connector hands BINARY back as bytes-like.
+    assert bytes(binary) == bytes.fromhex("900150983cd24fb0d6963f7d28e17f72")
+    assert len(text) == 32
+    described = {column.name: column for column in cursor.description}
+    assert described["B"].type_code == BINARY_TYPE_CODE
+
+
+@pytest.mark.parametrize("method", ["SNAPPY", "ZLIB", "ZLIB(9)", "ZSTD", "ZSTD(3)", "BZ2", "bz2"])
+def test_compression_round_trip(connection, method):
+    sql = (
+        "SELECT DECOMPRESS_STRING(COMPRESS('the quick brown fox', "
+        f"'{method}'), '{method}')"
+    )
+    assert one(connection, sql) == "the quick brown fox"
+
+
+def test_unknown_compression_method_fails(connection):
+    with pytest.raises(Exception):
+        one(connection, "SELECT COMPRESS('x', 'LZ4')")
+
+
+def test_uuid_string_versions(connection):
+    value = one(connection, "SELECT UUID_STRING()")
+    assert len(value) == 36 and value[14] == "4"
+    named = one(
+        connection,
+        "SELECT UUID_STRING('00000000-0000-0000-0000-000000000000', 'abc')",
+    )
+    assert named[14] == "5"
+    # Version 5 is a pure function of namespace and name.
+    again = one(
+        connection,
+        "SELECT UUID_STRING('00000000-0000-0000-0000-000000000000', 'abc')",
+    )
+    assert named == again
+
+
+def test_randstr_is_deterministic_per_generator(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT RANDSTR(10, 7) AS a, RANDSTR(10, 7) AS b, RANDSTR(10, 8) AS c")
+    first, second, other = cursor.fetchone()
+    assert first == second
+    assert first != other
+    assert len(first) == 10
+
+
+def test_hash_is_order_insensitive_and_never_null(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT HASH('a', NULL) = HASH(NULL, 'a') AS same, HASH('a') = HASH('b') AS diff")
+    assert cursor.fetchone() == (True, False)
+    cursor.execute("SELECT HASH(NULL) IS NOT NULL")
+    assert cursor.fetchone()[0] is True
