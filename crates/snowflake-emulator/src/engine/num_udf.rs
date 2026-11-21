@@ -1389,7 +1389,7 @@ impl ScalarUDFImpl for NumToNumberUdf {
             };
             let text = match &mask {
                 Some(mask) => match crate::engine::num_format::clean_input(mask, text) {
-                    Some(cleaned) => std::borrow::Cow::Owned(cleaned),
+                    Some(cleaned) => cleaned,
                     None if self.fallible => {
                         output.push(None);
                         continue;

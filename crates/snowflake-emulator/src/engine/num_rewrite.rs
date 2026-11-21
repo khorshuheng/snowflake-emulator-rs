@@ -909,7 +909,7 @@ mod tests {
         // element is still rejected at rewrite time.
         assert_eq!(
             rewrite("SELECT TO_NUMBER('1', '99.9')"),
-            "SELECT sf_num_to_number('1', 38, 0, '|0|0')"
+            "SELECT sf_num_to_number('1', 38, 0, '|0|0|')"
         );
         assert!(try_rewrite("SELECT TO_NUMBER('1', '0X')").is_err());
         assert!(try_rewrite("SELECT TO_NUMBER('1', 'EEEE')").is_err());

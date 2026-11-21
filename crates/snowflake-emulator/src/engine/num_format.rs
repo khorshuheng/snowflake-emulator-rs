@@ -11,30 +11,32 @@
 //! are stripped), digit-group separators are optional, `MI` also matches `+`,
 //! and a `0` element still requires a digit in that position.
 
+use std::borrow::Cow;
+
 use crate::error::EmulatorError;
 
 /// A parsed numeric mask, encoded compactly so it can travel to the UDF as a
 /// scalar string argument (the rewrite decides the mask, the UDF applies it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NumberMask {
     /// `,` present: group separators are optional in the input (lax mode).
     pub group: bool,
-    /// `$` present: a currency symbol may appear in the input.
+    /// `$` present before the digits: a currency symbol may appear there.
     pub currency: bool,
     /// `S`/`MI` appears after the last digit, so a trailing sign is accepted.
     pub trailing_sign: bool,
-    /// An exponent element is present, so exponent notation is accepted.
-    pub exponent: bool,
     /// `TM9`: text-minimal, a plain number with no fixed digit positions.
     pub tm9: bool,
     /// Number of `0` elements in the integer part: that many digits are required.
     pub integer_zeros: u8,
     /// Number of `0` elements in the fraction part.
     pub fraction_zeros: u8,
+    /// Digits between group separators, *right to left* (`999,999` -> `[3, 3]`).
+    pub group_sizes: Vec<u8>,
 }
 
 impl NumberMask {
-    pub(crate) fn encode(self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let mut flags = String::new();
         if self.group {
             flags.push('g');
@@ -45,13 +47,19 @@ impl NumberMask {
         if self.trailing_sign {
             flags.push('t');
         }
-        if self.exponent {
-            flags.push('e');
-        }
         if self.tm9 {
             flags.push('m');
         }
-        format!("{flags}|{}|{}", self.integer_zeros, self.fraction_zeros)
+        let sizes = self
+            .group_sizes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{flags}|{}|{}|{sizes}",
+            self.integer_zeros, self.fraction_zeros
+        )
     }
 
     pub(crate) fn decode(encoded: &str) -> Option<Self> {
@@ -59,17 +67,23 @@ impl NumberMask {
         let flags = parts.next()?;
         let integer_zeros = parts.next()?.parse().ok()?;
         let fraction_zeros = parts.next()?.parse().ok()?;
+        let sizes = parts.next()?;
         if parts.next().is_some() {
             return None;
         }
+        let group_sizes = sizes
+            .split(',')
+            .filter(|size| !size.is_empty())
+            .map(|size| size.parse().ok())
+            .collect::<Option<Vec<u8>>>()?;
         Some(Self {
             group: flags.contains('g'),
             currency: flags.contains('c'),
             trailing_sign: flags.contains('t'),
-            exponent: flags.contains('e'),
             tm9: flags.contains('m'),
             integer_zeros,
             fraction_zeros,
+            group_sizes,
         })
     }
 }
@@ -88,16 +102,19 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
         group: false,
         currency: false,
         trailing_sign: false,
-        exponent: false,
         tm9: false,
         integer_zeros: 0,
         fraction_zeros: 0,
+        group_sizes: Vec::new(),
     };
     let mut seen_digit = false;
     let mut after_decimal = false;
     let mut decimal_seen = false;
+    let mut currency_seen = false;
     let mut digit_positions: Vec<usize> = Vec::new();
     let mut sign_position: Option<usize> = None;
+    let mut digits_since_separator: u8 = 0;
+    let mut separators = 0usize;
     let mut index = 0;
     while index < characters.len() {
         let character = characters[index];
@@ -133,6 +150,9 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
             '9' | '0' => {
                 seen_digit = true;
                 digit_positions.push(index - 1);
+                if !after_decimal {
+                    digits_since_separator = digits_since_separator.saturating_add(1);
+                }
                 if character == '0' {
                     if after_decimal {
                         parsed.fraction_zeros = parsed.fraction_zeros.saturating_add(1);
@@ -149,13 +169,25 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
                 after_decimal = true;
             }
             ',' => {
-                if !seen_digit || after_decimal {
+                if !seen_digit || after_decimal || digits_since_separator == 0 {
                     // A group separator only makes sense between integer digits.
                     return Err(unsupported(mask, ","));
                 }
                 parsed.group = true;
+                // Recorded left to right, then reversed for right-aligned checks.
+                parsed.group_sizes.push(digits_since_separator);
+                digits_since_separator = 0;
+                separators += 1;
             }
-            '$' => parsed.currency = true,
+            '$' => {
+                // Snowflake prints the currency symbol before the digits; a `$`
+                // after them would be a literal in the middle of the number.
+                if currency_seen || seen_digit {
+                    return Err(unsupported(mask, "$"));
+                }
+                currency_seen = true;
+                parsed.currency = true;
+            }
             other => return Err(unsupported(mask, &other.to_string())),
         }
     }
@@ -164,8 +196,33 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
             "TO_NUMBER format model '{mask}' has no digit element"
         )));
     }
-    if let (Some(sign), Some(last)) = (sign_position, digit_positions.last()) {
-        parsed.trailing_sign = sign > *last;
+    if parsed.tm9 && seen_digit {
+        return Err(EmulatorError::Unsupported(format!(
+            "TO_NUMBER format model '{mask}' combines TM9 with fixed digit positions"
+        )));
+    }
+    // A trailing separator has no digits after it.
+    if separators > 0 && digits_since_separator == 0 {
+        return Err(unsupported(mask, ","));
+    }
+    // The leftmost group (the digits before the first separator) is the last one
+    // recorded; append it and reverse to right-to-left order.
+    if separators > 0 {
+        parsed.group_sizes.push(digits_since_separator);
+        parsed.group_sizes.reverse();
+    }
+    if let Some(sign) = sign_position {
+        let before = digit_positions.iter().any(|position| *position < sign);
+        let after = digit_positions.iter().any(|position| *position > sign);
+        // A sign placeholder is only valid at the start or the end.
+        if before && after {
+            return Err(EmulatorError::Unsupported(format!(
+                "TO_NUMBER format model '{mask}': a sign element must be leading or trailing"
+            )));
+        }
+        if let Some(last) = digit_positions.last() {
+            parsed.trailing_sign = sign > *last;
+        }
     }
     Ok(parsed)
 }
@@ -173,7 +230,7 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
 /// Turn an input string into a plain numeric literal, or `None` when it does not
 /// match the mask. `None` becomes an error for `TO_NUMBER` and NULL for
 /// `TRY_TO_NUMBER`.
-pub(crate) fn clean_input(mask: &NumberMask, text: &str) -> Option<String> {
+pub(crate) fn clean_input<'a>(mask: &NumberMask, text: &'a str) -> Option<Cow<'a, str>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -181,49 +238,115 @@ pub(crate) fn clean_input(mask: &NumberMask, text: &str) -> Option<String> {
     if !mask.currency && trimmed.contains('$') {
         return None;
     }
-    // Spaces are padding in a fixed-position model and are allowed between the
-    // sign and the digits in lax mode.
-    let mut body: String = trimmed
-        .chars()
-        .filter(|character| !character.is_whitespace() && *character != '$')
-        .collect();
-    if !mask.exponent && body.contains(['e', 'E']) {
-        return None;
-    }
-    if mask.group {
-        body.retain(|character| character != ',');
-    } else if body.contains(',') {
-        return None;
-    }
-    let mut negative = false;
-    if let Some(rest) = body.strip_prefix('-') {
-        negative = true;
-        body = rest.to_string();
-    } else if let Some(rest) = body.strip_prefix('+') {
-        body = rest.to_string();
-    }
-    if mask.trailing_sign {
-        if let Some(rest) = body.strip_suffix('-') {
-            negative = !negative;
-            body = rest.to_string();
-        } else if let Some(rest) = body.strip_suffix('+') {
-            body = rest.to_string();
+    if mask.currency
+        && let Some(currency) = trimmed.find('$')
+    {
+        // The symbol belongs before the first digit, and never twice.
+        let first_digit = trimmed.find(|character: char| character.is_ascii_digit())?;
+        if currency > first_digit || trimmed[currency + 1..].contains('$') {
+            return None;
         }
     }
+    // No mask in the supported subset has an exponent element, so exponent
+    // notation never matches a mask.
+    if trimmed.contains(['e', 'E']) {
+        return None;
+    }
+    // A leading sign is part of the literal (`parse_decimal` handles it), so it
+    // is only taken apart when the mask puts the sign *after* the digits.
+    let mut negative = false;
+    let mut core = trimmed;
+    if mask.trailing_sign {
+        if let Some(rest) = core.strip_prefix('-') {
+            negative = true;
+            core = rest;
+        } else if let Some(rest) = core.strip_prefix('+') {
+            core = rest;
+        }
+        if let Some(rest) = core.strip_suffix('-') {
+            negative = !negative;
+            core = rest;
+        } else if let Some(rest) = core.strip_suffix('+') {
+            core = rest;
+        }
+    }
+    // Group separators are optional, but where they appear their digit counts
+    // must match the mask, and they never appear in the fraction.
+    if core.contains(',') {
+        if !mask.group {
+            return None;
+        }
+        let (integer, fraction) = match core.split_once('.') {
+            Some((integer, fraction)) => (integer, fraction),
+            None => (core, ""),
+        };
+        if fraction.contains(',') || !group_matches(mask, integer) {
+            return None;
+        }
+    }
+    let needs_cleanup = core
+        .chars()
+        .any(|character| character.is_whitespace() || character == '$' || character == ',');
+    let body: Cow<'a, str> = if needs_cleanup {
+        Cow::Owned(
+            core.chars()
+                .filter(|character| {
+                    !character.is_whitespace() && *character != '$' && *character != ','
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(core)
+    };
     if body.is_empty() || !body.chars().any(|character| character.is_ascii_digit()) {
         return None;
     }
     // A `0` element requires a digit in that position (lax mode keeps this rule).
     let (integer, fraction) = match body.split_once('.') {
         Some((integer, fraction)) => (integer, fraction),
-        None => (body.as_str(), ""),
+        None => (body.as_ref(), ""),
     };
     let integers = integer.chars().filter(char::is_ascii_digit).count();
     let fractions = fraction.chars().filter(char::is_ascii_digit).count();
     if integers < usize::from(mask.integer_zeros) || fractions < usize::from(mask.fraction_zeros) {
         return None;
     }
-    Some(if negative { format!("-{body}") } else { body })
+    Some(if negative {
+        Cow::Owned(format!("-{body}"))
+    } else {
+        body
+    })
+}
+
+/// Whether the integer part's separators match the mask's group sizes. Compared
+/// from the right, so `999,999` accepts `1,234` and `123` but not `12,34`.
+fn group_matches(mask: &NumberMask, integer: &str) -> bool {
+    let integer = integer.trim_start_matches(['+', '-']);
+    let groups: Vec<&str> = integer.split(',').collect();
+    if groups.len() == 1 {
+        // Separators are optional in lax mode.
+        return true;
+    }
+    if mask.group_sizes.is_empty() || groups.len() > mask.group_sizes.len() {
+        return false;
+    }
+    for (offset, group) in groups.iter().rev().enumerate() {
+        if group.is_empty() || !group.chars().all(|character| character.is_ascii_digit()) {
+            return false;
+        }
+        let expected = usize::from(mask.group_sizes[offset]);
+        let length = group.chars().count();
+        let leftmost = offset + 1 == groups.len();
+        if leftmost {
+            // The leading group may be shorter than the mask's, never longer.
+            if length > expected {
+                return false;
+            }
+        } else if length != expected {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -235,7 +358,7 @@ mod tests {
     }
 
     fn clean(text_mask: &str, input: &str) -> Option<String> {
-        clean_input(&mask(text_mask), input)
+        clean_input(&mask(text_mask), input).map(|value| value.into_owned())
     }
 
     #[test]
@@ -253,7 +376,59 @@ mod tests {
         assert_eq!(clean("999.9S", "12.5+"), Some("12.5".into()));
         // TM9 is a plain number.
         assert_eq!(clean("TM9", "1.5"), Some("1.5".into()));
-        assert_eq!(mask("TM9").encode(), "m|0|0");
+        assert_eq!(mask("TM9").encode(), "m|0|0|");
+    }
+
+    #[test]
+    fn no_allocation_for_a_plain_input() {
+        let parsed = mask("TM9");
+        assert!(matches!(
+            clean_input(&parsed, "12.5"),
+            Some(Cow::Borrowed("12.5"))
+        ));
+        // A leading minus is already part of the literal.
+        assert!(matches!(
+            clean_input(&parsed, "-12.5"),
+            Some(Cow::Borrowed("-12.5"))
+        ));
+        // Trimming a borrowed slice needs no allocation.
+        assert!(matches!(
+            clean_input(&parsed, " 12.5"),
+            Some(Cow::Borrowed("12.5"))
+        ));
+        // An interior space has to be filtered out, so this one is owned.
+        assert!(matches!(
+            clean_input(&parsed, "1 2.5"),
+            Some(Cow::Owned(_))
+        ));
+    }
+
+    #[test]
+    fn group_separator_positions_must_match() {
+        // Right-aligned comparison against `[3, 3]`.
+        assert_eq!(clean("9,999.99", "1,234.56"), Some("1234.56".into()));
+        assert_eq!(clean("99,999.99", "12,345.67"), Some("12345.67".into()));
+        // More integer digits than the mask has positions does not match.
+        assert_eq!(clean("9,999.99", "12,345.67"), None);
+        // The leading group may be shorter, the others must match.
+        assert_eq!(clean("999,999.99", "1,234.56"), Some("1234.56".into()));
+        assert_eq!(clean("999,999.99", "123.45"), Some("123.45".into()));
+        // Mismatched groups are rejected instead of concatenated.
+        assert_eq!(clean("9,999.99", "12,34.56"), None);
+        assert_eq!(clean("9,999.99", "1234,56"), None);
+        assert_eq!(clean("999,999.99", "1,2345.56"), None);
+        // More separators than the mask allows.
+        assert_eq!(clean("9,999", "1,234,567"), None);
+        // A separator in the fraction is never valid.
+        assert_eq!(clean("999,999.99", "1234.5,6"), None);
+    }
+
+    #[test]
+    fn currency_must_sit_before_the_digits() {
+        assert_eq!(clean("$99", "$12"), Some("12".into()));
+        assert_eq!(clean("$99", "-$12"), Some("-12".into()));
+        assert_eq!(clean("$99", "1$2"), None);
+        assert_eq!(clean("$99", "$1$2"), None);
     }
 
     #[test]
@@ -270,8 +445,9 @@ mod tests {
         assert_eq!(clean("999.99", "$1.50"), None);
         // Group separators only when the mask allows them.
         assert_eq!(clean("999.99", "1,234.56"), None);
-        // Exponent only when the mask has an exponent element.
+        // Exponent notation never matches a mask.
         assert_eq!(clean("999.99", "1e3"), None);
+        assert_eq!(clean("TM9", "1.5e3"), None);
         // Nothing numeric at all.
         assert_eq!(clean("999.99", "abc"), None);
         assert_eq!(clean("999.99", ""), None);
@@ -292,11 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_masks_are_rejected() {
+        // A sign element belongs at the start or the end.
+        assert!(parse_mask("99S99").is_err());
+        assert!(parse_mask("9S9").is_err());
+        // A separator needs digits on both sides.
+        assert!(parse_mask("9,").is_err());
+        assert!(parse_mask(",9").is_err());
+        assert!(parse_mask("9,,9").is_err());
+        // TM9 is text-minimal, not a fixed-position model.
+        assert!(parse_mask("TM999.99").is_err());
+        // The currency symbol belongs before the digits.
+        assert!(parse_mask("99$").is_err());
+        assert!(parse_mask("$9$").is_err());
+    }
+
+    #[test]
     fn mask_encoding_round_trips() {
-        for text in ["999", "0000", "999.99", "999,999.99", "$9.9MI", "FM999", "TM9"] {
+        for text in [
+            "999",
+            "0000",
+            "999.99",
+            "999,999.99",
+            "$9.9MI",
+            "FM999",
+            "TM9",
+            "9,999,999",
+        ] {
             let parsed = mask(text);
             assert_eq!(NumberMask::decode(&parsed.encode()), Some(parsed), "{text}");
         }
         assert_eq!(NumberMask::decode("garbage"), None);
+        assert_eq!(NumberMask::decode("g|0|0"), None);
     }
 }
