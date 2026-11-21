@@ -5,6 +5,7 @@ mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod select_rewrite;
 pub mod session;
 mod stage;
 mod stage_file_format;
@@ -41,7 +42,7 @@ use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
     ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType,
-    TimestampTypeMapping, snowflake_name,
+    TimestampTypeMapping, is_hidden_column, snowflake_name,
 };
 
 use self::bindings::{
@@ -96,6 +97,13 @@ impl Engine {
                 ));
             }
             return self.execute_text_stage_command(session, command).await;
+        }
+        if select_rewrite::select_into_variable(request.sql) {
+            return Err(EmulatorError::Unsupported(
+                "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator \
+                 does not implement"
+                    .to_string(),
+            ));
         }
         // `COPY INTO ... FROM (SELECT ...)` cannot go through sqlparser: the
         // parenthesised source is only understood as a stage column list, so the
@@ -1111,7 +1119,7 @@ impl Engine {
         let schema = plan.schema();
         let mut columns = Vec::with_capacity(schema.fields().len());
         for (index, (qualifier, field)) in schema.iter().enumerate() {
-            if field.name().starts_with(HIDDEN_OFFSET_PREFIX) {
+            if is_hidden_column(field.name()) {
                 continue;
             }
             let mut declared = self
@@ -1446,6 +1454,13 @@ impl Engine {
             return context;
         };
         let columns = provider_table.columns();
+        // The wildcard expander must see the columns the row source *produces*.
+        // For an aliased derived table that is the subquery's own projection, not
+        // the base table's catalog columns.
+        let visible_columns =
+            select_rewrite::visible_relation_columns(session, &select.from[0].relation)
+                .await
+                .unwrap_or_default();
         tz_rewrite::TzContext {
             table_key,
             table_name: table,
@@ -1454,7 +1469,7 @@ impl Engine {
                 .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
                 .map(|column| column.name.clone())
                 .collect(),
-            visible_columns: columns.iter().map(|column| column.name.clone()).collect(),
+            visible_columns,
             ..context
         }
     }
@@ -1820,6 +1835,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        select_rewrite::rewrite_statement(session, &mut statement).await?;
         self.rewrite_flatten_statement(session, &mut statement)
             .await;
         self.rewrite_tz_projection(session, &mut statement).await?;
@@ -2354,7 +2370,7 @@ fn strip_hidden_columns(
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, field)| field.name().starts_with(HIDDEN_OFFSET_PREFIX))
+        .filter(|(_, field)| is_hidden_column(field.name()))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     if hidden_indices.is_empty() {
@@ -2382,7 +2398,11 @@ fn strip_hidden_columns(
     let mut offsets = HashMap::new();
     for hidden_index in hidden_indices {
         let name = schema.field(hidden_index).name();
-        let suffix = name.strip_prefix(HIDDEN_OFFSET_PREFIX).unwrap_or(name);
+        let Some(suffix) = name.strip_prefix(HIDDEN_OFFSET_PREFIX) else {
+            // Other hidden columns (for example the `TOP ... WITH TIES` ranking
+            // keys) are dropped without further interpretation.
+            continue;
+        };
         if let Some(position) = suffix
             .strip_prefix('#')
             .and_then(|position| position.parse::<usize>().ok())

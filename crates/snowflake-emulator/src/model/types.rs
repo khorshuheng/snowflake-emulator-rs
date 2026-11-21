@@ -11,6 +11,14 @@ pub const DEFAULT_TEMPORAL_PRECISION: u8 = 9;
 pub const MAX_VARCHAR_LENGTH: u64 = 134_217_728;
 pub const MAX_BINARY_LENGTH: u64 = 67_108_864;
 pub const HIDDEN_OFFSET_PREFIX: &str = "__sf_offset_";
+/// Prefix of every column the emulator adds for its own bookkeeping (hidden
+/// `TIMESTAMP_TZ` offsets, `TOP ... WITH TIES` ranking keys). Such columns are
+/// removed from the result before it is returned to the client.
+pub const HIDDEN_PREFIX: &str = "__sf_";
+
+pub fn is_hidden_column(name: &str) -> bool {
+    name.starts_with(HIDDEN_PREFIX)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimestampTypeMapping {
