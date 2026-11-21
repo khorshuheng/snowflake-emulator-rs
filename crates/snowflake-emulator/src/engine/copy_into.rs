@@ -729,7 +729,6 @@ impl Engine {
         let plan = UnloadPlan {
             format: &format,
             header,
-            columns: &columns,
             names,
         };
         // CSV and JSON files are buffered so `MAX_FILE_SIZE` can split them; the
@@ -1059,7 +1058,6 @@ fn copy_source_files(
 struct UnloadPlan<'a> {
     format: &'a StageFileFormat,
     header: bool,
-    columns: &'a SchemaRef,
     /// Snowflake-visible column names, used for CSV headers and JSON keys.
     names: &'a [String],
 }
