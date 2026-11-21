@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
@@ -14,7 +15,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    CatalogSnapshot, CatalogStore, DatabaseSnapshot, DeltaStats, SchemaSnapshot, delta_stats,
+    CatalogSnapshot, CatalogStore, DatabaseSnapshot, DeltaStats, SchemaSnapshot, SnowflakeTable,
+    TableKind, TempStore, delta_stats,
 };
 use crate::error::EmulatorError;
 use crate::model::types::{DeclaredColumn, snowflake_type_for_arrow};
@@ -185,15 +187,54 @@ pub struct InformationSchemaTable {
     view: InfoSchemaView,
     database: String,
     catalog: Weak<CatalogStore>,
+    /// Present when the view is served through a session context, in which case
+    /// the rows of that session's temporary tables are merged in.
+    temp: Option<Arc<TempStore>>,
+}
+
+/// A temporary table of the querying session, as seen by the metadata views.
+struct TempTableEntry {
+    name: String,
+    columns: Vec<DeclaredColumn>,
+    path: std::path::PathBuf,
 }
 
 impl InformationSchemaTable {
-    pub fn new(view: InfoSchemaView, database: String, catalog: Weak<CatalogStore>) -> Self {
+    pub fn new(
+        view: InfoSchemaView,
+        database: String,
+        catalog: Weak<CatalogStore>,
+        temp: Option<Arc<TempStore>>,
+    ) -> Self {
         Self {
             view,
             database,
             catalog,
+            temp,
         }
+    }
+
+    /// Temporary tables of the querying session in one schema, sorted by name.
+    async fn session_temp_tables(&self, database: &str, schema: &str) -> Vec<TempTableEntry> {
+        let Some(temp) = &self.temp else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for name in temp.table_names(database, schema) {
+            let Some(provider) = temp.table_provider(database, schema, &name).await else {
+                continue;
+            };
+            let Some(table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            entries.push(TempTableEntry {
+                name,
+                columns: table.columns().to_vec(),
+                path: table.path().to_path_buf(),
+            });
+        }
+        entries
     }
 
     async fn rows(&self, snapshot: &CatalogSnapshot) -> Result<Vec<Vec<Value>>, EmulatorError> {
@@ -223,9 +264,31 @@ impl InformationSchemaTable {
                 if schema.name == "information_schema" {
                     continue;
                 }
-                for table in &schema.tables {
+                // A temporary table shadows a permanent one of the same name for
+                // the session that owns it, so the shadowed row is not repeated.
+                let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
+                for table in &temp_tables {
                     let stats = delta_stats(&table.path).await;
-                    rows.push(table_row(database, schema, &table.name, stats));
+                    rows.push(table_row(
+                        database,
+                        schema,
+                        &table.name,
+                        TableKind::Temporary,
+                        stats,
+                    ));
+                }
+                for table in &schema.tables {
+                    if temp_tables.iter().any(|temp| temp.name == table.name) {
+                        continue;
+                    }
+                    let stats = delta_stats(&table.path).await;
+                    rows.push(table_row(
+                        database,
+                        schema,
+                        &table.name,
+                        table.properties.kind,
+                        stats,
+                    ));
                 }
             }
             for view in InfoSchemaView::ALL {
@@ -248,7 +311,16 @@ impl InformationSchemaTable {
                 if schema.name == "information_schema" {
                     continue;
                 }
+                let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
+                for table in &temp_tables {
+                    for (index, column) in table.columns.iter().enumerate() {
+                        rows.push(column_row(database, schema, &table.name, column, index + 1));
+                    }
+                }
                 for table in &schema.tables {
+                    if temp_tables.iter().any(|temp| temp.name == table.name) {
+                        continue;
+                    }
                     for (index, column) in table.columns.iter().enumerate() {
                         rows.push(column_row(database, schema, &table.name, column, index + 1));
                     }
@@ -280,7 +352,7 @@ impl InformationSchemaTable {
                         database.name.to_uppercase(),
                         schema.name.to_uppercase(),
                         Value::Null,
-                        "N",
+                        yes_no(schema.is_transient),
                         "N",
                         1,
                         Value::Null,
@@ -341,7 +413,7 @@ impl InformationSchemaTable {
                 json!([
                     database.name.to_uppercase(),
                     Value::Null,
-                    "N",
+                    yes_no(database.is_transient),
                     Value::Null,
                     Value::Null,
                     Value::Null,
@@ -399,6 +471,10 @@ fn number(name: &str) -> Field {
 
 fn boolean(name: &str) -> Field {
     Field::new(name.to_lowercase(), DataType::Boolean, true)
+}
+
+fn yes_no(value: bool) -> Value {
+    Value::from(if value { "YES" } else { "NO" })
 }
 
 fn timestamp(name: &str) -> Field {
@@ -464,6 +540,7 @@ fn table_row(
     database: &DatabaseSnapshot,
     schema: &SchemaSnapshot,
     table: &str,
+    kind: TableKind,
     stats: Option<DeltaStats>,
 ) -> Vec<Value> {
     let (row_count, bytes, created, last_altered) = match stats {
@@ -480,8 +557,8 @@ fn table_row(
         schema.name.to_uppercase(),
         table.to_uppercase(),
         Value::Null,
-        "BASE TABLE",
-        "N",
+        kind.table_type(),
+        kind.is_transient_flag(),
         Value::Null,
         row_count,
         bytes,
@@ -500,7 +577,7 @@ fn table_row(
         Value::Null,
         false,
         Value::Null,
-        "N",
+        kind.is_temporary_flag(),
         "N",
         "N",
         "N",

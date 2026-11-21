@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -41,14 +41,22 @@ pub struct CatalogSnapshot {
 #[derive(Debug, Clone)]
 pub struct DatabaseSnapshot {
     pub name: String,
+    /// `CREATE TRANSIENT DATABASE`, recorded by a marker file.
+    pub is_transient: bool,
     pub schemas: Vec<SchemaSnapshot>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SchemaSnapshot {
     pub name: String,
+    /// `CREATE TRANSIENT SCHEMA`, recorded by a marker file.
+    pub is_transient: bool,
     pub tables: Vec<TableSnapshot>,
 }
+
+/// Marker written inside a database or schema directory to record that it was
+/// created with `CREATE TRANSIENT {DATABASE,SCHEMA}`.
+const TRANSIENT_MARKER: &str = ".sfemu_transient";
 
 #[derive(Debug, Clone)]
 pub struct TableSnapshot {
@@ -176,6 +184,32 @@ impl TableKind {
             Self::Temporary => "TEMPORARY",
         }
     }
+
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient)
+    }
+
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Temporary)
+    }
+
+    /// Value reported by `INFORMATION_SCHEMA.TABLES.table_type`.
+    pub fn table_type(&self) -> &'static str {
+        match self {
+            Self::Temporary => "TEMPORARY TABLE",
+            _ => "BASE TABLE",
+        }
+    }
+
+    /// Value reported by `INFORMATION_SCHEMA.TABLES.is_transient`.
+    pub fn is_transient_flag(&self) -> &'static str {
+        if self.is_transient() { "YES" } else { "NO" }
+    }
+
+    /// Value reported by `INFORMATION_SCHEMA.TABLES.is_temporary`.
+    pub fn is_temporary_flag(&self) -> &'static str {
+        if self.is_temporary() { "YES" } else { "NO" }
+    }
 }
 
 /// Table-level DDL metadata that Snowflake surfaces through `SHOW TABLES`,
@@ -234,6 +268,10 @@ pub struct CatalogStore {
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
     /// generate the same value twice.
     sequences: Arc<Mutex<HashMap<String, i64>>>,
+    /// Databases and schemas created with `TRANSIENT`, mirrored in
+    /// [`TRANSIENT_MARKER`] files so the flag survives a restart.
+    transient_databases: Arc<RwLock<HashSet<String>>>,
+    transient_schemas: Arc<RwLock<HashSet<(String, String)>>>,
 }
 
 impl CatalogStore {
@@ -247,6 +285,8 @@ impl CatalogStore {
             databases: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
+            transient_databases: Arc::new(RwLock::new(HashSet::new())),
+            transient_schemas: Arc::new(RwLock::new(HashSet::new())),
         };
         store.load_existing().await?;
         Ok(store)
@@ -316,12 +356,32 @@ impl CatalogStore {
                     // Bookkeeping directories such as the session temp root.
                     continue;
                 }
+                // Namespaces are restored even when they hold no tables, so an
+                // empty `CREATE SCHEMA` survives a restart along with its
+                // transient marker.
+                self.ensure_database(&database).await?;
+                if database_entry.path().join(TRANSIENT_MARKER).exists() {
+                    self.transient_databases
+                        .write()
+                        .await
+                        .insert(database.clone());
+                }
                 for schema_entry in std::fs::read_dir(database_entry.path())? {
                     let schema_entry = schema_entry?;
                     if !schema_entry.file_type()?.is_dir() {
                         continue;
                     }
                     let schema = schema_entry.file_name().to_string_lossy().to_string();
+                    if schema.starts_with('.') || schema == normalize("information_schema") {
+                        continue;
+                    }
+                    self.ensure_schema(&database, &schema).await?;
+                    if schema_entry.path().join(TRANSIENT_MARKER).exists() {
+                        self.transient_schemas
+                            .write()
+                            .await
+                            .insert((database.clone(), schema.clone()));
+                    }
                     for table_entry in std::fs::read_dir(schema_entry.path())? {
                         let table_entry = table_entry?;
                         if !table_entry.file_type()?.is_dir() {
@@ -508,15 +568,7 @@ impl CatalogStore {
         if catalog.schema("information_schema").is_some() {
             return Ok(());
         }
-        let schema_provider: Arc<dyn SchemaProvider> = Arc::new(MemorySchemaProvider::new());
-        for view in InfoSchemaView::ALL {
-            let provider =
-                InformationSchemaTable::new(view, database.to_uppercase(), Arc::downgrade(&store));
-            schema_provider.register_table(
-                view.name().to_lowercase(),
-                Arc::new(provider) as Arc<dyn TableProvider>,
-            )?;
-        }
+        let schema_provider = information_schema_provider(database, &store, None)?;
         let _ = catalog.register_schema("information_schema", schema_provider)?;
         Ok(())
     }
@@ -531,6 +583,11 @@ impl CatalogStore {
             .collect::<Vec<_>>();
         let mut databases = Vec::with_capacity(catalogs.len());
         for (database_name, catalog) in catalogs {
+            let is_transient = self
+                .transient_databases
+                .read()
+                .await
+                .contains(&database_name);
             let mut schema_names = catalog.schema_names();
             schema_names.sort();
             let mut schemas = Vec::with_capacity(schema_names.len());
@@ -555,17 +612,76 @@ impl CatalogStore {
                         }
                     }
                 }
+                let is_transient = self
+                    .transient_schemas
+                    .read()
+                    .await
+                    .contains(&(database_name.clone(), schema_name.clone()));
                 schemas.push(SchemaSnapshot {
                     name: schema_name,
+                    is_transient,
                     tables,
                 });
             }
             databases.push(DatabaseSnapshot {
                 name: database_name,
+                is_transient,
                 schemas,
             });
         }
         CatalogSnapshot { databases }
+    }
+
+    /// Record (or clear) that a database was created with `TRANSIENT`.
+    pub async fn set_database_transient(
+        &self,
+        database: &str,
+        transient: bool,
+    ) -> Result<(), EmulatorError> {
+        let key = normalize(database);
+        let path = self.root.join(&key);
+        let marker = path.join(TRANSIENT_MARKER);
+        if transient {
+            self.transient_databases.write().await.insert(key);
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(marker, b"")?;
+        } else {
+            self.transient_databases.write().await.remove(&key);
+            if marker.exists() {
+                std::fs::remove_file(marker)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record (or clear) that a schema was created with `TRANSIENT`.
+    pub async fn set_schema_transient(
+        &self,
+        database: &str,
+        schema: &str,
+        transient: bool,
+    ) -> Result<(), EmulatorError> {
+        let database_key = normalize(database);
+        let schema_key = normalize(schema);
+        let path = self.database_path(database).join(&schema_key);
+        let marker = path.join(TRANSIENT_MARKER);
+        if transient {
+            self.transient_schemas
+                .write()
+                .await
+                .insert((database_key, schema_key));
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(marker, b"")?;
+        } else {
+            self.transient_schemas
+                .write()
+                .await
+                .remove(&(database_key, schema_key));
+            if marker.exists() {
+                std::fs::remove_file(marker)?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn ensure_schema(
@@ -868,6 +984,10 @@ impl CatalogStore {
             .deregister_schema(&normalize(schema), true)?
             .is_some();
         if removed {
+            self.transient_schemas
+                .write()
+                .await
+                .remove(&(key, normalize(schema)));
             let path = self.database_path(database).join(normalize(schema));
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -880,6 +1000,11 @@ impl CatalogStore {
         let key = normalize(database);
         let removed = self.databases.write().await.remove(&key).is_some();
         if removed {
+            self.transient_databases.write().await.remove(&key);
+            self.transient_schemas
+                .write()
+                .await
+                .retain(|(database, _)| database != &key);
             let path = self.root.join(&key);
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -910,6 +1035,32 @@ pub fn sequence_key(database: &str, schema: &str, table: &str, column: &str) -> 
         normalize(table),
         normalize(column)
     )
+}
+
+/// Build the `INFORMATION_SCHEMA` schema of `database`.
+///
+/// `temp` is the querying session's temporary namespace. Passing it makes the
+/// views include that session's temporary tables and nobody else's, which is
+/// how Snowflake scopes them.
+pub fn information_schema_provider(
+    database: &str,
+    store: &Arc<CatalogStore>,
+    temp: Option<Arc<TempStore>>,
+) -> Result<Arc<dyn SchemaProvider>, EmulatorError> {
+    let schema_provider: Arc<dyn SchemaProvider> = Arc::new(MemorySchemaProvider::new());
+    for view in InfoSchemaView::ALL {
+        let provider = InformationSchemaTable::new(
+            view,
+            database.to_uppercase(),
+            Arc::downgrade(store),
+            temp.clone(),
+        );
+        schema_provider.register_table(
+            view.name().to_lowercase(),
+            Arc::new(provider) as Arc<dyn TableProvider>,
+        )?;
+    }
+    Ok(schema_provider)
 }
 
 pub fn normalize(identifier: &str) -> String {

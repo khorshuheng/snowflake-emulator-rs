@@ -33,8 +33,10 @@ Implemented:
   the namespace; `CREATE DATABASE` creates the `PUBLIC` schema like Snowflake
 - `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by
   `SHOW TABLES`: table kind, `COMMENT`, `CLUSTER BY`, `DATA_RETENTION_TIME_IN_DAYS`
-- Session-scoped `TEMPORARY` tables, kept outside the permanent storage tree and
-  dropped when the session ends
+- Session-scoped `TRANSIENT`/`TEMPORARY` tables, `CREATE [TRANSIENT] SCHEMA` and
+  `CREATE [TRANSIENT] DATABASE`, with the kind reported by `SHOW TABLES` and
+  `INFORMATION_SCHEMA`; temporary tables are kept outside the permanent storage
+  tree and dropped when the session ends
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
@@ -151,10 +153,46 @@ Each table lives at:
 ```
 
 The declared Snowflake types (for example `NUMBER(38,0)` vs `NUMBER(10,2)`,
-`TIMESTAMP_LTZ(6)`, or `VARIANT`) are stored in the Delta table property
-`sfemu.column_types`, because Delta's Arrow schema alone cannot recover them.
-Older builds wrote a `.sfemu_schema.json` sidecar; it is still read when present
-but no longer written.
+`TIMESTAMP_LTZ(6)`, or `VARIANT`) and the table properties cannot be recovered
+from Delta's Arrow schema, so they live in a `.sfemu_schema.json` sidecar:
+
+```text
+<storage>/<database>/<schema>/<table>/
+  _delta_log/
+  *.parquet
+  .sfemu_schema.json
+```
+
+The same metadata is mirrored into the Delta table property `sfemu.column_types`
+and read back from there when no sidecar is present, so tables written by older
+builds keep their declared types.
+
+## Table kinds
+
+The three Snowflake table kinds are distinguished:
+
+| Kind      | DDL                                    | Lifetime               | `SHOW TABLES.kind` | `TABLE_TYPE`      |
+| --------- | -------------------------------------- | ---------------------- | ------------------ | ----------------- |
+| Permanent | `CREATE TABLE`                         | until dropped          | `TABLE`            | `BASE TABLE`      |
+| Transient | `CREATE TRANSIENT TABLE`               | until dropped          | `TRANSIENT`        | `BASE TABLE`      |
+| Temporary | `CREATE TEMP/TEMPORARY/VOLATILE TABLE` | end of its session     | `TEMPORARY`        | `TEMPORARY TABLE` |
+
+Temporary tables follow Snowflake's session semantics: they are invisible to
+other sessions, they shadow a permanent table with the same name (reads, writes
+and `DROP TABLE` affect only the temporary table), and they are purged when the
+session ends. They live outside the database tree, one directory per session:
+
+```text
+<storage>/.sf_temp/<session token>/<database>/<schema>/<table>/
+```
+
+`CREATE TRANSIENT DATABASE` / `CREATE TRANSIENT SCHEMA` record their kind in a
+`.sfemu_transient` marker file inside the database or schema directory, and
+databases and schemas are restored on startup even when they hold no tables.
+
+The emulator does not implement Time Travel, Fail-safe, or `UNDROP`, so the only
+observable difference between permanent and transient tables is the reported
+kind.
 
 ## Types and precision
 
@@ -350,6 +388,12 @@ nothing is materialized. This matches Snowflake's documented
 - `TABLES.BYTES` is the sum of live Delta `size_bytes` (compressed Parquet).
 - `CREATED` / `LAST_ALTERED` come from Delta commit timestamps.
 - `TABLES`, `VIEWS`, and `SCHEMATA` include the Information Schema's own objects.
+- `TABLES.TABLE_TYPE`, `IS_TRANSIENT`, and `IS_TEMPORARY` report the real table
+  kind (`BASE TABLE` / `TEMPORARY TABLE`), and `SCHEMATA.IS_TRANSIENT` /
+  `DATABASES.IS_TRANSIENT` the namespace kind.
+- `TABLES` and `COLUMNS` include the temporary tables of the querying session
+  (and only that session). A temporary table that shadows a permanent one is
+  reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
 
 ## Tests

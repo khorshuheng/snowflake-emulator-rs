@@ -5,6 +5,7 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 pub mod session;
+mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
 
@@ -71,7 +72,12 @@ impl Engine {
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        let normalized_sql =
+            normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
+        // blanked out before parsing and the intent is handed to the engine.
+        let (normalized, transient_schemas) =
+            transient_rewrite::strip_transient_schema(&normalized_sql);
         let statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
@@ -115,7 +121,10 @@ impl Engine {
                 );
                 continue;
             }
-            last = Some(self.execute_statement(session, statement, &request).await?);
+            last = Some(
+                self.execute_statement(session, statement, &request, &transient_schemas)
+                    .await?,
+            );
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -134,6 +143,7 @@ impl Engine {
         session: &mut Session,
         statement: &Statement,
         request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
     ) -> Result<QueryResult, EmulatorError> {
         let kind = StatementKind::from_statement(statement);
         if request.describe_only {
@@ -148,9 +158,10 @@ impl Engine {
                 db_name,
                 if_not_exists,
                 or_replace,
+                transient,
                 ..
             } => {
-                self.create_database(session, db_name, *if_not_exists, *or_replace)
+                self.create_database(session, db_name, *if_not_exists, *or_replace, *transient)
                     .await
             }
             Statement::CreateSchema {
@@ -158,7 +169,7 @@ impl Engine {
                 if_not_exists,
                 ..
             } => {
-                self.create_schema(session, schema_name, *if_not_exists)
+                self.create_schema(session, schema_name, *if_not_exists, transient_schemas)
                     .await
             }
             Statement::CreateTable(create) => self.create_table(session, create, request).await,
@@ -179,10 +190,7 @@ impl Engine {
                 let mut deleted = 0u64;
                 for target in &truncate.table_names {
                     let (database, schema, table) = resolve_table_name(&target.name, session)?;
-                    let provider = self
-                        .catalog
-                        .table_provider(&database, &schema, &table)
-                        .await?;
+                    let provider = session.table_provider(&database, &schema, &table).await?;
                     let table_provider =
                         (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>();
                     let Some(table_provider) = table_provider else {
@@ -402,6 +410,7 @@ impl Engine {
         name: &ObjectName,
         if_not_exists: bool,
         or_replace: bool,
+        transient: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let database = object_name_last(name);
         let exists = self
@@ -421,6 +430,9 @@ impl Engine {
             }
         }
         let _ = self.catalog.ensure_database(&database).await?;
+        if transient {
+            self.catalog.set_database_transient(&database, true).await?;
+        }
         // Snowflake creates a PUBLIC schema in every new database.
         let _ = self.catalog.ensure_schema(&database, "PUBLIC").await?;
         let _ = session;
@@ -436,6 +448,7 @@ impl Engine {
         session: &Session,
         name: &SchemaName,
         if_not_exists: bool,
+        transient_schemas: &std::collections::HashSet<String>,
     ) -> Result<QueryResult, EmulatorError> {
         let object_name = match name {
             SchemaName::Simple(name) => name,
@@ -464,6 +477,18 @@ impl Engine {
             )));
         }
         let _ = self.catalog.ensure_schema(&database, &schema).await?;
+        // The `TRANSIENT` keyword is recovered from the pre-parse rewrite.
+        let transient = transient_schemas.contains(&schema.to_lowercase())
+            || transient_schemas.contains(&format!(
+                "{}.{}",
+                database.to_lowercase(),
+                schema.to_lowercase()
+            ));
+        if transient {
+            self.catalog
+                .set_schema_transient(&database, &schema, true)
+                .await?;
+        }
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::CreateSchema,
@@ -488,7 +513,19 @@ impl Engine {
         if !temporary {
             self.require_namespace(&database, &schema).await?;
         }
-        if create.if_not_exists && self.table_exists(session, &database, &schema, &table).await {
+        // `IF NOT EXISTS` for a temporary table only looks at the temporary
+        // namespace: a permanent table of the same name is shadowed, not
+        // replaced, and Snowflake still creates the temporary one.
+        let exists = if temporary {
+            session
+                .temp()
+                .table_provider(&database, &schema, &table)
+                .await
+                .is_some()
+        } else {
+            self.table_exists(session, &database, &schema, &table).await
+        };
+        if create.if_not_exists && exists {
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
@@ -734,6 +771,29 @@ impl Engine {
 
     /// Look up a table in the session's temporary tables first, then the shared
     /// catalog.
+    /// Look a table up the way the session sees it, temporary tables first.
+    ///
+    /// The metadata rewrites (JSON, FLATTEN, timezone offsets, INSERT defaults)
+    /// have to resolve the same object DataFusion will plan, otherwise a
+    /// temporary table that shadows a permanent one is described by the
+    /// permanent table's columns.
+    pub(crate) async fn lookup_table_provider(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<Arc<dyn datafusion::datasource::TableProvider>> {
+        match session.temp().table_provider(database, schema, table).await {
+            Some(provider) => Some(provider),
+            None => {
+                self.catalog
+                    .lookup_table_provider(database, schema, table)
+                    .await
+            }
+        }
+    }
+
     async fn table_provider(
         &self,
         session: &Session,
@@ -822,6 +882,7 @@ impl Engine {
                 }
                 ObjectType::Schema => {
                     let (database, schema) = resolve_schema_name(name, session)?;
+                    session.temp().drop_schema(&database, &schema)?;
                     let removed = self.catalog.drop_schema(&database, &schema).await?;
                     if !removed && !if_exists {
                         return Err(EmulatorError::ObjectNotFound(format!(
@@ -831,6 +892,7 @@ impl Engine {
                 }
                 ObjectType::Database => {
                     let database = object_name_last(name);
+                    session.temp().drop_database(&database)?;
                     let removed = self.catalog.drop_database(&database).await?;
                     if !removed && !if_exists {
                         return Err(EmulatorError::ObjectNotFound(database));
@@ -1066,8 +1128,7 @@ impl Engine {
                 continue;
             };
             let Some(provider) = self
-                .catalog
-                .lookup_table_provider(&database, &schema, &table)
+                .lookup_table_provider(session, &database, &schema, &table)
                 .await
             else {
                 continue;
@@ -1112,8 +1173,7 @@ impl Engine {
                 continue;
             };
             let Some(provider) = self
-                .catalog
-                .lookup_table_provider(&database, &schema, &table)
+                .lookup_table_provider(session, &database, &schema, &table)
                 .await
             else {
                 continue;
@@ -1165,8 +1225,7 @@ impl Engine {
             } => (catalog.to_string(), schema.to_string(), table.to_string()),
         };
         let provider = self
-            .catalog
-            .lookup_table_provider(&database, &schema, &table)
+            .lookup_table_provider(session, &database, &schema, &table)
             .await?;
         let table = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()?;
         table
@@ -1270,8 +1329,7 @@ impl Engine {
             return context;
         };
         let Some(provider) = self
-            .catalog
-            .lookup_table_provider(&database, &schema, &table)
+            .lookup_table_provider(session, &database, &schema, &table)
             .await
         else {
             return context;
@@ -1608,8 +1666,7 @@ impl Engine {
         };
         let (database, schema, table) = resolve_table_name(name, session)?;
         let Some(provider) = self
-            .catalog
-            .lookup_table_provider(&database, &schema, &table)
+            .lookup_table_provider(session, &database, &schema, &table)
             .await
         else {
             return Ok(());
@@ -1878,26 +1935,30 @@ impl Engine {
         }
         let mut rows = Vec::with_capacity(tables.len());
         for name in tables {
-            let properties = self
-                .catalog
-                .table_properties(&session.database, &session.schema, &name)
-                .await;
-            let properties = match properties {
-                Some(properties) => Some(properties),
-                None => session
-                    .temp()
-                    .table_provider(&session.database, &session.schema, &name)
-                    .await
-                    .and_then(|provider| {
-                        (provider.as_ref() as &dyn Any)
-                            .downcast_ref::<SnowflakeTable>()
-                            .map(|table| table.properties().clone())
-                    }),
+            // A temporary table shadows a permanent one of the same name, so it
+            // is the one this session's `SHOW TABLES` has to describe.
+            let temporary = session
+                .temp()
+                .table_provider(&session.database, &session.schema, &name)
+                .await
+                .and_then(|provider| {
+                    (provider.as_ref() as &dyn Any)
+                        .downcast_ref::<SnowflakeTable>()
+                        .map(|table| (table.properties().clone(), table.path().to_path_buf()))
+                });
+            let (properties, stats) = match temporary {
+                Some((properties, path)) => {
+                    (Some(properties), crate::catalog::delta_stats(&path).await)
+                }
+                None => (
+                    self.catalog
+                        .table_properties(&session.database, &session.schema, &name)
+                        .await,
+                    self.catalog
+                        .table_stats(&session.database, &session.schema, &name)
+                        .await,
+                ),
             };
-            let stats = self
-                .catalog
-                .table_stats(&session.database, &session.schema, &name)
-                .await;
             // Anything registered outside the emulator's own table provider is a
             // view in this catalog namespace.
             let kind = properties
@@ -1986,10 +2047,7 @@ impl Engine {
                     };
                     let (database, schema, table) = resolve_table_name(name, session)?;
                     // An explicitly named table must exist, like DESCRIBE TABLE.
-                    let provider = self
-                        .catalog
-                        .table_provider(&database, &schema, &table)
-                        .await?;
+                    let provider = session.table_provider(&database, &schema, &table).await?;
                     if (provider.as_ref() as &dyn Any)
                         .downcast_ref::<SnowflakeTable>()
                         .is_none()

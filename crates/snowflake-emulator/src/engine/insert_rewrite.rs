@@ -24,8 +24,7 @@ pub async fn rewrite_insert_tz(
     };
     let (database, schema, table) = resolve_table_name(table_name, session)?;
     let Some(provider) = engine
-        .catalog
-        .lookup_table_provider(&database, &schema, &table)
+        .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
         return Ok(false);
@@ -187,8 +186,7 @@ pub async fn rewrite_insert_binary(
     };
     let (database, schema, table) = resolve_table_name(table_name, session)?;
     let Some(provider) = engine
-        .catalog
-        .lookup_table_provider(&database, &schema, &table)
+        .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
         return Ok(false);
@@ -345,8 +343,7 @@ pub async fn rewrite_insert_variant(
     };
     let (database, schema, table) = resolve_table_name(table_name, session)?;
     let Some(provider) = engine
-        .catalog
-        .lookup_table_provider(&database, &schema, &table)
+        .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
         return Ok(false);
@@ -419,8 +416,7 @@ pub async fn rewrite_update_variant(
     };
     let (database, schema, table) = resolve_table_name(name, session)?;
     let Some(provider) = engine
-        .catalog
-        .lookup_table_provider(&database, &schema, &table)
+        .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
         return Ok(false);
@@ -507,8 +503,7 @@ pub async fn rewrite_update_tz(
     };
     let (database, schema, table) = resolve_table_name(name, session)?;
     let Some(provider) = engine
-        .catalog
-        .lookup_table_provider(&database, &schema, &table)
+        .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
         return Ok(false);
