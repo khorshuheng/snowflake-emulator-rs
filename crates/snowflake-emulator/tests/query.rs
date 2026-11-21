@@ -1433,9 +1433,11 @@ async fn ranking_window_functions_default_to_the_whole_window() {
         "an explicit frame is not replaced by the default"
     );
 
-    // An expression this pass rewrote reports the text the user wrote; the
-    // explicit-frame call above was left alone, so it keeps DataFusion's own
-    // naming, as every untouched window projection does.
+    // A window projection reports the text the user wrote, whether this pass
+    // rewrote it (the default frame above) or left it alone (the explicit frame,
+    // and `MIN` below, which no rewrite pass touches). The alternative is
+    // DataFusion's plan string, `min(ranked.v) PARTITION BY [ranked.g] ROWS
+    // BETWEEN UNBOUNDED PRECEDING AND …`.
     let result = harness
         .exec("SELECT id, LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o) FROM ranked ORDER BY id")
         .await;
@@ -1443,6 +1445,18 @@ async fn ranking_window_functions_default_to_the_whole_window() {
         column_names(&result),
         vec!["ID", "LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o)"]
     );
+    let result = harness
+        .exec("SELECT MIN(v) OVER (PARTITION BY g ORDER BY o) FROM ranked")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["MIN(v) OVER (PARTITION BY g ORDER BY o)"]
+    );
+    // An explicit alias still wins, and lowering does not disturb it.
+    let result = harness
+        .exec("SELECT MIN(v) OVER (PARTITION BY g) AS smallest FROM ranked")
+        .await;
+    assert_eq!(column_names(&result), vec!["SMALLEST"]);
 }
 
 #[tokio::test]

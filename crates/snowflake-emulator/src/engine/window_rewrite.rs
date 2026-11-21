@@ -33,11 +33,12 @@
 //! (its accumulator appends in frame order) and it is harmless for the
 //! percentiles, whose accumulators sort their own values.
 //!
-//! Like the other rewrite passes, an expression this one changed keeps the text
-//! the user wrote, so `cursor.description` reports
-//! `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY g)` rather
-//! than the plan expression it became. A projection this pass leaves alone keeps
-//! DataFusion's own naming, as everywhere else.
+//! A projection that involves a window function — rewritten by this pass or left
+//! alone by every pass — keeps the text the user wrote, so `cursor.description`
+//! reports `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY g)`
+//! and `MIN(v) OVER (PARTITION BY g)` rather than the plan expressions they
+//! become. Only a projection with no window function in it is left to the earlier
+//! passes (and to DataFusion's own naming when none of them touched it).
 //!
 //! Two `QUALIFY` points are settled here as well, because the clause is defined
 //! as the window-function counterpart of `HAVING`
@@ -55,12 +56,12 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, Value, VisitMut, VisitorMut,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query,
+    Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, Value, VisitMut, VisitorMut,
     WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
 };
 
-use super::str_rewrite::{apply_projection_names, projection_names};
+use super::str_rewrite::projection_names;
 use crate::error::EmulatorError;
 
 /// Window functions whose default frame is the entire window, not the ANSI
@@ -103,7 +104,7 @@ impl VisitorMut for WindowVisitor {
             return ControlFlow::Continue(());
         };
         let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        name_projections(query.body.as_mut(), &originals, &mut cursor);
         ControlFlow::Continue(())
     }
 
@@ -252,6 +253,46 @@ fn qualify_needs_a_window(select: &mut Select) {
         op: BinaryOperator::And,
         right: Box::new(Expr::Nested(Box::new(always))),
     });
+}
+
+/// Name each projection after the SQL the user wrote.
+///
+/// Two cases get an alias:
+///
+/// * the expression was changed by this pass — the shared behaviour of every
+///   rewrite pass, whose walk this mirrors
+///   (`super::str_rewrite::apply_projection_names`);
+/// * the expression was left alone but *contains a window function*. No pass
+///   touches `MIN(v) OVER (…)`, `ROW_NUMBER() OVER ()` or `LAG(v) OVER (…)`, so
+///   without this the column is named after the plan expression —
+///   `min(t.v) PARTITION BY [t.g] ROWS BETWEEN UNBOUNDED PRECEDING AND …` — which
+///   is neither the text the user wrote nor anything Snowflake reports.
+fn name_projections(body: &mut SetExpr, originals: &[Option<String>], cursor: &mut usize) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                let Some(original) = originals.get(*cursor) else {
+                    return;
+                };
+                *cursor += 1;
+                let Some(original) = original else { continue };
+                let SelectItem::UnnamedExpr(expr) = item else {
+                    continue;
+                };
+                if expr.to_string() != *original || contains_window_function(expr) {
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: Ident::with_quote('"', original.clone()),
+                    };
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            name_projections(left, originals, cursor);
+            name_projections(right, originals, cursor);
+        }
+        _ => {}
+    }
 }
 
 fn projection_item_has_window_function(item: &SelectItem) -> bool {
@@ -531,11 +572,23 @@ mod tests {
 
     #[test]
     fn an_explicit_frame_and_other_window_functions_are_left_alone() {
-        let framed = "SELECT LAST_VALUE(v) OVER (ORDER BY o ROWS BETWEEN \
-                      UNBOUNDED PRECEDING AND CURRENT ROW) FROM t";
-        assert_eq!(rewrite(framed), framed);
-        let sum = "SELECT SUM(v) OVER (ORDER BY o) FROM t";
-        assert_eq!(rewrite(sum), sum);
+        // The frame is untouched; the projection still gets the user's text as
+        // its name, as every window projection does.
+        assert_eq!(
+            rewrite(
+                "SELECT LAST_VALUE(v) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED \
+                 PRECEDING AND CURRENT ROW) FROM t"
+            ),
+            "SELECT LAST_VALUE(v) OVER (ORDER BY o ROWS BETWEEN UNBOUNDED \
+             PRECEDING AND CURRENT ROW) AS \"LAST_VALUE(v) OVER (ORDER BY o ROWS \
+             BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\" FROM t"
+        );
+        // `SUM` is named by the same rule even though `agg_rewrite` has already
+        // aliased it by the time this pass runs in the engine.
+        assert_eq!(
+            rewrite("SELECT SUM(v) OVER (ORDER BY o) FROM t"),
+            "SELECT SUM(v) OVER (ORDER BY o) AS \"SUM(v) OVER (ORDER BY o)\" FROM t"
+        );
         // No OVER clause at all: nothing to add a frame to.
         let aggregate = "SELECT FIRST_VALUE(v) FROM t GROUP BY v";
         assert_eq!(rewrite(aggregate), aggregate);
@@ -601,14 +654,20 @@ mod tests {
     fn qualify_is_left_alone_when_it_already_has_a_window_function() {
         for sql in [
             "SELECT i FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY g) = 1",
-            // The window function in the predicate is inside a subquery.
-            "SELECT i FROM t QUALIFY i IN (SELECT ROW_NUMBER() OVER (ORDER BY i) FROM u)",
             // No window function anywhere: the documented requirement is
             // enforced, and the error comes from the planner.
             "SELECT i FROM t QUALIFY i > 1",
         ] {
             assert_eq!(rewrite(sql), sql);
         }
+        // A window function in the predicate may sit in a subquery; that
+        // subquery's own projection is named by the same rule, and no tautology
+        // is added.
+        assert_eq!(
+            rewrite("SELECT i FROM t QUALIFY i IN (SELECT ROW_NUMBER() OVER (ORDER BY i) FROM u)"),
+            "SELECT i FROM t QUALIFY i IN (SELECT ROW_NUMBER() OVER (ORDER BY i) AS \
+             \"ROW_NUMBER() OVER (ORDER BY i)\" FROM u)"
+        );
     }
 
     #[test]
