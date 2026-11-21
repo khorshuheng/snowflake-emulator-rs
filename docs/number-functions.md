@@ -1050,12 +1050,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    (eleven), while `AVG(INT)` prints `1.800000` (six) [docs: `functions/sum`,
    `functions/avg` example tables]. So:
    - `SUM(NUMBER(p,s))` → `NUMBER(38, s)` — **landed** for column arguments.
-   - `AVG(NUMBER(p,s))` → `NUMBER(38, s + 6)` — **not landed**: the value
-     must be rescaled to `s + 6` as well (DataFusion returns scale 4 for
-     `AVG(INT)` and 9 for `AVG(NUMBER(10,5))`), and this emulator only rewrites
-     metadata, not values, at that layer. Declaring the type without recasting
-     the batch would make `cursor.description` disagree with the string the
-     driver parses.
+   - `AVG(NUMBER(p,s))` → `NUMBER(38, s + 6)` — **landed**, with the batch
+     rescaled to the declared scale (`AVG(INT)` → `2.000000`, `AVG(NUMBER(10,5))`
+     → `4.43333333300`).
    - `MEDIAN` remains unverified: the docs example prints `MEDIAN(DECIMAL(10,2))`
      as `20.00000` (five decimals), which does not follow from either rule.
 6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
@@ -1082,7 +1079,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phases 0–6, phase 5 partial
+### What landed: phases 0–6
 
 | File | Change |
 |---|---|
@@ -1250,11 +1247,10 @@ Phase 6b [probe]:
 
 ### Next
 
-- **Phase 5 is half landed.** `SUM` now reports `NUMBER(38, s)`; `AVG` is
-  `NUMBER(38, s + 6)` per the docs' example tables but needs the batch value
-  rescaled too, which is a post-execution cast rather than a metadata tweak.
-  `MEDIAN`'s example output (`20.00000` for a `NUMBER(10,2)` input) still does
-  not follow a rule and is left on DataFusion's type.
+- **Phase 5 is landed** for column arguments (`SUM` → `NUMBER(38,s)`,
+  `AVG` → `NUMBER(38,s+6)`, both with the batch rescaled). `AVG` over an
+  expression and `MEDIAN` (whose docs output `20.00000` for a `NUMBER(10,2)`
+  input follows no rule I could derive) stay on DataFusion's type.
 - **Phase 6 remaining:** format models (`TO_NUMBER(x, '99.9')`) are rejected
   rather than implemented, `IS_NUMERIC` does not exist in Snowflake's reference
   (the plan listed it speculatively; the real predicates are `IS_INTEGER`,
@@ -1264,10 +1260,9 @@ Phase 6b [probe]:
 - **Phase 7 (DECFLOAT) is closed as an exclusion** (D7), with one explicit
   message at every entry point. The full type remains a separate workstream
   (§9 phase 7 sketches the shape).
-- **Phase 5's `AVG` half** is the only remaining *implementation* item in the
-  plan: declare `NUMBER(38, s + 6)` **and** rescale the batch to that scale
-  (a post-execution cast over the returned batch), because metadata and the
-  string the driver parses must agree.
+- **Phase 5 is complete** for `SUM` and `AVG` over column arguments. `AVG` over
+  an expression (`AVG(a+b)`) keeps DataFusion's type, since the argument's
+  declared type is not resolvable at that layer.
 
 ---
 

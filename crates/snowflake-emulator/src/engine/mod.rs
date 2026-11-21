@@ -1093,7 +1093,9 @@ impl Engine {
                 let LogicalExpr::AggregateFunction(function) = expression else {
                     return None;
                 };
-                if !function.func.name().eq_ignore_ascii_case("sum") {
+                let is_sum = function.func.name().eq_ignore_ascii_case("sum");
+                let is_avg = function.func.name().eq_ignore_ascii_case("avg");
+                if !is_sum && !is_avg {
                     return None;
                 }
                 let LogicalExpr::Column(column) = function.params.args.first()? else {
@@ -1108,14 +1110,23 @@ impl Engine {
                     .data_type()
                     .clone();
                 let snowflake_type = match data_type {
+                    // `SUM` keeps the argument's scale; `AVG` adds six digits
+                    // (docs example tables: AVG(INT) prints six decimals,
+                    // AVG(DECIMAL(10,5)) prints eleven).
                     DataType::Decimal128(_, scale) => SnowflakeType::Number {
                         precision: crate::model::types::MAX_PRECISION,
-                        scale: scale.max(0) as u8,
+                        scale: if is_avg {
+                            (scale.max(0) as u8)
+                                .saturating_add(6)
+                                .min(crate::model::types::MAX_SCALE)
+                        } else {
+                            scale.max(0) as u8
+                        },
                     },
                     DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
                     _ => SnowflakeType::Number {
                         precision: crate::model::types::MAX_PRECISION,
-                        scale: 0,
+                        scale: if is_avg { 6 } else { 0 },
                     },
                 };
                 Some(DeclaredColumn::new(function.func.name(), snowflake_type))
@@ -1979,7 +1990,8 @@ impl Engine {
         } else {
             let _ = bind_count;
             let _ = handle;
-            let (batches, tz_offsets) = strip_hidden_columns(batches)?;
+            let (mut batches, tz_offsets) = strip_hidden_columns(batches)?;
+            align_declared_decimals(&columns, &mut batches)?;
             Ok(SqlOutput {
                 columns,
                 batches,
@@ -2302,6 +2314,55 @@ struct SqlOutput {
     columns: Vec<ResultColumn>,
     batches: Vec<RecordBatch>,
     tz_offsets: HashMap<usize, ArrayRef>,
+}
+
+/// Make decimal batch columns match the declared `NUMBER(p, s)`.
+///
+/// `cursor.description` reports the declared type while the driver parses the
+/// value string against that scale, so the two must agree. `AVG` is the case
+/// that needs it: Snowflake declares `NUMBER(38, s + 6)` but DataFusion returns
+/// scale `s + 4`, and widening is exact (padding zeros).
+fn align_declared_decimals(
+    columns: &[ResultColumn],
+    batches: &mut [RecordBatch],
+) -> Result<(), EmulatorError> {
+    for (index, column) in columns.iter().enumerate() {
+        let target = &column.arrow_type;
+        if !matches!(target, DataType::Decimal128(..)) {
+            continue;
+        }
+        for batch in batches.iter_mut() {
+            if index >= batch.num_columns() {
+                break;
+            }
+            let array = batch.column(index);
+            if array.data_type() == target || !matches!(array.data_type(), DataType::Decimal128(..)) {
+                continue;
+            }
+            let casted = datafusion::arrow::compute::cast(array, target)?;
+            let mut arrays = batch.columns().to_vec();
+            arrays[index] = casted;
+            let fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(position, field)| {
+                    if position == index {
+                        Arc::new(Field::new(field.name(), target.clone(), field.is_nullable()))
+                    } else {
+                        Arc::clone(field)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                batch.schema().metadata().clone(),
+            ));
+            *batch = RecordBatch::try_new(schema, arrays)?;
+        }
+    }
+    Ok(())
 }
 
 fn strip_hidden_columns(
