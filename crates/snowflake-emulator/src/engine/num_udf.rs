@@ -1374,20 +1374,40 @@ impl ScalarUDFImpl for NumToNumberUdf {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let length = args.number_rows;
         let texts = text_values(&arrays[0])?;
+        // `TO_NUMBER(expr, format, …)` carries the validated mask as a fourth,
+        // encoded scalar argument.
+        let mask = args
+            .args
+            .get(3)
+            .and_then(scalar_text)
+            .and_then(|encoded| crate::engine::num_format::NumberMask::decode(&encoded));
         let mut output = Vec::with_capacity(length);
         for text in texts.iter() {
             let Some(text) = text else {
                 output.push(None);
                 continue;
             };
-            match crate::engine::json_udf::parse_decimal(text, scale, precision) {
+            let text = match &mask {
+                Some(mask) => match crate::engine::num_format::clean_input(mask, text) {
+                    Some(cleaned) => std::borrow::Cow::Owned(cleaned),
+                    None if self.fallible => {
+                        output.push(None);
+                        continue;
+                    }
+                    None => {
+                        return Err(EmulatorError::InvalidNumber(text.clone()).into());
+                    }
+                },
+                None => std::borrow::Cow::Borrowed(text.as_str()),
+            };
+            match crate::engine::json_udf::parse_decimal(&text, scale, precision) {
                 Some(value) => output.push(Some(value)),
                 None if self.fallible => output.push(None),
                 None => {
-                    return Err(if looks_numeric(text) {
+                    return Err(if looks_numeric(&text) {
                         EmulatorError::NumericValueOutOfRange(format!("'{text}'"))
                     } else {
-                        EmulatorError::InvalidNumber(text.clone())
+                        EmulatorError::InvalidNumber(text.to_string())
                     }
                     .into());
                 }

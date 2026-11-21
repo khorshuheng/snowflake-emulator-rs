@@ -4,6 +4,7 @@ mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod num_format;
 mod num_rewrite;
 mod num_semantics;
 mod num_udf;

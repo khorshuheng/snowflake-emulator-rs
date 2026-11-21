@@ -1093,8 +1093,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_rewrite.rs` | name dispatch for those functions (with literal wrapping and `MOD` → `sf_num_mod`), `LOG` arity enforcement, and `TRUNCATE` → `TRUNC`.
 | `engine/num_udf.rs` | `sf_num_round`, `sf_num_ceil`, `sf_num_floor`, `sf_num_trunc`: output `(precision, scale)` from the input type and the *constant* scale argument (`return_field_from_args`), with `ROUND` keeping the input precision and the other three adding one carry digit. Values are rounded at the requested position (negative scales included) with half-away-from-zero, half-to-even, ceil, floor and truncation modes; `FLOAT` in ⇒ `FLOAT` out.
 | `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), numeric `TRUNC`/`TRUNCATE`, and the temporal overload `TRUNC(date, 'MONTH')` → `DATE_TRUNC('MONTH', date)`.
-| `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable, NULL for the `TRY_` forms.
-| `engine/num_rewrite.rs` | name dispatch for that family; an empty format string is dropped, a non-empty format model is rejected explicitly, and non-constant precision/scale is left unrewritten.
+| `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, an optional encoded format mask as a fourth argument, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable or not matching the mask, NULL for the `TRY_` forms.
+| `engine/num_format.rs` (new) | The numeric subset of Snowflake's SQL format models, for `TO_NUMBER`: `9`, `0`, `.`, `,`, `$`, `S`, `MI`, the `FM` modifier and `TM9`, parsed in Snowflake's default *lax* mode (group separators optional, spaces are padding, `MI` matches `+`, a `0` element requires a digit). Unsupported elements — `X`, `EE…`, `RN`, `%`, `D`/`G`, `B`, `FX`, quoted literals — are rejected at rewrite time with one explicit message, so no mask is silently misread. 5 unit tests.
+| `engine/num_rewrite.rs` | name dispatch for that family; a mask is validated and encoded at rewrite time (an empty string is dropped, an unsupported element errors), and non-constant precision/scale is left unrewritten.
 | `engine/num_udf.rs` | `sf_num_bitand/bitor/bitxor/bitnot/bitshiftleft/bitshiftright/bin` (64-bit, negative shift reverses direction); `sf_num_is_integer/is_decimal/is_double` on VARIANT text; `sf_num_normal/uniform` seeded by `gen` (deterministic per seed and row, splitmix64; `UNIFORM` returns an integer when both bounds are integers).
 | `engine/mod.rs` | aggregate result typing: `declared_from_plan` now resolves a projection column back to the aggregate output (`SUM(d) AS total` included) and declares `SUM(NUMBER(p,s))` as `NUMBER(38,s)` — Snowflake's type, where DataFusion reports the widened precision. `AVG` is not declared yet: its scale is `s + 6`, so metadata and value must move together (§13).
 | `engine/session.rs` | registers the six `sf_num_*` UDF sets.
@@ -1222,6 +1223,12 @@ Phase 6a conversions [probe] — matches the docs' own example table:
 | `TO_NUMBER('abc')` / `TRY_TO_NUMBER('abc')` | error `100038 (22018)` / NULL |
 | `AS_NUMBER(1.5)`, `TO_NUMBER(TRUE)`, `TO_NUMBER(1.5::FLOAT)` | `2`, `1`, `2` |
 | `TO_NUMBER(varchar_col, 10, 2)` on `'12.3456'` | `12.35` — closes the string-column case F2 left open |
+| `TO_NUMBER('1,234.56','999,999.99',10,2)` / `('1234.56', same)` | `1234.56` / `1234.56` (grouping optional in lax mode) |
+| `TO_NUMBER('$1,234.56','$999,999.99',10,2)` | `1234.56`; `'$…'` against a mask without `$` errors |
+| `TO_NUMBER('12.5-','999.9MI',10,1)` / `('12.5+','999.9S',10,1)` | `-12.5` / `12.5` |
+| `TO_NUMBER(' 12','0000',10,0)` / `('0012','0000',10,0)` | error / `12` (a `0` element needs its digit) |
+| `TO_NUMBER('1.5','TM9',10,2)` | `1.50` |
+| `TO_NUMBER('1','0X')` / `('1','EEEE')` / `('1','RN')` | one `001001` message naming the unsupported element |
 | `TO_NUMBER(PARSE_JSON('123.45'),10,2)`, `TO_NUMBER(PARSE_JSON('"1e3"'))` | `123.45`, `1000` |
 
 Phase 6b [probe]:
@@ -1256,7 +1263,7 @@ deviation — there are no silent gaps:
 
 | Item | State | Why it is not done |
 |---|---|---|
-| `TO_NUMBER(x, '99.9')` format models | rejected with a clear error | a format-model engine is a subsystem; a partial one would silently misparse |
+| `TO_NUMBER` format models outside the numeric subset | supported: `9`, `0`, `.`, `,`, `$`, `S`, `MI`, `FM`, `TM9`; everything else (`X`, `EE…`, `RN`, `%`, `D`/`G`, `B`, `FX`, quoted literals) rejected explicitly | the remaining elements are output-oriented or locale/hexadecimal forms; a wrong guess would silently misparse |
 | `AVG(expr)` and `MEDIAN` metadata | DataFusion's type | the argument's declared type is not resolvable in `declared_from_plan`; `MEDIAN`'s docs output (`20.00000` for `NUMBER(10,2)`) follows no rule I could derive |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
 | `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |

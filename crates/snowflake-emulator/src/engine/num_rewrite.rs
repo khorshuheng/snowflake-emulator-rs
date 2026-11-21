@@ -291,13 +291,14 @@ fn rewrite_to_number(
             vec![args.remove(0), integer_literal(38), integer_literal(0)],
         )));
     }
+    let mut mask = None;
     if let Some(Expr::Value(value)) = args.get(1)
         && let Value::SingleQuotedString(format) = &value.value
     {
         if !format.is_empty() {
-            return Err(EmulatorError::Unsupported(
-                "TO_NUMBER format models are not supported yet".to_string(),
-            ));
+            // Validate now so an unsupported element is an error at the call,
+            // not a silently different number at execution.
+            mask = Some(crate::engine::num_format::parse_mask(format)?.encode());
         }
         args.remove(1);
     }
@@ -322,13 +323,17 @@ fn rewrite_to_number(
     let scale = scale.unwrap_or(0);
     // Validates the same ranges a NUMBER declaration does.
     crate::model::types::parse_number_type(precision, scale)?;
+    let mut arguments = vec![
+        args.remove(0),
+        integer_literal(i64::try_from(precision).unwrap_or(38)),
+        integer_literal(scale),
+    ];
+    if let Some(mask) = mask {
+        arguments.push(Expr::Value(Value::SingleQuotedString(mask).into()));
+    }
     Ok(Some(num_udf::call_expr(
         num_udf::NumToNumberUdf::udf_name(fallible),
-        vec![
-            args.remove(0),
-            integer_literal(i64::try_from(precision).unwrap_or(38)),
-            integer_literal(scale),
-        ],
+        arguments,
     )))
 }
 
@@ -900,8 +905,14 @@ mod tests {
             rewrite("SELECT AS_NUMBER(1.5)"),
             "SELECT sf_num_to_number(1.5, 38, 0)"
         );
-        // A format model is rejected explicitly rather than ignored.
-        assert!(try_rewrite("SELECT TO_NUMBER('1', '99.9')").is_err());
+        // A supported mask is encoded and passed through; an unsupported
+        // element is still rejected at rewrite time.
+        assert_eq!(
+            rewrite("SELECT TO_NUMBER('1', '99.9')"),
+            "SELECT sf_num_to_number('1', 38, 0, '|0|0')"
+        );
+        assert!(try_rewrite("SELECT TO_NUMBER('1', '0X')").is_err());
+        assert!(try_rewrite("SELECT TO_NUMBER('1', 'EEEE')").is_err());
         // Out-of-range precision is the same error as a NUMBER declaration.
         assert!(try_rewrite("SELECT TO_NUMBER('1', 39, 0)").is_err());
         // A non-constant precision cannot decide the result type.
