@@ -53,7 +53,7 @@ use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
     CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
     IdentityPropertyOrder, ObjectName, ObjectType, SchemaName, Set, SetExpr, SqlOption, Statement,
-    TableConstraint, TableFactor, Use, Value as SqlValue,
+    TableConstraint, TableFactor, Use, Value as SqlValue, VisitMut, VisitorMut,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -61,7 +61,9 @@ use datafusion::sql::sqlparser::parser::Parser;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::catalog::{CatalogStore, SnowflakeTable, TableKind, TableProperties};
+use crate::catalog::{
+    CatalogStore, ConstraintDefinition, ConstraintKind, SnowflakeTable, TableKind, TableProperties,
+};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
@@ -208,6 +210,15 @@ impl Engine {
         ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
+        // `ADD COLUMN IF NOT EXISTS` and Snowflake's `SET`/`UNSET` property
+        // clauses are not in `sqlparser`'s grammar; the exact spellings are
+        // rewritten into forms it accepts.
+        let (normalized, add_column_if_not_exists) =
+            match ddl_rewrite::rewrite_alter_add_column_if_not_exists(&normalized) {
+                Some((rewritten, flags)) => (rewritten, flags),
+                None => (normalized, Vec::new()),
+            };
+        let normalized = ddl_rewrite::rewrite_alter_set(&normalized).unwrap_or(normalized);
         let mut statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
@@ -246,8 +257,14 @@ impl Engine {
         // the statement text.
         let or_alter =
             ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
+        // sqlparser also drops the optional `AT|BEFORE (...)` of `CLONE`.
+        let clone_clauses = ddl_rewrite::clone_time_travel_clauses(&normalized, statements.len())
+            .unwrap_or_default();
         let mut last = None;
         for (index, statement) in statements.iter_mut().enumerate() {
+            let clone_clause = clone_clauses
+                .get(index)
+                .and_then(|clause| clause.as_deref());
             let or_alter = or_alter.get(index).copied().unwrap_or(false);
             if or_alter
                 && !request.describe_only
@@ -264,9 +281,19 @@ impl Engine {
             let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
             // Boxed: the statement planner's future is large in debug builds and
             // the chain already holds the parsed statement set.
-            let outcome =
-                Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
-                    .await;
+            let add_column_if_not_exists = add_column_if_not_exists
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
+            let outcome = Box::pin(self.execute_statement(
+                session,
+                statement,
+                &request,
+                &transient_schemas,
+                clone_clause,
+                &add_column_if_not_exists,
+            ))
+            .await;
             stage_tables.cleanup(session);
             last = Some(outcome?);
         }
@@ -356,6 +383,8 @@ impl Engine {
         statement: &Statement,
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
+        clone_clause: Option<&str>,
+        add_column_if_not_exists: &[String],
     ) -> Result<QueryResult, EmulatorError> {
         let kind = StatementKind::from_statement(statement);
         if request.describe_only {
@@ -371,20 +400,40 @@ impl Engine {
                 if_not_exists,
                 or_replace,
                 transient,
+                clone,
                 ..
             } => {
-                self.create_database(session, db_name, *if_not_exists, *or_replace, *transient)
-                    .await
+                self.create_database(
+                    session,
+                    db_name,
+                    *if_not_exists,
+                    *or_replace,
+                    *transient,
+                    clone.as_ref(),
+                    clone_clause,
+                )
+                .await
             }
             Statement::CreateSchema {
                 schema_name,
                 if_not_exists,
+                clone,
                 ..
             } => {
-                self.create_schema(session, schema_name, *if_not_exists, transient_schemas)
+                self.create_schema(
+                    session,
+                    schema_name,
+                    *if_not_exists,
+                    transient_schemas,
+                    clone.as_ref(),
+                    clone_clause,
+                )
+                .await
+            }
+            Statement::CreateTable(create) => {
+                self.create_table(session, create, request, clone_clause)
                     .await
             }
-            Statement::CreateTable(create) => self.create_table(session, create, request).await,
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
             Statement::CreateView(create) => self.create_view(session, create, request).await,
             Statement::List(staging) => {
@@ -418,8 +467,14 @@ impl Engine {
                 }
             }
             Statement::AlterTable(alter) => {
-                self.alter_table(session, &alter.name, &alter.operations)
-                    .await
+                self.alter_table(
+                    session,
+                    &alter.name,
+                    &alter.operations,
+                    alter.if_exists,
+                    add_column_if_not_exists,
+                )
+                .await
             }
             Statement::Truncate(truncate) => {
                 let mut deleted = 0u64;
@@ -830,6 +885,7 @@ impl Engine {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_database(
         &self,
         session: &Session,
@@ -837,9 +893,42 @@ impl Engine {
         if_not_exists: bool,
         or_replace: bool,
         transient: bool,
+        clone: Option<&ObjectName>,
+        clone_clause: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         let database = object_name_last(name);
         crate::catalog::validate_path_identifier("database", &database)?;
+        if let Some(clone) = clone {
+            if clone_clause.is_some() {
+                return Err(EmulatorError::Unsupported(
+                    "CREATE DATABASE ... CLONE with AT|BEFORE is not implemented".to_string(),
+                ));
+            }
+            let source = object_name_last(clone);
+            if if_not_exists
+                && self
+                    .catalog
+                    .database_names()
+                    .await
+                    .iter()
+                    .any(|candidate| candidate == &crate::catalog::normalize(&database))
+            {
+                return Ok(QueryResult::status(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::CreateDatabase,
+                    "Statement executed successfully.",
+                ));
+            }
+            self.catalog
+                .clone_database(&source, &database, or_replace)
+                .await?;
+            let _ = session;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateDatabase,
+                "Statement executed successfully.",
+            ));
+        }
         let exists = self
             .catalog
             .database_names()
@@ -870,12 +959,15 @@ impl Engine {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_schema(
         &self,
         session: &Session,
         name: &SchemaName,
         if_not_exists: bool,
         transient_schemas: &std::collections::HashSet<String>,
+        clone: Option<&ObjectName>,
+        clone_clause: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         let object_name = match name {
             SchemaName::Simple(name) => name,
@@ -890,6 +982,35 @@ impl Engine {
         if schema.eq_ignore_ascii_case("information_schema") {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
+            ));
+        }
+        if let Some(clone) = clone {
+            if clone_clause.is_some() {
+                return Err(EmulatorError::Unsupported(
+                    "CREATE SCHEMA ... CLONE with AT|BEFORE is not implemented".to_string(),
+                ));
+            }
+            let (source_database, source_schema) = resolve_schema_name(clone, session)?;
+            let existing = self
+                .catalog
+                .schema_names(&database)
+                .await
+                .iter()
+                .any(|candidate| candidate == &crate::catalog::normalize(&schema));
+            if existing && if_not_exists {
+                return Ok(QueryResult::status(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::CreateSchema,
+                    "Statement executed successfully.",
+                ));
+            }
+            self.catalog
+                .clone_schema(&source_database, &source_schema, &database, &schema, false)
+                .await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateSchema,
+                "Statement executed successfully.",
             ));
         }
         let existing = self
@@ -928,6 +1049,7 @@ impl Engine {
         session: &mut Session,
         create: &datafusion::sql::sqlparser::ast::CreateTable,
         request: &ExecuteRequest<'_>,
+        clone_clause: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(&create.name, session)?;
         if create.or_replace && create.if_not_exists {
@@ -988,6 +1110,16 @@ impl Engine {
                 .table_provider(session, &source_database, &source_schema, &source_table)
                 .await?;
             let mut columns = self.catalog.columns_of(&source, &source_table)?;
+            let mut properties = properties.clone();
+            // `LIKE` copies the column definitions, their constraints, and the
+            // source table's clustering key (create-table.md, "Usage notes").
+            if let Some(source) = (source.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>() {
+                properties.constraints = source.properties().constraints.clone();
+                properties.cluster_by = source.properties().cluster_by.clone();
+            }
+            if properties.constraints.is_empty() {
+                properties.constraints = TableProperties::derived_constraints(&columns);
+            }
             if like_excludes_defaults(create) {
                 for column in &mut columns {
                     column.default_sql = None;
@@ -1018,7 +1150,30 @@ impl Engine {
             let source = self
                 .table_provider(session, &source_database, &source_schema, &source_table)
                 .await?;
+            let Some(source_provider) =
+                (source.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                return Err(EmulatorError::Unsupported(
+                    "only Delta-backed tables can be cloned".to_string(),
+                ));
+            };
+            let version = match clone_clause {
+                Some(clause_text) => {
+                    let clause = time_travel::parse_clone_clause(clause_text)?;
+                    Some(time_travel::resolve_version(session, source_provider, &clause).await?)
+                }
+                None => None,
+            };
             let columns = self.catalog.columns_of(&source, &source_table)?;
+            // A clone keeps the source table's definition (clustering key,
+            // comment, retention, constraints); only the name and the table kind
+            // come from this statement.
+            let mut clone_properties = source_provider.properties().clone();
+            clone_properties.display_name = properties.display_name.clone();
+            clone_properties.kind = properties.kind;
+            if clone_properties.constraints.is_empty() {
+                clone_properties.constraints = TableProperties::derived_constraints(&columns);
+            }
             let source_path = if session
                 .temp()
                 .table_provider(&source_database, &source_schema, &source_table)
@@ -1033,6 +1188,11 @@ impl Engine {
                     .table_path(&source_database, &source_schema, &source_table)
             };
             if temporary {
+                if version.is_some() {
+                    return Err(EmulatorError::Unsupported(
+                        "Time Travel is not available for temporary tables".to_string(),
+                    ));
+                }
                 session
                     .temp()
                     .clone_table(
@@ -1041,7 +1201,7 @@ impl Engine {
                         &table,
                         &source_path,
                         columns,
-                        properties.clone(),
+                        clone_properties,
                         create.or_replace,
                     )
                     .await?;
@@ -1052,8 +1212,9 @@ impl Engine {
                         &schema,
                         &table,
                         &source_path,
+                        version,
                         columns,
-                        properties.clone(),
+                        clone_properties,
                         create.or_replace,
                     )
                     .await?;
@@ -1103,6 +1264,9 @@ impl Engine {
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
         let columns = apply_table_constraints(columns, &create.constraints)?;
+        let constraints = collect_constraints(create, &columns)?;
+        let mut properties = properties.clone();
+        properties.constraints = constraints;
         self.create_table_target(
             session,
             temporary,
@@ -1166,7 +1330,7 @@ impl Engine {
             let mut create = create.clone();
             create.or_replace = false;
             create.if_not_exists = false;
-            return self.create_table(session, &create, request).await;
+            return self.create_table(session, &create, request, None).await;
         }
         let provider = self
             .table_provider(session, &database, &schema, &table)
@@ -1177,13 +1341,124 @@ impl Engine {
                 "CREATE OR ALTER TABLE on a view is not supported".to_string(),
             ));
         };
-        let added = create
+        let existing = table_provider.columns().to_vec();
+        let temporary = session
+            .temp()
+            .table_provider(&database, &schema, &table)
+            .await
+            .is_some();
+        let declared = create
             .columns
             .iter()
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
-        self.add_columns(session, &database, &schema, &table, table_provider, added)
+        // The statement is the table's target state: columns keep their
+        // position, declared ones are updated, undeclared ones are dropped, and
+        // new ones are appended.
+        let mut columns = Vec::new();
+        let mut projection = Vec::new();
+        let mut rewrite = false;
+        for old in &existing {
+            let Some(declared) = declared.iter().find(|column| column.name == old.name) else {
+                rewrite = true;
+                continue;
+            };
+            let type_changed = old.snowflake_type != declared.snowflake_type;
+            if type_changed {
+                rewrite = true;
+                projection.push(format!(
+                    "CAST({} AS {})",
+                    sql_quoted(&old.name),
+                    declared.snowflake_type.sql_type()
+                ));
+            } else {
+                projection.push(sql_quoted(&old.name));
+            }
+            if old.nullable != declared.nullable {
+                rewrite = true;
+            }
+            columns.push(declared.clone());
+        }
+        for declared in &declared {
+            if existing.iter().any(|old| old.name == declared.name) {
+                continue;
+            }
+            projection.push(format!(
+                "CAST(NULL AS {})",
+                declared.snowflake_type.sql_type()
+            ));
+            columns.push(declared.clone());
+        }
+        let mut properties = table_provider.properties().clone();
+        properties.constraints = collect_constraints(create, &columns)?;
+        let declared_properties = table_properties(create)?;
+        if declared_properties.comment.is_some() {
+            properties.comment = declared_properties.comment;
+        }
+        if declared_properties.data_retention_time_in_days.is_some() {
+            properties.data_retention_time_in_days =
+                declared_properties.data_retention_time_in_days;
+        }
+        if declared_properties
+            .max_data_extension_time_in_days
+            .is_some()
+        {
+            properties.max_data_extension_time_in_days =
+                declared_properties.max_data_extension_time_in_days;
+        }
+        if declared_properties.change_tracking.is_some() {
+            properties.change_tracking = declared_properties.change_tracking;
+        }
+        if declared_properties.default_ddl_collation.is_some() {
+            properties.default_ddl_collation = declared_properties.default_ddl_collation;
+        }
+        if declared_properties.enable_schema_evolution.is_some() {
+            properties.enable_schema_evolution = declared_properties.enable_schema_evolution;
+        }
+        if create.cluster_by.is_some() {
+            properties.cluster_by = declared_properties.cluster_by;
+        }
+        apply_constraint_flags(&mut columns, &properties.constraints);
+        for (index, constraint) in properties.constraints.iter().enumerate() {
+            if constraint.kind != ConstraintKind::Check {
+                continue;
+            }
+            if let Some(expression) = &constraint.expression {
+                let name = constraint.resolved_name(&table, index);
+                self.validate_check_expression(
+                    session, &database, &schema, &table, expression, &name,
+                )
+                .await?;
+            }
+        }
+        if rewrite {
+            self.rebuild_table(
+                session, &database, &schema, &table, temporary, columns, properties, projection,
+            )
             .await?;
+        } else {
+            if columns.len() > existing.len() {
+                self.add_columns(
+                    session,
+                    &database,
+                    &schema,
+                    &table,
+                    table_provider,
+                    columns[existing.len()..].to_vec(),
+                )
+                .await?;
+            }
+            self.update_table_metadata(
+                session,
+                temporary,
+                &database,
+                &schema,
+                &table,
+                &columns,
+                &properties,
+            )
+            .await?;
+        }
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::AlterTable,
@@ -1363,40 +1638,560 @@ impl Engine {
 
     async fn alter_table(
         &self,
-        session: &Session,
+        session: &mut Session,
         name: &ObjectName,
         operations: &[AlterTableOperation],
+        if_exists: bool,
+        add_column_if_not_exists: &[String],
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(name, session)?;
-        let provider = self
+        let temporary = session
+            .temp()
+            .table_provider(&database, &schema, &table)
+            .await
+            .is_some();
+        let provider = match self
             .table_provider(session, &database, &schema, &table)
-            .await?;
+            .await
+        {
+            Ok(provider) => provider,
+            Err(_) if if_exists => return Ok(Self::alter_status()),
+            Err(error) => return Err(error),
+        };
         let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
         else {
             return Err(EmulatorError::Unsupported(
                 "ALTER TABLE on a non-Delta table".to_string(),
             ));
         };
-        let mut added = Vec::new();
+        let original = table_provider.columns().to_vec();
+        let mut columns = original.clone();
+        let mut properties = table_provider.properties().clone();
+        // Source expression for each target column, in declared order. Populated
+        // lazily so a metadata-only ALTER never builds a projection.
+        let mut projection: Vec<String> = original
+            .iter()
+            .map(|column| sql_quoted(&column.name))
+            .collect();
+        let mut rewrite = false;
+
         for operation in operations {
             match operation {
-                AlterTableOperation::AddColumn { column_def, .. } => {
-                    added.push(declared_column(column_def, session.timestamp_type_mapping)?);
+                AlterTableOperation::AddColumn {
+                    column_def,
+                    if_not_exists,
+                    ..
+                } => {
+                    let mut column = declared_column(column_def, session.timestamp_type_mapping)?;
+                    let absent = !columns.iter().any(|existing| existing.name == column.name);
+                    if !absent {
+                        let tolerated = *if_not_exists
+                            || add_column_if_not_exists
+                                .iter()
+                                .any(|name| name == &column.name);
+                        if tolerated {
+                            continue;
+                        }
+                        return Err(EmulatorError::Sql(format!(
+                            "Column '{}' already exists in table '{}'.",
+                            column.display_name(),
+                            table
+                        )));
+                    }
+                    // Snowflake leaves existing rows NULL when a column with a
+                    // DEFAULT is added; only later inserts use the default.
+                    projection.push(format!(
+                        "CAST(NULL AS {})",
+                        column.snowflake_type.sql_type()
+                    ));
+                    column.name = column.name.to_lowercase();
+                    columns.push(column);
+                }
+                AlterTableOperation::RenameColumn {
+                    old_column_name,
+                    new_column_name,
+                } => {
+                    let old_key = old_column_name.value.to_lowercase();
+                    let new_key = new_column_name.value.to_lowercase();
+                    let Some(index) = columns.iter().position(|column| column.name == old_key)
+                    else {
+                        return Err(EmulatorError::Sql(format!(
+                            "Column '{}' does not exist in table '{}'.",
+                            old_column_name.value, table
+                        )));
+                    };
+                    if columns
+                        .iter()
+                        .any(|column| column.name == new_key && column.name != old_key)
+                    {
+                        return Err(EmulatorError::Sql(format!(
+                            "Column '{}' already exists in table '{}'.",
+                            new_column_name.value, table
+                        )));
+                    }
+                    rename_identifier_in_metadata(
+                        &mut columns,
+                        &mut properties,
+                        &old_key,
+                        &new_key,
+                    );
+                    columns[index].name = new_key;
+                    columns[index].display =
+                        Some(crate::model::ident::display_ident(new_column_name));
+                    rewrite = true;
+                }
+                AlterTableOperation::DropColumn {
+                    column_names,
+                    if_exists,
+                    ..
+                } => {
+                    for column_name in column_names {
+                        let key = column_name.value.to_lowercase();
+                        let Some(index) = columns.iter().position(|column| column.name == key)
+                        else {
+                            if *if_exists {
+                                continue;
+                            }
+                            return Err(EmulatorError::Sql(format!(
+                                "Column '{}' does not exist in table '{}'.",
+                                column_name.value, table
+                            )));
+                        };
+                        columns.remove(index);
+                        projection.remove(index);
+                        properties
+                            .constraints
+                            .retain(|constraint| !constraint.columns.contains(&key));
+                        rewrite = true;
+                    }
+                    if columns.is_empty() {
+                        return Err(EmulatorError::Unsupported(
+                            "a table must keep at least one column".to_string(),
+                        ));
+                    }
+                }
+                AlterTableOperation::AlterColumn { column_name, op } => {
+                    let key = column_name.value.to_lowercase();
+                    let Some(index) = columns.iter().position(|column| column.name == key) else {
+                        return Err(EmulatorError::Sql(format!(
+                            "Column '{}' does not exist in table '{}'.",
+                            column_name.value, table
+                        )));
+                    };
+                    match op {
+                        datafusion::sql::sqlparser::ast::AlterColumnOperation::SetNotNull => {
+                            columns[index].nullable = false;
+                            rewrite = true;
+                        }
+                        datafusion::sql::sqlparser::ast::AlterColumnOperation::DropNotNull => {
+                            columns[index].nullable = true;
+                            rewrite = true;
+                        }
+                        datafusion::sql::sqlparser::ast::AlterColumnOperation::SetDefault {
+                            value,
+                        } => {
+                            columns[index].default_sql = Some(value.to_string());
+                        }
+                        datafusion::sql::sqlparser::ast::AlterColumnOperation::DropDefault => {
+                            columns[index].default_sql = None;
+                        }
+                        datafusion::sql::sqlparser::ast::AlterColumnOperation::SetDataType {
+                            data_type,
+                            ..
+                        } => {
+                            let new_type = SnowflakeType::from_sql_with_mapping(
+                                data_type,
+                                session.timestamp_type_mapping,
+                            )?;
+                            if new_type != columns[index].snowflake_type {
+                                let cast = format!(
+                                    "CAST({} AS {})",
+                                    projection[index],
+                                    new_type.sql_type()
+                                );
+                                columns[index].snowflake_type = new_type;
+                                projection[index] = cast;
+                                rewrite = true;
+                            }
+                        }
+                        other => {
+                            return Err(EmulatorError::Unsupported(format!(
+                                "ALTER TABLE ... ALTER COLUMN {other:?} is not supported"
+                            )));
+                        }
+                    }
+                }
+                AlterTableOperation::AddConstraint { constraint, .. } => {
+                    let Some(definition) = constraint_definition(constraint, &columns)? else {
+                        return Err(EmulatorError::Unsupported(
+                            "constraint type is not implemented".to_string(),
+                        ));
+                    };
+                    if let Some(name) = &definition.name
+                        && constraint_index(&properties.constraints, &table, name).is_some()
+                    {
+                        return Err(EmulatorError::Sql(format!(
+                            "Constraint '{name}' already exists."
+                        )));
+                    }
+                    if definition.kind == ConstraintKind::Check {
+                        // `ALTER TABLE ... ADD CONSTRAINT ... CHECK` validates the
+                        // rows already in the table (ENABLE VALIDATE is the
+                        // default for CHECK constraints).
+                        let index = properties.constraints.len();
+                        let name = definition.resolved_name(&table, index);
+                        if let Some(expression) = &definition.expression {
+                            self.validate_check_expression(
+                                session, &database, &schema, &table, expression, &name,
+                            )
+                            .await?;
+                        }
+                    }
+                    properties.constraints.push(definition);
+                }
+                AlterTableOperation::DropConstraint {
+                    name, if_exists, ..
+                } => {
+                    let Some(index) =
+                        constraint_index(&properties.constraints, &table, &name.value)
+                    else {
+                        if *if_exists {
+                            continue;
+                        }
+                        return Err(EmulatorError::Sql(format!(
+                            "Constraint '{}' does not exist.",
+                            name.value
+                        )));
+                    };
+                    properties.constraints.remove(index);
+                }
+                AlterTableOperation::RenameConstraint { old_name, new_name } => {
+                    let Some(index) =
+                        constraint_index(&properties.constraints, &table, &old_name.value)
+                    else {
+                        return Err(EmulatorError::Sql(format!(
+                            "Constraint '{}' does not exist.",
+                            old_name.value
+                        )));
+                    };
+                    properties.constraints[index].name =
+                        Some(crate::model::ident::display_ident(new_name));
+                }
+                AlterTableOperation::RenameTable { table_name } => {
+                    let target = match table_name {
+                        datafusion::sql::sqlparser::ast::RenameTableNameKind::To(name)
+                        | datafusion::sql::sqlparser::ast::RenameTableNameKind::As(name) => name,
+                    };
+                    let (to_database, to_schema, to_table) = resolve_table_name(target, session)?;
+                    properties.display_name =
+                        Some(crate::model::ident::display_object_last(target));
+                    if temporary {
+                        session
+                            .temp()
+                            .move_table(
+                                &database,
+                                &schema,
+                                &table,
+                                &to_database,
+                                &to_schema,
+                                &to_table,
+                                properties,
+                            )
+                            .await?;
+                    } else {
+                        self.catalog
+                            .move_table(
+                                &database,
+                                &schema,
+                                &table,
+                                &to_database,
+                                &to_schema,
+                                &to_table,
+                                properties,
+                            )
+                            .await?;
+                    }
+                    return Ok(Self::alter_status());
+                }
+                AlterTableOperation::SwapWith { table_name } => {
+                    let (other_database, other_schema, other_table) =
+                        resolve_table_name(table_name, session)?;
+                    if temporary || other_database != database || other_schema != schema {
+                        return Err(EmulatorError::Unsupported(
+                            "SWAP WITH requires two permanent tables in the same schema"
+                                .to_string(),
+                        ));
+                    }
+                    self.catalog
+                        .swap_tables(&database, &schema, &table, &other_table)
+                        .await?;
+                    return Ok(Self::alter_status());
+                }
+                AlterTableOperation::ClusterBy { exprs } => {
+                    properties.cluster_by = exprs.iter().map(|expr| expr.to_string()).collect();
+                }
+                AlterTableOperation::DropClusteringKey => {
+                    properties.cluster_by.clear();
+                }
+                AlterTableOperation::SuspendRecluster | AlterTableOperation::ResumeRecluster => {}
+                AlterTableOperation::SetTblProperties { table_properties } => {
+                    apply_alter_markers(&mut columns, &mut properties, table_properties)?;
                 }
                 other => {
                     return Err(EmulatorError::Unsupported(format!(
-                        "ALTER TABLE {other:?} is not supported"
+                        "ALTER TABLE {other} is not supported"
                     )));
                 }
             }
         }
-        self.add_columns(session, &database, &schema, &table, table_provider, added)
+
+        apply_constraint_flags(&mut columns, &properties.constraints);
+        if rewrite {
+            debug_assert_eq!(columns.len(), projection.len());
+            self.rebuild_table(
+                session, &database, &schema, &table, temporary, columns, properties, projection,
+            )
             .await?;
-        Ok(QueryResult::status(
+            return Ok(Self::alter_status());
+        }
+        if columns.len() > original.len() {
+            self.add_columns(
+                session,
+                &database,
+                &schema,
+                &table,
+                table_provider,
+                columns[original.len()..].to_vec(),
+            )
+            .await?;
+        }
+        self.update_table_metadata(
+            session,
+            temporary,
+            &database,
+            &schema,
+            &table,
+            &columns,
+            &properties,
+        )
+        .await?;
+        Ok(Self::alter_status())
+    }
+
+    fn alter_status() -> QueryResult {
+        QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::AlterTable,
             "Statement executed successfully.",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_table_metadata(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: &[DeclaredColumn],
+        properties: &TableProperties,
+    ) -> Result<(), EmulatorError> {
+        if temporary {
+            session
+                .temp()
+                .update_table_metadata(
+                    database,
+                    schema,
+                    table,
+                    columns.to_vec(),
+                    properties.clone(),
+                )
+                .await
+        } else {
+            self.catalog
+                .update_table_metadata(
+                    database,
+                    schema,
+                    table,
+                    columns.to_vec(),
+                    properties.clone(),
+                )
+                .await
+        }
+    }
+
+    /// Evaluate a `CHECK` expression over the rows already in a table.
+    async fn validate_check_expression(
+        &self,
+        session: &mut Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+        expression: &str,
+        name: &str,
+    ) -> Result<(), EmulatorError> {
+        let reference = format!(
+            "{}.{}.{}",
+            sql_quoted(&database.to_lowercase()),
+            sql_quoted(&schema.to_lowercase()),
+            sql_quoted(&table.to_lowercase())
+        );
+        let sql =
+            format!("SELECT COUNT(*) AS violations FROM {reference} WHERE ({expression}) IS FALSE");
+        let result = Box::pin(self.execute(
+            session,
+            ExecuteRequest {
+                sql: &sql,
+                bindings: None,
+                describe_only: false,
+                multi_statement_count: None,
+                timezone: None,
+            },
         ))
+        .await?;
+        let violations = result
+            .batches
+            .first()
+            .and_then(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            })
+            .map(|values| values.value(0))
+            .unwrap_or(0);
+        if violations > 0 {
+            return Err(EmulatorError::CheckViolation(name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Rebuild a table's storage for a schema change Delta cannot express as
+    /// metadata (rename, drop, type or nullability change).
+    ///
+    /// The new definition is created under a temporary name, the rows are copied
+    /// with the projection, and the old table is replaced only after the copy
+    /// succeeds.
+    #[allow(clippy::too_many_arguments)]
+    async fn rebuild_table(
+        &self,
+        session: &mut Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+        temporary: bool,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        projection: Vec<String>,
+    ) -> Result<(), EmulatorError> {
+        let target = format!("__sfemu_alter_{}", Uuid::new_v4().simple());
+        if temporary {
+            session
+                .temp()
+                .create_table(
+                    database,
+                    schema,
+                    &target,
+                    columns.clone(),
+                    properties.clone(),
+                    false,
+                )
+                .await?;
+        } else {
+            self.catalog
+                .create_table(
+                    database,
+                    schema,
+                    &target,
+                    columns.clone(),
+                    properties.clone(),
+                    false,
+                )
+                .await?;
+        }
+        // Storage keys are lower case; quoting them verbatim keeps a mixed-case
+        // session name from missing the registered table.
+        let target_reference = format!(
+            "{}.{}.{}",
+            sql_quoted(&database.to_lowercase()),
+            sql_quoted(&schema.to_lowercase()),
+            sql_quoted(&target.to_lowercase())
+        );
+        let source_reference = format!(
+            "{}.{}.{}",
+            sql_quoted(&database.to_lowercase()),
+            sql_quoted(&schema.to_lowercase()),
+            sql_quoted(&table.to_lowercase())
+        );
+        let column_list = columns
+            .iter()
+            .map(|column| sql_quoted(&column.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "INSERT INTO {target_reference} ({column_list}) SELECT {} FROM {source_reference}",
+            projection.join(", ")
+        );
+        let outcome = Box::pin(self.execute(
+            session,
+            ExecuteRequest {
+                sql: &sql,
+                bindings: None,
+                describe_only: false,
+                multi_statement_count: None,
+                timezone: None,
+            },
+        ))
+        .await;
+        if let Err(error) = outcome {
+            self.drop_alter_target(session, temporary, database, schema, &target)
+                .await;
+            return Err(error);
+        }
+        if temporary {
+            session.temp().drop_table(database, schema, table).await?;
+            if let Err(error) = session
+                .temp()
+                .move_table(
+                    database, schema, &target, database, schema, table, properties,
+                )
+                .await
+            {
+                self.drop_alter_target(session, temporary, database, schema, &target)
+                    .await;
+                return Err(error);
+            }
+        } else {
+            self.catalog.drop_table(database, schema, table).await?;
+            if let Err(error) = self
+                .catalog
+                .move_table(
+                    database, schema, &target, database, schema, table, properties,
+                )
+                .await
+            {
+                self.drop_alter_target(session, temporary, database, schema, &target)
+                    .await;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn drop_alter_target(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        target: &str,
+    ) {
+        if temporary {
+            let _ = session.temp().drop_table(database, schema, target).await;
+        } else {
+            let _ = self.catalog.drop_table(database, schema, target).await;
+        }
     }
 
     /// Add columns to an existing table, widening the Delta schema.
@@ -3993,15 +4788,15 @@ fn apply_table_constraints(
     mut columns: Vec<DeclaredColumn>,
     constraints: &[TableConstraint],
 ) -> Result<Vec<DeclaredColumn>, EmulatorError> {
-    fn position(columns: &[DeclaredColumn], name: &Ident) -> Option<usize> {
-        let key = name.value.to_lowercase();
-        columns.iter().position(|column| column.name == key)
+    fn position(columns: &[DeclaredColumn], name: &str) -> Option<usize> {
+        columns.iter().position(|column| column.name == name)
     }
     for constraint in constraints {
         match constraint {
             TableConstraint::PrimaryKey(primary) => {
                 for column in &primary.columns {
-                    if let Some(index) = position(&columns, &column_expr_ident(column)?) {
+                    let key = column_expr_ident(column)?.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
                         columns[index].primary_key = true;
                         columns[index].nullable = false;
                     }
@@ -4009,23 +4804,490 @@ fn apply_table_constraints(
             }
             TableConstraint::Unique(unique) => {
                 for column in &unique.columns {
-                    if let Some(index) = position(&columns, &column_expr_ident(column)?) {
+                    let key = column_expr_ident(column)?.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
                         columns[index].unique = true;
                     }
                 }
             }
             TableConstraint::Check(check) => {
-                let expr = check.expr.to_string();
-                if let Some(first) = columns.first_mut()
-                    && first.check_sql.is_none()
-                {
-                    first.check_sql = Some(expr);
+                // A table-level CHECK can cover several columns; report it on
+                // each column the expression names, not on the first one.
+                let expression = check.expr.to_string();
+                for key in expr_column_keys(&check.expr) {
+                    if let Some(index) = position(&columns, &key)
+                        && columns[index].check_sql.is_none()
+                    {
+                        columns[index].check_sql = Some(expression.clone());
+                    }
+                }
+            }
+            TableConstraint::ForeignKey(foreign) => {
+                let references = foreign_key_target(foreign);
+                for column in &foreign.columns {
+                    let key = column.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
+                        columns[index].references = Some(references.clone());
+                    }
                 }
             }
             _ => {}
         }
     }
     Ok(columns)
+}
+
+/// Column keys an expression refers to, lowercased and de-duplicated.
+fn expr_column_keys(expr: &SqlExpr) -> Vec<String> {
+    let mut keys = Vec::new();
+    let _ = datafusion::sql::sqlparser::ast::visit_expressions(expr, |expr| {
+        if let SqlExpr::Identifier(ident) = expr {
+            let key = ident.value.to_lowercase();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    keys
+}
+
+/// `FOREIGN KEY` target rendered the way `DESCRIBE` and `SHOW IMPORTED KEYS`
+/// show it: `TABLE(COL, ...)`.
+fn foreign_key_target(foreign: &datafusion::sql::sqlparser::ast::ForeignKeyConstraint) -> String {
+    let mut target = foreign.foreign_table.to_string();
+    if !foreign.referred_columns.is_empty() {
+        target.push('(');
+        target.push_str(
+            &foreign
+                .referred_columns
+                .iter()
+                .map(|column| column.value.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        target.push(')');
+    }
+    target
+}
+
+/// Every constraint a `CREATE TABLE` declares, inline and out-of-line.
+///
+/// The per-column flags remain what `DESCRIBE` and the NOT NULL path read; this
+/// list keeps the constraint identity that `ALTER TABLE ... CONSTRAINT` and
+/// `CHECK` enforcement need.
+fn collect_constraints(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+    columns: &[DeclaredColumn],
+) -> Result<Vec<ConstraintDefinition>, EmulatorError> {
+    let mut constraints = Vec::new();
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    for column in &create.columns {
+        let key = column.name.value.to_lowercase();
+        for option in &column.options {
+            match &option.option {
+                ColumnOption::PrimaryKey(primary) => constraints.push(ConstraintDefinition {
+                    name: name(&primary.name),
+                    kind: ConstraintKind::PrimaryKey,
+                    columns: vec![key.clone()],
+                    expression: None,
+                    references: None,
+                    rely: false,
+                }),
+                ColumnOption::Unique(unique) => constraints.push(ConstraintDefinition {
+                    name: name(&unique.name),
+                    kind: ConstraintKind::Unique,
+                    columns: vec![key.clone()],
+                    expression: None,
+                    references: None,
+                    rely: false,
+                }),
+                ColumnOption::Check(check) => {
+                    let mut covered = expr_column_keys(&check.expr);
+                    covered.retain(|key| columns.iter().any(|column| &column.name == key));
+                    if covered.is_empty() {
+                        covered.push(key.clone());
+                    }
+                    constraints.push(ConstraintDefinition::check(
+                        name(&check.name),
+                        check.expr.to_string(),
+                        covered,
+                    ));
+                }
+                ColumnOption::ForeignKey(foreign) => constraints.push(ConstraintDefinition {
+                    name: name(&foreign.name),
+                    kind: ConstraintKind::ForeignKey,
+                    columns: vec![key.clone()],
+                    expression: None,
+                    references: Some(foreign_key_target(foreign)),
+                    rely: false,
+                }),
+                _ => {}
+            }
+        }
+    }
+    for constraint in &create.constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(primary) => constraints.push(ConstraintDefinition {
+                name: name(&primary.name),
+                kind: ConstraintKind::PrimaryKey,
+                columns: primary
+                    .columns
+                    .iter()
+                    .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                expression: None,
+                references: None,
+                rely: false,
+            }),
+            TableConstraint::Unique(unique) => constraints.push(ConstraintDefinition {
+                name: name(&unique.name),
+                kind: ConstraintKind::Unique,
+                columns: unique
+                    .columns
+                    .iter()
+                    .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                expression: None,
+                references: None,
+                rely: false,
+            }),
+            TableConstraint::Check(check) => {
+                let mut covered = expr_column_keys(&check.expr);
+                covered.retain(|key| columns.iter().any(|column| &column.name == key));
+                constraints.push(ConstraintDefinition::check(
+                    name(&check.name),
+                    check.expr.to_string(),
+                    covered,
+                ));
+            }
+            TableConstraint::ForeignKey(foreign) => constraints.push(ConstraintDefinition {
+                name: name(&foreign.name),
+                kind: ConstraintKind::ForeignKey,
+                columns: foreign
+                    .columns
+                    .iter()
+                    .map(|column| column.value.to_lowercase())
+                    .collect(),
+                expression: None,
+                references: Some(foreign_key_target(foreign)),
+                rely: false,
+            }),
+            _ => {}
+        }
+    }
+    Ok(constraints)
+}
+
+/// Quote a storage key for use in generated SQL.
+fn sql_quoted(name: &str) -> String {
+    crate::model::ident::quote(name).to_string()
+}
+
+/// Position of a constraint by its Snowflake name (explicit or generated).
+fn constraint_index(
+    constraints: &[ConstraintDefinition],
+    table: &str,
+    name: &str,
+) -> Option<usize> {
+    constraints
+        .iter()
+        .enumerate()
+        .position(|(index, constraint)| {
+            constraint
+                .resolved_name(table, index)
+                .eq_ignore_ascii_case(name)
+        })
+}
+
+/// One out-of-line constraint from `ALTER TABLE ... ADD CONSTRAINT`.
+fn constraint_definition(
+    constraint: &TableConstraint,
+    columns: &[DeclaredColumn],
+) -> Result<Option<ConstraintDefinition>, EmulatorError> {
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    let definition = match constraint {
+        TableConstraint::PrimaryKey(primary) => ConstraintDefinition {
+            name: name(&primary.name),
+            kind: ConstraintKind::PrimaryKey,
+            columns: primary
+                .columns
+                .iter()
+                .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                .collect::<Result<Vec<_>, _>>()?,
+            expression: None,
+            references: None,
+            rely: false,
+        },
+        TableConstraint::Unique(unique) => ConstraintDefinition {
+            name: name(&unique.name),
+            kind: ConstraintKind::Unique,
+            columns: unique
+                .columns
+                .iter()
+                .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                .collect::<Result<Vec<_>, _>>()?,
+            expression: None,
+            references: None,
+            rely: false,
+        },
+        TableConstraint::Check(check) => {
+            let mut covered = expr_column_keys(&check.expr);
+            covered.retain(|key| columns.iter().any(|column| &column.name == key));
+            ConstraintDefinition::check(name(&check.name), check.expr.to_string(), covered)
+        }
+        TableConstraint::ForeignKey(foreign) => ConstraintDefinition {
+            name: name(&foreign.name),
+            kind: ConstraintKind::ForeignKey,
+            columns: foreign
+                .columns
+                .iter()
+                .map(|column| column.value.to_lowercase())
+                .collect(),
+            expression: None,
+            references: Some(foreign_key_target(foreign)),
+            rely: false,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(definition))
+}
+
+/// Recompute the per-column constraint flags from the recorded constraints.
+fn apply_constraint_flags(columns: &mut [DeclaredColumn], constraints: &[ConstraintDefinition]) {
+    for column in columns.iter_mut() {
+        column.primary_key = false;
+        column.unique = false;
+        column.check_sql = None;
+        column.references = None;
+    }
+    for constraint in constraints {
+        match constraint.kind {
+            ConstraintKind::PrimaryKey => {
+                for key in &constraint.columns {
+                    if let Some(column) = columns.iter_mut().find(|column| &column.name == key) {
+                        column.primary_key = true;
+                        column.nullable = false;
+                    }
+                }
+            }
+            ConstraintKind::Unique => {
+                for key in &constraint.columns {
+                    if let Some(column) = columns.iter_mut().find(|column| &column.name == key) {
+                        column.unique = true;
+                    }
+                }
+            }
+            ConstraintKind::ForeignKey => {
+                for key in &constraint.columns {
+                    if let Some(column) = columns.iter_mut().find(|column| &column.name == key) {
+                        column.references = constraint.references.clone();
+                    }
+                }
+            }
+            ConstraintKind::Check => {
+                for key in &constraint.columns {
+                    if let Some(column) = columns.iter_mut().find(|column| &column.name == key) {
+                        column.check_sql = constraint.expression.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rewrite every stored expression that names a renamed column.
+fn rename_identifier_in_metadata(
+    columns: &mut [DeclaredColumn],
+    properties: &mut TableProperties,
+    old: &str,
+    new: &str,
+) {
+    for column in columns.iter_mut() {
+        column.default_sql = column
+            .default_sql
+            .as_ref()
+            .map(|sql| rename_identifier(sql, old, new));
+        column.check_sql = column
+            .check_sql
+            .as_ref()
+            .map(|sql| rename_identifier(sql, old, new));
+    }
+    for constraint in &mut properties.constraints {
+        constraint.expression = constraint
+            .expression
+            .as_ref()
+            .map(|sql| rename_identifier(sql, old, new));
+        for column in &mut constraint.columns {
+            if column == old {
+                *column = new.to_string();
+            }
+        }
+    }
+}
+
+struct RenameIdentifier {
+    old: String,
+    new: Ident,
+}
+
+impl VisitorMut for RenameIdentifier {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> std::ops::ControlFlow<()> {
+        if let SqlExpr::Identifier(ident) = expr
+            && ident.value.eq_ignore_ascii_case(&self.old)
+        {
+            *expr = SqlExpr::Identifier(self.new.clone());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn rename_identifier(sql: &str, old: &str, new: &str) -> String {
+    let Ok(mut expr) = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_expr())
+    else {
+        return sql.to_string();
+    };
+    let mut renamer = RenameIdentifier {
+        old: old.to_string(),
+        new: crate::model::ident::quote(new),
+    };
+    let _ = expr.visit(&mut renamer);
+    expr.to_string()
+}
+
+/// Interpret the `SET TBLPROPERTIES` markers produced by
+/// [`ddl_rewrite::rewrite_alter_set`].
+fn apply_alter_markers(
+    columns: &mut [DeclaredColumn],
+    properties: &mut TableProperties,
+    options: &[SqlOption],
+) -> Result<(), EmulatorError> {
+    for option in options {
+        let SqlOption::KeyValue { key, value } = option else {
+            return Err(EmulatorError::Unsupported(format!(
+                "ALTER TABLE ... SET {option} is not implemented"
+            )));
+        };
+        let key_text = key.value.to_lowercase();
+        let value_text = match value {
+            SqlExpr::Value(value) => sql_value_string(&value.value),
+            other => other.to_string(),
+        };
+        if let Some(property) = key_text.strip_prefix("__sf_set_") {
+            set_table_property(properties, property, &value_text)?;
+        } else if let Some(property) = key_text.strip_prefix("__sf_unset_") {
+            unset_table_property(properties, property)?;
+        } else if let Some(old_name) = key_text.strip_prefix("__sf_rename_constraint_") {
+            let Some(index) = constraint_index(properties.constraints.as_slice(), "", old_name)
+                .or_else(|| {
+                    properties.constraints.iter().position(|constraint| {
+                        constraint
+                            .name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(old_name))
+                    })
+                })
+            else {
+                return Err(EmulatorError::Sql(format!(
+                    "Constraint '{old_name}' does not exist."
+                )));
+            };
+            properties.constraints[index].name = Some(value_text);
+        } else if let Some(column) = key_text.strip_prefix("__sf_col_comment_unset_") {
+            let Some(column) = columns.iter_mut().find(|entry| entry.name == column) else {
+                return Err(EmulatorError::Sql(format!(
+                    "Column '{column}' does not exist."
+                )));
+            };
+            column.comment = None;
+        } else if let Some(column) = key_text.strip_prefix("__sf_col_comment_") {
+            let Some(column) = columns.iter_mut().find(|entry| entry.name == column) else {
+                return Err(EmulatorError::Sql(format!(
+                    "Column '{column}' does not exist."
+                )));
+            };
+            column.comment = Some(value_text);
+        } else {
+            return Err(EmulatorError::Unsupported(format!(
+                "ALTER TABLE ... SET {} is not implemented",
+                key.value
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn set_table_property(
+    properties: &mut TableProperties,
+    property: &str,
+    value: &str,
+) -> Result<(), EmulatorError> {
+    match property {
+        "comment" => properties.comment = Some(value.to_string()),
+        "data_retention_time_in_days" => {
+            properties.data_retention_time_in_days = Some(property_u64(property, value)?);
+        }
+        "max_data_extension_time_in_days" => {
+            properties.max_data_extension_time_in_days = Some(property_u64(property, value)?);
+        }
+        "change_tracking" => properties.change_tracking = Some(property_bool(property, value)?),
+        "default_ddl_collation" => properties.default_ddl_collation = Some(value.to_string()),
+        "enable_schema_evolution" => {
+            properties.enable_schema_evolution = Some(property_bool(property, value)?)
+        }
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "ALTER TABLE ... SET {} is not implemented",
+                other.to_uppercase()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn unset_table_property(
+    properties: &mut TableProperties,
+    property: &str,
+) -> Result<(), EmulatorError> {
+    match property {
+        "comment" => properties.comment = None,
+        "data_retention_time_in_days" => properties.data_retention_time_in_days = None,
+        "max_data_extension_time_in_days" => properties.max_data_extension_time_in_days = None,
+        "change_tracking" => properties.change_tracking = None,
+        "default_ddl_collation" => properties.default_ddl_collation = None,
+        "enable_schema_evolution" => properties.enable_schema_evolution = None,
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "ALTER TABLE ... UNSET {} is not implemented",
+                other.to_uppercase()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn property_u64(property: &str, value: &str) -> Result<u64, EmulatorError> {
+    value.parse().map_err(|_| {
+        EmulatorError::Sql(format!(
+            "invalid value '{value}' for {}",
+            property.to_uppercase()
+        ))
+    })
+}
+
+fn property_bool(property: &str, value: &str) -> Result<bool, EmulatorError> {
+    match value.to_ascii_uppercase().as_str() {
+        "TRUE" => Ok(true),
+        "FALSE" => Ok(false),
+        _ => Err(EmulatorError::Sql(format!(
+            "invalid value '{value}' for {}",
+            property.to_uppercase()
+        ))),
+    }
 }
 
 /// Column definitions for `CREATE TABLE ... AS SELECT`.
@@ -4207,6 +5469,7 @@ fn table_properties(
         change_tracking: create.change_tracking,
         default_ddl_collation: create.default_ddl_collation.clone(),
         enable_schema_evolution: create.enable_schema_evolution,
+        constraints: Vec::new(),
     };
     Ok(properties)
 }

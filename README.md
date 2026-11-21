@@ -21,14 +21,23 @@ Implemented:
 - `POST /api/v2/statements`, `GET /api/v2/statements/{handle}`,
   `POST /api/v2/statements/{handle}/cancel`
 - `CREATE/DROP DATABASE`, `CREATE/DROP SCHEMA`, `CREATE/DROP TABLE`,
-  `CREATE TABLE AS SELECT`, `CREATE TABLE ... LIKE`, `CREATE TABLE ... CLONE`,
-  `ALTER TABLE ... ADD COLUMN`, `TRUNCATE TABLE`
+  `CREATE TABLE AS SELECT`, `CREATE TABLE ... LIKE` and `... CLONE`
+  (including `CLONE ... AT|BEFORE`), `TRUNCATE TABLE`
+- `ALTER TABLE`: `ADD [IF NOT EXISTS]`/`DROP [IF EXISTS]`/`RENAME COLUMN`,
+  `ALTER COLUMN` (type, `NOT NULL`, default, comment), `RENAME TO`,
+  `SWAP WITH`, add/drop/rename constraints, `SET`/`UNSET` table properties,
+  `CLUSTER BY` / `DROP CLUSTERING KEY`, and `ALTER TABLE IF EXISTS`
+- `CREATE OR ALTER TABLE` reconciles to the declared target state: columns are
+  added, dropped, retyped, and constraints/clustering/properties updated
+- `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
 - `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
   `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them
+- `CHECK` and `NOT NULL` are enforced on `INSERT`, `UPDATE`, `COPY INTO`, and
+  the copy an `ALTER TABLE` rebuild performs; `PRIMARY KEY`, `UNIQUE` and
+  `FOREIGN KEY` stay metadata, as Snowflake documents for standard tables, and
+  adding a `CHECK` validates the rows already in the table
 - `AUTOINCREMENT`/`IDENTITY` columns generate their next value when a column is
   omitted from an `INSERT`
-- `CREATE OR ALTER TABLE` (creates the table, or adds the columns it declares)
-  and `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
 - `CREATE TABLE` requires the database and schema to exist, and `USE` validates
   the namespace; `CREATE DATABASE` creates the `PUBLIC` schema like Snowflake
 - `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by
@@ -75,7 +84,18 @@ Implemented:
 Not implemented yet:
 
 - `MERGE`
-- `SHOW` metadata beyond tables/databases/schemas/columns/stages
+- `SHOW` metadata beyond tables/databases/schemas/columns/stages, including
+  `SHOW PRIMARY KEYS`/`UNIQUE KEYS`/`IMPORTED KEYS` and the
+  `INFORMATION_SCHEMA` constraint views
+- `CREATE SCHEMA`/`DATABASE ... CLONE ... AT|BEFORE`, `UNDROP`, and
+  `CREATE TABLE ... USING TEMPLATE`
+- `ALTER TABLE` actions with no emulator model: data metric functions, search
+  optimization, masking/projection/row-access/aggregation policies, tags, and
+  `ALTER CONSTRAINT ... RELY`; `SWAP WITH` only between permanent tables in the
+  same schema
+- `CREATE OR ALTER SCHEMA`/`DATABASE`/`VIEW`
+- `SHOW STAGES IN SCHEMA`/`IN DATABASE` filters (the stage list is the session
+  schema's)
 - Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
   'format_name'`), and `COPY INTO ... PARTITION_BY`
 - `PUT`/`GET` against remote clients: file transfer uses `locationType:
@@ -305,9 +325,9 @@ only for that request, because the SQL API has no session continuation.
 `.sfemu_transient` marker file inside the database or schema directory, and
 databases and schemas are restored on startup even when they hold no tables.
 
-The emulator does not implement Time Travel, Fail-safe, or `UNDROP`, so the only
-observable difference between permanent and transient tables is the reported
-kind.
+Time Travel reads (`AT`/`BEFORE` on a table, and `CHANGES`) and
+`CREATE ... CLONE` are implemented; Fail-safe and `UNDROP` are not. Temporary
+and transient tables have no Time Travel history.
 
 Stages store their files outside the Delta log:
 
@@ -629,6 +649,33 @@ table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 Materialized views and `ALTER VIEW` are not implemented.
+
+## Schema changes and constraints
+
+Constraints follow Snowflake's split for standard tables: `NOT NULL` and
+`CHECK` are enforced on every write (`INSERT`, `UPDATE`, `COPY INTO`, and the
+internal copy an `ALTER TABLE` rebuild performs), while `PRIMARY KEY`, `UNIQUE`
+and `FOREIGN KEY` are recorded and reported by `DESCRIBE TABLE` but not
+enforced. A `CHECK` evaluates to `FALSE` and raises `CHECK constraint '…' is
+violated.`; `NULL` passes, as it does in Snowflake. `ALTER TABLE ... ADD
+CONSTRAINT ... CHECK` first validates the rows already present, and a failed
+validation leaves the table untouched.
+
+Delta has no column-mapping mode here, so the schema changes that cannot be
+expressed as metadata — `DROP COLUMN`, `RENAME COLUMN`, a data type change, and
+`SET`/`DROP NOT NULL` — rebuild the table: the new definition is created under a
+temporary name, the rows are copied through a projection, and the old table is
+replaced only if the copy succeeds. `ADD COLUMN`, defaults, comments,
+constraints, clustering, and table properties are metadata-only.
+`CREATE OR ALTER TABLE` uses the same machinery to reach the declared target
+state.
+
+`CREATE TABLE ... CLONE` copies the source definition (columns, constraints,
+clustering key, comment, retention) and its data, and `CLONE ... AT|BEFORE`
+resolves the clause through the same Time Travel mapping as a query.
+`CREATE SCHEMA ... CLONE` and `CREATE DATABASE ... CLONE` copy the child tables,
+views, and stages. `CREATE TABLE ... LIKE` copies columns, constraints, and the
+clustering key, but no data.
 
 ## Correlated `LATERAL`
 

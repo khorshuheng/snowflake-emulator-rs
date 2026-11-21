@@ -15,8 +15,11 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SetExpr, Statement, TableFactor,
+    TableVersion, Value,
 };
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
 use deltalake::DeltaTableBuilder;
 use url::Url;
 
@@ -103,6 +106,35 @@ pub fn parse_clause(expr: &Expr) -> Result<Clause, EmulatorError> {
 
 fn unsupported_clause() -> EmulatorError {
     EmulatorError::Unsupported("AT/BEFORE expects TIMESTAMP, OFFSET or STATEMENT".to_string())
+}
+
+/// Parse the `AT | BEFORE (...)` text recovered from a `CREATE ... CLONE`
+/// statement.
+///
+/// The clause is read back through the same grammar as a Time Travel `FROM`
+/// clause, so both spellings share one parser.
+pub fn parse_clone_clause(text: &str) -> Result<Clause, EmulatorError> {
+    let sql = format!("SELECT * FROM __sf_clone_source {text}");
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &sql)
+        .map_err(|error| EmulatorError::Unsupported(format!("invalid CLONE clause: {error}")))?;
+    let Some(Statement::Query(query)) = statements.first() else {
+        return Err(unsupported_clause());
+    };
+    let expression = clone_version_expression(query).ok_or_else(unsupported_clause)?;
+    parse_clause(&expression)
+}
+
+fn clone_version_expression(query: &Query) -> Option<Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    match &select.from.first()?.relation {
+        TableFactor::Table {
+            version: Some(TableVersion::Function(expression)),
+            ..
+        } => Some(expression.clone()),
+        _ => None,
+    }
 }
 
 /// A string literal, however it was wrapped (`'…'`, `'…'::TIMESTAMP_NTZ`, or a

@@ -696,7 +696,7 @@ pub async fn expand(session: &Session, factor: &mut TableFactor) -> Result<(), E
         select.push(format!(
             "({expr}) AS {alias}",
             expr = selection.expr,
-            alias = ident::quote(&selection.output).to_string()
+            alias = ident::quote(&selection.output)
         ));
     }
     let from = join_clause(&definition)?;

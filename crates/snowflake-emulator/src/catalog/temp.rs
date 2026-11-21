@@ -7,6 +7,7 @@
 //! influence the path. They are exposed to the session's DataFusion context
 //! through a catalog overlay that shadows the shared catalogs.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -176,6 +177,68 @@ impl TempStore {
         let provider = SnowflakeTable::new(path, columns, properties).await?;
         schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
         Ok(())
+    }
+
+    /// Rebuild a temporary table's registration after a metadata-only change.
+    pub async fn update_table_metadata(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+    ) -> Result<(), EmulatorError> {
+        let path = self.path(database, schema, table);
+        write_schema_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        self.register_table(database, schema, table, Arc::new(provider))
+    }
+
+    /// Move a temporary table to another name (or schema) inside this session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn move_table(
+        &self,
+        from_database: &str,
+        from_schema: &str,
+        from_table: &str,
+        to_database: &str,
+        to_schema: &str,
+        to_table: &str,
+        properties: TableProperties,
+    ) -> Result<(), EmulatorError> {
+        super::CatalogStore::validate_table_path(to_database, to_schema, to_table)?;
+        let source = self
+            .table_provider(from_database, from_schema, from_table)
+            .await
+            .ok_or_else(|| {
+                EmulatorError::ObjectNotFound(format!("{from_database}.{from_schema}.{from_table}"))
+            })?;
+        let columns = (source.as_ref() as &dyn Any)
+            .downcast_ref::<SnowflakeTable>()
+            .map(|table| table.columns().to_vec())
+            .ok_or_else(|| {
+                EmulatorError::Unsupported("only Delta-backed tables can be renamed".to_string())
+            })?;
+        let target_provider = self.ensure_schema(to_database, to_schema)?;
+        if target_provider.table(&normalize(to_table)).await?.is_some() {
+            return Err(EmulatorError::TableExists(format!(
+                "{to_database}.{to_schema}.{to_table}"
+            )));
+        }
+        let from_path = self.path(from_database, from_schema, from_table);
+        let to_path = self.path(to_database, to_schema, to_table);
+        if let Some(catalog) = self.database(from_database)
+            && let Some(schema_provider) = catalog.schema(&normalize(from_schema))
+        {
+            schema_provider.deregister_table(&normalize(from_table))?;
+        }
+        if let Some(parent) = to_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from_path, &to_path)?;
+        write_schema_sidecar(&to_path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(to_path, columns, properties).await?;
+        self.register_table(to_database, to_schema, to_table, Arc::new(provider))
     }
 
     /// Replace the provider registered for an existing temporary table.

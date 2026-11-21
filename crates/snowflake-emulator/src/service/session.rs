@@ -24,11 +24,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(
-        session: Arc<Mutex<Session>>,
-        master_token: String,
-        in_use: Arc<AtomicUsize>,
-    ) -> Self {
+    fn new(session: Arc<Mutex<Session>>, master_token: String, in_use: Arc<AtomicUsize>) -> Self {
         Self {
             session,
             in_use,
