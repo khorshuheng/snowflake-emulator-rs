@@ -360,6 +360,51 @@ impl SnowflakeType {
         }
     }
 
+    /// `data_type` payload of `SHOW COLUMNS`: a JSON object with the type class
+    /// and the properties Snowflake reports for it.
+    pub fn show_data_type(&self) -> String {
+        match self {
+            Self::Integer => {
+                "{\"type\":\"FIXED\",\"precision\":38,\"scale\":0,\"nullable\":true}".to_string()
+            }
+            Self::Number { precision, scale } => format!(
+                "{{\"type\":\"FIXED\",\"precision\":{precision},\"scale\":{scale},\"nullable\":true}}"
+            ),
+            Self::Float => "{\"type\":\"REAL\",\"nullable\":true}".to_string(),
+            Self::Text { length } => {
+                let length = length.unwrap_or(DEFAULT_VARCHAR_LENGTH);
+                format!(
+                    "{{\"type\":\"TEXT\",\"length\":{length},\"byteLength\":{length},\"nullable\":true,\"fixed\":false}}"
+                )
+            }
+            Self::Binary { length } => {
+                let length = length.unwrap_or(DEFAULT_BINARY_LENGTH);
+                format!(
+                    "{{\"type\":\"BINARY\",\"length\":{length},\"byteLength\":{length},\"nullable\":true,\"fixed\":false}}"
+                )
+            }
+            Self::Boolean => "{\"type\":\"BOOLEAN\",\"nullable\":true}".to_string(),
+            Self::Date => "{\"type\":\"DATE\",\"nullable\":true}".to_string(),
+            Self::Time { precision } => format!(
+                "{{\"type\":\"TIME\",\"precision\":{precision},\"scale\":0,\"nullable\":true}}"
+            ),
+            Self::TimestampNtz { precision } => format!(
+                "{{\"type\":\"TIMESTAMP_NTZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+            ),
+            Self::TimestampLtz { precision } => format!(
+                "{{\"type\":\"TIMESTAMP_LTZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+            ),
+            Self::TimestampTz { precision } => format!(
+                "{{\"type\":\"TIMESTAMP_TZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+            ),
+            Self::Variant => "{\"type\":\"VARIANT\",\"nullable\":true}".to_string(),
+            Self::Object => "{\"type\":\"OBJECT\",\"nullable\":true}".to_string(),
+            Self::Array => "{\"type\":\"ARRAY\",\"nullable\":true}".to_string(),
+            Self::Geography => "{\"type\":\"GEOGRAPHY\",\"nullable\":true}".to_string(),
+            Self::Geometry => "{\"type\":\"GEOMETRY\",\"nullable\":true}".to_string(),
+        }
+    }
+
     pub fn precision_scale(&self) -> (Option<u8>, u8) {
         match self {
             Self::Integer => (Some(MAX_PRECISION), 0),

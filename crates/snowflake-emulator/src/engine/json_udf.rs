@@ -1,0 +1,1599 @@
+//! Scalar functions backing Snowflake's semi-structured data types
+//! (`VARIANT`, `OBJECT`, `ARRAY`).
+//!
+//! Semi-structured values are `Utf8` cells holding compact canonical JSON text
+//! (see [`crate::model::json`]). These functions are registered under their
+//! Snowflake names so plain `SELECT PARSE_JSON(...)` works without a rewrite;
+//! the `sf_` prefixed entries are internal helpers emitted by
+//! [`crate::engine::json_rewrite`].
+
+use std::sync::{Arc, LazyLock};
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, Int64Builder, StringArray, StringBuilder,
+};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::Result;
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
+use serde_json::{Map, Value};
+
+use crate::model::json;
+
+static VARIADIC: LazyLock<Signature> =
+    LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JsonFunction {
+    ParseJson,
+    TryParseJson,
+    ToVariant,
+    ToJson,
+    ObjectConstruct,
+    ObjectConstructKeepNull,
+    ArrayConstruct,
+    ObjectKeys,
+    ArraySize,
+    TypeOf,
+    IsObject,
+    IsArray,
+    IsNullValue,
+    StripNullValue,
+    ObjectInsert,
+    ArrayAppend,
+    AsObject,
+    AsArray,
+    AsVarchar,
+    ToArray,
+    ToObject,
+    Get,
+    GetPath,
+    JsonEq,
+    JsonGet,
+    JsonText,
+    JsonCanonical,
+    AssertObject,
+    AssertArray,
+    FlattenList,
+    FlatSeq,
+    FlatKey,
+    FlatPath,
+    FlatIndex,
+    FlatValue,
+    FlatThis,
+    CastNumber,
+    CastDecimal,
+    CastDouble,
+    CastInteger,
+    CastBoolean,
+    CastDate,
+    CastTimestamp,
+}
+
+impl JsonFunction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ParseJson => "parse_json",
+            Self::TryParseJson => "try_parse_json",
+            Self::ToVariant => "to_variant",
+            Self::ToJson => "to_json",
+            Self::ObjectConstruct => "object_construct",
+            Self::ObjectConstructKeepNull => "object_construct_keep_null",
+            Self::ArrayConstruct => "array_construct",
+            Self::ObjectKeys => "object_keys",
+            Self::ArraySize => "array_size",
+            Self::TypeOf => "typeof",
+            Self::IsObject => "is_object",
+            Self::IsArray => "is_array",
+            Self::IsNullValue => "is_null_value",
+            Self::StripNullValue => "strip_null_value",
+            Self::ObjectInsert => "object_insert",
+            Self::ArrayAppend => "array_append",
+            Self::AsObject => "as_object",
+            Self::AsArray => "as_array",
+            Self::AsVarchar => "as_varchar",
+            Self::ToArray => "to_array",
+            Self::ToObject => "to_object",
+            Self::Get => "get",
+            Self::GetPath => "get_path",
+            Self::JsonEq => "sf_json_eq",
+            Self::JsonGet => "sf_json_get",
+            Self::JsonText => "sf_json_text",
+            Self::JsonCanonical => "sf_json_canon",
+            Self::AssertObject => "sf_json_object",
+            Self::AssertArray => "sf_json_array",
+            Self::FlattenList => "sf_flatten_list",
+            Self::FlatSeq => "sf_flat_seq",
+            Self::FlatKey => "sf_flat_key",
+            Self::FlatPath => "sf_flat_path",
+            Self::FlatIndex => "sf_flat_index",
+            Self::FlatValue => "sf_flat_value",
+            Self::FlatThis => "sf_flat_this",
+            Self::CastNumber => "sf_cast_number",
+            Self::CastDecimal => "sf_cast_decimal",
+            Self::CastDouble => "sf_cast_double",
+            Self::CastInteger => "sf_cast_integer",
+            Self::CastBoolean => "sf_cast_boolean",
+            Self::CastDate => "sf_cast_date",
+            Self::CastTimestamp => "sf_cast_timestamp",
+        }
+    }
+}
+
+/// The Snowflake shape a value produced by these functions has, used for
+/// result-column type provenance.
+pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
+    use crate::model::types::SnowflakeType;
+    Some(match name.to_ascii_lowercase().as_str() {
+        "parse_json" | "try_parse_json" | "to_variant" | "sf_json_get" | "sf_json_canon"
+        | "strip_null_value" | "to_array" | "to_object" => SnowflakeType::Variant,
+        "object_construct"
+        | "object_construct_keep_null"
+        | "object_insert"
+        | "as_object"
+        | "sf_json_object" => SnowflakeType::Object,
+        "array_construct" | "array_append" | "object_keys" | "as_array" | "sf_json_array" => {
+            SnowflakeType::Array
+        }
+        "sf_flat_value" | "sf_flat_this" => SnowflakeType::Variant,
+        "sf_flat_seq" | "sf_flat_index" => SnowflakeType::Integer,
+        "sf_flat_key" | "sf_flat_path" => SnowflakeType::Text { length: None },
+        _ => return None,
+    })
+}
+
+fn flatten_fields() -> datafusion::arrow::datatypes::Fields {
+    vec![
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "seq",
+            DataType::Int64,
+            true,
+        )),
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "key",
+            DataType::Utf8,
+            true,
+        )),
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "path",
+            DataType::Utf8,
+            true,
+        )),
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "index",
+            DataType::Int64,
+            true,
+        )),
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "value",
+            DataType::Utf8,
+            true,
+        )),
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "this",
+            DataType::Utf8,
+            true,
+        )),
+    ]
+    .into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JsonUdf {
+    pub function: JsonFunction,
+}
+
+impl ScalarUDFImpl for JsonUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<Arc<datafusion::arrow::datatypes::Field>> {
+        if self.function == JsonFunction::CastDecimal
+            && let (Some(precision), Some(scale)) = (
+                args.scalar_arguments.get(1).and_then(|value| *value),
+                args.scalar_arguments.get(2).and_then(|value| *value),
+            )
+            && let (Some(precision), Some(scale)) = (int_value(precision), int_value(scale))
+            && (1..=crate::model::types::MAX_PRECISION as i64).contains(&precision)
+        {
+            return Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+                self.function.name(),
+                DataType::Decimal128(precision as u8, scale as i8),
+                true,
+            )));
+        }
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.function.name(),
+            self.return_type(
+                &args
+                    .arg_fields
+                    .iter()
+                    .map(|field| field.data_type().clone())
+                    .collect::<Vec<_>>(),
+            )?,
+            true,
+        )))
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match self.function {
+            JsonFunction::ArraySize | JsonFunction::FlatSeq | JsonFunction::FlatIndex => {
+                DataType::Int64
+            }
+            JsonFunction::IsObject
+            | JsonFunction::IsArray
+            | JsonFunction::IsNullValue
+            | JsonFunction::JsonEq => DataType::Boolean,
+            JsonFunction::CastNumber => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            JsonFunction::CastDecimal => {
+                DataType::Decimal128(crate::model::types::MAX_PRECISION, 0)
+            }
+            JsonFunction::CastDouble => DataType::Float64,
+            JsonFunction::CastInteger => DataType::Int64,
+            JsonFunction::CastBoolean => DataType::Boolean,
+            JsonFunction::CastDate => DataType::Date32,
+            JsonFunction::CastTimestamp => {
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)
+            }
+            JsonFunction::FlattenList => {
+                DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "item",
+                    DataType::Struct(flatten_fields()),
+                    true,
+                )))
+            }
+            _ => DataType::Utf8,
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        match self.function {
+            JsonFunction::ArraySize => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(match value {
+                        Some(Value::Array(items)) => Some(items.len() as i64),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+            JsonFunction::IsObject | JsonFunction::IsArray | JsonFunction::IsNullValue => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(value.map(|value| match self.function {
+                        JsonFunction::IsObject => value.is_object(),
+                        JsonFunction::IsArray => value.is_array(),
+                        _ => value.is_null(),
+                    }));
+                }
+                Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
+            }
+            JsonFunction::ObjectKeys => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(
+                        value
+                            .and_then(|value| match value {
+                                Value::Object(map) => Some(Value::Array(
+                                    map.keys().cloned().map(Value::String).collect(),
+                                )),
+                                _ => None,
+                            })
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ParseJson | JsonFunction::JsonCanonical => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(
+                        strict_document(&arrays[0], index)?
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::TryParseJson => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(
+                        strict_document(&arrays[0], index)
+                            .ok()
+                            .flatten()
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ToVariant => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(
+                        json_argument(&arrays[0], index)
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ToJson => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(
+                        lenient_document(&arrays[0], index)
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ObjectConstruct | JsonFunction::ObjectConstructKeepNull => {
+                let keep_null = self.function == JsonFunction::ObjectConstructKeepNull;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let mut map = Map::new();
+                    let mut index = 0;
+                    while index + 1 < arrays.len() {
+                        let key = text_argument(&arrays[index], row);
+                        if let (Some(key), Some(value)) =
+                            (key, json_argument(&arrays[index + 1], row))
+                            && (!value.is_null() || keep_null)
+                        {
+                            map.insert(key, value);
+                        }
+                        index += 2;
+                    }
+                    output.push(Some(Value::Object(map)));
+                }
+                Ok(text_array(
+                    output
+                        .into_iter()
+                        .map(|value| value.map(|value| emit(&value)).transpose())
+                        .collect::<Result<Vec<_>>>()?,
+                ))
+            }
+            JsonFunction::ArrayConstruct => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let mut items = Vec::with_capacity(arrays.len());
+                    for array in &arrays {
+                        // SQL NULL elements become JSON null: JSON has no
+                        // `undefined`, which is what Snowflake stores instead.
+                        items.push(json_argument(array, row).unwrap_or(Value::Null));
+                    }
+                    output.push(Some(emit(&Value::Array(items))?));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::TypeOf => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(Some(match strict_document(&arrays[0], index)? {
+                        Some(value) => json::type_name(&value).to_string(),
+                        None => {
+                            if arrays[0].is_null(index) {
+                                "NULL".to_string()
+                            } else {
+                                "VARCHAR".to_string()
+                            }
+                        }
+                    }));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::StripNullValue => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(match value {
+                        Some(Value::Null) | None => None,
+                        Some(value) => Some(emit(&value)?),
+                    });
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::AsObject | JsonFunction::AsArray => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(
+                        value
+                            .and_then(|value| match (&self.function, &value) {
+                                (JsonFunction::AsObject, Value::Object(_)) => Some(value),
+                                (JsonFunction::AsArray, Value::Array(_)) => Some(value),
+                                _ => None,
+                            })
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::AsVarchar => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(value.map(|value| json::text_value(&value)));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ToArray => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(
+                        value
+                            .and_then(|value| match value {
+                                Value::Array(_) => Some(value),
+                                Value::Null => None,
+                                other => Some(Value::Array(vec![other])),
+                            })
+                            .map(|value| emit(&value))
+                            .transpose()?,
+                    );
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ToObject => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for value in parsed {
+                    output.push(match value {
+                        Some(Value::Object(_)) => value.map(|value| emit(&value)).transpose()?,
+                        Some(Value::Null) | None => None,
+                        Some(other) => {
+                            return Err(DataFusionError::Execution(format!(
+                                "TO_OBJECT cannot convert {} to an object",
+                                json::type_name(&other)
+                            )));
+                        }
+                    });
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::JsonEq => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let left = strict_document(&arrays[0], row)?;
+                    let right = json_argument(&arrays[1], row);
+                    output.push(match (left, right) {
+                        (Some(left), Some(right)) => Some(json_equal(&left, &right)),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
+            }
+            JsonFunction::Get | JsonFunction::GetPath | JsonFunction::JsonGet => {
+                let parsed = parse_arguments(&arrays[0], length);
+                let mut output = Vec::with_capacity(length);
+                for (row, document) in parsed.iter().enumerate() {
+                    let Some(document) = document.as_ref() else {
+                        output.push(None);
+                        continue;
+                    };
+                    let found = match self.function {
+                        JsonFunction::Get => match get_key(&arrays[1], row) {
+                            Ok(Some(segment)) => json::resolve(document, &[segment]),
+                            // A negative or non-integer index is out of bounds.
+                            Ok(None) | Err(()) => None,
+                        },
+                        _ => match text_argument(&arrays[1], row) {
+                            Some(path) => match json::parse_path(&path) {
+                                Ok(segments) => json::resolve(document, &segments),
+                                Err(_) => None,
+                            },
+                            None => None,
+                        },
+                    };
+                    // A JSON null is a value: only a missing element is SQL NULL.
+                    output.push(found.map(json::canonical));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::JsonText => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(text_argument(&arrays[0], index).and_then(|text| {
+                        match json::try_parse(&text) {
+                            // A JSON null has no SQL text representation.
+                            Some(Value::Null) => None,
+                            Some(value) => Some(json::text_value(&value)),
+                            None => Some(text),
+                        }
+                    }));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ObjectInsert => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let document = parse_argument(&arrays[0], row);
+                    let Some(Value::Object(mut map)) = document else {
+                        output.push(None);
+                        continue;
+                    };
+                    let key = text_argument(&arrays[1], row);
+                    let value = json_argument(&arrays[2], row);
+                    let update = arrays
+                        .get(3)
+                        .and_then(|array| boolean_argument(array, row))
+                        .unwrap_or(false);
+                    if let (Some(key), Some(value)) = (key, value) {
+                        if map.contains_key(&key) && !update {
+                            return Err(DataFusionError::Execution(format!(
+                                "object_insert: key '{key}' already exists; pass updateFlag => TRUE to replace it"
+                            )));
+                        }
+                        map.insert(key, value);
+                    }
+                    output.push(Some(emit(&Value::Object(map))?));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ArrayAppend => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(Value::Array(mut items)) = parse_argument(&arrays[0], row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    items.push(json_argument(&arrays[1], row).unwrap_or(Value::Null));
+                    output.push(Some(emit(&Value::Array(items))?));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::FlattenList => {
+                let mut rows: Vec<Vec<FlatRow>> = Vec::with_capacity(length);
+                for row in 0..length {
+                    let document = strict_document(&arrays[0], row)?;
+                    // `PATH => NULL` matches nothing, while a missing `PATH`
+                    // flattens the outermost element.
+                    let path = match arrays.get(1) {
+                        Some(array) => text_argument(array, row),
+                        None => Some(String::new()),
+                    };
+                    let outer = arrays
+                        .get(2)
+                        .and_then(|array| bool_argument(array, row))
+                        .unwrap_or(false);
+                    let recursive = arrays
+                        .get(3)
+                        .and_then(|array| bool_argument(array, row))
+                        .unwrap_or(false);
+                    let mode = match arrays.get(4).and_then(|array| text_argument(array, row)) {
+                        Some(text) => FlattenMode::parse(&text).map_err(|()| {
+                            DataFusionError::Execution(format!(
+                                "invalid FLATTEN MODE '{text}'; expected OBJECT, ARRAY, or BOTH"
+                            ))
+                        })?,
+                        None => FlattenMode::Both,
+                    };
+                    rows.push(flatten_rows(
+                        document.as_ref(),
+                        path.as_deref(),
+                        outer,
+                        recursive,
+                        mode,
+                    ));
+                }
+                Ok(ColumnarValue::Array(build_flatten_list(rows)))
+            }
+            JsonFunction::FlatSeq
+            | JsonFunction::FlatKey
+            | JsonFunction::FlatPath
+            | JsonFunction::FlatIndex
+            | JsonFunction::FlatValue
+            | JsonFunction::FlatThis => {
+                let field = match self.function {
+                    JsonFunction::FlatSeq => "seq",
+                    JsonFunction::FlatKey => "key",
+                    JsonFunction::FlatPath => "path",
+                    JsonFunction::FlatIndex => "index",
+                    JsonFunction::FlatValue => "value",
+                    _ => "this",
+                };
+                let structs = arrays[0]
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StructArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "{} expects a FLATTEN row",
+                            self.function.name()
+                        ))
+                    })?;
+                let column = structs.column_by_name(field).cloned().ok_or_else(|| {
+                    DataFusionError::Execution(format!("FLATTEN has no '{field}' column"))
+                })?;
+                Ok(ColumnarValue::Array(column))
+            }
+            JsonFunction::CastDecimal => {
+                // The declared return type is the authority: it is derived from
+                // the literal precision/scale by `return_field_from_args`.
+                let (precision, scale) = match args.return_field.data_type() {
+                    DataType::Decimal128(precision, scale) => (*precision, (*scale).max(0) as u8),
+                    _ => (crate::model::types::MAX_PRECISION, 0),
+                };
+                if !matches!(args.args.get(1), Some(ColumnarValue::Scalar(_)))
+                    || !matches!(args.args.get(2), Some(ColumnarValue::Scalar(_)))
+                {
+                    return Err(DataFusionError::Execution(
+                        "NUMBER precision and scale must be constants".to_string(),
+                    ));
+                }
+                let mut values: Vec<Option<i128>> = Vec::with_capacity(length);
+                for index in 0..length {
+                    let text = json_scalar_text(&arrays[0], index)?;
+                    values.push(
+                        text.as_deref()
+                            .and_then(|text| parse_decimal(text, scale, precision)),
+                    );
+                }
+                let array = datafusion::arrow::array::Decimal128Array::from(values)
+                    .with_precision_and_scale(precision, scale as i8)
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                Ok(ColumnarValue::Array(Arc::new(array)))
+            }
+            JsonFunction::CastNumber
+            | JsonFunction::CastDouble
+            | JsonFunction::CastInteger
+            | JsonFunction::CastBoolean
+            | JsonFunction::CastDate
+            | JsonFunction::CastTimestamp => {
+                let mut numbers = Vec::with_capacity(length);
+                let mut floats = Vec::with_capacity(length);
+                let mut integers = Vec::with_capacity(length);
+                let mut booleans = Vec::with_capacity(length);
+                let mut dates = Vec::with_capacity(length);
+                let mut timestamps = Vec::with_capacity(length);
+                for index in 0..length {
+                    let text = json_scalar_text(&arrays[0], index)?;
+                    match self.function {
+                        JsonFunction::CastNumber => {
+                            numbers.push(text.as_deref().and_then(|text| {
+                                // Keep exact integer values (up to 38 digits) instead
+                                // of routing them through `f64`.
+                                text.trim().parse::<i128>().ok().or_else(|| {
+                                    text.trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|value| value.round() as i128)
+                                })
+                            }))
+                        }
+                        JsonFunction::CastDouble => floats.push(
+                            text.as_deref()
+                                .and_then(|text| text.trim().parse::<f64>().ok()),
+                        ),
+                        JsonFunction::CastInteger => integers.push(
+                            match text
+                                .as_deref()
+                                .and_then(|text| text.trim().parse::<f64>().ok())
+                            {
+                                Some(value)
+                                    if value >= i64::MIN as f64 && value <= i64::MAX as f64 =>
+                                {
+                                    Some(value as i64)
+                                }
+                                Some(value) => {
+                                    return Err(DataFusionError::Execution(format!(
+                                        "Numeric value '{value}' is out of range for an integer"
+                                    )));
+                                }
+                                None => None,
+                            },
+                        ),
+                        JsonFunction::CastBoolean => {
+                            booleans.push(text.as_deref().and_then(|text| {
+                                match text.trim().to_ascii_lowercase().as_str() {
+                                    "true" | "1" => Some(true),
+                                    "false" | "0" => Some(false),
+                                    _ => None,
+                                }
+                            }))
+                        }
+                        JsonFunction::CastDate => dates.push(
+                            text.as_deref()
+                                .and_then(|text| {
+                                    chrono::NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()
+                                })
+                                .map(|date| {
+                                    (date
+                                        - chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                                            .expect("epoch date"))
+                                    .num_days() as i32
+                                }),
+                        ),
+                        _ => timestamps.push(text.as_deref().and_then(parse_timestamp_micros)),
+                    }
+                }
+                let array: ArrayRef = match self.function {
+                    JsonFunction::CastNumber => Arc::new(
+                        datafusion::arrow::array::Decimal128Array::from(numbers)
+                            .with_precision_and_scale(crate::model::types::MAX_PRECISION, 0)
+                            .map_err(|error| DataFusionError::Execution(error.to_string()))?,
+                    ),
+                    JsonFunction::CastDouble => {
+                        Arc::new(datafusion::arrow::array::Float64Array::from(floats))
+                    }
+                    JsonFunction::CastInteger => {
+                        Arc::new(datafusion::arrow::array::Int64Array::from(integers))
+                    }
+                    JsonFunction::CastBoolean => {
+                        Arc::new(datafusion::arrow::array::BooleanArray::from(booleans))
+                    }
+                    JsonFunction::CastDate => {
+                        Arc::new(datafusion::arrow::array::Date32Array::from(dates))
+                    }
+                    _ => Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(
+                        timestamps,
+                    )),
+                };
+                Ok(ColumnarValue::Array(array))
+            }
+            JsonFunction::AssertObject | JsonFunction::AssertArray => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    let document = strict_document(&arrays[0], index)?;
+                    let canonical = match document {
+                        None => None,
+                        Some(value) => {
+                            let matches = match self.function {
+                                JsonFunction::AssertObject => value.is_object(),
+                                _ => value.is_array(),
+                            };
+                            let expected = if self.function == JsonFunction::AssertObject {
+                                "OBJECT"
+                            } else {
+                                "ARRAY"
+                            };
+                            if !matches {
+                                return Err(DataFusionError::Execution(format!(
+                                    "Expression of type {} cannot be inserted into a column of type {expected}",
+                                    json::type_name(&value)
+                                )));
+                            }
+                            Some(emit(&value)?)
+                        }
+                    };
+                    output.push(canonical);
+                }
+                Ok(text_array(output))
+            }
+        }
+    }
+}
+
+/// Snowflake equality between a `VARIANT` value and a SQL value: the right-hand
+/// side is represented as JSON, so a VARCHAR compares as a JSON string and a
+/// JSON string is not equal to a JSON number.
+fn json_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(left), Value::Bool(right)) => left == right,
+        (Value::Number(left), Value::Number(right)) => numbers_equal(left, right),
+        (Value::String(left), Value::String(right)) => left == right,
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| json_equal(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, left)| right.get(key).is_some_and(|right| json_equal(left, right)))
+        }
+        _ => false,
+    }
+}
+
+fn numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    let (left, right) = (left.to_string(), right.to_string());
+    if let (Ok(left), Ok(right)) = (left.parse::<i128>(), right.parse::<i128>()) {
+        return left == right;
+    }
+    match (left.parse::<f64>(), right.parse::<f64>()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Canonical text for a value that leaves an expression, enforcing the
+/// per-value size limit.
+fn emit(value: &Value) -> Result<String> {
+    json::canonical_checked(value).map_err(|error| DataFusionError::Execution(error.to_string()))
+}
+
+fn text_array(values: Vec<Option<String>>) -> ColumnarValue {
+    ColumnarValue::Array(Arc::new(StringArray::from(values)))
+}
+
+fn parse_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    strict_document(array, row).ok().flatten()
+}
+
+fn parse_arguments(array: &ArrayRef, length: usize) -> Vec<Option<Value>> {
+    let mut output = Vec::with_capacity(length);
+    for row in 0..length {
+        output.push(parse_argument(array, row));
+    }
+    output
+}
+
+/// Strict JSON document interpretation, used by `PARSE_JSON`: text must be
+/// valid JSON; empty/whitespace-only and SQL NULL become SQL NULL.
+fn strict_document(array: &ArrayRef, row: usize) -> Result<Option<Value>> {
+    // The untyped SQL NULL literal arrives as a `NullArray`, which carries no
+    // validity bitmap, so `is_null` is false for it.
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return Ok(None);
+    }
+    if is_text(array.data_type()) {
+        let text = text_at(array, row).unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        return json::parse(&text)
+            .map(Some)
+            .map_err(|error| DataFusionError::Execution(error.to_string()));
+    }
+    Ok(native_value(array, row))
+}
+
+/// Lenient interpretation used by `TO_JSON`: non-JSON text becomes a JSON
+/// string instead of raising an error.
+fn lenient_document(array: &ArrayRef, row: usize) -> Option<Value> {
+    json_argument(array, row)
+}
+
+/// Interpret one argument as a JSON value. Text is treated as a JSON string
+/// unless it is an embedded object/array document; numbers and booleans keep
+/// their native type.
+fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    if is_text(array.data_type()) {
+        let text = text_at(array, row).unwrap_or_default();
+        let trimmed = text.trim_start();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Some(value) = json::try_parse(&text)
+        {
+            return Some(value);
+        }
+        return Some(Value::String(text));
+    }
+    native_value(array, row)
+}
+
+fn native_value(array: &ArrayRef, row: usize) -> Option<Value> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Boolean => boolean_argument(array, row).map(Value::Bool),
+        _ => {
+            let text = array_value_to_string(array, row).ok()?;
+            Some(json::try_parse(&text).unwrap_or(Value::String(text)))
+        }
+    }
+}
+
+fn is_text(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    array_value_to_string(array, row).ok()
+}
+
+fn text_argument(array: &ArrayRef, row: usize) -> Option<String> {
+    text_at(array, row)
+}
+
+/// Scalar text of an argument: JSON strings lose their quotes, numbers and
+/// booleans keep their literal form.
+fn json_scalar_text(array: &ArrayRef, row: usize) -> Result<Option<String>> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return Ok(None);
+    }
+    if is_text(array.data_type()) {
+        let text = text_at(array, row).unwrap_or_default();
+        return Ok(Some(match json::try_parse(&text) {
+            Some(value) => json::text_value(&value),
+            None => text,
+        }));
+    }
+    Ok(text_at(array, row))
+}
+
+fn parse_timestamp_micros(text: &str) -> Option<i64> {
+    let text = text.trim();
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(value) = chrono::NaiveDateTime::parse_from_str(text, format) {
+            return Some(value.and_utc().timestamp_micros());
+        }
+    }
+    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|value| value.and_utc().timestamp_micros())
+}
+
+fn bool_argument(array: &ArrayRef, row: usize) -> Option<bool> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+    {
+        return Some(values.value(row));
+    }
+    text_argument(array, row)
+        .map(|text| matches!(text.trim().to_ascii_uppercase().as_str(), "TRUE" | "1"))
+}
+
+fn boolean_argument(array: &ArrayRef, row: usize) -> Option<bool> {
+    array
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .and_then(|values| values.is_valid(row).then(|| values.value(row)))
+}
+
+/// Returns `Ok(None)` for SQL NULL and `Err(())` for an out-of-range index.
+fn get_key(array: &ArrayRef, row: usize) -> Result<Option<json::PathSegment>, ()> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return Ok(None);
+    }
+    if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+    {
+        let index = values.value(row);
+        return match usize::try_from(index) {
+            Ok(index) => Ok(Some(json::PathSegment::Index(index))),
+            Err(_) => Err(()),
+        };
+    }
+    let Some(text) = text_at(array, row) else {
+        return Ok(None);
+    };
+    match text.parse::<usize>() {
+        Ok(index) => Ok(Some(json::PathSegment::Index(index))),
+        Err(_) => Ok(Some(json::PathSegment::Key(text))),
+    }
+}
+
+fn int_value(value: &datafusion::common::ScalarValue) -> Option<i64> {
+    match value {
+        datafusion::common::ScalarValue::Int8(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::Int16(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::Int32(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::Int64(Some(value)) => Some(*value),
+        datafusion::common::ScalarValue::UInt8(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::UInt16(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::UInt32(Some(value)) => Some(*value as i64),
+        datafusion::common::ScalarValue::UInt64(Some(value)) => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+/// Exact `NUMBER(p,s)` conversion: the decimal text is scaled as an `i128`
+/// instead of going through `f64`, and rounded half away from zero.
+///
+/// The exponent is bounded by the target precision before any padding happens,
+/// so a value such as `1e999999999` cannot allocate gigabytes.
+fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128> {
+    let text = text.trim();
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => (&text[..index], text[index + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let negative = mantissa.starts_with('-');
+    let unsigned = mantissa.trim_start_matches(['-', '+']);
+    let (integer_part, fraction_part) = match unsigned.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (unsigned, ""),
+    };
+    if (integer_part.is_empty() && fraction_part.is_empty())
+        || !integer_part
+            .chars()
+            .chain(fraction_part.chars())
+            .all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    // A zero mantissa stays zero whatever the exponent is.
+    if integer_part
+        .chars()
+        .chain(fraction_part.chars())
+        .all(|character| character == '0')
+    {
+        return Some(0);
+    }
+    let mut digits = format!("{integer_part}{fraction_part}");
+    let current_scale = fraction_part.len() as i64 - i64::from(exponent);
+    let target = i64::from(scale);
+    if current_scale < target {
+        let pad = target - current_scale;
+        // Padding more than `precision` zeros means the integer part alone
+        // exceeds the declared precision, so the value cannot be represented.
+        if pad > i64::from(precision) + 1 {
+            return None;
+        }
+        for _ in 0..pad {
+            digits.push('0');
+        }
+    } else if current_scale > target {
+        let cut = usize::try_from(current_scale - target).ok()?;
+        if cut >= digits.len() {
+            let keep = digits.len().saturating_sub(cut);
+            let digit = digits.as_bytes().get(keep).copied().unwrap_or(b'0');
+            digits = if digit >= b'5' { "1" } else { "0" }.to_string();
+        } else {
+            let split = digits.len() - cut;
+            let round_up = digits.as_bytes()[split] >= b'5';
+            digits.truncate(split);
+            if round_up {
+                let mut carry = digits.as_bytes().to_vec();
+                let bytes = carry.clone();
+                let mut index = bytes.len();
+                let mut overflow = true;
+                while index > 0 {
+                    index -= 1;
+                    let digit = bytes[index];
+                    if digit < b'9' {
+                        carry[index] = digit + 1;
+                        overflow = false;
+                        break;
+                    }
+                    carry[index] = b'0';
+                }
+                if overflow {
+                    carry.insert(0, b'1');
+                }
+                digits = String::from_utf8(carry).ok()?;
+            }
+        }
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.len() > precision as usize {
+        return None;
+    }
+    let value: i128 = if trimmed.is_empty() {
+        0
+    } else {
+        digits.parse().ok()?
+    };
+    Some(if negative { -value } else { value })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlattenMode {
+    Object,
+    Array,
+    Both,
+}
+
+impl FlattenMode {
+    fn parse(text: &str) -> Result<Self, ()> {
+        match text.trim().to_ascii_uppercase().as_str() {
+            "OBJECT" => Ok(Self::Object),
+            "ARRAY" => Ok(Self::Array),
+            "BOTH" | "" => Ok(Self::Both),
+            _ => Err(()),
+        }
+    }
+
+    fn emits_objects(self) -> bool {
+        matches!(self, Self::Object | Self::Both)
+    }
+
+    fn emits_arrays(self) -> bool {
+        matches!(self, Self::Array | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FlatRow {
+    key: Option<String>,
+    path: String,
+    index: Option<i64>,
+    value: Option<String>,
+    this: Option<String>,
+}
+
+/// Expand one input document into FLATTEN rows.
+///
+/// `PATH` is resolved first; `OUTER` produces a single all-NULL row when the
+/// path is missing or the value has no entries; `RECURSIVE` also walks nested
+/// containers, with `MODE` deciding whether object keys, array elements, or both
+/// produce rows.
+fn flatten_rows(
+    document: Option<&Value>,
+    path: Option<&str>,
+    outer: bool,
+    recursive: bool,
+    mode: FlattenMode,
+) -> Vec<FlatRow> {
+    let Some(document) = document else {
+        // SQL NULL input: Snowflake documents neither case; emit no rows.
+        return Vec::new();
+    };
+    let segments = path.and_then(|path| json::parse_path(path).ok());
+    let mut rows = Vec::new();
+    let target = segments.and_then(|segments| json::resolve(document, &segments));
+    let path_text = path.unwrap_or_default();
+    let Some(target) = target else {
+        if outer {
+            rows.push(FlatRow {
+                this: Some(json::canonical(document)),
+                ..FlatRow::default()
+            });
+        }
+        return rows;
+    };
+    expand_value(target, path_text, recursive, outer, mode, &mut rows);
+    rows
+}
+
+fn expand_value(
+    value: &Value,
+    path: &str,
+    recursive: bool,
+    outer: bool,
+    mode: FlattenMode,
+    rows: &mut Vec<FlatRow>,
+) {
+    let start = rows.len();
+    match value {
+        Value::Object(map) => {
+            let container = json::canonical(value);
+            for (key, entry) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if mode.emits_objects() {
+                    rows.push(FlatRow {
+                        key: Some(key.clone()),
+                        path: child_path.clone(),
+                        index: None,
+                        value: Some(json::canonical(entry)),
+                        this: Some(container.clone()),
+                    });
+                }
+                if recursive && is_container(entry) {
+                    expand_value(entry, &child_path, true, false, mode, rows);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let container = json::canonical(value);
+            for (index, entry) in items.iter().enumerate() {
+                let child_path = format!("{path}[{index}]");
+                if mode.emits_arrays() {
+                    rows.push(FlatRow {
+                        key: None,
+                        path: child_path.clone(),
+                        index: Some(index as i64),
+                        value: Some(json::canonical(entry)),
+                        this: Some(container.clone()),
+                    });
+                }
+                if recursive && is_container(entry) {
+                    expand_value(entry, &child_path, true, false, mode, rows);
+                }
+            }
+        }
+        _ => {}
+    }
+    if rows.len() == start && outer {
+        push_empty_row(path, value, rows);
+    }
+}
+
+fn is_container(value: &Value) -> bool {
+    value.is_object() || value.is_array()
+}
+
+fn push_empty_row(path: &str, value: &Value, rows: &mut Vec<FlatRow>) {
+    rows.push(FlatRow {
+        key: None,
+        path: path.to_string(),
+        index: None,
+        value: None,
+        this: Some(json::canonical(value)),
+    });
+}
+
+fn build_flatten_list(rows: Vec<Vec<FlatRow>>) -> ArrayRef {
+    let mut seq = Int64Builder::new();
+    let mut key = StringBuilder::new();
+    let mut path = StringBuilder::new();
+    let mut index = Int64Builder::new();
+    let mut value = StringBuilder::new();
+    let mut this = StringBuilder::new();
+    let mut offsets: Vec<i32> = vec![0];
+    let mut current = 0i32;
+    for group in &rows {
+        for row in group {
+            seq.append_value(1);
+            match &row.key {
+                Some(text) => key.append_value(text),
+                None => key.append_null(),
+            }
+            path.append_value(&row.path);
+            match row.index {
+                Some(number) => index.append_value(number),
+                None => index.append_null(),
+            }
+            match &row.value {
+                Some(text) => value.append_value(text),
+                None => value.append_null(),
+            }
+            match &row.this {
+                Some(text) => this.append_value(text),
+                None => this.append_null(),
+            }
+        }
+        current += group.len() as i32;
+        offsets.push(current);
+    }
+    let fields = flatten_fields();
+    let structs = datafusion::arrow::array::StructArray::new(
+        fields.clone(),
+        vec![
+            Arc::new(seq.finish()),
+            Arc::new(key.finish()),
+            Arc::new(path.finish()),
+            Arc::new(index.finish()),
+            Arc::new(value.finish()),
+            Arc::new(this.finish()),
+        ],
+        None,
+    );
+    Arc::new(datafusion::arrow::array::ListArray::new(
+        Arc::new(datafusion::arrow::datatypes::Field::new(
+            "item",
+            DataType::Struct(fields),
+            true,
+        )),
+        datafusion::arrow::buffer::OffsetBuffer::new(
+            datafusion::arrow::buffer::ScalarBuffer::from(offsets),
+        ),
+        Arc::new(structs),
+        None,
+    ))
+}
+
+pub fn udfs() -> Vec<ScalarUDF> {
+    [
+        JsonFunction::ParseJson,
+        JsonFunction::TryParseJson,
+        JsonFunction::ToVariant,
+        JsonFunction::ToJson,
+        JsonFunction::ObjectConstruct,
+        JsonFunction::ObjectConstructKeepNull,
+        JsonFunction::ArrayConstruct,
+        JsonFunction::ObjectKeys,
+        JsonFunction::ArraySize,
+        JsonFunction::TypeOf,
+        JsonFunction::IsObject,
+        JsonFunction::IsArray,
+        JsonFunction::IsNullValue,
+        JsonFunction::StripNullValue,
+        JsonFunction::ObjectInsert,
+        JsonFunction::ArrayAppend,
+        JsonFunction::AsObject,
+        JsonFunction::AsArray,
+        JsonFunction::AsVarchar,
+        JsonFunction::ToArray,
+        JsonFunction::ToObject,
+        JsonFunction::Get,
+        JsonFunction::GetPath,
+        JsonFunction::JsonEq,
+        JsonFunction::JsonGet,
+        JsonFunction::JsonText,
+        JsonFunction::JsonCanonical,
+        JsonFunction::AssertObject,
+        JsonFunction::AssertArray,
+        JsonFunction::FlattenList,
+        JsonFunction::FlatSeq,
+        JsonFunction::FlatKey,
+        JsonFunction::FlatPath,
+        JsonFunction::FlatIndex,
+        JsonFunction::FlatValue,
+        JsonFunction::FlatThis,
+        JsonFunction::CastNumber,
+        JsonFunction::CastDecimal,
+        JsonFunction::CastDouble,
+        JsonFunction::CastInteger,
+        JsonFunction::CastBoolean,
+        JsonFunction::CastDate,
+        JsonFunction::CastTimestamp,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(JsonUdf { function }))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invoke(function: JsonFunction, args: Vec<ColumnarValue>) -> ColumnarValue {
+        invoke_with(function, args, DataType::Utf8)
+    }
+
+    fn invoke_with(
+        function: JsonFunction,
+        args: Vec<ColumnarValue>,
+        return_type: DataType,
+    ) -> ColumnarValue {
+        let udf = JsonUdf { function };
+        let number_rows = match args.first() {
+            Some(ColumnarValue::Array(array)) => array.len(),
+            _ => 1,
+        };
+        let arg_fields = args
+            .iter()
+            .map(|argument| {
+                Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    argument.data_type(),
+                    true,
+                ))
+            })
+            .collect::<Vec<_>>();
+        udf.invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows,
+            return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                "out",
+                return_type,
+                true,
+            )),
+            config_options: Arc::new(Default::default()),
+        })
+        .expect("udf invocation")
+    }
+
+    fn text(values: Vec<Option<&str>>) -> ColumnarValue {
+        ColumnarValue::Array(Arc::new(StringArray::from(values)))
+    }
+
+    fn strings(value: ColumnarValue) -> Vec<Option<String>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected array");
+        };
+        let values = array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("string array");
+        (0..values.len())
+            .map(|index| {
+                values
+                    .is_valid(index)
+                    .then(|| values.value(index).to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parse_json_canonicalises_and_rejects_bad_documents() {
+        let output = strings(invoke(
+            JsonFunction::ParseJson,
+            vec![text(vec![Some(" { \"b\":1,\"a\":2 } "), None])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"a\":2,\"b\":1}"));
+        assert_eq!(output[1], None);
+
+        let udf = JsonUdf {
+            function: JsonFunction::ParseJson,
+        };
+        let error = udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![text(vec![Some("nope")])],
+                arg_fields: vec![Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    DataType::Utf8,
+                    true,
+                ))],
+                number_rows: 1,
+                return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "out",
+                    DataType::Utf8,
+                    true,
+                )),
+                config_options: Arc::new(Default::default()),
+            })
+            .expect_err("invalid document must raise");
+        assert!(error.to_string().contains("Error parsing JSON"));
+    }
+
+    #[test]
+    fn object_construct_skips_sql_nulls() {
+        let output = strings(invoke(
+            JsonFunction::ObjectConstruct,
+            vec![
+                text(vec![Some("b"), Some("a")]),
+                text(vec![Some("1"), None]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"b\":\"1\"}"));
+    }
+
+    #[test]
+    fn object_keys_are_sorted() {
+        let output = strings(invoke(
+            JsonFunction::ObjectKeys,
+            vec![text(vec![Some("{\"b\":1,\"a\":2}")])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("[\"a\",\"b\"]"));
+    }
+
+    #[test]
+    fn json_text_strips_string_quotes_and_nulls_json_null() {
+        let output = strings(invoke(
+            JsonFunction::JsonText,
+            vec![text(vec![
+                Some("\"hello\""),
+                Some("{\"a\":1}"),
+                Some("plain"),
+                Some("null"),
+            ])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("hello"));
+        assert_eq!(output[1].as_deref(), Some("{\"a\":1}"));
+        assert_eq!(output[2].as_deref(), Some("plain"));
+        assert_eq!(output[3], None);
+    }
+
+    #[test]
+    fn decimal_parsing_is_bounded_by_the_exponent() {
+        // Must return quickly instead of padding a billion zeros.
+        assert_eq!(parse_decimal("1e999999999", 0, 38), None);
+        assert_eq!(parse_decimal("0e999999999", 0, 38), Some(0));
+        assert_eq!(parse_decimal("1e30", 0, 38), Some(10i128.pow(30)));
+        assert_eq!(parse_decimal("1e-999999999", 0, 38), Some(0));
+    }
+
+    #[test]
+    fn decimal_parsing_rounds_half_away_from_zero() {
+        assert_eq!(parse_decimal("1.005", 2, 3), Some(101));
+        assert_eq!(parse_decimal("1.004", 2, 3), Some(100));
+        assert_eq!(parse_decimal("-1.005", 2, 3), Some(-101));
+        assert_eq!(parse_decimal("42", 0, 38), Some(42));
+        assert_eq!(parse_decimal("1e2", 0, 38), Some(100));
+        assert_eq!(parse_decimal("123.456", 1, 38), Some(1235));
+        assert_eq!(parse_decimal("0.5", 0, 38), Some(1));
+        assert_eq!(parse_decimal("not a number", 0, 38), None);
+        assert_eq!(parse_decimal("1234", 0, 3), None);
+    }
+
+    #[test]
+    fn json_equality_is_type_sensitive() {
+        let json_value = |text: &str| json::parse(text).expect("json");
+        assert!(json_equal(&json_value("\"x\""), &json_value("\"x\"")));
+        assert!(!json_equal(&json_value("1"), &json_value("\"1\"")));
+        assert!(json_equal(&json_value("1"), &json_value("1.0")));
+        assert!(json_equal(&json_value("[1, 2]"), &json_value("[1, 2]")));
+        assert!(!json_equal(&json_value("[1, 2]"), &json_value("[1]")));
+        assert!(json_equal(
+            &json_value("{\"b\":1,\"a\":2}"),
+            &json_value("{\"a\":2,\"b\":1}")
+        ));
+        assert!(json_equal(&json_value("null"), &json_value("null")));
+        assert!(!json_equal(&json_value("null"), &json_value("1")));
+    }
+
+    #[test]
+    fn get_rejects_negative_and_out_of_range_indexes() {
+        let output = strings(invoke(
+            JsonFunction::Get,
+            vec![
+                text(vec![Some("[10,20]")]),
+                ColumnarValue::Array(Arc::new(Int64Array::from(vec![-1i64]))),
+            ],
+        ));
+        assert_eq!(output[0], None);
+    }
+
+    #[test]
+    fn flatten_rejects_unknown_mode() {
+        let udf = JsonUdf {
+            function: JsonFunction::FlattenList,
+        };
+        let error = udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    text(vec![Some("{\"a\":1}")]),
+                    text(vec![Some("")]),
+                    ColumnarValue::Scalar(datafusion::common::ScalarValue::Boolean(Some(false))),
+                    ColumnarValue::Scalar(datafusion::common::ScalarValue::Boolean(Some(false))),
+                    text(vec![Some("BOGUS")]),
+                ],
+                arg_fields: vec![Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    DataType::Utf8,
+                    true,
+                ))],
+                number_rows: 1,
+                return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "out",
+                    DataType::Utf8,
+                    true,
+                )),
+                config_options: Arc::new(Default::default()),
+            })
+            .expect_err("unknown mode must raise");
+        assert!(error.to_string().contains("invalid FLATTEN MODE"));
+    }
+
+    #[test]
+    fn decimal_cast_rejects_non_constant_scale() {
+        let udf = JsonUdf {
+            function: JsonFunction::CastDecimal,
+        };
+        let error = udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    text(vec![Some("1.5")]),
+                    ColumnarValue::Array(Arc::new(Int64Array::from(vec![10i64]))),
+                    ColumnarValue::Array(Arc::new(Int64Array::from(vec![2i64]))),
+                ],
+                arg_fields: vec![Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    DataType::Utf8,
+                    true,
+                ))],
+                number_rows: 1,
+                return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "out",
+                    DataType::Decimal128(38, 0),
+                    true,
+                )),
+                config_options: Arc::new(Default::default()),
+            })
+            .expect_err("non-constant scale must raise");
+        assert!(error.to_string().contains("must be constants"));
+    }
+}

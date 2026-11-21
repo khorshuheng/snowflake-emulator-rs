@@ -66,13 +66,35 @@ impl SnowflakeTable {
     pub async fn new(path: PathBuf, columns: Vec<DeclaredColumn>) -> Result<Self, EmulatorError> {
         let storage_schema = match load_delta_schema(&path).await {
             Some(schema) => schema,
-            None => Arc::new(Schema::new(
-                columns
-                    .iter()
-                    .flat_map(DeclaredColumn::storage_fields)
-                    .collect::<Vec<_>>(),
-            )),
+            None => Self::storage_schema_from_columns(&columns),
         };
+        Self::build(path, columns, storage_schema)
+    }
+
+    /// Build from a storage schema the caller already loaded, so table
+    /// discovery does not open the same Delta table twice.
+    pub fn with_storage_schema(
+        path: PathBuf,
+        columns: Vec<DeclaredColumn>,
+        storage_schema: SchemaRef,
+    ) -> Result<Self, EmulatorError> {
+        Self::build(path, columns, storage_schema)
+    }
+
+    pub fn storage_schema_from_columns(columns: &[DeclaredColumn]) -> SchemaRef {
+        Arc::new(Schema::new(
+            columns
+                .iter()
+                .flat_map(DeclaredColumn::storage_fields)
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn build(
+        path: PathBuf,
+        columns: Vec<DeclaredColumn>,
+        storage_schema: SchemaRef,
+    ) -> Result<Self, EmulatorError> {
         let mut mappings = Vec::with_capacity(columns.len());
         let mut hidden_fields = Vec::new();
         for column in columns.iter() {
@@ -320,7 +342,18 @@ impl TableProvider for SnowflakeTable {
                             mapping.user_type.clone(),
                             None,
                         )),
-                        _ => column,
+                        MappingKind::Plain => {
+                            // The parquet reader can hand back a different
+                            // physical string type (e.g. `Utf8View`) than the
+                            // planner schema declares, which breaks comparisons.
+                            let physical = scan.schema().field(scan_index).data_type().clone();
+                            if physical == mapping.user_type {
+                                column
+                            } else {
+                                Arc::new(CastExpr::new(column, mapping.user_type.clone(), None))
+                            }
+                        }
+                        MappingKind::TimestampTz { .. } => column,
                     };
                     (expression, mapping.user_name.clone())
                 } else {

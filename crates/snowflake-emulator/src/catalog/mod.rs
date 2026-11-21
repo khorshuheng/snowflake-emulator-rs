@@ -60,6 +60,11 @@ struct SchemaSidecar {
     columns: Vec<SidecarColumn>,
 }
 
+/// Delta table property holding the declared Snowflake column types. This is
+/// the authoritative schema record: without it a semi-structured column would
+/// come back as `VARCHAR` because the Arrow storage type is `Utf8`.
+pub const COLUMN_TYPES_PROPERTY: &str = "sfemu.column_types";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SidecarColumn {
     name: String,
@@ -133,37 +138,47 @@ impl CatalogStore {
         }
 
         for (database, schema, table_name, path) in pending {
-            let columns = match self.read_sidecar(&path) {
-                Some(columns) => Some(columns),
-                None => match load_table(&path).await {
-                    Ok(table) => match table.table_provider().build().await {
-                        Ok(provider) => {
-                            let arrow_schema = provider.schema();
-                            Some(
-                                arrow_schema
-                                    .fields()
-                                    .iter()
-                                    .map(|field| DeclaredColumn {
-                                        name: field.name().clone(),
-                                        snowflake_type:
-                                            crate::model::types::snowflake_type_for_arrow(
-                                                field.data_type(),
-                                            ),
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
-                },
+            // Open the table once: the declared types live in its metadata and
+            // the storage schema comes from the same handle.
+            let delta = load_table(&path).await.ok();
+            let storage_schema = match &delta {
+                Some(table) => table
+                    .table_provider()
+                    .build()
+                    .await
+                    .ok()
+                    .map(|provider| provider.schema()),
+                None => None,
             };
+            let columns = delta
+                .as_ref()
+                .and_then(column_types_from_table)
+                .or_else(|| self.read_sidecar(&path))
+                .or_else(|| {
+                    storage_schema.as_ref().map(|arrow_schema| {
+                        arrow_schema
+                            .fields()
+                            .iter()
+                            .map(|field| DeclaredColumn {
+                                name: field.name().clone(),
+                                snowflake_type: crate::model::types::snowflake_type_for_arrow(
+                                    field.data_type(),
+                                ),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
             let Some(columns) = columns else {
                 continue;
             };
             self.ensure_database(&database).await?;
             self.ensure_schema(&database, &schema).await?;
-            let provider = SnowflakeTable::new(path, columns).await?;
+            let provider = match storage_schema {
+                Some(storage_schema) => {
+                    SnowflakeTable::with_storage_schema(path, columns, storage_schema)?
+                }
+                None => SnowflakeTable::new(path, columns).await?,
+            };
             self.register_table_provider(&database, &schema, &table_name, Arc::new(provider))
                 .await?;
         }
@@ -184,22 +199,23 @@ impl CatalogStore {
         Some(columns)
     }
 
-    fn write_sidecar(&self, path: &Path, columns: &[DeclaredColumn]) -> Result<(), EmulatorError> {
-        let sidecar = SchemaSidecar {
-            columns: columns
-                .iter()
-                .map(|column| SidecarColumn {
-                    name: column.name.clone(),
-                    sql_type: column.snowflake_type.sql_type(),
-                })
-                .collect(),
+    /// Rewrite the stored Snowflake column types, used after `ALTER TABLE`.
+    pub async fn persist_column_types(&self, path: &Path, columns: &[DeclaredColumn]) {
+        let Ok(table) = load_table(path).await else {
+            return;
         };
-        std::fs::create_dir_all(path)?;
-        std::fs::write(
-            path.join(".sfemu_schema.json"),
-            serde_json::to_vec_pretty(&sidecar)?,
-        )?;
-        Ok(())
+        let properties = HashMap::from([(
+            COLUMN_TYPES_PROPERTY.to_string(),
+            encode_column_types(columns),
+        )]);
+        if let Err(error) = table
+            .set_tbl_properties()
+            .with_properties(properties)
+            .with_raise_if_not_exists(false)
+            .await
+        {
+            tracing::warn!("failed to persist column types at {path:?}: {error}");
+        }
     }
 
     pub async fn ensure_database(
@@ -433,7 +449,11 @@ impl CatalogStore {
         ));
         let table_uri = file_url(&path)?;
         let delta = DeltaTable::try_from_url(table_uri).await?;
-        let mut builder = delta.create().with_table_name(table.to_lowercase());
+        let mut builder = delta
+            .create()
+            .with_table_name(table.to_lowercase())
+            .with_raise_if_key_not_exists(false)
+            .with_configuration([(COLUMN_TYPES_PROPERTY, Some(encode_column_types(&columns)))]);
         for field in arrow_schema.fields() {
             builder = builder.with_column(
                 field.name().clone(),
@@ -443,7 +463,6 @@ impl CatalogStore {
             );
         }
         let _ = builder.await?;
-        self.write_sidecar(&path, &columns)?;
         let provider = SnowflakeTable::new(path, columns).await?;
         schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
         Ok(())
@@ -680,6 +699,47 @@ pub fn delta_struct_field(field: &Field) -> Result<deltalake::kernel::StructFiel
         delta_data_type(field.data_type())?,
         field.is_nullable(),
     ))
+}
+
+fn encode_column_types(columns: &[DeclaredColumn]) -> String {
+    let sidecar = SchemaSidecar {
+        columns: columns
+            .iter()
+            .map(|column| SidecarColumn {
+                name: column.name.clone(),
+                sql_type: column.snowflake_type.sql_type(),
+            })
+            .collect(),
+    };
+    serde_json::to_string(&sidecar).unwrap_or_else(|_| "{\"columns\":[]}".to_string())
+}
+
+fn decode_column_types(text: &str) -> Option<Vec<DeclaredColumn>> {
+    let sidecar: SchemaSidecar = serde_json::from_str(text).ok()?;
+    let mut columns = Vec::with_capacity(sidecar.columns.len());
+    for column in sidecar.columns {
+        let snowflake_type = parse_sql_type(&column.sql_type)?;
+        columns.push(DeclaredColumn {
+            name: column.name,
+            snowflake_type,
+        });
+    }
+    Some(columns)
+}
+
+/// Read the declared Snowflake types from an already-loaded table's Delta
+/// properties.
+///
+/// The kernel keeps `Metadata::configuration` private, but the metadata action
+/// is `Serialize`d as camelCase JSON, so a round-trip exposes it.
+fn column_types_from_table(table: &DeltaTable) -> Option<Vec<DeclaredColumn>> {
+    let snapshot = table.snapshot().ok()?;
+    let value = serde_json::to_value(snapshot.metadata()).ok()?;
+    let encoded = value
+        .get("configuration")?
+        .get(COLUMN_TYPES_PROPERTY)?
+        .as_str()?;
+    decode_column_types(encoded)
 }
 
 fn parse_sql_type(sql_type: &str) -> Option<SnowflakeType> {
