@@ -415,13 +415,19 @@ fn rewrite_rounding(
     if positional.is_empty() || positional.len() > 3 {
         return Ok(None);
     }
-    // `TRUNC(date, 'MONTH')` is the temporal overload; leave it alone.
+    // `TRUNC(date, 'MONTH')` is the temporal overload: it is `DATE_TRUNC`
+    // under a different name, so hand it to the temporal path.
     if name == "TRUNC"
-        && positional
-            .get(1)
-            .is_some_and(|scale| matches!(scale, Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))))
+        && let Some(Expr::Value(part)) = positional.get(1)
+        && matches!(part.value, Value::SingleQuotedString(_))
     {
-        return Ok(None);
+        if positional.len() != 2 {
+            return Ok(None);
+        }
+        return Ok(Some(num_udf::call_expr(
+            "DATE_TRUNC",
+            vec![positional[1].clone(), positional[0].clone()],
+        )));
     }
     let mut args = Vec::with_capacity(3);
     args.push(arithmetic_operand(positional[0].clone()));
@@ -859,10 +865,10 @@ mod tests {
             "SELECT sf_num_round(-2.5, 0)"
         );
         assert_eq!(rewrite("SELECT TRUNC(-9.6)"), "SELECT sf_num_trunc(-9.6, 0)");
-        // The temporal overload is not numeric.
+        // The temporal overload is `DATE_TRUNC`.
         assert_eq!(
             rewrite("SELECT TRUNC(CAST('2024-01-15' AS DATE), 'MONTH')"),
-            "SELECT TRUNC(CAST('2024-01-15' AS DATE), 'MONTH')"
+            "SELECT DATE_TRUNC('MONTH', CAST('2024-01-15' AS DATE))"
         );
     }
 

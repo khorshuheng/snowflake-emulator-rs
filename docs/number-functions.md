@@ -1092,7 +1092,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_udf.rs` | `sf_num_sign`, `sf_num_square`, `sf_num_factorial`, `sf_num_div0`, `sf_num_div0null`, `sf_num_width_bucket`, `sf_num_ln`, `sf_num_log` — the phase-3 function surface, including the `LOG`/`LN` domains and `WIDTH_BUCKET`'s documented range checks.
 | `engine/num_rewrite.rs` | name dispatch for those functions (with literal wrapping and `MOD` → `sf_num_mod`), `LOG` arity enforcement, and `TRUNCATE` → `TRUNC`.
 | `engine/num_udf.rs` | `sf_num_round`, `sf_num_ceil`, `sf_num_floor`, `sf_num_trunc`: output `(precision, scale)` from the input type and the *constant* scale argument (`return_field_from_args`), with `ROUND` keeping the input precision and the other three adding one carry digit. Values are rounded at the requested position (negative scales included) with half-away-from-zero, half-to-even, ceil, floor and truncation modes; `FLOAT` in ⇒ `FLOAT` out.
-| `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), and numeric `TRUNC`/`TRUNCATE`; `TRUNC(date, 'MONTH')` is left to the temporal path.
+| `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), numeric `TRUNC`/`TRUNCATE`, and the temporal overload `TRUNC(date, 'MONTH')` → `DATE_TRUNC('MONTH', date)`.
 | `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable, NULL for the `TRY_` forms.
 | `engine/num_rewrite.rs` | name dispatch for that family; an empty format string is dropped, a non-empty format model is rejected explicitly, and non-constant precision/scale is left unrewritten.
 | `engine/num_udf.rs` | `sf_num_bitand/bitor/bitxor/bitnot/bitshiftleft/bitshiftright/bin` (64-bit, negative shift reverses direction); `sf_num_is_integer/is_decimal/is_double` on VARIANT text; `sf_num_normal/uniform` seeded by `gen` (deterministic per seed and row, splitmix64; `UNIFORM` returns an integer when both bounds are integers).
@@ -1172,6 +1172,7 @@ Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
 | `FLOOR(-975.975)` / `FLOOR(135.135,-2)` | `-976` / `100` | `(7,0)` |
 | `TRUNC(-9.6)` / `TRUNC(135.135,-2)` | `-9` / `100` | `(3,0)` / `(7,0)` |
 | `TRUNCATE(3.14,1)` | `3.1` | `(4,1)` |
+| `TRUNC(DATE '2024-01-15', 'MONTH')` / `TRUNC(ts_col, 'HOUR')` | `2024-01-01` / `13:00` | temporal overload |
 | `ROUND(3.14159::FLOAT,2)`, `CEIL(1.5::FLOAT)`, `TRUNC(1.9::FLOAT)` | `3.14`, `2.0`, `1.0` | FLOAT |
 | `ROUND(1::NUMBER(10,2),1)` / `TRUNC(1::NUMBER(10,2),1)` | `1.0` / `1.0` | `(10,1)` / `(11,1)` |
 
@@ -1187,11 +1188,13 @@ Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
 - An integer operand that reaches a `sf_num_*` call without the cast (for example
   a `COUNT(*)`) is typed `NUMBER(38,0)`, which matches Snowflake for aggregates
   but not for a bare unary literal such as `-1 / 2`'s dividend.
-- `TRUNC(date, 'MONTH')` (the temporal overload) is still unimplemented and
-  fails with DataFusion's signature error; it was not part of the numeric work.
 - A non-constant scale argument makes `return_field_from_args` fall back to the
   input scale, which is the documented rule, but the value is then computed per
   row — fine, just not exercised by a connector test yet.
+- `CAST(x AS TIMESTAMP_NTZ)` still fails with "Unsupported SQL type
+  TIMESTAMP_NTZ": the planner does not map that custom type in a cast. That is
+  a temporal-cast gap (pre-existing, outside this plan); `TRUNC(ts_col, part)`
+  and `DATE_TRUNC` work when the value already has a timestamp type.
 - `SIGN` returns `NUMBER(38,0)` here. That is the only type consistent with the
   documented `-1 / 1 / 0` display, but the page has no `Returns` section, so it
   is still worth one `SYSTEM$TYPEOF(SIGN(1.5))` probe.
@@ -1252,11 +1255,9 @@ Phase 6b [probe]:
   expression and `MEDIAN` (whose docs output `20.00000` for a `NUMBER(10,2)`
   input follows no rule I could derive) stay on DataFusion's type.
 - **Phase 6 remaining:** format models (`TO_NUMBER(x, '99.9')`) are rejected
-  rather than implemented, `IS_NUMERIC` does not exist in Snowflake's reference
-  (the plan listed it speculatively; the real predicates are `IS_INTEGER`,
-  `IS_DECIMAL`, `IS_DOUBLE`/`IS_REAL`), `UNIFORM`/`NORMAL` reproduce
-  determinism per seed but not Snowflake's own sequence, and `BITAND`-style
-  functions are 64-bit (values outside `i64` raise `100046`).
+  explicitly rather than implemented; `UNIFORM`/`NORMAL` reproduce determinism
+  per seed but not Snowflake's own sequence; `BITAND`-style functions are
+  64-bit (values outside `i64` raise `100046`).
 - **Phase 7 (DECFLOAT) is closed as an exclusion** (D7), with one explicit
   message at every entry point. The full type remains a separate workstream
   (§9 phase 7 sketches the shape).
