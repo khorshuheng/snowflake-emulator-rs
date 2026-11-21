@@ -8,6 +8,7 @@ mod bitmap;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
+mod dml_rewrite;
 pub mod dt_format;
 mod dt_rewrite;
 mod dt_semantics;
@@ -215,14 +216,25 @@ impl Engine {
         ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
-        let mut statements = match Parser::parse_sql(&dialect, &normalized) {
-            Ok(statements) => statements,
-            Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
-                // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
-                // rewrite adds a placeholder type so the statement can be parsed.
-                Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
-                    .map_err(|_| EmulatorError::Parser(original))?,
-                None => return Err(EmulatorError::Parser(original)),
+        // Two statements have no shape in `sqlparser`: conditional overwrite
+        // (`INSERT OVERWRITE … DELETING WHERE`) and the multi-table insert. Both
+        // are expanded here into the statements that have the documented
+        // semantics; everything else goes through the normal parser.
+        let split = dml_rewrite::split(&normalized)?;
+        let split_kind = split.as_ref().map(|split| split.kind);
+        let single_user_statement = split.is_some();
+        let mut statements = match split {
+            Some(split) => split.statements,
+            None => match Parser::parse_sql(&dialect, &normalized) {
+                Ok(statements) => statements,
+                Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
+                    // `CREATE TABLE t (a, b) AS SELECT ...` has no column types;
+                    // the rewrite adds a placeholder type so the statement can be
+                    // parsed.
+                    Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
+                        .map_err(|_| EmulatorError::Parser(original))?,
+                    None => return Err(EmulatorError::Parser(original)),
+                },
             },
         };
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
@@ -239,7 +251,11 @@ impl Engine {
                 StatementKind::Unknown,
             ));
         }
-        check_multi_statement_count(statements.len(), request.multi_statement_count)?;
+        // A rewrite produced several statements from one user statement, so the
+        // client's multi-statement count does not apply.
+        if !single_user_statement {
+            check_multi_statement_count(statements.len(), request.multi_statement_count)?;
+        }
 
         if let Some(timezone) = &request.timezone {
             let escaped = timezone.replace('\'', "''");
@@ -254,6 +270,7 @@ impl Engine {
         let or_alter =
             ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
         let mut last = None;
+        let mut multi_table_counts: Vec<u64> = Vec::new();
         for (index, statement) in statements.iter_mut().enumerate() {
             let or_alter = or_alter.get(index).copied().unwrap_or(false);
             if or_alter
@@ -275,7 +292,12 @@ impl Engine {
                 Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
                     .await;
             stage_tables.cleanup(session);
-            last = Some(outcome?);
+            let result = outcome?;
+            if split_kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && result.kind.is_dml()
+            {
+                multi_table_counts.push(result.count_value());
+            }
+            last = Some(result);
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -285,6 +307,16 @@ impl Engine {
                 .await;
         }
         let mut last = last.expect("at least one statement was parsed");
+        if split_kind == Some(dml_rewrite::SplitKind::MultiTableInsert) {
+            // A multi-table insert reports one total, because the number of
+            // columns Snowflake returns for it is not documented.
+            let total: u64 = multi_table_counts.iter().sum();
+            last = QueryResult::dml(
+                Uuid::new_v4().to_string(),
+                StatementKind::Insert,
+                vec![total],
+            );
+        }
         last.timezone = Some(session.timezone.clone());
         if !request.describe_only {
             session.remember(&last);
@@ -481,7 +513,16 @@ impl Engine {
             Statement::Set(set) => self.execute_set(session, set).await,
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
-            Statement::Delete(_) | Statement::Query(_) => {
+            Statement::Delete(delete) => {
+                // DataFusion plans a subquery predicate as a join and then hands
+                // the provider no filter at all, which deletes every row; the
+                // guard folds what it can and refuses the rest.
+                let mut delete = delete.clone();
+                dml_rewrite::guard_delete_predicate(self, session, request, &mut delete).await?;
+                Box::pin(self.execute_query(session, &Statement::Delete(delete), kind, request))
+                    .await
+            }
+            Statement::Query(_) => {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
             }
             Statement::Merge { .. } => Err(EmulatorError::Unsupported(
@@ -2026,7 +2067,7 @@ impl Engine {
     ) -> Result<bool, EmulatorError> {
         use datafusion::sql::sqlparser::ast::{ObjectNamePart, TableObject};
 
-        /// How an omitted column is filled for every inserted row.
+        /// How a column is filled for every inserted row.
         enum Fill {
             /// The same expression for every row.
             Constant(Box<SqlExpr>),
@@ -2048,48 +2089,193 @@ impl Engine {
         else {
             return Ok(false);
         };
-        if insert.columns.is_empty() {
-            return Ok(false);
-        }
+        let declared = table_provider.columns().to_vec();
+        // Target columns: the explicit list, or every declared column in order.
         let explicit = insert
             .columns
             .iter()
             .map(object_name_last)
             .collect::<Vec<_>>();
-        let declared = table_provider.columns().to_vec();
+        let has_column_list = !insert.columns.is_empty();
+        let target_names = if has_column_list {
+            explicit.clone()
+        } else {
+            declared
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // `DEFAULT` may also stand in for a value inside a `VALUES` row
+        // (INSERT page: "`DEFAULT`: Inserts the default value for the corresponding
+        // column"). `sqlparser` has no DEFAULT expression, so it arrives as a
+        // plain identifier; remember which positions need filling.
+        let markers = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Values(values)) => values
+                .rows
+                .iter()
+                .map(|row| {
+                    row.content
+                        .iter()
+                        .map(is_default_marker)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        // A `DEFAULT` marker can also sit in an `INSERT … SELECT` projection: the
+        // documented multi-table form `INTO t (a, b) VALUES (x, DEFAULT)` becomes
+        // one after the multi-table rewrite.
+        let select_markers = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Select(select)) => select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                    | datafusion::sql::sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                        is_default_marker(expr)
+                    }
+                    _ => false,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let marker_columns = declared
+            .iter()
+            .filter(|column| {
+                markers.iter().any(|row| {
+                    row.iter().enumerate().any(|(index, marker)| {
+                        *marker
+                            && target_names
+                                .get(index)
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&column.name))
+                    })
+                }) || select_markers.iter().enumerate().any(|(index, marker)| {
+                    *marker
+                        && target_names
+                            .get(index)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&column.name))
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        // Replace the markers of a query source before anything counts its rows:
+        // `SELECT …, DEFAULT` is not valid SQL, so the source has to be repaired
+        // first. A sequence value cannot be spelled as a projection position, so
+        // that case is refused instead of guessed.
+        if select_markers.iter().any(|marker| *marker) {
+            let Some(source) = insert.source.as_mut() else {
+                return Ok(false);
+            };
+            let SetExpr::Select(select) = source.body.as_mut() else {
+                return Ok(false);
+            };
+            for (index, item) in select.projection.iter_mut().enumerate() {
+                if !select_markers.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let column = target_names.get(index).and_then(|name| {
+                    declared
+                        .iter()
+                        .find(|column| column.name.eq_ignore_ascii_case(name))
+                });
+                let Some(column) = column else {
+                    return Err(EmulatorError::Sql(format!(
+                        "Insert value list does not match column list expecting {} but got {}",
+                        target_names.len(),
+                        select.projection.len()
+                    )));
+                };
+                if column.default_sql.is_none() && column.identity.is_some() {
+                    return Err(EmulatorError::Unsupported(format!(
+                        "DEFAULT for IDENTITY column '{}' in an INSERT … SELECT is not supported",
+                        column.display_name()
+                    )));
+                }
+                let value = if column.default_sql.is_some() {
+                    parse_column_default(column)?
+                } else {
+                    SqlExpr::Value(SqlValue::Null.into())
+                };
+                match item {
+                    datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
+                        *expr = value;
+                    }
+                    datafusion::sql::sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                        *expr = value;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Only an explicit target list can leave a column out; a `DEFAULT`
+        // marker works either way.
+        let omitted = if has_column_list {
+            declared
+                .iter()
+                .filter(|column| !explicit.iter().any(|name| name == &column.name))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let has_marker = markers.iter().any(|row| row.iter().any(|marker| *marker))
+            || select_markers.iter().any(|marker| *marker);
+        if omitted.is_empty() && marker_columns.is_empty() && !has_marker {
+            return Ok(false);
+        }
+
         // A sequence has to know how many values this statement consumes before
-        // it can reserve them.
+        // it can reserve them: one per row for an omitted column, and one per
+        // `DEFAULT` marker for a column that keeps its place in the list.
         let values_rows = match insert.source.as_deref().map(|source| &*source.body) {
             Some(SetExpr::Values(values)) => Some(values.rows.len() as i64),
             _ => None,
         };
-        let fill_count = match values_rows {
-            Some(rows) => rows,
-            None => match insert.source.as_deref() {
-                Some(source) => {
-                    self.count_query_rows(session, request, &source.to_string())
-                        .await?
-                }
-                None => return Ok(false),
-            },
+        let fill_count = if omitted
+            .iter()
+            .any(|column| column.default_sql.is_none() && column.identity.is_some())
+        {
+            match values_rows {
+                Some(count) => count,
+                None => match insert.source.as_deref() {
+                    Some(source) => {
+                        self.count_query_rows(session, request, &source.to_string())
+                            .await?
+                    }
+                    None => return Ok(false),
+                },
+            }
+        } else {
+            0
         };
+
         let mut fills: Vec<(String, Fill)> = Vec::new();
+        // Sequence state for a column that keeps its place in the target list
+        // because some (or all) rows spell `DEFAULT`.
+        let mut marker_sequences: Vec<(String, i64, i64)> = Vec::new();
         for column in &declared {
-            if explicit.iter().any(|name| name == &column.name) {
+            let omitted_here = omitted
+                .iter()
+                .any(|candidate| candidate.name == column.name);
+            let marked_here = marker_columns
+                .iter()
+                .any(|candidate| candidate.name == column.name);
+            if !omitted_here && !marked_here {
                 continue;
             }
-            if let Some(default) = &column.default_sql {
-                let expr = Parser::new(&SnowflakeDialect {})
-                    .try_with_sql(default)
-                    .and_then(|mut parser| parser.parse_expr())
-                    .map_err(|error| {
-                        EmulatorError::Unsupported(format!(
-                            "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
-                            column.display_name()
-                        ))
-                    })?;
-                fills.push((column.name.clone(), Fill::Constant(Box::new(expr))));
-            } else if let Some(identity) = &column.identity {
+            if column.default_sql.is_some() {
+                if omitted_here {
+                    fills.push((
+                        column.name.clone(),
+                        Fill::Constant(Box::new(parse_column_default(column)?)),
+                    ));
+                }
+                continue;
+            }
+            let Some(identity) = &column.identity else {
+                continue;
+            };
+            if omitted_here {
                 let base = self
                     .reserve_identity_block(
                         session, request, &database, &schema, &table, column, identity, fill_count,
@@ -2103,8 +2289,17 @@ impl Engine {
                     },
                 ));
             }
+            if marked_here {
+                let markers = marker_occurrences(&markers, &target_names, &column.name);
+                let base = self
+                    .reserve_identity_block(
+                        session, request, &database, &schema, &table, column, identity, markers,
+                    )
+                    .await?;
+                marker_sequences.push((column.name.clone(), base, identity.step));
+            }
         }
-        if fills.is_empty() {
+        if fills.is_empty() && marker_sequences.is_empty() && !has_marker {
             return Ok(false);
         }
 
@@ -2119,7 +2314,38 @@ impl Engine {
             return Ok(false);
         };
         if let SetExpr::Values(values) = source.body.as_mut() {
+            // One cursor per sequenced column: only the rows that spell `DEFAULT`
+            // consume a value, so an explicit value does not leave a gap.
+            let mut cursors = marker_sequences.clone();
             for (row_index, row) in values.rows.iter_mut().enumerate() {
+                for (index, value) in row.content.iter_mut().enumerate() {
+                    if !is_default_marker(value) {
+                        continue;
+                    }
+                    let column = target_names.get(index).and_then(|name| {
+                        declared
+                            .iter()
+                            .find(|column| column.name.eq_ignore_ascii_case(name))
+                    });
+                    let Some(column) = column else {
+                        return Err(EmulatorError::Sql(format!(
+                            "Insert value list does not match column list expecting {} but got {}",
+                            target_names.len(),
+                            row.content.len()
+                        )));
+                    };
+                    *value = if column.default_sql.is_some() {
+                        parse_column_default(column)?
+                    } else if let Some(cursor) =
+                        cursors.iter_mut().find(|(name, _, _)| name == &column.name)
+                    {
+                        let value = cursor.1;
+                        cursor.1 += cursor.2;
+                        sequence_literal(value)
+                    } else {
+                        SqlExpr::Value(SqlValue::Null.into())
+                    };
+                }
                 for (_, fill) in &fills {
                     row.push(match fill {
                         Fill::Constant(expr) => expr.as_ref().clone(),
@@ -2358,8 +2584,12 @@ impl Engine {
         let mut update = update.clone();
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        let binary_rewritten =
+            insert_rewrite::rewrite_update_binary(self, session, &mut update, request.bindings)
+                .await?;
         let variant_rewritten =
             insert_rewrite::rewrite_update_variant(self, session, &mut update).await?;
+        let length_guarded = self.guard_update_text_lengths(session, &mut update).await?;
         self.rewrite_update_functions(session, &mut update).await?;
         let statement = Statement::Update(update);
         if tz_rewritten {
@@ -2373,10 +2603,73 @@ impl Engine {
             self.execute_query(session, &statement, StatementKind::Update, &request)
                 .await
         } else {
-            let _ = variant_rewritten;
+            let _ = (binary_rewritten, variant_rewritten, length_guarded);
             self.execute_query(session, &statement, StatementKind::Update, request)
                 .await
         }
+    }
+
+    /// Wrap `UPDATE ... SET` values that target a `VARCHAR(n)` column in a length
+    /// guard.
+    ///
+    /// `UPDATE` is planned through the Delta provider's `update`, which never
+    /// sees `catalog::write_batches`, so the declared length limit has to be
+    /// enforced on the assigned value. Snowflake raises error 100078 instead of
+    /// truncating, exactly as the `INSERT` guard does.
+    async fn guard_update_text_lengths(
+        &self,
+        session: &Session,
+        update: &mut datafusion::sql::sqlparser::ast::Update,
+    ) -> Result<bool, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::AssignmentTarget;
+
+        let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } =
+            &update.table.relation
+        else {
+            return Ok(false);
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(false);
+        };
+        let limits = provider_table
+            .columns()
+            .iter()
+            .filter_map(|column| match column.snowflake_type {
+                SnowflakeType::Text {
+                    length: Some(length),
+                } if length < crate::model::types::DEFAULT_VARCHAR_LENGTH => {
+                    Some((column.name.clone(), length as i64))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if limits.is_empty() {
+            return Ok(false);
+        }
+        let mut guarded = false;
+        for assignment in &mut update.assignments {
+            let AssignmentTarget::ColumnName(target) = &assignment.target else {
+                continue;
+            };
+            let target = object_name_last(target);
+            let Some((_, limit)) = limits
+                .iter()
+                .find(|(column, _)| column.eq_ignore_ascii_case(&target))
+            else {
+                continue;
+            };
+            assignment.value = length_guard(assignment.value.clone(), *limit);
+            guarded = true;
+        }
+        Ok(guarded)
     }
 
     async fn rewrite_update_functions(
@@ -4100,6 +4393,50 @@ fn sequence_literal(value: i64) -> SqlExpr {
     SqlExpr::Value(datafusion::sql::sqlparser::ast::ValueWithSpan::from(
         SqlValue::Number(value.to_string(), false),
     ))
+}
+
+/// Is this expression the `DEFAULT` keyword of a `VALUES` row?
+///
+/// `sqlparser` has no DEFAULT expression, so the keyword arrives as an unquoted
+/// identifier; a column named `default` has to be quoted, so this cannot shadow
+/// a real column reference.
+fn is_default_marker(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Identifier(ident)
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
+}
+
+/// How many `VALUES` rows spell `DEFAULT` for `column`.
+fn marker_occurrences(markers: &[Vec<bool>], target_names: &[String], column: &str) -> i64 {
+    markers
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .filter(|(index, marker)| {
+                    **marker
+                        && target_names
+                            .get(*index)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(column))
+                })
+                .count() as i64
+        })
+        .sum()
+}
+
+/// Parse a column's declared `DEFAULT` so it can be inlined into an `INSERT`.
+fn parse_column_default(column: &DeclaredColumn) -> Result<SqlExpr, EmulatorError> {
+    let Some(default) = &column.default_sql else {
+        return Ok(SqlExpr::Value(SqlValue::Null.into()));
+    };
+    Parser::new(&SnowflakeDialect {})
+        .try_with_sql(default)
+        .and_then(|mut parser| parser.parse_expr())
+        .map_err(|error| {
+            EmulatorError::Unsupported(format!(
+                "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
+                column.display_name()
+            ))
+        })
 }
 
 fn integer_literal(expr: &SqlExpr) -> Option<i64> {

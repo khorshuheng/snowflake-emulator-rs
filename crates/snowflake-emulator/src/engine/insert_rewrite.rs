@@ -409,6 +409,86 @@ pub async fn rewrite_insert_variant(
     }
 }
 
+/// Convert text values assigned by `UPDATE` into BINARY columns from Snowflake's
+/// default `BINARY_INPUT_FORMAT = HEX` representation to bytes, so an update
+/// stores the same bytes an equivalent `INSERT` would.
+pub async fn rewrite_update_binary(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+    bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let binary_columns = provider_table
+        .columns()
+        .iter()
+        .filter(|column| matches!(column.snowflake_type, SnowflakeType::Binary { .. }))
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    if binary_columns.is_empty() {
+        return Ok(false);
+    }
+    let mut cursor = BindCursor::new(decode_bindings(bindings)?);
+    let mut rewritten = false;
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = object_name_last(target);
+        let binary = binary_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&target));
+        let placeholder = match &assignment.value {
+            Expr::Value(value) => match &value.value {
+                Value::Placeholder(name) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Bindings are positional, so the cursor has to advance for every
+        // placeholder, not only the ones this rewrite touches.
+        let entry = placeholder
+            .as_deref()
+            .and_then(|name| cursor.next(Some(name)));
+        if !binary {
+            continue;
+        }
+        let is_string = matches!(
+            &assignment.value,
+            Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
+        );
+        if is_string {
+            assignment.value = binary_hex_expr(assignment.value.clone());
+            rewritten = true;
+            continue;
+        }
+        if placeholder.is_some() {
+            let is_binary_bind =
+                entry.is_some_and(|entry| entry.type_name.eq_ignore_ascii_case("BINARY"));
+            if !is_binary_bind {
+                assignment.value = binary_hex_expr(assignment.value.clone());
+                rewritten = true;
+            }
+        }
+    }
+    Ok(rewritten)
+}
+
 /// Canonicalise `UPDATE` assignments that target semi-structured columns.
 pub async fn rewrite_update_variant(
     engine: &Engine,

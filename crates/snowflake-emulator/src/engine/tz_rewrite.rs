@@ -553,6 +553,20 @@ fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
                 aggregated: false,
             })
         }
+        // A bare string literal with an offset is converted to the target's
+        // TIMESTAMP_TZ type, so it carries its own offset just like an explicit
+        // `'…'::TIMESTAMP_TZ` does.
+        Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {
+            let Value::SingleQuotedString(text) = &value.value else {
+                return None;
+            };
+            let (instant, offset) = parse_literal(text, context)?;
+            Some(TzParts {
+                instant: tz_from_parts(instant, offset.clone()),
+                offset,
+                aggregated: false,
+            })
+        }
         Expr::Function(function) => tz_parts_function(context, function),
         Expr::Case {
             case_token,
