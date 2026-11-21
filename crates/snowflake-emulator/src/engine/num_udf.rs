@@ -443,17 +443,25 @@ pub(crate) fn binary_expr(
     left: datafusion::sql::sqlparser::ast::Expr,
     right: datafusion::sql::sqlparser::ast::Expr,
 ) -> datafusion::sql::sqlparser::ast::Expr {
+    call_expr(function.name(), vec![left, right])
+}
+
+/// A plain function call in the AST.
+pub(crate) fn call_expr(
+    name: &str,
+    args: Vec<datafusion::sql::sqlparser::ast::Expr>,
+) -> datafusion::sql::sqlparser::ast::Expr {
     use datafusion::sql::sqlparser::ast::{
         Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
         Ident, ObjectName,
     };
     Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(function.name())]),
+        name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
-            args: [left, right]
+            args: args
                 .into_iter()
                 .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
                 .collect(),
@@ -464,6 +472,27 @@ pub(crate) fn binary_expr(
         over: None,
         within_group: Vec::new(),
     })
+}
+
+/// Snowflake's function-form numeric names and the function each maps to.
+pub(crate) fn scalar_from_sql_name(name: &str) -> Option<NumScalar> {
+    Some(match name {
+        "SIGN" => NumScalar::Sign,
+        "SQUARE" => NumScalar::Square,
+        "FACTORIAL" => NumScalar::Factorial,
+        "DIV0" => NumScalar::Div0,
+        "DIV0NULL" => NumScalar::Div0Null,
+        "WIDTH_BUCKET" => NumScalar::WidthBucket,
+        "LN" => NumScalar::Ln,
+        "LOG" => NumScalar::Log,
+        _ => return Option::None,
+    })
+}
+
+impl NumScalar {
+    pub(crate) fn udf_name(self) -> &'static str {
+        self.name()
+    }
 }
 
 #[cfg(test)]
@@ -540,4 +569,334 @@ mod tests {
         // Remainder follows the dividend's sign.
         assert_eq!(eval(NumFunction::Mod, -3, 2), "-1e-0");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Single-purpose numeric functions (phase 3)
+// ---------------------------------------------------------------------------
+
+/// Numeric functions that are not binary arithmetic operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumScalar {
+    Sign,
+    Square,
+    Factorial,
+    Div0,
+    Div0Null,
+    WidthBucket,
+    Ln,
+    Log,
+}
+
+impl NumScalar {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sign => "sf_num_sign",
+            Self::Square => "sf_num_square",
+            Self::Factorial => "sf_num_factorial",
+            Self::Div0 => "sf_num_div0",
+            Self::Div0Null => "sf_num_div0null",
+            Self::WidthBucket => "sf_num_width_bucket",
+            Self::Ln => "sf_num_ln",
+            Self::Log => "sf_num_log",
+        }
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::Log | Self::Div0 | Self::Div0Null => 2,
+            Self::WidthBucket => 4,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumScalarUdf {
+    pub function: NumScalar,
+}
+
+impl NumScalarUdf {
+    fn result_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let first = arg_types.first().ok_or_else(|| {
+            DataFusionError::Plan(format!("{} needs arguments", self.function.name()))
+        })?;
+        Ok(match self.function {
+            // Snowflake documents SQUARE as FLOAT (unless DECFLOAT).
+            NumScalar::Square => DataType::Float64,
+            NumScalar::Factorial => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            // WIDTH_BUCKET returns an integer; NUMBER(38,0) is the fixed-point form.
+            NumScalar::WidthBucket => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            NumScalar::Ln | NumScalar::Log => DataType::Float64,
+            // SIGN documents -1 / 1 / 0 (an integer); a `NUMBER(12,12)`
+            // input cannot hold `1` at the same scale, so it cannot keep the
+            // input's type.
+            NumScalar::Sign => match operand(first)? {
+                Operand::Float => DataType::Float64,
+                _ => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            },
+            NumScalar::Div0 | NumScalar::Div0Null => {
+                let second = arg_types.get(1).ok_or_else(|| {
+                    DataFusionError::Plan(format!("{} needs two arguments", self.function.name()))
+                })?;
+                return result_type(NumFunction::Div, first, second);
+            }
+        })
+    }
+}
+
+impl ScalarUDFImpl for NumScalarUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if arg_types.len() != self.function.arity() {
+            return Err(DataFusionError::Plan(format!(
+                "{} expects {} argument(s), got {}",
+                self.function.name(),
+                self.function.arity(),
+                arg_types.len()
+            )));
+        }
+        self.result_type(arg_types)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        let types: Vec<DataType> = arrays
+            .iter()
+            .map(|array| array.data_type().clone())
+            .collect();
+        match self.result_type(&types)? {
+            DataType::Float64 => self.invoke_float(&arrays, length),
+            DataType::Decimal128(precision, scale) => {
+                self.invoke_decimal(&arrays, length, precision, scale)
+            }
+            other => Err(DataFusionError::Plan(format!("unsupported result type {other}"))),
+        }
+    }
+}
+
+impl NumScalarUdf {
+    fn invoke_float(&self, arrays: &[ArrayRef], length: usize) -> Result<ColumnarValue> {
+        let first = float_values(&arrays[0])?;
+        let second = match self.function {
+            NumScalar::Log | NumScalar::Div0 | NumScalar::Div0Null => {
+                Some(float_values(&arrays[1])?)
+            }
+            _ => None,
+        };
+        let mut output = Vec::with_capacity(length);
+        for index in 0..length {
+            let value = first[index];
+            let result = match self.function {
+                NumScalar::Square => value.map(|value| value * value),
+                NumScalar::Sign => value.map(f64::signum),
+                NumScalar::Ln => match value {
+                    Some(value) if value > 0.0 => Some(value.ln()),
+                    Some(value) => {
+                        return Err(EmulatorError::Sql(format!("Invalid argument to LN: {value}"))
+                            .into());
+                    }
+                    None => None,
+                },
+                NumScalar::Log => {
+                    // Snowflake's order is LOG(base, expr).
+                    let base = value;
+                    let value = second.as_ref().and_then(|values| values[index]);
+                    match (base, value) {
+                        (Some(base), Some(value)) => {
+                            if base <= 0.0 || base == 1.0 {
+                                return Err(EmulatorError::Sql(format!(
+                                    "Invalid base to LOG: {base}"
+                                ))
+                                .into());
+                            }
+                            if value <= 0.0 {
+                                return Err(EmulatorError::Sql(format!(
+                                    "Invalid argument to LOG: {value}"
+                                ))
+                                .into());
+                            }
+                            Some(value.ln() / base.ln())
+                        }
+                        _ => None,
+                    }
+                }
+                NumScalar::Div0 | NumScalar::Div0Null => {
+                    let divisor = second.as_ref().and_then(|values| values[index]);
+                    match (value, divisor) {
+                        (Some(_), Some(0.0)) | (Some(_), None) if matches!(self.function, NumScalar::Div0Null) => Some(0.0),
+                        (Some(_), Some(0.0)) => Some(0.0),
+                        (Some(_), None) => None,
+                        (Some(value), Some(divisor)) => float_op(NumFunction::Div, value, divisor).ok(),
+                        (None, _) => None,
+                    }
+                }
+                _ => unreachable!("decimal-only scalar in the float path"),
+            };
+            output.push(result);
+        }
+        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(output))))
+    }
+
+    fn invoke_decimal(
+        &self,
+        arrays: &[ArrayRef],
+        length: usize,
+        precision: u8,
+        scale: i8,
+    ) -> Result<ColumnarValue> {
+        let (first, first_scale) = decimal_values(&arrays[0])?;
+        let mut output: Vec<Option<i256>> = Vec::with_capacity(length);
+        match self.function {
+            NumScalar::Sign => {
+                let _ = first_scale;
+                for value in first {
+                    output.push(value.map(|value| match value.cmp(&0) {
+                        std::cmp::Ordering::Greater => i256::from_i128(1),
+                        std::cmp::Ordering::Less => i256::from_i128(-1),
+                        std::cmp::Ordering::Equal => i256::ZERO,
+                    }));
+                }
+            }
+            NumScalar::Factorial => {
+                for value in first {
+                    let Some(value) = value else {
+                        output.push(None);
+                        continue;
+                    };
+                    if !(0..=33).contains(&value) {
+                        return Err(EmulatorError::Sql(format!(
+                            "FACTORIAL input must be between 0 and 33, got {value}"
+                        ))
+                        .into());
+                    }
+                    let mut result: i128 = 1;
+                    for factor in 1..=value {
+                        result = result.checked_mul(factor).ok_or_else(|| {
+                            EmulatorError::NumberOutOfRange("FACTORIAL".into())
+                        })?;
+                    }
+                    output.push(Some(i256::from_i128(result)));
+                }
+            }
+            NumScalar::Div0 | NumScalar::Div0Null => {
+                let (second, second_scale) = decimal_values(&arrays[1])?;
+                let output_scale = scale.max(0) as u8;
+                for index in 0..length {
+                    let (Some(left), right) = (first[index], second[index]) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let value = match right {
+                        None if matches!(self.function, NumScalar::Div0Null) => i256::ZERO,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                        Some(0) => i256::ZERO,
+                        Some(right) => decimal_op(
+                            NumFunction::Div,
+                            i256::from_i128(left),
+                            first_scale,
+                            i256::from_i128(right),
+                            second_scale,
+                            output_scale,
+                        )?,
+                    };
+                    output.push(Some(value));
+                }
+            }
+            NumScalar::WidthBucket => {
+                let (second, second_scale) = decimal_values(&arrays[1])?;
+                let (third, third_scale) = decimal_values(&arrays[2])?;
+                let (fourth, fourth_scale) = decimal_values(&arrays[3])?;
+                let to_float = |value: Option<i128>, value_scale: u8| {
+                    value.map(|value| value as f64 / 10f64.powi(i32::from(value_scale)))
+                };
+                for index in 0..length {
+                    let value = to_float(first[index], first_scale);
+                    let min = to_float(second[index], second_scale);
+                    let max = to_float(third[index], third_scale);
+                    let buckets = to_float(fourth[index], fourth_scale);
+                    match (value, min, max, buckets) {
+                        (Some(value), Some(min), Some(max), Some(buckets)) => {
+                            let bucket = width_bucket(value, min, max, buckets)?;
+                            output.push(Some(i256::from_i128(bucket as i128)));
+                        }
+                        _ => output.push(None),
+                    }
+                }
+            }
+            _ => unreachable!("float-only scalar in the decimal path"),
+        }
+        decimal_output(output, precision, scale)
+    }
+}
+
+fn decimal_output(values: Vec<Option<i256>>, precision: u8, scale: i8) -> Result<ColumnarValue> {
+    let limit = i256::from_i128(10i128.pow(u32::from(precision)));
+    let mut output = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            None => output.push(None),
+            Some(value) => {
+                let magnitude = value.checked_abs().ok_or_else(overflow)?;
+                if magnitude >= limit {
+                    return Err(EmulatorError::NumberOutOfRange(value.to_string()).into());
+                }
+                output.push(value.to_i128());
+            }
+        }
+    }
+    let array = Decimal128Array::from(output)
+        .with_precision_and_scale(precision, scale)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(ColumnarValue::Array(Arc::new(array)))
+}
+
+/// `WIDTH_BUCKET` with the documented range checks.
+fn width_bucket(value: f64, min: f64, max: f64, buckets: f64) -> Result<f64> {
+    if buckets.is_nan() || buckets < 1.0 || buckets.fract() != 0.0 {
+        return Err(EmulatorError::Sql(format!(
+            "WIDTH_BUCKET requires a positive integer bucket count, got {buckets}"
+        ))
+        .into());
+    }
+    if min == max {
+        return Err(EmulatorError::Sql(
+            "WIDTH_BUCKET range endpoints must not be equal".to_string(),
+        )
+        .into());
+    }
+    if value < min {
+        return Ok(0.0);
+    }
+    if value >= max {
+        return Ok(buckets + 1.0);
+    }
+    Ok(((value - min) / (max - min) * buckets).floor() + 1.0)
+}
+
+pub(crate) fn scalar_udfs() -> Vec<ScalarUDF> {
+    [
+        NumScalar::Sign,
+        NumScalar::Square,
+        NumScalar::Factorial,
+        NumScalar::Div0,
+        NumScalar::Div0Null,
+        NumScalar::WidthBucket,
+        NumScalar::Ln,
+        NumScalar::Log,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(NumScalarUdf { function }))
+    .collect()
 }

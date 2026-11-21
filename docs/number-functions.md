@@ -944,7 +944,7 @@ SELECT SQUARE(3.15),             9.9225,    real,   -,  0,  FLOAT out
 SELECT FACTORIAL(33),            8683317618811886495518194401280000000, fixed, 38, 0, wide
 SELECT FACTORIAL(34),            ERROR,                   range
 SELECT MOD(-3,2),                -1,        fixed,  1,  0,  sign follows dividend
-SELECT WIDTH_BUCKET(290000,200000,600000,4), 2, fixed, 38, 0, buckets
+SELECT WIDTH_BUCKET(290000,200000,600000,4), 1, fixed, 38, 0, buckets
 SELECT LOG(10),                  ERROR,                   arity
 SELECT LOG(1,10),                ERROR,                   base = 1
 SELECT 1 = 1.0,                  TRUE,      boolean,      numeric coercion
@@ -1017,12 +1017,13 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    vaguer but not contradictory. Take the archived rule as the target; one
    `SYSTEM$TYPEOF` probe (`ROUND(1.2345, 2)`, `CEIL(1.2345, 2)`) would confirm
    it has not drifted since 2023.
-3. **`SIGN` return type — genuinely undocumented.** The page has no `Returns`
-   section in the 2020, 2023 or 2025 snapshots, and no `SYSTEM$TYPEOF(SIGN(...))`
-   example exists anywhere in the docs [docs-archive: `functions/sign`, 2020,
-   2023]. Proposal: same type as the input (`NUMBER(p,s)` in, `NUMBER(p,s)`
-   out), which is the only rule consistent with the "-1 / 1 / 0" description;
-   confirm with a probe before locking.
+3. **`SIGN` return type — implemented as `NUMBER(38,0)`, still worth a probe.**
+   The page has no `Returns` section in the 2020, 2023 or 2025 snapshots
+   [docs-archive: `functions/sign`, 2020, 2023], and the documented output is
+   displayed as `1` / `-1` / `0`. "Same type as the input" cannot be right for
+   every input: `SIGN(-1.35e-10)` is `NUMBER(12,12)` and `1` at scale 12 needs
+   13 digits. Phase 3 therefore returns an integer `NUMBER(38,0)`; one
+   `SYSTEM$TYPEOF(SIGN(1.5))` probe would confirm it.
 4. **`LN` domain — ANSWERED; out-of-domain trig still open.** An archived `ln`
    page states "If the input expression is less than or equal to 0, an error is
    returned", so `LN(0)` and `LN(-1)` must **error**, not return `-inf`/`nan`
@@ -1056,7 +1057,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phases 0–2
+### What landed: phases 0–3
 
 | File | Change |
 |---|---|
@@ -1066,7 +1067,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/json_rewrite.rs` | new `numeric_type_parts` helper so variant casts still route to `sf_cast_decimal` after `num_rewrite` has normalised the type — the two rewrites now commute. |
 | `engine/num_udf.rs` (new) | `sf_num_{add,sub,mul,div,mod}`, the five Snowflake arithmetic operators as UDFs. Each reports Snowflake's `(precision, scale)` from the operand types at plan time (`return_type`, so `cursor.description` is right) and computes at that scale in `i256`: exact division with half-away-from-zero rounding, division/`%` by zero → `100051 (22012)`, range-checked against the computed precision → `100046 (22003)`. `FLOAT` on either side short-circuits to `FLOAT`, and integer operands are `NUMBER(38,0)`.
 | `engine/num_rewrite.rs` | `* / %` always become `sf_num_*`; `+`/`-` only when both operands are *statically* numeric, because `DATE ± INTEGER` and `DATE ± INTERVAL` are valid and a context-free rewrite cannot see column types. Integer-literal operands are wrapped in `CAST(… AS DECIMAL(p,0))` so the literal's digit count feeds the result type (`1 + 1` is `NUMBER(2,0)`).
-| `engine/session.rs` | registers the `sf_num_*` UDFs.
+| `engine/num_udf.rs` | `sf_num_sign`, `sf_num_square`, `sf_num_factorial`, `sf_num_div0`, `sf_num_div0null`, `sf_num_width_bucket`, `sf_num_ln`, `sf_num_log` — the phase-3 function surface, including the `LOG`/`LN` domains and `WIDTH_BUCKET`'s documented range checks.
+| `engine/num_rewrite.rs` | name dispatch for those functions (with literal wrapping and `MOD` → `sf_num_mod`), `LOG` arity enforcement, and `TRUNCATE` → `TRUNC`.
+| `engine/session.rs` | registers both `sf_num_*` UDF sets.
 | `error.rs` | `NumberOutOfRange` → `100046 (22003)`, `DivisionByZero` → `100051 (22012)`; `From<DataFusionError>` now unwraps emulator errors carried out of a UDF via `DataFusionError::External`, and `From<EmulatorError> for DataFusionError` wraps them. |
 
 Verified behaviour [probe, `target/debug/snowflake-emulator`]:
@@ -1111,6 +1114,20 @@ Phase 1b/2 operators [probe]:
 | `SUM(x)/COUNT(*)` over `(1),(2)` | `1.500000` | `(38,6)` |
 | `DATE + 1`, `DATE - DATE`, `DATE - INTERVAL` | unchanged | — |
 
+Phase 3 functions [probe]:
+
+| expression | result |
+|---|---|
+| `MOD(3,2)` / `MOD(-3,2)` / `MOD(4.5,1.2)` | `1` / `-1` / `0.9` (`NUMBER(2,1)`); `MOD(5,0)` → `100051 (22012)` |
+| `SIGN(5)` / `SIGN(-1.35e-10)` / `SIGN(0)` / `SIGN(-2.5)` | `1` / `-1` / `0` / `-1`, all `NUMBER(38,0)` |
+| `SQUARE(3.15)` / `SQUARE(2)` | `9.9225` / `4.0`, wire type `real` |
+| `FACTORIAL(0/20/33)` | `1` / `2432902008176640000` / `8683317618811886495518194401280000000`, `NUMBER(38,0)`; `34` and `-1` error |
+| `DIV0(1,0)` / `DIV0(1,2)` / `DIV0NULL(1,NULL)` / `DIV0(1,NULL)` | `0.000000` / `0.500000` / `0.000000` / NULL, `NUMBER(7,6)` |
+| `WIDTH_BUCKET(290000,200000,600000,4)` / `(199999,…)` / `(600000,…)` | `1` / `0` / `5` |
+| `LN(10)` / `LN(0)` / `LN(-1)` | `2.302585093` / error / error |
+| `LOG(2,8)` / `LOG(10)` / `LOG(1,10)` / `LOG(2,0)` | `3` / arity error / base error / argument error |
+| `TRUNCATE(3.14,1)` | `3.10` (values right; the `NUMBER(4,1)` output type is phase 4) |
+
 ### Remaining deviations
 
 - Outside an arithmetic operand, an integer literal is still `Int64`, so
@@ -1123,9 +1140,15 @@ Phase 1b/2 operators [probe]:
 - An integer operand that reaches a `sf_num_*` call without the cast (for example
   a `COUNT(*)`) is typed `NUMBER(38,0)`, which matches Snowflake for aggregates
   but not for a bare unary literal such as `-1 / 2`'s dividend.
-- `CEIL`/`FLOOR`/`TRUNC` result types, `ROUND`'s third argument, and `MOD`,
-  `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, `LOG`/`LN` domains are
-  not implemented (phases 3–4).
+- `CEIL`/`FLOOR`/`TRUNC` output types (`NUMBER(p+1, scale_arg)`), `ROUND`'s
+  third argument and the `HALF_TO_EVEN` mode, `CEIL`/`FLOOR` 2-argument forms,
+  and `TRUNC(date, part)` are phase 4.
+- `SIGN` returns `NUMBER(38,0)` here. That is the only type consistent with the
+  documented `-1 / 1 / 0` display, but the page has no `Returns` section, so it
+  is still worth one `SYSTEM$TYPEOF(SIGN(1.5))` probe.
+- `WIDTH_BUCKET` computes in `f64`, so values beyond 2^53 are not rejected even
+  though the docs bound them; the bucket arithmetic itself is exact within that
+  range.
 - A **VARCHAR column** cast to `NUMBER` still goes through Arrow's string
   cast, which rejects exponent notation: `s::NUMBER(10,2)` on `'1e3'` fails
   where a *string literal* now succeeds. Fixing that needs a conversion UDF
@@ -1136,8 +1159,10 @@ Phase 1b/2 operators [probe]:
 
 ### Next
 
-Phase 3 (the missing functions and the `LOG`/`LN` domains), then phase 4
-(scale-aware `CEIL`/`FLOOR`/`ROUND`/`TRUNC`).
+Phase 4: scale-aware `CEIL`/`FLOOR` (2-argument), `ROUND` (3 arguments and
+named arguments), `TRUNC`/`TRUNCATE` output types, and `TRUNC(date, part)`.
+Then phase 5 (metadata for aggregates), 6 (conversions), 7 (DECFLOAT) and 8
+(NaN/signed zero).
 
 ---
 

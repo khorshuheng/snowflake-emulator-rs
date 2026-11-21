@@ -45,6 +45,16 @@ impl VisitorMut for NumVisitor {
     type Break = EmulatorError;
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(_) = expr {
+            let replacement = match rewrite_function(expr) {
+                Ok(replacement) => replacement,
+                Err(error) => return ControlFlow::Break(error),
+            };
+            if let Some(replacement) = replacement {
+                *expr = replacement;
+            }
+            return ControlFlow::Continue(());
+        }
         match expr {
             Expr::Cast {
                 expr: inner,
@@ -118,6 +128,80 @@ fn is_numeric_type(data_type: &DataType) -> bool {
         data_type,
         DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)
     )
+}
+
+/// Rewrite a numeric function call whose Snowflake behaviour the builtin
+/// registry cannot provide: the missing names (`MOD`, `SIGN`, `SQUARE`,
+/// `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, `FACTORIAL`), the `LOG`/`LN` domain
+/// errors, and the `TRUNCATE` alias.
+fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
+    let Expr::Function(function) = function else {
+        return Ok(None);
+    };
+    let name = function.name.to_string().to_uppercase();
+    if name == "TRUNCATE" {
+        // `TRUNCATE` and `TRUNC` are synonyms; `TRUNC` is the name DataFusion
+        // knows (and the temporal overload shares it).
+        let mut function = function.clone();
+        function.name =
+            datafusion::sql::sqlparser::ast::ObjectName::from(vec![
+                datafusion::sql::sqlparser::ast::Ident::new("TRUNC"),
+            ]);
+        return Ok(Some(Expr::Function(function)));
+    }
+    if name == "MOD" {
+        let Some(args) = function_arguments(function) else {
+            return Ok(None);
+        };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        if args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Interval(_)))
+        {
+            return Ok(None);
+        }
+        let args = args.into_iter().map(arithmetic_operand).collect();
+        return Ok(Some(num_udf::call_expr(
+            NumFunction::Mod.name(),
+            args,
+        )));
+    }
+    let Some(scalar) = num_udf::scalar_from_sql_name(&name) else {
+        return Ok(None);
+    };
+    let Some(args) = function_arguments(function) else {
+        return Ok(None);
+    };
+    if args.len() != scalar.arity() {
+        if name == "LOG" {
+            // Snowflake requires both arguments; DataFusion accepts one.
+            return Err(EmulatorError::Sql(
+                "Function 'LOG' requires 2 arguments".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+    let args = args.into_iter().map(arithmetic_operand).collect();
+    Ok(Some(num_udf::call_expr(scalar.udf_name(), args)))
+}
+
+/// Positional arguments of a plain call, or `None` for named/wildcard forms.
+fn function_arguments(
+    function: &datafusion::sql::sqlparser::ast::Function,
+) -> Option<Vec<Expr>> {
+    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether an operator may be replaced by its `sf_num_*` UDF.
@@ -466,6 +550,47 @@ mod tests {
             rewrite("SELECT 1 + 2 * 3"),
             "SELECT sf_num_add(CAST(1 AS NUMERIC(1,0)), sf_num_mul(CAST(2 AS NUMERIC(1,0)), CAST(3 AS NUMERIC(1,0))))"
         );
+    }
+
+    #[test]
+    fn numeric_function_names_become_udfs() {
+        assert_eq!(
+            rewrite("SELECT MOD(3, 2)"),
+            "SELECT sf_num_mod(CAST(3 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
+        );
+        assert_eq!(
+            rewrite("SELECT SIGN(-2.5)"),
+            "SELECT sf_num_sign(-2.5)"
+        );
+        assert_eq!(rewrite("SELECT SQUARE(3.15)"), "SELECT sf_num_square(3.15)");
+        assert_eq!(
+            rewrite("SELECT FACTORIAL(5)"),
+            "SELECT sf_num_factorial(CAST(5 AS NUMERIC(1,0)))"
+        );
+        assert_eq!(
+            rewrite("SELECT DIV0(1, 0), DIV0NULL(1, NULL)"),
+            "SELECT sf_num_div0(CAST(1 AS NUMERIC(1,0)), CAST(0 AS NUMERIC(1,0))), \
+             sf_num_div0null(CAST(1 AS NUMERIC(1,0)), NULL)"
+        );
+        assert_eq!(
+            rewrite("SELECT WIDTH_BUCKET(290000, 200000, 600000, 4)"),
+            "SELECT sf_num_width_bucket(CAST(290000 AS NUMERIC(6,0)), \
+             CAST(200000 AS NUMERIC(6,0)), CAST(600000 AS NUMERIC(6,0)), \
+             CAST(4 AS NUMERIC(1,0)))"
+        );
+        assert_eq!(rewrite("SELECT LN(10)"), "SELECT sf_num_ln(CAST(10 AS NUMERIC(2,0)))");
+        assert_eq!(
+            rewrite("SELECT LOG(2, 8)"),
+            "SELECT sf_num_log(CAST(2 AS NUMERIC(1,0)), CAST(8 AS NUMERIC(1,0)))"
+        );
+        // `TRUNCATE` is a synonym for `TRUNC`, which the planner knows.
+        assert_eq!(rewrite("SELECT TRUNCATE(3.14, 1)"), "SELECT TRUNC(3.14, 1)");
+    }
+
+    #[test]
+    fn log_requires_two_arguments() {
+        let error = try_rewrite("SELECT LOG(10)").expect_err("arity");
+        assert!(error.to_string().contains("requires 2 arguments"), "{error}");
     }
 
     #[test]
