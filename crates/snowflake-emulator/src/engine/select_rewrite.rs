@@ -337,7 +337,7 @@ async fn rewrite_select(
         });
     }
     rewrite_generator_sequence(select);
-    rewrite_asof_join(session, select, scope).await?;
+    rewrite_asof_join(select).await?;
     reject_select_into(select)?;
     expand_wildcards(session, select, scope).await?;
     rewrite_column_positions(session, select, scope).await;
@@ -542,19 +542,12 @@ fn rewrite_table_function(factor: &mut TableFactor) -> Result<(), EmulatorError>
     let mut rowcount = None;
     if let FunctionArguments::List(list) = &function.args {
         for argument in &list.args {
-            let FunctionArg::Named {
-                name,
-                arg,
-                operator,
-                ..
-            } = argument
-            else {
+            let FunctionArg::Named { name, arg, .. } = argument else {
                 continue;
             };
             if !name.value.eq_ignore_ascii_case("rowcount") {
                 continue;
             }
-            let _ = operator;
             if let FunctionArgExpr::Expr(expr) = arg
                 && let Expr::Value(value) = expr
                 && let Value::Number(text, _) = &value.value
@@ -714,14 +707,14 @@ fn rewrite_generator_sequence(select: &mut Select) {
             ControlFlow::Continue(())
         }
     }
-    for (index, item) in select.projection.iter_mut().enumerate() {
+    for item in select.projection.iter_mut() {
         let _ = item.visit(&mut Sequence);
         if let SelectItem::UnnamedExpr(Expr::Identifier(ident)) = item
             && ident.value == GENERATOR_ROW
         {
             *item = SelectItem::ExprWithAlias {
                 expr: Expr::Identifier(Ident::new(GENERATOR_ROW)),
-                alias: Ident::new(if index == 0 { "SEQ4" } else { "SEQ8" }),
+                alias: Ident::new("SEQ4"),
             };
         }
     }
@@ -768,11 +761,7 @@ const ASOF_ROW: &str = "__sf_hidden_asof_row";
 ///   LEFT JOIN b ON a.k = b.k AND a.ts >= b.ts
 ///  QUALIFY ROW_NUMBER() OVER (PARTITION BY a.__sf_hidden_asof_row ORDER BY b.ts DESC) = 1
 /// ```
-async fn rewrite_asof_join(
-    session: &Session,
-    select: &mut Select,
-    scope: &Scope,
-) -> Result<(), EmulatorError> {
+async fn rewrite_asof_join(select: &mut Select) -> Result<(), EmulatorError> {
     if select.from.len() != 1 {
         return Ok(());
     }
@@ -810,8 +799,6 @@ async fn rewrite_asof_join(
     let left_alias = factor_alias(&left).ok_or_else(|| {
         EmulatorError::Unsupported("ASOF JOIN needs an alias on the left row source".to_string())
     })?;
-    let _ = session;
-    let _ = scope;
     let mut inner = plain_select();
     inner.projection = vec![
         SelectItem::Wildcard(WildcardAdditionalOptions::default()),
@@ -1727,7 +1714,7 @@ fn rewrite_pseudo_columns(
     paths: &[PathSpec],
 ) {
     let alias = alias.map(|alias| alias.to_string());
-    for (index, item) in select.projection.iter_mut().enumerate() {
+    for item in select.projection.iter_mut() {
         let mut visitor = PseudoColumns {
             alias: alias.clone(),
             roots,
@@ -1748,7 +1735,6 @@ fn rewrite_pseudo_columns(
                 alias: ident::quote(&name),
             };
         }
-        let _ = index;
     }
     if let Some(order_by) = order_by {
         let _ = order_by.visit(&mut PseudoColumns {
@@ -1842,7 +1828,6 @@ struct PseudoColumns<'a> {
 impl VisitorMut for PseudoColumns<'_> {
     type Break = ();
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        let mut path_index = 0;
         let reference = |column: &str, alias: &Option<String>| match alias {
             Some(alias) => {
                 Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(column)])
@@ -1909,7 +1894,6 @@ impl VisitorMut for PseudoColumns<'_> {
             Expr::Function(function)
                 if object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
             {
-                let _ = &mut path_index;
                 let index = self.path_output;
                 self.path_output += 1;
                 if index >= self.paths.len() {
