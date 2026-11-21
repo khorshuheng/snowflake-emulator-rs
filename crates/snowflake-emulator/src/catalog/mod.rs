@@ -1544,12 +1544,6 @@ impl CatalogStore {
             ));
         }
         let path = self.table_path(database, schema, table);
-        if same_path(source, &path) {
-            return Err(EmulatorError::Sql(format!(
-                "Cannot clone table '{}' onto itself.",
-                properties.display(table)
-            )));
-        }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
         let existing = schema_provider.table(&key).await?;
@@ -2117,10 +2111,12 @@ impl CatalogStore {
                 ));
             }
         };
-        let mut first_properties = first_properties;
-        let mut second_properties = second_properties;
+        let first_display = first_properties.display_name.clone();
+        let second_display = second_properties.display_name.clone();
         let first_path = self.table_path(database, schema, first);
         let second_path = self.table_path(database, schema, second);
+        let first_original = read_table_sidecar(&first_path);
+        let second_original = read_table_sidecar(&second_path);
         let spare = self.table_path(
             database,
             schema,
@@ -2167,20 +2163,183 @@ impl CatalogStore {
             }
             return Err(error.into());
         }
-        first_properties.display_name = Some(crate::model::types::snowflake_name(first));
-        second_properties.display_name = Some(crate::model::types::snowflake_name(second));
-        write_schema_sidecar(&first_path, &second_columns, &first_properties)?;
-        write_schema_sidecar(&second_path, &first_columns, &second_properties)?;
-        schema_provider.deregister_table(&normalize(first))?;
-        schema_provider.deregister_table(&normalize(second))?;
-        let first_table = SnowflakeTable::new(first_path, second_columns, first_properties).await?;
+        // The table now called `first` holds the second table's data, so its
+        // properties are the second table's; only the display name follows the
+        // object name. (The display spelling of a quoted name is preserved.)
+        let mut first_name_properties = second_properties;
+        first_name_properties.display_name =
+            first_display.or_else(|| Some(crate::model::types::snowflake_name(first)));
+        let mut second_name_properties = first_properties;
+        second_name_properties.display_name =
+            second_display.or_else(|| Some(crate::model::types::snowflake_name(second)));
+
+        let rollback = |done: &[(PathBuf, PathBuf)]| {
+            for (from, to) in done.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            if let Some((columns, properties)) = &first_original {
+                let _ = write_schema_sidecar(&first_path, columns, properties);
+            }
+            if let Some((columns, properties)) = &second_original {
+                let _ = write_schema_sidecar(&second_path, columns, properties);
+            }
+        };
+        if let Err(error) =
+            write_schema_sidecar(&first_path, &second_columns, &first_name_properties)
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error);
+        }
+        if let Err(error) =
+            write_schema_sidecar(&second_path, &first_columns, &second_name_properties)
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error);
+        }
+        let first_table =
+            match SnowflakeTable::new(first_path.clone(), second_columns, first_name_properties)
+                .await
+            {
+                Ok(table) => table,
+                Err(error) => {
+                    rollback(&done);
+                    self.restore_swap_registrations(
+                        &schema_provider,
+                        database,
+                        schema,
+                        first,
+                        second,
+                        &first_path,
+                        &second_path,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
         let second_table =
-            SnowflakeTable::new(second_path, first_columns, second_properties).await?;
-        schema_provider.register_table(normalize(first), Arc::new(first_table))?;
-        schema_provider.register_table(normalize(second), Arc::new(second_table))?;
+            match SnowflakeTable::new(second_path.clone(), first_columns, second_name_properties)
+                .await
+            {
+                Ok(table) => table,
+                Err(error) => {
+                    rollback(&done);
+                    self.restore_swap_registrations(
+                        &schema_provider,
+                        database,
+                        schema,
+                        first,
+                        second,
+                        &first_path,
+                        &second_path,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+        if let Err(error) = schema_provider.deregister_table(&normalize(first)) {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) = schema_provider.deregister_table(&normalize(second)) {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) = schema_provider.register_table(normalize(first), Arc::new(first_table))
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) =
+            schema_provider.register_table(normalize(second), Arc::new(second_table))
+        {
+            let _ = schema_provider.deregister_table(&normalize(first));
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
         self.clear_sequences(database, schema, first);
         self.clear_sequences(database, schema, second);
         Ok(())
+    }
+
+    /// Re-register both tables after a failed swap (their directories and
+    /// sidecars have been restored by the caller).
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_swap_registrations(
+        &self,
+        schema_provider: &Arc<dyn datafusion::catalog::SchemaProvider>,
+        database: &str,
+        schema: &str,
+        first: &str,
+        second: &str,
+        first_path: &Path,
+        second_path: &Path,
+    ) {
+        let _ = schema_provider.deregister_table(&normalize(first));
+        let _ = schema_provider.deregister_table(&normalize(second));
+        self.restore_table_registration(database, schema, first, first_path)
+            .await;
+        self.restore_table_registration(database, schema, second, second_path)
+            .await;
     }
 
     pub async fn create_table(
@@ -2721,18 +2880,6 @@ async fn delta_commit_timestamps(path: &Path) -> Vec<Option<i64>> {
         }
     }
     timestamps
-}
-
-/// Do two paths name the same location? Used to reject cloning an object onto
-/// itself before anything is removed.
-fn same_path(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (left.canonicalize(), right.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
 }
 
 pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {

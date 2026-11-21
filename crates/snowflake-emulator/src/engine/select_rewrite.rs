@@ -21,7 +21,7 @@
 //! which is what wildcard expansion has to use instead of the base table's
 //! catalog columns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
@@ -1615,6 +1615,95 @@ async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
 ///
 /// Views are stored as text and expanded here, so a view sees its base tables as
 /// they are at query time. Returns `true` when the factor was a view.
+/// Resolve a view body's table references against the **view's** namespace.
+///
+/// Snowflake resolves an unqualified table name in a view definition against the
+/// schema that holds the view, not against the caller's current schema. The body
+/// is qualified once when the view is created, and again when an older stored
+/// definition is expanded, so reads and the lock planner agree on the base
+/// tables.
+pub fn qualify_view_tables(query: &mut Query, database: &str, schema: &str) {
+    let mut qualifier = ViewTableQualifier {
+        database: database.to_lowercase(),
+        schema: schema.to_lowercase(),
+        ctes: Vec::new(),
+    };
+    let _ = query.visit(&mut qualifier);
+}
+
+struct ViewTableQualifier {
+    database: String,
+    schema: String,
+    /// CTE names visible at each query level.
+    ctes: Vec<HashSet<String>>,
+}
+
+fn object_name_part(name: &str) -> ObjectNamePart {
+    ObjectNamePart::Identifier(Ident::with_quote('"', name.to_string()))
+}
+
+impl VisitorMut for ViewTableQualifier {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let names = query
+            .with
+            .as_ref()
+            .map(|with| {
+                with.cte_tables
+                    .iter()
+                    .map(|cte| cte.alias.name.value.to_lowercase())
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        self.ctes.push(names);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.ctes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<()> {
+        let parts = name
+            .0
+            .iter()
+            .filter_map(ObjectNamePart::as_ident)
+            .collect::<Vec<_>>();
+        // Leave functions/other relation parts alone.
+        if parts.len() != name.0.len() {
+            return ControlFlow::Continue(());
+        }
+        if parts.len() == 1
+            && self
+                .ctes
+                .iter()
+                .rev()
+                .any(|ctes| ctes.contains(&parts[0].value.to_lowercase()))
+        {
+            return ControlFlow::Continue(());
+        }
+        match parts.len() {
+            1 => {
+                let table = name.0[0].clone();
+                name.0 = vec![
+                    object_name_part(&self.database),
+                    object_name_part(&self.schema),
+                    table,
+                ];
+            }
+            2 => {
+                let schema_part = name.0[0].clone();
+                let table = name.0[1].clone();
+                name.0 = vec![object_name_part(&self.database), schema_part, table];
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 async fn expand_view(
     session: &Session,
     factor: &mut TableFactor,
@@ -1653,6 +1742,7 @@ async fn expand_view(
             definition.name
         )));
     };
+    qualify_view_tables(&mut query, &database, &schema);
     scope.enter_view()?;
     let outcome = rewrite_query(session, &mut query, scope).await;
     scope.leave_view();

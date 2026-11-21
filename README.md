@@ -647,9 +647,11 @@ and `SELECT` from a view are supported. A definition is stored as
 `<storage>/<database>/<schema>/<view>/.sfemu_view.json` and expanded when the view
 is referenced, so views are late-bound: replacing or altering a base table is
 reflected by the next query, views can be nested, and a definition that no longer
-resolves fails at query time. `CREATE VIEW` validates the body (unknown objects
-and a column count that does not match are rejected) without running it, and a
-table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
+resolves fails at query time. A view's unqualified table names resolve against
+the schema that holds the view, as in Snowflake (the body is qualified when the
+view is created; older definitions are qualified when expanded). `CREATE VIEW`
+validates the body (unknown objects and a column count that does not match are
+rejected) without running it, and a table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 Materialized views and `ALTER VIEW` are not implemented.
@@ -689,9 +691,10 @@ clustering key cannot be renamed; dropping it removes it from `CLUSTER BY`.
 
 `CREATE TABLE ... CLONE` copies the source definition (columns, constraints,
 clustering key, comment, retention) and its data, and `CLONE ... AT|BEFORE`
-resolves the clause through the same Time Travel mapping as a query. Cloning an
-object onto itself, or from a schema/database that does not exist, is rejected
-before anything is removed. `CREATE SCHEMA ... CLONE` and
+resolves the clause through the same Time Travel mapping as a query. A clone is
+staged before the target is replaced, so a table can replace itself with a clone
+(e.g. a Time Travel restore); cloning from a schema/database that does not exist
+is rejected before anything is removed. `CREATE SCHEMA ... CLONE` and
 `CREATE DATABASE ... CLONE` copy the child tables, views, and stages.
 `CREATE TABLE ... LIKE` copies columns, constraints, and the clustering key, but
 no data.
@@ -707,18 +710,23 @@ including cloning a point before a rebuild; cloning at the current version also
 works. Snapshots are purged once they leave the table's
 `DATA_RETENTION_TIME_IN_DAYS` window (temporary/transient tables keep none) when
 the table is loaded, written, or rebuilt, and they are discarded when the table
-is dropped or replaced. Repeated rebuilds keep one full copy per rebuild until
+is dropped or replaced. Purging is serialized with Time Travel readers through
+the table lock. Repeated rebuilds keep one full copy per rebuild until
 the retention window purges it. `CHANGES` across a rebuild is not stitched from
 the snapshots.
 
 Statements take per-table locks: DML and reads hold the read side for the
 duration of the statement and a schema rewrite holds the write side, so a
 rebuild waits for in-flight statements and new statements wait for the rebuild
-instead of writing into the table that is about to be replaced. View reads are
-expanded to their base tables before locking, and `DROP SCHEMA`/`DROP DATABASE`
-take the namespace's write lock, as does `DROP VIEW` for its name. A rebuild
-copies through a worker with a larger stack and yields the tokio worker while it
-does so.
+instead of writing into the table that is about to be replaced. Only the
+statement's **targets** take the write side; tables it reads (`CLONE`/`LIKE`
+sources, a view body, a CTAS source) take the read side, so a replacing DDL does
+not stop writers on its sources. View reads are expanded to their base tables
+(in the view's schema) before locking. Every table statement also holds its
+schema/database read locks; `DROP SCHEMA`/`DROP DATABASE` take the namespace's
+write lock, `CREATE SCHEMA` its schema lock, and `DROP VIEW` the view's write
+lock. A rebuild copies through a worker with a larger stack and yields the tokio
+worker while it does so.
 
 ## Correlated `LATERAL`
 

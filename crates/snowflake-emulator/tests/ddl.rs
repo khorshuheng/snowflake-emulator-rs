@@ -322,15 +322,14 @@ async fn unicode_alter_text_round_trips() {
 }
 
 #[tokio::test]
-async fn clone_rejects_itself_and_a_missing_source() {
+async fn clone_rejects_a_missing_source_but_allows_a_self_replace() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE selfc (a INT)").await;
     harness.exec("INSERT INTO selfc VALUES (1)").await;
-    let message = error_of(&mut harness, "CREATE OR REPLACE TABLE selfc CLONE selfc").await;
-    assert!(
-        message.contains("onto itself"),
-        "unexpected error: {message}"
-    );
+    // A staged self-clone is safe, so replacing a table with its own clone works.
+    harness
+        .exec("CREATE OR REPLACE TABLE selfc CLONE selfc")
+        .await;
     assert_eq!(cells(&harness.exec("SELECT * FROM selfc").await), [["1"]]);
 
     let message = error_of(&mut harness, "CREATE SCHEMA ghost CLONE missing_schema").await;
@@ -1165,4 +1164,193 @@ async fn dropping_a_schema_waits_for_statements_in_it() {
     );
     drop(read);
     harness.exec("DROP SCHEMA guarded").await;
+}
+
+#[tokio::test]
+async fn views_resolve_unqualified_tables_in_the_view_schema() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA s2").await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+    harness.exec("CREATE TABLE s2.base (a INT)").await;
+    harness.exec("INSERT INTO s2.base VALUES (2)").await;
+    // Created from the public session, but the body belongs to s2.
+    harness.exec("CREATE VIEW s2.v AS SELECT * FROM base").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM s2.v").await), [["2"]]);
+    harness.exec("USE SCHEMA s2").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM v").await), [["2"]]);
+}
+
+#[tokio::test]
+async fn a_cross_schema_view_locks_the_table_it_reads() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA s2").await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+    harness.exec("CREATE TABLE s2.base (a INT)").await;
+    harness.exec("INSERT INTO s2.base VALUES (2)").await;
+    harness.exec("CREATE VIEW s2.v AS SELECT * FROM base").await;
+
+    // The view reads s2.base, so a lock on public.base must not matter.
+    let public = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "base");
+    let held = public.clone().write_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("SELECT * FROM s2.v"),
+    )
+    .await;
+    assert!(
+        ran.is_ok(),
+        "the view must not be blocked by the unrelated public.base"
+    );
+    drop(held);
+
+    // The table it does read must block it.
+    let s2 = harness.catalog().table_lock("emulator_db", "s2", "base");
+    let held = s2.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("SELECT * FROM s2.v"),
+    )
+    .await;
+    assert!(blocked.is_err(), "the view reads s2.base and must lock it");
+    drop(held);
+    assert_eq!(cells(&harness.exec("SELECT * FROM s2.v").await), [["2"]]);
+}
+
+#[tokio::test]
+async fn replacing_ddl_takes_read_locks_on_sources() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("CREATE TABLE source_t (a INT)").await;
+    harness.exec("CREATE TABLE target_t (a INT)").await;
+    let base = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "base");
+    let held = base.clone().read_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE OR REPLACE VIEW v AS SELECT * FROM base"),
+    )
+    .await;
+    assert!(
+        ran.is_ok(),
+        "a source read lock must not block a view replace"
+    );
+    drop(held);
+
+    let source = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "source_t");
+    let held = source.clone().read_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE OR REPLACE TABLE target_t CLONE source_t"),
+    )
+    .await;
+    assert!(ran.is_ok(), "a source read lock must not block a clone");
+    drop(held);
+}
+
+#[tokio::test]
+async fn create_schema_takes_the_schema_lock() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    let lock = harness
+        .catalog()
+        .named_lock("s:emulator_db.new_schema".to_string());
+    let held = lock.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE SCHEMA new_schema"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "CREATE SCHEMA should take the schema lock"
+    );
+    drop(held);
+    harness.exec("CREATE SCHEMA new_schema").await;
+}
+
+#[tokio::test]
+async fn swap_keeps_properties_with_the_data_and_names_with_the_object() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE first (x INT) CLUSTER BY (x) COMMENT 'A' \
+             DATA_RETENTION_TIME_IN_DAYS = 3",
+        )
+        .await;
+    harness.exec("INSERT INTO first VALUES (1)").await;
+    harness
+        .exec(
+            "CREATE TABLE second (y INT) CLUSTER BY (y) COMMENT 'B' \
+             DATA_RETENTION_TIME_IN_DAYS = 5",
+        )
+        .await;
+    harness.exec("INSERT INTO second VALUES (2)").await;
+    harness.exec("ALTER TABLE first SWAP WITH second").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT TABLE_NAME, COMMENT, CLUSTERING_KEY, RETENTION_TIME \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_NAME IN ('FIRST','SECOND') ORDER BY TABLE_NAME"
+                )
+                .await
+        ),
+        [
+            ["FIRST", "B", "LINEAR(y)", "5"],
+            ["SECOND", "A", "LINEAR(x)", "3"]
+        ]
+    );
+    assert_eq!(cells(&harness.exec("SELECT * FROM first").await), [["2"]]);
+    assert_eq!(cells(&harness.exec("SELECT * FROM second").await), [["1"]]);
+
+    harness.exec("CREATE TABLE \"Table A\" (a INT)").await;
+    harness.exec("CREATE TABLE \"Table B\" (b INT)").await;
+    harness
+        .exec("ALTER TABLE \"Table A\" SWAP WITH \"Table B\"")
+        .await;
+    let names = cells(&harness.exec("SHOW TABLES").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(names.iter().any(|name| name == "Table A"), "{names:?}");
+    assert!(names.iter().any(|name| name == "Table B"), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_table_can_replace_itself_with_a_clone() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE selfc (a INT)").await;
+    harness.exec("INSERT INTO selfc VALUES (1)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE selfc CLONE selfc")
+        .await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM selfc").await), [["1"]]);
+
+    harness.exec("CREATE TABLE selfh (a INT, b INT)").await;
+    harness.exec("INSERT INTO selfh VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE selfh DROP COLUMN b").await;
+    harness
+        .exec(&format!(
+            "CREATE OR REPLACE TABLE selfh CLONE selfh AT (TIMESTAMP => '{captured}')"
+        ))
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM selfh").await),
+        [["1", "2"]]
+    );
 }
