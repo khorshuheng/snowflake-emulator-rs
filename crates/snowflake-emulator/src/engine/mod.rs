@@ -100,6 +100,11 @@ impl Engine {
             }
             return self.execute_text_stage_command(session, command).await;
         }
+        if select_rewrite::uses_resample(request.sql) {
+            return Err(EmulatorError::Unsupported(
+                "RESAMPLE is not implemented by this emulator".to_string(),
+            ));
+        }
         if select_rewrite::select_into_variable(request.sql) {
             return Err(EmulatorError::Unsupported(
                 "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator \
