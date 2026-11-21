@@ -57,6 +57,11 @@ impl Harness {
         harness
     }
 
+    /// The shared catalog, for tests that inspect storage or table locks.
+    pub fn catalog(&self) -> Arc<CatalogStore> {
+        Arc::clone(self.engine.catalog())
+    }
+
     pub async fn exec(&mut self, sql: &str) -> QueryResult {
         self.try_exec(sql).await.unwrap_or_else(|error| {
             panic!("statement failed: {sql}\n  {error}");

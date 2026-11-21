@@ -432,8 +432,56 @@ pub async fn resolve_version(
     clause: &Clause,
 ) -> Result<u64, EmulatorError> {
     let timestamp = anchor_timestamp(session, &clause.anchor)?;
+    resolve_at(table, timestamp, clause.mode).await
+}
+
+/// Resolve an `AT`/`BEFORE` clause to the table (or pre-rebuild snapshot) and
+/// version that held the data at that time.
+///
+/// A schema-changing `ALTER TABLE` archives the old table under the schema's
+/// `.sf_history` directory; a point before the current table's first commit is
+/// served from the newest snapshot that had started by then, with the schema
+/// that snapshot carried.
+pub async fn resolve_table(
+    session: &Session,
+    table: &SnowflakeTable,
+    clause: &Clause,
+) -> Result<(SnowflakeTable, u64), EmulatorError> {
+    let timestamp = anchor_timestamp(session, &clause.anchor)?;
+    let active_first = table.first_version_timestamp().await?;
+    if active_first.is_none_or(|first| timestamp >= first) {
+        return Ok((
+            table.clone(),
+            resolve_at(table, timestamp, clause.mode).await?,
+        ));
+    }
+    for (path, meta) in crate::catalog::history_snapshots(table.path())
+        .into_iter()
+        .rev()
+    {
+        if !meta.first_millis.is_some_and(|first| first <= timestamp) {
+            continue;
+        }
+        let Some((columns, properties)) = crate::catalog::read_table_sidecar(&path) else {
+            continue;
+        };
+        let snapshot = SnowflakeTable::new(path, columns, properties).await?;
+        let version = resolve_at(&snapshot, timestamp, clause.mode).await?;
+        return Ok((snapshot, version));
+    }
+    Err(EmulatorError::Sql(
+        "Time Travel data is not available for this table: the requested timestamp is older than the table's first version"
+            .to_string(),
+    ))
+}
+
+async fn resolve_at(
+    table: &SnowflakeTable,
+    timestamp: i64,
+    mode: Mode,
+) -> Result<u64, EmulatorError> {
     let version = version_at(table, timestamp).await?;
-    let version = match clause.mode {
+    let version = match mode {
         Mode::At => version,
         Mode::Before => version.checked_sub(1).ok_or_else(|| {
             EmulatorError::Sql(

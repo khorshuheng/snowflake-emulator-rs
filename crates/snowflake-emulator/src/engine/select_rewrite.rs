@@ -1728,8 +1728,9 @@ async fn rewrite_time_travel(
     let (temporary, provider) = match &version {
         TableVersion::Function(expression) => {
             let clause = time_travel::parse_clause(expression)?;
-            let resolved = time_travel::resolve_version(session, &snowflake, &clause).await?;
-            let versioned = snowflake.at_version(Some(resolved)).await?;
+            let (chosen, resolved) =
+                time_travel::resolve_table(session, &snowflake, &clause).await?;
+            let versioned = chosen.at_version(Some(resolved)).await?;
             (
                 format!("__sf_hidden_time_travel_{resolved}"),
                 Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,

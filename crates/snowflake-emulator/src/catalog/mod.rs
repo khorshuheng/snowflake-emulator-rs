@@ -497,6 +497,15 @@ impl TableProperties {
             .filter(|constraint| constraint.kind == ConstraintKind::Check)
     }
 
+    /// Effective Time Travel retention in whole days (Permanent defaults to 1,
+    /// transient/temporary to 0), matching [`SnowflakeTable::retention`].
+    pub fn retention_days(&self) -> u64 {
+        self.data_retention_time_in_days.unwrap_or(match self.kind {
+            TableKind::Permanent => 1,
+            _ => 0,
+        })
+    }
+
     /// Clustering key rendered the way Snowflake shows it in `SHOW TABLES`.
     pub fn cluster_by_display(&self) -> String {
         if self.cluster_by.is_empty() {
@@ -532,6 +541,9 @@ pub struct CatalogStore {
     /// Weak handles to every live session's temporary namespace. They are used
     /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
     temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
+    /// Per-table async locks: DML takes a read lock, a schema rewrite takes a
+    /// write lock, so a rebuild cannot discard a concurrent write.
+    table_locks: Arc<StdRwLock<HashMap<String, Weak<tokio::sync::RwLock<()>>>>>,
 }
 
 impl CatalogStore {
@@ -552,6 +564,7 @@ impl CatalogStore {
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
+            table_locks: Arc::new(StdRwLock::new(HashMap::new())),
         };
         store.load_existing().await?;
         store.load_stages().await?;
@@ -605,6 +618,41 @@ impl CatalogStore {
             }
             let _ = store.drop_schema(database, schema);
         }
+    }
+
+    /// The async lock guarding one table's data.
+    ///
+    /// DML takes the read side for the duration of its statement; a statement
+    /// that rewrites the table's storage (`ALTER TABLE`, `CREATE OR ALTER`, a
+    /// replacing create, truncate, drop, rename or swap) takes the write side.
+    /// Entries are weak, so a lock is dropped once no statement holds or waits
+    /// for it.
+    pub fn table_lock(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        let key = format!(
+            "{}.{}.{}",
+            normalize(database),
+            normalize(schema),
+            normalize(table)
+        );
+        let mut locks = self
+            .table_locks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        // Drop dead entries occasionally so the map stays bounded.
+        if locks.len() > 64 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Seed a sequence with the highest value the table already contains.
@@ -983,20 +1031,7 @@ impl CatalogStore {
     }
 
     fn read_sidecar(&self, path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
-        let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
-        let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
-        let columns = sidecar
-            .columns
-            .into_iter()
-            .map(SidecarColumn::into_declared)
-            .collect::<Option<Vec<_>>>()?;
-        let mut properties = sidecar.properties.unwrap_or_default();
-        // Tables written before constraints were recorded keep them only in the
-        // per-column flags; derive the list so `ALTER` and enforcement see them.
-        if properties.constraints.is_empty() {
-            properties.constraints = TableProperties::derived_constraints(&columns);
-        }
-        Some((columns, properties))
+        read_table_sidecar(path)
     }
 
     /// Rewrite the stored Snowflake column types, used after `ALTER TABLE`.
@@ -1029,6 +1064,70 @@ impl CatalogStore {
         }
     }
 }
+
+/// Read a table's declared columns and properties from its sidecar.
+///
+/// Also used for the archived pre-rebuild snapshots, whose directory has the
+/// same layout.
+pub fn read_table_sidecar(path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
+    let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
+    let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
+    let columns = sidecar
+        .columns
+        .into_iter()
+        .map(SidecarColumn::into_declared)
+        .collect::<Option<Vec<_>>>()?;
+    let mut properties = sidecar.properties.unwrap_or_default();
+    // Tables written before constraints were recorded keep them only in the
+    // per-column flags; derive the list so `ALTER` and enforcement see them.
+    if properties.constraints.is_empty() {
+        properties.constraints = TableProperties::derived_constraints(&columns);
+    }
+    Some((columns, properties))
+}
+
+/// Metadata stored beside an archived pre-rebuild table.
+const HISTORY_META: &str = ".sfemu_history.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HistoryMeta {
+    /// First Delta commit of the snapshot (milliseconds since the epoch).
+    pub first_millis: Option<i64>,
+    /// Last Delta commit of the snapshot.
+    pub last_millis: Option<i64>,
+}
+
+fn read_history_meta(path: &Path) -> Option<HistoryMeta> {
+    let contents = std::fs::read_to_string(path.join(HISTORY_META)).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+/// Archived pre-rebuild snapshots of a table, oldest first.
+pub fn history_snapshots(table_path: &Path) -> Vec<(PathBuf, HistoryMeta)> {
+    let Some(schema_dir) = table_path.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = table_path.file_name() else {
+        return Vec::new();
+    };
+    let root = schema_dir.join(HISTORY_ROOT).join(name);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut snapshots = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            read_history_meta(&path).map(|meta| (path, meta))
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by_key(|(_, meta)| meta.first_millis.unwrap_or(i64::MIN));
+    snapshots
+}
+
+/// Directory (inside a schema) holding archived table snapshots.
+const HISTORY_ROOT: &str = ".sf_history";
 
 pub(crate) fn write_schema_sidecar(
     path: &Path,
@@ -1444,6 +1543,7 @@ impl CatalogStore {
         }
         if existing.is_some() {
             schema_provider.deregister_table(&key)?;
+            self.remove_history(database, schema, table);
         }
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
@@ -1650,6 +1750,117 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// Directory holding a table's pre-rebuild snapshots.
+    fn history_root(&self, database: &str, schema: &str, table: &str) -> PathBuf {
+        self.database_path(database)
+            .join(normalize(schema))
+            .join(HISTORY_ROOT)
+            .join(normalize(table))
+    }
+
+    fn remove_history(&self, database: &str, schema: &str, table: &str) {
+        let root = self.history_root(database, schema, table);
+        if root.exists() {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// Move the active table directory aside as a pre-rebuild snapshot.
+    ///
+    /// The snapshot keeps its own `_delta_log`, data files, and schema sidecar,
+    /// so Time Travel queries before the rebuild can open it with the schema it
+    /// had then.
+    pub async fn archive_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<PathBuf>, EmulatorError> {
+        if normalize(schema) == "information_schema" {
+            return Ok(None);
+        }
+        let path = self.table_path(database, schema, table);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let timestamps = delta_commit_timestamps(&path).await;
+        let first_millis = timestamps.iter().flatten().min().copied();
+        let last_millis = timestamps.iter().flatten().max().copied();
+        let schema_provider = self.schema_provider(database, schema).await?;
+        let key = normalize(table);
+        let root = self.history_root(database, schema, table);
+        std::fs::create_dir_all(&root)?;
+        let id = format!(
+            "{:020}_{}",
+            last_millis.unwrap_or_else(now_millis),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let snapshot = root.join(id);
+        let meta = HistoryMeta {
+            first_millis,
+            last_millis,
+        };
+        // Write the metadata next to the sidecar before the move, so a failure
+        // leaves the active table untouched.
+        std::fs::write(path.join(HISTORY_META), serde_json::to_vec_pretty(&meta)?)?;
+        let _ = schema_provider.deregister_table(&key);
+        self.clear_sequences(database, schema, table);
+        if let Err(error) = std::fs::rename(&path, &snapshot) {
+            // Put the registration back; the directory never moved.
+            if let Some((columns, properties)) = read_table_sidecar(&path) {
+                let provider = SnowflakeTable::new(path, columns, properties).await?;
+                self.register_table_provider(database, schema, table, Arc::new(provider))
+                    .await?;
+            }
+            return Err(error.into());
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Put an archived snapshot back after a failed replacement.
+    pub async fn restore_archived(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        snapshot: &Path,
+    ) -> Result<(), EmulatorError> {
+        let path = self.table_path(database, schema, table);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        std::fs::rename(snapshot, &path)?;
+        // The archive marker belongs to the snapshot, not the restored table.
+        let _ = std::fs::remove_file(path.join(HISTORY_META));
+        if let Some((columns, properties)) = read_table_sidecar(&path) {
+            let provider = SnowflakeTable::new(path, columns, properties).await?;
+            self.register_table_provider(database, schema, table, Arc::new(provider))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete snapshots that have aged out of the table's retention window.
+    pub fn purge_history(&self, database: &str, schema: &str, table: &str, retention_days: u64) {
+        let root = self.history_root(database, schema, table);
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let cutoff = now_millis() - (retention_days as i64).saturating_mul(86_400_000);
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let last = read_history_meta(&path)
+                .and_then(|meta| meta.last_millis)
+                .unwrap_or(0);
+            if retention_days == 0 || last < cutoff {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
     pub async fn lookup_table_provider(
         &self,
         database: &str,
@@ -1759,6 +1970,15 @@ impl CatalogStore {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(&from_path, &to_path)?;
+        let from_history = self.history_root(from_database, from_schema, from_table);
+        if from_history.exists() {
+            let to_history = self.history_root(to_database, to_schema, to_table);
+            if let Some(parent) = to_history.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.remove_history(to_database, to_schema, to_table);
+            std::fs::rename(&from_history, &to_history)?;
+        }
         write_schema_sidecar(&to_path, &columns, &properties)?;
         let provider = SnowflakeTable::new(to_path, columns, properties).await?;
         self.register_table_provider(to_database, to_schema, to_table, Arc::new(provider))
@@ -1819,6 +2039,27 @@ impl CatalogStore {
         std::fs::rename(&first_path, &spare)?;
         std::fs::rename(&second_path, &first_path)?;
         std::fs::rename(&spare, &second_path)?;
+        let first_history = self.history_root(database, schema, first);
+        let second_history = self.history_root(database, schema, second);
+        let spare_history = self.history_root(
+            database,
+            schema,
+            &format!("__sfemu_swap_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let mut moved_first_history = false;
+        if first_history.exists() {
+            std::fs::rename(&first_history, &spare_history)?;
+            moved_first_history = true;
+        }
+        if second_history.exists() {
+            std::fs::rename(&second_history, &first_history)?;
+        }
+        if moved_first_history {
+            if let Some(parent) = second_history.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&spare_history, &second_history)?;
+        }
         first_properties.display_name = Some(crate::model::types::snowflake_name(first));
         second_properties.display_name = Some(crate::model::types::snowflake_name(second));
         write_schema_sidecar(&first_path, &second_columns, &first_properties)?;
@@ -1881,6 +2122,7 @@ impl CatalogStore {
             }
             schema_provider.deregister_table(&key)?;
             self.clear_sequences(database, schema, table);
+            self.remove_history(database, schema, table);
         }
         let path = self.table_path(database, schema, table);
         if path.exists() {
@@ -1944,6 +2186,7 @@ impl CatalogStore {
         if path.exists() {
             std::fs::remove_dir_all(path)?;
         }
+        self.remove_history(database, schema, table);
         Ok(removed)
     }
 
@@ -2352,6 +2595,27 @@ fn truncate_for_message(value: &str) -> String {
     format!("{prefix}…")
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+async fn delta_commit_timestamps(path: &Path) -> Vec<Option<i64>> {
+    let Ok(table) = load_table(path).await else {
+        return Vec::new();
+    };
+    let mut history = table.history(None);
+    let mut timestamps = Vec::new();
+    while let Some(info) = futures::StreamExt::next(&mut history).await {
+        if let Ok(info) = info {
+            timestamps.push(info.timestamp);
+        }
+    }
+    timestamps
+}
+
 /// Do two paths name the same location? Used to reject cloning an object onto
 /// itself before anything is removed.
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -2428,4 +2692,31 @@ fn parse_sql_type(sql_type: &str) -> Option<SnowflakeType> {
     };
     let column = create.columns.first()?;
     SnowflakeType::from_sql(&column.data_type).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write guard excludes readers and readers share the lock; the registry
+    /// hands out the same lock for the same table key.
+    #[tokio::test]
+    async fn table_locks_are_shared_and_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = CatalogStore::open(dir.path().to_path_buf()).await.unwrap();
+        let first = catalog.table_lock("db", "schema", "table");
+        let second = catalog.table_lock("DB", "SCHEMA", "TABLE");
+        assert!(Arc::ptr_eq(&first, &second), "same key shares one lock");
+
+        let write = first.clone().write_owned().await;
+        assert!(
+            second.clone().try_read().is_err(),
+            "write excludes a reader"
+        );
+        drop(write);
+        let read = second.try_read().unwrap();
+        assert!(first.try_read().is_ok(), "readers share the lock");
+        drop(read);
+        assert!(first.try_write().is_ok());
+    }
 }

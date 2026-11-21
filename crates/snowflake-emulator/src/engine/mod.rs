@@ -88,6 +88,40 @@ pub fn file_transfer_statement(sql: &str) -> Result<Option<&'static str>, Emulat
     })
 }
 
+thread_local! {
+    /// Set while the engine executes a statement it generated itself (the copy
+    /// an ALTER rebuild performs). Such a statement already runs under the
+    /// outer statement's table lock, so re-locking would deadlock.
+    static INTERNAL_EXECUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InternalExecutionGuard;
+
+impl InternalExecutionGuard {
+    fn enter() -> Self {
+        INTERNAL_EXECUTION.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for InternalExecutionGuard {
+    fn drop(&mut self) {
+        INTERNAL_EXECUTION.with(|flag| flag.set(false));
+    }
+}
+
+fn internal_execution() -> bool {
+    INTERNAL_EXECUTION.with(|flag| flag.get())
+}
+
+/// Read/write guards held for one statement. Dropping the value releases them.
+#[allow(dead_code)]
+enum TableLocks {
+    None,
+    Read(Vec<tokio::sync::OwnedRwLockReadGuard<()>>),
+    Write(Vec<tokio::sync::OwnedRwLockWriteGuard<()>>),
+}
+
 #[derive(Clone)]
 pub struct Engine {
     catalog: Arc<CatalogStore>,
@@ -108,6 +142,51 @@ impl Engine {
 
     pub fn catalog(&self) -> &Arc<CatalogStore> {
         &self.catalog
+    }
+
+    /// Take the table locks one statement needs.
+    ///
+    /// A schema rewrite (`ALTER TABLE`, `CREATE OR ALTER`, a replacing create,
+    /// truncate, drop, rename or swap) takes the write side; ordinary DML takes
+    /// the read side. `INSERT INTO a SELECT ... FROM b` therefore blocks a
+    /// rebuild of `a` and of `b`, and two statements locking the same pair
+    /// acquire in sorted order, so they cannot deadlock.
+    async fn lock_statement(
+        &self,
+        session: &Session,
+        statement: &Statement,
+        force_write: bool,
+    ) -> TableLocks {
+        if internal_execution() {
+            return TableLocks::None;
+        }
+        let keys = statement_lock_keys(session, statement);
+        if keys.is_empty() {
+            return TableLocks::None;
+        }
+        if force_write || statement_rewrites_storage(statement) {
+            let mut guards = Vec::with_capacity(keys.len());
+            for (database, schema, table) in keys {
+                guards.push(
+                    self.catalog
+                        .table_lock(&database, &schema, &table)
+                        .write_owned()
+                        .await,
+                );
+            }
+            TableLocks::Write(guards)
+        } else {
+            let mut guards = Vec::with_capacity(keys.len());
+            for (database, schema, table) in keys {
+                guards.push(
+                    self.catalog
+                        .table_lock(&database, &schema, &table)
+                        .read_owned()
+                        .await,
+                );
+            }
+            TableLocks::Read(guards)
+        }
     }
 
     pub async fn execute(
@@ -266,6 +345,11 @@ impl Engine {
                 .get(index)
                 .and_then(|clause| clause.as_deref());
             let or_alter = or_alter.get(index).copied().unwrap_or(false);
+            let _locks = if request.describe_only {
+                TableLocks::None
+            } else {
+                self.lock_statement(session, statement, or_alter).await
+            };
             if or_alter
                 && !request.describe_only
                 && let Statement::CreateTable(create) = statement
@@ -1880,8 +1964,7 @@ impl Engine {
                         datafusion::sql::sqlparser::ast::AlterColumnOperation::DropDefault => {
                             if columns[index].default_locked {
                                 return Err(EmulatorError::Sql(format!(
-                                    "Cannot drop the default value of column '{}' because it was \
-                                     added to an existing table with a default",
+                                    "Cannot drop the default value of column '{}' because it was added to an existing table with a default",
                                     columns[index].display_name()
                                 )));
                             }
@@ -1903,8 +1986,7 @@ impl Engine {
                             );
                             if !allowed {
                                 return Err(EmulatorError::Unsupported(format!(
-                                    "ALTER COLUMN ... SET DATA TYPE {} is not supported: only \
-                                     NUMBER and text types can be changed",
+                                    "ALTER COLUMN ... SET DATA TYPE {} is not supported: only NUMBER and text types can be changed",
                                     new_type.sql_type()
                                 )));
                             }
@@ -2372,7 +2454,15 @@ impl Engine {
                 return Err(error);
             }
         } else {
-            self.catalog.drop_table(database, schema, table).await?;
+            let archived = match self.catalog.archive_table(database, schema, table).await {
+                Ok(archived) => archived,
+                Err(error) => {
+                    self.drop_alter_target(session, temporary, database, schema, &target)
+                        .await;
+                    return Err(error);
+                }
+            };
+            let retention = properties.retention_days();
             if let Err(error) = self
                 .catalog
                 .move_table(
@@ -2380,10 +2470,18 @@ impl Engine {
                 )
                 .await
             {
+                if let Some(snapshot) = &archived {
+                    let _ = self
+                        .catalog
+                        .restore_archived(database, schema, table, snapshot)
+                        .await;
+                }
                 self.drop_alter_target(session, temporary, database, schema, &target)
                     .await;
                 return Err(error);
             }
+            self.catalog
+                .purge_history(database, schema, table, retention);
         }
         Ok(())
     }
@@ -2405,6 +2503,7 @@ impl Engine {
                 .stack_size(16 * 1024 * 1024)
                 .name("sfemu-alter-rebuild".to_string())
                 .spawn_scoped(scope, || {
+                    let _internal = InternalExecutionGuard::enter();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -6091,6 +6190,92 @@ fn check_multi_statement_count(
     Err(EmulatorError::Sql(format!(
         "MULTI_STATEMENT_COUNT is {requested}, but the request contains {actual} statements."
     )))
+}
+
+/// Does this statement rewrite table storage (and therefore need the write
+/// side of the per-table lock)?
+fn statement_rewrites_storage(statement: &Statement) -> bool {
+    match statement {
+        Statement::AlterTable(_) | Statement::Truncate(_) => true,
+        Statement::Drop { object_type, .. } => matches!(object_type, ObjectType::Table),
+        Statement::CreateTable(create) => create.or_replace,
+        _ => false,
+    }
+}
+
+/// Every table name a statement may read or write, resolved and sorted so two
+/// statements acquire shared locks in the same order.
+fn statement_lock_keys(session: &Session, statement: &Statement) -> Vec<(String, String, String)> {
+    use datafusion::sql::sqlparser::ast::{RenameTableNameKind, TableObject};
+
+    let mut names = Vec::new();
+    let visit = |names: &mut Vec<ObjectName>| {
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            names.push(name.clone());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    };
+    match statement {
+        Statement::AlterTable(alter) => {
+            names.push(alter.name.clone());
+            for operation in &alter.operations {
+                match operation {
+                    AlterTableOperation::SwapWith { table_name } => {
+                        names.push(table_name.clone());
+                    }
+                    AlterTableOperation::RenameTable { table_name } => match table_name {
+                        RenameTableNameKind::To(name) | RenameTableNameKind::As(name) => {
+                            names.push(name.clone());
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Statement::Drop {
+            names: dropped,
+            object_type: ObjectType::Table,
+            ..
+        } => {
+            names.extend(dropped.iter().cloned());
+        }
+        Statement::Truncate(truncate) => {
+            names.extend(
+                truncate
+                    .table_names
+                    .iter()
+                    .map(|target| target.name.clone()),
+            );
+        }
+        Statement::CreateTable(create) => {
+            names.push(create.name.clone());
+            if let Some(clone) = &create.clone {
+                names.push(clone.clone());
+            }
+            if let Some(like) = &create.like {
+                let like = match like {
+                    CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => {
+                        like
+                    }
+                };
+                names.push(like.name.clone());
+            }
+        }
+        Statement::Insert(insert) => {
+            if let TableObject::TableName(name) = &insert.table {
+                names.push(name.clone());
+            }
+            visit(&mut names);
+        }
+        _ => visit(&mut names),
+    }
+    let mut keys = names
+        .into_iter()
+        .filter_map(|name| resolve_table_name(&name, session).ok())
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 fn resolve_table_name(

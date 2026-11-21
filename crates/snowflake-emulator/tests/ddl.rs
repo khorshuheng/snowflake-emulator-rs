@@ -822,3 +822,208 @@ async fn a_literal_null_check_passes_every_row() {
         [["1"]]
     );
 }
+
+#[tokio::test]
+async fn dml_and_schema_rewrites_take_table_locks() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE locked (a INT)").await;
+    let lock = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "locked");
+
+    // A rebuild holds the write side; DML waits instead of writing into the
+    // table that is about to be replaced.
+    let write = lock.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("INSERT INTO locked VALUES (1)"),
+    )
+    .await;
+    assert!(blocked.is_err(), "INSERT should wait for the write lock");
+    drop(write);
+    harness.exec("INSERT INTO locked VALUES (1)").await;
+
+    // A DML statement holds the read side; a schema rewrite waits for it.
+    let read = lock.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("ALTER TABLE locked ADD COLUMN b INT"),
+    )
+    .await;
+    assert!(blocked.is_err(), "ALTER should wait for the read lock");
+    drop(read);
+    harness.exec("ALTER TABLE locked ADD COLUMN b INT").await;
+    assert_eq!(cells(&harness.exec("SELECT a FROM locked").await), [["1"]]);
+}
+
+/// Capture the real UTC time between a write and a schema change.
+///
+/// `CURRENT_TIMESTAMP()` renders in the session timezone, so the test takes the
+/// time from the clock directly; the Time Travel anchors are UTC milliseconds.
+fn captured_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn time_travel_reads_the_schema_from_before_a_rebuild() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b VARCHAR)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 'x')").await;
+    let captured = captured_timestamp();
+    // Keep the rebuild commit in a later millisecond than the captured point.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist RENAME COLUMN b TO c").await;
+
+    // The current table has A, C; the old point still has A, B.
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM hist").await),
+        [["1", "x"]]
+    );
+    let old = cells(
+        &harness
+            .exec(&format!(
+                "SELECT a, b FROM hist AT (TIMESTAMP => '{captured}')"
+            ))
+            .await,
+    );
+    assert_eq!(old, [["1", "x"]], "old column B should be queryable");
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT c FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("c") && (message.contains("No field") || message.contains("not found")),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn time_travel_history_survives_a_restart_and_a_rename() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    harness.exec("ALTER TABLE hist RENAME TO hist2").await;
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, b FROM hist2 AT (TIMESTAMP => '{captured}')"
+                ))
+                .await
+        ),
+        [["1", "2"]]
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_table_discards_its_history() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist ADD COLUMN b INT").await;
+    harness.exec("DROP TABLE hist").await;
+    harness.exec("CREATE TABLE hist (a INT)").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("older than the table's first version"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_transient_rebuild_keeps_no_history() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TRANSIENT TABLE hist (a INT, b INT)")
+        .await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("Time Travel"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn time_travel_chain_spans_several_rebuilds() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE hist (a INT, b INT, c INT)")
+        .await;
+    harness.exec("INSERT INTO hist VALUES (1, 2, 3)").await;
+    let first = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    let second = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN c").await;
+
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, b, c FROM hist AT (TIMESTAMP => '{first}')"
+                ))
+                .await
+        ),
+        [["1", "2", "3"]]
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, c FROM hist AT (TIMESTAMP => '{second}')"
+                ))
+                .await
+        ),
+        [["1", "3"]]
+    );
+    // The middle snapshot has no B.
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT b FROM hist AT (TIMESTAMP => '{second}')"),
+    )
+    .await;
+    assert!(message.contains("No field"), "unexpected error: {message}");
+    assert_eq!(cells(&harness.exec("SELECT a FROM hist").await), [["1"]]);
+}
+
+#[tokio::test]
+async fn replacing_a_table_discards_its_history() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    harness.exec("CREATE OR REPLACE TABLE hist (a INT)").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("older than the table's first version"),
+        "unexpected error: {message}"
+    );
+}

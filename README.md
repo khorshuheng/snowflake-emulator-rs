@@ -96,8 +96,8 @@ Not implemented yet:
   `ALTER CONSTRAINT ... RELY`; `SWAP WITH` only between permanent tables in the
   same schema
 - `CREATE OR ALTER SCHEMA`/`DATABASE`/`VIEW`
-- Time Travel history across a table rebuild (`ALTER` that changes the schema),
-  and isolation between a rebuild and concurrent DML
+- `CHANGES` across a table rebuild (the pre-rebuild snapshots are not stitched
+  into one change stream)
 - `SHOW STAGES IN SCHEMA`/`IN DATABASE` filters (the stage list is the session
   schema's)
 - Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
@@ -696,10 +696,19 @@ before anything is removed. `CREATE SCHEMA ... CLONE` and
 `CREATE TABLE ... LIKE` copies columns, constraints, and the clustering key, but
 no data.
 
-Two limitations of the rebuild approach: it rewrites the table's data, so Time
-Travel history from before the `ALTER` is not available afterwards, and it is
-not isolated from concurrent DML — a write committed by another session between
-the copy and the swap is lost.
+A rebuild rewrites the table's data, but it keeps Time Travel history: the old
+table (its Delta log, data, and schema sidecar) is moved to a hidden
+`.sf_history` directory under the schema before the replacement is swapped in,
+and `AT`/`BEFORE` queries for a point before the rebuild open that snapshot with
+the schema it had then. Snapshots are purged once they leave the table's
+`DATA_RETENTION_TIME_IN_DAYS` window (temporary/transient tables keep none), and
+they are discarded when the table is dropped or replaced. `CHANGES` across a
+rebuild is not stitched from the snapshots.
+
+Statements take per-table locks: DML holds the read side for the duration of its
+statement and a schema rewrite holds the write side, so a rebuild waits for
+in-flight writes and new writes wait for the rebuild instead of writing into the
+table that is about to be replaced.
 
 ## Correlated `LATERAL`
 
