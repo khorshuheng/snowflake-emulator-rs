@@ -631,14 +631,16 @@ impl ScalarUDFImpl for StrUdf {
                             ));
                         }
                     };
-                    output.push(values.value(row).map(|value| {
-                        let parts = if self.function == StrFunction::Split {
-                            str_semantics::split_all(value, &delimiter)
-                        } else {
-                            str_semantics::strtok_all(value, &delimiter)
-                        };
-                        json_array(parts.into_iter().map(str::to_string))
-                    }));
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let parts = if self.function == StrFunction::Split {
+                        str_semantics::split_all(value, &delimiter)
+                    } else {
+                        str_semantics::strtok_all(value, &delimiter)
+                    };
+                    output.push(Some(json_array(parts.into_iter().map(str::to_string))?));
                 }
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
@@ -728,11 +730,17 @@ impl ScalarUDFImpl for StrUdf {
 
 /// Canonical JSON text for an ARRAY value, which is how this emulator stores
 /// `ARRAY` everywhere (see `docs/semi-structured-types.md`).
-fn json_array(values: impl Iterator<Item = String>) -> String {
+fn json_array(values: impl Iterator<Item = String>) -> Result<String> {
     let values = values
         .map(serde_json::Value::String)
         .collect::<Vec<serde_json::Value>>();
-    crate::model::json::canonical(&serde_json::Value::Array(values))
+    let text = crate::model::json::canonical(&serde_json::Value::Array(values));
+    if text.len() as u64 > MAX_TEXT_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "ARRAY result exceeds the {MAX_TEXT_BYTES}-byte limit"
+        )));
+    }
+    Ok(text)
 }
 
 /// `ARRAY_TO_STRING`: `functions/array_to_string` — a NULL element becomes an
