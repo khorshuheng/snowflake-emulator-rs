@@ -39,6 +39,7 @@ tower-http = { version = "0.6", features = ["trace", "decompression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 url = "2"
+# `v5` names UUIDs from a namespace + name (`UUID_STRING(ns, name)`).
 uuid = { version = "1", features = ["v4", "v5"] }
 zstd = "0.13"
 
