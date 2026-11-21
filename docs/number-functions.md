@@ -1058,7 +1058,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | File | Change |
 |---|---|
 | `engine/num_semantics.rs` (new) | R2 operator table (`binary_result`) with the 38/37 caps, scale-argument clamping (`scale_arg_output`), the `ROUND` vs `CEIL`/`FLOOR`/`TRUNC` output-precision helpers, literal typing (`literal_precision_scale`) and exponent normalisation (`positional_number`). Pure functions, 9 unit tests. |
-| `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER`/`DECIMAL` and the `(p)` form become scale 0, i.e. `(38,0)`/`(p,0)` — Snowflake's default, *not* DataFusion's `(38,10)`, so all four spellings agree); exponent literals → positional; literals outside `NUMBER(38,37)` → `100046 (22003)`. 7 unit tests. |
+| `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER`/`DECIMAL` and the `(p)` form become scale 0, i.e. `(38,0)`/`(p,0)` — Snowflake's default, *not* DataFusion's `(38,10)`, so all four spellings agree); precision/scale validated with the same `parse_number_type` rule as DDL, so `NUMBER(39,0)` is an error instead of a `Decimal256` that the wire reports as text; exponent literals → positional, including numeric *string* literals in a numeric cast (`'1e3'::NUMBER(10,2)`); literals outside `NUMBER(38,37)` → `100046 (22003)`. 11 unit tests. |
 | `engine/mod.rs` | declares both modules and applies the pass once to every parsed statement, so `SELECT`, `INSERT`, `UPDATE`, CTAS and `DESCRIBE` all see it. |
 | `engine/json_rewrite.rs` | new `numeric_type_parts` helper so variant casts still route to `sf_cast_decimal` after `num_rewrite` has normalised the type — the two rewrites now commute. |
 | `error.rs` | `NumberOutOfRange` → code `100046`, SQL state `22003`. |
@@ -1074,6 +1074,13 @@ Verified behaviour [probe, `target/debug/snowflake-emulator`]:
 - Variant regression: `PARSE_JSON('{"n": 1.005}'):n::NUMBER(3,2)` → `1.01`.
 - All four spellings agree: `1.5::NUMBER`, `1.5::DECIMAL`, `1.5::NUMERIC` and
   `1.5::DEC` all return `2` (`NUMBER(38,0)`), while `::DECIMAL(10,2)` is `1.50`.
+- Cast specs are validated like DDL: `NUMBER(39,0)`, `NUMBER(0,0)`, `NUMBER(3,5)`,
+  `NUMBER(10,38)` and a scale too large for `i64` all raise
+  `001001 Unsupported feature: NUMBER …`, the same message a table definition
+  gets, instead of a `Decimal256`/text column or a wrapped value.
+- `'1e3'::NUMBER(10,2)` → `1000.00`, `'1.35e-10'::NUMBER(30,12)` →
+  `NUMBER(30,12)`, `CAST('1e3' AS NUMBER)` → `1000`; `'abc'::NUMBER(10,2)` still
+  errors, and `'1e40'::NUMBER(38,0)` returns `100046`.
 - Review pass: the AST pass was exercised against `VALUES`, `LIMIT`, `DEFAULT`,
   `INSERT`, `UPDATE`, CTAS, `TRY_CAST`, `WHERE`, and the `.5e1`/`5.e1`/`0e0`/
   `-1e3` literal forms; `tests/connector` is 121 passed / 1 pre-existing
@@ -1089,6 +1096,13 @@ Verified behaviour [probe, `target/debug/snowflake-emulator`]:
 - `CEIL`/`FLOOR`/`TRUNC` result types, `ROUND`'s third argument, and `MOD`,
   `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, `LOG`/`LN` domains are
   not implemented (phases 3–4).
+- A **VARCHAR column** cast to `NUMBER` still goes through Arrow's string
+  cast, which rejects exponent notation: `s::NUMBER(10,2)` on `'1e3'` fails
+  where a *string literal* now succeeds. Fixing that needs a conversion UDF
+  (phase 6, same place as `TO_NUMBER`), not a context-free rewrite.
+- `'abc'::NUMBER(10,2)` errors inside the optimizer (`simplify_expressions`)
+  rather than with a conversion error. Snowflake errors too, so the behaviour
+  matches; the message is the remaining gap.
 
 ### Next
 

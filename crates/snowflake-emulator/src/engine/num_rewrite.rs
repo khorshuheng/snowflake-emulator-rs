@@ -33,28 +33,58 @@ use crate::error::EmulatorError;
 pub(crate) fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     match statement.visit(&mut NumVisitor) {
         ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(literal) => Err(EmulatorError::NumberOutOfRange(literal)),
+        ControlFlow::Break(error) => Err(error),
     }
 }
 
 struct NumVisitor;
 
 impl VisitorMut for NumVisitor {
-    type Break = String;
+    type Break = EmulatorError;
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         match expr {
-            Expr::Cast { data_type, .. } => normalize_numeric_type(data_type),
+            Expr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } => {
+                if let Err(error) = normalize_numeric_type(data_type) {
+                    return ControlFlow::Break(error);
+                }
+                // `'1e3'::NUMBER(10,2)`: Arrow's string-to-decimal cast does not
+                // accept exponent notation, so normalise the literal first. A
+                // non-numeric string is left alone and still errors, as in
+                // Snowflake.
+                if is_numeric_type(data_type)
+                    && let Expr::Value(value) = inner.as_mut()
+                    && let Value::SingleQuotedString(text) = &mut value.value
+                {
+                    match num_semantics::positional_number(text) {
+                        PositionalNumber::Value(positional) => *text = positional,
+                        PositionalNumber::TooLarge => {
+                            return ControlFlow::Break(EmulatorError::NumberOutOfRange(
+                                text.clone(),
+                            ));
+                        }
+                        PositionalNumber::NotExponent => {}
+                    }
+                }
+            }
             Expr::Value(value) => {
                 let Value::Number(text, _) = &mut value.value else {
                     return ControlFlow::Continue(());
                 };
                 match num_semantics::positional_number(text) {
                     PositionalNumber::Value(positional) => *text = positional,
-                    PositionalNumber::TooLarge => return ControlFlow::Break(text.clone()),
+                    PositionalNumber::TooLarge => {
+                        return ControlFlow::Break(EmulatorError::NumberOutOfRange(text.clone()));
+                    }
                     PositionalNumber::NotExponent => {
                         if num_semantics::literal_precision_scale(text).is_none() {
-                            return ControlFlow::Break(text.clone());
+                            return ControlFlow::Break(EmulatorError::NumberOutOfRange(
+                                text.clone(),
+                            ));
                         }
                     }
                 }
@@ -65,13 +95,45 @@ impl VisitorMut for NumVisitor {
     }
 }
 
+fn is_numeric_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)
+    )
+}
+
 /// `NUMBER` / `DECIMAL` / `NUMERIC` / `DEC` are parsed as custom types; the SQL
 /// planner only maps `Decimal`/`Numeric`/`Dec`, so translate in place.
 ///
 /// The result is a `DataType::Numeric`, which `json_rewrite` also understands
 /// (`json_rewrite::numeric_type_parts`), so the two rewrites are order
 /// independent.
-fn normalize_numeric_type(data_type: &mut DataType) {
+///
+/// Precision and scale are validated by the same rule the DDL path uses
+/// (`model::types::parse_number_type`): `1 <= p <= 38`, `0 <= s <= 37`, `s <= p`.
+/// Without that check DataFusion silently promotes `NUMBER(39..76, s)` to
+/// `Decimal256`, which this emulator reports as a *text* column, and the scale
+/// argument could wrap when converted.
+fn normalize_numeric_type(data_type: &mut DataType) -> Result<(), EmulatorError> {
+    let Some((precision, scale)) = numeric_cast_spec(data_type)? else {
+        return Ok(());
+    };
+    let crate::model::types::SnowflakeType::Number { precision, scale } =
+        crate::model::types::parse_number_type(precision, scale)?
+    else {
+        return Ok(());
+    };
+    *data_type = DataType::Numeric(ExactNumberInfo::PrecisionAndScale(
+        u64::from(precision),
+        i64::from(scale),
+    ));
+    Ok(())
+}
+
+/// `(precision, scale)` of a numeric cast target, applying Snowflake's defaults
+/// (none means 38, scale defaults to 0). `None` means "not a numeric type", or a
+/// spelling whose arguments cannot be read, which the planner reports itself.
+fn numeric_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, EmulatorError> {
     match data_type {
         DataType::Custom(name, arguments) => {
             let canonical = name.to_string().to_uppercase();
@@ -79,49 +141,53 @@ fn normalize_numeric_type(data_type: &mut DataType) {
                 canonical.as_str(),
                 "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC"
             ) {
-                return;
+                return Ok(None);
             }
             if arguments.len() > 2 {
-                return;
+                return Ok(None);
             }
             let numbers = arguments
                 .iter()
-                .map(|argument| argument.parse::<u64>())
-                .collect::<Result<Vec<_>, _>>();
-            let Ok(numbers) = numbers else {
-                return;
+                .map(|argument| argument.parse::<i64>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| {
+                    EmulatorError::Unsupported(format!(
+                        "{canonical} precision and scale must be integers"
+                    ))
+                })?;
+            let spec = match numbers.as_slice() {
+                [] => (u64::from(crate::model::types::MAX_PRECISION), 0),
+                [precision] => (u64::try_from(*precision).map_err(|_| invalid_argument())?, 0),
+                [precision, scale] => (
+                    u64::try_from(*precision).map_err(|_| invalid_argument())?,
+                    *scale,
+                ),
+                _ => return Ok(None),
             };
-            let info = match numbers.as_slice() {
-                [] => ExactNumberInfo::None,
-                [precision] => ExactNumberInfo::Precision(*precision),
-                [precision, scale] => ExactNumberInfo::PrecisionAndScale(*precision, *scale as i64),
-                _ => return,
-            };
-            *data_type = DataType::Numeric(default_scale_zero(info));
+            Ok(Some(spec))
         }
         // `DECIMAL`/`NUMERIC`/`DEC` already parse into these variants, so they
         // bypassed the `Custom` path above and kept DataFusion's default
         // `(38, 10)` for a bare `DECIMAL`. Snowflake treats all four spellings
         // as NUMBER, whose default scale is 0.
-        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
-            *info = default_scale_zero(*info);
-            *data_type = DataType::Numeric(*info);
-        }
-        _ => {}
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => match info {
+            ExactNumberInfo::None => Ok(Some((
+                u64::from(crate::model::types::MAX_PRECISION),
+                0,
+            ))),
+            ExactNumberInfo::Precision(precision) => Ok(Some((*precision, 0))),
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                Ok(Some((*precision, *scale)))
+            }
+        },
+        _ => Ok(None),
     }
 }
 
-/// Snowflake's `NUMBER` defaults: no precision argument means 38, no scale
-/// argument means 0. DataFusion's own default scale is 10.
-fn default_scale_zero(info: ExactNumberInfo) -> ExactNumberInfo {
-    let max_precision = crate::model::types::MAX_PRECISION as u64;
-    match info {
-        ExactNumberInfo::None => ExactNumberInfo::PrecisionAndScale(max_precision, 0),
-        ExactNumberInfo::Precision(precision) => {
-            ExactNumberInfo::PrecisionAndScale(precision, 0)
-        }
-        other => other,
-    }
+fn invalid_argument() -> EmulatorError {
+    EmulatorError::Unsupported(
+        "NUMBER precision and scale must be non-negative integers".to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -227,6 +293,50 @@ mod tests {
     #[test]
     fn ordinary_literals_are_untouched() {
         assert_eq!(rewrite("SELECT 1, 1.5, 0.001"), "SELECT 1, 1.5, 0.001");
+    }
+
+    #[test]
+    fn invalid_number_specs_are_rejected_like_ddl() {
+        // Snowflake's NUMBER caps: 1 <= precision <= 38, 0 <= scale <= 37,
+        // scale <= precision. The DDL path already enforces them; a cast must
+        // too, because DataFusion silently promotes 39..76 to Decimal256, which
+        // this emulator renders as a text column.
+        for sql in [
+            "SELECT 1::NUMBER(39,0)",
+            "SELECT 1::NUMBER(0,0)",
+            "SELECT 1::NUMBER(3,5)",
+            "SELECT 1::NUMBER(10,38)",
+            "SELECT 1::DECIMAL(39,0)",
+        ] {
+            let error = try_rewrite(sql).expect_err("invalid spec");
+            assert_eq!(error.code(), "001001", "{sql}");
+            assert!(
+                error.to_string().contains("NUMBER"),
+                "{sql} -> {error}"
+            );
+        }
+        // A scale argument that does not even fit `i64` is left to the planner,
+        // which rejects the custom type instead of wrapping the value.
+        assert!(try_rewrite("SELECT 1::NUMBER(10,18446744073709551615)").is_err());
+    }
+
+    #[test]
+    fn string_literals_in_numeric_casts_are_normalised() {
+        // Arrow's string-to-decimal cast rejects exponent notation, so the
+        // literal is written positionally before the cast runs. Expected and
+        // actual both round-trip through Arrow's narrowest decimal (38,10) for
+        // the intermediate, so assert the literal, not the cast target.
+        assert!(rewrite("SELECT '1e3'::NUMBER(10,2)").contains("'1000'"));
+        assert!(rewrite("SELECT '1.5e3'::DECIMAL(10,2)").contains("'1500'"));
+        assert!(rewrite("SELECT '1.35e-10'::NUMBER(30,12)").contains("'0.000000000135'"));
+        // Non-numeric text and plain decimals are untouched.
+        assert_eq!(rewrite("SELECT 'abc'::NUMBER(10,2)"), "SELECT 'abc'::NUMERIC(10,2)");
+        assert_eq!(rewrite("SELECT '1000'::NUMBER(10,2)"), "SELECT '1000'::NUMERIC(10,2)");
+        // A non-numeric cast target keeps its literal.
+        assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
+        // Out-of-range values still fail.
+        let error = try_rewrite("SELECT '1e40'::NUMBER(38,0)").expect_err("out of range");
+        assert_eq!(error.code(), "100046");
     }
 
     #[test]

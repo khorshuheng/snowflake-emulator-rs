@@ -465,7 +465,7 @@ fn validate_binary_length(length: Option<u64>) -> Result<Option<u64>, EmulatorEr
     Ok(length)
 }
 
-fn parse_number_type(precision: u64, scale: i64) -> Result<SnowflakeType, EmulatorError> {
+pub(crate) fn parse_number_type(precision: u64, scale: i64) -> Result<SnowflakeType, EmulatorError> {
     if !(1..=MAX_PRECISION as u64).contains(&precision) {
         return Err(EmulatorError::Unsupported(format!(
             "NUMBER precision must be between 1 and {MAX_PRECISION}, got {precision}"
