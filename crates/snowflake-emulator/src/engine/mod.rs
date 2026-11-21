@@ -1537,6 +1537,10 @@ impl Engine {
                 if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
+                // `OBJECT_AGG` is the semi-structured aggregate.
+                if let Some(snowflake_type) = json_udf::function_type(function.func.name()) {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
                 let is_sum = function.func.name().eq_ignore_ascii_case("sum");
                 let is_avg = function.func.name().eq_ignore_ascii_case("avg");
                 if !is_sum && !is_avg {
@@ -1600,6 +1604,7 @@ impl Engine {
                     && let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(udaf) =
                         &function.fun
                     && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
+                        .or_else(|| json_udf::function_type(udaf.name()))
                 {
                     return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
                 }

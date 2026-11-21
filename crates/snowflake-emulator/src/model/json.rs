@@ -53,6 +53,13 @@ pub fn try_parse(text: &str) -> Option<Value> {
     parse(text).ok()
 }
 
+/// Parse JSON text allowing duplicate object keys, keeping the last value of
+/// each duplicated key. This is `PARSE_JSON(…, 'd')`; the default (`'s'`) is
+/// [`parse`] [docs: `functions/parse_json#arguments`].
+pub fn parse_last_wins(text: &str) -> Result<Value, EmulatorError> {
+    serde_json::from_str(text).map_err(|error| json_error(&error.to_string()))
+}
+
 /// Canonical text form: compact, sorted keys.
 pub fn canonical(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
@@ -151,7 +158,10 @@ pub fn parse_path(text: &str) -> Result<Vec<PathSegment>, EmulatorError> {
     let mut expect_key = true;
     while index < characters.len() {
         match characters[index] {
-            '.' if !expect_key => {
+            // `GET_PATH` accepts `:` wherever `.` is allowed: the docs' own path
+            // grammar example is `vehicle[0]:make` [docs:
+            // `functions/get_path#usage-notes`].
+            '.' | ':' if !expect_key => {
                 expect_key = true;
                 index += 1;
             }
@@ -205,6 +215,7 @@ pub fn parse_path(text: &str) -> Result<Vec<PathSegment>, EmulatorError> {
                 let mut key = String::new();
                 while index < characters.len()
                     && characters[index] != '.'
+                    && characters[index] != ':'
                     && characters[index] != '['
                 {
                     key.push(characters[index]);
@@ -345,6 +356,14 @@ mod tests {
     }
 
     #[test]
+    fn last_wins_allows_duplicate_keys() {
+        // `PARSE_JSON(…, 'd')` keeps the last value of a duplicated key
+        // [docs: `functions/parse_json#arguments`].
+        let value = parse_last_wins("{\"a\":1,\"a\":2}").expect("valid json");
+        assert_eq!(canonical(&value), "{\"a\":2}");
+    }
+
+    #[test]
     fn empty_document_is_sql_null() {
         assert_eq!(canonical_document("   ").expect("ok"), None);
         assert_eq!(
@@ -369,6 +388,27 @@ mod tests {
         let value = parse("{\"company name\":{\"a.b\":7}}").expect("valid json");
         let path = parse_path("['company name']['a.b']").expect("path");
         assert_eq!(resolve(&value, &path), Some(&Value::from(7)));
+    }
+
+    #[test]
+    fn paths_accept_colon_separators() {
+        // The docs' `GET_PATH` grammar example is `vehicle[0]:make`
+        // [docs: `functions/get_path#usage-notes`].
+        let value = parse("{\"a\":[{\"b\":1}],\"c\":{\"d\":2}}").expect("valid json");
+        assert_eq!(
+            resolve(&value, &parse_path("a[0]:b").expect("path")),
+            Some(&Value::from(1))
+        );
+        assert_eq!(
+            resolve(&value, &parse_path("c:d").expect("path")),
+            Some(&Value::from(2))
+        );
+        // A quoted key keeps a literal colon.
+        let value = parse("{\"a:b\":3}").expect("valid json");
+        assert_eq!(
+            resolve(&value, &parse_path("['a:b']").expect("path")),
+            Some(&Value::from(3))
+        );
     }
 
     #[test]

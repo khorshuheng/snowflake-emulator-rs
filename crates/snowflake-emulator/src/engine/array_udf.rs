@@ -992,6 +992,9 @@ pub fn element_args(name: &str) -> Option<ElementArgs> {
         "array_insert" => ElementArgs::Positions(&[2]),
         // ARRAY_REPEAT(<element>, <count>)
         "array_repeat" => ElementArgs::Positions(&[0]),
+        // OBJECT_AGG(<key>, <value>): both halves of the pair are values, like
+        // OBJECT_CONSTRUCT's.
+        "object_agg" => ElementArgs::All,
         // OBJECT_CONSTRUCT(<key>, <value>, …) and its _KEEP_NULL variant: both
         // halves of the pair are values. A key has to be wrapped as well,
         // otherwise a VARCHAR key that spells JSON (`'null'`) is read as that
@@ -999,6 +1002,12 @@ pub fn element_args(name: &str) -> Option<ElementArgs> {
         "object_construct" | "object_construct_keep_null" => ElementArgs::All,
         // OBJECT_INSERT(<object>, <key>, <value>[, <updateFlag>])
         "object_insert" => ElementArgs::Positions(&[1, 2]),
+        // The `AS_*` casts and `CHECK_JSON` take a *value*: wrapping a SQL
+        // argument keeps a VARCHAR that spells JSON a string, so
+        // `AS_OBJECT('{"a":1}')` is NULL and `CHECK_JSON('{"a":}')` reports
+        // the error inside the string.
+        "as_object" | "as_array" | "as_varchar" | "as_boolean" | "as_integer" | "as_double"
+        | "as_real" | "check_json" => ElementArgs::All,
         _ => return None,
     })
 }

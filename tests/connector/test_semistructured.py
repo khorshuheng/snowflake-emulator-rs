@@ -483,3 +483,195 @@ def test_show_columns_missing_table_and_boolean_null(connection):
     cursor.execute("SHOW COLUMNS IN TABLE show_bool")
     assert cursor.description[4].name == "NULL?"
     assert cursor.fetchall()[0][4] is True
+
+
+def test_object_constructors_accept_no_arguments(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT ARRAY_CONSTRUCT(), OBJECT_CONSTRUCT(), OBJECT_CONSTRUCT_KEEP_NULL()")
+    assert cursor.fetchall() == [("[]", "{}", "{}")]
+    assert [column.type_code for column in cursor.description] == [ARRAY, OBJECT, OBJECT]
+
+
+def test_parse_json_duplicate_key_parameter(connection):
+    """[docs: functions/parse_json#arguments]"""
+    cursor = connection.cursor()
+    cursor.execute("SELECT PARSE_JSON('{\"a\":1,\"a\":2}', 'd'), TRY_PARSE_JSON('{\"a\":1,\"a\":2}', 'd')")
+    assert cursor.fetchall() == [('{"a":2}', '{"a":2}')]
+    cursor.execute("SELECT TRY_PARSE_JSON('{\"a\":1,\"a\":2}')")
+    assert cursor.fetchall() == [(None,)]
+
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute("SELECT PARSE_JSON('{\"a\":1,\"a\":2}', 's')")
+    assert "duplicate object attribute" in str(error.value)
+
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute("SELECT PARSE_JSON('{}', 'x')")
+    assert "PARSE_JSON parameter" in str(error.value)
+
+
+def test_get_path_accepts_colon_separators(connection):
+    """[docs: functions/get_path#usage-notes]"""
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT GET_PATH(PARSE_JSON('{\"vehicle\": [{\"make\": \"x\"}]}'), 'vehicle[0]:make'), "
+        "GET_PATH(PARSE_JSON('{\"v\": {\"w\": [{\"m\": 7}]}}'), 'v:w[0]:m')"
+    )
+    assert cursor.fetchall() == [('"x"', "7")]
+
+
+def test_quoted_keys_keep_a_literal_colon(connection):
+    # `:` separates path steps, so a quoted key that contains one must survive
+    # as a bracket segment instead of being re-read as the nested path a -> b.
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT v:\"a:b\", v['a:b'], v:a:b "
+        "FROM (SELECT PARSE_JSON('{\"a:b\": 1, \"a\": {\"b\": 2}}') AS v)"
+    )
+    assert cursor.fetchall() == [("1", "1", "2")]
+
+
+def test_get_ignore_case_matches_field_names(connection):
+    """[docs: functions/get_ignore_case]"""
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT GET_IGNORE_CASE(PARSE_JSON('{\"Key\": 1}'), 'key'), "
+        "GET_IGNORE_CASE(PARSE_JSON('{\"Key\": 1}'), 'KEY'), "
+        "GET_IGNORE_CASE(PARSE_JSON('{\"Key\": 1}'), 'nope'), "
+        "GET_IGNORE_CASE(PARSE_JSON('[1]'), '0')"
+    )
+    assert cursor.fetchall() == [("1", "1", None, None)]
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute("SELECT GET_IGNORE_CASE(PARSE_JSON('{\"a\": 1}'), '')")
+    assert "field_name" in str(error.value)
+
+
+def test_object_delete_and_pick(connection):
+    """[docs: functions/object_delete, functions/object_pick]"""
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT OBJECT_DELETE(OBJECT_CONSTRUCT('a', 1, 'b', 2, 'c', 3), 'a', 'b'), "
+        "OBJECT_PICK(OBJECT_CONSTRUCT('a', 1, 'b', 2, 'c', 3), 'a', 'c'), "
+        "OBJECT_PICK(OBJECT_CONSTRUCT('a', 1, 'b', 2), ARRAY_CONSTRUCT('b'))"
+    )
+    assert cursor.fetchall() == [('{"c":3}', '{"a":1,"c":3}', '{"b":2}')]
+    # Unknown keys are ignored.
+    cursor.execute("SELECT OBJECT_PICK(OBJECT_CONSTRUCT('a', 1), 'zzz')")
+    assert cursor.fetchall() == [("{}",)]
+    # Only OBJECT_PICK documents the ARRAY-of-keys form.
+    cursor.execute("SELECT OBJECT_DELETE(OBJECT_CONSTRUCT('a', 1, 'b', 2), ARRAY_CONSTRUCT('a'))")
+    assert cursor.fetchall() == [('{"a":1,"b":2}',)]
+
+
+def test_object_agg_collects_pairs_per_group(connection):
+    """[docs: functions/object_agg#usage-notes]"""
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE object_agg_example (g INT, k VARCHAR, v VARIANT)")
+    cursor.execute("INSERT INTO object_agg_example SELECT 0, 'name', 'Joe'::VARIANT")
+    cursor.execute("INSERT INTO object_agg_example SELECT 0, 'age', 21::VARIANT")
+    cursor.execute("INSERT INTO object_agg_example SELECT 1, 'name', 'Sue'::VARIANT")
+    cursor.execute("INSERT INTO object_agg_example SELECT 1, NULL, 1::VARIANT")
+    cursor.execute("INSERT INTO object_agg_example SELECT 1, 'zip', NULL")
+
+    cursor.execute("SELECT OBJECT_AGG(k, v) FROM object_agg_example GROUP BY g ORDER BY g")
+    rows = cursor.fetchall()
+    assert rows == [('{"age":21,"name":"Joe"}',), ('{"name":"Sue"}',)]
+    assert cursor.description[0].type_code == OBJECT
+
+    # A duplicate key inside one group is an error.
+    cursor.execute("INSERT INTO object_agg_example SELECT 1, 'name', 'Ann'::VARIANT")
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute("SELECT OBJECT_AGG(k, v) FROM object_agg_example WHERE g = 1")
+    assert "Duplicate field key" in str(error.value)
+
+
+def test_object_agg_over_an_empty_group_is_an_empty_object(connection):
+    # The docs state neither the empty nor the all-NULL case; `{}` is the choice
+    # ARRAY_AGG makes here for `[]`, recorded in docs/semi-structured-types.md.
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE object_agg_empty (k VARCHAR, v VARIANT)")
+    cursor.execute("SELECT OBJECT_AGG(k, v) FROM object_agg_empty")
+    rows = cursor.fetchall()
+    assert rows == [("{}",)]
+    assert cursor.description[0].type_code == OBJECT
+
+
+def test_as_functions_require_the_matching_variant_type(connection):
+    """[docs: functions/as] — a type mismatch returns NULL, not an error."""
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT AS_BOOLEAN(PARSE_JSON('true')), AS_BOOLEAN(PARSE_JSON('1')), "
+        "AS_INTEGER(PARSE_JSON('15')), AS_INTEGER(PARSE_JSON('1.5')), "
+        "AS_DOUBLE(PARSE_JSON('3.21e0')), AS_DOUBLE(PARSE_JSON('15')), "
+        "AS_REAL(PARSE_JSON('3.21e0'))"
+    )
+    assert cursor.fetchall() == [(True, None, 15, None, 3.21, None, 3.21)]
+
+    # A VARCHAR argument is a string, not a document.
+    cursor.execute("SELECT AS_VARCHAR('x'), AS_OBJECT('{\"a\": 1}'), AS_ARRAY('[1]')")
+    assert cursor.fetchall() == [("x", None, None)]
+    # A JSON null is not a VARCHAR value.
+    cursor.execute("SELECT AS_VARCHAR(PARSE_JSON('null')), AS_VARCHAR(PARSE_JSON('\"y\"'))")
+    assert cursor.fetchall() == [(None, "y")]
+
+
+def test_as_integer_keeps_the_full_number_range(connection):
+    # INTEGER is NUMBER(38,0), so a 30-digit JSON integer survives the cast.
+    cursor = connection.cursor()
+    cursor.execute("SELECT AS_INTEGER(PARSE_JSON('123456789012345678901234567890'))")
+    assert cursor.fetchall() == [(123456789012345678901234567890,)]
+
+    # Beyond 38 digits Snowflake raises rather than returning NULL.
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute(
+            "SELECT AS_INTEGER(PARSE_JSON('1234567890123456789012345678901234567890'))"
+        )
+    assert "does not fit NUMBER(38, 0)" in str(error.value)
+
+
+def test_check_json_reports_only_invalid_documents(connection):
+    """[docs: functions/check_json]"""
+    cursor = connection.cursor()
+    cursor.execute("SELECT CHECK_JSON('{\"a\": 1}'), CHECK_JSON(1), CHECK_JSON(NULL), CHECK_JSON('')")
+    assert cursor.fetchall() == [(None, None, None, None)]
+
+    cursor.execute("SELECT CHECK_JSON('[1')")
+    (message,) = cursor.fetchone()
+    assert message is not None and message != ""
+
+    # A VARIANT that holds a string is checked by content: the docs' own example
+    # reports the error inside the string.
+    cursor.execute("SELECT CHECK_JSON('{\"a\":}'::VARIANT), CHECK_JSON('{\"a\":1}'::VARIANT)")
+    (broken, valid) = cursor.fetchone()
+    assert broken is not None and valid is None
+
+
+def test_extraction_and_construction_functions_report_documented_types(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT GET(PARSE_JSON('{\"a\":1}'), 'a'), "
+        "GET_PATH(PARSE_JSON('{\"a\":1}'), 'a'), "
+        "GET_IGNORE_CASE(PARSE_JSON('{\"A\":1}'), 'a'), "
+        "TO_ARRAY(1), TO_OBJECT(PARSE_JSON('{\"a\":1}'))"
+    )
+    assert [column.type_code for column in cursor.description] == [
+        VARIANT,
+        VARIANT,
+        VARIANT,
+        ARRAY,
+        OBJECT,
+    ]
+
+
+def test_is_predicates_widen_towards_the_general_type(connection):
+    """[docs: functions/is, example table]"""
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT IS_INTEGER(PARSE_JSON('-17')), IS_DECIMAL(PARSE_JSON('-17')), "
+        "IS_DOUBLE(PARSE_JSON('-17')), IS_DECIMAL(PARSE_JSON('123.12')), "
+        "IS_DOUBLE(PARSE_JSON('123.12')), IS_DECIMAL(PARSE_JSON('1.912e2')), "
+        "IS_REAL(PARSE_JSON('123.12'))"
+    )
+    assert cursor.fetchall() == [(True, True, True, True, True, False, True)]
+
+    cursor.execute("SELECT IS_DOUBLE(NULL), IS_ARRAY(NULL), IS_NULL_VALUE(NULL)")
+    assert cursor.fetchall() == [(None, None, None)]

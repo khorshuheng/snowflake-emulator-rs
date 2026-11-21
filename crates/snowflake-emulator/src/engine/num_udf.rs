@@ -1842,14 +1842,17 @@ impl ScalarUDFImpl for NumVariantTypeUdf {
                 continue;
             };
             output.push(Some(match classify_variant_number(text) {
-                // `IS_DECIMAL` covers fixed-point numbers *and* integers.
-                Some(VariantNumber::Integer) => {
-                    matches!(
-                        self.function,
-                        NumVariantType::Integer | NumVariantType::Decimal
-                    )
-                }
-                Some(VariantNumber::Decimal) => matches!(self.function, NumVariantType::Decimal),
+                // The predicates widen towards the more general numeric type: an
+                // INTEGER is also a DECIMAL and a DOUBLE, and a DECIMAL is also
+                // a DOUBLE [docs: `functions/is`, example table].
+                Some(VariantNumber::Integer) => matches!(
+                    self.function,
+                    NumVariantType::Integer | NumVariantType::Decimal | NumVariantType::Double
+                ),
+                Some(VariantNumber::Decimal) => matches!(
+                    self.function,
+                    NumVariantType::Decimal | NumVariantType::Double
+                ),
                 Some(VariantNumber::Double) => matches!(self.function, NumVariantType::Double),
                 None => false,
             }));

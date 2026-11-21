@@ -17,7 +17,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use serde_json::{Map, Value};
 
@@ -25,6 +26,16 @@ use crate::model::json;
 
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
+
+/// `OBJECT_CONSTRUCT()` and `OBJECT_CONSTRUCT_KEEP_NULL()` are legal calls that
+/// produce `{}`, which `Signature::variadic_any` rejects (it requires at least
+/// one argument). The array layer spells this the same way.
+static CONSTRUCTOR: LazyLock<Signature> = LazyLock::new(|| {
+    Signature::one_of(
+        vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+        Volatility::Immutable,
+    )
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JsonFunction {
@@ -41,9 +52,15 @@ pub enum JsonFunction {
     IsNullValue,
     StripNullValue,
     ObjectInsert,
+    ObjectDelete,
+    ObjectPick,
     AsObject,
     AsArray,
     AsVarchar,
+    AsBoolean,
+    AsInteger,
+    AsDouble,
+    AsReal,
     IsVarchar,
     IsNumber,
     IsInteger,
@@ -54,6 +71,8 @@ pub enum JsonFunction {
     ToObject,
     Get,
     GetPath,
+    GetIgnoreCase,
+    CheckJson,
     JsonEq,
     JsonGet,
     JsonText,
@@ -92,9 +111,15 @@ impl JsonFunction {
             Self::IsNullValue => "is_null_value",
             Self::StripNullValue => "strip_null_value",
             Self::ObjectInsert => "object_insert",
+            Self::ObjectDelete => "object_delete",
+            Self::ObjectPick => "object_pick",
             Self::AsObject => "as_object",
             Self::AsArray => "as_array",
             Self::AsVarchar => "as_varchar",
+            Self::AsBoolean => "as_boolean",
+            Self::AsInteger => "as_integer",
+            Self::AsDouble => "as_double",
+            Self::AsReal => "as_real",
             Self::IsVarchar => "is_varchar",
             Self::IsNumber => "is_number",
             Self::IsInteger => "is_integer",
@@ -105,6 +130,8 @@ impl JsonFunction {
             Self::ToObject => "to_object",
             Self::Get => "get",
             Self::GetPath => "get_path",
+            Self::GetIgnoreCase => "get_ignore_case",
+            Self::CheckJson => "check_json",
             Self::JsonEq => "sf_json_eq",
             Self::JsonGet => "sf_json_get",
             Self::JsonText => "sf_json_text",
@@ -131,17 +158,27 @@ impl JsonFunction {
 
 /// The Snowflake shape a value produced by these functions has, used for
 /// result-column type provenance.
+/// The Snowflake shape a value produced by these functions has, used for
+/// result-column type provenance.
+///
+/// Return types follow each function's `## Returns` section: `GET`,
+/// `GET_PATH` and `GET_IGNORE_CASE` return `VARIANT`; `TO_ARRAY` returns
+/// `ARRAY`; `TO_OBJECT` returns `OBJECT`.
 pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
     use crate::model::types::SnowflakeType;
     Some(match name.to_ascii_lowercase().as_str() {
         "parse_json" | "try_parse_json" | "to_variant" | "sf_json_get" | "sf_json_canon"
-        | "strip_null_value" | "to_array" | "to_object" => SnowflakeType::Variant,
+        | "strip_null_value" | "get" | "get_path" | "get_ignore_case" => SnowflakeType::Variant,
         "object_construct"
         | "object_construct_keep_null"
         | "object_insert"
+        | "object_delete"
+        | "object_pick"
+        | "object_agg"
+        | "to_object"
         | "as_object"
         | "sf_json_object" => SnowflakeType::Object,
-        "object_keys" | "as_array" | "sf_json_array" => SnowflakeType::Array,
+        "object_keys" | "to_array" | "as_array" | "sf_json_array" => SnowflakeType::Array,
         "sf_flat_value" | "sf_flat_this" => SnowflakeType::Variant,
         "sf_flat_seq" | "sf_flat_index" => SnowflakeType::Integer,
         "sf_flat_key" | "sf_flat_path" => SnowflakeType::Text { length: None },
@@ -196,7 +233,10 @@ impl ScalarUDFImpl for JsonUdf {
     }
 
     fn signature(&self) -> &Signature {
-        &VARIADIC
+        match self.function {
+            JsonFunction::ObjectConstruct | JsonFunction::ObjectConstructKeepNull => &CONSTRUCTOR,
+            _ => &VARIADIC,
+        }
     }
 
     fn return_field_from_args(
@@ -261,13 +301,24 @@ impl ScalarUDFImpl for JsonUdf {
                     true,
                 )))
             }
+            JsonFunction::AsBoolean => DataType::Boolean,
+            // Snowflake's INTEGER is `NUMBER(38,0)`, and a JSON integer can hold
+            // all 38 digits; `Int64` would silently drop the top half.
+            JsonFunction::AsInteger => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            JsonFunction::AsDouble | JsonFunction::AsReal => DataType::Float64,
             _ => DataType::Utf8,
         })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let length = args.number_rows;
+        // A constructor called with no arguments has no argument rows to inherit
+        // a length from; it still returns one row.
+        let length = if arrays.is_empty() {
+            1
+        } else {
+            args.number_rows
+        };
         match self.function {
             JsonFunction::IsObject
             | JsonFunction::IsArray
@@ -327,8 +378,14 @@ impl ScalarUDFImpl for JsonUdf {
             JsonFunction::ParseJson | JsonFunction::JsonCanonical => {
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
+                    // The internal canonicaliser never takes a parameter.
+                    let allow_duplicates = if self.function == JsonFunction::ParseJson {
+                        parse_parameter(arrays.get(1), index)?
+                    } else {
+                        false
+                    };
                     output.push(
-                        strict_document(&arrays[0], index)?
+                        strict_document_mode(&arrays[0], index, allow_duplicates)?
                             .map(|value| emit(&value))
                             .transpose()?,
                     );
@@ -338,8 +395,9 @@ impl ScalarUDFImpl for JsonUdf {
             JsonFunction::TryParseJson => {
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
+                    let allow_duplicates = parse_parameter(arrays.get(1), index)?;
                     output.push(
-                        strict_document(&arrays[0], index)
+                        strict_document_mode(&arrays[0], index, allow_duplicates)
                             .ok()
                             .flatten()
                             .map(|value| emit(&value))
@@ -430,8 +488,12 @@ impl ScalarUDFImpl for JsonUdf {
                 }
                 Ok(text_array(output))
             }
+            // `AS_<type>` returns NULL rather than an error when the VARIANT does
+            // not hold that type, and the argument is read the way a wrapped SQL
+            // value is: a VARCHAR stays a string, so `AS_OBJECT('{"a":1}')` is
+            // NULL and `AS_VARCHAR('x')` is `x` [docs: `functions/as`].
             JsonFunction::AsObject | JsonFunction::AsArray => {
-                let parsed = parse_arguments(&arrays[0], length);
+                let parsed = canonical_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for value in parsed {
                     output.push(
@@ -448,12 +510,48 @@ impl ScalarUDFImpl for JsonUdf {
                 Ok(text_array(output))
             }
             JsonFunction::AsVarchar => {
-                let parsed = parse_arguments(&arrays[0], length);
+                let parsed = canonical_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for value in parsed {
-                    output.push(value.map(|value| json::text_value(&value)));
+                    // Strict: only a VARCHAR value converts; a JSON null, number
+                    // or container is a type mismatch and yields NULL
+                    // [docs: `functions/as_char-varchar`].
+                    output.push(match value {
+                        Some(Value::String(text)) => Some(text),
+                        _ => None,
+                    });
                 }
                 Ok(text_array(output))
+            }
+            JsonFunction::AsBoolean
+            | JsonFunction::AsInteger
+            | JsonFunction::AsDouble
+            | JsonFunction::AsReal => {
+                let parsed = canonical_arguments(&arrays[0], length);
+                let mut booleans: Vec<Option<bool>> = Vec::with_capacity(length);
+                let mut numbers: Vec<Option<i128>> = Vec::with_capacity(length);
+                let mut floats: Vec<Option<f64>> = Vec::with_capacity(length);
+                for value in parsed {
+                    match self.function {
+                        JsonFunction::AsBoolean => {
+                            booleans.push(value.as_ref().and_then(Value::as_bool));
+                        }
+                        JsonFunction::AsInteger => {
+                            numbers.push(integer_variant(value.as_ref())?);
+                        }
+                        _ => floats.push(value.as_ref().and_then(double_variant)),
+                    }
+                }
+                let array: ArrayRef = match self.function {
+                    JsonFunction::AsBoolean => Arc::new(BooleanArray::from(booleans)),
+                    JsonFunction::AsInteger => Arc::new(
+                        datafusion::arrow::array::Decimal128Array::from(numbers)
+                            .with_precision_and_scale(crate::model::types::MAX_PRECISION, 0)
+                            .map_err(|error| DataFusionError::Execution(error.to_string()))?,
+                    ),
+                    _ => Arc::new(datafusion::arrow::array::Float64Array::from(floats)),
+                };
+                Ok(ColumnarValue::Array(array))
             }
             JsonFunction::ToArray => {
                 let parsed = parse_arguments(&arrays[0], length);
@@ -501,7 +599,10 @@ impl ScalarUDFImpl for JsonUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
             }
-            JsonFunction::Get | JsonFunction::GetPath | JsonFunction::JsonGet => {
+            JsonFunction::Get
+            | JsonFunction::GetPath
+            | JsonFunction::JsonGet
+            | JsonFunction::GetIgnoreCase => {
                 let parsed = parse_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for (row, document) in parsed.iter().enumerate() {
@@ -515,6 +616,16 @@ impl ScalarUDFImpl for JsonUdf {
                             // A negative or non-integer index is out of bounds.
                             Ok(None) | Err(()) => None,
                         },
+                        JsonFunction::GetIgnoreCase => match text_argument(&arrays[1], row) {
+                            Some(key) if key.is_empty() => {
+                                return Err(DataFusionError::Execution(
+                                    "get_ignore_case: field_name must not be an empty string"
+                                        .to_string(),
+                                ));
+                            }
+                            Some(key) => get_ignore_case(document, &key),
+                            None => None,
+                        },
                         _ => match text_argument(&arrays[1], row) {
                             Some(path) => match json::parse_path(&path) {
                                 Ok(segments) => json::resolve(document, &segments),
@@ -525,6 +636,13 @@ impl ScalarUDFImpl for JsonUdf {
                     };
                     // A JSON null is a value: only a missing element is SQL NULL.
                     output.push(found.map(json::canonical));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::CheckJson => {
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(check_json(&arrays[0], index));
                 }
                 Ok(text_array(output))
             }
@@ -565,6 +683,34 @@ impl ScalarUDFImpl for JsonUdf {
                         map.insert(key, value);
                     }
                     output.push(Some(emit(&Value::Object(map))?));
+                }
+                Ok(text_array(output))
+            }
+            JsonFunction::ObjectDelete | JsonFunction::ObjectPick => {
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(Value::Object(map)) = parse_argument(&arrays[0], row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let keys = pick_keys(self.function, &arrays[1..], row);
+                    if self.function == JsonFunction::ObjectDelete {
+                        let mut result = map;
+                        for key in keys {
+                            result.remove(&key);
+                        }
+                        output.push(Some(emit(&Value::Object(result))?));
+                    } else {
+                        // Keys that are not in the source object are ignored
+                        // [docs: `functions/object_pick`].
+                        let mut result = Map::new();
+                        for key in keys {
+                            if let Some(value) = map.get(&key) {
+                                result.insert(key, value.clone());
+                            }
+                        }
+                        output.push(Some(emit(&Value::Object(result))?));
+                    }
                 }
                 Ok(text_array(output))
             }
@@ -848,9 +994,116 @@ fn parse_arguments(array: &ArrayRef, length: usize) -> Vec<Option<Value>> {
     output
 }
 
+/// [`canonical_argument`] for every row, used by the `AS_*` family.
+fn canonical_arguments(array: &ArrayRef, length: usize) -> Vec<Option<Value>> {
+    let mut output = Vec::with_capacity(length);
+    for row in 0..length {
+        output.push(canonical_argument(array, row));
+    }
+    output
+}
+
+/// The text of a VARIANT that holds an INTEGER, as a `NUMBER(38,0)`.
+fn integer_variant(value: Option<&Value>) -> Result<Option<i128>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if json::number_kind(value) != Some(json::NumberKind::Integer) {
+        return Ok(None);
+    }
+    let text = value.to_string();
+    // The value *is* an INTEGER but does not fit `NUMBER(38,0)`: Snowflake raises
+    // here rather than returning NULL.
+    parse_decimal(&text, 0, crate::model::types::MAX_PRECISION)
+        .map(Some)
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "AS_INTEGER: {text} does not fit NUMBER({}, 0)",
+                crate::model::types::MAX_PRECISION
+            ))
+        })
+}
+
+/// The value of a VARIANT that holds a DOUBLE.
+fn double_variant(value: &Value) -> Option<f64> {
+    (json::number_kind(value) == Some(json::NumberKind::Double))
+        .then(|| value.as_f64())
+        .flatten()
+}
+
+/// `CHECK_JSON`: NULL when the document is valid JSON (or the input is SQL NULL),
+/// otherwise the parser's message.
+///
+/// A VARIANT that holds a *string* is checked by content, which is what the docs'
+/// example table shows: the variant `"{\"ValidKey1\": …}"` reports the error of
+/// the text inside it [docs: `functions/check_json`]. Every other JSON value is
+/// valid by construction.
+fn check_json(array: &ArrayRef, row: usize) -> Option<String> {
+    match canonical_argument(array, row)? {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                // An empty document is PARSE_JSON's NULL case, not an error.
+                return None;
+            }
+            json::parse(&text).err().map(|error| {
+                error
+                    .to_string()
+                    .trim_start_matches("Error parsing JSON: ")
+                    .to_string()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Case-insensitive object field lookup for `GET_IGNORE_CASE`.
+fn get_ignore_case<'a>(document: &'a Value, key: &str) -> Option<&'a Value> {
+    let Value::Object(map) = document else {
+        return None;
+    };
+    map.get(key).or_else(|| {
+        map.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    })
+}
+
+/// Keys of `OBJECT_DELETE`/`OBJECT_PICK`.
+///
+/// Both take the keys as separate arguments; `OBJECT_PICK` also accepts one
+/// `ARRAY` of keys, which `OBJECT_DELETE` does not document.
+fn pick_keys(function: JsonFunction, arrays: &[ArrayRef], row: usize) -> Vec<String> {
+    if function == JsonFunction::ObjectPick
+        && arrays.len() == 1
+        && let Some(Value::Array(items)) = parse_argument(&arrays[0], row)
+    {
+        return items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::String(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+    }
+    arrays
+        .iter()
+        .filter_map(|array| text_argument(array, row))
+        .collect()
+}
+
 /// Strict JSON document interpretation, used by `PARSE_JSON`: text must be
 /// valid JSON; empty/whitespace-only and SQL NULL become SQL NULL.
 pub(crate) fn strict_document(array: &ArrayRef, row: usize) -> Result<Option<Value>> {
+    strict_document_mode(array, row, false)
+}
+
+/// `PARSE_JSON`'s `'s'` (strict, the default) and `'d'` (allow duplicate keys,
+/// last value wins) modes [docs: `functions/parse_json#arguments`].
+fn strict_document_mode(
+    array: &ArrayRef,
+    row: usize,
+    allow_duplicates: bool,
+) -> Result<Option<Value>> {
     // The untyped SQL NULL literal arrives as a `NullArray`, which carries no
     // validity bitmap, so `is_null` is false for it.
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
@@ -861,11 +1114,34 @@ pub(crate) fn strict_document(array: &ArrayRef, row: usize) -> Result<Option<Val
         if text.trim().is_empty() {
             return Ok(None);
         }
-        return json::parse(&text)
+        let parsed = if allow_duplicates {
+            json::parse_last_wins(&text)
+        } else {
+            json::parse(&text)
+        };
+        return parsed
             .map(Some)
             .map_err(|error| DataFusionError::Execution(error.to_string()));
     }
     Ok(native_value(array, row))
+}
+
+/// `PARSE_JSON`'s optional parameter: `'s'` (default) rejects duplicate object
+/// keys, `'d'` keeps the last value of a duplicated key.
+fn parse_parameter(array: Option<&ArrayRef>, row: usize) -> Result<bool> {
+    let Some(array) = array else {
+        return Ok(false);
+    };
+    match text_argument(array, row) {
+        None => Ok(false),
+        Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "s" => Ok(false),
+            "d" => Ok(true),
+            other => Err(DataFusionError::Execution(format!(
+                "invalid PARSE_JSON parameter '{other}'; expected 's' (strict) or 'd' (allow duplicates)"
+            ))),
+        },
+    }
 }
 
 /// Lenient interpretation used by `TO_JSON`: non-JSON text becomes a JSON
@@ -1384,13 +1660,21 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::IsNullValue,
         JsonFunction::StripNullValue,
         JsonFunction::ObjectInsert,
+        JsonFunction::ObjectDelete,
+        JsonFunction::ObjectPick,
         JsonFunction::AsObject,
         JsonFunction::AsArray,
         JsonFunction::AsVarchar,
+        JsonFunction::AsBoolean,
+        JsonFunction::AsInteger,
+        JsonFunction::AsDouble,
+        JsonFunction::AsReal,
         JsonFunction::ToArray,
         JsonFunction::ToObject,
         JsonFunction::Get,
         JsonFunction::GetPath,
+        JsonFunction::GetIgnoreCase,
+        JsonFunction::CheckJson,
         JsonFunction::JsonEq,
         JsonFunction::JsonGet,
         JsonFunction::JsonText,
@@ -1415,6 +1699,138 @@ pub fn udfs() -> Vec<ScalarUDF> {
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(JsonUdf { function }))
     .collect()
+}
+
+/// `OBJECT_AGG(key, value)`: one OBJECT per group. NULL keys and NULL values are
+/// ignored, and a duplicated key inside a group is an error
+/// [docs: `functions/object_agg#usage-notes`].
+///
+/// An empty group yields `{}`, the choice `ARRAY_AGG` makes here for `[]`; the
+/// docs state neither case, so this is recorded in the design notes rather than
+/// inferred.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct ObjectAggUdaf {
+    signature: Signature,
+}
+
+impl ObjectAggUdaf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl datafusion::logical_expr::AggregateUDFImpl for ObjectAggUdaf {
+    fn name(&self) -> &str {
+        "object_agg"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn accumulator(
+        &self,
+        _args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        Ok(Box::new(ObjectAggAccumulator::default()))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ObjectAggAccumulator {
+    entries: Map<String, Value>,
+}
+
+impl ObjectAggAccumulator {
+    fn insert(&mut self, key: String, value: Value) -> Result<()> {
+        if self.entries.contains_key(&key) {
+            return Err(DataFusionError::Execution(format!(
+                "Duplicate field key '{key}'"
+            )));
+        }
+        self.entries.insert(key, value);
+        Ok(())
+    }
+
+    fn document(&self) -> String {
+        json::canonical(&Value::Object(self.entries.clone()))
+    }
+
+    fn merge_document(&mut self, document: Value) -> Result<()> {
+        let Value::Object(map) = document else {
+            return Ok(());
+        };
+        for (key, value) in map {
+            self.insert(key, value)?;
+        }
+        Ok(())
+    }
+}
+
+impl datafusion::logical_expr::Accumulator for ObjectAggAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.len() < 2 {
+            return Ok(());
+        }
+        for row in 0..values[0].len() {
+            // Tuples with a NULL key or value are ignored.
+            let Some(key) = key_argument(&values[0], row) else {
+                continue;
+            };
+            let Some(value) = canonical_argument(&values[1], row) else {
+                continue;
+            };
+            self.insert(key, value)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
+        Ok(datafusion::common::ScalarValue::Utf8(Some(self.document())))
+    }
+
+    fn size(&self) -> usize {
+        // `size_of_val` alone would report a constant and hide the accumulated
+        // keys and values from DataFusion's memory accounting.
+        std::mem::size_of_val(self)
+            + self
+                .entries
+                .iter()
+                .map(|(key, value)| key.capacity() + json::canonical(value).len())
+                .sum::<usize>()
+    }
+
+    fn state(&mut self) -> Result<Vec<datafusion::common::ScalarValue>> {
+        Ok(vec![datafusion::common::ScalarValue::Utf8(Some(
+            self.document(),
+        ))])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let Some(states) = states.first() else {
+            return Ok(());
+        };
+        for row in 0..states.len() {
+            if let Some(text) = text_at(states, row)
+                && let Some(document) = json::try_parse(&text)
+            {
+                self.merge_document(document)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn udafs() -> Vec<datafusion::logical_expr::AggregateUDF> {
+    vec![datafusion::logical_expr::AggregateUDF::from(
+        ObjectAggUdaf::new(),
+    )]
 }
 
 #[cfg(test)]
@@ -1574,6 +1990,237 @@ mod tests {
             ],
         ));
         assert_eq!(keep[0].as_deref(), Some("{\"a\":null}"));
+    }
+
+    #[test]
+    fn object_constructors_accept_no_arguments() {
+        assert_eq!(
+            strings(invoke(JsonFunction::ObjectConstruct, vec![]))[0].as_deref(),
+            Some("{}")
+        );
+        assert_eq!(
+            strings(invoke(JsonFunction::ObjectConstructKeepNull, vec![]))[0].as_deref(),
+            Some("{}")
+        );
+    }
+
+    #[test]
+    fn parse_json_honours_the_duplicate_key_parameter() {
+        let output = strings(invoke(
+            JsonFunction::ParseJson,
+            vec![text(vec![Some("{\"a\":1,\"a\":2}")]), text(vec![Some("d")])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"a\":2}"));
+
+        let error = JsonUdf {
+            function: JsonFunction::ParseJson,
+        }
+        .invoke_with_args(ScalarFunctionArgs {
+            args: vec![text(vec![Some("{}")]), text(vec![Some("x")])],
+            arg_fields: vec![
+                Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    DataType::Utf8,
+                    true,
+                )),
+                Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "arg",
+                    DataType::Utf8,
+                    true,
+                )),
+            ],
+            number_rows: 1,
+            return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                "out",
+                DataType::Utf8,
+                true,
+            )),
+            config_options: Arc::new(Default::default()),
+        })
+        .expect_err("an unknown parameter must raise");
+        assert!(error.to_string().contains("PARSE_JSON parameter"));
+    }
+
+    #[test]
+    fn as_functions_require_the_matching_variant_type() {
+        // A JSON string value converts; a JSON null and a non-string do not.
+        let output = strings(invoke(
+            JsonFunction::AsVarchar,
+            vec![text(vec![Some("\"x\""), Some("null"), Some("[1]")])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("x"));
+        assert_eq!(output[1], None);
+        assert_eq!(output[2], None);
+
+        let output = strings(invoke(
+            JsonFunction::AsObject,
+            vec![text(vec![Some("{\"a\":1}"), Some("[1]")])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"a\":1}"));
+        assert_eq!(output[1], None);
+
+        let output = invoke_with(
+            JsonFunction::AsBoolean,
+            vec![text(vec![Some("true"), Some("1")])],
+            DataType::Boolean,
+        );
+        let ColumnarValue::Array(array) = output else {
+            panic!("expected array");
+        };
+        let values = array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("boolean array");
+        assert!(values.value(0));
+        assert!(values.is_null(1));
+    }
+
+    #[test]
+    fn as_integer_keeps_the_full_number_range() {
+        // A 30-digit JSON integer is an INTEGER and fits NUMBER(38,0).
+        let output = invoke_with(
+            JsonFunction::AsInteger,
+            vec![text(vec![Some("123456789012345678901234567890")])],
+            DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+        );
+        let ColumnarValue::Array(array) = output else {
+            panic!("expected array");
+        };
+        let values = array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+            .expect("decimal array");
+        assert_eq!(values.value(0), 123456789012345678901234567890i128,);
+
+        // A DECIMAL is not an INTEGER.
+        let output = invoke_with(
+            JsonFunction::AsInteger,
+            vec![text(vec![Some("1.5")])],
+            DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+        );
+        let ColumnarValue::Array(array) = output else {
+            panic!("expected array");
+        };
+        assert!(array.is_null(0));
+
+        // Beyond 38 digits Snowflake raises rather than returning NULL.
+        let error = JsonUdf {
+            function: JsonFunction::AsInteger,
+        }
+        .invoke_with_args(ScalarFunctionArgs {
+            args: vec![text(vec![Some("1234567890123456789012345678901234567890")])],
+            arg_fields: vec![Arc::new(datafusion::arrow::datatypes::Field::new(
+                "arg",
+                DataType::Utf8,
+                true,
+            ))],
+            number_rows: 1,
+            return_field: Arc::new(datafusion::arrow::datatypes::Field::new(
+                "out",
+                DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+                true,
+            )),
+            config_options: Arc::new(Default::default()),
+        })
+        .expect_err("an out-of-range INTEGER must raise");
+        assert!(error.to_string().contains("does not fit NUMBER(38, 0)"));
+    }
+
+    #[test]
+    fn check_json_reports_only_invalid_documents() {
+        let output = strings(invoke(
+            JsonFunction::CheckJson,
+            vec![text(vec![
+                Some("{\"a\":1}"),
+                Some("{\"a\":}"),
+                Some("null"),
+                None,
+            ])],
+        ));
+        assert_eq!(output[0], None);
+        assert!(output[1].is_some());
+        assert_eq!(output[2], None);
+        assert_eq!(output[3], None);
+    }
+
+    #[test]
+    fn object_delete_and_pick_select_keys() {
+        let output = strings(invoke(
+            JsonFunction::ObjectDelete,
+            vec![
+                text(vec![Some("{\"a\":1,\"b\":2,\"c\":3}")]),
+                text(vec![Some("a")]),
+                text(vec![Some("b")]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"c\":3}"));
+
+        let output = strings(invoke(
+            JsonFunction::ObjectPick,
+            vec![
+                text(vec![Some("{\"a\":1,\"b\":2,\"c\":3}")]),
+                text(vec![Some("c")]),
+                text(vec![Some("missing")]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"c\":3}"));
+
+        // Only OBJECT_PICK documents the ARRAY-of-keys form.
+        let output = strings(invoke(
+            JsonFunction::ObjectPick,
+            vec![
+                text(vec![Some("{\"a\":1,\"b\":2}")]),
+                text(vec![Some("[\"b\"]")]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"b\":2}"));
+        let output = strings(invoke(
+            JsonFunction::ObjectDelete,
+            vec![
+                text(vec![Some("{\"a\":1,\"b\":2}")]),
+                text(vec![Some("[\"a\"]")]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("{\"a\":1,\"b\":2}"));
+    }
+
+    #[test]
+    fn get_ignore_case_matches_object_keys() {
+        let output = strings(invoke(
+            JsonFunction::GetIgnoreCase,
+            vec![
+                text(vec![Some("{\"Key\":1}"), Some("{\"Key\":1}")]),
+                text(vec![Some("key"), Some("nope")]),
+            ],
+        ));
+        assert_eq!(output[0].as_deref(), Some("1"));
+        assert_eq!(output[1], None);
+    }
+
+    #[test]
+    fn object_agg_collects_pairs_and_rejects_duplicates() {
+        use datafusion::logical_expr::Accumulator;
+
+        fn cells(values: Vec<Option<&str>>) -> ArrayRef {
+            ColumnarValue::values_to_arrays(&[text(values)])
+                .expect("arrays")
+                .remove(0)
+        }
+
+        let mut accumulator = ObjectAggAccumulator::default();
+        accumulator
+            .update_batch(&[
+                cells(vec![Some("name"), Some("age"), None]),
+                cells(vec![Some("\"Joe\""), Some("21"), Some("1")]),
+            ])
+            .expect("accumulate");
+        // The NULL key and the NULL value are both skipped.
+        assert_eq!(accumulator.document(), "{\"age\":21,\"name\":\"Joe\"}");
+
+        let error = accumulator
+            .update_batch(&[cells(vec![Some("name")]), cells(vec![Some("1")])])
+            .expect_err("a duplicate key must raise");
+        assert!(error.to_string().contains("Duplicate field key 'name'"));
     }
 
     #[test]

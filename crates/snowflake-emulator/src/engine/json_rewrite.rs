@@ -813,6 +813,10 @@ fn is_bare_key(key: &str) -> bool {
     !key.is_empty()
         && !key.contains(char::is_whitespace)
         && !key.contains('.')
+        // `:` is a path separator in `GET_PATH`, so a key that contains one has
+        // to be emitted as a quoted `['a:b']` segment; otherwise a quoted key
+        // `v:"a:b"` would be re-read as the nested path `a` → `b`.
+        && !key.contains(':')
         && !key.contains('[')
         && !key.contains(']')
         && !key.contains('\'')
@@ -1044,6 +1048,47 @@ mod tests {
         assert_eq!(
             rewrite("SELECT a[0] FROM t", &[]),
             "SELECT sf_json_get(a, '[0]') AS \"a[0]\" FROM t"
+        );
+    }
+
+    #[test]
+    fn as_functions_and_check_json_wrap_a_sql_value() {
+        // A wrapped VARCHAR stays a string, so `AS_OBJECT` sees a VARCHAR rather
+        // than parsing the text as a document.
+        assert_eq!(
+            rewrite("SELECT AS_OBJECT('{\"a\":1}') FROM t", &[]),
+            "SELECT AS_OBJECT(to_variant('{\"a\":1}')) AS \"AS_OBJECT('{\"\"a\"\":1}')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT AS_VARCHAR(s) FROM t", &[]),
+            "SELECT AS_VARCHAR(to_variant(s)) AS \"AS_VARCHAR(s)\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CHECK_JSON(s) FROM t", &[]),
+            "SELECT CHECK_JSON(to_variant(s)) AS \"CHECK_JSON(s)\" FROM t"
+        );
+        // A variant argument is already canonical JSON: no re-wrapping.
+        assert_eq!(
+            rewrite("SELECT AS_INTEGER(v:a) FROM t", &["v"]),
+            "SELECT AS_INTEGER(sf_json_get(v, 'a')) AS \"AS_INTEGER(v:a)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn object_agg_wraps_both_halves_of_the_pair() {
+        assert_eq!(
+            rewrite("SELECT OBJECT_AGG(k, v) FROM t", &["v"]),
+            "SELECT OBJECT_AGG(to_variant(k), v) AS \"OBJECT_AGG(k, v)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn colon_keys_are_quoted_in_generated_paths() {
+        // `:` separates path steps in `GET_PATH`, so a key that contains one has
+        // to survive as a quoted bracket segment.
+        assert_eq!(
+            rewrite("SELECT v:\"a:b\" FROM t", &["v"]),
+            "SELECT sf_json_get(v, '[''a:b'']') AS \"v:\"\"a:b\"\"\" FROM t"
         );
     }
 }

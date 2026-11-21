@@ -388,6 +388,9 @@ fn build_context(
     for udaf in crate::engine::array_udf::udafs() {
         context.register_udaf(udaf);
     }
+    for udaf in crate::engine::json_udf::udafs() {
+        context.register_udaf(udaf);
+    }
     for udf in crate::engine::dt_udf::udfs() {
         context.register_udf(udf);
     }
