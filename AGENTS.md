@@ -2,6 +2,15 @@
 
 ## Tests: Rust or Python
 
+**Run the suites through `make`, not the bare tools**: `make test` (Rust, via
+cargo-nextest: 686 tests in ~3.4 s) and `make test-python` (connector, via
+pytest-xdist). Plain `cargo test` runs the twelve test binaries one after another
+and pays each one's slowest test in turn, ~2 s more for the same result; plain
+`pytest` picks `-n auto`, which oversubscribes above a handful of cores. Cargo
+cannot be pointed at nextest for `cargo test` itself — a `[alias] test` is
+shadowed by the built-in and only earns a warning on every invocation — so the
+make targets are the default, and `make setup-nextest` covers a fresh machine.
+
 Two suites cover the emulator, and they answer different questions. Put a test
 where it can fail for the right reason.
 
