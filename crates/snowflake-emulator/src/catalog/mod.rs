@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock as StdRwLock, Weak};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::memory::{
@@ -279,6 +279,9 @@ pub struct CatalogStore {
     /// [`TRANSIENT_MARKER`] files so the flag survives a restart.
     transient_databases: Arc<RwLock<HashSet<String>>>,
     transient_schemas: Arc<RwLock<HashSet<(String, String)>>>,
+    /// Weak handles to every live session's temporary namespace. They are used
+    /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
+    temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
 }
 
 impl CatalogStore {
@@ -295,6 +298,7 @@ impl CatalogStore {
             sequences: Arc::new(Mutex::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
+            temp_stores: Arc::new(StdRwLock::new(Vec::new())),
         };
         store.load_existing().await?;
         store.load_stages().await?;
@@ -307,6 +311,35 @@ impl CatalogStore {
             .lock()
             .map(|sequences| sequences.contains_key(key))
             .unwrap_or(false)
+    }
+
+    /// Track a session's temporary namespace so namespace drops can reach it.
+    pub fn register_temp_store(&self, store: &Arc<TempStore>) {
+        if let Ok(mut stores) = self.temp_stores.write() {
+            stores.retain(|weak| weak.strong_count() > 0);
+            stores.push(Arc::downgrade(store));
+        }
+    }
+
+    fn live_temp_stores(&self) -> Vec<Arc<TempStore>> {
+        self.temp_stores
+            .read()
+            .map(|stores| stores.iter().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop the temporary tables of every live session in a database.
+    fn drop_temp_database(&self, database: &str) {
+        for store in self.live_temp_stores() {
+            let _ = store.drop_database(database);
+        }
+    }
+
+    /// Drop the temporary tables of every live session in a schema.
+    fn drop_temp_schema(&self, database: &str, schema: &str) {
+        for store in self.live_temp_stores() {
+            let _ = store.drop_schema(database, schema);
+        }
     }
 
     /// Seed a sequence with the highest value the table already contains.
@@ -993,6 +1026,9 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
+        // Temporary tables live outside the permanent tree but belong to the
+        // namespace, so drop them for every session, not just the caller.
+        self.drop_temp_schema(database, schema);
         let key = normalize(database);
         let databases = self.databases.read().await;
         let Some(catalog) = databases.get(&key) else {
@@ -1016,6 +1052,7 @@ impl CatalogStore {
     }
 
     pub async fn drop_database(&self, database: &str) -> Result<bool, EmulatorError> {
+        self.drop_temp_database(database);
         let key = normalize(database);
         let removed = self.databases.write().await.remove(&key).is_some();
         if removed {

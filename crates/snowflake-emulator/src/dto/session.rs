@@ -2,14 +2,14 @@ use serde_json::{Value, json};
 
 use crate::engine::session::Session;
 
-pub fn login_response(token: &str, session: &Session) -> Value {
+pub fn login_response(session: &Session) -> Value {
     json!({
         "success": true,
         "message": Value::Null,
         "data": {
-            "token": token,
-            "masterToken": token,
-            "sessionId": (uuid::Uuid::new_v4().as_u128() % 10_000_000) as u64,
+            "token": session.token,
+            "masterToken": session.master_token,
+            "sessionId": session.session_id,
             "serverVersion": "snowflake-emulator",
             "sessionInfo": {
                 "databaseName": session.database,
@@ -23,6 +23,22 @@ pub fn login_response(token: &str, session: &Session) -> Value {
                 {"name": "CLIENT_PREFETCH_THREADS", "value": 4},
                 {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0}
             ]
+        }
+    })
+}
+
+/// Response for `POST /session/token-request` (ISSUE or RENEW).
+pub fn token_response(session: &Session) -> Value {
+    json!({
+        "success": true,
+        "token": session.token,
+        "createdOn": chrono::Utc::now().timestamp_millis(),
+        "data": {
+            "sessionToken": session.token,
+            "masterToken": session.master_token,
+            "sessionId": session.session_id,
+            "validityInSeconds": 3600,
+            "masterValidityInSeconds": 14400,
         }
     })
 }

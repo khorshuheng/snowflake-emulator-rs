@@ -6,13 +6,19 @@ use datafusion::execution::context::SessionContext;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionConfig;
+use uuid::Uuid;
 
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
 use crate::model::types::TimestampTypeMapping;
 
 pub struct Session {
+    /// Current session token. Rotated by `POST /session/token-request`.
     pub token: String,
+    /// Stable master token used to renew `token`.
+    pub master_token: String,
+    /// Stable numeric session id reported by the login response.
+    pub session_id: u64,
     pub user: String,
     pub database: String,
     pub schema: String,
@@ -42,7 +48,15 @@ impl Session {
         let timezone = defaults.default_timezone.clone();
         let timestamp_type_mapping =
             TimestampTypeMapping::parse(&defaults.timestamp_type_mapping).unwrap_or_default();
-        let temp = Arc::new(TempStore::new(catalog.root().join(TEMP_ROOT).join(&token)));
+        // The temporary-table directory is keyed by a server-minted identity, not
+        // by a client-supplied token, so a token can never escape `.sf_temp`.
+        let identity = Uuid::new_v4();
+        let master_token = Uuid::new_v4().to_string();
+        let session_id = (identity.as_u128() % 9_000_000_000_000_000_000) as u64;
+        let temp = Arc::new(TempStore::new(
+            catalog.root().join(TEMP_ROOT).join(identity.to_string()),
+        ));
+        catalog.register_temp_store(&temp);
         let context = build_context(
             &catalog,
             &temp,
@@ -55,6 +69,8 @@ impl Session {
         )?;
         Ok(Self {
             token,
+            master_token,
+            session_id,
             user: "EMULATOR_USER".to_string(),
             database,
             schema,
@@ -96,6 +112,16 @@ impl Session {
         self.temp.drop_all();
     }
 
+    /// Mark the session as active, used by idle-expiry.
+    pub fn touch(&mut self) {
+        self.last_used = std::time::Instant::now();
+    }
+
+    /// Install a renewed session token; the temp namespace stays put.
+    pub fn rotate_token(&mut self, token: String) {
+        self.token = token;
+    }
+
     pub fn rebuild_context(&mut self) -> Result<(), crate::error::EmulatorError> {
         self.context = build_context(
             &self.catalog,
@@ -131,6 +157,15 @@ impl Session {
     ) -> Result<(), crate::error::EmulatorError> {
         self.timestamp_type_mapping = mapping;
         Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Safety net: a temporary table never outlives its session, even if the
+        // session is dropped without an explicit close (ephemeral requests,
+        // errors, process shutdown).
+        self.temp.drop_all();
     }
 }
 

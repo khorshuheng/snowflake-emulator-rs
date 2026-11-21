@@ -23,11 +23,15 @@ pub async fn query_request(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let token = extract_token(&headers);
-    let session = match state.sessions.get_or_create(token.as_deref()).await {
+    let ephemeral = token.is_none();
+    let session = match token {
+        Some(token) => state.sessions.acquire(&token).await,
+        None => state.sessions.ephemeral().await,
+    };
+    let mut session = match session {
         Ok(session) => session,
         Err(error) => return Json(error_response(&error)),
     };
-    let mut session = session.lock().await;
     let sql = body.get("sqlText").and_then(Value::as_str).unwrap_or("");
     let describe_only = body
         .get("describeOnly")
@@ -41,7 +45,14 @@ pub async fn query_request(
         multi_statement_count: None,
         timezone: None,
     };
-    match state.engine.execute(&mut session, request).await {
+    let outcome = state.engine.execute(&mut session, request).await;
+    session.touch();
+    if ephemeral {
+        // An unauthenticated request gets a throwaway session: nothing it
+        // creates (including temporary tables) survives this call.
+        session.drop_temp_tables();
+    }
+    match outcome {
         Ok(result) => {
             session.last_query_id = Some(result.handle.clone());
             state.statements.put(result.clone());

@@ -4,7 +4,7 @@ use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::dto::session::login_response;
+use crate::dto::session::{login_response, token_response};
 use crate::handler::extract_token;
 use crate::state::AppState;
 
@@ -34,64 +34,91 @@ pub struct LogoutQuery {
     pub token: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct TokenRequestBody {
+    #[serde(rename = "oldSessionToken")]
+    pub old_session_token: Option<String>,
+    #[serde(rename = "requestType")]
+    pub request_type: Option<String>,
+}
+
+fn login_failure() -> Json<Value> {
+    Json(json!({
+        "success": false,
+        "message": "Incorrect username or password was specified.",
+        "code": "390100",
+        "data": {
+            "errorCode": "390100",
+            "sqlState": "28000"
+        }
+    }))
+}
+
 pub async fn login(
     State(state): State<AppState>,
     Query(query): Query<LoginQuery>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let session = match state.sessions.create().await {
+    let login_data = body.get("data");
+    let login_name = query
+        .user
+        .clone()
+        .or_else(|| {
+            login_data
+                .and_then(|data| data.get("LOGIN_NAME"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            login_data
+                .and_then(|data| data.get("loginName"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "EMULATOR_USER".to_string());
+    let password = login_data.and_then(|data| {
+        data.get("PASSWORD")
+            .or_else(|| data.get("password"))
+            .and_then(Value::as_str)
+    });
+    if !state.config.auth.accepts(&login_name, password) {
+        return login_failure();
+    }
+
+    let mut session = match state.sessions.create().await {
         Ok(session) => session,
         Err(error) => {
             return Json(json!({"success": false, "message": error.to_string()}));
         }
     };
-    let token = session.lock().await.token.clone();
+    // Clients send empty `databaseName`/`schemaName` when they do not pin a
+    // namespace; an empty value must not wipe the configured default.
+    if let Some(database) = query
+        .database_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
     {
-        let mut session = session.lock().await;
-        // Clients send empty `databaseName`/`schemaName` when they do not pin a
-        // namespace; an empty value must not wipe the configured default.
-        if let Some(database) = query
-            .database_name
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            session.database = database.to_uppercase();
-        }
-        if let Some(schema) = query
-            .schema_name
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            session.schema = schema.to_uppercase();
-        }
-        if let Some(warehouse) = &query.warehouse {
-            session.warehouse = warehouse.clone();
-        }
-        if let Some(role) = &query.role_name {
-            session.role = role.clone();
-        }
-        let login_data = body.get("data");
-        let login_name = query
-            .user
-            .clone()
-            .or_else(|| {
-                login_data
-                    .and_then(|data| data.get("LOGIN_NAME"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                login_data
-                    .and_then(|data| data.get("loginName"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        if let Some(login_name) = login_name {
-            session.user = login_name;
-        }
-        let _ = session.rebuild_context();
-        Json(login_response(&token, &session))
+        session.database = database.to_uppercase();
     }
+    if let Some(schema) = query
+        .schema_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        session.schema = schema.to_uppercase();
+    }
+    if let Some(warehouse) = &query.warehouse {
+        session.warehouse = warehouse.clone();
+    }
+    if let Some(role) = &query.role_name {
+        session.role = role.clone();
+    }
+    session.user = login_name;
+    if let Err(error) = session.rebuild_context() {
+        return Json(json!({"success": false, "message": error.to_string()}));
+    }
+    Json(login_response(&session))
 }
 
 pub async fn close_session(
@@ -123,15 +150,58 @@ pub async fn logout(
     Json(json!({"success": closed}))
 }
 
+/// `POST /session/token` — issue a new session without a request body.
 pub async fn issue_token(State(state): State<AppState>) -> Json<Value> {
+    if state.config.auth.requires_credentials() {
+        return login_failure();
+    }
     match state.sessions.create().await {
-        Ok(session) => {
-            let token = session.lock().await.token.clone();
-            Json(json!({
-                "token": token,
-                "createdOn": chrono::Utc::now().timestamp_millis(),
-            }))
-        }
+        Ok(session) => Json(token_response(&session)),
         Err(error) => Json(json!({"success": false, "message": error.to_string()})),
+    }
+}
+
+/// `POST /session/token-request` — ISSUE (new session) or RENEW (rotate the
+/// session token while keeping the session and its temporary tables).
+pub async fn token_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TokenRequestBody>,
+) -> Json<Value> {
+    let request_type = body
+        .request_type
+        .as_deref()
+        .unwrap_or("ISSUE")
+        .to_uppercase();
+    if request_type == "RENEW" {
+        let presented = extract_token(&headers)
+            .or_else(|| body.old_session_token.clone())
+            .unwrap_or_default();
+        match state
+            .sessions
+            .renew(&presented, body.old_session_token.as_deref())
+            .await
+        {
+            Ok((_, session)) => Json(token_response(&session)),
+            Err(_) => Json(json!({
+                "success": false,
+                "message": "Session token is invalid or expired.",
+                "code": "390114",
+                "data": {
+                    "errorCode": "390114",
+                    "sqlState": "08001"
+                }
+            })),
+        }
+    } else {
+        // When credentials are configured, a session may only be minted by
+        // `login-request`; ISSUE must not become an authentication bypass.
+        if state.config.auth.requires_credentials() {
+            return login_failure();
+        }
+        match state.sessions.create().await {
+            Ok(session) => Json(token_response(&session)),
+            Err(error) => Json(json!({"success": false, "message": error.to_string()})),
+        }
     }
 }

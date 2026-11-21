@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::dto::statements::{ErrorResponse, StatementRequest, StatementResponse};
 use crate::engine::ExecuteRequest;
-use crate::handler::extract_token;
+use crate::handler::api_token_valid;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, Default)]
@@ -28,6 +28,9 @@ pub async fn submit_statement(
     headers: HeaderMap,
     Json(body): Json<StatementRequest>,
 ) -> Response {
+    if !api_token_valid(&state.config, &headers) {
+        return unauthorized();
+    }
     if let Ok(Some(name)) = crate::engine::file_transfer_statement(&body.statement) {
         return error_status(
             format!(
@@ -37,14 +40,15 @@ pub async fn submit_statement(
             "001001",
         );
     }
-    let token = extract_token(&headers);
-    let session = match state.sessions.get_or_create(token.as_deref()).await {
+    // The SQL API has no session continuation in Snowflake: each request runs
+    // in its own session. Temporary tables and SET state therefore die with the
+    // request instead of leaking through the Authorization value.
+    let mut session = match state.sessions.ephemeral().await {
         Ok(session) => session,
         Err(error) => {
             return error_status(error.to_string(), error.sql_state(), error.code());
         }
     };
-    let mut session = session.lock().await;
     if let Some(database) = &body.database {
         session.database = database.to_uppercase();
     }
@@ -69,7 +73,10 @@ pub async fn submit_statement(
         multi_statement_count,
         timezone,
     };
-    match state.engine.execute(&mut session, request).await {
+    let outcome = state.engine.execute(&mut session, request).await;
+    session.touch();
+    session.drop_temp_tables();
+    match outcome {
         Ok(result) => {
             session.last_query_id = Some(result.handle.clone());
             state.statements.put(result.clone());
@@ -97,7 +104,11 @@ pub async fn get_statement(
     State(state): State<AppState>,
     Path(handle): Path<String>,
     Query(query): Query<PartitionQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    if !api_token_valid(&state.config, &headers) {
+        return unauthorized();
+    }
     let Some(result) = state.statements.get(&handle) else {
         return (
             StatusCode::NOT_FOUND,
@@ -129,8 +140,33 @@ pub async fn get_statement(
     }
 }
 
-pub async fn cancel_statement(Path(handle): Path<String>) -> Json<Value> {
+pub async fn cancel_statement(
+    State(state): State<AppState>,
+    Path(handle): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !api_token_valid(&state.config, &headers) {
+        return unauthorized();
+    }
     Json(json!({"success": true, "message": format!("Statement {handle} is already complete.")}))
+        .into_response()
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "success": false,
+            "message": "Authentication failed.",
+            "code": "390100",
+            "sqlState": "28000",
+            "data": {
+                "errorCode": "390100",
+                "sqlState": "28000"
+            }
+        })),
+    )
+        .into_response()
 }
 
 fn error_status(message: String, sql_state: &str, code: &str) -> Response {

@@ -2,9 +2,10 @@
 //!
 //! Snowflake temporary tables live for the life of the session and are not
 //! visible to other sessions. The emulator keeps them in a separate Delta root
-//! (`<storage>/.sf_temp/<session token>/...`) so they never mix with permanent
-//! data, and exposes them to the session's DataFusion context through a catalog
-//! overlay that shadows the shared catalogs.
+//! (`<storage>/.sf_temp/<session id>/...`) keyed by a server-minted session
+//! identity, so they never mix with permanent data and a client token can never
+//! influence the path. They are exposed to the session's DataFusion context
+//! through a catalog overlay that shadows the shared catalogs.
 
 use std::collections::HashMap;
 use std::fmt::Debug;

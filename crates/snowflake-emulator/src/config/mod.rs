@@ -24,6 +24,16 @@ max_cached_statements = 500
 
 [sessions]
 max_sessions = 1000
+# Idle sessions are reaped after this many seconds. 0 disables expiry.
+idle_timeout_secs = 14400
+
+[auth]
+# Leave both empty to accept any credentials (local development default).
+username = ""
+password = ""
+# Optional bearer token required by the SQL API (/api/v2/statements).
+# Leave empty to leave the SQL API unauthenticated.
+api_token = ""
 "#;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,11 +112,62 @@ impl Default for StatementsConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionsConfig {
     pub max_sessions: usize,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    14_400
 }
 
 impl Default for SessionsConfig {
     fn default() -> Self {
-        Self { max_sessions: 1000 }
+        Self {
+            max_sessions: 1000,
+            idle_timeout_secs: 14_400,
+        }
+    }
+}
+
+/// Optional credentials for the emulator.
+///
+/// With both `username` and `password` empty, any login is accepted. Once
+/// either is set, the `login-request` handler requires both to match. A
+/// non-empty `api_token` additionally requires `Authorization: Bearer ...` on
+/// the SQL API endpoints.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub api_token: Option<String>,
+}
+
+impl AuthConfig {
+    /// `true` when a login credential check is configured.
+    pub fn requires_credentials(&self) -> bool {
+        self.username
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .password
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+    }
+
+    /// Check a login name / password pair against the configured credentials.
+    /// Returns `true` when authentication is disabled.
+    pub fn accepts(&self, login_name: &str, password: Option<&str>) -> bool {
+        if !self.requires_credentials() {
+            return true;
+        }
+        let expected_user = self.username.as_deref().unwrap_or_default();
+        let expected_password = self.password.as_deref().unwrap_or_default();
+        login_name == expected_user && password.unwrap_or_default() == expected_password
+    }
+
+    pub fn api_token(&self) -> Option<&str> {
+        self.api_token.as_deref().filter(|value| !value.is_empty())
     }
 }
 
@@ -122,6 +183,8 @@ pub struct AppConfig {
     pub statements: StatementsConfig,
     #[serde(default)]
     pub sessions: SessionsConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 impl AppConfig {
@@ -182,4 +245,42 @@ fn ensure_config_file(path: &Path) -> Result<(), ConfigError> {
     }
     std::fs::write(path, DEFAULT_CONFIG_TOML)
         .map_err(|error| ConfigError::Message(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AuthConfig;
+
+    #[test]
+    fn empty_auth_accepts_anything() {
+        let auth = AuthConfig::default();
+        assert!(!auth.requires_credentials());
+        assert!(auth.accepts("anyone", None));
+        assert!(auth.accepts("anyone", Some("secret")));
+    }
+
+    #[test]
+    fn configured_auth_checks_both_fields() {
+        let auth = AuthConfig {
+            username: Some("alice".to_string()),
+            password: Some("s3cret".to_string()),
+            api_token: None,
+        };
+        assert!(auth.accepts("alice", Some("s3cret")));
+        assert!(!auth.accepts("alice", Some("wrong")));
+        assert!(!auth.accepts("bob", Some("s3cret")));
+        assert!(!auth.accepts("alice", None));
+    }
+
+    #[test]
+    fn only_one_configured_field_enables_auth() {
+        let auth = AuthConfig {
+            username: Some("alice".to_string()),
+            password: None,
+            api_token: None,
+        };
+        assert!(auth.requires_credentials());
+        assert!(auth.accepts("alice", Some("")));
+        assert!(!auth.accepts("alice", Some("anything")));
+    }
 }

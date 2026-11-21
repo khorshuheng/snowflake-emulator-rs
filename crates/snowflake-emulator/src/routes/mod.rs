@@ -15,6 +15,10 @@ pub fn router(state: AppState) -> Router {
         .route("/session/logout-request", post(handler::session::logout))
         .route("/session/token", post(handler::session::issue_token))
         .route(
+            "/session/token-request",
+            post(handler::session::token_request),
+        )
+        .route(
             "/queries/v1/query-request",
             post(handler::query::query_request),
         )

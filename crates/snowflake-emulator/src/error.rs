@@ -29,6 +29,8 @@ pub enum EmulatorError {
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,
+    #[error("Session token is invalid or expired.")]
+    SessionExpired,
     #[error(transparent)]
     DataFusion(DataFusionError),
     #[error(transparent)]
@@ -101,6 +103,7 @@ impl EmulatorError {
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
+            Self::SessionExpired => "08001",
             _ => "42000",
         }
     }
@@ -122,6 +125,7 @@ impl EmulatorError {
             Self::InvalidNumber(_) => "100038",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
+            Self::SessionExpired => "390112",
             _ => "100132",
         }
     }

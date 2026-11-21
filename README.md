@@ -13,7 +13,7 @@ mutation is a real Delta commit.
 Implemented:
 
 - `POST /session/v1/login-request`, `POST /session`, `POST /session/logout-request`,
-  `POST /session/token`
+  `POST /session/token`, `POST /session/token-request` (ISSUE/RENEW)
 - `POST /queries/v1/query-request` (including `describeOnly`, Arrow results, JSON
   DML results, bind parameters, and `executemany` array bindings)
 - `POST /queries/v1/abort-request`, `GET /queries/{id}/result`,
@@ -33,10 +33,10 @@ Implemented:
   the namespace; `CREATE DATABASE` creates the `PUBLIC` schema like Snowflake
 - `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by
   `SHOW TABLES`: table kind, `COMMENT`, `CLUSTER BY`, `DATA_RETENTION_TIME_IN_DAYS`
-- Session-scoped `TRANSIENT`/`TEMPORARY` tables, `CREATE [TRANSIENT] SCHEMA` and
+- Session-scoped `TEMPORARY`/`VOLATILE` tables, `CREATE [TRANSIENT] SCHEMA` and
   `CREATE [TRANSIENT] DATABASE`, with the kind reported by `SHOW TABLES` and
   `INFORMATION_SCHEMA`; temporary tables are kept outside the permanent storage
-  tree and dropped when the session ends
+  tree and dropped when the session ends, while `TRANSIENT` tables stay durable
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
@@ -140,6 +140,15 @@ max_cached_statements = 500
 
 [sessions]
 max_sessions = 1000
+# Idle sessions are reaped after this many seconds. 0 disables expiry.
+idle_timeout_secs = 14400
+
+[auth]
+# Empty username/password accepts any credentials (local development).
+username = ""
+password = ""
+# Optional bearer token required by the SQL API (/api/v2/statements).
+api_token = ""
 ```
 
 Environment variables override the file using the `SNOWFLAKE_EMULATOR_` prefix and
@@ -148,10 +157,45 @@ Environment variables override the file using the `SNOWFLAKE_EMULATOR_` prefix a
 ```bash
 SNOWFLAKE_EMULATOR_SERVER__PORT=9000 \
 SNOWFLAKE_EMULATOR_STORAGE__PATH=/tmp/sfemu \
+SNOWFLAKE_EMULATOR_AUTH__USERNAME=alice \
+SNOWFLAKE_EMULATOR_AUTH__PASSWORD=secret \
 cargo run
 ```
 
 CLI flags: `--host`, `--port`, `--storage-path` (alias `--db-path`).
+
+## Sessions and authentication
+
+The emulator implements the Snowflake session model, not just an identifier:
+
+- `login-request` issues an opaque **session token**, a separate stable
+  **master token**, and a stable numeric `sessionId`. Request handlers only
+  accept session tokens minted by the emulator; an unknown, closed, evicted, or
+  expired token gets Snowflake error `390112` (SQL state `08001`) and the client
+  must log in again. Tokens are never used as filesystem paths.
+- `POST /session/token-request` with `{"requestType": "RENEW"}` and the master
+  token rotates the session token while preserving the session, its parameters,
+  and its temporary tables. `ISSUE` (or `POST /session/token` with no body)
+  creates a new session.
+- Sessions expire after `sessions.idle_timeout_secs` of inactivity (default 4
+  hours). The reaper drops the session and its temporary tables. At
+  `sessions.max_sessions`, the least-recently-used **idle** session is evicted;
+  sessions with a statement in flight are never evicted.
+- Requests without an `Authorization` header run in a throwaway session that is
+  discarded when the request finishes. Two tokenless callers do not share
+  session parameters or temporary tables.
+- The SQL API (`/api/v2/statements`) is stateless like Snowflake's: every
+  request runs in a fresh session, and the body's `database`, `schema`,
+  `warehouse`, and `role` apply only to that request. Temporary tables do not
+  survive across SQL API calls. Set `auth.api_token` to require
+  `Authorization: Bearer <api_token>` on those endpoints.
+- With `auth.username`/`auth.password` set, `login-request` rejects mismatched
+  credentials with error `390100` (SQL state `28000`). Leaving both empty keeps
+  the permissive local-development behavior.
+
+Authentication is intentionally minimal: there are no roles or privileges, and
+OAuth/key-pair JWTs are not validated. The wire-protocol endpoints are protected
+by server-minted session tokens; the SQL API can be protected by a static token.
 
 ## Storage
 
@@ -191,11 +235,17 @@ The three Snowflake table kinds are distinguished:
 Temporary tables follow Snowflake's session semantics: they are invisible to
 other sessions, they shadow a permanent table with the same name (reads, writes
 and `DROP TABLE` affect only the temporary table), and they are purged when the
-session ends. They live outside the database tree, one directory per session:
+session ends (logout, idle expiry, capacity eviction, or process exit). They
+live outside the database tree, one directory per server-minted session
+identity:
 
 ```text
-<storage>/.sf_temp/<session token>/<database>/<schema>/<table>/
+<storage>/.sf_temp/<session id>/<database>/<schema>/<table>/
 ```
+
+`DROP DATABASE`/`DROP SCHEMA` also removes the temporary tables that every live
+session holds in that namespace. Temporary tables created through the SQL API
+live only for that request, because the SQL API has no session continuation.
 
 `CREATE TRANSIENT DATABASE` / `CREATE TRANSIENT SCHEMA` record their kind in a
 `.sfemu_transient` marker file inside the database or schema directory, and
@@ -490,6 +540,8 @@ Session behavior:
 - `ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = 'TIMESTAMP_LTZ' | 'TIMESTAMP_TZ' |
   'TIMESTAMP_NTZ'` controls how a bare `TIMESTAMP` is resolved in DDL.
 - `ALTER SESSION UNSET ...` restores the configured defaults.
+- Session tokens, renewal, idle expiry, and the SQL API's per-request sessions
+  are described under [Sessions and authentication](#sessions-and-authentication).
 
 ## INFORMATION_SCHEMA
 
@@ -528,6 +580,11 @@ PYTHON=../snowflake-emulator/.venv/bin/python make test-python
 The suite starts the compiled binary on a free port with a temporary storage
 directory, then exercises login, typed CRUD, row counts, `DESCRIBE`, Arrow
 results, bind parameters, `executemany`, `USE DATABASE`, and `INFORMATION_SCHEMA`.
+
+Session coverage lives in `crates/snowflake-emulator/tests/session.rs`
+(token validation, renewal, idle expiry, capacity eviction, ephemeral sessions,
+namespace cascades) and `tests/http_session.rs` (credential check, token gating
+over HTTP, SQL API auth and per-request sessions).
 
 Stage coverage lives in `crates/snowflake-emulator/tests/stage.rs` and drives the
 engine directly: it asserts the `PUT`/`GET` transfer payloads, plays the driver's
