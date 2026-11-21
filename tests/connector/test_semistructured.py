@@ -657,3 +657,55 @@ def test_show_columns_missing_table_and_boolean_null(connection):
     cursor.execute("SHOW COLUMNS IN TABLE show_bool")
     assert cursor.description[4].name == "NULL?"
     assert cursor.fetchall()[0][4] is True
+
+
+def test_array_functions_and_literals(connection):
+    cursor = connection.cursor()
+    BOOLEAN, NUMBER = 13, 0
+    cursor.execute(
+        "SELECT [1,2,3], ARRAY_SORT([3,1,2]), ARRAY_DISTINCT(['A','A','B']), "
+        "ARRAYS_TO_OBJECT(['a','b'], [1,2]), ARRAY_CONTAINS(2, [1,2]), "
+        "ARRAY_POSITION(9, [1,9]), ARRAY_MAX([1,NULL,3])"
+    )
+    assert cursor.fetchall() == [
+        # ARRAY_MAX is a VARIANT, so its value arrives as JSON text.
+        ("[1,2,3]", "[1,2,3]", '["A","B"]', '{"a":1,"b":2}', True, 1, "3")
+    ]
+    # Array results report ARRAY (OBJECT for ARRAYS_TO_OBJECT, VARIANT for
+    # ARRAY_MAX, a plain NUMBER for ARRAY_POSITION).
+    assert [column.type_code for column in cursor.description] == [
+        ARRAY,
+        ARRAY,
+        ARRAY,
+        OBJECT,
+        BOOLEAN,
+        NUMBER,
+        VARIANT,
+    ]
+    # A bare `ARRAY` cast validates the document instead of failing in the
+    # planner ("Arrays with unspecified type is not supported").
+    cursor.execute("SELECT '[1,2]'::ARRAY")
+    assert cursor.fetchall() == [("[1,2]",)]
+    with pytest.raises(snowflake.connector.ProgrammingError):
+        cursor.execute("SELECT '{\"a\":1}'::ARRAY")
+
+
+def test_array_aggregates(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x DESC), "
+        "ARRAY_SORT(ARRAY_UNIQUE_AGG(x)), "
+        "ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x), "
+        "ARRAY_SUM(ARRAY_CONSTRUCT(x, 2.0)) "
+        "FROM (SELECT 1 x UNION ALL SELECT 2 UNION ALL SELECT 1)"
+    )
+    assert cursor.fetchall() == [("[2,1,1]", "[1,2]", "[1,2]", "[4.0,6.0]")]
+    assert cursor.description[0].type_code == ARRAY
+    cursor.execute("SELECT ARRAY_AGG(x) FROM (SELECT 1 x WHERE 1 = 0)")
+    assert cursor.fetchall() == [("[]",)]
+    # `VALUE` is a VARIANT, so the connector hands back the JSON text.
+    cursor.execute(
+        "SELECT f.value FROM (SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) a "
+        "FROM (SELECT 1 x UNION ALL SELECT 2)), LATERAL FLATTEN(INPUT => a) f"
+    )
+    assert cursor.fetchall() == [("1",), ("2",)]

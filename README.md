@@ -411,10 +411,39 @@ same way, and `v:a = '1'` does **not** match the JSON number `1`. `IN`, `NOT IN`
 `LIKE` and `ILIKE` are supported on variant expressions.
 
 Functions: `PARSE_JSON`, `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`,
-`OBJECT_CONSTRUCT`, `OBJECT_CONSTRUCT_KEEP_NULL`, `ARRAY_CONSTRUCT`,
-`OBJECT_KEYS`, `ARRAY_SIZE`, `TYPEOF`, `IS_OBJECT`, `IS_ARRAY`,
-`IS_NULL_VALUE`, `STRIP_NULL_VALUE`, `OBJECT_INSERT`, `ARRAY_APPEND`, `GET`,
-`GET_PATH`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `TO_ARRAY`, `TO_OBJECT`.
+`OBJECT_CONSTRUCT`, `OBJECT_CONSTRUCT_KEEP_NULL`, `OBJECT_KEYS`, `TYPEOF`,
+`IS_OBJECT`, `IS_ARRAY`, `IS_NULL_VALUE`, `STRIP_NULL_VALUE`, `OBJECT_INSERT`,
+`GET`, `GET_PATH`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `TO_ARRAY`,
+`TO_OBJECT`.
+
+Array functions are complete apart from `BITMAP_TO_ARRAY` (which needs
+Snowflake's bitmap binary format) and the structured types:
+
+```sql
+SELECT [1, 2, 3];                              -- ARRAY constant, ARRAY type
+SELECT ARRAY_SORT([3, 1, 2]);                  -- [1,2,3]
+SELECT ARRAY_CONTAINS(2, [1, 2]);              -- TRUE
+SELECT ARRAY_SLICE([0,1,2,3], 1, -1);          -- [1,2]
+SELECT ARRAYS_TO_OBJECT(['a','b'], [1, 2]);    -- {"a":1,"b":2}
+SELECT ARRAYS_ZIP([1,2], ['a']);               -- [{"$1":1,"$2":"a"},{"$1":2,"$2":null}]
+SELECT '[1,2]'::ARRAY;                         -- validates and canonicalises
+```
+
+- Scalars: `ARRAY_CONSTRUCT` (including `ARRAY_CONSTRUCT()` → `[]`),
+  `ARRAY_CONSTRUCT_COMPACT`, `ARRAY_CONSTRUCT_STRUCTURED`, `ARRAY_APPEND`,
+  `ARRAY_PREPEND`, `ARRAY_CAT`, `ARRAY_COMPACT`, `ARRAY_CONTAINS`,
+  `ARRAY_DISTINCT`, `ARRAY_EXCEPT`, `ARRAY_FLATTEN`, `ARRAY_GENERATE_RANGE`,
+  `ARRAY_INSERT`, `ARRAY_INTERSECTION`, `ARRAY_MAX`, `ARRAY_MIN`,
+  `ARRAY_POSITION`, `ARRAY_REMOVE`, `ARRAY_REMOVE_AT`, `ARRAY_REPEAT`,
+  `ARRAY_REVERSE`, `ARRAY_SIZE`, `ARRAY_SLICE`, `ARRAY_SORT`, `ARRAYS_OVERLAP`,
+  `ARRAYS_TO_OBJECT`, `ARRAYS_ZIP`.
+- Aggregates: `ARRAY_AGG` (with `DISTINCT` and
+  `WITHIN GROUP (ORDER BY …)`), `ARRAY_UNIQUE_AGG`, `ARRAY_UNION_AGG` (multiset
+  union), `ARRAY_SUM` (element-wise, across rows). All work as window functions.
+- `ARRAY_EXCEPT`/`ARRAY_INTERSECTION`/`ARRAY_UNION_AGG` use multiset semantics,
+  and numbers compare across representations (`5` = `5.00`, but `'5'` is a
+  string). Array results are canonical JSON text, so they chain into `FLATTEN`,
+  `ARRAY_SIZE`, and the `AS_*`/`TO_*` casts.
 
 `FLATTEN` is supported for both the table-function and lateral forms:
 
@@ -445,7 +474,18 @@ error, and an oversized exponent is rejected instead of being materialised).
 Known limitations:
 
 - `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's internal `undefined`
-  element has no JSON representation.
+  element has no JSON representation. Consequently the functions documented to
+  ignore SQL NULL elements (`ARRAY_MAX`, `ARRAY_MIN`, `ARRAY_SUM`) also ignore
+  JSON nulls, and `ARRAY_INSERT` pads with JSON null.
+- Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled:
+  `ARRAY_CONSTRUCT_STRUCTURED` builds a mixed-type semi-structured array and
+  `ARRAY_SUM` accepts any numeric array.
+- `BITMAP_TO_ARRAY` raises — there is no bitmap binary format, and no `BITMAP_*`
+  aggregate that could produce one.
+- `CREATE TABLE AS SELECT` (but not `INSERT ... SELECT`) takes a text path that
+  skips the semi-structured rewrite, so array literals and element arguments
+  there are not converted, and variant access such as `v:name` is unsupported
+  in that statement form (a pre-existing gap, unrelated to arrays).
 - DataFusion requires unique projection expression names, so the same expression
   cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
   equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.

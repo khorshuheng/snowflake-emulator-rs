@@ -1,0 +1,462 @@
+//! End-to-end array-function tests driving the engine (no HTTP layer).
+//!
+//! The unit tests in `engine::array_udf` cover the per-row semantics; these
+//! cover the parts only visible after planning: literal rewriting, the
+//! `to_variant` wrapping of SQL-typed element arguments, the aggregate
+//! functions, `WITHIN GROUP (ORDER BY …)`, wire types, and `FLATTEN` over an
+//! aggregate.
+
+use std::sync::Arc;
+
+use snowflake_emulator::catalog::CatalogStore;
+use snowflake_emulator::config::SnowflakeConfig;
+use snowflake_emulator::engine::session::Session;
+use snowflake_emulator::engine::{Engine, ExecuteRequest};
+use tempfile::TempDir;
+
+struct Harness {
+    _dir: TempDir,
+    engine: Arc<Engine>,
+    session: Session,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
+        catalog.ensure_database("emulator_db").await.unwrap();
+        catalog
+            .ensure_schema("emulator_db", "public")
+            .await
+            .unwrap();
+        catalog.install_information_schema().await.unwrap();
+        let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
+        let session = Session::new(
+            "token".to_string(),
+            Arc::clone(&catalog),
+            &SnowflakeConfig::default(),
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            engine,
+            session,
+        }
+    }
+
+    async fn try_run(
+        &mut self,
+        sql: &str,
+    ) -> Result<(Vec<(String, String)>, Vec<Vec<String>>), String> {
+        let result = self
+            .engine
+            .execute(
+                &mut self.session,
+                ExecuteRequest {
+                    sql,
+                    bindings: None,
+                    describe_only: false,
+                    multi_statement_count: None,
+                    timezone: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let columns = result
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.wire_type.clone()))
+            .collect();
+        let mut rows = Vec::new();
+        for batch in &result.batches {
+            for row in 0..batch.num_rows() {
+                let mut values = Vec::with_capacity(batch.num_columns());
+                for column in 0..batch.num_columns() {
+                    values.push(
+                        datafusion::arrow::util::display::array_value_to_string(
+                            batch.column(column),
+                            row,
+                        )
+                        .unwrap_or_default(),
+                    );
+                }
+                rows.push(values);
+            }
+        }
+        Ok((columns, rows))
+    }
+
+    /// Rows of a query, flattened to one string per cell.
+    async fn rows(&mut self, sql: &str) -> Vec<Vec<String>> {
+        self.try_run(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"))
+            .1
+    }
+
+    /// Single-column, single-row result.
+    async fn value(&mut self, sql: &str) -> String {
+        let rows = self.rows(sql).await;
+        assert_eq!(rows.len(), 1, "{sql} should return one row");
+        assert_eq!(rows[0].len(), 1, "{sql} should return one column");
+        rows[0][0].clone()
+    }
+
+    /// The wire type Snowflake reports for a single-column query.
+    async fn wire_type(&mut self, sql: &str) -> String {
+        self.try_run(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"))
+            .0
+            .remove(0)
+            .1
+    }
+
+    async fn error(&mut self, sql: &str) -> String {
+        self.try_run(sql).await.expect_err("statement should fail")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scalar_functions_match_the_documented_shapes() {
+    let mut h = Harness::new().await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT ARRAY_CONSTRUCT()", "[]"),
+        ("SELECT ARRAY_CONSTRUCT('1', 1)", "[\"1\",1]"),
+        (
+            "SELECT ARRAY_CONSTRUCT_COMPACT(NULL, 'hello', 3)",
+            "[\"hello\",3]",
+        ),
+        ("SELECT ARRAY_CONSTRUCT_STRUCTURED(1, '1')", "[1,\"1\"]"),
+        ("SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1,2,3))", "3"),
+        ("SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1,2), 3)", "[1,2,3]"),
+        ("SELECT ARRAY_PREPEND(ARRAY_CONSTRUCT(1,2), 0)", "[0,1,2]"),
+        ("SELECT ARRAY_CAT([1], [2,3])", "[1,2,3]"),
+        ("SELECT ARRAY_COMPACT([10, NULL, 30])", "[10,30]"),
+        (
+            "SELECT ARRAY_DISTINCT(['A','A','B',NULL,NULL])",
+            "[\"A\",\"B\",null]",
+        ),
+        ("SELECT ARRAY_EXCEPT([1,1,1], [1])", "[1,1]"),
+        ("SELECT ARRAY_INTERSECTION([1,1,2], [1])", "[1]"),
+        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[1,2,3]"),
+        ("SELECT ARRAY_GENERATE_RANGE(0, 16, 5)", "[0,5,10,15]"),
+        ("SELECT ARRAY_GENERATE_RANGE(0, -16, -5)", "[0,-5,-10,-15]"),
+        (
+            "SELECT ARRAY_INSERT([0,1,2,3], 2, 'hello')",
+            "[0,1,\"hello\",2,3]",
+        ),
+        (
+            "SELECT ARRAY_INSERT([0,1,2,3], -1, 'hello')",
+            "[0,1,2,\"hello\",3]",
+        ),
+        ("SELECT ARRAY_MAX([20,0,NULL,10])", "20"),
+        ("SELECT ARRAY_MIN([20,0,NULL,10])", "0"),
+        ("SELECT ARRAY_POSITION(9, [1,9])", "1"),
+        ("SELECT ARRAY_REMOVE([1,5,'5'], 5)", "[1,\"5\"]"),
+        ("SELECT ARRAY_REMOVE_AT([2,5,7], -1)", "[2,5]"),
+        ("SELECT ARRAY_REPEAT('x', 3)", "[\"x\",\"x\",\"x\"]"),
+        ("SELECT ARRAY_REVERSE([1,2,3])", "[3,2,1]"),
+        ("SELECT ARRAY_SLICE([0,1,2,3,4,5,6], 1, 3)", "[1,2]"),
+        ("SELECT ARRAY_SLICE([0,1,2,3,4,5,6], -2, 7)", "[5,6]"),
+        ("SELECT ARRAY_SORT([3,1,2])", "[1,2,3]"),
+        ("SELECT ARRAY_SORT([3,1,2], FALSE)", "[3,2,1]"),
+        ("SELECT ARRAY_SORT([3,NULL,1], TRUE, TRUE)", "[null,1,3]"),
+        (
+            "SELECT ARRAYS_TO_OBJECT(['a','b'], [1,2])",
+            "{\"a\":1,\"b\":2}",
+        ),
+        (
+            "SELECT ARRAYS_ZIP([1,2,3], ['one'])",
+            "[{\"$1\":1,\"$2\":\"one\"},{\"$1\":2,\"$2\":null},{\"$1\":3,\"$2\":null}]",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(&h.value(sql).await, expected, "{sql}");
+    }
+
+    for (sql, expected) in [
+        ("SELECT ARRAY_CONTAINS('a', ARRAY_CONSTRUCT('a'))", "true"),
+        ("SELECT ARRAY_CONTAINS(5, [5.00])", "true"),
+        ("SELECT ARRAY_CONTAINS('5', ['\"5\"'])", "false"),
+        ("SELECT ARRAYS_OVERLAP([1,2], [2,3])", "true"),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_types_follow_the_snowflake_shape() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        ("SELECT ARRAY_CONSTRUCT(1)", "array"),
+        ("SELECT ARRAY_SORT([3,1])", "array"),
+        ("SELECT ARRAYS_TO_OBJECT(['a'], [1])", "object"),
+        ("SELECT ARRAY_MAX([1])", "variant"),
+        ("SELECT ARRAY_SIZE([1,2])", "fixed"),
+        ("SELECT ARRAY_POSITION(1, [1])", "fixed"),
+        ("SELECT ARRAY_CONTAINS(1, [1])", "boolean"),
+        ("SELECT ARRAYS_OVERLAP([1], [1])", "boolean"),
+        ("SELECT ARRAY_AGG(x) FROM (SELECT 1 x)", "array"),
+        (
+            "SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.5) a)",
+            "array",
+        ),
+    ] {
+        assert_eq!(h.wire_type(sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn null_and_non_array_inputs_yield_null() {
+    let mut h = Harness::new().await;
+    for sql in [
+        "SELECT ARRAY_SIZE(NULL)",
+        "SELECT ARRAY_SIZE('not an array')",
+        "SELECT ARRAY_APPEND(NULL, 1)",
+        "SELECT ARRAY_CAT([1], NULL)",
+        "SELECT ARRAY_DISTINCT(NULL)",
+        "SELECT ARRAY_SLICE(NULL, 0, 1)",
+        "SELECT ARRAY_SORT(NULL)",
+        "SELECT ARRAY_REMOVE_AT([1,2], NULL)",
+        "SELECT ARRAY_REPEAT('x', NULL)",
+        "SELECT ARRAYS_OVERLAP([1], NULL)",
+        "SELECT ARRAYS_ZIP([1], NULL)",
+        "SELECT ARRAY_FLATTEN([[1], NULL])",
+        "SELECT ARRAY_MIN(NULL)",
+    ] {
+        let (_, rows) = h.try_run(sql).await.expect(sql);
+        assert_eq!(rows, vec![vec![String::new()]], "{sql} should be NULL");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn array_literals_become_semi_structured_text() {
+    let mut h = Harness::new().await;
+    assert_eq!(h.value("SELECT [1,2,3]").await, "[1,2,3]");
+    assert_eq!(h.value("SELECT [1,2]::ARRAY").await, "[1,2]");
+    assert_eq!(h.value("SELECT '[1,2]'::ARRAY").await, "[1,2]");
+    assert_eq!(h.value("SELECT ARRAY_SIZE([1,2,3])").await, "3");
+    // Nested literals keep their shape.
+    assert_eq!(h.value("SELECT [[1],[2]]").await, "[[1],[2]]");
+    assert!(
+        h.error("SELECT '{\"a\":1}'::ARRAY")
+            .await
+            .contains("cannot be inserted into a column of type ARRAY")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_elements_keep_their_json_type() {
+    let mut h = Harness::new().await;
+    // `PARSE_JSON('null')` is a JSON null, not the string "null".
+    assert_eq!(
+        h.value("SELECT ARRAY_CONSTRUCT(PARSE_JSON('null'))").await,
+        "[null]"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1), PARSE_JSON('null'))")
+            .await,
+        "[1,null]"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(PARSE_JSON('null'), ARRAY_CONSTRUCT(PARSE_JSON('null')))")
+            .await,
+        "true"
+    );
+    // A JSON string stays a string even when it looks like a number.
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(PARSE_JSON('\"5\"'), ARRAY_CONSTRUCT(5))")
+            .await,
+        "false"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_columns_flow_into_array_functions() {
+    let mut h = Harness::new().await;
+    h.rows("CREATE TABLE events (v VARIANT)").await;
+    h.rows("INSERT INTO events VALUES ('{\"tags\":[\"a\",\"b\"],\"id\":7,\"nothing\":null}')")
+        .await;
+    assert_eq!(h.value("SELECT ARRAY_SIZE(v:tags) FROM events").await, "2");
+    assert_eq!(
+        h.value("SELECT ARRAY_CONTAINS(v:id, v:tags) FROM events")
+            .await,
+        "false"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_POSITION('b', v:tags) FROM events")
+            .await,
+        "1"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_APPEND(v:tags, 'c') FROM events")
+            .await,
+        "[\"a\",\"b\",\"c\"]"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregates_follow_the_documented_order_and_null_rules() {
+    let mut h = Harness::new().await;
+    let source = "(SELECT 1 x UNION ALL SELECT 3 UNION ALL SELECT 2)";
+    assert_eq!(
+        h.value(&format!(
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) FROM {source}"
+        ))
+        .await,
+        "[1,2,3]"
+    );
+    assert_eq!(
+        h.value(&format!(
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x DESC) FROM {source}"
+        ))
+        .await,
+        "[3,2,1]"
+    );
+    assert_eq!(
+        h.value(&format!("SELECT ARRAY_AGG(x ORDER BY x) FROM {source}"))
+            .await,
+        "[1,2,3]"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_AGG(x) FROM (SELECT 1 x WHERE 1 = 0)")
+            .await,
+        "[]"
+    );
+    // NULL values are omitted.
+    assert_eq!(
+        h.value("SELECT ARRAY_AGG(x) FROM (SELECT 1 x UNION ALL SELECT NULL)")
+            .await,
+        "[1]"
+    );
+    assert_eq!(
+        h.value(
+            "SELECT ARRAY_AGG(DISTINCT x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
+        )
+        .await,
+        "[1,2]"
+    );
+    assert_eq!(
+        h.value(
+            "SELECT ARRAY_SORT(ARRAY_UNIQUE_AGG(x)) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT NULL)"
+        )
+        .await,
+        "[1,2]"
+    );
+    // Multiset semantics: the largest number of copies in one input array wins.
+    assert_eq!(
+        h.value(
+            "SELECT ARRAY_SORT(ARRAY_UNION_AGG(x)) FROM (SELECT ARRAY_CONSTRUCT(1,2) x UNION ALL SELECT ARRAY_CONSTRUCT(2,3))"
+        )
+        .await,
+        "[1,2,3]"
+    );
+    assert_eq!(
+        h.value(
+            "SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0,2.0) a UNION ALL SELECT ARRAY_CONSTRUCT(3.0,4.0))"
+        )
+        .await,
+        "[4.0,6.0]"
+    );
+    // GROUP BY, and the window form Snowflake documents.
+    let grouped = h
+        .rows(
+            "SELECT g, ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) FROM (SELECT 1 g, 'a' x UNION ALL SELECT 1, 'b' UNION ALL SELECT 2, 'c') GROUP BY g ORDER BY g",
+        )
+        .await;
+    assert_eq!(
+        grouped,
+        vec![
+            vec!["1".to_string(), "[\"a\",\"b\"]".to_string()],
+            vec!["2".to_string(), "[\"c\"]".to_string()],
+        ]
+    );
+    let window = h
+        .rows("SELECT ARRAY_SORT(ARRAY_UNIQUE_AGG(x) OVER (PARTITION BY g)) FROM (SELECT 1 g, 1 x UNION ALL SELECT 1, 2)")
+        .await;
+    assert_eq!(
+        window,
+        vec![vec!["[1,2]".to_string()], vec!["[1,2]".to_string()]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flatten_reads_aggregate_and_function_results() {
+    let mut h = Harness::new().await;
+    // Used to fail with "Invalid qualifier __sf_base": the generated derived
+    // table had no alias.
+    let rows = h
+        .rows(
+            "SELECT f.value FROM (SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) a FROM (SELECT 1 x UNION ALL SELECT 2)), LATERAL FLATTEN(INPUT => a) f",
+        )
+        .await;
+    assert_eq!(rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
+    let rows = h
+        .rows("SELECT f.value FROM TABLE(FLATTEN(INPUT => ARRAY_CONSTRUCT('a','b'))) f")
+        .await;
+    assert_eq!(
+        rows,
+        vec![vec!["\"a\"".to_string()], vec!["\"b\"".to_string()]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documented_argument_errors_are_reported() {
+    let mut h = Harness::new().await;
+    assert!(
+        h.error("SELECT ARRAY_FLATTEN([1,2])")
+            .await
+            .contains("requires an ARRAY of ARRAYs")
+    );
+    assert!(
+        h.error("SELECT ARRAY_GENERATE_RANGE(0, 5, 0)")
+            .await
+            .contains("step cannot be 0")
+    );
+    assert!(
+        h.error("SELECT ARRAYS_TO_OBJECT(['a'], [1,2])")
+            .await
+            .contains("unequal lengths")
+    );
+    assert!(
+        h.error("SELECT ARRAYS_TO_OBJECT([1], [2])")
+            .await
+            .contains("does not have string type")
+    );
+    assert!(
+        h.error(
+            "SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1) a UNION ALL SELECT ARRAY_CONSTRUCT(1,2))"
+        )
+        .await
+        .contains("mismatched lengths")
+    );
+    assert!(
+        h.error("SELECT ARRAY_SIZE()")
+            .await
+            .to_ascii_lowercase()
+            .contains("array_size")
+    );
+    assert!(
+        h.error("SELECT BITMAP_TO_ARRAY('x')")
+            .await
+            .contains("BITMAP_TO_ARRAY is not available")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_select_keeps_array_values_and_types() {
+    let mut h = Harness::new().await;
+    h.rows("CREATE TABLE dst (a ARRAY, b BOOLEAN)").await;
+    h.rows("INSERT INTO dst SELECT ARRAY_SORT([3,1]), ARRAY_CONTAINS('a', ['a'])")
+        .await;
+    let (columns, rows) = h.try_run("SELECT a, b FROM dst").await.unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|(_, wire)| wire.clone())
+            .collect::<Vec<_>>(),
+        vec!["array".to_string(), "boolean".to_string()]
+    );
+    assert_eq!(rows, vec![vec!["[1,3]".to_string(), "true".to_string()]]);
+}

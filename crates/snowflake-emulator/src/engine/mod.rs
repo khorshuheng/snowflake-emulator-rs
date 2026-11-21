@@ -1,3 +1,4 @@
+mod array_udf;
 pub mod bindings;
 mod cast_rewrite;
 mod copy_into;
@@ -1275,6 +1276,10 @@ impl Engine {
                 let LogicalExpr::AggregateFunction(function) = expression else {
                     return None;
                 };
+                // The array aggregates return ARRAY whatever their argument is.
+                if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
                 let is_sum = function.func.name().eq_ignore_ascii_case("sum");
                 let is_avg = function.func.name().eq_ignore_ascii_case("avg");
                 if !is_sum && !is_avg {
@@ -1325,6 +1330,23 @@ impl Engine {
                     }
                 }
                 None
+            }
+            // `ARRAY_UNIQUE_AGG(x) OVER (...)` returns ARRAY; the projection
+            // over it only carries a column name, so the window node has to be
+            // asked about the expression at this position.
+            LogicalPlan::Window(window) => {
+                // The window node's schema is the input columns followed by one
+                // column per window expression.
+                let position = index.checked_sub(window.input.schema().fields().len())?;
+                let expression = window.window_expr.get(position)?;
+                if let LogicalExpr::WindowFunction(function) = expression
+                    && let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(udaf) =
+                        &function.fun
+                    && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
+                {
+                    return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
+                }
+                Box::pin(self.declared_from_plan(session, &window.input, index)).await
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 Box::pin(self.declared_from_plan(session, &alias.input, index)).await
@@ -1389,12 +1411,23 @@ impl Engine {
                     return Some(inherited);
                 }
                 json_udf::function_type(name)
+                    .or_else(|| array_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| dt_udf::function_type(name))
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
                     .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
+            }
+            // `ARRAY_UNIQUE_AGG(x) OVER (...)` keeps returning ARRAY.
+            LogicalExpr::WindowFunction(window) => {
+                let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(function) =
+                    &window.fun
+                else {
+                    return None;
+                };
+                array_udf::aggregate_type(function.name())
+                    .map(|snowflake_type| DeclaredColumn::new(function.name(), snowflake_type))
             }
             _ => None,
         }

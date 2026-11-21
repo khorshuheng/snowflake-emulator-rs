@@ -12,16 +12,23 @@
 //! | `v['a']` | `sf_json_get(v, 'a')` |
 //! | `v:a::VARCHAR` | `sf_json_text(sf_json_get(v, 'a'))` |
 //! | `v:a = 'x'` | `sf_json_get(v, 'a') = to_variant('x')` |
+//!
+//! Array literals (`[1, 2]`, `ARRAY[1, 2]`) and casts to `ARRAY`/`OBJECT` are
+//! rewritten too: DataFusion plans a literal as an Arrow `List` (which none of
+//! the emulator's array functions read) and cannot plan `ARRAY` as a cast target
+//! without an element type.
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, ExactNumberInfo, Expr, JsonPath,
-    JsonPathElem, Statement, Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, ExactNumberInfo, Expr,
+    FunctionArg, FunctionArgExpr, FunctionArguments, JsonPath, JsonPathElem, Query, Statement,
+    Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
-use crate::engine::json_udf;
+use crate::engine::query_names::{apply_projection_names, projection_names};
+use crate::engine::{array_udf, json_udf};
 
 /// Names of semi-structured columns visible to the statement being rewritten.
 /// Only used to recognise bare column references; every other form is detected
@@ -59,10 +66,27 @@ impl JsonContext {
 
 struct JsonVisitor<'a> {
     context: &'a JsonContext,
+    /// Original text of each unnamed projection, so a rewritten expression keeps
+    /// the column name Snowflake would have shown instead of the UDF's.
+    projections: Vec<Vec<Option<String>>>,
 }
 
 impl VisitorMut for JsonVisitor<'_> {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.projections.push(projection_names(&query.body));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let Some(originals) = self.projections.pop() else {
+            return ControlFlow::Continue(());
+        };
+        let mut cursor = 0usize;
+        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         if let Some(rewritten) = rewrite_expr(expr, self.context) {
@@ -74,12 +98,61 @@ impl VisitorMut for JsonVisitor<'_> {
 
 /// Rewrite every semi-structured access in `statement` in place.
 pub fn rewrite_statement(statement: &mut Statement, context: &JsonContext) {
-    let mut visitor = JsonVisitor { context };
+    let mut visitor = JsonVisitor {
+        context,
+        projections: Vec::new(),
+    };
     let _ = statement.visit(&mut visitor);
 }
 
 fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
     match expr {
+        // `[1, 2]` / `ARRAY[1, 2]`: an ARRAY constant. DataFusion plans these as
+        // `make_array(...)`, an Arrow `List`, while every array function here
+        // and `FLATTEN` read the JSON-text representation.
+        Expr::Array(array) => {
+            let mut elements = array.elem.clone();
+            for element in &mut elements {
+                wrap_element(element, context);
+            }
+            Some(json_udf_expr("array_construct", elements))
+        }
+        // Array functions that take semi-structured *elements* get those
+        // arguments wrapped in `to_variant` when they are SQL-typed: a
+        // `VARCHAR` becomes a JSON string, a number stays a number and
+        // `PARSE_JSON('null')` stays a JSON null, so the function can parse the
+        // element unambiguously.
+        Expr::Function(function) => {
+            let name = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.clone())?;
+            let elements = array_udf::element_args(&name)?;
+            let mut function = function.clone();
+            let args = match &mut function.args {
+                FunctionArguments::List(list) => &mut list.args,
+                _ => return None,
+            };
+            let mut changed = false;
+            for (position, arg) in args.iter_mut().enumerate() {
+                let wrap = match elements {
+                    array_udf::ElementArgs::All => true,
+                    array_udf::ElementArgs::Positions(positions) => positions.contains(&position),
+                };
+                if !wrap {
+                    continue;
+                }
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+                    continue;
+                };
+                if wrap_element(expr, context) {
+                    changed = true;
+                }
+            }
+            changed.then_some(Expr::Function(function))
+        }
         Expr::JsonAccess { value, path } => {
             let segments = json_path_segments(path)?;
             json_access_expr((**value).clone(), segments)
@@ -97,6 +170,13 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             data_type,
             ..
         } => {
+            // `CAST(x AS ARRAY)` / `x::ARRAY` is a documented way to validate a
+            // semi-structured document, and `ARRAY` has no Arrow equivalent.
+            // The assertion helpers keep the canonical text and raise on a
+            // document of the wrong shape.
+            if let Some(function) = container_cast_function(data_type) {
+                return Some(json_udf_expr(function, vec![(**inner).clone()]));
+            }
             if !is_variant_expression(inner, context) {
                 return None;
             }
@@ -406,6 +486,26 @@ fn variant_cast_target(data_type: &SqlDataType) -> Option<SqlDataType> {
     }
 }
 
+/// The assertion function for a cast to a semi-structured container type.
+///
+/// `ARRAY` without an element type and `OBJECT` have no Arrow target, and the
+/// cast is a shape check rather than a conversion.
+fn container_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
+    match data_type {
+        SqlDataType::Array(datafusion::sql::sqlparser::ast::ArrayElemTypeDef::None) => {
+            Some("sf_json_array")
+        }
+        SqlDataType::Custom(name, arguments) if arguments.is_empty() => {
+            match name.to_string().to_uppercase().as_str() {
+                "ARRAY" => Some("sf_json_array"),
+                "OBJECT" => Some("sf_json_object"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn is_text_cast(data_type: &SqlDataType) -> bool {
     matches!(
         data_type,
@@ -432,14 +532,16 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
             .last()
             .and_then(|part| part.as_ident())
             .and_then(|ident| {
-                json_udf::function_type(&ident.value).map(|snowflake_type| {
-                    matches!(
-                        snowflake_type,
-                        crate::model::types::SnowflakeType::Variant
-                            | crate::model::types::SnowflakeType::Object
-                            | crate::model::types::SnowflakeType::Array
-                    )
-                })
+                json_udf::function_type(&ident.value)
+                    .or_else(|| array_udf::function_type(&ident.value))
+                    .map(|snowflake_type| {
+                        matches!(
+                            snowflake_type,
+                            crate::model::types::SnowflakeType::Variant
+                                | crate::model::types::SnowflakeType::Object
+                                | crate::model::types::SnowflakeType::Array
+                        )
+                    })
             })
             .unwrap_or(false),
         _ => context.is_variant_column(expr),
@@ -448,6 +550,16 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
 
 fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {
     crate::engine::tz_udf::function_expr(name, args)
+}
+
+/// Wrap a SQL-typed element argument in `to_variant` so the array function
+/// receives canonical JSON; semi-structured arguments already are.
+fn wrap_element(expr: &mut Expr, context: &JsonContext) -> bool {
+    if is_variant_expression(expr, context) {
+        return false;
+    }
+    *expr = json_udf_expr("to_variant", vec![expr.clone()]);
+    true
 }
 
 fn string_literal(text: &str) -> Expr {
@@ -602,7 +714,7 @@ mod tests {
     fn dot_notation_becomes_json_get() {
         assert_eq!(
             rewrite("SELECT v:a.b FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a.b') FROM t"
+            "SELECT sf_json_get(v, 'a.b') AS \"v:a.b\" FROM t"
         );
     }
 
@@ -610,7 +722,7 @@ mod tests {
     fn array_index_becomes_json_get() {
         assert_eq!(
             rewrite("SELECT v:a[0].b FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a[0].b') FROM t"
+            "SELECT sf_json_get(v, 'a[0].b') AS \"v:a[0].b\" FROM t"
         );
     }
 
@@ -619,7 +731,7 @@ mod tests {
         // The path literal uses `['key']` segments for every bracket form.
         assert_eq!(
             rewrite("SELECT v['a']['b c'] FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a[''b c'']') FROM t"
+            "SELECT sf_json_get(v, 'a[''b c'']') AS \"v['a']['b c']\" FROM t"
         );
     }
 
@@ -627,7 +739,7 @@ mod tests {
     fn cast_of_variant_becomes_json_text() {
         assert_eq!(
             rewrite("SELECT v:a::VARCHAR FROM t", &["v"]),
-            "SELECT sf_json_text(sf_json_get(v, 'a')) FROM t"
+            "SELECT sf_json_text(sf_json_get(v, 'a')) AS \"v:a::VARCHAR\" FROM t"
         );
     }
 
@@ -635,7 +747,7 @@ mod tests {
     fn numeric_cast_target_is_translated() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER FROM t", &["v"]),
-            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) FROM t"
+            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) AS \"v:a::NUMBER\" FROM t"
         );
     }
 
@@ -643,7 +755,7 @@ mod tests {
     fn flat_accessors_are_recognised_as_variants() {
         assert_eq!(
             rewrite("SELECT sf_flat_value(x)::NUMBER FROM t", &[]),
-            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) FROM t"
+            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) AS \"sf_flat_value(x)::NUMBER\" FROM t"
         );
     }
 
@@ -651,7 +763,7 @@ mod tests {
     fn explicit_number_cast_keeps_precision() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
-            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) FROM t"
+            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
         );
     }
 
@@ -688,15 +800,15 @@ mod tests {
     fn dynamic_and_double_quoted_bracket_keys() {
         assert_eq!(
             rewrite("SELECT v[\"a\"] FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a') FROM t"
+            "SELECT sf_json_get(v, 'a') AS \"v[\"\"a\"\"]\" FROM t"
         );
         assert_eq!(
             rewrite("SELECT v[$1] FROM t", &["v"]),
-            "SELECT get(v, $1) FROM t"
+            "SELECT get(v, $1) AS \"v[$1]\" FROM t"
         );
         assert_eq!(
             rewrite("SELECT v['a'][$1] FROM t", &["v"]),
-            "SELECT get(sf_json_get(v, 'a'), $1) FROM t"
+            "SELECT get(sf_json_get(v, 'a'), $1) AS \"v['a'][$1]\" FROM t"
         );
     }
 
@@ -709,7 +821,7 @@ mod tests {
         // Subscripts are always semi-structured access in Snowflake.
         assert_eq!(
             rewrite("SELECT a[0] FROM t", &[]),
-            "SELECT sf_json_get(a, '[0]') FROM t"
+            "SELECT sf_json_get(a, '[0]') AS \"a[0]\" FROM t"
         );
     }
 }

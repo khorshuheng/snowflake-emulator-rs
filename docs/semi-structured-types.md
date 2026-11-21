@@ -204,9 +204,59 @@ SELECT src['salesperson']['name']  FROM car_sales;
 | `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
 
-Sources: [docs: `functions/object_construct`, `object_construct_keep_null`,
-`array_construct`, `array_agg`, `object_keys`, `array_size`, `typeof`,
-`object_insert`, `array_append`].
+### Array functions (`engine/array_udf.rs`)
+
+Every documented `ARRAY_*`/`ARRAYS_*` function is implemented as a JSON-text
+UDF except `BITMAP_TO_ARRAY`, which needs Snowflake's bitmap binary format and
+the `BITMAP_*` producers (neither exists here) and is registered as a clear
+error instead.
+
+| Function | Shape | Semantics implemented |
+|---|---|---|
+| `ARRAY_CONSTRUCT([e, …])` | → `ARRAY` | `()` → `[]`; SQL NULL element → JSON `null` (`undefined` has no JSON form). |
+| `ARRAY_CONSTRUCT_COMPACT` | → `ARRAY` | SQL NULL arguments skipped. |
+| `ARRAY_CONSTRUCT_STRUCTURED` | → `ARRAY` | Structured element types are not modelled, so this builds the same mixed-type array as `ARRAY_CONSTRUCT`; still requires ≥1 argument. |
+| `ARRAY_APPEND` / `ARRAY_PREPEND` | → `ARRAY` | NULL array → NULL. |
+| `ARRAY_CAT` | → `ARRAY` | Either argument NULL → NULL. |
+| `ARRAY_COMPACT` | → `ARRAY` | JSON `null` elements dropped (the only null an array can hold here). |
+| `ARRAY_CONTAINS(v, arr)` | → `BOOLEAN` | NULL value → TRUE iff a NULL element exists, else NULL; JSON null matches JSON null; numbers compare across representations (`5` = `5.00`), strings do not. |
+| `ARRAY_DISTINCT` | → `ARRAY` | First occurrence kept; NULL is a value like any other. |
+| `ARRAY_EXCEPT` / `ARRAY_INTERSECTION` | → `ARRAY` | Multiset ("bag") semantics — one copy removed/kept per copy in the other array. |
+| `ARRAY_FLATTEN` | → `ARRAY` | One level; a NULL element (or element that is not an array) → NULL / error. |
+| `ARRAY_GENERATE_RANGE(start, stop[, step])` | → `ARRAY` | Exclusive `stop`, negative steps, `step` 0 rejected, 10 M-element cap. |
+| `ARRAY_INSERT(arr, pos, e)` | → `ARRAY` | Negative `pos` counts from the back; past-the-end pads with JSON null (`undefined` has no JSON form). |
+| `ARRAY_MAX` / `ARRAY_MIN` | → `VARIANT` | NULL elements skipped; Snowflake's VARIANT ordering (§7). |
+| `ARRAY_POSITION(v, arr)` | → `INTEGER` | 0-based; NULL value finds the first NULL; missing → NULL. |
+| `ARRAY_REMOVE` | → `ARRAY` | All equal copies removed; a NULL value returns NULL (unlike `ARRAY_CONTAINS`). |
+| `ARRAY_REMOVE_AT(arr, pos)` | → `ARRAY` | Negative `pos` counts from the back; out of range leaves the array unchanged. |
+| `ARRAY_REPEAT(e, count)` | → `ARRAY` | `count ≤ 0` → `[]`; NULL count → NULL. |
+| `ARRAY_REVERSE` / `ARRAY_SLICE` | → `ARRAY` | Python-style bounds; `to` exclusive, negatives from the end. |
+| `ARRAY_SORT(arr[, asc[, nulls_first]])` | → `ARRAY` | Defaults `asc=TRUE`, `nulls_first=!asc`; VARIANT ordering. |
+| `ARRAYS_OVERLAP(a, b)` | → `BOOLEAN` | Either NULL → NULL; objects must be identical to match. |
+| `ARRAYS_TO_OBJECT(keys, values)` | → `OBJECT` | NULL key drops the pair, NULL value kept; non-string key / unequal lengths raise. |
+| `ARRAYS_ZIP([arr, …])` | → `ARRAY` | One object per index with keys `$1`…`$n`; shorter inputs padded with JSON null. |
+| `BITMAP_TO_ARRAY` | → error | Not available without Snowflake's bitmap format. |
+
+Aggregates (`array_agg`, `array_unique_agg`, `array_union_agg`, `array_sum`) are
+`AggregateUDF`s returning canonical JSON text:
+
+| Function | Semantics implemented |
+|---|---|
+| `ARRAY_AGG([DISTINCT] e)` | NULL values omitted, empty input → `[]`. `WITHIN GROUP (ORDER BY …)` (and the inline `ORDER BY` form) is honoured by sorting the accumulated `(key, value)` pairs, so it needs no pre-sorted input; directions and `NULLS FIRST/LAST` follow the sort options. |
+| `ARRAY_UNIQUE_AGG(e)` | NULLs omitted, first occurrence kept, empty → `[]`. |
+| `ARRAY_UNION_AGG(e)` | Multiset union: a value appears as often as its largest count in any one input array; NULLs (rows and elements) ignored; empty → `[]`. |
+| `ARRAY_SUM(arr)` | Element-wise sum across rows; mismatched lengths raise; an all-NULL position stays NULL; empty group → NULL. |
+| `ARRAY_UNIQUE_AGG(x) OVER (…)` etc. | Work as window functions; the result column is still declared `ARRAY`. |
+
+Arguments that Snowflake types as `VARIANT` (`ARRAY_CONTAINS(v, arr)`,
+`ARRAY_APPEND(arr, e)`, `ARRAY_CONSTRUCT(e, …)`, …) are wrapped in `to_variant`
+by `json_rewrite` when the argument is SQL-typed. That is what makes the
+difference between `'5'` (a JSON string) and `5` (a number) survive into the
+function, and what keeps `PARSE_JSON('null')` a JSON null instead of the string
+`"null"`.
+
+Sources: [docs: `functions/array_*`, `functions/arrays_*`,
+`functions/bitmap_to_array`].
 
 ---
 
@@ -638,10 +688,25 @@ All phases are implemented, including Phase 6 (`FLATTEN`).
 1. `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's `undefined` element
    has no JSON form. The difference is only observable in the rendered array
    text, and representing it would require a non-JSON storage form for every
-   array value, so it is deliberately not modelled.
+   array value, so it is deliberately not modelled. Consequences: `ARRAY_MIN`/
+   `ARRAY_MAX`/`ARRAY_SUM` ignore JSON null elements (Snowflake compares JSON
+   nulls), and `ARRAY_INSERT` pads with JSON null where Snowflake uses
+   `undefined`.
 2. `FLATTEN` with SQL NULL input yields no rows — the docs do not specify it.
 3. DataFusion requires unique projection expression names, so the same expression
    cannot be selected twice without aliases (this also applies to `SELECT 1, 1`).
+4. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
+   `ARRAY_CONSTRUCT_STRUCTURED` returns a semi-structured array and `ARRAY_SUM`
+   accepts any numeric array rather than requiring `ARRAY(FLOAT)`.
+5. `BITMAP_TO_ARRAY` raises: there is no bitmap binary format and no `BITMAP_*`
+   aggregate to produce one.
+6. `ARRAY_MAX`/`ARRAY_MIN` order mixed element types by Snowflake's VARIANT
+   type ranking (NULL < BOOLEAN < NUMBER < VARCHAR < ARRAY < OBJECT) instead of
+   raising the way Snowflake does for incomparable types.
+7. `CREATE TABLE AS SELECT` re-enters the planner from text with only the
+   string/date/number rewrites applied, so `json_rewrite` (array literals,
+   `to_variant` wrapping, variant access) does not run for that statement form.
+   `INSERT … SELECT` does go through it and is fully supported.
 
 ### Review findings and their fixes
 

@@ -321,7 +321,7 @@ fn base_table_name(select: &Select) -> Option<String> {
 /// `base_columns` supplies the columns of the single base relation, used to
 /// expand `*` without leaking the generated struct column.
 pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenContext {
-    let (specs, base) = match classify(&select.from) {
+    let (specs, mut base) = match classify(&select.from) {
         Some(result) => result,
         None => return FlattenContext::default(),
     };
@@ -329,9 +329,16 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
         return FlattenContext::default();
     }
 
-    let base_alias = base
-        .as_ref()
-        .map(|factor| factor_alias(factor).unwrap_or_else(|| BASE_FALLBACK_ALIAS.to_string()));
+    // A derived base table without an alias would leave the generated
+    // projection's `<alias>.*` unbound ("Invalid qualifier __sf_base"), which
+    // is what `FLATTEN` over an unaliased subquery — including one that
+    // aggregates, e.g. `FLATTEN(INPUT => ARRAY_AGG(x))` — used to hit.
+    if let Some(factor) = base.as_mut()
+        && factor_alias(factor).is_none()
+    {
+        attach_alias(factor, BASE_FALLBACK_ALIAS);
+    }
+    let base_alias = base.as_ref().and_then(factor_alias);
 
     let mut current = base;
     let mut level_alias = base_alias.clone();
@@ -672,6 +679,21 @@ fn factor_alias(factor: &TableFactor) -> Option<String> {
             alias.as_ref().map(|alias| alias.name.value.clone())
         }
         _ => None,
+    }
+}
+
+fn attach_alias(factor: &mut TableFactor, alias: &str) {
+    let target = Some(TableAlias {
+        explicit: true,
+        name: Ident::new(alias),
+        columns: Vec::new(),
+        at: None,
+    });
+    match factor {
+        TableFactor::Table { alias: slot, .. }
+        | TableFactor::Derived { alias: slot, .. }
+        | TableFactor::TableFunction { alias: slot, .. } => *slot = target,
+        _ => {}
     }
 }
 
