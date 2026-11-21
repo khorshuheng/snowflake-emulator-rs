@@ -80,8 +80,8 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
   `IFF`)
-- `RESAMPLE`, `SEMANTIC_VIEW`, and correlated `LATERAL` subqueries. These
-  report an error instead of being ignored
+- `SEMANTIC_VIEW`, and correlated `LATERAL` subqueries. These report an error
+  instead of being ignored
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -513,6 +513,31 @@ nothing is materialized. This matches Snowflake's documented
   (and only that session). A temporary table that shadows a permanent one is
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
+
+## Resampling
+
+`RESAMPLE` fills the gaps in a time series (`sql-reference/constructs/resample`).
+`sqlparser` cannot parse the clause, so it is lifted out of the statement text and
+the rows are resampled in the emulator:
+
+```sql
+SELECT * FROM sensor RESAMPLE(USING unixtime INCREMENT BY 1);
+SELECT * FROM temps  RESAMPLE(USING observed INCREMENT BY INTERVAL '5 minutes'
+                              PARTITION BY city
+                              METADATA_COLUMNS IS_GENERATED() AS gen, BUCKET_START());
+```
+
+- Input rows are returned unchanged; a bucket with no input row contributes one
+  generated row whose time column is the bucket start, partition columns keep their
+  values, and all other columns are `NULL`.
+- Buckets are aligned to 1970-01-01 (numeric increments divide the value,
+  `INTERVAL` increments divide the timestamp's own ticks), so the alignment matches
+  Snowflake for both `NUMBER` and `TIMESTAMP_NTZ` time columns.
+- `PARTITION BY` resamples each combination independently; `METADATA_COLUMNS`
+  adds `IS_GENERATED()` and/or `BUCKET_START()`.
+- `RESAMPLE` is applied before the statement's `WHERE`, as documented.
+- Intervals of months, quarters or years are rejected: they cannot be expressed as
+  a fixed number of seconds.
 
 ## Row pattern recognition
 

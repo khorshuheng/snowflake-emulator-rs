@@ -243,56 +243,6 @@ fn starts_with_word(characters: &[char], word: &str) -> bool {
     }
 }
 
-/// `RESAMPLE(...)` is a `FROM` clause `sqlparser` cannot parse, so it is
-/// recognised from the text to report why it is unsupported instead of a
-/// generic parse error. See `sql-reference/constructs/resample`.
-pub fn uses_resample(sql: &str) -> bool {
-    let characters: Vec<char> = sql.chars().collect();
-    let mut index = 0;
-    let mut quote: Option<char> = None;
-    while index < characters.len() {
-        let character = characters[index];
-        if let Some(open) = quote {
-            if character == open {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        match character {
-            '\'' | '"' => {
-                quote = Some(character);
-                index += 1;
-            }
-            '-' if characters.get(index + 1) == Some(&'-') => {
-                while index < characters.len() && characters[index] != '\n' {
-                    index += 1;
-                }
-            }
-            _ if character.is_ascii_alphabetic() || character == '_' => {
-                let start = index;
-                while index < characters.len()
-                    && (characters[index].is_ascii_alphanumeric() || characters[index] == '_')
-                {
-                    index += 1;
-                }
-                let word = characters[start..index].iter().collect::<String>();
-                if word.eq_ignore_ascii_case("resample") {
-                    let mut lookahead = index;
-                    while lookahead < characters.len() && characters[lookahead].is_whitespace() {
-                        lookahead += 1;
-                    }
-                    if characters.get(lookahead) == Some(&'(') {
-                        return true;
-                    }
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    false
-}
-
 /// Rewrite every `SELECT` in a statement into planner-friendly syntax.
 pub async fn rewrite_statement(
     session: &Session,
@@ -2713,10 +2663,13 @@ async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<Strin
         [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
         _ => return None,
     };
-    let provider = session
-        .table_provider(&database, &schema, &table)
-        .await
-        .ok()?;
+    let provider = match session.table_provider(&database, &schema, &table).await {
+        Ok(provider) => provider,
+        Err(error) => {
+            tracing::debug!("resolve {database}.{schema}.{table}: {error}");
+            return None;
+        }
+    };
     if let Some(snowflake) =
         (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
     {

@@ -994,3 +994,129 @@ async fn match_recognize_rejects_unsupported_patterns() {
         );
     }
 }
+
+#[tokio::test]
+async fn resample_fills_missing_points() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sensor (device VARCHAR, unixtime INTEGER, temp NUMBER(6,4))")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO sensor VALUES ('D3', 100, 36.11), ('D3', 101, 35.29), \
+             ('D3', 102, 40.00), ('D3', 104, 38.04)",
+        )
+        .await;
+
+    // Input rows keep their own values; the missing 103 becomes a generated row.
+    let result = harness
+        .exec("SELECT * FROM sensor RESAMPLE(USING unixtime INCREMENT BY 1) ORDER BY unixtime")
+        .await;
+    assert_eq!(column_names(&result), vec!["DEVICE", "UNIXTIME", "TEMP"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["D3", "100", "36.1100"],
+            vec!["D3", "101", "35.2900"],
+            vec!["D3", "102", "40.0000"],
+            vec!["", "103", ""],
+            vec!["D3", "104", "38.0400"],
+        ]
+    );
+
+    // Metadata columns mark generated rows and expose the bucket start.
+    let result = harness
+        .exec(
+            "SELECT * FROM sensor RESAMPLE(USING unixtime INCREMENT BY 2 \
+             METADATA_COLUMNS IS_GENERATED() AS gen, BUCKET_START()) ORDER BY unixtime",
+        )
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["DEVICE", "UNIXTIME", "TEMP", "GEN", "BUCKET_START"]
+    );
+    let rows = rows(&result);
+    assert_eq!(
+        rows.len(),
+        4,
+        "two rows share bucket 100, then 102 and 104: {rows:?}"
+    );
+    assert_eq!(rows[0], vec!["D3", "100", "36.1100", "false", "100"]);
+    assert_eq!(rows[1], vec!["D3", "101", "35.2900", "false", "100"]);
+    assert_eq!(rows[2], vec!["D3", "102", "40.0000", "false", "102"]);
+    assert_eq!(rows[3], vec!["D3", "104", "38.0400", "false", "104"]);
+}
+
+#[tokio::test]
+async fn resample_over_timestamps_fills_each_partition() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE temps (city VARCHAR, observed TIMESTAMP_NTZ, deg INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO temps VALUES \
+             ('Big Bear', '2024-01-01 00:00:00', 10), ('Big Bear', '2024-01-01 00:15:00', 12), \
+             ('Atlanta', '2024-01-01 00:05:00', 20)",
+        )
+        .await;
+
+    let result = harness
+        .exec(
+            "SELECT * FROM temps RESAMPLE(USING observed INCREMENT BY INTERVAL '5 minutes' \
+             PARTITION BY city) ORDER BY city, observed",
+        )
+        .await;
+    let rows = rows(&result);
+    assert_eq!(
+        rows.len(),
+        5,
+        "one Atlanta row, four Big Bear buckets: {rows:?}"
+    );
+    // Generated rows keep the partition value and the bucket start, with NULLs
+    // everywhere else.
+    assert_eq!(rows[0], vec!["Atlanta", "2024-01-01T00:05:00", "20"]);
+    assert_eq!(rows[1], vec!["Big Bear", "2024-01-01T00:00:00", "10"]);
+    assert_eq!(rows[2], vec!["Big Bear", "2024-01-01T00:05:00", ""]);
+    assert_eq!(rows[3], vec!["Big Bear", "2024-01-01T00:10:00", ""]);
+    assert_eq!(rows[4], vec!["Big Bear", "2024-01-01T00:15:00", "12"]);
+}
+
+#[tokio::test]
+async fn resample_rejects_invalid_clauses() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE res (n INTEGER, observed TIMESTAMP_NTZ)")
+        .await;
+    harness
+        .exec("INSERT INTO res VALUES (1, '2024-01-01 00:00:00')")
+        .await;
+
+    for (sql, expected) in [
+        (
+            "SELECT * FROM res RESAMPLE(USING missing INCREMENT BY 1)",
+            "missing",
+        ),
+        (
+            "SELECT * FROM res RESAMPLE(USING n INCREMENT BY 0)",
+            "positive",
+        ),
+        (
+            "SELECT * FROM res RESAMPLE(USING n INCREMENT BY INTERVAL '1 day')",
+            "date/time",
+        ),
+        (
+            "SELECT * FROM res RESAMPLE(USING observed INCREMENT BY INTERVAL '1 month')",
+            "not supported",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the clause must be rejected instead of guessed");
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}: unexpected error {error}"
+        );
+    }
+}

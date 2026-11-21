@@ -6,6 +6,7 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 mod match_recognize;
+mod resample;
 mod sample_udf;
 mod select_rewrite;
 pub mod session;
@@ -101,11 +102,6 @@ impl Engine {
             }
             return self.execute_text_stage_command(session, command).await;
         }
-        if select_rewrite::uses_resample(request.sql) {
-            return Err(EmulatorError::Unsupported(
-                "RESAMPLE is not implemented by this emulator".to_string(),
-            ));
-        }
         if select_rewrite::select_into_variable(request.sql) {
             return Err(EmulatorError::Unsupported(
                 "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator \
@@ -159,9 +155,14 @@ impl Engine {
         // Inline stage options are comma-filled before parsing, and
         // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
         // blanked out and the intent is handed to the engine.
+        // `RESAMPLE(...)` is a FROM clause sqlparser cannot parse, so it is
+        // rewritten into equivalent SQL before parsing.
+        let (resampled, resample_tables) = resample::rewrite(session, request.sql).await?;
+        let _resample_tables =
+            select_rewrite::TempTables::new(session.context.clone(), resample_tables);
         let normalized_sql = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
             &select_rewrite::strip_limit_from_clause(&stage_file_format::normalize_inline_options(
-                request.sql,
+                &resampled,
             )),
         ));
         let (normalized, transient_schemas) =
