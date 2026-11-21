@@ -80,8 +80,8 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
   `IFF`)
-- `SEMANTIC_VIEW`, and correlated `LATERAL` subqueries. These report an error
-  instead of being ignored
+- Correlated `LATERAL` subqueries (the planner reports them; `JOIN LATERAL
+  FLATTEN` works)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -527,6 +527,35 @@ table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 Materialized views and `ALTER VIEW` are not implemented.
+
+## Semantic views
+
+`CREATE [OR REPLACE] SEMANTIC VIEW` stores logical tables, the relationships
+between them, and named facts, dimensions and metrics
+(`sql-reference/sql/create-semantic-view`). `sqlparser` has no grammar for it, so
+the statement is parsed from its text and kept as a sidecar
+(`.sfemu_semantic_view.json`) next to the schema's tables.
+
+```sql
+CREATE OR REPLACE SEMANTIC VIEW sales_view
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (customer_id) REFERENCES c (id))
+  FACTS (o.amount AS o.amount)
+  DIMENSIONS (o.region AS o.region, c.name AS c.name)
+  METRICS (o.revenue AS SUM(o.amount), o.total_orders AS COUNT(*));
+
+SELECT * FROM SEMANTIC_VIEW(sales_view METRICS revenue DIMENSIONS region);
+```
+
+- The requested metrics/facts/dimensions are substituted by their definitions and
+  planned as one `SELECT … GROUP BY` over the logical tables, joined along the
+  declared relationships. Metrics aggregate, facts and dimensions do not.
+- The `WHERE` inside `SEMANTIC_VIEW(...)` takes the semantic names (they are
+  substituted by their definitions) and can also use table columns directly.
+- `DROP SEMANTIC VIEW` works; a name cannot be reused while it exists.
+- Ignored because they do not change results: `LABELS`, `WITH SYNONYMS`, `TAG`
+  and the AI/Cortex clauses. Not supported: window-function metrics,
+  `NON ADDITIVE BY`, `USING (relationship)`, and `SHOW`/`DESCRIBE SEMANTIC VIEW`.
 
 ## Resampling
 

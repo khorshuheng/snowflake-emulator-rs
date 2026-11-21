@@ -9,6 +9,7 @@ mod match_recognize;
 mod resample;
 mod sample_udf;
 mod select_rewrite;
+mod semantic_view;
 pub mod session;
 mod stage;
 mod stage_file_format;
@@ -155,6 +156,24 @@ impl Engine {
         // Inline stage options are comma-filled before parsing, and
         // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
         // blanked out and the intent is handed to the engine.
+        // `CREATE`/`DROP SEMANTIC VIEW` have no `sqlparser` grammar and are
+        // handled from the statement text.
+        if !request.describe_only && semantic_view::is_create(request.sql) {
+            semantic_view::create(&self.catalog, session, request.sql).await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateView,
+                "Semantic view successfully created.",
+            ));
+        }
+        if !request.describe_only && semantic_view::is_drop(request.sql) {
+            semantic_view::drop_view(&self.catalog, session, request.sql).await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::DropView,
+                "Statement executed successfully.",
+            ));
+        }
         // `RESAMPLE(...)` is a FROM clause sqlparser cannot parse, so it is
         // rewritten into equivalent SQL before parsing.
         let (resampled, resample_tables) = resample::rewrite(session, request.sql).await?;

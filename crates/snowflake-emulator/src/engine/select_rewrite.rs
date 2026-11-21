@@ -519,11 +519,9 @@ fn rewrite_factor<'a>(
             TableFactor::MatchRecognize { .. } => {
                 rewrite_match_recognize(session, factor, scope).await
             }
-            TableFactor::SemanticView { .. } => Err(EmulatorError::Unsupported(
-                "SEMANTIC_VIEW requires a semantic model, which this emulator does not \
-                 implement"
-                    .to_string(),
-            )),
+            TableFactor::SemanticView { .. } => {
+                crate::engine::semantic_view::expand(session, factor).await
+            }
             TableFactor::Derived { subquery, .. } => rewrite_query(session, subquery, scope).await,
             TableFactor::NestedJoin {
                 table_with_joins, ..

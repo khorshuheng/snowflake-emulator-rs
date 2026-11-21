@@ -589,26 +589,6 @@ async fn generator_and_identifier_are_queryable() {
 }
 
 #[tokio::test]
-async fn unimplemented_query_clauses_report_an_error() {
-    let mut harness = Harness::new().await;
-    harness.setup_employee().await;
-
-    for (sql, expected) in [(
-        "SELECT * FROM SEMANTIC_VIEW(model METRICS m DIMENSIONS d)",
-        "SEMANTIC_VIEW",
-    )] {
-        let error = harness
-            .try_exec(sql)
-            .await
-            .expect_err("the clause must be rejected instead of ignored");
-        assert!(
-            error.to_string().contains(expected),
-            "{sql}: unexpected error {error}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn join_lateral_flatten_is_a_row_source() {
     let mut harness = Harness::new().await;
     harness
@@ -1262,4 +1242,114 @@ async fn views_survive_a_restart() {
     let mut restarted = harness.restart().await;
     let result = restarted.exec("SELECT * FROM restart_view").await;
     assert_eq!(rows(&result), vec![vec!["1"]]);
+}
+
+#[tokio::test]
+async fn semantic_views_aggregate_named_metrics() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE orders (id INTEGER, customer_id INTEGER, region VARCHAR, amount NUMBER(10,2))")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO orders VALUES (1, 1, 'west', 10), (2, 1, 'west', 20), (3, 2, 'east', 30)",
+        )
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE customers (id INTEGER, name VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO customers VALUES (1, 'a'), (2, 'b')")
+        .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE SEMANTIC VIEW sales_view \
+               TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id)) \
+               RELATIONSHIPS (o (customer_id) REFERENCES c (id)) \
+               FACTS (o.amount AS o.amount) \
+               DIMENSIONS (o.region AS o.region, c.name AS c.name) \
+               METRICS (o.revenue AS SUM(o.amount), o.total_orders AS COUNT(*))",
+        )
+        .await;
+
+    // Metrics aggregate over the joined tables, grouped by the dimensions.
+    let result = harness
+        .exec(
+            "SELECT * FROM SEMANTIC_VIEW(sales_view METRICS revenue, total_orders \
+             DIMENSIONS region) ORDER BY region",
+        )
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["REVENUE", "TOTAL_ORDERS", "REGION"]
+    );
+    assert_eq!(
+        rows(&result),
+        vec![vec!["30.00", "1", "east"], vec!["30.00", "2", "west"]]
+    );
+
+    // A dimension reached through the relationship joins the other table.
+    let result = harness
+        .exec(
+            "SELECT * FROM SEMANTIC_VIEW(sales_view METRICS revenue DIMENSIONS name) ORDER BY name",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["30.00", "a"], vec!["30.00", "b"]]);
+
+    // Facts are not aggregated, and the predicate uses the semantic names.
+    let result = harness
+        .exec("SELECT * FROM SEMANTIC_VIEW(sales_view FACTS amount DIMENSIONS region) ORDER BY amount")
+        .await;
+    assert_eq!(rows(&result).len(), 3);
+    let result = harness
+        .exec("SELECT * FROM SEMANTIC_VIEW(sales_view METRICS revenue WHERE region = 'west')")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["30.00"]]);
+}
+
+#[tokio::test]
+async fn semantic_view_definitions_are_validated() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sv_orders (id INTEGER)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE SEMANTIC VIEW sv AS TABLES (o AS sv_orders) METRICS (o.n AS COUNT(*))")
+        .await;
+
+    for (sql, expected) in [
+        ("SELECT * FROM SEMANTIC_VIEW(sv METRICS missing)", "missing"),
+        (
+            "SELECT * FROM SEMANTIC_VIEW(absent METRICS n)",
+            "does not exist",
+        ),
+        (
+            "CREATE SEMANTIC VIEW sv TABLES (o AS sv_orders)",
+            "already exists",
+        ),
+        (
+            "CREATE SEMANTIC VIEW bad TABLES (o AS sv_orders) DIMENSIONS (x.y AS 1)",
+            "undeclared",
+        ),
+        (
+            "CREATE SEMANTIC VIEW no_tables DIMENSIONS (o.x AS 1)",
+            "TABLES",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the definition must be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}: unexpected error {error}"
+        );
+    }
+
+    harness.exec("DROP SEMANTIC VIEW sv").await;
+    let error = harness
+        .try_exec("SELECT * FROM SEMANTIC_VIEW(sv METRICS n)")
+        .await
+        .expect_err("the semantic view is gone");
+    assert!(error.to_string().contains("does not exist"), "{error}");
 }
