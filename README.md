@@ -482,6 +482,12 @@ Known limitations:
   `ARRAY_SUM` accepts any numeric array.
 - `BITMAP_TO_ARRAY` raises — there is no bitmap binary format, and no `BITMAP_*`
   aggregate that could produce one.
+- A single array result is capped at 10 M elements. `ARRAY_REPEAT`,
+  `ARRAY_INSERT` (padding) and `ARRAY_GENERATE_RANGE` raise above that instead of
+  materialising the array, because the 128 MB value limit is only checked once
+  the elements already exist.
+- `ARRAY_SUM` over a group whose arrays are all empty returns NULL (Snowflake
+  does not document that case); a group of only NULL arrays is also NULL.
 - `CREATE TABLE AS SELECT` (but not `INSERT ... SELECT`) takes a text path that
   skips the semi-structured rewrite, so array literals and element arguments
   there are not converted, and variant access such as `v:name` is unsupported

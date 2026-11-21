@@ -703,7 +703,14 @@ All phases are implemented, including Phase 6 (`FLATTEN`).
 6. `ARRAY_MAX`/`ARRAY_MIN` order mixed element types by Snowflake's VARIANT
    type ranking (NULL < BOOLEAN < NUMBER < VARCHAR < ARRAY < OBJECT) instead of
    raising the way Snowflake does for incomparable types.
-7. `CREATE TABLE AS SELECT` re-enters the planner from text with only the
+7. Array results are bounded at 10 M elements (`MAX_ELEMENTS` in
+   `engine/array_udf.rs`). `ARRAY_REPEAT`, `ARRAY_INSERT` padding and
+   `ARRAY_GENERATE_RANGE` raise rather than build more: the 128 MB value check
+   happens on the finished value, which is too late — the allocation failure
+   aborts the process instead of returning a SQL error. `ARRAY_SUM` over a group
+   whose arrays are all empty returns NULL, and `ARRAY_GENERATE_RANGE` values are
+   computed in `i128` so `i64` edges cannot overflow.
+8. `CREATE TABLE AS SELECT` re-enters the planner from text with only the
    string/date/number rewrites applied, so `json_rewrite` (array literals,
    `to_variant` wrapping, variant access) does not run for that statement form.
    `INSERT … SELECT` does go through it and is fully supported.

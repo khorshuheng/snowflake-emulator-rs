@@ -460,3 +460,67 @@ async fn insert_select_keeps_array_values_and_types() {
     );
     assert_eq!(rows, vec![vec!["[1,3]".to_string(), "true".to_string()]]);
 }
+
+/// Regression tests for the review findings: each of these previously panicked,
+/// aborted the process, or reported an error for a valid query.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_element_counts_are_rejected_not_allocated() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        (
+            "SELECT ARRAY_INSERT([], 9223372036854775807, 9)",
+            "ARRAY_INSERT would pad to",
+        ),
+        (
+            "SELECT ARRAY_REPEAT('x', 9223372036854775807)",
+            "ARRAY_REPEAT would produce",
+        ),
+        (
+            "SELECT ARRAY_GENERATE_RANGE(9223372036854775807, -9223372036854775808, -1)",
+            "caps array results",
+        ),
+    ] {
+        let error = h.error(sql).await;
+        assert!(error.contains(expected), "{sql} -> {error}");
+    }
+    // The same range near the top of the i64 range is valid and must not wrap.
+    assert_eq!(
+        h.value("SELECT ARRAY_GENERATE_RANGE(0, 9223372036854775807, 4611686018427387904)")
+            .await,
+        "[0,4611686018427387904]"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn array_sum_ignores_null_array_rows_across_partitions() {
+    let mut h = Harness::new().await;
+    // Each UNION ALL branch is its own partition, so this merges a partial state
+    // that saw only a NULL array with one that saw a real array.
+    assert_eq!(
+        h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0) a UNION ALL SELECT NULL)")
+            .await,
+        "[1.0]"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0,2.0) a UNION ALL SELECT NULL UNION ALL SELECT ARRAY_CONSTRUCT(3.0,4.0))")
+            .await,
+        "[4.0,6.0]"
+    );
+    // A group with no array value at all stays NULL.
+    assert_eq!(
+        h.value("SELECT ARRAY_SUM(a) FROM (SELECT CAST(NULL AS ARRAY) a)")
+            .await,
+        ""
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn arrays_zip_requires_an_argument() {
+    let mut h = Harness::new().await;
+    assert!(
+        h.error("SELECT ARRAYS_ZIP()")
+            .await
+            .to_ascii_lowercase()
+            .contains("arrays_zip")
+    );
+}

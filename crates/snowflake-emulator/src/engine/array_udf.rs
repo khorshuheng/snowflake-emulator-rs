@@ -47,9 +47,14 @@ use super::json_udf::{emit, json_argument, json_equal, parse_argument, strict_do
 static IMMUTABLE: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
 
-/// Upper bound on the number of elements `ARRAY_GENERATE_RANGE` will build.
-/// A larger range would exhaust memory before the 128 MB value limit applies.
-const MAX_GENERATED_RANGE: i64 = 10_000_000;
+/// Upper bound on the number of elements a function will materialise from an
+/// argument (`ARRAY_GENERATE_RANGE`, `ARRAY_REPEAT`, `ARRAY_INSERT` padding).
+///
+/// Snowflake caps a single ARRAY value at 128 MB, but the cap has to apply
+/// *before* the elements are built: at 32 bytes per `serde_json::Value`, a
+/// larger count exhausts memory long before `emit` can reject the value — which
+/// is an allocation failure (process abort), not a SQL error.
+const MAX_ELEMENTS: usize = 10_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrayFunction {
@@ -152,7 +157,7 @@ impl ArrayFunction {
     /// Accepted argument counts, `(min, max)`. `None` means variadic.
     fn arity(self) -> (usize, Option<usize>) {
         match self {
-            Self::ArrayConstruct | Self::ArrayConstructCompact | Self::ArraysZip => (0, None),
+            Self::ArrayConstruct | Self::ArrayConstructCompact => (0, None),
             Self::ArrayConstructStructured => (1, None),
             Self::ArraySize
             | Self::ArrayCompact
@@ -161,7 +166,11 @@ impl ArrayFunction {
             | Self::ArrayMax
             | Self::ArrayMin
             | Self::ArrayReverse => (1, Some(1)),
-            Self::ArrayGenerateRange | Self::ArraySort | Self::BitmapToArray => (1, Some(3)),
+            Self::ArrayGenerateRange | Self::ArraySort => (1, Some(3)),
+            // `ARRAYS_ZIP` is variadic but needs at least one array;
+            // `BITMAP_TO_ARRAY` takes an optional bucket number.
+            Self::ArraysZip => (1, None),
+            Self::BitmapToArray => (1, Some(2)),
             Self::ArrayAppend
             | Self::ArrayPrepend
             | Self::ArrayCat
@@ -199,16 +208,10 @@ impl ArrayFunction {
         }
     }
 
+    /// The signature is derived from [`Self::arity`], so the accepted argument
+    /// counts have exactly one source of truth.
     fn signature(self) -> &'static Signature {
-        match self {
-            // `ARRAY_GENERATE_RANGE` takes 2 or 3 arguments; `ARRAY_SORT` 1..=3;
-            // `BITMAP_TO_ARRAY` 1 or 2. The blanket arities above are already
-            // exact for the fixed-arity functions.
-            Self::ArrayGenerateRange => &GENERATE_RANGE,
-            Self::ArraySort => &SORT,
-            Self::BitmapToArray => &BITMAP,
-            _ => &SIGNATURES[self as usize],
-        }
+        &SIGNATURES[self as usize]
     }
 }
 
@@ -218,31 +221,6 @@ static SIGNATURES: LazyLock<Vec<Signature>> = LazyLock::new(|| {
         .copied()
         .map(ArrayFunction::build_signature)
         .collect()
-});
-
-static GENERATE_RANGE: LazyLock<Signature> = LazyLock::new(|| {
-    Signature::one_of(
-        vec![TypeSignature::Any(2), TypeSignature::Any(3)],
-        Volatility::Immutable,
-    )
-});
-
-static SORT: LazyLock<Signature> = LazyLock::new(|| {
-    Signature::one_of(
-        vec![
-            TypeSignature::Any(1),
-            TypeSignature::Any(2),
-            TypeSignature::Any(3),
-        ],
-        Volatility::Immutable,
-    )
-});
-
-static BITMAP: LazyLock<Signature> = LazyLock::new(|| {
-    Signature::one_of(
-        vec![TypeSignature::Any(1), TypeSignature::Any(2)],
-        Volatility::Immutable,
-    )
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -323,12 +301,15 @@ impl ArrayFunction {
                 let Some(items) = array_items(&arrays[1], row) else {
                     return Ok(None);
                 };
+                // Read the search value once: doing it inside the closure
+                // re-parsed the same cell for every element.
+                let value = element_value(&arrays[0], row);
                 // A NULL search value finds the first JSON null, mirroring
                 // Snowflake's "position of the first NULL".
                 items
                     .iter()
-                    .position(|item| match element_value(&arrays[0], row) {
-                        Some(value) => json_equal(item, &value),
+                    .position(|item| match &value {
+                        Some(value) => json_equal(item, value),
                         None => item.is_null(),
                     })
                     .map(|index| index as i64)
@@ -474,7 +455,7 @@ impl ArrayFunction {
                     items,
                     position,
                     element(&arrays[2], row),
-                )))?)
+                )?))?)
             }
             Self::ArrayMax | Self::ArrayMin => {
                 let Some(items) = array_items(&arrays[0], row) else {
@@ -535,8 +516,16 @@ impl ArrayFunction {
                 let Some(count) = int_argument(&arrays[1], row)? else {
                     return Ok(None);
                 };
-                let value = element(&arrays[0], row);
+                // `count` is user input: bound it before allocating, otherwise a
+                // large value aborts the process instead of raising a SQL error.
                 let count = usize::try_from(count).unwrap_or(0);
+                if count >= MAX_ELEMENTS {
+                    return Err(DataFusionError::Execution(format!(
+                        "ARRAY_REPEAT would produce {count} elements; the emulator caps array \
+                         results at {MAX_ELEMENTS}"
+                    )));
+                }
+                let value = element(&arrays[0], row);
                 Some(emit(&Value::Array(vec![value; count]))?)
             }
             Self::ArrayReverse => {
@@ -723,23 +712,36 @@ fn generate_range(start: i64, stop: i64, step: i64) -> Result<Vec<Value>> {
             "ARRAY_GENERATE_RANGE step cannot be 0".to_string(),
         ));
     }
-    let span = stop.saturating_sub(start);
+    // The span of the whole `i64` range does not fit in an `i64`, and
+    // `i64::MIN / -1` overflows: both the count and the values are computed in
+    // `i128` and converted back only once a value is known to be in range.
+    let span = i128::from(stop) - i128::from(start);
+    let step = i128::from(step);
     let count = if (step > 0 && span <= 0) || (step < 0 && span >= 0) {
         0
     } else {
         // Number of steps that land strictly on the `start` side of `stop`.
-        ((span / step) + i64::from(span % step != 0)).unsigned_abs()
+        span / step + i128::from(span % step != 0)
     };
-    if count > MAX_GENERATED_RANGE as u64 {
+    // `count` is non-negative here, so the cast cannot truncate.
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    if count >= MAX_ELEMENTS {
         return Err(DataFusionError::Execution(format!(
-            "ARRAY_GENERATE_RANGE would produce {count} elements; the emulator caps generated \
-             ranges at {MAX_GENERATED_RANGE}"
+            "ARRAY_GENERATE_RANGE would produce {count} elements; the emulator caps array \
+             results at {MAX_ELEMENTS}"
         )));
     }
-    let mut items = Vec::with_capacity(count as usize);
-    let mut value = start;
-    while (step > 0 && value < stop) || (step < 0 && value > stop) {
-        items.push(Value::Number(value.into()));
+    let mut items = Vec::with_capacity(count);
+    let mut value = i128::from(start);
+    for _ in 0..count {
+        // Every value lies strictly between `start` and `stop`, so it is a
+        // valid `i64`; the conversion makes that explicit instead of wrapping.
+        let number = i64::try_from(value).map_err(|_| {
+            DataFusionError::Execution(
+                "ARRAY_GENERATE_RANGE generated a value outside the INTEGER range".to_string(),
+            )
+        })?;
+        items.push(Value::Number(number.into()));
         value += step;
     }
     Ok(items)
@@ -747,17 +749,30 @@ fn generate_range(start: i64, stop: i64, step: i64) -> Result<Vec<Value>> {
 
 /// Insert at a zero-based position, negative counted from the back. A position
 /// past the end pads with JSON nulls (Snowflake pads with `undefined`).
-fn insert(mut items: Vec<Value>, position: i64, value: Value) -> Vec<Value> {
+///
+/// The position comes straight from the query, so the padded length is bounded
+/// by [`MAX_ELEMENTS`] *before* any element is pushed: `ARRAY_INSERT([], 2^63-1,
+/// x)` must raise, not exhaust memory.
+fn insert(mut items: Vec<Value>, position: i64, value: Value) -> Result<Vec<Value>> {
     let index = if position < 0 {
         (items.len() as i64 + position).max(0)
     } else {
         position
     };
-    while items.len() < index as usize {
+    let index = usize::try_from(index).map_err(|_| {
+        DataFusionError::Execution(format!("ARRAY_INSERT position {position} is out of range"))
+    })?;
+    if index >= MAX_ELEMENTS {
+        return Err(DataFusionError::Execution(format!(
+            "ARRAY_INSERT would pad to {index} elements; the emulator caps array results at \
+             {MAX_ELEMENTS}"
+        )));
+    }
+    while items.len() < index {
         items.push(Value::Null);
     }
-    items.insert(index as usize, value);
-    items
+    items.insert(index, value);
+    Ok(items)
 }
 
 /// Zero-based index of an element, negative counted from the back; `None` when
@@ -1089,6 +1104,13 @@ impl ArrayAccumulator {
     }
 
     fn add_sum(&mut self, items: &[Value]) -> Result<()> {
+        // An empty array contributes nothing. It must not pin the expected
+        // length either: a partition that only saw NULL arrays serialises an
+        // empty state, and treating that as a zero-length array reported
+        // "mismatched lengths" for a perfectly valid `ARRAY_SUM`.
+        if items.is_empty() {
+            return Ok(());
+        }
         if let Some(sums) = &self.sums
             && sums.len() != items.len()
         {
@@ -1210,10 +1232,10 @@ impl Accumulator for ArrayAccumulator {
             return Ok(());
         }
         let index = self.value_index();
-        let value_array = &values[index];
         if values.len() <= index {
             return Ok(());
         }
+        let value_array = &values[index];
         let keys = self.sort.is_some().then(|| &values[0]);
         for row in 0..value_array.len() {
             // Snowflake omits NULL values from every array aggregate.
@@ -2013,6 +2035,110 @@ mod tests {
             error(ArrayFunction::BitmapToArray, vec![text(vec![Some("abc")])])
                 .contains("BITMAP_TO_ARRAY is not available")
         );
+    }
+
+    /// The signature table is indexed by discriminant, so `ALL` must stay in
+    /// declaration order — otherwise a function silently accepts the next one's
+    /// argument counts.
+    #[test]
+    fn signature_table_is_indexed_by_discriminant() {
+        for (index, function) in ArrayFunction::ALL.iter().enumerate() {
+            assert_eq!(*function as usize, index, "{function:?} is out of order");
+            assert!(std::ptr::eq(function.signature(), &SIGNATURES[index]));
+        }
+    }
+
+    #[test]
+    fn element_budget_rejects_oversized_insert_and_repeat() {
+        // Both used to allocate until the process aborted / panicked.
+        assert!(
+            error(
+                ArrayFunction::ArrayInsert,
+                vec![
+                    text(vec![Some("[]")]),
+                    ints(vec![Some(i64::MAX)]),
+                    ints(vec![Some(1)]),
+                ]
+            )
+            .contains("ARRAY_INSERT would pad to")
+        );
+        assert!(
+            error(
+                ArrayFunction::ArrayRepeat,
+                vec![text(vec![Some("x")]), ints(vec![Some(i64::MAX)])]
+            )
+            .contains("ARRAY_REPEAT would produce")
+        );
+        // The boundary itself is rejected before anything is allocated, and a
+        // small padding still works.
+        assert!(insert(Vec::new(), MAX_ELEMENTS as i64, Value::Null).is_err());
+        assert_eq!(insert(Vec::new(), 2, Value::Null).expect("fits").len(), 3);
+        assert_eq!(
+            one(
+                ArrayFunction::ArrayInsert,
+                vec![
+                    text(vec![Some("[1]")]),
+                    ints(vec![Some(2)]),
+                    ints(vec![Some(9)]),
+                ]
+            )
+            .as_deref(),
+            Some("[1,null,9]")
+        );
+    }
+
+    #[test]
+    fn generate_range_survives_the_i64_edges() {
+        // These two panicked: `span / step` overflow and `value += step` overflow.
+        assert!(
+            error(
+                ArrayFunction::ArrayGenerateRange,
+                vec![
+                    ints(vec![Some(i64::MAX)]),
+                    ints(vec![Some(i64::MIN)]),
+                    ints(vec![Some(-1)]),
+                ]
+            )
+            .contains("caps array results")
+        );
+        assert_eq!(
+            one(
+                ArrayFunction::ArrayGenerateRange,
+                vec![
+                    ints(vec![Some(0)]),
+                    ints(vec![Some(i64::MAX)]),
+                    ints(vec![Some(4_611_686_018_427_387_904)]),
+                ]
+            )
+            .as_deref(),
+            // Two elements, both in range; the loop no longer adds past the stop.
+            Some("[0,4611686018427387904]")
+        );
+    }
+
+    #[test]
+    fn array_sum_ignores_an_empty_partial_state() {
+        // A partition that saw only NULL arrays serialises as `[]`; merging it
+        // used to pin the length to 0 and reject the real state.
+        let mut accumulator = ArrayAccumulator {
+            function: ArrayAggregate::ArraySum,
+            distinct: false,
+            sort: None,
+            pairs: Vec::new(),
+            counts: Vec::new(),
+            sums: None,
+            touched: Vec::new(),
+        };
+        accumulator.merge_state("[]").expect("empty state merges");
+        accumulator.merge_state("[1.0,2.0]").expect("values merge");
+        let value = accumulator.evaluate().expect("evaluates");
+        assert_eq!(value, ScalarValue::Utf8(Some("[1.0,2.0]".to_string())));
+    }
+
+    #[test]
+    fn arrays_zip_requires_at_least_one_array() {
+        assert_eq!(ArrayFunction::ArraysZip.arity(), (1, None));
+        assert_eq!(ArrayFunction::BitmapToArray.arity(), (1, Some(2)));
     }
 
     #[test]
