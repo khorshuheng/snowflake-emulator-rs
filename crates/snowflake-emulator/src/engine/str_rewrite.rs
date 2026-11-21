@@ -216,6 +216,11 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "REGEXP_SUBSTR" => StrFunction::RegexpSubstr,
                 "REGEXP_SUBSTR_ALL" | "REGEXP_EXTRACT_ALL" => StrFunction::RegexpSubstrAll,
                 "REGEXP_REPLACE" => StrFunction::RegexpReplace,
+                "SPLIT" => StrFunction::Split,
+                "SPLIT_PART" => StrFunction::SplitPart,
+                "STRTOK" => StrFunction::Strtok,
+                "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
+                "ARRAY_TO_STRING" => StrFunction::ArrayToString,
                 _ => return None,
             };
             let args = plain_args(function)?;

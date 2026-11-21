@@ -286,6 +286,59 @@ fn like_match_chars(value: &[char], pattern: &[char], escape: Option<char>) -> b
     matches!(like_token(pattern, pattern_index, escape).0, LikeToken::End)
 }
 
+/// `SPLIT(s, delimiter)`: every part, empty ones included.
+///
+/// `functions/split`: a delimiter at the start or end of the subject yields an
+/// empty part, and an **empty** delimiter leaves the subject unsplit.
+pub fn split_all<'a>(s: &'a str, delimiter: &str) -> Vec<&'a str> {
+    if delimiter.is_empty() {
+        return vec![s];
+    }
+    s.split(delimiter).collect()
+}
+
+/// `SPLIT_PART(s, delimiter, n)`: the 1-based `n`-th part, negative counting
+/// from the end, `None` when out of range (the caller renders `''`).
+///
+/// The whole delimiter string is one delimiter, unlike [`strtok_all`].
+pub fn split_part_nth<'a>(s: &'a str, delimiter: &str, n: i64) -> Option<&'a str> {
+    let parts = split_all(s, delimiter);
+    if n == 0 {
+        return None;
+    }
+    let index = if n > 0 {
+        (n - 1) as usize
+    } else {
+        let from_end = n.unsigned_abs() as usize;
+        if from_end > parts.len() {
+            return None;
+        }
+        parts.len() - from_end
+    };
+    parts.get(index).copied()
+}
+
+/// `STRTOK_TO_ARRAY`-style tokenisation: each character of `delimiters` is a
+/// delimiter, and empty tokens are dropped.
+pub fn strtok_all<'a>(s: &'a str, delimiters: &str) -> Vec<&'a str> {
+    if delimiters.is_empty() {
+        return if s.is_empty() { Vec::new() } else { vec![s] };
+    }
+    s.split(|character| delimiters.contains(character))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// `STRTOK(s, delimiters, n)`: the 1-based `n`-th token, `None` when out of
+/// range. `functions/strtok`: an empty delimiter set with a non-empty subject
+/// returns the whole subject, and both empty returns NULL.
+pub fn strtok_nth<'a>(s: &'a str, delimiters: &str, n: i64) -> Option<&'a str> {
+    if n < 1 {
+        return None;
+    }
+    strtok_all(s, delimiters).get((n - 1) as usize).copied()
+}
+
 /// 1-based character position of `needle` in `haystack`, starting the search at
 /// 1-based `start`; `0` for "not found" (R3). An empty needle is found at
 /// `start`, which is what `CHARINDEX` documents ("returns 1").
@@ -518,5 +571,44 @@ mod tests {
         assert_eq!(char_to_byte(text, 8), None);
         assert_eq!(byte_to_char(text, 0), 0);
         assert_eq!(byte_to_char(text, text.len()), 6);
+    }
+
+    #[test]
+    fn split_keeps_empty_parts_and_ignores_an_empty_delimiter() {
+        assert_eq!(split_all("127.0.0.1", "."), vec!["127", "0", "0", "1"]);
+        assert_eq!(split_all(",a,", ","), vec!["", "a", ""]);
+        assert_eq!(split_all("abc", ""), vec!["abc"]);
+        assert_eq!(split_all("", ","), vec![""]);
+        assert_eq!(split_all("a::b", "::"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn split_part_counts_from_either_end() {
+        assert_eq!(split_part_nth("a,b,c", ",", 1), Some("a"));
+        assert_eq!(split_part_nth("a,b,c", ",", -1), Some("c"));
+        assert_eq!(split_part_nth("a,b,c", ",", -3), Some("a"));
+        // Out of range is an empty string, and 0 has no part.
+        assert_eq!(split_part_nth("a,b,c", ",", 4), None);
+        assert_eq!(split_part_nth("a,b,c", ",", -4), None);
+        assert_eq!(split_part_nth("a,b,c", ",", 0), None);
+    }
+
+    #[test]
+    fn strtok_uses_a_delimiter_set_and_drops_empty_tokens() {
+        assert_eq!(strtok_all("a,,b", ","), vec!["a", "b"]);
+        assert_eq!(strtok_all("a@b.c", "@."), vec!["a", "b", "c"]);
+        assert_eq!(strtok_all("  a  b ", " "), vec!["a", "b"]);
+        // An empty delimiter set leaves a non-empty subject whole.
+        assert_eq!(strtok_all("a b", ""), vec!["a b"]);
+        assert!(strtok_all("", "").is_empty());
+    }
+
+    #[test]
+    fn strtok_nth_is_one_based_and_null_past_the_end() {
+        assert_eq!(strtok_nth("a b c", " ", 1), Some("a"));
+        assert_eq!(strtok_nth("a b c", " ", 3), Some("c"));
+        assert_eq!(strtok_nth("a b c", " ", 4), None);
+        assert_eq!(strtok_nth("a b c", " ", 0), None);
+        assert_eq!(strtok_nth("a b c", " ", -1), None);
     }
 }

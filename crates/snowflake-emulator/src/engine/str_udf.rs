@@ -53,6 +53,11 @@ pub enum StrFunction {
     RegexpSubstr,
     RegexpSubstrAll,
     RegexpReplace,
+    Split,
+    SplitPart,
+    Strtok,
+    StrtokToArray,
+    ArrayToString,
 }
 
 impl StrFunction {
@@ -77,6 +82,11 @@ impl StrFunction {
             Self::RegexpSubstr => "sf_str_regexp_substr",
             Self::RegexpSubstrAll => "sf_str_regexp_substr_all",
             Self::RegexpReplace => "sf_str_regexp_replace",
+            Self::Split => "sf_str_split",
+            Self::SplitPart => "sf_str_split_part",
+            Self::Strtok => "sf_str_strtok",
+            Self::StrtokToArray => "sf_str_strtok_to_array",
+            Self::ArrayToString => "sf_str_array_to_string",
         }
     }
 
@@ -101,6 +111,11 @@ impl StrFunction {
             "sf_str_regexp_substr" => Self::RegexpSubstr,
             "sf_str_regexp_substr_all" => Self::RegexpSubstrAll,
             "sf_str_regexp_replace" => Self::RegexpReplace,
+            "sf_str_split" => Self::Split,
+            "sf_str_split_part" => Self::SplitPart,
+            "sf_str_strtok" => Self::Strtok,
+            "sf_str_strtok_to_array" => Self::StrtokToArray,
+            "sf_str_array_to_string" => Self::ArrayToString,
             _ => return None,
         })
     }
@@ -125,6 +140,14 @@ impl StrFunction {
             Self::RegexpSubstr | Self::RegexpSubstrAll => (2, Some(6)),
             // subject, pattern[, replacement[, position[, occurrence[, parameters]]]]
             Self::RegexpReplace => (2, Some(6)),
+            // string, separator
+            Self::Split | Self::SplitPart => (2, Some(3)),
+            // string[, delimiter[, partNumber]]
+            Self::Strtok => (1, Some(3)),
+            // string[, delimiter]
+            Self::StrtokToArray => (1, Some(2)),
+            // array, separator
+            Self::ArrayToString => (2, Some(2)),
         }
     }
 }
@@ -150,7 +173,9 @@ impl ScalarUDFImpl for StrUdf {
             StrFunction::RegexpCount | StrFunction::RegexpInstr => DataType::Int64,
             StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => DataType::Boolean,
             // ARRAY is stored as canonical JSON text everywhere in this emulator.
-            StrFunction::RegexpSubstrAll => DataType::Utf8,
+            StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
+                DataType::Utf8
+            }
             _ => DataType::Utf8,
         })
     }
@@ -585,6 +610,93 @@ impl ScalarUDFImpl for StrUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
+            StrFunction::Split | StrFunction::StrtokToArray => {
+                let values = text_column(&arrays[0])?;
+                let delimiters = opt_text_column(&arrays, 1)?;
+                let defaults = self.function == StrFunction::StrtokToArray;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let delimiter = match optional_value(&delimiters, row) {
+                        Some(None) => {
+                            output.push(None);
+                            continue;
+                        }
+                        Some(Some(delimiter)) => delimiter.to_string(),
+                        // Only STRTOK_TO_ARRAY has a default delimiter.
+                        None if defaults => " ".to_string(),
+                        // SPLIT requires its separator.
+                        None => {
+                            return Err(DataFusionError::Execution(
+                                "SPLIT requires a separator argument".to_string(),
+                            ));
+                        }
+                    };
+                    output.push(values.value(row).map(|value| {
+                        let parts = if self.function == StrFunction::Split {
+                            str_semantics::split_all(value, &delimiter)
+                        } else {
+                            str_semantics::strtok_all(value, &delimiter)
+                        };
+                        json_array(parts.into_iter().map(str::to_string))
+                    }));
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            StrFunction::SplitPart => {
+                let values = text_column(&arrays[0])?;
+                let delimiters = text_column(&arrays[1])?;
+                let parts = int_column(&arrays[2])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    output.push(
+                        match (values.value(row), delimiters.value(row), parts.value(row)) {
+                            (Some(value), Some(delimiter), Some(part)) => Some(
+                                str_semantics::split_part_nth(value, delimiter, part)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            ),
+                            _ => None,
+                        },
+                    );
+                }
+                text_output(output, &arrays[0])
+            }
+            StrFunction::Strtok => {
+                let values = text_column(&arrays[0])?;
+                let delimiters = opt_text_column(&arrays, 1)?;
+                let parts = opt_int_column(&arrays, 2)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let delimiter = match optional_value(&delimiters, row) {
+                        Some(None) => {
+                            output.push(None);
+                            continue;
+                        }
+                        Some(Some(delimiter)) => delimiter.to_string(),
+                        None => " ".to_string(),
+                    };
+                    let part = optional_value(&parts, row).unwrap_or(Some(1));
+                    output.push(match (values.value(row), part) {
+                        (Some(value), Some(part)) => {
+                            str_semantics::strtok_nth(value, &delimiter, part).map(str::to_string)
+                        }
+                        _ => None,
+                    });
+                }
+                text_output(output, &arrays[0])
+            }
+            StrFunction::ArrayToString => {
+                let arrays_arg = text_column(&arrays[0])?;
+                let separators = text_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    output.push(match (arrays_arg.value(row), separators.value(row)) {
+                        (Some(array), Some(separator)) => Some(array_to_string(array, separator)?),
+                        _ => None,
+                    });
+                }
+                text_output(output, &arrays[1])
+            }
             StrFunction::Space => {
                 let counts = int_column(&arrays[0])?;
                 let mut output = Vec::with_capacity(length);
@@ -612,6 +724,37 @@ impl ScalarUDFImpl for StrUdf {
             }
         }
     }
+}
+
+/// Canonical JSON text for an ARRAY value, which is how this emulator stores
+/// `ARRAY` everywhere (see `docs/semi-structured-types.md`).
+fn json_array(values: impl Iterator<Item = String>) -> String {
+    let values = values
+        .map(serde_json::Value::String)
+        .collect::<Vec<serde_json::Value>>();
+    crate::model::json::canonical(&serde_json::Value::Array(values))
+}
+
+/// `ARRAY_TO_STRING`: `functions/array_to_string` — a NULL element becomes an
+/// empty string, and non-string elements render as their JSON text.
+fn array_to_string(array: &str, separator: &str) -> Result<String> {
+    let value = crate::model::json::parse(array)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    let serde_json::Value::Array(items) = value else {
+        return Err(DataFusionError::Execution(format!(
+            "ARRAY_TO_STRING expects an ARRAY, got {}",
+            crate::model::json::type_name(&value)
+        )));
+    };
+    let parts = items
+        .iter()
+        .map(|item| match item {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(text) => text.clone(),
+            other => crate::model::json::canonical(other),
+        })
+        .collect::<Vec<_>>();
+    Ok(parts.join(separator))
 }
 
 /// Cache of compiled patterns for one UDF invocation: a scan can evaluate the
@@ -1069,6 +1212,11 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::RegexpSubstr,
         StrFunction::RegexpSubstrAll,
         StrFunction::RegexpReplace,
+        StrFunction::Split,
+        StrFunction::SplitPart,
+        StrFunction::Strtok,
+        StrFunction::StrtokToArray,
+        StrFunction::ArrayToString,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
@@ -1088,7 +1236,9 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         | StrFunction::RegexpCount
         | StrFunction::RegexpInstr => Some(SnowflakeType::Integer),
         StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => Some(SnowflakeType::Boolean),
-        StrFunction::RegexpSubstrAll => Some(SnowflakeType::Array),
+        StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
+            Some(SnowflakeType::Array)
+        }
         _ => Some(SnowflakeType::Text { length: None }),
     }
 }
@@ -1633,5 +1783,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(numbers(out), vec![None]);
+    }
+
+    #[test]
+    fn split_returns_a_json_array() {
+        let out = run(
+            StrFunction::Split,
+            vec![
+                strings_of(&["127.0.0.1", ",a,", "abc"]),
+                strings_of(&[".", ",", ""]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("[\"127\",\"0\",\"0\",\"1\"]".to_string()),
+                Some("[\"\",\"a\",\"\"]".to_string()),
+                Some("[\"abc\"]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_part_counts_from_either_end_and_is_empty_out_of_range() {
+        let out = run(
+            StrFunction::SplitPart,
+            vec![
+                strings_of(&["a,b,c", "a,b,c", "a,b,c", "a::b"]),
+                strings_of(&[",", ",", ",", "::"]),
+                ints(vec![Some(1), Some(-1), Some(9), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("a".to_string()),
+                Some("c".to_string()),
+                Some(String::new()),
+                Some("b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn strtok_takes_a_delimiter_set() {
+        let out = run(
+            StrFunction::Strtok,
+            vec![
+                strings_of(&["a@b.c", "a@b.c"]),
+                strings_of(&["@.", "@."]),
+                ints(vec![Some(1), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("a".to_string()), Some("b".to_string())]
+        );
+        // Omitted `delimiter` and `partNumber` default to ' ' and 1.
+        let defaults = run(StrFunction::Strtok, vec![strings_of(&["a b c"])]).unwrap();
+        assert_eq!(text(defaults), vec![Some("a".to_string())]);
+        // Out of range, negative, and NULL arguments are NULL.
+        let nulls = run(
+            StrFunction::Strtok,
+            vec![
+                strings_of(&["a b c", "a b c", "a b c"]),
+                strings_of(&[" ", " ", " "]),
+                ints(vec![Some(9), Some(-1), None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(nulls), vec![None, None, None]);
+    }
+
+    #[test]
+    fn strtok_to_array_defaults_to_a_space() {
+        let out = run(StrFunction::StrtokToArray, vec![strings_of(&["a b  c"])]).unwrap();
+        assert_eq!(text(out), vec![Some("[\"a\",\"b\",\"c\"]".to_string())]);
+    }
+
+    #[test]
+    fn array_to_string_renders_null_and_scalar_elements() {
+        let out = run(
+            StrFunction::ArrayToString,
+            vec![
+                strings_of(&["[\"a\",\"b\"]", "[1, true, \"Abc\", null]", "[]"]),
+                strings_of(&["-", "|", ","]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![
+                Some("a-b".to_string()),
+                Some("1|true|Abc|".to_string()),
+                Some(String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_functions_propagate_null() {
+        let out = run(
+            StrFunction::Split,
+            vec![strings_of(&["abc"]), optional_strings(vec![None])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
+        let out = run(
+            StrFunction::ArrayToString,
+            vec![optional_strings(vec![None]), strings_of(&[","])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
     }
 }

@@ -316,3 +316,83 @@ def test_like_family(connection, sql, expected):
 )
 def test_position_family(connection, sql, expected):
     assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/split: empty parts are kept; an empty separator does not split.
+        ("SELECT SPLIT('127.0.0.1', '.')", ["127", "0", "0", "1"]),
+        ("SELECT SPLIT(',a,', ',')", ["", "a", ""]),
+        ("SELECT SPLIT('abc', '')", ["abc"]),
+        ("SELECT SPLIT('', ',')", [""]),
+    ],
+)
+def test_split(connection, sql, expected):
+    assert json.loads(one(connection, sql)) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT SPLIT_PART('a,b,c', ',', 1)", "a"),
+        ("SELECT SPLIT_PART('a,b,c', ',', -1)", "c"),
+        # Out of range is an empty string, and 0 has no part.
+        ("SELECT SPLIT_PART('a,b,c', ',', 9)", ""),
+        ("SELECT SPLIT_PART('a,b,c', ',', 0)", ""),
+        # The whole delimiter string is one delimiter.
+        ("SELECT SPLIT_PART('a::b', '::', 2)", "b"),
+    ],
+)
+def test_split_part(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/strtok: each character of the delimiter set splits.
+        ("SELECT STRTOK('a@b.c', '@.')", "a"),
+        ("SELECT STRTOK('a@b.c', '@.', 2)", "b"),
+        ("SELECT STRTOK('a b c')", "a"),
+        # Out of range is NULL.
+        ("SELECT STRTOK('a b c', ' ', 9)", None),
+        # An empty delimiter set leaves a non-empty subject whole.
+        ("SELECT STRTOK('a b', '')", "a b"),
+    ],
+)
+def test_strtok(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_strtok_to_array(connection):
+    assert json.loads(one(connection, "SELECT STRTOK_TO_ARRAY('a@b.c', '@.')")) == [
+        "a",
+        "b",
+        "c",
+    ]
+    # The default delimiter is a space, and empty tokens are dropped.
+    assert json.loads(one(connection, "SELECT STRTOK_TO_ARRAY('a  b')")) == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT ARRAY_TO_STRING(SPLIT('a,b,c', ','), '-')", "a-b-c"),
+        # A NULL element becomes an empty string; scalars render as JSON text.
+        ("SELECT ARRAY_TO_STRING(PARSE_JSON('[1, true]'), '|')", "1|true"),
+        ("SELECT ARRAY_TO_STRING(PARSE_JSON('[]'), ',')", ""),
+        ("SELECT ARRAY_TO_STRING(NULL, ',')", None),
+    ],
+)
+def test_array_to_string(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_split_family_metadata(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT SPLIT('a,b', ',') AS parts, SPLIT_PART('a,b', ',', 1) AS first")
+    assert json.loads(cursor.fetchone()[0]) == ["a", "b"]
+    described = {column.name: column for column in cursor.description}
+    assert described["PARTS"].type_code == ARRAY_TYPE_CODE
+    assert described["FIRST"].type_code == TEXT_TYPE_CODE

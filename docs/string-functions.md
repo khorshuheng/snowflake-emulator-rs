@@ -790,6 +790,17 @@ Two defects were found by these tests before they shipped: an expanded
 `A OR B AND b`, a different result), and the optional-argument paths treated an
 *omitted* argument as NULL.
 
+### What landed — phase 3a (split family, scalar)
+
+| File | Change |
+|---|---|
+| `engine/str_semantics.rs` | `split_all` (keeps empty parts, empty separator does not split), `split_part_nth` (negative counts from the end, `0` and out-of-range are empty), `strtok_all`/`strtok_nth` (character-set delimiters, empties dropped, `''` set leaves a non-empty subject whole). |
+| `engine/str_udf.rs` | `SPLIT`, `SPLIT_PART`, `STRTOK`, `STRTOK_TO_ARRAY`, `ARRAY_TO_STRING`. ARRAY results are canonical JSON text, so `ARRAY_TO_STRING(SPLIT(…), …)` round-trips through the same representation `FLATTEN` reads. |
+
+`STRTOK_SPLIT_TO_TABLE` / `SPLIT_TO_TABLE` are **not** in this phase: they are a
+row-source rewrite (the `FLATTEN` machinery in `engine/flatten_rewrite.rs`), not
+a scalar function, and land as phase 3b.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -815,6 +826,12 @@ Two defects were found by these tests before they shipped: an expanded
     than this layer expanding a subquery into an `OR` chain.
 11. `REGEXP_INSTR`/`REGEXP_SUBSTR` evaluate `position` as "start searching here",
     so `^` still anchors to the beginning of the subject unless `m` is set.
+12. `SPLIT`/`SPLIT_PART` require a constant separator in Snowflake; this
+    implementation accepts a column separator too, and an omitted one is an error
+    rather than a parse failure.
+13. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
+    cannot see JSON `undefined` elements (the documented `ARRAY_CONSTRUCT(NULL)`
+    deviation).
 
 ---
 
