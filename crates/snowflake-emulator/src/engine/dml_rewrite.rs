@@ -468,6 +468,32 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
         ));
     }
 
+    // The source is evaluated once per `INTO` clause, not once for the statement
+    // the way Snowflake's snapshot works, so a source that reads a target would
+    // see an earlier clause's rows — or, under `OVERWRITE`, the rows the
+    // truncation already removed.
+    let mut source_relations = Vec::new();
+    let _ = datafusion::sql::sqlparser::ast::visit_relations(&source, |name| {
+        source_relations.push(object_name_last(name));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let target_names = branches
+        .iter()
+        .flat_map(|branch| branch.into.iter())
+        .map(|clause| object_name_last(&clause.target))
+        .collect::<Vec<_>>();
+    if let Some(relation) = source_relations.iter().find(|relation| {
+        target_names
+            .iter()
+            .any(|target| target.eq_ignore_ascii_case(relation))
+    }) {
+        return Err(EmulatorError::Unsupported(format!(
+            "a multi-table insert cannot read its own target ('{relation}'): the source is \
+             evaluated once per INTO clause, so the rows would differ from the statement's \
+             snapshot"
+        )));
+    }
+
     // The insertion subquery has to name its projections: an `INTO` clause maps
     // source columns by name (`VALUES (n2, n1)`) and by position (`$1`), and
     // Snowflake's default alias for an expression is the expression text.
@@ -864,14 +890,144 @@ pub enum DeletePlan {
     /// A selective predicate the planner keeps as a filter.
     Filtered,
     /// A selective subquery (or joined) predicate, reduced to identity
-    /// predicates over the matched rows, one balanced expression per chunk.
-    ByIdentity(Vec<datafusion::logical_expr::Expr>),
+    /// predicates over the matched rows, one chunk at a time.
+    ByIdentity(IdentityDelete),
 }
 
-/// How many rows one identity expression covers. The rows are matched by value,
-/// and an expression over the whole set would be both huge and deep, so the
-/// deletion is applied in chunks.
+/// How many rows one identity expression covers.
+///
+/// The rows are matched by value, and an expression over the whole set would be
+/// both huge and deep, so the deletion is applied in chunks — each one is one
+/// Delta commit.
 const IDENTITY_CHUNK: usize = 5_000;
+
+/// A `DELETE` reduced to row identities.
+///
+/// Either the rows were pinned before the statement wrote anything (a
+/// conditional overwrite inserts first, so its deletion has to address the rows
+/// that existed before), or they are read one chunk at a time from the current
+/// state, so the matched set is never held in memory.
+pub struct IdentityDelete {
+    chunks: Vec<datafusion::logical_expr::Expr>,
+    paged: Option<PagedIdentities>,
+}
+
+/// The query a paged identity delete reads its rows with.
+struct PagedIdentities {
+    /// The target (with its `USING`/join relations).
+    from_sql: String,
+    /// The name the target is qualified with.
+    target_reference: String,
+    /// `TRUE`, or the statement's predicate.
+    predicate: String,
+    /// Every identity column: the visible ones plus the hidden
+    /// `TIMESTAMP_TZ` offsets.
+    columns: Vec<String>,
+}
+
+impl IdentityDelete {
+    fn pinned(chunks: Vec<datafusion::logical_expr::Expr>) -> Self {
+        Self {
+            chunks,
+            paged: None,
+        }
+    }
+
+    fn paged(paged: PagedIdentities) -> Self {
+        Self {
+            chunks: Vec::new(),
+            paged: Some(paged),
+        }
+    }
+
+    /// The identity predicates of the next chunk, or nothing when the rows are
+    /// exhausted.
+    pub async fn next_chunk(
+        &mut self,
+        engine: &crate::engine::Engine,
+        session: &mut crate::engine::session::Session,
+        request: &crate::engine::ExecuteRequest<'_>,
+    ) -> Result<Vec<datafusion::logical_expr::Expr>, EmulatorError> {
+        let Some(paged) = &self.paged else {
+            // Pinned rows are already chunked; hand them over once.
+            return Ok(std::mem::take(&mut self.chunks));
+        };
+        if paged.columns.is_empty() {
+            // Without an identity every row would match `TRUE`; refuse rather
+            // than delete the table.
+            return Err(EmulatorError::Unsupported(
+                "DELETE needs an identity for the rows it matched, and this target has no \
+                 readable columns"
+                    .to_string(),
+            ));
+        }
+        let projection = paged
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                // Qualified, because a `USING` relation may share a column name.
+                let qualified = format!(
+                    "{}.{}",
+                    crate::model::ident::quote(&paged.target_reference),
+                    crate::model::ident::quote(column)
+                );
+                if crate::model::types::is_hidden_column(column) {
+                    // The result layer strips a column whose name looks hidden.
+                    format!(
+                        "{qualified} AS {}",
+                        crate::model::ident::quote(&format!("del_ident_{index}"))
+                    )
+                } else {
+                    qualified
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {projection} FROM {} WHERE {} LIMIT {IDENTITY_CHUNK}",
+            paged.from_sql, paged.predicate
+        );
+        let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+        let predicates = identity_predicates(&batches, &paged.columns);
+        Ok(match predicates.len() {
+            0 => Vec::new(),
+            1 => predicates,
+            _ => vec![or_all(predicates)],
+        })
+    }
+}
+
+/// One `AND` of identity comparisons per row of `batches`.
+fn identity_predicates(
+    batches: &[datafusion::arrow::array::RecordBatch],
+    columns: &[String],
+) -> Vec<datafusion::logical_expr::Expr> {
+    use datafusion::logical_expr::{Expr as Logical, col, lit};
+    let mut predicates = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let mut matches = vec![lit(true)];
+            for (index, column) in columns.iter().enumerate() {
+                let value =
+                    datafusion::common::ScalarValue::try_from_array(batch.column(index), row)
+                        .unwrap_or(datafusion::common::ScalarValue::Null);
+                matches.push(if value.is_null() {
+                    col(column.as_str()).is_null()
+                } else {
+                    col(column.as_str()).eq(Logical::Literal(value, None))
+                });
+            }
+            predicates.push(
+                matches
+                    .into_iter()
+                    .reduce(Logical::and)
+                    .expect("a base term"),
+            );
+        }
+    }
+    predicates
+}
 
 /// Decide how a `DELETE` reaches the storage layer.
 pub async fn plan_delete(
@@ -885,11 +1041,8 @@ pub async fn plan_delete(
 
 /// Like [`plan_delete`], but pin the rows to delete *now*.
 ///
-/// The conditional-overwrite rewrite inserts before it deletes, so that a
-/// rejected insertion changes nothing. The deletion then has to address the rows
-/// that existed before the insertion, which is only sound as a snapshot. `None`
-/// means the matched set is too large to pin, and the caller has to delete
-/// first.
+/// A conditional overwrite inserts before it deletes, so the deletion has to
+/// address the rows that existed before the insertion.
 pub async fn plan_snapshot_delete(
     engine: &crate::engine::Engine,
     session: &mut crate::engine::session::Session,
@@ -930,17 +1083,17 @@ async fn plan_delete_mode(
     // another relation, so the matched rows are found through that join.
     // Repeating the target's reference would make it ambiguous.
     let mut joined = !tables[0].joins.is_empty();
-    let mut targets = Vec::new();
-    collect_relations(&tables[0], &mut targets);
+    let mut relations = Vec::new();
+    collect_relations(&tables[0], &mut relations);
     if let Some(using) = delete.using.as_ref().filter(|using| !using.is_empty()) {
         joined = true;
         for relation in using {
-            collect_relations(relation, &mut targets);
+            collect_relations(relation, &mut relations);
             from_sql.push_str(", ");
             from_sql.push_str(&relation.to_string());
         }
     }
-    if targets
+    if relations
         .iter()
         .skip(1)
         .any(|relation| relation.eq_ignore_ascii_case(&target_reference))
@@ -951,29 +1104,26 @@ async fn plan_delete_mode(
                 .to_string(),
         ));
     }
-    let is_using = joined;
     let target_sql = target.to_string();
     let Some(selection) = &delete.selection else {
         // `DELETE … USING` without a `WHERE` removes every row of the target
         // (the page's default for `WHERE`). A joined target is an extension, so
         // its join condition decides which rows go.
         let snowflake_using = delete.using.as_ref().is_some_and(|using| !using.is_empty());
-        if is_using && !snowflake_using {
-            let chunks = identity_chunks(
-                engine,
-                session,
-                request,
-                delete,
-                &from_sql,
-                &target_reference,
-                true,
-            )
-            .await?;
-            return Ok(if chunks.is_empty() {
-                DeletePlan::Nothing
-            } else {
-                DeletePlan::ByIdentity(chunks)
-            });
+        if joined && !snowflake_using {
+            return Ok(DeletePlan::ByIdentity(
+                identity_delete(
+                    engine,
+                    session,
+                    request,
+                    delete,
+                    &from_sql,
+                    &target_reference,
+                    true,
+                    snapshot,
+                )
+                .await?,
+            ));
         }
         return Ok(DeletePlan::Everything);
     };
@@ -987,24 +1137,22 @@ async fn plan_delete_mode(
     if total == 0 {
         return Ok(DeletePlan::Nothing);
     }
-    if is_using {
+    if joined {
         // The join multiplies rows, so a count cannot say whether every target
         // row matched; the rows themselves decide.
-        let chunks = identity_chunks(
-            engine,
-            session,
-            request,
-            delete,
-            &from_sql,
-            &target_reference,
-            false,
-        )
-        .await?;
-        return Ok(if chunks.is_empty() {
-            DeletePlan::Nothing
-        } else {
-            DeletePlan::ByIdentity(chunks)
-        });
+        return Ok(DeletePlan::ByIdentity(
+            identity_delete(
+                engine,
+                session,
+                request,
+                delete,
+                &from_sql,
+                &target_reference,
+                false,
+                snapshot,
+            )
+            .await?,
+        ));
     }
     let matched = count_rows(
         engine,
@@ -1023,7 +1171,7 @@ async fn plan_delete_mode(
         // Every row goes, but the rows the caller is about to insert must
         // survive, so they are pinned by value.
         return Ok(DeletePlan::ByIdentity(
-            identity_chunks(
+            identity_delete(
                 engine,
                 session,
                 request,
@@ -1031,13 +1179,14 @@ async fn plan_delete_mode(
                 &from_sql,
                 &target_reference,
                 true,
+                true,
             )
             .await?,
         ));
     }
     if snapshot || contains_subquery(selection) {
         return Ok(DeletePlan::ByIdentity(
-            identity_chunks(
+            identity_delete(
                 engine,
                 session,
                 request,
@@ -1045,11 +1194,39 @@ async fn plan_delete_mode(
                 &from_sql,
                 &target_reference,
                 false,
+                snapshot,
             )
             .await?,
         ));
     }
     Ok(DeletePlan::Filtered)
+}
+
+/// Rewrite a target alias to the table's own name.
+///
+/// `DELETE FROM t AS x WHERE x.id = …` is what a user writes when the target has
+/// an alias, but DataFusion resolves no alias in a delete predicate. The
+/// qualifier is rewritten, so the statement (and the identity query) address the
+/// table by name.
+pub fn normalize_target_alias(delete: &Delete) -> Delete {
+    let mut delete = delete.clone();
+    let tables = match &mut delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    let Some(table) = tables.first_mut() else {
+        return delete;
+    };
+    let TableFactor::Table { name, alias, .. } = &mut table.relation else {
+        return delete;
+    };
+    let Some(target_alias) = alias.take() else {
+        return delete;
+    };
+    let name = object_name_last(name);
+    if let Some(selection) = delete.selection.as_mut() {
+        replace_qualifier(selection, &target_alias.name.value, &name);
+    }
+    delete
 }
 
 /// The same `DELETE` with the target's joins and `USING` relations removed.
@@ -1104,7 +1281,8 @@ fn object_name_last(name: &ObjectName) -> String {
 /// Every visible column takes part, plus the hidden `TIMESTAMP_TZ` offsets, so a
 /// row is selected exactly rather than through a predicate the planner might
 /// rewrite.
-async fn identity_chunks(
+#[allow(clippy::too_many_arguments)]
+async fn identity_delete(
     engine: &crate::engine::Engine,
     session: &mut crate::engine::session::Session,
     request: &crate::engine::ExecuteRequest<'_>,
@@ -1112,15 +1290,14 @@ async fn identity_chunks(
     from_sql: &str,
     target_reference: &str,
     everything: bool,
-) -> Result<Vec<datafusion::logical_expr::Expr>, EmulatorError> {
-    use datafusion::logical_expr::{Expr as Logical, col, lit};
-
+    pin: bool,
+) -> Result<IdentityDelete, EmulatorError> {
     let declared = declared_columns(engine, session, delete).await?;
-    let mut identity = declared
+    let mut columns = declared
         .iter()
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
-    identity.extend(
+    columns.extend(
         declared
             .iter()
             .filter(|column| {
@@ -1131,18 +1308,41 @@ async fn identity_chunks(
             })
             .map(|column| column.hidden_offset_name()),
     );
-    let projection = identity
+    if columns.is_empty() {
+        return Err(EmulatorError::Unsupported(
+            "DELETE needs an identity for the rows it matched, and this target has no readable \
+             columns"
+                .to_string(),
+        ));
+    }
+    let predicate = if everything {
+        "TRUE".to_string()
+    } else {
+        match &delete.selection {
+            Some(selection) => format!("({selection})"),
+            None => "TRUE".to_string(),
+        }
+    };
+    if !pin {
+        return Ok(IdentityDelete::paged(PagedIdentities {
+            from_sql: from_sql.to_string(),
+            target_reference: target_reference.to_string(),
+            predicate,
+            columns,
+        }));
+    }
+    // Pinned: read the rows now, while the table still holds them. A conditional
+    // overwrite inserts first, so a later read would see the new rows.
+    let projection = columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            // Qualified, because a `USING` relation may share a column name.
             let qualified = format!(
                 "{}.{}",
                 crate::model::ident::quote(target_reference),
                 crate::model::ident::quote(column)
             );
             if crate::model::types::is_hidden_column(column) {
-                // The result layer strips a column whose name looks hidden.
                 format!(
                     "{qualified} AS {}",
                     crate::model::ident::quote(&format!("del_ident_{index}"))
@@ -1153,42 +1353,17 @@ async fn identity_chunks(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let predicate = if everything {
-        "TRUE".to_string()
-    } else {
-        match &delete.selection {
-            Some(selection) => format!("({selection})"),
-            None => return Ok(Vec::new()),
-        }
-    };
     let sql = format!("SELECT {projection} FROM {from_sql} WHERE {predicate}");
     let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
-    let mut predicates = Vec::new();
-    for batch in &batches {
-        for row in 0..batch.num_rows() {
-            let mut matches = vec![lit(true)];
-            for (index, column) in identity.iter().enumerate() {
-                let value =
-                    datafusion::common::ScalarValue::try_from_array(batch.column(index), row)
-                        .unwrap_or(datafusion::common::ScalarValue::Null);
-                matches.push(if value.is_null() {
-                    col(column.as_str()).is_null()
-                } else {
-                    col(column.as_str()).eq(Logical::Literal(value, None))
-                });
-            }
-            predicates.push(
-                matches
-                    .into_iter()
-                    .reduce(Logical::and)
-                    .expect("a base term"),
-            );
-        }
-    }
-    Ok(predicates
-        .chunks(IDENTITY_CHUNK)
-        .map(|chunk| or_all(chunk.to_vec()))
-        .collect())
+    Ok(IdentityDelete::pinned(
+        identity_predicates(&batches, &columns)
+            .chunks(IDENTITY_CHUNK)
+            .map(|chunk| match chunk.len() {
+                1 => chunk[0].clone(),
+                _ => or_all(chunk.to_vec()),
+            })
+            .collect(),
+    ))
 }
 
 /// The declared columns of the `DELETE` target.

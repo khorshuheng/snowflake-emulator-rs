@@ -316,8 +316,8 @@ impl Engine {
             match outcome {
                 Ok(piece_results) => results.extend(piece_results),
                 Err(error) => {
-                    self.restore_versions(session, &captured).await;
-                    return Err(error);
+                    let undo = self.restore_versions(session, &captured).await;
+                    return Err(with_undo_failure(error, undo));
                 }
             }
         }
@@ -538,11 +538,15 @@ impl Engine {
     }
 
     /// Undo the commits a failed statement made, newest table first.
+    /// Returns the tables the undo could not restore: the caller appends them
+    /// to the statement's error, so a partly-undone failure is not mistaken for
+    /// a clean one.
     async fn restore_versions(
         &self,
         session: &Session,
         captured: &[(String, String, String, u64)],
-    ) {
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
         for (database, schema, table, version) in captured.iter().rev() {
             let Some(provider) = self
                 .lookup_table_provider(session, database, schema, table)
@@ -563,11 +567,15 @@ impl Engine {
                         tracing::debug!("statistics refresh after undo skipped: {error}");
                     }
                 }
-                Err(error) => tracing::warn!(
-                    "could not undo a failed statement on {database}.{schema}.{table}: {error}"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        "could not undo a failed statement on {database}.{schema}.{table}: {error}"
+                    );
+                    failures.push(format!("{database}.{schema}.{table}: {error}"));
+                }
             }
         }
+        failures
     }
 
     /// Run the `DELETE`/`INSERT` pair of a conditional overwrite.
@@ -609,7 +617,7 @@ impl Engine {
                     QueryResult::dml(Uuid::new_v4().to_string(), StatementKind::Delete, vec![0]);
                 Ok(Some((deleted, inserted)))
             }
-            dml_rewrite::DeletePlan::ByIdentity(filters) => {
+            dml_rewrite::DeletePlan::ByIdentity(mut identity) => {
                 let inserted = Box::pin(self.run_statement(
                     session,
                     insert_statement,
@@ -618,7 +626,9 @@ impl Engine {
                     false,
                 ))
                 .await?;
-                let deleted = self.delete_by_identity(session, delete, &filters).await?;
+                let deleted = self
+                    .delete_by_identity(session, delete, &mut identity, request)
+                    .await?;
                 let deleted = QueryResult::dml(
                     Uuid::new_v4().to_string(),
                     StatementKind::Delete,
@@ -649,11 +659,15 @@ impl Engine {
     }
 
     /// Delete the rows selected by an identity predicate, returning how many.
+    ///
+    /// The rows are read one chunk at a time and the chunk is removed before the
+    /// next one is read, so the matched set is never held in memory.
     async fn delete_by_identity(
         &self,
         session: &mut Session,
         delete: &datafusion::sql::sqlparser::ast::Delete,
-        filters: &[datafusion::logical_expr::Expr],
+        plan: &mut dml_rewrite::IdentityDelete,
+        request: &ExecuteRequest<'_>,
     ) -> Result<u64, EmulatorError> {
         // `plan_delete` only takes this path for a single plain-table target.
         let tables = match &delete.from {
@@ -676,22 +690,40 @@ impl Engine {
                 "{database}.{schema}.{table}"
             )));
         };
-        // The matched rows are applied in chunks; each chunk is one commit.
-        let state = session.context.state();
         let mut deleted = 0u64;
-        for filter in filters {
-            let plan = provider.delete_from(&state, vec![filter.clone()]).await?;
-            let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
-            deleted += batches
-                .first()
-                .and_then(|batch| batch.column_by_name("count"))
-                .and_then(|column| {
-                    column
-                        .as_any()
-                        .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-                })
-                .and_then(|values| values.iter().flatten().next())
-                .unwrap_or(0);
+        loop {
+            let chunk = plan.next_chunk(self, session, request).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            // The session state is taken per chunk: reading the next chunk runs
+            // a query, which may register tables in it.
+            let state = session.context.state();
+            let mut chunk_deleted = 0u64;
+            for filter in &chunk {
+                let plan = provider.delete_from(&state, vec![filter.clone()]).await?;
+                let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+                chunk_deleted += batches
+                    .first()
+                    .and_then(|batch| batch.column_by_name("count"))
+                    .and_then(|column| {
+                        column
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+                    })
+                    .and_then(|values| values.iter().flatten().next())
+                    .unwrap_or(0);
+            }
+            if chunk_deleted == 0 {
+                // The rows the identity selected are still there; continuing
+                // would read the same chunk forever.
+                return Err(EmulatorError::Unsupported(
+                    "DELETE matched rows that its storage could not remove; the statement was \
+                     stopped to avoid deleting the same rows again"
+                        .to_string(),
+                ));
+            }
+            deleted += chunk_deleted;
         }
         Ok(deleted)
     }
@@ -826,7 +858,7 @@ impl Engine {
                 // folds to a constant leaves *no* filter, which deletes every
                 // row. The statement is therefore reduced to a shape that cannot
                 // be misread before anything is written.
-                let delete = delete.clone();
+                let delete = dml_rewrite::normalize_target_alias(delete);
                 match dml_rewrite::plan_delete(self, session, request, &delete).await? {
                     dml_rewrite::DeletePlan::Nothing => Ok(QueryResult::dml(
                         Uuid::new_v4().to_string(),
@@ -855,8 +887,10 @@ impl Engine {
                         ))
                         .await
                     }
-                    dml_rewrite::DeletePlan::ByIdentity(filters) => {
-                        let deleted = self.delete_by_identity(session, &delete, &filters).await?;
+                    dml_rewrite::DeletePlan::ByIdentity(mut identity) => {
+                        let deleted = self
+                            .delete_by_identity(session, &delete, &mut identity, request)
+                            .await?;
                         Ok(QueryResult::dml(
                             Uuid::new_v4().to_string(),
                             StatementKind::Delete,
@@ -2399,6 +2433,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
         reserve: bool,
     ) -> Result<PreparedInsert, EmulatorError> {
+        self.check_multi_insert_tz(session, insert).await?;
         let defaults_applied = self
             .apply_insert_defaults(session, insert, request, reserve)
             .await?;
@@ -2421,6 +2456,73 @@ impl Engine {
                 || length_guarded,
             bindings_inlined: tz_rewritten && source_is_values,
         })
+    }
+
+    /// Refuse a multi-table clause that cannot expose a `TIMESTAMP_TZ` offset.
+    ///
+    /// The rewrite reads a tz column's hidden offset from the relation it sees;
+    /// the multi-table clause reads a derived table built from the user's source
+    /// projection, so only a wildcard source carries the offset through.
+    async fn check_multi_insert_tz(
+        &self,
+        session: &Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<(), EmulatorError> {
+        use datafusion::sql::sqlparser::ast::{SetExpr, TableFactor, TableObject};
+
+        let Some(source) = insert.source.as_deref() else {
+            return Ok(());
+        };
+        let SetExpr::Select(select) = &*source.body else {
+            return Ok(());
+        };
+        let Some(datafusion::sql::sqlparser::ast::TableWithJoins {
+            relation: TableFactor::Derived {
+                alias: Some(alias), ..
+            },
+            ..
+        }) = select.from.first()
+        else {
+            return Ok(());
+        };
+        if !alias.name.value.eq_ignore_ascii_case("__sf_multi_insert") {
+            return Ok(());
+        }
+        // A wildcard spreads the hidden offset columns; a named list does not.
+        if select.projection.len() == 1
+            && matches!(
+                select.projection[0],
+                datafusion::sql::sqlparser::ast::SelectItem::Wildcard(_)
+            )
+        {
+            return Ok(());
+        }
+        let TableObject::TableName(name) = &insert.table else {
+            return Ok(());
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(());
+        };
+        if provider_table
+            .columns()
+            .iter()
+            .any(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
+        {
+            return Err(EmulatorError::Unsupported(
+                "a multi-table insert into a TIMESTAMP_TZ column needs the source's offsets: \
+                 select the source columns with `*` instead of an explicit list"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Evaluate an `INSERT`'s source without writing, so a value a rule rejects
@@ -4898,6 +5000,17 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
 struct PreparedInsert {
     rewritten: bool,
     bindings_inlined: bool,
+}
+
+/// Attach the tables an undo could not restore to a statement's error.
+fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorError {
+    if failures.is_empty() {
+        return error;
+    }
+    EmulatorError::Sql(format!(
+        "{error} (the statement could not be fully undone: {})",
+        failures.join("; ")
+    ))
 }
 
 /// The tables a statement writes to.

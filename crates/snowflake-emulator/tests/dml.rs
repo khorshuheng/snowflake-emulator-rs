@@ -1325,3 +1325,85 @@ async fn delete_using_without_a_predicate_removes_every_row() {
     assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
     assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dun").await[0][0], "0");
 }
+
+/// The source is evaluated once per `INTO` clause, so a source that reads a
+/// target would see rows an earlier clause wrote (or, under `OVERWRITE`, the
+/// rows the truncation removed). That shape is refused instead of returning
+/// wrong rows.
+#[tokio::test]
+async fn multi_table_insert_refuses_a_self_referencing_source() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mself (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO mself VALUES (1), (2)").await;
+    let error = failure(
+        &mut h,
+        "INSERT ALL INTO mself INTO mself SELECT * FROM mself",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    assert!(
+        error.to_string().contains("cannot read its own target"),
+        "{error}"
+    );
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mself").await[0][0], "2");
+    // The `OVERWRITE` shape would truncate before reading the source.
+    let error = failure(
+        &mut h,
+        "INSERT OVERWRITE ALL INTO mself INTO mself SELECT * FROM mself",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mself").await[0][0], "2");
+}
+
+/// A multi-table insert into a `TIMESTAMP_TZ` column needs the source's hidden
+/// offsets, which only a wildcard source carries through the derived table.
+#[tokio::test]
+async fn multi_table_insert_needs_a_wildcard_source_for_timestamp_tz() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mtzt (id INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(&mut h, "CREATE TABLE mtzt2 (id INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(&mut h, "CREATE TABLE mtzs (id INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO mtzs VALUES (1, '2024-01-01 10:00:00 +0300')",
+    )
+    .await;
+    // A wildcard source exposes the offset and works.
+    exec(&mut h, "INSERT ALL INTO mtzt SELECT * FROM mtzs").await;
+    assert_eq!(
+        exec(&mut h, "SELECT id, ts FROM mtzt").await,
+        vec![vec!["1".to_string(), "2024-01-01T07:00:00Z".to_string()]]
+    );
+    // An explicit list does not; the shape is refused with a clear message
+    // instead of an unresolved-column error from deep inside the planner.
+    let error = failure(
+        &mut h,
+        "INSERT ALL INTO mtzt (id, ts) VALUES (id, ts) INTO mtzt2 (id, ts) VALUES (id, ts) \
+         SELECT id, ts FROM mtzs",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    assert!(
+        error.to_string().contains("needs the source's offsets"),
+        "{error}"
+    );
+}
+
+/// An aliased delete target is rewritten to the table name, so the predicate can
+/// resolve and the statement addresses the table directly.
+#[tokio::test]
+async fn delete_with_an_aliased_target_reaches_the_rows() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dat (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO dat VALUES (1, 'a'), (2, 'b')").await;
+    let result = h
+        .try_exec("DELETE FROM dat AS x WHERE x.id = 1")
+        .await
+        .expect("delete with a target alias");
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+    assert_eq!(
+        select_all(&mut h, "dat").await,
+        vec![vec!["2".to_string(), "b".to_string()]]
+    );
+}

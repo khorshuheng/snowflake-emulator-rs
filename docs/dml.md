@@ -91,11 +91,24 @@ is captured first. A value a rule rejects therefore changes nothing, and a failu
 that only appears at write time — a wildcard source's length, a writer error — is
 undone by restoring each target to the captured version, including the
 `TRUNCATE`s an `OVERWRITE` committed. The restore is itself a commit, so the
-history keeps both the attempt and its reversal.
+history keeps both the attempt and its reversal. A restore that fails is
+reported with the statement's error, and `AUTOINCREMENT` values consumed by the
+undone clause stay consumed, which Snowflake documents as allowed.
 
 An `INTO` clause with no value list projects the source columns explicitly rather
 than with `*`, so the per-value rules still see every column; a wildcard source
 is caught by the write-time length check (see the value rules table).
+
+The source is **evaluated once per `INTO` clause**, not once for the statement
+the way Snowflake's snapshot works. A source that reads one of the targets is
+therefore refused: an earlier clause's rows would be visible to a later clause,
+and under `OVERWRITE` the source would read the rows the truncation already
+removed. (A statement-scoped materialization of the source would lift this, but
+it has to carry the hidden `TIMESTAMP_TZ` offsets a later clause needs.)
+
+For the same reason a multi-table insert into a `TIMESTAMP_TZ` column needs a
+source that exposes the column's offset — select it with `*`. An explicit column
+list drops the hidden offset, so the shape is refused with a message saying so.
 
 ## `UPDATE … FROM`
 
@@ -172,8 +185,10 @@ by evaluating the predicate itself:
 * a selective predicate *with* a subquery is reduced to identity predicates over
   the rows it matched (every visible column plus the hidden `TIMESTAMP_TZ`
   offsets), so `EXISTS`, `IN` and scalar-subquery predicates never reach the
-  planner's join rewrite. The rows are matched by value, so a large set is
-  applied in chunks of `IDENTITY_CHUNK` — one commit per chunk;
+  planner's join rewrite. The rows are matched by value and read
+  `IDENTITY_CHUNK` at a time, so the matched set is never held in memory: each
+  chunk removes its own rows and the next query returns the following ones. The
+  target's version is captured first, so a chunk that fails is undone;
 * `DELETE FROM t USING <table or query>[, …] WHERE …` is the joined form: the
   matched target rows are found through the join and deleted the same way. A
   `USING` relation that repeats the target's name needs an alias, because the
@@ -182,7 +197,9 @@ by evaluating the predicate itself:
   query returns;
 * `DELETE FROM t JOIN s ON …` is accepted as an extension: the join condition is
   the matching predicate. Snowflake has no such shape (`USING` is its form), so
-  the join decides which rows go rather than the `WHERE` default.
+  the join decides which rows go rather than the `WHERE` default;
+* an aliased target (`DELETE FROM t AS x …`) is rewritten to the table's own name,
+  because DataFusion resolves no alias in a delete predicate.
 
 ## Statements in one request
 
