@@ -1248,22 +1248,20 @@ Phase 6b [probe]:
   still fails inside the optimizer's `simplify_expressions` rather than with a
   conversion error. That is conversion-surface work (phase 6), not NaN work.
 
-### Next
+### Outstanding
 
-- **Phase 5 is landed** for column arguments (`SUM` → `NUMBER(38,s)`,
-  `AVG` → `NUMBER(38,s+6)`, both with the batch rescaled). `AVG` over an
-  expression and `MEDIAN` (whose docs output `20.00000` for a `NUMBER(10,2)`
-  input follows no rule I could derive) stay on DataFusion's type.
-- **Phase 6 remaining:** format models (`TO_NUMBER(x, '99.9')`) are rejected
-  explicitly rather than implemented; `UNIFORM`/`NORMAL` reproduce determinism
-  per seed but not Snowflake's own sequence; `BITAND`-style functions are
-  64-bit (values outside `i64` raise `100046`).
-- **Phase 7 (DECFLOAT) is closed as an exclusion** (D7), with one explicit
-  message at every entry point. The full type remains a separate workstream
-  (§9 phase 7 sketches the shape).
-- **Phase 5 is complete** for `SUM` and `AVG` over column arguments. `AVG` over
-  an expression (`AVG(a+b)`) keeps DataFusion's type, since the argument's
-  declared type is not resolvable at that layer.
+The numeric surface is complete for everything the docs specify, except the
+items below. Each is either an explicit, tested rejection or a documented
+deviation — there are no silent gaps:
+
+| Item | State | Why it is not done |
+|---|---|---|
+| `TO_NUMBER(x, '99.9')` format models | rejected with a clear error | a format-model engine is a subsystem; a partial one would silently misparse |
+| `AVG(expr)` and `MEDIAN` metadata | DataFusion's type | the argument's declared type is not resolvable in `declared_from_plan`; `MEDIAN`'s docs output (`20.00000` for `NUMBER(10,2)`) follows no rule I could derive |
+| `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
+| `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |
+| full `DECFLOAT` | excluded (D7), one explicit message | storage/ordering/arithmetic subsystem (§9 sketches the shape) |
+| `CAST(x AS TIMESTAMP_NTZ)` | pre-existing failure | the planner does not map that custom type in a cast; outside this plan |
 
 ---
 
