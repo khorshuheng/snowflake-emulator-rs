@@ -208,6 +208,19 @@ impl SnowflakeTable {
         Ok(self.load_delta().await?)
     }
 
+    /// Undo every commit after `version` by restoring that version.
+    ///
+    /// The restore is itself a commit, so the history keeps both the writes and
+    /// their reversal. Restoring the version the table already has is a no-op.
+    pub async fn restore_to(&self, version: u64) -> Result<(), EmulatorError> {
+        let table = self.load_delta().await?;
+        if table.version().unwrap_or(0) <= version {
+            return Ok(());
+        }
+        let (_table, _metrics) = table.restore().with_version_to_restore(version).await?;
+        Ok(())
+    }
+
     async fn load_delta(&self) -> DfResult<DeltaTable> {
         let url = Url::from_file_path(&self.path).map_err(|_| {
             DataFusionError::Plan(format!("cannot convert {:?} to a file URL", self.path))

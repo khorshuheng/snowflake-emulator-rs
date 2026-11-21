@@ -909,9 +909,7 @@ async fn plan_delete_mode(
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
     };
-    // A joined target is not a Snowflake shape; `USING` is the way to refer to
-    // other tables (see below).
-    if tables.len() != 1 || !tables[0].joins.is_empty() {
+    if tables.len() != 1 {
         return Err(EmulatorError::Unsupported(
             "DELETE with more than one target table is not supported".to_string(),
         ));
@@ -928,28 +926,55 @@ async fn plan_delete_mode(
         _ => String::new(),
     };
     let mut from_sql = tables[0].to_string();
-    // `DELETE FROM t USING <additional_table_or_query>[, …]`: the predicate may
-    // refer to the `USING` relations, so the matched rows are found through the
-    // join. Repeating the target name would make it ambiguous.
+    // A joined target or a `USING` clause means the predicate may refer to
+    // another relation, so the matched rows are found through that join.
+    // Repeating the target's reference would make it ambiguous.
+    let mut joined = !tables[0].joins.is_empty();
+    let mut targets = Vec::new();
+    collect_relations(&tables[0], &mut targets);
     if let Some(using) = delete.using.as_ref().filter(|using| !using.is_empty()) {
+        joined = true;
         for relation in using {
-            let mut relations = Vec::new();
-            collect_relations(relation, &mut relations);
-            if relations
-                .iter()
-                .any(|relation| relation.eq_ignore_ascii_case(&target_reference))
-            {
-                return Err(EmulatorError::Unsupported(
-                    "DELETE … USING that repeats the target table needs an alias".to_string(),
-                ));
-            }
+            collect_relations(relation, &mut targets);
             from_sql.push_str(", ");
             from_sql.push_str(&relation.to_string());
         }
     }
-    let is_using = from_sql != tables[0].to_string();
+    if targets
+        .iter()
+        .skip(1)
+        .any(|relation| relation.eq_ignore_ascii_case(&target_reference))
+    {
+        return Err(EmulatorError::Unsupported(
+            "DELETE from a joined or USING target that repeats the target's name needs an \
+             alias"
+                .to_string(),
+        ));
+    }
+    let is_using = joined;
     let target_sql = target.to_string();
     let Some(selection) = &delete.selection else {
+        // `DELETE … USING` without a `WHERE` removes every row of the target
+        // (the page's default for `WHERE`). A joined target is an extension, so
+        // its join condition decides which rows go.
+        let snowflake_using = delete.using.as_ref().is_some_and(|using| !using.is_empty());
+        if is_using && !snowflake_using {
+            let chunks = identity_chunks(
+                engine,
+                session,
+                request,
+                delete,
+                &from_sql,
+                &target_reference,
+                true,
+            )
+            .await?;
+            return Ok(if chunks.is_empty() {
+                DeletePlan::Nothing
+            } else {
+                DeletePlan::ByIdentity(chunks)
+            });
+        }
         return Ok(DeletePlan::Everything);
     };
     let total = count_rows(
@@ -1027,6 +1052,22 @@ async fn plan_delete_mode(
     Ok(DeletePlan::Filtered)
 }
 
+/// The same `DELETE` with the target's joins and `USING` relations removed.
+///
+/// Used when the predicate matches every row: the deletion does not need another
+/// relation, and the planner rejects a joined target.
+pub fn delete_target_only(delete: &Delete) -> Delete {
+    let mut delete = delete.clone();
+    delete.using = None;
+    let tables = match &mut delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    if let Some(table) = tables.first_mut() {
+        table.joins.clear();
+    }
+    delete
+}
+
 /// Relation references of a `FROM` entry, so a self-reference is detected.
 fn collect_relations(
     from: &datafusion::sql::sqlparser::ast::TableWithJoins,
@@ -1074,9 +1115,6 @@ async fn identity_chunks(
 ) -> Result<Vec<datafusion::logical_expr::Expr>, EmulatorError> {
     use datafusion::logical_expr::{Expr as Logical, col, lit};
 
-    let Some(selection) = &delete.selection else {
-        return Ok(Vec::new());
-    };
     let declared = declared_columns(engine, session, delete).await?;
     let mut identity = declared
         .iter()
@@ -1118,7 +1156,10 @@ async fn identity_chunks(
     let predicate = if everything {
         "TRUE".to_string()
     } else {
-        format!("({selection})")
+        match &delete.selection {
+            Some(selection) => format!("({selection})"),
+            None => return Ok(Vec::new()),
+        }
     };
     let sql = format!("SELECT {projection} FROM {from_sql} WHERE {predicate}");
     let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;

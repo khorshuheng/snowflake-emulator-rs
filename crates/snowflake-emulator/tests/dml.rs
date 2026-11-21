@@ -1229,3 +1229,99 @@ async fn wildcard_inserts_still_enforce_the_declared_length() {
         );
     }
 }
+
+/// A joined target (`DELETE FROM t JOIN s ON …`) refers to the other table
+/// through the join, the same way `USING` does.
+#[tokio::test]
+async fn delete_from_a_joined_target_removes_matching_rows() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dj (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO dj VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    exec(&mut h, "CREATE TABLE djs (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO djs VALUES (1), (3)").await;
+    let result = h
+        .try_exec("DELETE FROM dj JOIN djs ON dj.id = djs.id")
+        .await
+        .expect("delete with a joined target");
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+    assert_eq!(
+        select_all(&mut h, "dj").await,
+        vec![vec!["2".to_string(), "b".to_string()]]
+    );
+}
+
+/// A multi-table insert that fails on a later clause is undone: the targets are
+/// restored to the versions they had before the statement, including the
+/// `TRUNCATE`s of `OVERWRITE`.
+#[tokio::test]
+async fn multi_table_insert_rolls_back_a_later_failure() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mrb1 (s VARCHAR(2))").await;
+    exec(&mut h, "CREATE TABLE mrb2 (s VARCHAR(2))").await;
+    exec(&mut h, "CREATE TABLE mrbs (s VARCHAR(8))").await;
+    exec(&mut h, "INSERT INTO mrbs VALUES ('ok'), ('toolong')").await;
+    // Both clauses read the same source, but only the second one takes every
+    // column, so the too-long value fails at the write — after the first clause
+    // has already committed.
+    let error = failure(
+        &mut h,
+        "INSERT ALL INTO mrb1 (s) VALUES ('ab') INTO mrb2 SELECT * FROM mrbs",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mrb1").await[0][0], "0");
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mrb2").await[0][0], "0");
+}
+
+/// The same rollback undoes the `TRUNCATE`s an `OVERWRITE` commits.
+#[tokio::test]
+async fn multi_table_insert_overwrite_restores_truncated_targets() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mro1 (s VARCHAR(2))").await;
+    exec(&mut h, "CREATE TABLE mro2 (s VARCHAR(2))").await;
+    exec(&mut h, "INSERT INTO mro1 VALUES ('a')").await;
+    exec(&mut h, "INSERT INTO mro2 VALUES ('b')").await;
+    exec(&mut h, "CREATE TABLE mros (s VARCHAR(8))").await;
+    exec(&mut h, "INSERT INTO mros VALUES ('ok'), ('toolong')").await;
+    let error = failure(
+        &mut h,
+        "INSERT OVERWRITE ALL INTO mro1 (s) VALUES ('ab') INTO mro2 SELECT * FROM mros",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    // The rows the statement truncated are back.
+    assert_eq!(
+        select_all(&mut h, "mro1").await,
+        vec![vec!["a".to_string()]]
+    );
+    assert_eq!(
+        select_all(&mut h, "mro2").await,
+        vec![vec!["b".to_string()]]
+    );
+}
+
+/// `DELETE … USING` without a `WHERE` removes every target row, which is the
+/// documented default for the predicate — even when the `USING` query is empty.
+#[tokio::test]
+async fn delete_using_without_a_predicate_removes_every_row() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dun (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dun VALUES (1), (2)").await;
+    exec(&mut h, "CREATE TABLE duns (id INTEGER)").await;
+    let result = h
+        .try_exec("DELETE FROM dun USING duns")
+        .await
+        .expect("delete using without a predicate");
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dun").await[0][0], "0");
+}

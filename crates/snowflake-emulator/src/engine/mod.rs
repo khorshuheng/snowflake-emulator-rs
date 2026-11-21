@@ -286,43 +286,39 @@ impl Engine {
 
         let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
         for (start, end, kind) in piece_ranges.iter().copied() {
-            if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
-                && !request.describe_only
-                && let Some((delete, insert)) = self
-                    .run_conditional_overwrite(
-                        session,
-                        &mut statements[start..end],
-                        &request,
-                        &transient_schemas,
-                    )
-                    .await?
-            {
-                results.push(delete);
-                results.push(insert);
-                continue;
-            }
-            // A multi-table insert commits one target at a time, so every
-            // clause's values are evaluated before the first one writes: a value
-            // a rule rejects then leaves every target untouched. The shared
-            // source is evaluated once per clause for this.
-            if kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && !request.describe_only {
-                for statement in &statements[start..end] {
-                    if let Statement::Insert(insert) = statement {
-                        Box::pin(self.validate_insert(session, insert, &request)).await?;
-                    }
-                }
-            }
-            for (offset, statement) in statements[start..end].iter_mut().enumerate() {
-                let or_alter = or_alter_flags.get(start + offset).copied().unwrap_or(false);
-                let result = Box::pin(self.run_statement(
+            // A rewritten statement can touch several tables or commit more than
+            // once, so the versions of its targets are captured first: a failure
+            // that cannot be avoided (a writer error between two commits) is
+            // undone by restoring them.
+            let rewritten = matches!(
+                kind,
+                Some(
+                    dml_rewrite::SplitKind::ConditionalOverwrite
+                        | dml_rewrite::SplitKind::MultiTableInsert
+                )
+            );
+            let captured = if rewritten && !request.describe_only {
+                self.capture_versions(session, &statements[start..end])
+                    .await
+            } else {
+                Vec::new()
+            };
+            let outcome = self
+                .run_piece(
                     session,
-                    statement,
+                    &mut statements[start..end],
+                    &or_alter_flags[start..end],
                     &request,
                     &transient_schemas,
-                    or_alter,
-                ))
-                .await?;
-                results.push(result);
+                    kind,
+                )
+                .await;
+            match outcome {
+                Ok(piece_results) => results.extend(piece_results),
+                Err(error) => {
+                    self.restore_versions(session, &captured).await;
+                    return Err(error);
+                }
             }
         }
         if request.timezone.is_some() {
@@ -453,6 +449,125 @@ impl Engine {
             Box::pin(self.execute_statement(session, statement, request, transient_schemas)).await;
         stage_tables.cleanup(session);
         outcome
+    }
+
+    /// Run the statements of one request statement, including the ordering and
+    /// validation a rewrite needs.
+    async fn run_piece(
+        &self,
+        session: &mut Session,
+        statements: &mut [Statement],
+        or_alter_flags: &[bool],
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+        kind: Option<dml_rewrite::SplitKind>,
+    ) -> Result<Vec<QueryResult>, EmulatorError> {
+        let mut results = Vec::with_capacity(statements.len());
+        if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
+            && !request.describe_only
+            && let Some((delete, insert)) = self
+                .run_conditional_overwrite(session, statements, request, transient_schemas)
+                .await?
+        {
+            results.push(delete);
+            results.push(insert);
+            return Ok(results);
+        }
+        // A multi-table insert commits one target at a time, so every clause's
+        // values are evaluated before the first one writes: a value a rule
+        // rejects then leaves every target untouched. The shared source is
+        // evaluated once per clause for this.
+        if kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && !request.describe_only {
+            for statement in statements.iter() {
+                if let Statement::Insert(insert) = statement {
+                    Box::pin(self.validate_insert(session, insert, request)).await?;
+                }
+            }
+        }
+        for (offset, statement) in statements.iter_mut().enumerate() {
+            let or_alter = or_alter_flags.get(offset).copied().unwrap_or(false);
+            let result = Box::pin(self.run_statement(
+                session,
+                statement,
+                request,
+                transient_schemas,
+                or_alter,
+            ))
+            .await?;
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// The current Delta version of every table a statement writes to.
+    async fn capture_versions(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Vec<(String, String, String, u64)> {
+        let mut captured: Vec<(String, String, String, u64)> = Vec::new();
+        for statement in statements {
+            for name in statement_targets(statement) {
+                let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
+                    continue;
+                };
+                if captured.iter().any(|(d, s, t, _)| {
+                    d.eq_ignore_ascii_case(&database)
+                        && s.eq_ignore_ascii_case(&schema)
+                        && t.eq_ignore_ascii_case(&table)
+                }) {
+                    continue;
+                }
+                let Some(provider) = self
+                    .lookup_table_provider(session, &database, &schema, &table)
+                    .await
+                else {
+                    continue;
+                };
+                let Some(provider_table) =
+                    (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+                else {
+                    continue;
+                };
+                if let Ok(version) = provider_table.current_version().await {
+                    captured.push((database, schema, table, version));
+                }
+            }
+        }
+        captured
+    }
+
+    /// Undo the commits a failed statement made, newest table first.
+    async fn restore_versions(
+        &self,
+        session: &Session,
+        captured: &[(String, String, String, u64)],
+    ) {
+        for (database, schema, table, version) in captured.iter().rev() {
+            let Some(provider) = self
+                .lookup_table_provider(session, database, schema, table)
+                .await
+            else {
+                continue;
+            };
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            match provider_table.restore_to(*version).await {
+                // The statistics sidecar described the writes that were just
+                // undone, and `after_write` does not run for a failed statement.
+                Ok(()) => {
+                    if let Err(error) = provider_table.refresh_stats().await {
+                        tracing::debug!("statistics refresh after undo skipped: {error}");
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    "could not undo a failed statement on {database}.{schema}.{table}: {error}"
+                ),
+            }
+        }
     }
 
     /// Run the `DELETE`/`INSERT` pair of a conditional overwrite.
@@ -711,7 +826,7 @@ impl Engine {
                 // folds to a constant leaves *no* filter, which deletes every
                 // row. The statement is therefore reduced to a shape that cannot
                 // be misread before anything is written.
-                let mut delete = delete.clone();
+                let delete = delete.clone();
                 match dml_rewrite::plan_delete(self, session, request, &delete).await? {
                     dml_rewrite::DeletePlan::Nothing => Ok(QueryResult::dml(
                         Uuid::new_v4().to_string(),
@@ -720,7 +835,8 @@ impl Engine {
                     )),
                     dml_rewrite::DeletePlan::Everything => {
                         // The predicate is true for every row, so the delete does
-                        // not need one.
+                        // not need one, nor the joins that found it.
+                        let mut delete = dml_rewrite::delete_target_only(&delete);
                         delete.selection = None;
                         Box::pin(self.execute_query(
                             session,
@@ -4782,6 +4898,35 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
 struct PreparedInsert {
     rewritten: bool,
     bindings_inlined: bool,
+}
+
+/// The tables a statement writes to.
+fn statement_targets(statement: &Statement) -> Vec<ObjectName> {
+    use datafusion::sql::sqlparser::ast::{FromTable, TableFactor, TableObject};
+    match statement {
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::Truncate(truncate) => truncate
+            .table_names
+            .iter()
+            .map(|table| table.name.clone())
+            .collect(),
+        Statement::Delete(delete) => {
+            let tables = match &delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+            };
+            tables
+                .iter()
+                .filter_map(|table| match &table.relation {
+                    TableFactor::Table { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn sequence_literal(value: i64) -> SqlExpr {

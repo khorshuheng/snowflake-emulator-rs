@@ -62,8 +62,8 @@ insertion *first*, with the rows to delete pinned by value (every matched row's
 visible columns plus its hidden `TIMESTAMP_TZ` offsets, in chunks). A rejected
 insertion — a value rule, a cast, an unknown column — then changes nothing,
 instead of leaving the deletion committed. The deletion that follows applies the
-pinned rows; a writer failure part-way through the chunks leaves the remaining
-rows in place rather than removing the wrong ones.
+pinned rows; the target's version is captured before either half, so a writer
+failure part-way through is undone by restoring it.
 
 ### Multi-table `INSERT`
 
@@ -84,12 +84,14 @@ the `TRUNCATE` statements `OVERWRITE` emits are not part of the total. The page
 does not document the shape Snowflake returns for a multi-table insert, so the
 single `number of rows inserted` column is kept.
 
-**Validated before the first write.** A multi-table insert commits one target at
+**Validated, then undone on failure.** A multi-table insert commits one target at
 a time, so every clause's values are evaluated (with `AUTOINCREMENT` reservation
-disabled) before the first clause writes: a value that a rule rejects — the
-declared length, hex text, JSON canonicalisation, a cast — leaves every target
-untouched. Only a writer/IO failure between the per-target commits can still
-leave a partial result; that needs a transaction spanning several Delta tables.
+disabled) before the first clause writes, and the Delta version of every target
+is captured first. A value a rule rejects therefore changes nothing, and a failure
+that only appears at write time — a wildcard source's length, a writer error — is
+undone by restoring each target to the captured version, including the
+`TRUNCATE`s an `OVERWRITE` committed. The restore is itself a commit, so the
+history keeps both the attempt and its reversal.
 
 An `INTO` clause with no value list projects the source columns explicitly rather
 than with `*`, so the per-value rules still see every column; a wildcard source
@@ -175,7 +177,12 @@ by evaluating the predicate itself:
 * `DELETE FROM t USING <table or query>[, …] WHERE …` is the joined form: the
   matched target rows are found through the join and deleted the same way. A
   `USING` relation that repeats the target's name needs an alias, because the
-  identity columns are qualified with the target reference.
+  identity columns are qualified with the target reference. Without a `WHERE`
+  every target row is removed (the documented default), whatever the `USING`
+  query returns;
+* `DELETE FROM t JOIN s ON …` is accepted as an extension: the join condition is
+  the matching predicate. Snowflake has no such shape (`USING` is its form), so
+  the join decides which rows go rather than the `WHERE` default.
 
 ## Statements in one request
 
@@ -188,8 +195,7 @@ statement count the client sent, not against the number a rewrite produced.
 
 ## Still missing
 
-A multi-table insert that fails on its second or later clause can still leave the
-earlier clauses committed: the values of every clause are evaluated before the
-first one writes, so a rejected value changes nothing, but a writer/IO failure
-between the per-target commits is not rolled back. That needs a transaction
-spanning several Delta tables, which the storage layer does not offer.
+A restore-based undo is not a transaction: between a failed commit and the
+restore, a concurrent writer to the same table could see (or extend) the partial
+state, and its own commit would be undone with the table. A single-process
+emulator makes that window small, but it is not zero.
