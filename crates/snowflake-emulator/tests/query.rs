@@ -1353,3 +1353,134 @@ async fn semantic_view_definitions_are_validated() {
         .expect_err("the semantic view is gone");
     assert!(error.to_string().contains("does not exist"), "{error}");
 }
+
+#[tokio::test]
+async fn lateral_join_rewrites_the_top_n_shape() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE lat_customers (id INTEGER, name VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO lat_customers VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE lat_orders (id INTEGER, customer_id INTEGER, amount INTEGER)",
+        )
+        .await;
+    harness
+        .exec("INSERT INTO lat_orders VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 5)")
+        .await;
+
+    // Top-1 per group.
+    let result = harness
+        .exec(
+            "SELECT c.id, l.amount FROM lat_customers c, \
+             LATERAL (SELECT amount FROM lat_orders o WHERE o.customer_id = c.id \
+                      ORDER BY amount DESC LIMIT 1) l ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "30"], vec!["2", "5"]]);
+
+    // LEFT JOIN LATERAL keeps customers without a match.
+    let result = harness
+        .exec(
+            "SELECT c.id, l.amount FROM lat_customers c LEFT JOIN LATERAL (\
+             SELECT amount FROM lat_orders o WHERE o.customer_id = c.id \
+             ORDER BY amount DESC LIMIT 1) l ON TRUE ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "30"], vec!["2", "5"], vec!["3", ""]]
+    );
+
+    // A correlated aggregate needs no window function.
+    let result = harness
+        .exec(
+            "SELECT c.id, l.n FROM lat_customers c, LATERAL (\
+             SELECT COUNT(*) AS n FROM lat_orders o WHERE o.customer_id = c.id) l ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "3"], vec!["2", "1"], vec!["3", "0"]]
+    );
+
+    // Anything outside the shape keeps a clear error.
+    let error = harness
+        .try_exec(
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT o.id FROM lat_orders o WHERE o.customer_id = c.id AND o.amount > c.id) l",
+        )
+        .await
+        .expect_err("an outer reference outside the correlation is rejected");
+    assert!(error.to_string().contains("LATERAL"), "{error}");
+}
+
+#[tokio::test]
+async fn rewrites_cope_with_empty_inputs() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE hollow (id INTEGER, ts TIMESTAMP_NTZ)")
+        .await;
+
+    // MATCH_RECOGNIZE and RESAMPLE need the source's schema even with no rows.
+    let result = harness
+        .exec(
+            "SELECT * FROM hollow MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS m \
+             PATTERN (A) DEFINE A AS id > 0)",
+        )
+        .await;
+    assert!(rows(&result).is_empty());
+    assert_eq!(column_names(&result), vec!["M"]);
+
+    let result = harness
+        .exec("SELECT * FROM hollow RESAMPLE(USING id INCREMENT BY 1)")
+        .await;
+    assert!(rows(&result).is_empty());
+
+    // FETCH … PERCENT is a wrapper, not a LIMIT; it must not be undone.
+    harness
+        .exec("INSERT INTO hollow VALUES (1, NULL), (2, NULL), (3, NULL), (4, NULL)")
+        .await;
+    let result = harness
+        .exec("SELECT id FROM hollow ORDER BY id FETCH FIRST 50 PERCENT ROWS ONLY")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+
+    // ORDER BY ALL orders by the row source's columns when the projection is `*`.
+    let result = harness.exec("SELECT * FROM hollow ORDER BY ALL DESC").await;
+    assert_eq!(rows(&result)[0][0], "4");
+}
+
+#[tokio::test]
+async fn time_travel_on_a_view_is_rejected() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tv (id INTEGER)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW tv_view AS SELECT id FROM tv")
+        .await;
+
+    let error = harness
+        .try_exec("SELECT * FROM tv_view AT(TIMESTAMP => '2024-01-01'::TIMESTAMP_TZ)")
+        .await
+        .expect_err("Time Travel on a view must say so, not ignore the clause");
+    assert!(error.to_string().contains("view"), "{error}");
+}
+
+#[tokio::test]
+async fn semantic_definitions_cannot_reference_semantic_names() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE sd (v INTEGER)").await;
+    let error = harness
+        .try_exec(
+            "CREATE SEMANTIC VIEW sd_view TABLES (o AS sd) \
+             METRICS (o.a AS SUM(o.v), o.b AS o.a)",
+        )
+        .await
+        .expect_err("metric-on-metric is not implemented, and must not be guessed");
+    assert!(error.to_string().contains("semantic name"), "{error}");
+}

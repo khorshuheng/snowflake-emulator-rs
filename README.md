@@ -80,8 +80,8 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
   `IFF`)
-- Correlated `LATERAL` subqueries (the planner reports them; `JOIN LATERAL
-  FLATTEN` works)
+- Correlated `LATERAL` subqueries outside the top-N-per-group shape (`JOIN
+  LATERAL FLATTEN` works)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -527,6 +527,24 @@ table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 Materialized views and `ALTER VIEW` are not implemented.
+
+## Correlated `LATERAL`
+
+DataFusion has no lateral join, so the recognisable shape is rewritten into a
+windowed join (`engine/select_rewrite.rs`):
+
+```sql
+FROM customers c, LATERAL (
+       SELECT amount FROM orders o
+        WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) latest
+-- becomes a join on ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC)
+```
+
+Supported: exactly one correlation equality in the subquery's `WHERE`, no other
+outer references, an optional `ORDER BY`/`LIMIT` (top-N per group), and correlated
+aggregates (`COUNT(*)`, `SUM(…)`), which become a left join with `COUNT` reading as
+`0`. `LEFT JOIN LATERAL … ON TRUE` keeps unmatched outer rows. Anything else keeps
+a clear error rather than a guess.
 
 ## Semantic views
 

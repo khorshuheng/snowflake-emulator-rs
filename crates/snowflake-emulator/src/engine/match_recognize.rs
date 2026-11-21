@@ -453,13 +453,15 @@ pub async fn materialize(
 ) -> Result<Arc<datafusion::datasource::MemTable>, EmulatorError> {
     let projections = plan_columns(spec);
     let sql = projection_query(factor, &projections)?;
-    let batches = session.context.sql(&sql).await?.collect().await?;
-    let Some(first) = batches.first() else {
-        return Err(EmulatorError::Sql(
-            "MATCH_RECOGNIZE: the input produced no schema".to_string(),
-        ));
+    let frame = session.context.sql(&sql).await?;
+    // The plan's schema survives an empty input, unlike the collected batches.
+    let input_schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await?;
+    let batch = if batches.is_empty() {
+        RecordBatch::new_empty(input_schema)
+    } else {
+        concat_batches(&input_schema, &batches)?
     };
-    let batch = concat_batches(&first.schema(), &batches)?;
     let evaluated = Evaluated::new(spec, &projections, &batch)?;
     let rows = batch.num_rows();
 

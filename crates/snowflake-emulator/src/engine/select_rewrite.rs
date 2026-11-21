@@ -323,6 +323,7 @@ fn rewrite_query<'a>(
         rewrite_set_expr(session, &mut body, &scope).await?;
         let mut consumed = false;
         if let SetExpr::Select(select) = &mut body {
+            expand_order_by_all_wildcard(session, select, query.order_by.as_mut(), &scope).await;
             if !select.connect_by.is_empty() {
                 let cte =
                     build_connect_by(session, select, query.order_by.as_mut(), &scope).await?;
@@ -340,8 +341,12 @@ fn rewrite_query<'a>(
             }
             consumed = apply_top(session, query, select, &scope).await?;
             if !consumed {
-                apply_fetch(session, query, select, &scope).await?;
-                apply_order_by_all(select, query.order_by.as_mut())?;
+                // `FETCH … PERCENT|WITH TIES` also replaces the query with a
+                // row-number wrapper.
+                consumed = apply_fetch(session, query, select, &scope).await?;
+                if !consumed {
+                    apply_order_by_all(select, query.order_by.as_mut())?;
+                }
             }
         }
         if !consumed {
@@ -386,6 +391,7 @@ async fn rewrite_select(
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
     let hoisted = rewrite_from(session, &mut select.from, scope).await?;
+    rewrite_lateral_join(select)?;
     if !hoisted.is_empty() {
         let combined = hoisted.into_iter().reduce(|left, right| {
             binary(
@@ -407,7 +413,7 @@ async fn rewrite_select(
     rewrite_asof_join(select).await?;
     reject_select_into(select)?;
     expand_wildcards(session, select, scope).await?;
-    rewrite_column_positions(session, select, scope).await;
+    rewrite_column_positions(session, select, scope).await?;
     strip_collate_select(select);
     Ok(())
 }
@@ -497,6 +503,13 @@ fn rewrite_factor<'a>(
         match factor {
             _ if table_sample(factor).is_some() => rewrite_sample(session, factor, scope).await,
             TableFactor::Table { .. } => {
+                if has_version_clause(factor) && is_view_reference(session, factor).await {
+                    return Err(EmulatorError::Unsupported(
+                        "Time Travel on a view is not supported; query the underlying tables \
+                         with AT/BEFORE instead"
+                            .to_string(),
+                    ));
+                }
                 if expand_view(session, factor, scope).await? {
                     return Ok(());
                 }
@@ -1124,6 +1137,479 @@ async fn rewrite_match_recognize(
         index_hints: Vec::new(),
     };
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Correlated LATERAL (top-N per group)
+// ---------------------------------------------------------------------------
+
+const LATERAL_ROW: &str = "__sf_hidden_lateral_row";
+const LATERAL_KEY: &str = "__sf_hidden_lateral_key";
+
+/// Rewrite a correlated `LATERAL` subquery into a windowed join.
+///
+/// DataFusion has no lateral join, so the recognisable shape is rewritten:
+///
+/// ```sql
+/// FROM customers c, LATERAL (
+///        SELECT amount FROM orders o
+///         WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) latest
+/// ```
+///
+/// becomes
+///
+/// ```sql
+/// FROM customers c JOIN (
+///        SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id
+///                                     ORDER BY amount DESC) AS __sf_hidden_lateral_row
+///          FROM orders o) latest
+///   ON latest.customer_id = c.id AND latest.__sf_hidden_lateral_row <= 1
+/// ```
+///
+/// Only the top-N-per-group shape is supported: exactly one correlation equality
+/// in the subquery's `WHERE`, no outer references in its projection or elsewhere,
+/// and an optional `ORDER BY`/`LIMIT`. Anything else keeps failing in the planner.
+fn rewrite_lateral_join(select: &mut Select) -> Result<(), EmulatorError> {
+    let Some((base, lateral_index)) = find_lateral(select) else {
+        return Ok(());
+    };
+    let outer_alias = factor_alias(&select.from[base].relation).ok_or_else(|| {
+        EmulatorError::Unsupported("LATERAL needs an alias on the outer row source".to_string())
+    })?;
+    let plan = plan_lateral(&select.from[lateral_index], &outer_alias)?;
+    let join = Join {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(plan.query),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(&plan.alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        global: false,
+        join_operator: if plan.left {
+            JoinOperator::Left(JoinConstraint::On(plan.on))
+        } else {
+            JoinOperator::Inner(JoinConstraint::On(plan.on))
+        },
+    };
+    if lateral_index == base {
+        // `JOIN LATERAL`: replace the join with the rewritten one.
+        select.from[base].joins.clear();
+    } else {
+        select.from.remove(lateral_index);
+    }
+    select.from[base].joins.push(join);
+    coalesce_counts(select, &plan.alias, &plan.counts);
+    Ok(())
+}
+
+/// `l.count` becomes `COALESCE(l.count, 0)`, matching the aggregate over an empty
+/// input for outer rows the lateral did not match.
+fn coalesce_counts(select: &mut Select, lateral_alias: &str, counts: &[String]) {
+    if counts.is_empty() {
+        return;
+    }
+    struct Coalescer<'a> {
+        alias: &'a str,
+        counts: &'a [String],
+    }
+    impl VisitorMut for Coalescer<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::CompoundIdentifier(idents) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let [alias, column] = idents.as_slice() else {
+                return ControlFlow::Continue(());
+            };
+            if !alias.value.eq_ignore_ascii_case(self.alias)
+                || !self
+                    .counts
+                    .iter()
+                    .any(|count| count.eq_ignore_ascii_case(&column.value))
+            {
+                return ControlFlow::Continue(());
+            }
+            let reference = Expr::CompoundIdentifier(idents.clone());
+            *expr = Expr::Function(Function {
+                name: ObjectName::from(vec![Ident::new("coalesce")]),
+                uses_odbc_syntax: false,
+                parameters: FunctionArguments::None,
+                args: FunctionArguments::List(FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args: vec![
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(reference)),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(number("0"))),
+                    ],
+                    clauses: Vec::new(),
+                }),
+                filter: None,
+                null_treatment: None,
+                over: None,
+                within_group: Vec::new(),
+            });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut coalescer = Coalescer {
+        alias: lateral_alias,
+        counts,
+    };
+    for item in &mut select.projection {
+        let _ = item.visit(&mut coalescer);
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        let _ = selection.visit(&mut coalescer);
+    }
+    if let Some(having) = select.having.as_mut() {
+        let _ = having.visit(&mut coalescer);
+    }
+    if let Some(qualify) = select.qualify.as_mut() {
+        let _ = qualify.visit(&mut coalescer);
+    }
+}
+
+/// The index of the row source a lateral join is attached to, and of the lateral
+/// element itself.
+fn find_lateral(select: &Select) -> Option<(usize, usize)> {
+    for (base, element) in select.from.iter().enumerate() {
+        // `a, LATERAL (...)` — a following element.
+        for (candidate, other) in select.from.iter().enumerate().skip(base + 1) {
+            if is_lateral(&other.relation) && other.joins.is_empty() {
+                return Some((base, candidate));
+            }
+        }
+        // `a JOIN LATERAL (...) ON …` — a join of this element.
+        if element.joins.len() == 1 && is_lateral(&element.joins[0].relation) {
+            return Some((base, base));
+        }
+    }
+    None
+}
+
+fn is_lateral(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Derived { lateral: true, .. })
+}
+
+struct LateralPlan {
+    query: Query,
+    alias: String,
+    left: bool,
+    on: Expr,
+    /// `COUNT` outputs, which read as 0 when the outer row has no match.
+    counts: Vec<String>,
+}
+
+/// Build the windowed query and the join condition for one lateral factor.
+fn plan_lateral(element: &TableWithJoins, outer_alias: &str) -> Result<LateralPlan, EmulatorError> {
+    // `element` is either the lateral's own element or the base element carrying
+    // it as its only join.
+    let (factor, join) = if is_lateral(&element.relation) {
+        (&element.relation, None)
+    } else {
+        let join = &element.joins[0];
+        (&join.relation, Some(join))
+    };
+    let TableFactor::Derived {
+        subquery,
+        alias: Some(alias),
+        ..
+    } = factor
+    else {
+        return Err(EmulatorError::Unsupported(
+            "LATERAL without an alias is not supported".to_string(),
+        ));
+    };
+    let left = matches!(
+        join.map(|join| &join.join_operator),
+        Some(JoinOperator::Left(_)) | Some(JoinOperator::LeftOuter(_))
+    );
+    let alias = alias.name.value.clone();
+    let mut inner = subquery.as_ref().clone();
+    let SetExpr::Select(select) = inner.body.as_mut() else {
+        return Err(unsupported_lateral());
+    };
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return Err(unsupported_lateral());
+    }
+    let inner_alias = factor_alias(&select.from[0].relation).ok_or_else(unsupported_lateral)?;
+    let Some(selection) = select.selection.take() else {
+        return Err(unsupported_lateral());
+    };
+    let mut conjuncts = Vec::new();
+    split_and(selection, &mut conjuncts);
+    let mut correlation = Vec::new();
+    let mut remaining = Vec::new();
+    for conjunct in conjuncts {
+        match lateral_equality(&conjunct, &inner_alias, outer_alias) {
+            Some(pair) => correlation.push(pair),
+            None => remaining.push(conjunct),
+        }
+    }
+    if correlation.len() != 1 {
+        return Err(unsupported_lateral());
+    }
+    let (inner_column, outer_column) = correlation.into_iter().next().expect("one");
+    if remaining
+        .iter()
+        .any(|conjunct| references_alias(conjunct, outer_alias))
+    {
+        return Err(unsupported_lateral());
+    }
+    // Any other outer reference (projection, ORDER BY) is outside the shape.
+    let mut found_outer_use = false;
+    let _ = visit_expressions(&select.projection, |expression| {
+        if references_alias(expression, outer_alias) {
+            found_outer_use = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    for order_by in inner
+        .order_by
+        .iter()
+        .flat_map(|order_by| match &order_by.kind {
+            OrderByKind::Expressions(expressions) => expressions.clone(),
+            OrderByKind::All(_) => Vec::new(),
+        })
+    {
+        if references_alias(&order_by.expr, outer_alias) {
+            found_outer_use = true;
+        }
+    }
+    if found_outer_use {
+        return Err(unsupported_lateral());
+    }
+
+    let order_by = inner
+        .order_by
+        .take()
+        .map(|order_by| match order_by.kind {
+            OrderByKind::Expressions(expressions) => expressions,
+            OrderByKind::All(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let limit = limit_count(inner.limit_clause.take());
+    inner.fetch = None;
+    select.selection = remaining.into_iter().reduce(|left, right| {
+        binary(
+            Expr::Nested(Box::new(left)),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(right)),
+        )
+    });
+
+    // The correlation key has to be part of the derived table's output. When the
+    // subquery aggregates, it becomes a grouping key.
+    let aggregating = !matches!(select.group_by, GroupByExpr::Expressions(ref expressions, _) if expressions.is_empty())
+        || select.projection.iter().any(projection_has_aggregate);
+    let key = SelectItem::ExprWithAlias {
+        expr: Expr::Identifier(ident::quote(&inner_column)),
+        alias: Ident::new(LATERAL_KEY),
+    };
+    let mut left = left;
+    let mut counts: Vec<String> = Vec::new();
+    if aggregating {
+        match &mut select.group_by {
+            GroupByExpr::Expressions(expressions, _) => {
+                expressions.push(Expr::Identifier(ident::quote(&inner_column)));
+            }
+            GroupByExpr::All(_) => return Err(unsupported_lateral()),
+        }
+        // An aggregate over no rows still yields one row, so the outer row must
+        // survive: the join becomes a left join and COUNT reads as 0.
+        left = true;
+        for item in &select.projection {
+            let (expr, alias) = match item {
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+                SelectItem::UnnamedExpr(expr) => (expr, None),
+                _ => continue,
+            };
+            let Expr::Function(function) = expr else {
+                continue;
+            };
+            if object_name_last(&function.name).eq_ignore_ascii_case("count")
+                && let Some(alias) = alias
+            {
+                counts.push(alias);
+            }
+        }
+        select.projection.push(key);
+    } else {
+        select.projection.push(key);
+        if let Some(limit) = limit {
+            // `ROW_NUMBER()` picks the first `limit` rows per key.
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: window_function_partitioned(
+                    "row_number",
+                    order_by,
+                    Vec::new(),
+                    vec![Expr::Identifier(ident::quote(&inner_column))],
+                ),
+                alias: Ident::new(LATERAL_ROW),
+            });
+            let _ = limit;
+        }
+    }
+
+    let mut on = binary(
+        Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(LATERAL_KEY)]),
+        BinaryOperator::Eq,
+        Expr::CompoundIdentifier(vec![Ident::new(outer_alias), ident::quote(&outer_column)]),
+    );
+    if let Some(limit) = limit {
+        on = binary(
+            Expr::Nested(Box::new(on)),
+            BinaryOperator::And,
+            binary(
+                Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(LATERAL_ROW)]),
+                BinaryOperator::LtEq,
+                number(limit.to_string()),
+            ),
+        );
+    }
+    if let Some(join) = join
+        && let JoinOperator::Inner(JoinConstraint::On(condition))
+        | JoinOperator::Join(JoinConstraint::On(condition))
+        | JoinOperator::Left(JoinConstraint::On(condition))
+        | JoinOperator::LeftOuter(JoinConstraint::On(condition)) = &join.join_operator
+        && !matches!(condition, Expr::Value(value) if matches!(value.value, Value::Boolean(true)))
+    {
+        on = binary(
+            Expr::Nested(Box::new(condition.clone())),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(on)),
+        );
+    }
+    Ok(LateralPlan {
+        query: inner,
+        alias,
+        left,
+        on,
+        counts,
+    })
+}
+
+fn limit_count(clause: Option<LimitClause>) -> Option<u64> {
+    let LimitClause::LimitOffset { limit, .. } = clause? else {
+        return None;
+    };
+    match limit {
+        Some(Expr::Value(value)) => match value.value {
+            Value::Number(text, _) => text.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unsupported_lateral() -> EmulatorError {
+    EmulatorError::Unsupported(
+        "LATERAL is only supported for the top-N-per-group shape: a single correlation equality \
+         in the subquery's WHERE, no other outer references, and an optional ORDER BY / LIMIT"
+            .to_string(),
+    )
+}
+
+fn split_and(expression: Expr, out: &mut Vec<Expr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = expression
+    {
+        split_and(*left, out);
+        split_and(*right, out);
+    } else {
+        out.push(expression);
+    }
+}
+
+/// `inner.column = outer.column` (either side), when it is the correlation.
+fn lateral_equality(
+    expression: &Expr,
+    inner_alias: &str,
+    outer_alias: &str,
+) -> Option<(String, String)> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expression
+    else {
+        return None;
+    };
+    let columns = |expr: &Expr| -> Option<(String, String)> {
+        let Expr::CompoundIdentifier(idents) = expr else {
+            return None;
+        };
+        let [qualifier, column] = idents.as_slice() else {
+            return None;
+        };
+        Some((qualifier.value.clone(), column.value.clone()))
+    };
+    let (left_alias, left_column) = columns(left)?;
+    let (right_alias, right_column) = columns(right)?;
+    if left_alias.eq_ignore_ascii_case(inner_alias) && right_alias.eq_ignore_ascii_case(outer_alias)
+    {
+        return Some((left_column, right_column));
+    }
+    if right_alias.eq_ignore_ascii_case(inner_alias) && left_alias.eq_ignore_ascii_case(outer_alias)
+    {
+        return Some((right_column, left_column));
+    }
+    None
+}
+
+fn references_alias(expression: &Expr, alias: &str) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(expression, |expression| {
+        if let Expr::CompoundIdentifier(idents) = expression
+            && idents.len() == 2
+            && idents[0].value.eq_ignore_ascii_case(alias)
+        {
+            found = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Whether the factor carries an `AT`/`BEFORE`/`CHANGES` clause.
+fn has_version_clause(factor: &TableFactor) -> bool {
+    matches!(
+        factor,
+        TableFactor::Table {
+            version: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether the factor names a stored view.
+async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
+    let TableFactor::Table { name, .. } = factor else {
+        return false;
+    };
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return false,
+    };
+    session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await
+        .is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -3120,6 +3606,54 @@ fn apply_exclude(
 // ORDER BY ALL
 // ---------------------------------------------------------------------------
 
+/// `ORDER BY ALL` with a wildcard projection orders by the row source's columns.
+async fn expand_order_by_all_wildcard(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) {
+    let Some(order_by) = order_by else {
+        return;
+    };
+    let options = match &order_by.kind {
+        OrderByKind::All(options) => *options,
+        OrderByKind::Expressions(expressions)
+            if expressions.len() == 1
+                && expressions[0].with_fill.is_none()
+                && is_all_identifier(&expressions[0].expr) =>
+        {
+            expressions[0].options
+        }
+        _ => return,
+    };
+    if !select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+        )
+    }) {
+        return;
+    }
+    let Some(relations) = from_columns(session, &select.from, scope).await else {
+        return;
+    };
+    let multiple = relations.len() > 1;
+    let mut expressions = Vec::new();
+    for relation in &relations {
+        for column in &relation.columns {
+            expressions.push(OrderByExpr {
+                expr: column_ident(relation.qualifier.as_deref(), column, multiple),
+                options,
+                with_fill: None,
+            });
+        }
+    }
+    if !expressions.is_empty() {
+        order_by.kind = OrderByKind::Expressions(expressions);
+    }
+}
+
 fn apply_order_by_all(
     select: &Select,
     order_by: Option<&mut OrderBy>,
@@ -3258,14 +3792,15 @@ async fn apply_top(
     .await
 }
 
+/// Returns `true` when the query was replaced by a row-number wrapper.
 async fn apply_fetch(
     session: &Session,
     query: &mut Query,
     select: &mut Select,
     scope: &Scope,
-) -> Result<(), EmulatorError> {
+) -> Result<bool, EmulatorError> {
     let Some(fetch) = query.fetch.take() else {
-        return Ok(());
+        return Ok(false);
     };
     let Fetch {
         with_ties,
@@ -3278,14 +3813,13 @@ async fn apply_fetch(
     };
     if with_ties || percent {
         let keys = order_by_keys(query.order_by.as_ref());
-        apply_row_limit(
+        return apply_row_limit(
             session, query, select, scope, count, percent, with_ties, keys,
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     set_limit(query, count.map(|count| number(count.to_string())));
-    Ok(())
+    Ok(false)
 }
 
 fn order_by_keys(order_by: Option<&OrderBy>) -> Vec<OrderByExpr> {
@@ -3553,12 +4087,16 @@ fn set_limit(query: &mut Query, limit: Option<Expr>) {
 // $<col_position>
 // ---------------------------------------------------------------------------
 
-async fn rewrite_column_positions(session: &Session, select: &mut Select, scope: &Scope) {
+async fn rewrite_column_positions(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
     if !select.projection.iter().any(item_has_position) {
-        return;
+        return Ok(());
     }
     let Some(relations) = from_columns(session, &select.from, scope).await else {
-        return;
+        return Ok(());
     };
     let mut flat: Vec<(Option<String>, String)> = Vec::new();
     for relation in &relations {
@@ -3567,7 +4105,7 @@ async fn rewrite_column_positions(session: &Session, select: &mut Select, scope:
         }
     }
     if flat.is_empty() {
-        return;
+        return Ok(());
     }
     let multiple = relations.len() > 1;
     let mut visitor = ColumnPosition {
@@ -3575,17 +4113,26 @@ async fn rewrite_column_positions(session: &Session, select: &mut Select, scope:
         multiple,
     };
     for item in &mut select.projection {
-        let _ = item.visit(&mut visitor);
+        if let ControlFlow::Break(error) = item.visit(&mut visitor) {
+            return Err(error);
+        }
     }
-    if let Some(selection) = select.selection.as_mut() {
-        let _ = selection.visit(&mut visitor);
+    if let Some(selection) = select.selection.as_mut()
+        && let ControlFlow::Break(error) = selection.visit(&mut visitor)
+    {
+        return Err(error);
     }
-    if let Some(having) = select.having.as_mut() {
-        let _ = having.visit(&mut visitor);
+    if let Some(having) = select.having.as_mut()
+        && let ControlFlow::Break(error) = having.visit(&mut visitor)
+    {
+        return Err(error);
     }
-    if let Some(qualify) = select.qualify.as_mut() {
-        let _ = qualify.visit(&mut visitor);
+    if let Some(qualify) = select.qualify.as_mut()
+        && let ControlFlow::Break(error) = qualify.visit(&mut visitor)
+    {
+        return Err(error);
     }
+    Ok(())
 }
 
 /// `$<n>` inside `ORDER BY` refers to the same `FROM` columns as the select
@@ -3674,13 +4221,16 @@ struct ColumnPosition<'a> {
 }
 
 impl VisitorMut for ColumnPosition<'_> {
-    type Break = ();
-    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+    type Break = EmulatorError;
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EmulatorError> {
         let Some(position) = column_position(expr) else {
             return ControlFlow::Continue(());
         };
         let Some((qualifier, column)) = self.columns.get(position.wrapping_sub(1)) else {
-            return ControlFlow::Continue(());
+            return ControlFlow::Break(EmulatorError::Sql(format!(
+                "invalid column position: ${position} (the row source has {} columns)",
+                self.columns.len()
+            )));
         };
         *expr = column_ident(qualifier.as_deref(), column, self.multiple);
         ControlFlow::Continue(())

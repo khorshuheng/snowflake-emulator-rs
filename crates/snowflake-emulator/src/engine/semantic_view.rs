@@ -77,6 +77,7 @@ pub async fn create(
         )));
     }
     let mut definition = definition;
+    reject_semantic_references(session, &definition).await?;
     definition.name = name;
     definition.created_on = Some(chrono::Utc::now().timestamp_millis());
     catalog
@@ -343,6 +344,84 @@ fn split_alias_columns(text: &str) -> Result<(String, Vec<String>), EmulatorErro
             Vec::new(),
         )),
     }
+}
+
+/// Reject a definition that refers to another fact/dimension/metric instead of a
+/// column: metric-on-metric is not implemented, and silently resolving it would
+/// produce the wrong value.
+async fn reject_semantic_references(
+    session: &Session,
+    definition: &SemanticViewDefinition,
+) -> Result<(), EmulatorError> {
+    let mut columns: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for table in &definition.tables {
+        let Some((database, schema, name)) = resolve_object(&table.table, session) else {
+            continue;
+        };
+        let Ok(provider) = session.table_provider(&database, &schema, &name).await else {
+            continue;
+        };
+        columns.insert(
+            table.alias.to_lowercase(),
+            provider
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().to_lowercase())
+                .collect(),
+        );
+    }
+    for item in definition
+        .facts
+        .iter()
+        .chain(&definition.dimensions)
+        .chain(&definition.metrics)
+    {
+        let Some(expression) = parse_expression(&item.expr) else {
+            continue;
+        };
+        let mut reference = None;
+        let _ = datafusion::sql::sqlparser::ast::visit_expressions(&expression, |expression| {
+            if let Expr::CompoundIdentifier(idents) = expression
+                && idents.len() == 2
+            {
+                let owner = idents[0].value.to_lowercase();
+                let name = idents[1].value.to_lowercase();
+                let is_column = columns
+                    .get(&owner)
+                    .is_some_and(|columns| columns.iter().any(|column| column == &name));
+                if !is_column && definition.definition(&name).is_some() {
+                    reference = Some(idents[1].value.clone());
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        if let Some(reference) = reference {
+            return Err(EmulatorError::Unsupported(format!(
+                "semantic view expression '{}.{}' refers to the semantic name '{reference}'; \
+                 definitions must be written against the logical tables",
+                item.owner, item.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_object(name: &str, session: &Session) -> Option<(String, String, String)> {
+    let parts = name
+        .split('.')
+        .map(|part| part.trim().trim_matches('"').to_string())
+        .collect::<Vec<_>>();
+    Some(match parts.as_slice() {
+        [name] => (
+            session.database.clone(),
+            session.schema.clone(),
+            name.clone(),
+        ),
+        [schema, name] => (session.database.clone(), schema.clone(), name.clone()),
+        [database, schema, name] => (database.clone(), schema.clone(), name.clone()),
+        _ => return None,
+    })
 }
 
 /// `[PUBLIC|PRIVATE] alias.name [LABELS = (FILTER)] AS <expr> [WITH …]`

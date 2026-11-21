@@ -615,14 +615,15 @@ async fn materialize(
     let clause = &found.clause;
     // `RESAMPLE` is evaluated over the source object, so the rows are read first.
     let read = format!("SELECT * FROM {}", found.factor);
-    let batches = session.context.sql(&read).await?.collect().await?;
-    let Some(first) = batches.first() else {
-        return Err(EmulatorError::Sql(
-            "RESAMPLE: the source produced no schema".to_string(),
-        ));
+    let frame = session.context.sql(&read).await?;
+    // The plan's schema survives an empty source, unlike the collected batches.
+    let source_schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await?;
+    let input = if batches.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&source_schema))
+    } else {
+        datafusion::arrow::compute::concat_batches(&source_schema, &batches)?
     };
-    let source_schema = first.schema();
-    let input = datafusion::arrow::compute::concat_batches(&source_schema, &batches)?;
     let columns = source_schema
         .fields()
         .iter()
