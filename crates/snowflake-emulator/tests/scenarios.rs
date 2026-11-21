@@ -212,10 +212,13 @@ async fn traversal_forms() {
 /// `test_constructors_and_accessors` from `test_semistructured.py`.
 const CONSTRUCTORS_AND_ACCESSORS_STEPS: &[(&str, &[&[&str]])] = &[
     (
+        // OBJECT_CONSTRUCT_KEEP_NULL keeps a SQL-NULL value as a JSON null
+        // [docs: `functions/object_construct_keep_null#usage-notes`]; the plain
+        // constructor drops the pair.
         "SELECT OBJECT_CONSTRUCT('b', 1, 'a', 2), OBJECT_CONSTRUCT_KEEP_NULL('a', NULL, 'b', 1), ARRAY_CONSTRUCT(1, 'two'), OBJECT_KEYS(OBJECT_CONSTRUCT('b', 1, 'a', 2)), ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))",
         &[&[
             "{\"a\":2,\"b\":1}",
-            "{\"b\":1}",
+            "{\"a\":null,\"b\":1}",
             "[1,\"two\"]",
             "[\"a\",\"b\"]",
             "3",

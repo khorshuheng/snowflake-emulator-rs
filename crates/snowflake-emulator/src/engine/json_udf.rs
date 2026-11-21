@@ -10,7 +10,7 @@
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, Int64Builder, StringArray, StringBuilder,
+    Array, ArrayRef, BooleanArray, Int64Builder, StringArray, StringBuilder,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::array_value_to_string;
@@ -34,16 +34,13 @@ pub enum JsonFunction {
     ToJson,
     ObjectConstruct,
     ObjectConstructKeepNull,
-    ArrayConstruct,
     ObjectKeys,
-    ArraySize,
     TypeOf,
     IsObject,
     IsArray,
     IsNullValue,
     StripNullValue,
     ObjectInsert,
-    ArrayAppend,
     AsObject,
     AsArray,
     AsVarchar,
@@ -88,16 +85,13 @@ impl JsonFunction {
             Self::ToJson => "to_json",
             Self::ObjectConstruct => "object_construct",
             Self::ObjectConstructKeepNull => "object_construct_keep_null",
-            Self::ArrayConstruct => "array_construct",
             Self::ObjectKeys => "object_keys",
-            Self::ArraySize => "array_size",
             Self::TypeOf => "typeof",
             Self::IsObject => "is_object",
             Self::IsArray => "is_array",
             Self::IsNullValue => "is_null_value",
             Self::StripNullValue => "strip_null_value",
             Self::ObjectInsert => "object_insert",
-            Self::ArrayAppend => "array_append",
             Self::AsObject => "as_object",
             Self::AsArray => "as_array",
             Self::AsVarchar => "as_varchar",
@@ -147,9 +141,7 @@ pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
         | "object_insert"
         | "as_object"
         | "sf_json_object" => SnowflakeType::Object,
-        "array_construct" | "array_append" | "object_keys" | "as_array" | "sf_json_array" => {
-            SnowflakeType::Array
-        }
+        "object_keys" | "as_array" | "sf_json_array" => SnowflakeType::Array,
         "sf_flat_value" | "sf_flat_this" => SnowflakeType::Variant,
         "sf_flat_seq" | "sf_flat_index" => SnowflakeType::Integer,
         "sf_flat_key" | "sf_flat_path" => SnowflakeType::Text { length: None },
@@ -240,9 +232,7 @@ impl ScalarUDFImpl for JsonUdf {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match self.function {
-            JsonFunction::ArraySize | JsonFunction::FlatSeq | JsonFunction::FlatIndex => {
-                DataType::Int64
-            }
+            JsonFunction::FlatSeq | JsonFunction::FlatIndex => DataType::Int64,
             JsonFunction::IsObject
             | JsonFunction::IsArray
             | JsonFunction::IsNullValue
@@ -279,17 +269,6 @@ impl ScalarUDFImpl for JsonUdf {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let length = args.number_rows;
         match self.function {
-            JsonFunction::ArraySize => {
-                let parsed = parse_arguments(&arrays[0], length);
-                let mut output = Vec::with_capacity(length);
-                for value in parsed {
-                    output.push(match value {
-                        Some(Value::Array(items)) => Some(items.len() as i64),
-                        _ => None,
-                    });
-                }
-                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
-            }
             JsonFunction::IsObject
             | JsonFunction::IsArray
             | JsonFunction::IsNullValue
@@ -373,7 +352,7 @@ impl ScalarUDFImpl for JsonUdf {
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(
-                        json_argument(&arrays[0], index)
+                        wrap_argument(&arrays[0], index)
                             .map(|value| emit(&value))
                             .transpose()?,
                     );
@@ -398,12 +377,20 @@ impl ScalarUDFImpl for JsonUdf {
                     let mut map = Map::new();
                     let mut index = 0;
                     while index + 1 < arrays.len() {
-                        let key = text_argument(&arrays[index], row);
-                        if let (Some(key), Some(value)) =
-                            (key, json_argument(&arrays[index + 1], row))
-                            && (!value.is_null() || keep_null)
-                        {
-                            map.insert(key, value);
+                        let key = key_argument(&arrays[index], row);
+                        let value = &arrays[index + 1];
+                        if let Some(key) = key {
+                            if is_null_argument(value, row) {
+                                // OBJECT_CONSTRUCT drops a SQL-NULL value;
+                                // OBJECT_CONSTRUCT_KEEP_NULL keeps the pair with
+                                // a JSON null [docs:
+                                // `functions/object_construct_keep_null#usage-notes`].
+                                if keep_null {
+                                    map.insert(key, Value::Null);
+                                }
+                            } else if let Some(value) = canonical_argument(value, row) {
+                                map.insert(key, value);
+                            }
                         }
                         index += 2;
                     }
@@ -415,19 +402,6 @@ impl ScalarUDFImpl for JsonUdf {
                         .map(|value| value.map(|value| emit(&value)).transpose())
                         .collect::<Result<Vec<_>>>()?,
                 ))
-            }
-            JsonFunction::ArrayConstruct => {
-                let mut output = Vec::with_capacity(length);
-                for row in 0..length {
-                    let mut items = Vec::with_capacity(arrays.len());
-                    for array in &arrays {
-                        // SQL NULL elements become JSON null: JSON has no
-                        // `undefined`, which is what Snowflake stores instead.
-                        items.push(json_argument(array, row).unwrap_or(Value::Null));
-                    }
-                    output.push(Some(emit(&Value::Array(items))?));
-                }
-                Ok(text_array(output))
             }
             JsonFunction::TypeOf => {
                 let mut output = Vec::with_capacity(length);
@@ -576,8 +550,8 @@ impl ScalarUDFImpl for JsonUdf {
                         output.push(None);
                         continue;
                     };
-                    let key = text_argument(&arrays[1], row);
-                    let value = json_argument(&arrays[2], row);
+                    let key = key_argument(&arrays[1], row);
+                    let value = canonical_argument(&arrays[2], row);
                     let update = arrays
                         .get(3)
                         .and_then(|array| boolean_argument(array, row))
@@ -591,18 +565,6 @@ impl ScalarUDFImpl for JsonUdf {
                         map.insert(key, value);
                     }
                     output.push(Some(emit(&Value::Object(map))?));
-                }
-                Ok(text_array(output))
-            }
-            JsonFunction::ArrayAppend => {
-                let mut output = Vec::with_capacity(length);
-                for row in 0..length {
-                    let Some(Value::Array(mut items)) = parse_argument(&arrays[0], row) else {
-                        output.push(None);
-                        continue;
-                    };
-                    items.push(json_argument(&arrays[1], row).unwrap_or(Value::Null));
-                    output.push(Some(emit(&Value::Array(items))?));
                 }
                 Ok(text_array(output))
             }
@@ -830,7 +792,7 @@ impl ScalarUDFImpl for JsonUdf {
 /// Snowflake equality between a `VARIANT` value and a SQL value: the right-hand
 /// side is represented as JSON, so a VARCHAR compares as a JSON string and a
 /// JSON string is not equal to a JSON number.
-fn json_equal(left: &Value, right: &Value) -> bool {
+pub(crate) fn json_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(left), Value::Bool(right)) => left == right,
@@ -866,7 +828,7 @@ fn numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool 
 
 /// Canonical text for a value that leaves an expression, enforcing the
 /// per-value size limit.
-fn emit(value: &Value) -> Result<String> {
+pub(crate) fn emit(value: &Value) -> Result<String> {
     json::canonical_checked(value).map_err(|error| DataFusionError::Execution(error.to_string()))
 }
 
@@ -874,7 +836,7 @@ fn text_array(values: Vec<Option<String>>) -> ColumnarValue {
     ColumnarValue::Array(Arc::new(StringArray::from(values)))
 }
 
-fn parse_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+pub(crate) fn parse_argument(array: &ArrayRef, row: usize) -> Option<Value> {
     strict_document(array, row).ok().flatten()
 }
 
@@ -888,7 +850,7 @@ fn parse_arguments(array: &ArrayRef, length: usize) -> Vec<Option<Value>> {
 
 /// Strict JSON document interpretation, used by `PARSE_JSON`: text must be
 /// valid JSON; empty/whitespace-only and SQL NULL become SQL NULL.
-fn strict_document(array: &ArrayRef, row: usize) -> Result<Option<Value>> {
+pub(crate) fn strict_document(array: &ArrayRef, row: usize) -> Result<Option<Value>> {
     // The untyped SQL NULL literal arrives as a `NullArray`, which carries no
     // validity bitmap, so `is_null` is false for it.
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
@@ -912,10 +874,13 @@ fn lenient_document(array: &ArrayRef, row: usize) -> Option<Value> {
     json_argument(array, row)
 }
 
-/// Interpret one argument as a JSON value. Text is treated as a JSON string
-/// unless it is an embedded object/array document; numbers and booleans keep
-/// their native type.
-fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+/// Interpret one argument as a JSON value, parsing text that is an embedded
+/// document. Numbers and booleans keep their native type.
+///
+/// This is the *lenient* reading used by `TO_JSON`, the object constructors and
+/// the variant comparisons; `TO_VARIANT` must not use it (see
+/// [`wrap_argument`]).
+pub(crate) fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return None;
     }
@@ -928,6 +893,58 @@ fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
             return Some(value);
         }
         return Some(Value::String(text));
+    }
+    native_value(array, row)
+}
+
+/// Read a *value* argument that [`super::json_rewrite`] wrapped in `to_variant`.
+///
+/// The wrapped form is canonical JSON text, so a strict parse is unambiguous:
+/// `'5'` arrives as `"5"` (a string), `5` as `5`, a variant expression such as
+/// `v:a` as the document it holds, and `PARSE_JSON('null')` as JSON null. When an
+/// argument was not wrapped — a statement form that skips the rewrite, or a UDF
+/// called directly — the text is parsed when it is a document and otherwise kept
+/// as a string.
+pub(crate) fn canonical_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    strict_document(array, row)
+        .ok()
+        .flatten()
+        .or_else(|| json_argument(array, row))
+}
+
+/// Read an object key argument.
+///
+/// A VARCHAR key is used as-is, a *variant* string loses its JSON quotes
+/// (`v:k` holding `"role"` is the key `role`, where reading the cell as text
+/// would give `"\"role\""`), a non-string value is coerced to its JSON text the
+/// way Snowflake coerces keys to VARCHAR, and a NULL key drops the pair.
+fn key_argument(array: &ArrayRef, row: usize) -> Option<String> {
+    match canonical_argument(array, row)? {
+        Value::Null => None,
+        Value::String(text) => Some(text),
+        other => Some(json::text_value(&other)),
+    }
+}
+
+/// `true` when the cell is SQL NULL. The untyped `NULL` literal arrives as a
+/// `Null` array, which carries no validity bitmap.
+pub(crate) fn is_null_argument(array: &ArrayRef, row: usize) -> bool {
+    matches!(array.data_type(), DataType::Null) || array.is_null(row)
+}
+
+/// Interpret one argument as a JSON value *without* parsing text: a string stays
+/// a JSON string even when the text happens to be a JSON document.
+///
+/// `TO_VARIANT` and the `::VARIANT` cast both mean this, and the difference is
+/// observable: `PARSE_JSON('{"PI":3.14}')` is an OBJECT while
+/// `TO_VARIANT('{"PI":3.14}')` is the VARCHAR `{"PI":3.14}`, and the two do not
+/// compare equal. [docs: `functions/parse_json#comparing-parse_json-and-to_variant`]
+fn wrap_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    if is_text(array.data_type()) {
+        return Some(Value::String(text_at(array, row).unwrap_or_default()));
     }
     native_value(array, row)
 }
@@ -1354,9 +1371,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::ToJson,
         JsonFunction::ObjectConstruct,
         JsonFunction::ObjectConstructKeepNull,
-        JsonFunction::ArrayConstruct,
         JsonFunction::ObjectKeys,
-        JsonFunction::ArraySize,
         JsonFunction::TypeOf,
         JsonFunction::IsObject,
         JsonFunction::IsVarchar,
@@ -1369,7 +1384,6 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::IsNullValue,
         JsonFunction::StripNullValue,
         JsonFunction::ObjectInsert,
-        JsonFunction::ArrayAppend,
         JsonFunction::AsObject,
         JsonFunction::AsArray,
         JsonFunction::AsVarchar,
@@ -1406,6 +1420,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::Int64Array;
 
     fn invoke(function: JsonFunction, args: Vec<ColumnarValue>) -> ColumnarValue {
         invoke_with(function, args, DataType::Utf8)
@@ -1467,6 +1482,32 @@ mod tests {
     }
 
     #[test]
+    fn to_variant_wraps_text_instead_of_parsing_it() {
+        // `PARSE_JSON('{"PI":3.14}')` is an OBJECT; `TO_VARIANT` of the same
+        // text is the VARCHAR, and a document is not reinterpreted.
+        let output = strings(invoke(
+            JsonFunction::ToVariant,
+            vec![text(vec![
+                Some("{\"PI\":3.14}"),
+                Some("[1,2]"),
+                Some("abc"),
+                None,
+            ])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("\"{\\\"PI\\\":3.14}\""));
+        assert_eq!(output[1].as_deref(), Some("\"[1,2]\""));
+        assert_eq!(output[2].as_deref(), Some("\"abc\""));
+        assert_eq!(output[3], None);
+
+        // Non-text values keep their native type.
+        let output = strings(invoke(
+            JsonFunction::ToVariant,
+            vec![ColumnarValue::Array(Arc::new(Int64Array::from(vec![54])))],
+        ));
+        assert_eq!(output[0].as_deref(), Some("54"));
+    }
+
+    #[test]
     fn parse_json_canonicalises_and_rejects_bad_documents() {
         let output = strings(invoke(
             JsonFunction::ParseJson,
@@ -1507,7 +1548,32 @@ mod tests {
                 text(vec![Some("1"), None]),
             ],
         ));
-        assert_eq!(output[0].as_deref(), Some("{\"b\":\"1\"}"));
+        // An unwrapped value argument is read strictly, so `"1"` is the number.
+        // The SQL path wraps a VARCHAR first (`to_variant('1')` → `"1"`), which
+        // keeps it a string — see `object_values_keep_their_sql_type`.
+        assert_eq!(output[0].as_deref(), Some("{\"b\":1}"));
+    }
+
+    #[test]
+    fn object_construct_keep_null_retains_a_null_value() {
+        // The value cell is SQL NULL: OBJECT_CONSTRUCT drops the pair,
+        // _KEEP_NULL keeps it with a JSON null.
+        let drop = strings(invoke(
+            JsonFunction::ObjectConstruct,
+            vec![
+                text(vec![Some("a")]),
+                ColumnarValue::Array(Arc::new(datafusion::arrow::array::NullArray::new(1))),
+            ],
+        ));
+        assert_eq!(drop[0].as_deref(), Some("{}"));
+        let keep = strings(invoke(
+            JsonFunction::ObjectConstructKeepNull,
+            vec![
+                text(vec![Some("a")]),
+                ColumnarValue::Array(Arc::new(datafusion::arrow::array::NullArray::new(1))),
+            ],
+        ));
+        assert_eq!(keep[0].as_deref(), Some("{\"a\":null}"));
     }
 
     #[test]

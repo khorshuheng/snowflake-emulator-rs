@@ -1,3 +1,4 @@
+mod array_udf;
 pub mod bindings;
 mod cast_rewrite;
 mod copy_into;
@@ -1532,6 +1533,10 @@ impl Engine {
                 let LogicalExpr::AggregateFunction(function) = expression else {
                     return None;
                 };
+                // The array aggregates return ARRAY whatever their argument is.
+                if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
                 let is_sum = function.func.name().eq_ignore_ascii_case("sum");
                 let is_avg = function.func.name().eq_ignore_ascii_case("avg");
                 if !is_sum && !is_avg {
@@ -1582,6 +1587,23 @@ impl Engine {
                     }
                 }
                 None
+            }
+            // `ARRAY_UNIQUE_AGG(x) OVER (...)` returns ARRAY; the projection
+            // over it only carries a column name, so the window node has to be
+            // asked about the expression at this position.
+            LogicalPlan::Window(window) => {
+                // The window node's schema is the input columns followed by one
+                // column per window expression.
+                let position = index.checked_sub(window.input.schema().fields().len())?;
+                let expression = window.window_expr.get(position)?;
+                if let LogicalExpr::WindowFunction(function) = expression
+                    && let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(udaf) =
+                        &function.fun
+                    && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
+                {
+                    return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
+                }
+                Box::pin(self.declared_from_plan(session, &window.input, index)).await
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 Box::pin(self.declared_from_plan(session, &alias.input, index)).await
@@ -1646,12 +1668,23 @@ impl Engine {
                     return Some(inherited);
                 }
                 json_udf::function_type(name)
+                    .or_else(|| array_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| dt_udf::function_type(name))
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
                     .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
+            }
+            // `ARRAY_UNIQUE_AGG(x) OVER (...)` keeps returning ARRAY.
+            LogicalExpr::WindowFunction(window) => {
+                let datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(function) =
+                    &window.fun
+                else {
+                    return None;
+                };
+                array_udf::aggregate_type(function.name())
+                    .map(|snowflake_type| DeclaredColumn::new(function.name(), snowflake_type))
             }
             _ => None,
         }
@@ -1748,9 +1781,13 @@ impl Engine {
         flatten_rewrite::rewrite_statement(statement, &tables);
     }
 
-    async fn apply_json_rewrite(&self, session: &Session, statement: &mut Statement) {
+    async fn apply_json_rewrite(
+        &self,
+        session: &Session,
+        statement: &mut Statement,
+    ) -> Result<(), EmulatorError> {
         let context = self.json_context(session, statement).await;
-        json_rewrite::rewrite_statement(statement, &context);
+        json_rewrite::rewrite_statement(statement, &context)
     }
 
     async fn declared_column(
@@ -1822,7 +1859,7 @@ impl Engine {
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
-        self.apply_json_rewrite(session, &mut statement).await;
+        self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
@@ -2404,7 +2441,7 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.apply_json_rewrite(session, &mut statement).await;
+        self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
@@ -2532,7 +2569,7 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self.rewrite_string_functions_in_sql(session, sql)?;
+        let sql = self.rewrite_statement_sql(session, sql).await?;
         let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -2555,15 +2592,17 @@ impl Engine {
         Ok((output.columns, output.batches, output.tz_offsets))
     }
 
-    /// Apply the string-function rewrite to a raw SQL statement.
+    /// Re-apply every statement rewrite to raw SQL text.
     ///
-    /// [`execute_query_data`] is handed text by the CTAS and `INSERT … SELECT`
-    /// paths rather than an AST, so the rewrite that every other path gets from
-    /// [`str_rewrite::rewrite_statement`] has to be re-applied here; without it
-    /// the same expression would behave differently inside a CTAS. An
-    /// unparseable statement is passed through unchanged so the normal error
-    /// path still reports it.
-    fn rewrite_string_functions_in_sql(
+    /// [`execute_query_data`] is handed text by the CTAS path (and by the row
+    /// count helper) rather than an AST, so the rewrites that every other path
+    /// applies to the statement have to be applied here too; without them the
+    /// same expression would behave differently inside a `CREATE TABLE AS
+    /// SELECT`. The chain matches `execute_query`: row sources (FLATTEN /
+    /// SPLIT_TO_TABLE), the semi-structured rewrite, then the string, date/time
+    /// and cast rewrites. An unparseable statement is passed through unchanged so
+    /// the normal error path still reports the parse error with better context.
+    async fn rewrite_statement_sql(
         &self,
         session: &Session,
         sql: &str,
@@ -2571,12 +2610,15 @@ impl Engine {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_date_time_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
-            // Leave unparseable SQL untouched: the normal planning path reports
-            // the parse error with better context than this helper could.
-            tracing::debug!("string rewrite skipped; SQL does not parse: {sql}");
+            tracing::debug!("statement rewrite skipped; SQL does not parse: {sql}");
             return Ok(sql.to_string());
         };
         for statement in &mut statements {
+            // The JSON context reads the catalog, so it is built after the row
+            // sources have been rewritten and before the JSON pass runs.
+            self.rewrite_row_sources(session, statement).await;
+            let context = self.json_context(session, statement).await;
+            json_rewrite::rewrite_statement(statement, &context)?;
             str_rewrite::rewrite_statement(statement);
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
@@ -3222,6 +3264,15 @@ fn strip_hidden_columns(
     Ok((vec![visible_batch], offsets))
 }
 
+/// Re-attach the hidden `TIMESTAMP_TZ` offset columns that
+/// [`strip_hidden_columns`] removed, in *storage* order.
+///
+/// Each offset goes directly after the column it belongs to, because
+/// [`DeclaredColumn::storage_fields`] lays a table out that way and
+/// [`cast_batches_to_schema`] maps the batch onto that schema **positionally**.
+/// Appending the offsets at the end instead put the offset of the first
+/// `TIMESTAMP_TZ` column into the next column's slot, so
+/// `CREATE TABLE g AS SELECT ts, v FROM src` stored the offset minutes as `v`.
 fn attach_tz_offsets(
     batches: Vec<RecordBatch>,
     columns: &[ResultColumn],
@@ -3232,14 +3283,21 @@ fn attach_tz_offsets(
     }
     let mut output = Vec::with_capacity(batches.len());
     for batch in batches {
-        let schema = batch.schema();
-        let mut fields = schema
+        // `batch` is the visible projection, positionally matching `columns`.
+        // Anything else (a batch that still carries hidden columns) keeps the
+        // old append-at-the-end behaviour rather than being silently reordered.
+        let positional = batch.num_columns() == columns.len();
+        let mut fields = batch
+            .schema()
             .fields()
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
         let mut arrays = batch.columns().to_vec();
-        for (index, offset) in offsets {
+        let mut ordered = offsets.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(index, _)| **index);
+        let mut shift = 0usize;
+        for (index, offset) in ordered {
             let Some(column) = columns.get(*index) else {
                 continue;
             };
@@ -3247,8 +3305,18 @@ fn attach_tz_offsets(
             if batch.column_by_name(&name).is_some() {
                 continue;
             }
-            fields.push(Field::new(name, offset.data_type().clone(), true));
-            arrays.push(offset.clone());
+            let field = Field::new(name, offset.data_type().clone(), true);
+            if positional {
+                // Directly after its column; `shift` accounts for the offsets
+                // already inserted to the left.
+                let at = index + 1 + shift;
+                fields.insert(at, field);
+                arrays.insert(at, offset.clone());
+                shift += 1;
+            } else {
+                fields.push(field);
+                arrays.push(offset.clone());
+            }
         }
         output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
     }

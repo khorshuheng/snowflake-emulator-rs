@@ -179,6 +179,22 @@ strips the quotes. `::VARCHAR/::NUMBER/::BOOLEAN/::DATE/::TIMESTAMP` are ordinar
 `CAST`s, not special path operators — the JSON text must be parseable by the
 target type.
 
+Casts *to* a semi-structured type are shape checks, not conversions:
+
+| Form | Rewritten to | Meaning |
+|---|---|---|
+| `x::ARRAY` / `CAST(x AS ARRAY)` | `sf_json_array(x)` | must be an array, else raise |
+| `x::OBJECT` / `CAST(x AS OBJECT)` | `sf_json_object(x)` | must be object, else raise |
+| `x::VARIANT` / `x::JSON` / `CAST(… AS VARIANT)` | `to_variant(x)`, or `x` unchanged when the operand is already a variant expression | **wrap**, never parse |
+
+`VARIANT` is sqlparser's `Custom` type and `JSON` its `JSON`, neither of which
+DataFusion can plan, so the rewrite is what makes the cast runnable at all.
+`x::VARIANT` is the `::` spelling of `TO_VARIANT`:
+`'[1,2]'::VARIANT` is the VARCHAR `"[1,2]"`, while `PARSE_JSON('[1,2]')` is an
+ARRAY and the two do not compare equal
+[docs: `functions/parse_json#comparing_parse_json-and-to_variant`]. A variant
+operand keeps its type, so `TO_VARIANT(54)::VARIANT` is still `INTEGER`.
+
 Equivalent forms the emulator should all accept:
 
 ```sql
@@ -194,19 +210,69 @@ SELECT src['salesperson']['name']  FROM car_sales;
 
 | Function | Shape | Semantics |
 |---|---|---|
-| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Supports `(*)`, `(* ILIKE …)`, `(* EXCLUDE …)`. |
-| `OBJECT_CONSTRUCT_KEEP_NULL` | → `OBJECT` | SQL-NULL value is kept as JSON null; SQL-NULL key still omitted. |
+| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Value arguments are wrapped like array elements (a VARCHAR `'[1]'` stays the string), and a variant expression keeps its value. Keys are read as values too: a variant string key loses its JSON quotes (`v:k` → `role`), a non-string key is coerced to its text, a JSON-null key drops the pair. `(*)` / `(* ILIKE …)` / `(* EXCLUDE …)` are **not** implemented. |
+| `OBJECT_CONSTRUCT_KEEP_NULL` | → `OBJECT` | SQL-NULL value is kept as JSON null [docs: `functions/object_construct_keep_null#usage-notes`]; SQL-NULL key still omitted. Value typing as above. |
 | `ARRAY_CONSTRUCT([e, …])` | → `ARRAY` | N args → N elements; SQL NULL becomes `undefined`, `PARSE_JSON('null')` becomes `null`; `ARRAY_CONSTRUCT()` → `[]`. |
 | `ARRAY_AGG([DISTINCT] e) [WITHIN GROUP (ORDER BY …)]` | → `ARRAY` | 128 MB cap per call; empty input → `[]`; without `WITHIN GROUP` the order is unpredictable. |
 | `OBJECT_KEYS(obj)` | → `ARRAY` | Top level only. |
 | `ARRAY_SIZE(arr)` | → `INTEGER` | Largest index + 1 (undefined slots counted); NULL → NULL; non-array VARIANT → NULL. |
 | `TYPEOF(e)` | → `VARCHAR` | Native type name (§7). |
-| `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. |
+| `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. The value argument is wrapped like the constructors' values. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
 
-Sources: [docs: `functions/object_construct`, `object_construct_keep_null`,
-`array_construct`, `array_agg`, `object_keys`, `array_size`, `typeof`,
-`object_insert`, `array_append`].
+### Array functions (`engine/array_udf.rs`)
+
+Every documented `ARRAY_*`/`ARRAYS_*` function is implemented as a JSON-text
+UDF except `BITMAP_TO_ARRAY`, which needs Snowflake's bitmap binary format and
+the `BITMAP_*` producers (neither exists here) and is registered as a clear
+error instead.
+
+| Function | Shape | Semantics implemented |
+|---|---|---|
+| `ARRAY_CONSTRUCT([e, …])` | → `ARRAY` | `()` → `[]`; SQL NULL element → JSON `null` (`undefined` has no JSON form). |
+| `ARRAY_CONSTRUCT_COMPACT` | → `ARRAY` | SQL NULL arguments skipped. |
+| `ARRAY_CONSTRUCT_STRUCTURED` | → `ARRAY` | Structured element types are not modelled, so this builds the same mixed-type array as `ARRAY_CONSTRUCT`; still requires ≥1 argument. |
+| `ARRAY_APPEND` / `ARRAY_PREPEND` | → `ARRAY` | NULL array → NULL. |
+| `ARRAY_CAT` | → `ARRAY` | Either argument NULL → NULL. |
+| `ARRAY_COMPACT` | → `ARRAY` | JSON `null` elements dropped (the only null an array can hold here). |
+| `ARRAY_CONTAINS(v, arr)` | → `BOOLEAN` | NULL value → TRUE iff a NULL element exists, else NULL; JSON null matches JSON null; numbers compare across representations (`5` = `5.00`), strings do not. |
+| `ARRAY_DISTINCT` | → `ARRAY` | First occurrence kept; NULL is a value like any other. |
+| `ARRAY_EXCEPT` / `ARRAY_INTERSECTION` | → `ARRAY` | Multiset ("bag") semantics — one copy removed/kept per copy in the other array. |
+| `ARRAY_FLATTEN` | → `ARRAY` | One level; a NULL element (or element that is not an array) → NULL / error. |
+| `ARRAY_GENERATE_RANGE(start, stop[, step])` | → `ARRAY` | Exclusive `stop`, negative steps, `step` 0 rejected, 10 M-element cap. |
+| `ARRAY_INSERT(arr, pos, e)` | → `ARRAY` | Negative `pos` counts from the back; past-the-end pads with JSON null (`undefined` has no JSON form). |
+| `ARRAY_MAX` / `ARRAY_MIN` | → `VARIANT` | NULL elements skipped; Snowflake's VARIANT ordering (§7). |
+| `ARRAY_POSITION(v, arr)` | → `INTEGER` | 0-based; NULL value finds the first NULL; missing → NULL. |
+| `ARRAY_REMOVE` | → `ARRAY` | All equal copies removed; a NULL value returns NULL (unlike `ARRAY_CONTAINS`). |
+| `ARRAY_REMOVE_AT(arr, pos)` | → `ARRAY` | Negative `pos` counts from the back; out of range leaves the array unchanged. |
+| `ARRAY_REPEAT(e, count)` | → `ARRAY` | `count ≤ 0` → `[]`; NULL count → NULL. |
+| `ARRAY_REVERSE` / `ARRAY_SLICE` | → `ARRAY` | Python-style bounds; `to` exclusive, negatives from the end. |
+| `ARRAY_SORT(arr[, asc[, nulls_first]])` | → `ARRAY` | Defaults `asc=TRUE`, `nulls_first=!asc`; VARIANT ordering. |
+| `ARRAYS_OVERLAP(a, b)` | → `BOOLEAN` | Either NULL → NULL; objects must be identical to match. |
+| `ARRAYS_TO_OBJECT(keys, values)` | → `OBJECT` | NULL key drops the pair, NULL value kept; non-string key / unequal lengths raise. |
+| `ARRAYS_ZIP([arr, …])` | → `ARRAY` | One object per index with keys `$1`…`$n`; shorter inputs padded with JSON null. |
+| `BITMAP_TO_ARRAY` | → error | Not available without Snowflake's bitmap format. |
+
+Aggregates (`array_agg`, `array_unique_agg`, `array_union_agg`, `array_sum`) are
+`AggregateUDF`s returning canonical JSON text:
+
+| Function | Semantics implemented |
+|---|---|
+| `ARRAY_AGG([DISTINCT] e)` | NULL values omitted, empty input → `[]`. `WITHIN GROUP (ORDER BY …)` (and the inline `ORDER BY` form) is honoured by sorting the accumulated `(key, value)` pairs, so it needs no pre-sorted input; directions and `NULLS FIRST/LAST` follow the sort options. |
+| `ARRAY_UNIQUE_AGG(e)` | NULLs omitted, first occurrence kept, empty → `[]`. |
+| `ARRAY_UNION_AGG(e)` | Multiset union: a value appears as often as its largest count in any one input array; NULLs (rows and elements) ignored; empty → `[]`. |
+| `ARRAY_SUM(arr)` | Element-wise sum across rows; mismatched lengths raise; an all-NULL position stays NULL; empty group → NULL. |
+| `ARRAY_UNIQUE_AGG(x) OVER (…)` etc. | Work as window functions; the result column is still declared `ARRAY`. |
+
+Arguments that Snowflake types as `VARIANT` (`ARRAY_CONTAINS(v, arr)`,
+`ARRAY_APPEND(arr, e)`, `ARRAY_CONSTRUCT(e, …)`, …) are wrapped in `to_variant`
+by `json_rewrite` when the argument is SQL-typed. That is what makes the
+difference between `'5'` (a JSON string) and `5` (a number) survive into the
+function, and what keeps `PARSE_JSON('null')` a JSON null instead of the string
+`"null"`.
+
+Sources: [docs: `functions/array_*`, `functions/arrays_*`,
+`functions/bitmap_to_array`].
 
 ---
 
@@ -638,10 +704,35 @@ All phases are implemented, including Phase 6 (`FLATTEN`).
 1. `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's `undefined` element
    has no JSON form. The difference is only observable in the rendered array
    text, and representing it would require a non-JSON storage form for every
-   array value, so it is deliberately not modelled.
+   array value, so it is deliberately not modelled. Consequences: `ARRAY_MIN`/
+   `ARRAY_MAX`/`ARRAY_SUM` ignore JSON null elements (Snowflake compares JSON
+   nulls), and `ARRAY_INSERT` pads with JSON null where Snowflake uses
+   `undefined`.
 2. `FLATTEN` with SQL NULL input yields no rows — the docs do not specify it.
 3. DataFusion requires unique projection expression names, so the same expression
    cannot be selected twice without aliases (this also applies to `SELECT 1, 1`).
+4. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
+   `ARRAY_CONSTRUCT_STRUCTURED` returns a semi-structured array and `ARRAY_SUM`
+   accepts any numeric array rather than requiring `ARRAY(FLOAT)`.
+5. `BITMAP_TO_ARRAY` raises: there is no bitmap binary format and no `BITMAP_*`
+   aggregate to produce one.
+6. `ARRAY_MAX`/`ARRAY_MIN` order mixed element types by Snowflake's VARIANT
+   type ranking (NULL < BOOLEAN < NUMBER < VARCHAR < ARRAY < OBJECT) instead of
+   raising the way Snowflake does for incomparable types.
+7. Array results are bounded at 10 M elements (`MAX_ELEMENTS` in
+   `engine/array_udf.rs`). `ARRAY_REPEAT`, `ARRAY_INSERT` padding and
+   `ARRAY_GENERATE_RANGE` raise rather than build more: the 128 MB value check
+   happens on the finished value, which is too late — the allocation failure
+   aborts the process instead of returning a SQL error. `ARRAY_SUM` over a group
+   whose arrays are all empty returns NULL, and `ARRAY_GENERATE_RANGE` values are
+   computed in `i128` so `i64` edges cannot overflow.
+8. `CREATE TABLE AS SELECT` re-enters the planner from text; it runs the same
+   rewrite chain as `SELECT` (row sources, semi-structured, string, date/time,
+   casts), so array literals, `to_variant` wrapping, `::VARIANT` and `v:name`
+   behave the same there. The hidden `TIMESTAMP_TZ` offset columns it re-attaches
+   are placed directly after their column, which is the storage order
+   `DeclaredColumn::storage_fields` defines and the order the positional write
+   path expects.
 
 ### Review findings and their fixes
 

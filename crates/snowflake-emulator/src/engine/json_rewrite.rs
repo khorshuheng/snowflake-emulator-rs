@@ -12,16 +12,25 @@
 //! | `v['a']` | `sf_json_get(v, 'a')` |
 //! | `v:a::VARCHAR` | `sf_json_text(sf_json_get(v, 'a'))` |
 //! | `v:a = 'x'` | `sf_json_get(v, 'a') = to_variant('x')` |
+//!
+//! Array literals (`[1, 2]`, `ARRAY[1, 2]`) and casts to `ARRAY`/`OBJECT` are
+//! rewritten too: DataFusion plans a literal as an Arrow `List` (which none of
+//! the emulator's array functions read) and cannot plan `ARRAY` as a cast target
+//! without an element type.
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, ExactNumberInfo, Expr, JsonPath,
-    JsonPathElem, Statement, Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, DuplicateTreatment,
+    ExactNumberInfo, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    JsonPath, JsonPathElem, Query, Statement, Subscript, UnaryOperator, Value, VisitMut,
+    VisitorMut,
 };
 
-use crate::engine::json_udf;
+use crate::engine::query_names::{apply_projection_names, projection_names};
+use crate::engine::{array_udf, json_udf};
+use crate::error::EmulatorError;
 
 /// Names of semi-structured columns visible to the statement being rewritten.
 /// Only used to recognise bare column references; every other form is detected
@@ -59,12 +68,38 @@ impl JsonContext {
 
 struct JsonVisitor<'a> {
     context: &'a JsonContext,
+    /// Original text of each unnamed projection, so a rewritten expression keeps
+    /// the column name Snowflake would have shown instead of the UDF's.
+    projections: Vec<Vec<Option<String>>>,
+    /// The first statement-level error, which stops the rewrite.
+    error: Option<EmulatorError>,
 }
 
 impl VisitorMut for JsonVisitor<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.projections.push(projection_names(&query.body));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let Some(originals) = self.projections.pop() else {
+            return ControlFlow::Continue(());
+        };
+        let mut cursor = 0usize;
+        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        if let Some(error) = distinct_order_error(expr) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
         if let Some(rewritten) = rewrite_expr(expr, self.context) {
             *expr = rewritten;
         }
@@ -73,13 +108,154 @@ impl VisitorMut for JsonVisitor<'_> {
 }
 
 /// Rewrite every semi-structured access in `statement` in place.
-pub fn rewrite_statement(statement: &mut Statement, context: &JsonContext) {
-    let mut visitor = JsonVisitor { context };
+///
+/// Fails on the query shapes Snowflake rejects up front, so the caller can report
+/// them instead of running a query that returns a different answer.
+pub fn rewrite_statement(
+    statement: &mut Statement,
+    context: &JsonContext,
+) -> Result<(), EmulatorError> {
+    let mut visitor = JsonVisitor {
+        context,
+        projections: Vec::new(),
+        error: None,
+    };
     let _ = statement.visit(&mut visitor);
+    match visitor.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)` — with `y` different from
+/// `x` — is a compile error in Snowflake: "[y] is not a valid order by
+/// expression". Accepting it would quietly return an array whose deduplication
+/// and ordering disagree, so it is rejected here, before planning.
+///
+/// [docs: `functions/array_agg#usage-notes`]
+fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let name = function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())?
+        .value
+        .to_ascii_lowercase();
+    if name != "array_agg" {
+        return None;
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.duplicate_treatment != Some(DuplicateTreatment::Distinct) {
+        return None;
+    }
+    // Both spellings reach the planner: `WITHIN GROUP (ORDER BY …)` and the
+    // inline `ARRAY_AGG(DISTINCT x ORDER BY …)`.
+    let order_by = if function.within_group.is_empty() {
+        list.clauses.iter().find_map(|clause| match clause {
+            FunctionArgumentClause::OrderBy(order_by) => Some(order_by),
+            _ => None,
+        })
+    } else {
+        Some(&function.within_group)
+    }?;
+    let arguments: Vec<&Expr> = list
+        .args
+        .iter()
+        .filter_map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+            _ => None,
+        })
+        .collect();
+    for ordering in order_by {
+        if arguments
+            .iter()
+            .any(|argument| same_expression(argument, &ordering.expr))
+        {
+            continue;
+        }
+        let rendered = ordering.expr.to_string();
+        return Some(EmulatorError::Sql(format!(
+            "ARRAY_AGG with DISTINCT: [{rendered}] is not a valid order by expression; \
+             the ordering must name the aggregated argument"
+        )));
+    }
+    None
+}
+
+/// `true` when both expressions name the same thing.
+///
+/// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x)` is legal — the qualifier
+/// does not change which column it is — while `a.x` and `b.x` are different
+/// columns, so the comparison accepts an unqualified name against a qualified
+/// one with the same final identifier and nothing weaker than that.
+fn same_expression(argument: &Expr, ordering: &Expr) -> bool {
+    if argument.to_string() == ordering.to_string() {
+        return true;
+    }
+    // Only one side may be qualified: `x` and `t.x` name the same column, while
+    // `a.x` and `b.x` name two different ones.
+    match (argument, ordering) {
+        (Expr::Identifier(argument), Expr::CompoundIdentifier(parts))
+        | (Expr::CompoundIdentifier(parts), Expr::Identifier(argument)) => parts
+            .last()
+            .is_some_and(|part| part.value == argument.value),
+        _ => false,
+    }
 }
 
 fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
     match expr {
+        // `[1, 2]` / `ARRAY[1, 2]`: an ARRAY constant. DataFusion plans these as
+        // `make_array(...)`, an Arrow `List`, while every array function here
+        // and `FLATTEN` read the JSON-text representation.
+        Expr::Array(array) => {
+            let mut elements = array.elem.clone();
+            for element in &mut elements {
+                wrap_element(element, context);
+            }
+            Some(json_udf_expr("array_construct", elements))
+        }
+        // Array functions that take semi-structured *elements* get those
+        // arguments wrapped in `to_variant` when they are SQL-typed: a
+        // `VARCHAR` becomes a JSON string, a number stays a number and
+        // `PARSE_JSON('null')` stays a JSON null, so the function can parse the
+        // element unambiguously.
+        Expr::Function(function) => {
+            let name = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.clone())?;
+            let elements = array_udf::element_args(&name)?;
+            let mut function = function.clone();
+            let args = match &mut function.args {
+                FunctionArguments::List(list) => &mut list.args,
+                _ => return None,
+            };
+            let mut changed = false;
+            for (position, arg) in args.iter_mut().enumerate() {
+                let wrap = match elements {
+                    array_udf::ElementArgs::All => true,
+                    array_udf::ElementArgs::Positions(positions) => positions.contains(&position),
+                };
+                if !wrap {
+                    continue;
+                }
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+                    continue;
+                };
+                if wrap_element(expr, context) {
+                    changed = true;
+                }
+            }
+            changed.then_some(Expr::Function(function))
+        }
         Expr::JsonAccess { value, path } => {
             let segments = json_path_segments(path)?;
             json_access_expr((**value).clone(), segments)
@@ -97,6 +273,25 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             data_type,
             ..
         } => {
+            // `CAST(x AS ARRAY)` / `x::ARRAY` is a documented way to validate a
+            // semi-structured document, and `ARRAY` has no Arrow equivalent.
+            // The assertion helpers keep the canonical text and raise on a
+            // document of the wrong shape.
+            if let Some(function) = container_cast_function(data_type) {
+                return Some(json_udf_expr(function, vec![(**inner).clone()]));
+            }
+            if is_variant_cast(data_type) {
+                // `CAST(x AS VARIANT)` / `x::VARIANT` is the `::` spelling of
+                // TO_VARIANT: the value is *wrapped* as a VARIANT, never parsed
+                // [docs: `sql-reference/data-types-semistructured`]. A SQL value
+                // is wrapped as its JSON counterpart (a string stays a string, a
+                // number a number); a variant operand already holds canonical
+                // JSON text, so the cast is an identity and costs nothing.
+                if is_variant_expression(inner, context) {
+                    return Some((**inner).clone());
+                }
+                return Some(json_udf_expr("to_variant", vec![(**inner).clone()]));
+            }
             if !is_variant_expression(inner, context) {
                 return None;
             }
@@ -406,6 +601,39 @@ fn variant_cast_target(data_type: &SqlDataType) -> Option<SqlDataType> {
     }
 }
 
+/// The assertion function for a cast to a semi-structured container type.
+///
+/// `ARRAY` without an element type and `OBJECT` have no Arrow target, and the
+/// cast is a shape check rather than a conversion.
+fn container_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
+    match data_type {
+        SqlDataType::Array(datafusion::sql::sqlparser::ast::ArrayElemTypeDef::None) => {
+            Some("sf_json_array")
+        }
+        SqlDataType::Custom(name, arguments) if arguments.is_empty() => {
+            match name.to_string().to_uppercase().as_str() {
+                "ARRAY" => Some("sf_json_array"),
+                "OBJECT" => Some("sf_json_object"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `true` for a cast target that names the VARIANT type: sqlparser knows neither
+/// `VARIANT` (a custom type) nor `JSON` as a semi-structured type, and
+/// DataFusion rejects both (`Unsupported SQL type VARIANT`).
+fn is_variant_cast(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::JSON => true,
+        SqlDataType::Custom(name, arguments) if arguments.is_empty() => {
+            matches!(name.to_string().to_uppercase().as_str(), "VARIANT" | "JSON")
+        }
+        _ => false,
+    }
+}
+
 fn is_text_cast(data_type: &SqlDataType) -> bool {
     matches!(
         data_type,
@@ -432,14 +660,16 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
             .last()
             .and_then(|part| part.as_ident())
             .and_then(|ident| {
-                json_udf::function_type(&ident.value).map(|snowflake_type| {
-                    matches!(
-                        snowflake_type,
-                        crate::model::types::SnowflakeType::Variant
-                            | crate::model::types::SnowflakeType::Object
-                            | crate::model::types::SnowflakeType::Array
-                    )
-                })
+                json_udf::function_type(&ident.value)
+                    .or_else(|| array_udf::function_type(&ident.value))
+                    .map(|snowflake_type| {
+                        matches!(
+                            snowflake_type,
+                            crate::model::types::SnowflakeType::Variant
+                                | crate::model::types::SnowflakeType::Object
+                                | crate::model::types::SnowflakeType::Array
+                        )
+                    })
             })
             .unwrap_or(false),
         _ => context.is_variant_column(expr),
@@ -448,6 +678,16 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
 
 fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {
     crate::engine::tz_udf::function_expr(name, args)
+}
+
+/// Wrap a SQL-typed element argument in `to_variant` so the array function
+/// receives canonical JSON; semi-structured arguments already are.
+fn wrap_element(expr: &mut Expr, context: &JsonContext) -> bool {
+    if is_variant_expression(expr, context) {
+        return false;
+    }
+    *expr = json_udf_expr("to_variant", vec![expr.clone()]);
+    true
 }
 
 fn string_literal(text: &str) -> Expr {
@@ -594,15 +834,28 @@ mod tests {
         rewrite_statement(
             &mut statement,
             &JsonContext::with_columns(columns.iter().copied()),
-        );
+        )
+        .expect("rewrite");
         statement.to_string()
+    }
+
+    fn rewrite_error(sql: &str, columns: &[&str]) -> Option<String> {
+        let mut statement = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .expect("parse")
+            .remove(0);
+        rewrite_statement(
+            &mut statement,
+            &JsonContext::with_columns(columns.iter().copied()),
+        )
+        .err()
+        .map(|error| error.to_string())
     }
 
     #[test]
     fn dot_notation_becomes_json_get() {
         assert_eq!(
             rewrite("SELECT v:a.b FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a.b') FROM t"
+            "SELECT sf_json_get(v, 'a.b') AS \"v:a.b\" FROM t"
         );
     }
 
@@ -610,7 +863,7 @@ mod tests {
     fn array_index_becomes_json_get() {
         assert_eq!(
             rewrite("SELECT v:a[0].b FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a[0].b') FROM t"
+            "SELECT sf_json_get(v, 'a[0].b') AS \"v:a[0].b\" FROM t"
         );
     }
 
@@ -619,7 +872,7 @@ mod tests {
         // The path literal uses `['key']` segments for every bracket form.
         assert_eq!(
             rewrite("SELECT v['a']['b c'] FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a[''b c'']') FROM t"
+            "SELECT sf_json_get(v, 'a[''b c'']') AS \"v['a']['b c']\" FROM t"
         );
     }
 
@@ -627,7 +880,7 @@ mod tests {
     fn cast_of_variant_becomes_json_text() {
         assert_eq!(
             rewrite("SELECT v:a::VARCHAR FROM t", &["v"]),
-            "SELECT sf_json_text(sf_json_get(v, 'a')) FROM t"
+            "SELECT sf_json_text(sf_json_get(v, 'a')) AS \"v:a::VARCHAR\" FROM t"
         );
     }
 
@@ -635,7 +888,7 @@ mod tests {
     fn numeric_cast_target_is_translated() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER FROM t", &["v"]),
-            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) FROM t"
+            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) AS \"v:a::NUMBER\" FROM t"
         );
     }
 
@@ -643,7 +896,7 @@ mod tests {
     fn flat_accessors_are_recognised_as_variants() {
         assert_eq!(
             rewrite("SELECT sf_flat_value(x)::NUMBER FROM t", &[]),
-            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) FROM t"
+            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) AS \"sf_flat_value(x)::NUMBER\" FROM t"
         );
     }
 
@@ -651,7 +904,88 @@ mod tests {
     fn explicit_number_cast_keeps_precision() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
-            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) FROM t"
+            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn distinct_within_group_must_order_the_aggregated_argument() {
+        // Accepted: the ordered expression is the aggregated argument.
+        for sql in [
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT t.x) WITHIN GROUP (ORDER BY t.x) FROM t",
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY g) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT x) FROM t",
+        ] {
+            // Accepted queries are left alone: these projections are already
+            // expressions the rewrite does not change, so no alias is added.
+            assert_eq!(rewrite(sql, &[]), sql, "{sql}");
+        }
+        // A qualifier does not change which column is named.
+        for sql in [
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT t.x) WITHIN GROUP (ORDER BY x) FROM t",
+        ] {
+            assert_eq!(rewrite(sql, &[]), sql, "{sql}");
+        }
+        // Two different qualifiers are two different columns.
+        assert!(
+            rewrite_error(
+                "SELECT ARRAY_AGG(DISTINCT a.x) WITHIN GROUP (ORDER BY b.x) FROM t a, t b",
+                &[]
+            )
+            .is_some()
+        );
+        // Rejected: Snowflake calls this out as an invalid order by expression.
+        let error = rewrite_error(
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY g) FROM t",
+            &[],
+        )
+        .expect("must be rejected");
+        assert!(
+            error.contains("[g] is not a valid order by expression"),
+            "{error}"
+        );
+        let error = rewrite_error("SELECT ARRAY_AGG(DISTINCT x ORDER BY g) FROM t", &[])
+            .expect("inline ORDER BY must be rejected too");
+        assert!(
+            error.contains("[g] is not a valid order by expression"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn variant_casts_wrap_a_sql_value_and_pass_a_variant_through() {
+        assert_eq!(
+            rewrite("SELECT 'abc'::VARIANT FROM t", &[]),
+            "SELECT to_variant('abc') AS \"'abc'::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT 54::VARIANT FROM t", &[]),
+            "SELECT to_variant(54) AS \"54::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(x AS VARIANT) FROM t", &[]),
+            "SELECT to_variant(x) AS \"CAST(x AS VARIANT)\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT '[1,2]'::JSON FROM t", &[]),
+            "SELECT to_variant('[1,2]') AS \"'[1,2]'::JSON\" FROM t"
+        );
+        // A variant operand is already canonical JSON: no re-wrapping, so the
+        // value keeps its type instead of becoming a string.
+        assert_eq!(
+            rewrite("SELECT v:a::VARIANT FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a') AS \"v:a::VARIANT\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT PARSE_JSON('{}')::VARIANT FROM t", &[]),
+            "SELECT PARSE_JSON('{}') AS \"PARSE_JSON('{}')::VARIANT\" FROM t"
+        );
+        // `AS VARIANT` on a column is a wrap too, not a parse.
+        assert_eq!(
+            rewrite("SELECT s::VARIANT FROM t", &[]),
+            "SELECT to_variant(s) AS \"s::VARIANT\" FROM t"
         );
     }
 
@@ -688,15 +1022,15 @@ mod tests {
     fn dynamic_and_double_quoted_bracket_keys() {
         assert_eq!(
             rewrite("SELECT v[\"a\"] FROM t", &["v"]),
-            "SELECT sf_json_get(v, 'a') FROM t"
+            "SELECT sf_json_get(v, 'a') AS \"v[\"\"a\"\"]\" FROM t"
         );
         assert_eq!(
             rewrite("SELECT v[$1] FROM t", &["v"]),
-            "SELECT get(v, $1) FROM t"
+            "SELECT get(v, $1) AS \"v[$1]\" FROM t"
         );
         assert_eq!(
             rewrite("SELECT v['a'][$1] FROM t", &["v"]),
-            "SELECT get(sf_json_get(v, 'a'), $1) FROM t"
+            "SELECT get(sf_json_get(v, 'a'), $1) AS \"v['a'][$1]\" FROM t"
         );
     }
 
@@ -709,7 +1043,7 @@ mod tests {
         // Subscripts are always semi-structured access in Snowflake.
         assert_eq!(
             rewrite("SELECT a[0] FROM t", &[]),
-            "SELECT sf_json_get(a, '[0]') FROM t"
+            "SELECT sf_json_get(a, '[0]') AS \"a[0]\" FROM t"
         );
     }
 }

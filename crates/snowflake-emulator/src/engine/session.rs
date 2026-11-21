@@ -377,6 +377,17 @@ fn build_context(
     for udf in crate::engine::json_udf::udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::array_udf::udfs() {
+        context.register_udf(udf);
+    }
+    // DataFusion's nested-function package ships a *scalar* `array_sum`, and the
+    // planner resolves a scalar before an aggregate of the same name. Snowflake's
+    // ARRAY_SUM is an aggregate, so the built-in has to go for the aggregate
+    // below to be reached.
+    context.deregister_udf("array_sum");
+    for udaf in crate::engine::array_udf::udafs() {
+        context.register_udaf(udaf);
+    }
     for udf in crate::engine::dt_udf::udfs() {
         context.register_udf(udf);
     }
