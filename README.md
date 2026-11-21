@@ -498,10 +498,12 @@ Known limitations:
   the elements already exist.
 - `ARRAY_SUM` over a group whose arrays are all empty returns NULL (Snowflake
   does not document that case); a group of only NULL arrays is also NULL.
-- `CREATE TABLE AS SELECT` (but not `INSERT ... SELECT`) takes a text path that
-  skips the semi-structured rewrite, so array literals and element arguments
-  there are not converted, and variant access such as `v:name` is unsupported
-  in that statement form (a pre-existing gap, unrelated to arrays).
+- `CREATE TABLE AS SELECT` runs the same rewrites as `SELECT`, but has a
+  pre-existing defect outside this layer: when a selection contains a
+  `TIMESTAMP_TZ` column followed by another column, the hidden offset field is
+  stored in place of that column (`CREATE TABLE g AS SELECT ts, v FROM src`
+  reads back the offset minutes where `v` should be). `INSERT ... SELECT` is
+  unaffected.
 - DataFusion requires unique projection expression names, so the same expression
   cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
   equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.

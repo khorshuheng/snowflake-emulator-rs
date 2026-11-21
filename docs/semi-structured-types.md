@@ -726,10 +726,14 @@ All phases are implemented, including Phase 6 (`FLATTEN`).
    aborts the process instead of returning a SQL error. `ARRAY_SUM` over a group
    whose arrays are all empty returns NULL, and `ARRAY_GENERATE_RANGE` values are
    computed in `i128` so `i64` edges cannot overflow.
-8. `CREATE TABLE AS SELECT` re-enters the planner from text with only the
-   string/date/number rewrites applied, so `json_rewrite` (array literals,
-   `to_variant` wrapping, variant access) does not run for that statement form.
-   `INSERT … SELECT` does go through it and is fully supported.
+8. `CREATE TABLE AS SELECT` re-enters the planner from text; it now runs the
+   same rewrite chain as `SELECT` (row sources, semi-structured, string,
+   date/time, casts), so array literals, `to_variant` wrapping, `::VARIANT` and
+   `v:name` behave the same there. A pre-existing CTAS defect remains outside
+   this layer: when the selection contains a `TIMESTAMP_TZ` column followed by
+   another column, the hidden offset field is stored in place of that column, so
+   `CREATE TABLE g AS SELECT ts, v FROM src` reads back `120` (the offset in
+   minutes) where `v` should be.
 
 ### Review findings and their fixes
 
