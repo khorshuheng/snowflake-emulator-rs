@@ -63,6 +63,44 @@ def test_not_null_is_enforced(connection):
     with pytest.raises(snowflake.connector.errors.Error) as error:
         cursor.execute("INSERT INTO nn_t (id) VALUES (NULL)")
     assert "non-nullable column" in str(error.value).lower()
+    assert error.value.errno == 100072, error.value
+    assert error.value.sqlstate == "22000", error.value
+    cursor.execute("DROP TABLE IF EXISTS nn_t")
+
+
+def test_check_constraint_is_enforced_with_snowflake_error(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE check_t (a INT CHECK (a > 0))")
+    try:
+        # NULL passes; only FALSE violates the constraint.
+        cursor.execute("INSERT INTO check_t VALUES (NULL)")
+        for sql in [
+            "INSERT INTO check_t VALUES (-1)",
+            "UPDATE check_t SET a = -1 WHERE a IS NULL",
+        ]:
+            with pytest.raises(snowflake.connector.errors.Error) as error:
+                cursor.execute(sql)
+            assert error.value.errno == 100069, error.value
+            assert error.value.sqlstate == "22000", error.value
+            assert "CHECK constraint" in str(error.value)
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS check_t")
+
+
+def test_alter_column_type_reaches_cursor_description(connection):
+    """An ALTER that rewrites the table must still report the new wire type."""
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE alter_desc (a INT, b VARCHAR(5))")
+    try:
+        cursor.execute("ALTER TABLE alter_desc ALTER COLUMN a SET DATA TYPE NUMBER(10,2)")
+        cursor.execute("ALTER TABLE alter_desc RENAME COLUMN b TO c")
+        cursor.execute("SELECT a, c FROM alter_desc")
+        columns = {column.name: column for column in cursor.description}
+        assert columns["A"].precision == 10
+        assert columns["A"].scale == 2
+        assert "C" in columns
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS alter_desc")
 
 
 def test_primary_key_is_reported(connection):
