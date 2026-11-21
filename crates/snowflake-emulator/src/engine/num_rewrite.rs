@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
-    SelectItem, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
+    SelectItem, Statement, TimezoneInfo, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -109,6 +109,7 @@ impl VisitorMut for NumVisitor {
                 if let Err(error) = normalize_numeric_type(data_type) {
                     return ControlFlow::Break(error);
                 }
+                normalize_temporal_type(data_type);
                 // `'1e3'::NUMBER(10,2)`: Arrow's string-to-decimal cast does not
                 // accept exponent notation, so normalise the literal first. A
                 // non-numeric string is left alone and still errors, as in
@@ -396,6 +397,36 @@ fn constant_integer(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
 
 fn integer_literal(value: i64) -> Expr {
     Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+/// `TIMESTAMP_NTZ[(p)]` and its `DATETIME` alias reach the planner as types it
+/// does not map ("Unsupported SQL type TIMESTAMP_NTZ"). Translate them to the
+/// `Timestamp` node it understands, normalising a precision inside a storage
+/// unit to that unit's Arrow precision. `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` need the
+/// session timezone and the hidden offset column, so they stay with `tz_*`.
+fn normalize_temporal_type(data_type: &mut DataType) {
+    let precision = match data_type {
+        DataType::TimestampNtz(precision) | DataType::Datetime(precision) => *precision,
+        DataType::Custom(name, arguments)
+            if matches!(
+                name.to_string().to_uppercase().as_str(),
+                "TIMESTAMP_NTZ" | "DATETIME"
+            ) && arguments.len() <= 1 =>
+        {
+            arguments
+                .first()
+                .and_then(|argument| argument.parse::<u64>().ok())
+        }
+        _ => return,
+    };
+    // DataFusion's planner accepts only the four Arrow precisions.
+    let precision = match precision.unwrap_or(9) {
+        0 => 0,
+        1..=3 => 3,
+        4..=6 => 6,
+        _ => 9,
+    };
+    *data_type = DataType::Timestamp(Some(precision), TimezoneInfo::None);
 }
 
 fn decfloat_unsupported() -> EmulatorError {
@@ -1051,6 +1082,31 @@ mod tests {
             "SELECT * FROM (SELECT sf_num_div(CAST(1 AS NUMERIC(1,0)), \
              CAST(2 AS NUMERIC(1,0))) AS \"1 / 2\") t"
         );
+    }
+
+    #[test]
+    fn timestamp_ntz_casts_become_timestamp() {
+        assert_eq!(
+            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ)"),
+            "SELECT CAST('2024-01-15' AS TIMESTAMP(9))"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ(3))"),
+            "SELECT CAST('2024-01-15' AS TIMESTAMP(3))"
+        );
+        // `DATETIME` is the documented alias; a precision inside a storage unit
+        // is normalised to the Arrow precision that can hold it.
+        assert_eq!(
+            rewrite("SELECT CAST('2024-01-15' AS DATETIME(5))"),
+            "SELECT CAST('2024-01-15' AS TIMESTAMP(6))"
+        );
+        // Timezone-carrying targets stay unsupported.
+        for sql in [
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_LTZ)",
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)",
+        ] {
+            assert!(!rewrite(sql).contains("TIMESTAMP(9)"), "{sql}");
+        }
     }
 
     #[test]

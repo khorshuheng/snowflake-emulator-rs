@@ -91,7 +91,7 @@ impl NumberMask {
 fn unsupported(mask: &str, element: &str) -> EmulatorError {
     EmulatorError::Unsupported(format!(
         "TO_NUMBER format model '{mask}': element '{element}' is not supported \
-         (supported: 9, 0, ., ,, $, S, MI, FM, TM9)"
+         (supported: 9, 0, ., ,, D, G, $, S, MI, FM, TM9)"
     ))
 }
 
@@ -134,6 +134,25 @@ pub(crate) fn parse_mask(mask: &str) -> Result<NumberMask, EmulatorError> {
                     } else {
                         return Err(unsupported(mask, &run));
                     }
+                }
+                // `D`/`G` are the locale decimal and group separators. This
+                // emulator has no locale setting, so they mean Snowflake's
+                // default `.` and `,`.
+                "D" => {
+                    if decimal_seen {
+                        return Err(unsupported(mask, &run));
+                    }
+                    decimal_seen = true;
+                    after_decimal = true;
+                }
+                "G" => {
+                    if !seen_digit || after_decimal || digits_since_separator == 0 {
+                        return Err(unsupported(mask, &run));
+                    }
+                    parsed.group = true;
+                    parsed.group_sizes.push(digits_since_separator);
+                    digits_since_separator = 0;
+                    separators += 1;
                 }
                 "S" | "MI" => {
                     if sign_position.is_some() {
@@ -432,6 +451,23 @@ mod tests {
     }
 
     #[test]
+    fn locale_separators_d_and_g_match_the_default_locale() {
+        // `D`/`G` are `.`/`,` in Snowflake's default locale.
+        assert_eq!(clean("999G999D99", "1,234.56"), Some("1234.56".into()));
+        assert_eq!(clean("9G999D99", "1,234.56"), Some("1234.56".into()));
+        assert_eq!(clean("999D99", "1234.56"), Some("1234.56".into()));
+        // Mixed with the literal forms.
+        assert_eq!(clean("999,999D99", "1,234.56"), Some("1234.56".into()));
+        // A separator must follow a digit element.
+        assert!(parse_mask("G999").is_err());
+        assert!(parse_mask("D99").is_ok());
+        assert!(parse_mask("99DD").is_err());
+        assert!(parse_mask("DG").is_err());
+        // Two decimal separators are invalid.
+        assert!(parse_mask("999D99D99").is_err());
+    }
+
+    #[test]
     fn zero_elements_require_digits() {
         assert_eq!(clean("0000", " 12"), None);
         assert_eq!(clean("0000", "0012"), Some("0012".into()));
@@ -455,7 +491,8 @@ mod tests {
 
     #[test]
     fn unsupported_elements_are_rejected_at_parse_time() {
-        for mask in ["0X", "EEEE", "RN", "%", "D", "G", "B", "999FX", "\"x\"999"] {
+        // `D`/`G` are supported (default-locale separators); these are not.
+        for mask in ["0X", "EEEE", "RN", "%", "B", "999FX", "\"x\"999"] {
             let error = parse_mask(mask).expect_err(mask);
             assert!(
                 error.to_string().contains("not supported"),
