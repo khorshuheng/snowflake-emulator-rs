@@ -339,32 +339,28 @@ fn time_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, Emu
         }
         return Ok(Arc::new(Int64Array::from(output)));
     }
+    // `values()` reads the raw buffer and ignores the null bitmap, which turns a
+    // NULL time into midnight. Every branch below has to respect it.
     if let Some(values) = array.as_any().downcast_ref::<Time64MicrosecondArray>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(value * 1_000))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index) * 1_000)));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     if let Some(values) = array.as_any().downcast_ref::<Time64NanosecondArray>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(*value))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index))));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
-        return Ok(Arc::new(Int64Array::from(
-            values
-                .values()
-                .iter()
-                .map(|value| convert(*value))
-                .collect::<Vec<_>>(),
-        )));
+        let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
+        for index in 0..values.len() {
+            output.push((!values.is_null(index)).then(|| convert(values.value(index))));
+        }
+        return Ok(Arc::new(Int64Array::from(output)));
     }
     Ok(cast(&array, &DataType::Int64)?)
 }

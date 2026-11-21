@@ -5,6 +5,7 @@ and is deliberately *different* from what DataFusion's built-ins do, so these
 tests fail if the string layer is missing or if a `sf_str_*` call is bypassed.
 """
 
+import datetime
 import json
 
 import pytest
@@ -840,3 +841,111 @@ def test_decode_string_rejects_invalid_utf8(connection):
     cursor.execute("SELECT HEX_DECODE_BINARY('ff')")
     assert bytes(cursor.fetchone()[0]) == b"\xff"
     assert one(connection, "SELECT HEX_DECODE_STRING('c3a9')") == "é"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/to_boolean: a fixed accept list, case-insensitive.
+        ("SELECT TO_BOOLEAN('true')", True),
+        ("SELECT TO_BOOLEAN('T')", True),
+        ("SELECT TO_BOOLEAN('yes')", True),
+        ("SELECT TO_BOOLEAN('on')", True),
+        ("SELECT TO_BOOLEAN('0')", False),
+        ("SELECT TO_BOOLEAN('off')", False),
+        # Anything else raises; TRY_ returns NULL.
+        ("SELECT TRY_TO_BOOLEAN('maybe')", None),
+    ],
+)
+def test_to_boolean(connection, sql, expected):
+    value = one(connection, sql)
+    assert value is expected
+
+
+def test_to_boolean_rejects_unknown_strings(connection):
+    with pytest.raises(Exception):
+        one(connection, "SELECT TO_BOOLEAN('maybe')")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT TO_DATE('2024-01-02')", datetime.date(2024, 1, 2)),
+        # A format model, in Snowflake's token spelling.
+        ("SELECT TO_DATE('05.03.2024', 'DD.MM.YYYY')", datetime.date(2024, 3, 5)),
+        # A timestamp string keeps its date part.
+        ("SELECT TO_DATE('2024-03-05 10:11:12')", datetime.date(2024, 3, 5)),
+        ("SELECT TRY_TO_DATE('not a date')", None),
+        ("SELECT TO_TIME('01:02:03')", datetime.time(1, 2, 3)),
+        ("SELECT TRY_TO_TIME('nope')", None),
+    ],
+)
+def test_date_and_time_conversions(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_unsupported_date_format_token_raises(connection):
+    with pytest.raises(Exception) as unsupported:
+        one(connection, "SELECT TO_DATE('2024', 'QQQQ')")
+    assert "unsupported format element" in str(unsupported.value)
+
+
+def test_try_to_timestamp(connection):
+    value = one(connection, "SELECT TRY_TO_TIMESTAMP('2024-03-05 00:00:00')")
+    assert value.year == 2024 and value.month == 3 and value.day == 5
+    assert one(connection, "SELECT TRY_TO_TIMESTAMP('bad')") is None
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/format_string_template: positional placeholders.
+        ("SELECT FORMAT_STRING_TEMPLATE('a={} b={}', 1, 2)", "a=1 b=2"),
+        ("SELECT FORMAT_STRING_TEMPLATE('{1}-{0}', 'x', 'y')", "y-x"),
+        ("SELECT FORMAT_STRING_TEMPLATE('{{}}')", "{}"),
+        ("SELECT FORMAT_STRING_TEMPLATE('no placeholders')", "no placeholders"),
+    ],
+)
+def test_format_string_template(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_format_string_template_rejects_unsupported_specs(connection):
+    with pytest.raises(Exception) as unsupported:
+        one(connection, "SELECT FORMAT_STRING_TEMPLATE('{:L}', 'x')")
+    assert "not supported" in str(unsupported.value)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/is_varchar and friends inspect the VARIANT value's type.
+        ("SELECT IS_VARCHAR(PARSE_JSON('\"x\"'))", True),
+        ("SELECT IS_VARCHAR(PARSE_JSON('1'))", False),
+        ("SELECT IS_NUMBER(PARSE_JSON('1'))", True),
+        ("SELECT IS_INTEGER(PARSE_JSON('1'))", True),
+        ("SELECT IS_INTEGER(PARSE_JSON('1.5'))", False),
+        ("SELECT IS_DOUBLE(PARSE_JSON('1.5e-3'))", True),
+        ("SELECT IS_BOOLEAN(PARSE_JSON('true'))", True),
+        ("SELECT IS_OBJECT(PARSE_JSON('{\"a\":1}'))", True),
+        ("SELECT IS_ARRAY(PARSE_JSON('[1]'))", True),
+    ],
+)
+def test_is_type_family(connection, sql, expected):
+    assert one(connection, sql) is expected
+
+
+def test_null_time_survives_the_wire(connection):
+    """A NULL TIME must stay NULL; `values()` on the Arrow buffer would make it midnight."""
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_time (t TIME, d DATE)")
+    try:
+        cursor.execute("INSERT INTO str_time VALUES ('01:02:03', NULL), (NULL, '2024-01-02')")
+        # Address the rows by predicate: `ORDER BY` with NULLs is a separate
+        # contract and would make this test about the wrong thing.
+        cursor.execute("SELECT t, d FROM str_time WHERE t IS NOT NULL")
+        assert cursor.fetchall() == [(datetime.time(1, 2, 3), None)]
+        cursor.execute("SELECT t, d FROM str_time WHERE d IS NOT NULL")
+        assert cursor.fetchall() == [(None, datetime.date(2024, 1, 2))]
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_time")

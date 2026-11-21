@@ -281,6 +281,22 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 // `TO_CHAR` for TIMESTAMP_TZ is rewritten earlier by
                 // `tz_rewrite`; everything else dispatches on the runtime type.
                 "TO_CHAR" | "TO_VARCHAR" => StrFunction::ToChar,
+                // Conversion functions live in `str_convert`.
+                "TO_BOOLEAN"
+                | "TRY_TO_BOOLEAN"
+                | "TO_DATE"
+                | "DATE"
+                | "TRY_TO_DATE"
+                | "TO_TIME"
+                | "TIME"
+                | "TRY_TO_TIME"
+                | "TRY_TO_TIMESTAMP"
+                | "TRY_TO_TIMESTAMP_LTZ"
+                | "TRY_TO_TIMESTAMP_NTZ"
+                | "TRY_TO_TIMESTAMP_TZ"
+                | "FORMAT_STRING_TEMPLATE" => {
+                    return convert_call(function, &name);
+                }
                 "TO_BINARY" => StrFunction::ToBinary,
                 "TRY_TO_BINARY" => StrFunction::TryToBinary,
                 // STARTSWITH/ENDSWITH are spelled with underscores upstream.
@@ -363,6 +379,28 @@ fn aggregate_call(
         over: function.over.clone(),
         within_group: Vec::new(),
     }))
+}
+
+/// Conversion functions in [`super::str_convert`].
+fn convert_call(function: &datafusion::sql::sqlparser::ast::Function, name: &str) -> Option<Expr> {
+    use super::str_convert::ConvertFunction;
+    let target = match name {
+        "TO_BOOLEAN" => ConvertFunction::ToBoolean,
+        "TRY_TO_BOOLEAN" => ConvertFunction::TryToBoolean,
+        "TO_DATE" | "DATE" => ConvertFunction::ToDate,
+        "TRY_TO_DATE" => ConvertFunction::TryToDate,
+        "TO_TIME" | "TIME" => ConvertFunction::ToTime,
+        "TRY_TO_TIME" => ConvertFunction::TryToTime,
+        // The three `TRY_TO_TIMESTAMP_*` spellings share one parser.
+        "TRY_TO_TIMESTAMP"
+        | "TRY_TO_TIMESTAMP_LTZ"
+        | "TRY_TO_TIMESTAMP_NTZ"
+        | "TRY_TO_TIMESTAMP_TZ" => ConvertFunction::TryToTimestamp,
+        "FORMAT_STRING_TEMPLATE" => ConvertFunction::FormatTemplate,
+        _ => return None,
+    };
+    let args = plain_args(function)?;
+    Some(function_expr(target.name(), args))
 }
 
 /// Similarity, phonetic and URL/IP parsers live in [`super::str_misc`].

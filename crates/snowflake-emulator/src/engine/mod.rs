@@ -7,6 +7,7 @@ mod json_rewrite;
 mod json_udf;
 pub mod session;
 mod str_codec;
+mod str_convert;
 mod str_lex;
 mod str_misc;
 mod str_regexp;
@@ -1063,6 +1064,7 @@ impl Engine {
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
+                    .or_else(|| str_convert::function_type(name))
                     .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
             }
             _ => None,

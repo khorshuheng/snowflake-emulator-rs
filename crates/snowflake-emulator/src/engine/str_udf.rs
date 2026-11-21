@@ -790,6 +790,34 @@ fn is_numeric(data_type: &DataType) -> bool {
     )
 }
 
+/// Render any scalar as text: the form `FORMAT_STRING_TEMPLATE` and `TO_CHAR`
+/// need, since Snowflake formats whatever type the argument has.
+pub(crate) fn any_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    match array.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let column = text_column(array)?;
+            Ok((0..array.len())
+                .map(|row| column.value(row).map(str::to_string))
+                .collect())
+        }
+        DataType::Boolean => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| type_error(array))?;
+            Ok((0..values.len())
+                .map(|row| {
+                    (!values.is_null(row))
+                        .then(|| if values.value(row) { "true" } else { "false" }.to_string())
+                })
+                .collect())
+        }
+        other if is_numeric(other) => numeric_text_column(array),
+        DataType::Null => Ok(vec![None; array.len()]),
+        other => Err(type_error(array).context(format!("cannot render {other} as text"))),
+    }
+}
+
 /// Render numbers as text, preserving a decimal's scale.
 fn numeric_text_column(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     use datafusion::arrow::datatypes::{

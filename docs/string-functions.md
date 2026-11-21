@@ -898,6 +898,18 @@ not the suite):
 The tests did not move with the code: they drive the public `sf_str_*`
 dispatch, so they cover the split without being duplicated.
 
+### What landed — phase 8 (conversion completeness)
+
+| File | Change |
+|---|---|
+| `engine/str_convert.rs` | New: `TO_BOOLEAN`/`TRY_TO_BOOLEAN` (Snowflake's fixed accept list; non-zero numerics true, `NaN`/`INF` rejected), `TO_DATE`/`DATE`/`TRY_TO_DATE` (format tokens, timestamp strings keep their date, magnitude-based integer epochs), `TO_TIME`/`TIME`/`TRY_TO_TIME`, `TRY_TO_TIMESTAMP` (+`_LTZ`/`_NTZ`/`_TZ` aliases), `FORMAT_STRING_TEMPLATE` (`{}`/`{N}`, `{{`/`}}` escapes). |
+| `engine/json_udf.rs` | `IS_VARCHAR`, `IS_NUMBER`, `IS_INTEGER`, `IS_DECIMAL`, `IS_DOUBLE`, `IS_BOOLEAN` alongside the existing `IS_OBJECT`/`IS_ARRAY`/`IS_NULL_VALUE`. |
+| `engine/str_udf.rs` | `any_text_values`, so `FORMAT_STRING_TEMPLATE` formats numeric and boolean arguments instead of requiring text. |
+| `service/encoding.rs` | **Pre-existing bug found by this phase:** the `TIME` encoder read the Arrow value buffer with `values()`, ignoring the null bitmap, so every NULL `TIME` reached the client as `00:00:00`. Now null-aware in all three time branches. |
+
+With this, every callable name in the researched surface either works or is a
+deliberate, documented exclusion (`SEARCH`, `SEARCH_IP`, `MD5_NUMBER`).
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -963,7 +975,12 @@ dispatch, so they cover the split without being duplicated.
     falls back to Snowflake's own message, pinned by a wire test. Fixing it
     properly means owning the write execution instead of delegating to the Delta
     provider.
-27. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+27. `IS_DATE`/`IS_TIME`/`IS_TIMESTAMP_*` are not implemented: a value stored in a
+    `VARIANT` is JSON text here, so the SQL type it arrived with is not
+    recoverable. The `IS_*` family covers the shapes JSON can represent.
+28. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
+    format specifications (`{:…}`) are rejected rather than ignored.
+29. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 
