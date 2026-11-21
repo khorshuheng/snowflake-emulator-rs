@@ -1,3 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/snowflake-emulator"]
+
+[profile.dev]
+# A test binary embeds the whole library plus DataFusion's debug info: 1.74 GB,
+# of which 181 MB is `.text` (`.debug_str` alone is 716 MB). `cargo test` links
+# eleven such binaries, so a rebuild wrote ~20 GB and spent ~50 s disk-bound on
+# it. Line tables keep `panic!` file:line in backtraces at a fraction of the
+# size; variable values in a backtrace are the only thing given up.
+debug = "line-tables-only"

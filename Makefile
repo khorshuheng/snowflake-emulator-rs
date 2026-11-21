@@ -3,10 +3,12 @@ UV ?= uv
 # One environment per checkout, created by `make setup-python`. uv hardlinks its
 # cache, so a fresh `.venv` costs ~2 MB of disk (a copied one is what breaks: the
 # console scripts keep the old path and the hardlinks become real copies).
-# Workers for the connector suite: `auto` uses one per core. Each worker starts its
-# own emulator, so very high core counts plateau; `make test-python
-# PYTEST_WORKERS=8` pins it.
-PYTEST_WORKERS ?= auto
+# Workers for the connector suite. Each worker starts its own emulator and pays
+# the connector's ~300 ms login, so `auto` (one per core) oversubscribes above a
+# handful of cores: measured 251 tests on 32 cores, `-n auto` 3.9-4.7 s against
+# 3.0-3.2 s at 8-16 workers. Default to half the cores, clamped to 4..16; pin it
+# with `make test-python PYTEST_WORKERS=8`.
+PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (n > 16) n = 16; print n}')
 # `uv run --frozen` uses the locked environment from pyproject.toml/uv.lock;
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
 # The module form avoids a stale console-script shebang in a copied venv.
@@ -17,7 +19,7 @@ help:
 	@echo "check            cargo check all targets"
 	@echo "test             run Rust tests"
 	@echo "setup-python     create the connector test environment with uv"
-	@echo "test-python      run the connector suite (pytest-xdist, PYTEST_WORKERS=auto)"
+	@echo "test-python      run the connector suite (pytest-xdist, PYTEST_WORKERS=half the cores)"
 	@echo "run              run the server"
 	@echo "fmt              format the workspace"
 	@echo "clippy           lint with warnings denied"
