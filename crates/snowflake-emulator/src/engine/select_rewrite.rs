@@ -41,6 +41,9 @@ use datafusion::sql::sqlparser::ast::{
     TableSampleQuantity, TableSampleUnit, With,
 };
 
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
 use crate::engine::time_travel;
@@ -62,11 +65,31 @@ pub struct Relation {
 pub struct Scope {
     ctes: HashMap<String, Vec<String>>,
     registered: Arc<Mutex<Vec<String>>>,
+    /// How many views have been expanded, so a self-referencing view reports an
+    /// error instead of recursing forever.
+    view_depth: Arc<Mutex<usize>>,
 }
 
 impl Scope {
     fn cte(&self, name: &str) -> Option<&Vec<String>> {
         self.ctes.get(&name.to_lowercase())
+    }
+
+    fn enter_view(&self) -> Result<(), EmulatorError> {
+        let mut depth = self.view_depth.lock().expect("view depth lock");
+        *depth += 1;
+        if *depth > 32 {
+            return Err(EmulatorError::Sql(
+                "view definitions are nested too deeply (or a view references itself)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_view(&self) {
+        if let Ok(mut depth) = self.view_depth.lock() {
+            *depth = depth.saturating_sub(1);
+        }
     }
 
     fn register(&self, name: String) {
@@ -473,12 +496,20 @@ fn rewrite_factor<'a>(
     Box::pin(async move {
         match factor {
             _ if table_sample(factor).is_some() => rewrite_sample(session, factor, scope).await,
-            TableFactor::Table { .. } if has_version(factor) => {
-                rewrite_time_travel(session, factor, scope).await
-            }
-            TableFactor::Table { name, .. } => {
-                *name = resolve_identifier_function(name)?;
-                Ok(())
+            TableFactor::Table { .. } => {
+                if expand_view(session, factor, scope).await? {
+                    return Ok(());
+                }
+                match factor {
+                    TableFactor::Table { version, .. } if version.is_some() => {
+                        rewrite_time_travel(session, factor, scope).await
+                    }
+                    TableFactor::Table { name, .. } => {
+                        *name = resolve_identifier_function(name)?;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
             }
             TableFactor::TableFunction { .. } => {
                 rewrite_table_function(session, factor, scope).await
@@ -1098,18 +1129,75 @@ async fn rewrite_match_recognize(
 }
 
 // ---------------------------------------------------------------------------
-// Time Travel: AT / BEFORE / CHANGES
+// Views
 // ---------------------------------------------------------------------------
 
-fn has_version(factor: &TableFactor) -> bool {
-    matches!(
-        factor,
-        TableFactor::Table {
-            version: Some(_),
-            ..
-        }
-    )
+/// Replace a reference to a view with the view's own query.
+///
+/// Views are stored as text and expanded here, so a view sees its base tables as
+/// they are at query time. Returns `true` when the factor was a view.
+async fn expand_view(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<bool, EmulatorError> {
+    let TableFactor::Table { name, alias, .. } = factor else {
+        return Ok(false);
+    };
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return Ok(false),
+    };
+    let Some(definition) = session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await
+    else {
+        return Ok(false);
+    };
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).map_err(|error| {
+        EmulatorError::Sql(format!(
+            "stored definition of view '{}' no longer parses: {error}",
+            definition.name
+        ))
+    })?;
+    let Some(Statement::Query(mut query)) = statements.into_iter().next() else {
+        return Err(EmulatorError::Sql(format!(
+            "stored definition of view '{}' is not a query",
+            definition.name
+        )));
+    };
+    scope.enter_view()?;
+    let outcome = rewrite_query(session, &mut query, scope).await;
+    scope.leave_view();
+    outcome?;
+    let alias = alias.clone().or_else(|| {
+        Some(TableAlias {
+            explicit: false,
+            name: Ident::new(object_name_last(name)),
+            columns: Vec::new(),
+            at: None,
+        })
+    });
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: query,
+        alias,
+        sample: None,
+    };
+    Ok(true)
 }
+
+// ---------------------------------------------------------------------------
+// Time Travel: AT / BEFORE / CHANGES
+// ---------------------------------------------------------------------------
 
 /// Replace a `FROM t AT(...)` / `BEFORE(...)` / `CHANGES(...)` reference with a
 /// temporary view of the Delta version(s) the clause selects.
@@ -2546,7 +2634,7 @@ pub async fn relation_columns(
         } => {
             // `FROM (VALUES ...) AS v(a, b)` is a derived table over a `VALUES`
             // body; its column names only exist in the alias.
-            let columns = match query_output_columns(session, subquery, scope).await {
+            let columns = match Box::pin(query_output_columns(session, subquery, scope)).await {
                 Some(columns) => columns,
                 None => alias
                     .as_ref()
@@ -2652,6 +2740,9 @@ pub async fn visible_relation_columns(
 
 /// Resolve a table name against the session and return its visible columns.
 async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+    if let Some(columns) = view_columns(session, name).await {
+        return Some(columns);
+    }
     let parts = object_name_parts(name);
     let (database, schema, table) = match parts.as_slice() {
         [table] => (
@@ -2692,6 +2783,33 @@ async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<Strin
     )
 }
 
+/// Columns a view exposes, from its stored definition.
+async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return None,
+    };
+    let definition = session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await?;
+    if !definition.columns.is_empty() {
+        return Some(definition.columns);
+    }
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).ok()?;
+    let Some(Statement::Query(query)) = statements.into_iter().next() else {
+        return None;
+    };
+    Box::pin(query_output_columns(session, &query, &Scope::default())).await
+}
+
 /// Output columns of a query, as a `SELECT *` over it would see them.
 pub async fn query_output_columns(
     session: &Session,
@@ -2719,7 +2837,7 @@ async fn select_output_columns(
     for (index, item) in select.projection.iter().enumerate() {
         match item {
             SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
-                let relations = from_columns(session, &select.from, scope).await?;
+                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
                 for relation in relations {
                     columns.extend(relation.columns);
                 }
@@ -2729,7 +2847,7 @@ async fn select_output_columns(
                     SelectItemQualifiedWildcardKind::ObjectName(name) => object_name_last(name),
                     SelectItemQualifiedWildcardKind::Expr(_) => return None,
                 };
-                let relations = from_columns(session, &select.from, scope).await?;
+                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
                 let relation = relations
                     .into_iter()
                     .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))?;

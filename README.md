@@ -514,6 +514,20 @@ nothing is materialized. This matches Snowflake's documented
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
 
+## Views
+
+`CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`, `DROP VIEW`
+and `SELECT` from a view are supported. A definition is stored as
+`<storage>/<database>/<schema>/<view>/.sfemu_view.json` and expanded when the view
+is referenced, so views are late-bound: replacing or altering a base table is
+reflected by the next query, views can be nested, and a definition that no longer
+resolves fails at query time. `CREATE VIEW` validates the body (unknown objects
+and a column count that does not match are rejected) without running it, and a
+table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
+`VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
+
+Materialized views and `ALTER VIEW` are not implemented.
+
 ## Resampling
 
 `RESAMPLE` fills the gaps in a time series (`sql-reference/constructs/resample`).

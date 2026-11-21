@@ -213,9 +213,11 @@ impl Engine {
             // `@stage` references become temporary tables that must disappear
             // again once the statement is done.
             let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
-            let outcome = self
-                .execute_statement(session, statement, &request, &transient_schemas)
-                .await;
+            // Boxed: the statement planner's future is large in debug builds and
+            // the chain already holds the parsed statement set.
+            let outcome =
+                Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
+                    .await;
             stage_tables.cleanup(session);
             last = Some(outcome?);
         }
@@ -228,7 +230,9 @@ impl Engine {
         }
         let mut last = last.expect("at least one statement was parsed");
         last.timezone = Some(session.timezone.clone());
-        session.remember(&last);
+        if !request.describe_only {
+            session.remember(&last);
+        }
         if !request.describe_only {
             self.vacuum_expired(session, &statements).await;
         }
@@ -329,6 +333,7 @@ impl Engine {
             }
             Statement::CreateTable(create) => self.create_table(session, create, request).await,
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
+            Statement::CreateView(create) => self.create_view(session, create, request).await,
             Statement::List(staging) => {
                 self.list_stage(session, &staging.stage, staging.pattern.as_ref())
                     .await
@@ -345,6 +350,11 @@ impl Engine {
                 ..
             } => {
                 if matches!(
+                    object_type,
+                    datafusion::sql::sqlparser::ast::ObjectType::View
+                ) {
+                    self.drop_view(session, names, *if_exists).await
+                } else if matches!(
                     object_type,
                     datafusion::sql::sqlparser::ast::ObjectType::Stage
                 ) {
@@ -412,7 +422,7 @@ impl Engine {
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(_) | Statement::Query(_) => {
-                self.execute_query(session, statement, kind, request).await
+                Box::pin(self.execute_query(session, statement, kind, request)).await
             }
             Statement::Merge { .. } => Err(EmulatorError::Unsupported(
                 "MERGE is not implemented by this emulator".to_string(),
@@ -427,6 +437,124 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// `CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`
+    /// (<https://docs.snowflake.com/en/sql-reference/sql/create-view>).
+    ///
+    /// The view's SQL is stored as text and expanded when it is referenced, so a
+    /// view sees its base tables as they are at query time. The body is planned
+    /// once here to reject a view that cannot be resolved, as Snowflake does.
+    async fn create_view(
+        &self,
+        session: &mut Session,
+        create: &datafusion::sql::sqlparser::ast::CreateView,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let _ = request;
+        if create.materialized {
+            return Err(EmulatorError::Unsupported(
+                "materialized views are not implemented".to_string(),
+            ));
+        }
+        let (database, schema, name) = resolve_table_name(&create.name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let existing_view = self
+            .catalog
+            .view_definition(&database, &schema, &name)
+            .await
+            .is_some();
+        if existing_view && !(create.or_replace || create.or_alter) && !create.if_not_exists {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a VIEW"
+            )));
+        }
+        if self
+            .catalog
+            .lookup_table_provider(&database, &schema, &name)
+            .await
+            .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a TABLE"
+            )));
+        }
+        if create.if_not_exists && existing_view {
+            return Ok(QueryResult::empty(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateView,
+            ));
+        }
+        // Validate the body and learn its column names without running it: the
+        // rewrite resolves every row source of the view, so an unknown table or
+        // column is reported here, and the view stays late-bound.
+        let sql = create.query.to_string();
+        let mut statement = Statement::Query(create.query.clone());
+        let registered =
+            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+        let planned_columns = match &statement {
+            Statement::Query(query) => {
+                match select_rewrite::query_output_columns(session, query, &Default::default())
+                    .await
+                {
+                    Some(columns) => columns,
+                    None => return Err(unresolved_view_query(&sql)),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let mut columns = create
+            .columns
+            .iter()
+            .map(|column| column.name.value.clone())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            columns = planned_columns;
+        } else if columns.len() != planned_columns.len() {
+            return Err(EmulatorError::Sql(format!(
+                "CREATE VIEW lists {} columns but the query returns {}",
+                columns.len(),
+                planned_columns.len()
+            )));
+        }
+        let definition = crate::catalog::ViewDefinition {
+            name: snowflake_name(&name),
+            sql,
+            columns,
+            comment: create.comment.clone(),
+            secure: create.secure,
+            created_on: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        self.catalog
+            .define_view(&database, &schema, definition)
+            .await?;
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::CreateView,
+            "View successfully created.",
+        ))
+    }
+
+    async fn drop_view(
+        &self,
+        session: &Session,
+        names: &[ObjectName],
+        if_exists: bool,
+    ) -> Result<QueryResult, EmulatorError> {
+        for name in names {
+            let (database, schema, view) = resolve_table_name(name, session)?;
+            if !self.catalog.drop_view(&database, &schema, &view).await && !if_exists {
+                return Err(EmulatorError::ObjectNotFound(format!(
+                    "{database}.{schema}.{view}"
+                )));
+            }
+        }
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::DropView,
+            "Statement executed successfully.",
+        ))
     }
 
     async fn execute_alter_session(
@@ -691,6 +819,23 @@ impl Engine {
         let temporary = properties.kind == TableKind::Temporary;
         if !temporary {
             self.require_namespace(&database, &schema).await?;
+            // A table and a view cannot share a name in Snowflake.
+            if self
+                .catalog
+                .view_definition(&database, &schema, &table)
+                .await
+                .is_some()
+            {
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW{}",
+                    table,
+                    if create.or_replace {
+                        "; drop the view first"
+                    } else {
+                        ""
+                    }
+                )));
+            }
         }
         // `IF NOT EXISTS` for a temporary table only looks at the temporary
         // namespace: a permanent table of the same name is shadowed, not
@@ -1448,6 +1593,13 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
+        // The same normalisation as a real execution, so `DESCRIBE` sees views,
+        // Time Travel and the other query rewrites.
+        // Boxed: the rewrite future is large, and DESCRIBE runs inside the
+        // engine's own call chain.
+        let registered =
+            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_flatten_statement(session, &mut statement)
             .await;
@@ -2141,6 +2293,17 @@ impl Engine {
                 tables.push(name);
             }
         }
+        // Snowflake lists views in SHOW TABLES too, with kind VIEW.
+        for view in self
+            .catalog
+            .view_definitions(&session.database, &session.schema)
+            .await
+        {
+            let name = crate::model::types::snowflake_name(&view.name).to_lowercase();
+            if !tables.contains(&name) {
+                tables.push(name);
+            }
+        }
         let mut rows = Vec::with_capacity(tables.len());
         for name in tables {
             // A temporary table shadows a permanent one of the same name, so it
@@ -2442,6 +2605,26 @@ struct SqlOutput {
     columns: Vec<ResultColumn>,
     batches: Vec<RecordBatch>,
     tz_offsets: HashMap<usize, ArrayRef>,
+}
+
+/// Name the object a `CREATE VIEW` body could not resolve, so the error matches
+/// Snowflake's "object does not exist or not authorized".
+fn unresolved_view_query(sql: &str) -> EmulatorError {
+    let mut names = Vec::new();
+    if let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, sql)
+        && let Some(statement) = statements.first()
+    {
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            names.push(name.to_string());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    match names.last() {
+        Some(name) => EmulatorError::ObjectNotFound(name.clone()),
+        None => EmulatorError::Sql(
+            "the view's query cannot be resolved: it references an unknown object".to_string(),
+        ),
+    }
 }
 
 /// Reject a result whose data does not match the plan's schema.

@@ -102,6 +102,11 @@ impl Session {
         self.recent.back()
     }
 
+    /// The catalog this session resolves objects against.
+    pub fn catalog(&self) -> &Arc<CatalogStore> {
+        &self.catalog
+    }
+
     /// Session-scoped temporary tables.
     pub fn temp(&self) -> &Arc<TempStore> {
         &self.temp

@@ -378,6 +378,34 @@ impl InformationSchemaTable {
             if !self.database_matches(&database.name) {
                 continue;
             }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for view in &schema.views {
+                    rows.push(
+                        json!([
+                            database.name.to_uppercase(),
+                            schema.name.to_uppercase(),
+                            view.name.to_uppercase(),
+                            Value::Null,
+                            view.sql,
+                            Value::Null,
+                            "NO",
+                            "NO",
+                            if view.secure { "YES" } else { "NO" },
+                            view.created_on,
+                            view.created_on,
+                            view.created_on,
+                            Value::Null,
+                            view.comment,
+                        ])
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    );
+                }
+            }
             for view in InfoSchemaView::ALL {
                 rows.push(
                     json!([

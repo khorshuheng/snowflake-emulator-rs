@@ -18,7 +18,15 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::with_dir(tempfile::tempdir().unwrap()).await
+    }
+
+    /// Re-open the catalog from the same storage root, as a restart would.
+    async fn restart(self) -> Self {
+        Self::with_dir(self._dir).await
+    }
+
+    async fn with_dir(dir: TempDir) -> Self {
         let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
         catalog.ensure_database("emulator_db").await.unwrap();
         catalog
@@ -1119,4 +1127,139 @@ async fn resample_rejects_invalid_clauses() {
             "{sql}: unexpected error {error}"
         );
     }
+}
+
+#[tokio::test]
+async fn views_query_and_nest() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE base (id INTEGER, name VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO base VALUES (1, 'a'), (2, 'b')")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW v AS SELECT id, name FROM base WHERE id > 0")
+        .await;
+
+    let result = harness.exec("SELECT * FROM v ORDER BY id").await;
+    assert_eq!(rows(&result), vec![vec!["1", "a"], vec!["2", "b"]]);
+
+    // Views nest, and column resolution sees through them.
+    harness
+        .exec("CREATE OR REPLACE VIEW v2 AS SELECT * FROM v WHERE id > 1")
+        .await;
+    let result = harness.exec("SELECT * FROM v2").await;
+    assert_eq!(rows(&result), vec![vec!["2", "b"]]);
+
+    let result = harness
+        .exec("SELECT * RENAME name AS label FROM v ORDER BY id")
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "LABEL"]);
+}
+
+#[tokio::test]
+async fn views_are_late_bound() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE bound (id INTEGER, name VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO bound VALUES (1, 'a')").await;
+    harness
+        .exec("CREATE OR REPLACE VIEW bound_view AS SELECT id, name FROM bound")
+        .await;
+
+    // Replacing the base table is reflected by the next query.
+    harness
+        .exec("CREATE OR REPLACE TABLE bound (id INTEGER, name VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO bound VALUES (7, 'z')").await;
+    let result = harness.exec("SELECT * FROM bound_view").await;
+    assert_eq!(rows(&result), vec![vec!["7", "z"]]);
+}
+
+#[tokio::test]
+async fn view_metadata_and_drop() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE meta (id INTEGER)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW meta_view AS SELECT id FROM meta")
+        .await;
+
+    let tables = harness.exec("SHOW TABLES").await;
+    let view_row = rows(&tables)
+        .into_iter()
+        .find(|row| row[0] == "META_VIEW")
+        .expect("the view is listed by SHOW TABLES");
+    assert_eq!(view_row[3], "VIEW");
+
+    let definitions = harness
+        .exec(
+            "SELECT table_name, view_definition FROM information_schema.views \
+             ORDER BY table_name",
+        )
+        .await;
+    let definitions = rows(&definitions);
+    assert!(
+        definitions
+            .iter()
+            .any(|row| row[0] == "META_VIEW" && row[1].contains("FROM meta")),
+        "{definitions:?}"
+    );
+
+    harness.exec("DROP VIEW meta_view").await;
+    let error = harness
+        .try_exec("SELECT * FROM meta_view")
+        .await
+        .expect_err("the view is gone");
+    assert!(error.to_string().contains("not found"), "{error}");
+}
+
+#[tokio::test]
+async fn view_definitions_are_validated() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE vt (id INTEGER)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW vv AS SELECT id FROM vt")
+        .await;
+
+    for (sql, expected) in [
+        ("CREATE VIEW vv AS SELECT 1", "already exists"),
+        ("CREATE MATERIALIZED VIEW mv AS SELECT 1", "materialized"),
+        ("CREATE VIEW missing_ref AS SELECT * FROM nope", "nope"),
+        (
+            "CREATE VIEW mismatch (a, b) AS SELECT id FROM vt",
+            "columns",
+        ),
+        ("DROP VIEW absent", "does not exist"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the definition must be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}: unexpected error {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn views_survive_a_restart() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE restart_base (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO restart_base VALUES (1)").await;
+    harness
+        .exec("CREATE OR REPLACE VIEW restart_view AS SELECT id FROM restart_base")
+        .await;
+
+    let mut restarted = harness.restart().await;
+    let result = restarted.exec("SELECT * FROM restart_view").await;
+    assert_eq!(rows(&result), vec![vec!["1"]]);
 }
