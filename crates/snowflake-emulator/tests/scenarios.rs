@@ -589,3 +589,40 @@ async fn autoincrement_generates_values() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn table_statistics_follow_writes() {
+    // `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES` report row counts from a
+    // sidecar that the write path refreshes; it used to parse every table's Delta
+    // transaction log on each metadata query (100 ms with a few dozen tables).
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE stats_t (a INTEGER)")
+        .await;
+
+    async fn show_rows(harness: &mut Harness) -> String {
+        let result = harness.exec("SHOW TABLES").await;
+        rows(&result)
+            .into_iter()
+            .find(|row| row[0] == "STATS_T")
+            .map(|row| row[6].clone())
+            .unwrap_or_default()
+    }
+    assert_eq!(show_rows(&mut harness).await, "0");
+
+    harness.exec("INSERT INTO stats_t VALUES (1), (2)").await;
+    assert_eq!(show_rows(&mut harness).await, "2");
+
+    harness.exec("DELETE FROM stats_t WHERE a = 1").await;
+    assert_eq!(show_rows(&mut harness).await, "1");
+
+    // The sidecar must not outlive a truncated or dropped table.
+    harness.exec("TRUNCATE TABLE stats_t").await;
+    assert_eq!(show_rows(&mut harness).await, "0");
+    harness.exec("DROP TABLE stats_t").await;
+    let result = harness.exec("SHOW TABLES").await;
+    assert!(
+        !rows(&result).iter().any(|row| row[0] == "STATS_T"),
+        "a dropped table keeps no statistics"
+    );
+}

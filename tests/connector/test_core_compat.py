@@ -946,3 +946,34 @@ def test_int_supports_full_number_38_0_range(connection):
     )
     cursor.execute("SELECT i, n FROM int_range")
     assert cursor.fetchone() == (10_000_000_000_000_000_000, 10_000_000_000_000_000_000)
+
+
+def test_empty_results_still_describe_their_columns(connection):
+    """A result with no rows still has to carry its schema.
+
+    The driver builds the result schema from the arrow stream, so an empty body
+    for a 0-row result used to fail with "must either specify a row count or at
+    least one column" — an empty `SHOW TABLES` broke every client.
+    """
+    cursor = connection.cursor()
+
+    cursor.execute("SELECT 1 AS x WHERE 1 = 0")
+    assert [column.name for column in cursor.description] == ["X"]
+    assert cursor.fetchall() == []
+
+    cursor.execute("CREATE SCHEMA IF NOT EXISTS empty_schema")
+    cursor.execute("USE SCHEMA empty_schema")
+    assert cursor.fetchall() == [("Statement executed successfully.",)]
+
+    cursor.execute("SHOW TABLES")
+    assert cursor.fetchall() == []
+    assert [column.name for column in cursor.description][:3] == [
+        "NAME",
+        "DATABASE_NAME",
+        "SCHEMA_NAME",
+    ]
+
+    # `USE` reports a status row, and the remaining statements with no columns
+    # advertise no arrow payload rather than an empty one.
+    cursor.execute("USE SCHEMA emulator_db.public")
+    assert cursor.fetchall() == [("Statement executed successfully.",)]

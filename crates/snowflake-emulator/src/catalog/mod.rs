@@ -44,6 +44,50 @@ pub struct DeltaStats {
     pub last_altered_micros: Option<i64>,
 }
 
+/// Statistics as stored next to a table (`.sfemu_stats.json`).
+const STATS_SIDECAR: &str = ".sfemu_stats.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StatsSidecar {
+    row_count: Option<i64>,
+    bytes: Option<i64>,
+    created_micros: Option<i64>,
+    last_altered_micros: Option<i64>,
+}
+
+impl StatsSidecar {
+    fn read(path: &Path) -> Option<Self> {
+        let contents = std::fs::read_to_string(path.join(STATS_SIDECAR)).ok()?;
+        serde_json::from_str(&contents).ok()
+    }
+
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path.join(STATS_SIDECAR), serde_json::to_vec_pretty(self)?)
+    }
+}
+
+impl From<&DeltaStats> for StatsSidecar {
+    fn from(stats: &DeltaStats) -> Self {
+        Self {
+            row_count: stats.row_count,
+            bytes: stats.bytes,
+            created_micros: stats.created_micros,
+            last_altered_micros: stats.last_altered_micros,
+        }
+    }
+}
+
+impl From<StatsSidecar> for DeltaStats {
+    fn from(sidecar: StatsSidecar) -> Self {
+        Self {
+            row_count: sidecar.row_count,
+            bytes: sidecar.bytes,
+            created_micros: sidecar.created_micros,
+            last_altered_micros: sidecar.last_altered_micros,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogSnapshot {
     pub databases: Vec<DatabaseSnapshot>,
@@ -633,6 +677,14 @@ impl CatalogStore {
             // Open the table once: the declared types live in its metadata and
             // the storage schema comes from the same handle.
             let delta = load_table(&path).await.ok();
+            // Statistics are wanted by `SHOW TABLES` and `INFORMATION_SCHEMA`, and
+            // the handle is already open here, so record them now: the read path
+            // then never has to parse a log.
+            if let Some(table) = &delta
+                && let Some(stats) = stats_from_table(table)
+            {
+                StatsSidecar::from(&stats).write(&path).ok();
+            }
             let storage_schema = match &delta {
                 Some(table) => table
                     .table_provider()
@@ -1006,7 +1058,43 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Option<DeltaStats> {
-        delta_stats(&self.table_path(database, schema, table)).await
+        self.stats_by_path(&self.table_path(database, schema, table))
+            .await
+    }
+
+    /// Row count and size of a table.
+    ///
+    /// Reading these by parsing the Delta transaction log for every table made
+    /// `SHOW TABLES` cost 100 ms with a few dozen tables and scale with the number
+    /// of commits per table. The counts are therefore kept in a sidecar next to
+    /// the table (`.sfemu_stats.json`) and refreshed whenever the table is
+    /// written or opened; the log is read only for a table that has no sidecar
+    /// yet, and the result is written back.
+    pub async fn stats_by_path(&self, path: &Path) -> Option<DeltaStats> {
+        if let Some(stats) = StatsSidecar::read(path) {
+            return Some(stats.into());
+        }
+        let stats = delta_stats(path).await?;
+        StatsSidecar::from(&stats).write(path).ok();
+        Some(stats)
+    }
+
+    /// Recompute a table's statistics from its transaction log and store them.
+    ///
+    /// Called after a statement wrote to the table and while the catalog is
+    /// loading (where the handle is already open), so the read path never parses
+    /// a log.
+    pub async fn refresh_stats(&self, path: &Path) {
+        if let Some(table) = load_table(path).await.ok()
+            && let Some(stats) = stats_from_table(&table)
+        {
+            StatsSidecar::from(&stats).write(path).ok();
+        }
+    }
+
+    /// Forget a table's cached statistics (after it is dropped).
+    pub async fn forget_stats(&self, path: &Path) {
+        let _ = std::fs::remove_file(path.join(STATS_SIDECAR));
     }
 
     /// Declared columns of an existing table, used by `CREATE TABLE ... LIKE`
@@ -1200,6 +1288,8 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Result<bool, EmulatorError> {
+        self.forget_stats(&self.table_path(database, schema, table))
+            .await;
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -1333,6 +1423,12 @@ pub async fn load_table_for_alter(path: &Path) -> Result<DeltaTable, EmulatorErr
 
 pub async fn delta_stats(path: &Path) -> Option<DeltaStats> {
     let table = load_table(path).await.ok()?;
+    stats_from_table(&table)
+}
+
+/// Statistics from an already-open handle, so callers that hold one do not pay
+/// for a second transaction-log parse.
+pub fn stats_from_table(table: &DeltaTable) -> Option<DeltaStats> {
     let state = table.snapshot().ok()?;
     let last_altered_micros = state
         .version_timestamp(state.version())

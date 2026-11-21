@@ -247,6 +247,14 @@ impl InformationSchemaTable {
         }
     }
 
+    /// Delta statistics, through the catalog's cache when it is available.
+    async fn stats(&self, path: &std::path::Path) -> Option<DeltaStats> {
+        match self.catalog.upgrade() {
+            Some(catalog) => catalog.stats_by_path(path).await,
+            None => delta_stats(path).await,
+        }
+    }
+
     fn database_matches(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case(&self.database)
     }
@@ -268,7 +276,7 @@ impl InformationSchemaTable {
                 // the session that owns it, so the shadowed row is not repeated.
                 let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
                 for table in &temp_tables {
-                    let stats = delta_stats(&table.path).await;
+                    let stats = self.stats(&table.path).await;
                     rows.push(table_row(
                         database,
                         schema,
@@ -281,7 +289,7 @@ impl InformationSchemaTable {
                     if temp_tables.iter().any(|temp| temp.name == table.name) {
                         continue;
                     }
-                    let stats = delta_stats(&table.path).await;
+                    let stats = self.stats(&table.path).await;
                     rows.push(table_row(
                         database,
                         schema,

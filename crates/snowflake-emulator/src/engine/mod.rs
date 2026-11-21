@@ -283,19 +283,20 @@ impl Engine {
             session.remember(&last);
         }
         if !request.describe_only {
-            self.vacuum_expired(session, &statements).await;
+            self.after_write(session, &statements).await;
         }
         last.date_time = Some(session.date_time.clone());
         Ok(last)
     }
 
-    /// Expire Time Travel history for the tables a statement wrote to.
+    /// Refresh the bookkeeping of the tables a statement wrote to: their
+    /// statistics sidecar, and their Time Travel history.
     ///
     /// Snowflake purges data older than `DATA_RETENTION_TIME_IN_DAYS` in the
     /// background; the emulator does it after a write so the retention window is
     /// observable. Failures are logged rather than turned into statement errors:
     /// the write itself already committed.
-    async fn vacuum_expired(&self, session: &Session, statements: &[Statement]) {
+    async fn after_write(&self, session: &Session, statements: &[Statement]) {
         let mut relations = Vec::new();
         for statement in statements {
             let writes = match statement {
@@ -341,6 +342,9 @@ impl Engine {
             else {
                 continue;
             };
+            // Keep the table's statistics sidecar current so `SHOW TABLES` and
+            // `INFORMATION_SCHEMA` never have to parse its transaction log.
+            self.catalog.refresh_stats(snowflake.path()).await;
             if let Err(error) = snowflake.vacuum().await {
                 tracing::debug!("vacuum of {table} skipped: {error}");
             }
@@ -813,9 +817,13 @@ impl Engine {
             }
             _ => {}
         }
-        Ok(QueryResult::empty(
+        // Snowflake reports "Statement executed successfully." rather than an
+        // empty result, and a result set with neither columns nor rows cannot be
+        // decoded by the driver's arrow reader.
+        Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::Use,
+            "Statement executed successfully.",
         ))
     }
 
@@ -2683,7 +2691,7 @@ impl Engine {
                 });
             let (properties, stats) = match temporary {
                 Some((properties, path)) => {
-                    (Some(properties), crate::catalog::delta_stats(&path).await)
+                    (Some(properties), self.catalog.stats_by_path(&path).await)
                 }
                 None => (
                     self.catalog

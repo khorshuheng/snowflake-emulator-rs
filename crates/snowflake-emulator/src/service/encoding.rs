@@ -22,18 +22,25 @@ use crate::model::result::QueryResult;
 use crate::model::types::ResultColumn;
 
 pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
-    if result.batches.is_empty() {
+    // Statements with no columns at all (`USE`, `CREATE`, `SET`, …) carry no
+    // reader payload; anything with columns does, even when it matched no rows.
+    // A 0-row `SHOW TABLES` used to return an empty body, and the connector's
+    // arrow reader then failed with "must either specify a row count or at least
+    // one column".
+    if result.columns.is_empty() {
         return Ok(String::new());
     }
-    let source_schema = result.batches[0].schema();
-    let batch = if result.batches.len() == 1 {
+    let source_schema = match result.batches.first() {
+        Some(batch) => batch.schema(),
+        None => declared_schema(&result.columns),
+    };
+    let batch = if result.batches.is_empty() {
+        empty_batch(&result.columns, &source_schema)?
+    } else if result.batches.len() == 1 {
         result.batches[0].clone()
     } else {
         concat_batches(&source_schema, &result.batches)?
     };
-    if batch.num_rows() == 0 {
-        return Ok(String::new());
-    }
 
     let mut fields = Vec::with_capacity(result.columns.len());
     let mut arrays = Vec::with_capacity(result.columns.len());
@@ -42,20 +49,8 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         let shape = arrow_shape(column, source, result.tz_offsets.get(&index))?;
         check_declared_shape(column, &shape)?;
         fields.push(
-            Field::new(&column.name, shape.data_type().clone(), true).with_metadata(HashMap::from(
-                [
-                    ("logicalType".to_string(), column.wire_type.to_uppercase()),
-                    (
-                        "precision".to_string(),
-                        column.precision.unwrap_or(38).to_string(),
-                    ),
-                    ("scale".to_string(), column.scale.to_string()),
-                    (
-                        "charLength".to_string(),
-                        column.length.unwrap_or(0).to_string(),
-                    ),
-                ],
-            )),
+            Field::new(&column.name, shape.data_type().clone(), true)
+                .with_metadata(field_metadata(column)),
         );
         arrays.push(shape);
     }
@@ -69,6 +64,51 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         writer.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
+}
+
+/// Schema of a result that produced no batches, from the declared columns.
+fn declared_schema(columns: &[ResultColumn]) -> Arc<Schema> {
+    Arc::new(Schema::new(
+        columns
+            .iter()
+            .map(|column| {
+                Field::new(&column.name, column.arrow_type.clone(), true)
+                    .with_metadata(field_metadata(column))
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// A zero-row batch with the result's columns, so the arrow stream carries the
+/// schema even when nothing matched.
+fn empty_batch(
+    columns: &[ResultColumn],
+    schema: &Arc<Schema>,
+) -> Result<datafusion::arrow::array::RecordBatch, EmulatorError> {
+    let arrays = columns
+        .iter()
+        .map(|column| datafusion::arrow::array::new_empty_array(&column.arrow_type))
+        .collect::<Vec<_>>();
+    Ok(datafusion::arrow::array::RecordBatch::try_new(
+        Arc::clone(schema),
+        arrays,
+    )?)
+}
+
+/// Wire-type metadata every field carries; the connector reads it back.
+fn field_metadata(column: &ResultColumn) -> HashMap<String, String> {
+    HashMap::from([
+        ("logicalType".to_string(), column.wire_type.to_uppercase()),
+        (
+            "precision".to_string(),
+            column.precision.unwrap_or(38).to_string(),
+        ),
+        ("scale".to_string(), column.scale.to_string()),
+        (
+            "charLength".to_string(),
+            column.length.unwrap_or(0).to_string(),
+        ),
+    ])
 }
 
 /// Reject a result column whose declared wire type disagrees with the array it
@@ -787,4 +827,76 @@ fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
         return (!values.is_null(row)).then(|| values.value(row) as i32);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{Field, Schema};
+
+    /// A zero-row result must still ship its schema: the connector's arrow reader
+    /// builds the result schema from this stream, and an empty body fails with
+    /// "must either specify a row count or at least one column" (an empty
+    /// `SHOW TABLES` used to break every client).
+    #[test]
+    fn empty_result_still_carries_its_schema() {
+        let names = ["name", "database_name", "schema_name"];
+        let fields = names
+            .iter()
+            .map(|name| Field::new(*name, DataType::Utf8, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let arrays = names
+            .iter()
+            .map(|_| Arc::new(StringArray::from(Vec::<String>::new())) as ArrayRef)
+            .collect::<Vec<_>>();
+        let batch = datafusion::arrow::array::RecordBatch::try_new(Arc::clone(&schema), arrays)
+            .expect("empty batch");
+        let columns = names
+            .iter()
+            .map(|name| ResultColumn::from_arrow(name, &DataType::Utf8, true))
+            .collect();
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Show,
+            columns,
+            vec![batch],
+        );
+
+        let encoded = encode_arrow(&result).expect("a zero-row result encodes");
+        assert!(!encoded.is_empty(), "the stream must carry the schema");
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(bytes),
+            None,
+        )
+        .expect("valid ipc stream");
+        assert_eq!(reader.schema().fields().len(), names.len());
+        assert_eq!(
+            reader
+                .schema()
+                .field(0)
+                .metadata()
+                .get("logicalType")
+                .map(String::as_str),
+            Some("TEXT")
+        );
+    }
+
+    #[test]
+    fn result_without_batches_still_carries_its_schema() {
+        let columns = vec![ResultColumn::from_arrow("x", &DataType::Utf8, true)];
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Select,
+            columns,
+            Vec::new(),
+        );
+        let encoded = encode_arrow(&result).expect("encodes");
+        assert!(!encoded.is_empty());
+    }
 }

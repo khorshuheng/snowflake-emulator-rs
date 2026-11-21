@@ -200,6 +200,18 @@ The same metadata is mirrored into the Delta table property `sfemu.column_types`
 and read back from there when no sidecar is present, so tables written by older
 builds keep their declared types.
 
+## Table statistics
+
+`SHOW TABLES` and `INFORMATION_SCHEMA.TABLES` report a table's row count, size and
+creation/changed timestamps. Those numbers are kept in a sidecar next to the table
+(`.sfemu_stats.json`), refreshed whenever a statement writes to the table and while
+the catalog loads at startup.
+
+They used to be derived by parsing the table's Delta transaction log on every
+metadata query, which cost ~5 ms per table and grew with the number of commits: 20
+tables made `SHOW TABLES` take 104 ms and `INFORMATION_SCHEMA.TABLES` 133 ms. With
+the sidecar the same queries cost 13 ms and 6 ms, and 50 tables stay at ~30 ms.
+
 ## Table kinds
 
 The three Snowflake table kinds are distinguished:
