@@ -62,15 +62,9 @@ impl NumFunction {
     /// Recognize an expression the rewriter already produced, so a parent
     /// operator can treat it as numeric without guessing.
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        [
-            Self::Add,
-            Self::Sub,
-            Self::Mul,
-            Self::Div,
-            Self::Mod,
-        ]
-        .into_iter()
-        .find(|function| function.name().eq_ignore_ascii_case(name))
+        [Self::Add, Self::Sub, Self::Mul, Self::Div, Self::Mod]
+            .into_iter()
+            .find(|function| function.name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -174,11 +168,7 @@ impl ScalarUDFImpl for NumUdf {
             )));
         }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let output_type = result_type(
-            self.function,
-            arrays[0].data_type(),
-            arrays[1].data_type(),
-        )?;
+        let output_type = result_type(self.function, arrays[0].data_type(), arrays[1].data_type())?;
         let length = args.number_rows;
         match output_type {
             DataType::Float64 => {
@@ -549,14 +539,28 @@ mod tests {
         );
         // 3.500000 * 2 -> 7.000000 at scale 6
         assert_eq!(
-            decimal_op(NumFunction::Mul, i256::from_i128(3_500_000), 6, i256::from_i128(2), 0, 6)
-                .expect("mul"),
+            decimal_op(
+                NumFunction::Mul,
+                i256::from_i128(3_500_000),
+                6,
+                i256::from_i128(2),
+                0,
+                6
+            )
+            .expect("mul"),
             i256::from_i128(7_000_000)
         );
         // Capped scale rounds half away from zero: 0.15 * 0.15 at scale 2.
         assert_eq!(
-            decimal_op(NumFunction::Mul, i256::from_i128(15), 2, i256::from_i128(15), 2, 2)
-                .expect("mul"),
+            decimal_op(
+                NumFunction::Mul,
+                i256::from_i128(15),
+                2,
+                i256::from_i128(15),
+                2,
+                2
+            )
+            .expect("mul"),
             i256::from_i128(2)
         );
     }
@@ -678,7 +682,9 @@ impl ScalarUDFImpl for NumScalarUdf {
             DataType::Decimal128(precision, scale) => {
                 self.invoke_decimal(&arrays, length, precision, scale)
             }
-            other => Err(DataFusionError::Plan(format!("unsupported result type {other}"))),
+            other => Err(DataFusionError::Plan(format!(
+                "unsupported result type {other}"
+            ))),
         }
     }
 }
@@ -701,8 +707,9 @@ impl NumScalarUdf {
                 NumScalar::Ln => match value {
                     Some(value) if value > 0.0 => Some(value.ln()),
                     Some(value) => {
-                        return Err(EmulatorError::Sql(format!("Invalid argument to LN: {value}"))
-                            .into());
+                        return Err(
+                            EmulatorError::Sql(format!("Invalid argument to LN: {value}")).into(),
+                        );
                     }
                     None => None,
                 },
@@ -732,10 +739,16 @@ impl NumScalarUdf {
                 NumScalar::Div0 | NumScalar::Div0Null => {
                     let divisor = second.as_ref().and_then(|values| values[index]);
                     match (value, divisor) {
-                        (Some(_), Some(0.0)) | (Some(_), None) if matches!(self.function, NumScalar::Div0Null) => Some(0.0),
+                        (Some(_), Some(0.0)) | (Some(_), None)
+                            if matches!(self.function, NumScalar::Div0Null) =>
+                        {
+                            Some(0.0)
+                        }
                         (Some(_), Some(0.0)) => Some(0.0),
                         (Some(_), None) => None,
-                        (Some(value), Some(divisor)) => float_op(NumFunction::Div, value, divisor).ok(),
+                        (Some(value), Some(divisor)) => {
+                            float_op(NumFunction::Div, value, divisor).ok()
+                        }
                         (None, _) => None,
                     }
                 }
@@ -780,9 +793,9 @@ impl NumScalarUdf {
                     }
                     let mut result: i128 = 1;
                     for factor in 1..=value {
-                        result = result.checked_mul(factor).ok_or_else(|| {
-                            EmulatorError::NumberOutOfRange("FACTORIAL".into())
-                        })?;
+                        result = result
+                            .checked_mul(factor)
+                            .ok_or_else(|| EmulatorError::NumberOutOfRange("FACTORIAL".into()))?;
                     }
                     output.push(Some(i256::from_i128(result)));
                 }
@@ -1118,9 +1131,7 @@ fn present_at_scale(value: i256, actual: u8, declared: u8) -> Result<i256> {
         return scale_up(value, u32::from(declared - actual));
     }
     let divisor = power_of_ten(u32::from(actual - declared))?;
-    value
-        .checked_div(divisor)
-        .ok_or_else(|| overflow().into())
+    value.checked_div(divisor).ok_or_else(|| overflow().into())
 }
 
 /// Round an unscaled value written at `input_scale` to the position `argument`
@@ -1277,10 +1288,22 @@ mod rounding_tests {
         // `-i64::MIN` overflows; the result must be a clamp, not a panic.
         // A negative shift reverses direction: left by i64::MIN is a huge
         // right shift, which saturates to the sign, and vice versa.
-        assert_eq!(shift_bits(NumBit::ShiftLeft, 1, i64::MIN).expect("shift"), 0);
-        assert_eq!(shift_bits(NumBit::ShiftLeft, -1, i64::MIN).expect("shift"), -1);
-        assert_eq!(shift_bits(NumBit::ShiftRight, -1, i64::MIN).expect("shift"), 0);
-        assert_eq!(shift_bits(NumBit::ShiftRight, 1, i64::MIN).expect("shift"), 0);
+        assert_eq!(
+            shift_bits(NumBit::ShiftLeft, 1, i64::MIN).expect("shift"),
+            0
+        );
+        assert_eq!(
+            shift_bits(NumBit::ShiftLeft, -1, i64::MIN).expect("shift"),
+            -1
+        );
+        assert_eq!(
+            shift_bits(NumBit::ShiftRight, -1, i64::MIN).expect("shift"),
+            0
+        );
+        assert_eq!(
+            shift_bits(NumBit::ShiftRight, 1, i64::MIN).expect("shift"),
+            0
+        );
     }
 
     #[test]
@@ -1450,12 +1473,20 @@ fn text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     }
     if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
         return Ok((0..values.len())
-            .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+            .map(|index| {
+                values
+                    .is_valid(index)
+                    .then(|| values.value(index).to_string())
+            })
             .collect());
     }
     if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
         return Ok((0..values.len())
-            .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+            .map(|index| {
+                values
+                    .is_valid(index)
+                    .then(|| values.value(index).to_string())
+            })
             .collect());
     }
     if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>() {
@@ -1477,7 +1508,11 @@ fn text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
         DataFusionError::Plan(format!("cannot convert {} to text", array.data_type()))
     })?;
     Ok((0..values.len())
-        .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+        .map(|index| {
+            values
+                .is_valid(index)
+                .then(|| values.value(index).to_string())
+        })
         .collect())
 }
 
@@ -1507,7 +1542,11 @@ fn raw_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
         DataFusionError::Plan(format!("cannot convert {} to text", array.data_type()))
     })?;
     Ok((0..values.len())
-        .map(|index| values.is_valid(index).then(|| values.value(index).trim().to_string()))
+        .map(|index| {
+            values
+                .is_valid(index)
+                .then(|| values.value(index).trim().to_string())
+        })
         .collect())
 }
 
@@ -1545,9 +1584,9 @@ fn normalise_numeric_text(text: &str) -> String {
 fn looks_numeric(text: &str) -> bool {
     let body = text.trim().trim_start_matches(['+', '-']).trim_start();
     !body.is_empty()
-        && body
-            .chars()
-            .all(|character| character.is_ascii_digit() || matches!(character, '.' | 'e' | 'E' | '+' | '-'))
+        && body.chars().all(|character| {
+            character.is_ascii_digit() || matches!(character, '.' | 'e' | 'E' | '+' | '-')
+        })
 }
 
 pub(crate) fn conversion_udfs() -> Vec<ScalarUDF> {
@@ -1730,7 +1769,13 @@ fn shift_bits(function: NumBit, value: i64, shift: i64) -> Result<i64> {
     if shift >= 64 {
         return Ok(match function {
             NumBit::ShiftLeft => 0,
-            _ => if value < 0 { -1 } else { 0 },
+            _ => {
+                if value < 0 {
+                    -1
+                } else {
+                    0
+                }
+            }
         });
     }
     Ok(match function {
@@ -1799,7 +1844,10 @@ impl ScalarUDFImpl for NumVariantTypeUdf {
             output.push(Some(match classify_variant_number(text) {
                 // `IS_DECIMAL` covers fixed-point numbers *and* integers.
                 Some(VariantNumber::Integer) => {
-                    matches!(self.function, NumVariantType::Integer | NumVariantType::Decimal)
+                    matches!(
+                        self.function,
+                        NumVariantType::Integer | NumVariantType::Decimal
+                    )
                 }
                 Some(VariantNumber::Decimal) => matches!(self.function, NumVariantType::Decimal),
                 Some(VariantNumber::Double) => matches!(self.function, NumVariantType::Double),
@@ -1957,7 +2005,8 @@ fn seed_from(seed: Option<&Vec<Option<f64>>>, index: usize) -> u64 {
                 .unwrap_or(0)
         });
     // Mix in the row so one seeded call per row is not the same number.
-    base.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(index as u64)
+    base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(index as u64)
 }
 
 /// splitmix64: tiny, deterministic, and good enough for a seeded emulator.
@@ -1990,12 +2039,24 @@ impl SplitMix64 {
 }
 
 pub(crate) fn extra_udfs() -> Vec<ScalarUDF> {
-    let bits = [NumBit::And, NumBit::Or, NumBit::Xor, NumBit::Not, NumBit::ShiftLeft, NumBit::ShiftRight, NumBit::Bin]
-        .into_iter()
-        .map(|function| ScalarUDF::new_from_impl(NumBitUdf { function }));
-    let types = [NumVariantType::Integer, NumVariantType::Decimal, NumVariantType::Double]
-        .into_iter()
-        .map(|function| ScalarUDF::new_from_impl(NumVariantTypeUdf { function }));
+    let bits = [
+        NumBit::And,
+        NumBit::Or,
+        NumBit::Xor,
+        NumBit::Not,
+        NumBit::ShiftLeft,
+        NumBit::ShiftRight,
+        NumBit::Bin,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(NumBitUdf { function }));
+    let types = [
+        NumVariantType::Integer,
+        NumVariantType::Decimal,
+        NumVariantType::Double,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(NumVariantTypeUdf { function }));
     let generators = [NumDataGen::Normal, NumDataGen::Uniform]
         .into_iter()
         .map(|function| ScalarUDF::new_from_impl(NumDataGenUdf { function }));

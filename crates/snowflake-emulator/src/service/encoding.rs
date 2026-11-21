@@ -15,22 +15,32 @@ use datafusion::arrow::ipc::writer::StreamWriter;
 use serde_json::{Value, json};
 
 use crate::error::EmulatorError;
+use chrono::Offset as _;
+
+use crate::engine::dt_format::{DateTimeSettings, Format};
 use crate::model::result::QueryResult;
 use crate::model::types::ResultColumn;
 
 pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
-    if result.batches.is_empty() {
+    // Statements with no columns at all (`USE`, `CREATE`, `SET`, …) carry no
+    // reader payload; anything with columns does, even when it matched no rows.
+    // A 0-row `SHOW TABLES` used to return an empty body, and the connector's
+    // arrow reader then failed with "must either specify a row count or at least
+    // one column".
+    if result.columns.is_empty() {
         return Ok(String::new());
     }
-    let source_schema = result.batches[0].schema();
-    let batch = if result.batches.len() == 1 {
+    let source_schema = match result.batches.first() {
+        Some(batch) => batch.schema(),
+        None => declared_schema(&result.columns),
+    };
+    let batch = if result.batches.is_empty() {
+        empty_batch(&result.columns, &source_schema)?
+    } else if result.batches.len() == 1 {
         result.batches[0].clone()
     } else {
         concat_batches(&source_schema, &result.batches)?
     };
-    if batch.num_rows() == 0 {
-        return Ok(String::new());
-    }
 
     let mut fields = Vec::with_capacity(result.columns.len());
     let mut arrays = Vec::with_capacity(result.columns.len());
@@ -39,20 +49,8 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         let shape = arrow_shape(column, source, result.tz_offsets.get(&index))?;
         check_declared_shape(column, &shape)?;
         fields.push(
-            Field::new(&column.name, shape.data_type().clone(), true).with_metadata(HashMap::from(
-                [
-                    ("logicalType".to_string(), column.wire_type.to_uppercase()),
-                    (
-                        "precision".to_string(),
-                        column.precision.unwrap_or(38).to_string(),
-                    ),
-                    ("scale".to_string(), column.scale.to_string()),
-                    (
-                        "charLength".to_string(),
-                        column.length.unwrap_or(0).to_string(),
-                    ),
-                ],
-            )),
+            Field::new(&column.name, shape.data_type().clone(), true)
+                .with_metadata(field_metadata(column)),
         );
         arrays.push(shape);
     }
@@ -66,6 +64,51 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
         writer.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
+}
+
+/// Schema of a result that produced no batches, from the declared columns.
+fn declared_schema(columns: &[ResultColumn]) -> Arc<Schema> {
+    Arc::new(Schema::new(
+        columns
+            .iter()
+            .map(|column| {
+                Field::new(&column.name, column.arrow_type.clone(), true)
+                    .with_metadata(field_metadata(column))
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// A zero-row batch with the result's columns, so the arrow stream carries the
+/// schema even when nothing matched.
+fn empty_batch(
+    columns: &[ResultColumn],
+    schema: &Arc<Schema>,
+) -> Result<datafusion::arrow::array::RecordBatch, EmulatorError> {
+    let arrays = columns
+        .iter()
+        .map(|column| datafusion::arrow::array::new_empty_array(&column.arrow_type))
+        .collect::<Vec<_>>();
+    Ok(datafusion::arrow::array::RecordBatch::try_new(
+        Arc::clone(schema),
+        arrays,
+    )?)
+}
+
+/// Wire-type metadata every field carries; the connector reads it back.
+fn field_metadata(column: &ResultColumn) -> HashMap<String, String> {
+    HashMap::from([
+        ("logicalType".to_string(), column.wire_type.to_uppercase()),
+        (
+            "precision".to_string(),
+            column.precision.unwrap_or(38).to_string(),
+        ),
+        ("scale".to_string(), column.scale.to_string()),
+        (
+            "charLength".to_string(),
+            column.length.unwrap_or(0).to_string(),
+        ),
+    ])
 }
 
 /// Reject a result column whose declared wire type disagrees with the array it
@@ -578,7 +621,59 @@ fn string_value(array: &ArrayRef, row: usize) -> String {
     format!("{array:?}")
 }
 
+/// The output formats a result renders with, parsed once per query.
+struct RenderFormats {
+    date: Format,
+    time: Format,
+    timestamp_ntz: Format,
+    timestamp_ltz: Format,
+    timestamp_tz: Format,
+}
+
+impl RenderFormats {
+    fn resolve(settings: Option<&DateTimeSettings>) -> Self {
+        let defaults = DateTimeSettings::default();
+        let settings = settings.unwrap_or(&defaults);
+        let parse = |text: &str, fallback: &str| {
+            Format::parse(text).unwrap_or_else(|_| {
+                Format::parse(fallback).expect("the built-in default formats parse")
+            })
+        };
+        Self {
+            date: parse(
+                &settings.date_output,
+                crate::engine::dt_format::DATE_OUTPUT_FORMAT,
+            ),
+            time: parse(
+                &settings.time_output,
+                crate::engine::dt_format::TIME_OUTPUT_FORMAT,
+            ),
+            timestamp_ntz: parse(
+                settings.timestamp_output("timestamp_ntz"),
+                crate::engine::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT,
+            ),
+            timestamp_ltz: parse(
+                settings.timestamp_output("timestamp_ltz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+            timestamp_tz: parse(
+                settings.timestamp_output("timestamp_tz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+        }
+    }
+
+    fn for_wire_type(&self, wire_type: &str) -> &Format {
+        match wire_type {
+            "timestamp_ltz" => &self.timestamp_ltz,
+            "timestamp_tz" => &self.timestamp_tz,
+            _ => &self.timestamp_ntz,
+        }
+    }
+}
+
 pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    let formats = RenderFormats::resolve(result.date_time.as_ref());
     let mut rows = Vec::with_capacity(result.num_rows());
     for batch in &result.batches {
         for row in 0..batch.num_rows() {
@@ -590,6 +685,7 @@ pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErr
                     column,
                     result.tz_offsets.get(&index),
                     result.timezone.as_deref(),
+                    &formats,
                 ));
             }
             rows.push(values);
@@ -604,6 +700,7 @@ fn sql_api_cell(
     column: &ResultColumn,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
+    formats: &RenderFormats,
 ) -> Value {
     if array.is_null(row) {
         return Value::Null;
@@ -631,15 +728,16 @@ fn sql_api_cell(
         }
         "real" => json!(real_text(array, row).parse::<f64>().unwrap_or(0.0)),
         "boolean" => json!(boolean_value(array, row)),
-        "date" => json!(date_iso(array, row)),
-        "time" => json!(time_iso(array, row, column.scale)),
+        "date" => json!(date_iso(array, row, &formats.date)),
+        "time" => json!(time_iso(array, row, &formats.time)),
         "timestamp_ntz" | "timestamp_tz" | "timestamp_ltz" => {
             json!(timestamp_iso(
                 array,
                 row,
                 &column.wire_type,
                 offset,
-                session_timezone
+                session_timezone,
+                formats.for_wire_type(&column.wire_type)
             ))
         }
         "binary" => json!(binary_hex(array, row)),
@@ -651,33 +749,24 @@ fn sql_api_cell(
     }
 }
 
-fn date_iso(array: &ArrayRef, row: usize) -> String {
+fn date_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     let days = date_days(array, row);
     let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
         .map(|value| value.date_naive())
         .unwrap_or_default();
-    date.format("%Y-%m-%d").to_string()
+    format.render(Some(date), None, None)
 }
 
-fn time_iso(array: &ArrayRef, row: usize, scale: u8) -> String {
+fn time_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     if string_opt(array, row).is_some() {
         return string_value(array, row);
     }
     let nanos = time_nanos(array, row).unwrap_or(0);
-    let seconds = nanos.div_euclid(1_000_000_000);
-    let fraction = nanos.rem_euclid(1_000_000_000);
-    let time = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        (seconds % 3600) / 60,
-        seconds % 60
-    );
-    if scale == 0 {
-        return time;
-    }
-    let digits = scale.min(9) as u32;
-    let fraction = fraction / 10_i64.pow(9 - digits);
-    format!("{time}.{:0width$}", fraction, width = digits as usize)
+    let seconds = u32::try_from(nanos.div_euclid(1_000_000_000)).unwrap_or(0);
+    let nanos_of_second = u32::try_from(nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+    let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos_of_second)
+        .unwrap_or_default();
+    format.render(None, Some(time), None)
 }
 
 fn timestamp_iso(
@@ -686,6 +775,7 @@ fn timestamp_iso(
     wire_type: &str,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
+    format: &Format,
 ) -> String {
     let micros = if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
         values.value(row)
@@ -703,32 +793,30 @@ fn timestamp_iso(
         (micros.rem_euclid(1_000_000) * 1_000) as u32,
     )
     .unwrap_or_default();
-    match wire_type {
+    // The wallclock each wire type shows, plus the offset its format may render.
+    let (local, display_offset) = match wire_type {
         "timestamp_tz" => {
             let minutes = offset
                 .and_then(|offset| offset_minutes(offset, row))
                 .unwrap_or(0);
-            let local = instant + chrono::Duration::minutes(minutes as i64);
-            format!(
-                "{} {}",
-                local.format("%Y-%m-%d %H:%M:%S%.3f"),
-                offset_string(minutes)
+            (
+                (instant + chrono::Duration::minutes(i64::from(minutes))).naive_utc(),
+                Some(minutes),
             )
         }
         "timestamp_ltz" => {
             let zone = session_timezone
                 .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
                 .unwrap_or(chrono_tz::UTC);
-            instant
-                .with_timezone(&zone)
-                .format("%Y-%m-%d %H:%M:%S%.3f")
-                .to_string()
+            let local = instant.with_timezone(&zone);
+            (
+                local.naive_local(),
+                Some(local.offset().fix().local_minus_utc() / 60),
+            )
         }
-        _ => instant
-            .naive_utc()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string(),
-    }
+        _ => (instant.naive_utc(), None),
+    };
+    format.render(Some(local.date()), Some(local.time()), display_offset)
 }
 
 fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
@@ -741,8 +829,74 @@ fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
     None
 }
 
-fn offset_string(minutes: i32) -> String {
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let absolute = minutes.unsigned_abs();
-    format!("{sign}{:02}{:02}", absolute / 60, absolute % 60)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{Field, Schema};
+
+    /// A zero-row result must still ship its schema: the connector's arrow reader
+    /// builds the result schema from this stream, and an empty body fails with
+    /// "must either specify a row count or at least one column" (an empty
+    /// `SHOW TABLES` used to break every client).
+    #[test]
+    fn empty_result_still_carries_its_schema() {
+        let names = ["name", "database_name", "schema_name"];
+        let fields = names
+            .iter()
+            .map(|name| Field::new(*name, DataType::Utf8, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let arrays = names
+            .iter()
+            .map(|_| Arc::new(StringArray::from(Vec::<String>::new())) as ArrayRef)
+            .collect::<Vec<_>>();
+        let batch = datafusion::arrow::array::RecordBatch::try_new(Arc::clone(&schema), arrays)
+            .expect("empty batch");
+        let columns = names
+            .iter()
+            .map(|name| ResultColumn::from_arrow(name, &DataType::Utf8, true))
+            .collect();
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Show,
+            columns,
+            vec![batch],
+        );
+
+        let encoded = encode_arrow(&result).expect("a zero-row result encodes");
+        assert!(!encoded.is_empty(), "the stream must carry the schema");
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(bytes),
+            None,
+        )
+        .expect("valid ipc stream");
+        assert_eq!(reader.schema().fields().len(), names.len());
+        assert_eq!(
+            reader
+                .schema()
+                .field(0)
+                .metadata()
+                .get("logicalType")
+                .map(String::as_str),
+            Some("TEXT")
+        );
+    }
+
+    #[test]
+    fn result_without_batches_still_carries_its_schema() {
+        let columns = vec![ResultColumn::from_arrow("x", &DataType::Utf8, true)];
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Select,
+            columns,
+            Vec::new(),
+        );
+        let encoded = encode_arrow(&result).expect("encodes");
+        assert!(!encoded.is_empty());
+    }
 }

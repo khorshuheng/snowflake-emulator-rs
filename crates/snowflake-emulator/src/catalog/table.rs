@@ -21,7 +21,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use deltalake::DeltaTable;
+use deltalake::{DeltaTable, DeltaTableBuilder};
 use futures::future::BoxFuture;
 use url::Url;
 
@@ -53,7 +53,7 @@ struct HiddenField {
     storage_index: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SnowflakeTable {
     path: PathBuf,
     columns: Vec<DeclaredColumn>,
@@ -62,6 +62,8 @@ pub struct SnowflakeTable {
     mappings: Vec<ColumnMapping>,
     hidden_fields: Vec<HiddenField>,
     visible_count: usize,
+    /// Delta version this provider reads, or the newest one.
+    version: Option<u64>,
 }
 
 impl SnowflakeTable {
@@ -175,6 +177,7 @@ impl SnowflakeTable {
             mappings,
             hidden_fields,
             visible_count,
+            version: None,
         })
     }
 
@@ -209,9 +212,122 @@ impl SnowflakeTable {
         let url = Url::from_file_path(&self.path).map_err(|_| {
             DataFusionError::Plan(format!("cannot convert {:?} to a file URL", self.path))
         })?;
-        DeltaTable::try_from_url(url)
+        let builder = DeltaTableBuilder::from_url(url).map_err(DataFusionError::from)?;
+        let builder = match self.version {
+            Some(version) => builder.with_version(version),
+            None => builder,
+        };
+        builder.load().await.map_err(DataFusionError::from)
+    }
+
+    /// The Delta version this provider reads (`None` = the newest one).
+    pub fn version(&self) -> Option<u64> {
+        self.version
+    }
+
+    /// Same table, read at a historical version.
+    ///
+    /// The column mapping is rebuilt from that version's storage schema, so a
+    /// column added later is absent from the result — the schema Snowflake
+    /// returns for `AT`/`BEFORE` is the schema the table had then.
+    pub async fn at_version(&self, version: Option<u64>) -> Result<Self, EmulatorError> {
+        let mut probe = self.clone();
+        probe.version = version;
+        let delta = probe.load_delta().await?;
+        let provider = delta.table_provider().build().await.map_err(|error| {
+            EmulatorError::Sql(format!(
+                "cannot read version {} of table: {error}",
+                version.unwrap_or(0)
+            ))
+        })?;
+        let storage_schema = provider.schema();
+        let columns = self
+            .columns
+            .iter()
+            .filter(|column| storage_schema.field_with_name(&column.name).is_ok())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut table = SnowflakeTable::build(
+            self.path.clone(),
+            columns,
+            self.properties.clone(),
+            storage_schema,
+        )?;
+        table.version = version;
+        Ok(table)
+    }
+
+    /// Version currently visible, used to record statement history.
+    pub async fn current_version(&self) -> Result<u64, EmulatorError> {
+        Ok(self.load_delta().await?.version().unwrap_or(0))
+    }
+
+    /// Commit timestamp of a version, in milliseconds since the epoch.
+    ///
+    /// Delta streams commit history newest-first from the loaded version, so the
+    /// entry for `version` is the one whose version number matches.
+    pub async fn version_timestamp(&self, version: u64) -> Result<Option<i64>, EmulatorError> {
+        let delta = self.load_delta().await?;
+        let latest = delta.version().unwrap_or(0);
+        if version > latest {
+            return Ok(None);
+        }
+        let commits = commit_timestamps(&delta).await?;
+        Ok(commits.get((latest - version) as usize).copied().flatten())
+    }
+
+    /// Commit timestamp of the table's first version.
+    pub async fn first_version_timestamp(&self) -> Result<Option<i64>, EmulatorError> {
+        let delta = self.load_delta().await?;
+        let commits = commit_timestamps(&delta).await?;
+        Ok(commits.last().copied().flatten())
+    }
+
+    /// Time travel retention window: the table's `DATA_RETENTION_TIME_IN_DAYS`,
+    /// 0 for temporary/transient tables, otherwise Snowflake's one-day default.
+    pub fn retention(&self) -> chrono::TimeDelta {
+        let days =
+            self.properties
+                .data_retention_time_in_days
+                .unwrap_or(match self.properties.kind {
+                    crate::catalog::TableKind::Permanent => 1,
+                    _ => 0,
+                });
+        chrono::TimeDelta::try_seconds((days.saturating_mul(24 * 60 * 60)) as i64)
+            .unwrap_or_else(|| chrono::TimeDelta::try_seconds(0).expect("zero duration"))
+    }
+
+    /// Delete data files no longer referenced by a version inside the retention
+    /// window, the way Snowflake expires Time Travel history.
+    pub async fn vacuum(&self) -> Result<(), EmulatorError> {
+        let delta = self.load_delta().await?;
+        self.vacuum_table(delta).await
+    }
+
+    /// Vacuum using a handle the caller already loaded.
+    async fn vacuum_table(&self, delta: DeltaTable) -> Result<(), EmulatorError> {
+        let retention = self.retention();
+        delta
+            .vacuum()
+            .with_retention_period(retention)
             .await
-            .map_err(DataFusionError::from)
+            .map_err(|error| EmulatorError::Sql(format!("vacuum failed for table: {error}")))?;
+        Ok(())
+    }
+
+    /// Refresh the statistics sidecar after a write.
+    ///
+    /// `SHOW TABLES` and `INFORMATION_SCHEMA` read these, and deriving them on
+    /// demand meant parsing a transaction log per table per query. Vacuuming is
+    /// *not* done here: it lists the whole table directory, and paying that on
+    /// every write is worse than paying it when Time Travel is actually used
+    /// (`time_travel::check_retention`).
+    pub async fn refresh_stats(&self) -> Result<(), EmulatorError> {
+        let delta = self.load_delta().await?;
+        if let Some(stats) = crate::catalog::stats_from_table(&delta) {
+            crate::catalog::write_stats(self.path(), &stats);
+        }
+        Ok(())
     }
 
     fn time_columns(&self) -> HashSet<String> {
@@ -299,6 +415,16 @@ fn parse_time_nanos(value: &str) -> Option<i64> {
     }
     let nanos = text[..9].parse::<i64>().ok()?;
     Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
+}
+
+/// Commit timestamps, newest version first.
+async fn commit_timestamps(delta: &DeltaTable) -> Result<Vec<Option<i64>>, EmulatorError> {
+    let mut history = delta.history(None);
+    let mut timestamps = Vec::new();
+    while let Some(info) = futures::StreamExt::next(&mut history).await {
+        timestamps.push(info?.timestamp);
+    }
+    Ok(timestamps)
 }
 
 async fn load_delta_schema(path: &std::path::Path) -> Option<SchemaRef> {

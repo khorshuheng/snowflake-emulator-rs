@@ -387,15 +387,9 @@ fn convert_call(function: &datafusion::sql::sqlparser::ast::Function, name: &str
     let target = match name {
         "TO_BOOLEAN" => ConvertFunction::ToBoolean,
         "TRY_TO_BOOLEAN" => ConvertFunction::TryToBoolean,
-        "TO_DATE" | "DATE" => ConvertFunction::ToDate,
-        "TRY_TO_DATE" => ConvertFunction::TryToDate,
-        "TO_TIME" | "TIME" => ConvertFunction::ToTime,
-        "TRY_TO_TIME" => ConvertFunction::TryToTime,
-        // The three `TRY_TO_TIMESTAMP_*` spellings share one parser.
-        "TRY_TO_TIMESTAMP"
-        | "TRY_TO_TIMESTAMP_LTZ"
-        | "TRY_TO_TIMESTAMP_NTZ"
-        | "TRY_TO_TIMESTAMP_TZ" => ConvertFunction::TryToTimestamp,
+        // The temporal conversions (`TO_DATE`, `TO_TIME`, `TO_TIMESTAMP*`, the
+        // `TRY_` variants) belong to the date/time layer, which owns the format
+        // model, the session input formats and the TZ offsets.
         "FORMAT_STRING_TEMPLATE" => ConvertFunction::FormatTemplate,
         _ => return None,
     };

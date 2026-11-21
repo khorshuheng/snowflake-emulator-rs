@@ -99,7 +99,8 @@ pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
     if integer.is_empty() && fraction.is_empty() {
         return None;
     }
-    if !integer.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if !integer.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
 
@@ -178,7 +179,8 @@ pub(crate) fn positional_number(text: &str) -> PositionalNumber {
     if integer.is_empty() && fraction.is_empty() {
         return PositionalNumber::TooLarge;
     }
-    if !integer.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if !integer.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
         return PositionalNumber::TooLarge;
     }
 
@@ -205,7 +207,10 @@ pub(crate) fn positional_number(text: &str) -> PositionalNumber {
     }
     if scale <= 0 {
         out.push_str(digits);
-        out.extend(std::iter::repeat_n('0', usize::try_from(-scale).unwrap_or(0)));
+        out.extend(std::iter::repeat_n(
+            '0',
+            usize::try_from(-scale).unwrap_or(0),
+        ));
     } else {
         let scale = usize::try_from(scale).unwrap_or(0);
         if digits.len() > scale {

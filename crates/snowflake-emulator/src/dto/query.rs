@@ -59,7 +59,12 @@ pub fn query_response(
         }
     }
 
-    if is_dml {
+    // A statement with no columns (`USE`, `SET`, …) has no reader payload at all;
+    // advertising an arrow format without a stream makes the driver fail with
+    // "must either specify a row count or at least one column". A result that has
+    // columns but no rows keeps the arrow stream, because the driver builds the
+    // result schema from it.
+    if result.columns.is_empty() || is_dml {
         data["queryResultFormat"] = json!("json");
         data["rowset"] = json!(wire_rowset(result)?);
     } else {

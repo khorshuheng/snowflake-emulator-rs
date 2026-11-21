@@ -2,14 +2,24 @@ pub mod bindings;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
+pub mod dt_format;
+mod dt_rewrite;
+mod dt_semantics;
+mod dt_udf;
 mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod match_recognize;
 mod num_format;
 mod num_rewrite;
 mod num_semantics;
 mod num_udf;
+mod query_names;
+mod resample;
+mod sample_udf;
+mod select_rewrite;
+mod semantic_view;
 pub mod session;
 mod stage;
 mod stage_file_format;
@@ -24,6 +34,7 @@ mod str_rewrite;
 mod str_semantics;
 mod str_split;
 mod str_udf;
+mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -55,7 +66,7 @@ use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
     ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType,
-    TimestampTypeMapping, snowflake_name,
+    TimestampTypeMapping, is_hidden_column, snowflake_name,
 };
 
 use self::bindings::{
@@ -111,6 +122,13 @@ impl Engine {
             }
             return self.execute_text_stage_command(session, command).await;
         }
+        if select_rewrite::select_into_variable(request.sql) {
+            return Err(EmulatorError::Unsupported(
+                "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator \
+                 does not implement"
+                    .to_string(),
+            ));
+        }
         // `COPY INTO ... FROM (SELECT ...)` cannot go through sqlparser: the
         // parenthesised source is only understood as a stage column list, so the
         // subquery is extracted from the statement text first.
@@ -154,14 +172,39 @@ impl Engine {
             return Ok(result);
         }
         let dialect = SnowflakeDialect {};
+        // `CREATE`/`DROP SEMANTIC VIEW` have no `sqlparser` grammar and are
+        // handled from the statement text.
+        if !request.describe_only && semantic_view::is_create(request.sql) {
+            semantic_view::create(&self.catalog, session, request.sql).await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateView,
+                "Semantic view successfully created.",
+            ));
+        }
+        if !request.describe_only && semantic_view::is_drop(request.sql) {
+            semantic_view::drop_view(&self.catalog, session, request.sql).await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::DropView,
+                "Statement executed successfully.",
+            ));
+        }
+        // `RESAMPLE(...)` is a FROM clause sqlparser cannot parse, so it is
+        // rewritten into equivalent SQL before parsing.
+        let (resampled, resample_tables) = resample::rewrite(session, request.sql).await?;
+        let _resample_tables =
+            select_rewrite::TempTables::new(session.context.clone(), resample_tables);
         // Escape decoding comes first: the later passes match SQL text, and a
-        // literal's contents must not look like syntax to them.
-        let decoded = str_lex::decode_literals(request.sql);
-        // Inline stage options are comma-filled before parsing, and
-        // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
-        // blanked out and the intent is handed to the engine.
-        let normalized_sql = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
-            &stage_file_format::normalize_inline_options(&decoded),
+        // literal's contents must not look like syntax to them. Inline stage
+        // options are comma-filled before parsing, and `sqlparser` has no
+        // `CREATE TRANSIENT SCHEMA`, so the keyword is blanked out and the
+        // intent is handed to the engine. The date/time normalisations
+        // (`DATE_PART(part FROM …)`, timezone literals) run last and are
+        // text-preserving.
+        let decoded = str_lex::decode_literals(&resampled);
+        let normalized_sql = normalize_date_time_sql(&stage_file_format::normalize_inline_options(
+            &select_rewrite::strip_limit_from_clause(&decoded),
         ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
@@ -219,9 +262,11 @@ impl Engine {
             // `@stage` references become temporary tables that must disappear
             // again once the statement is done.
             let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
-            let outcome = self
-                .execute_statement(session, statement, &request, &transient_schemas)
-                .await;
+            // Boxed: the statement planner's future is large in debug builds and
+            // the chain already holds the parsed statement set.
+            let outcome =
+                Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
+                    .await;
             stage_tables.cleanup(session);
             last = Some(outcome?);
         }
@@ -234,7 +279,75 @@ impl Engine {
         }
         let mut last = last.expect("at least one statement was parsed");
         last.timezone = Some(session.timezone.clone());
+        if !request.describe_only {
+            session.remember(&last);
+        }
+        if !request.describe_only {
+            self.after_write(session, &statements).await;
+        }
+        last.date_time = Some(session.date_time.clone());
         Ok(last)
+    }
+
+    /// Refresh the bookkeeping of the tables a statement wrote to: their
+    /// statistics sidecar, and their Time Travel history.
+    ///
+    /// Snowflake purges data older than `DATA_RETENTION_TIME_IN_DAYS` in the
+    /// background; the emulator does it after a write so the retention window is
+    /// observable. Failures are logged rather than turned into statement errors:
+    /// the write itself already committed.
+    async fn after_write(&self, session: &Session, statements: &[Statement]) {
+        let mut relations = Vec::new();
+        for statement in statements {
+            let writes = match statement {
+                Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Truncate(_)
+                | Statement::Merge { .. }
+                | Statement::AlterTable(_) => true,
+                Statement::CopyIntoSnowflake { .. } => true,
+                Statement::CreateTable(create) => create.query.is_some(),
+                _ => false,
+            };
+            if !writes {
+                continue;
+            }
+            let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+                relations.push(name.clone());
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        }
+        for name in relations {
+            let parts = name
+                .0
+                .iter()
+                .filter_map(|part| part.as_ident())
+                .map(|ident| ident.value.to_lowercase())
+                .collect::<Vec<_>>();
+            let (database, schema, table) = match parts.as_slice() {
+                [table] => (
+                    session.database.clone(),
+                    session.schema.clone(),
+                    table.clone(),
+                ),
+                [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+                [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+                _ => continue,
+            };
+            let Ok(provider) = session.table_provider(&database, &schema, &table).await else {
+                continue;
+            };
+            let Some(snowflake) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            // Keep the statistics sidecar current so `SHOW TABLES` and
+            // `INFORMATION_SCHEMA` never have to parse this table's log.
+            if let Err(error) = snowflake.refresh_stats().await {
+                tracing::debug!("statistics refresh of {table} skipped: {error}");
+            }
+        }
     }
 
     async fn execute_statement(
@@ -273,6 +386,7 @@ impl Engine {
             }
             Statement::CreateTable(create) => self.create_table(session, create, request).await,
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
+            Statement::CreateView(create) => self.create_view(session, create, request).await,
             Statement::List(staging) => {
                 self.list_stage(session, &staging.stage, staging.pattern.as_ref())
                     .await
@@ -289,6 +403,11 @@ impl Engine {
                 ..
             } => {
                 if matches!(
+                    object_type,
+                    datafusion::sql::sqlparser::ast::ObjectType::View
+                ) {
+                    self.drop_view(session, names, *if_exists).await
+                } else if matches!(
                     object_type,
                     datafusion::sql::sqlparser::ast::ObjectType::Stage
                 ) {
@@ -356,7 +475,7 @@ impl Engine {
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(_) | Statement::Query(_) => {
-                self.execute_query(session, statement, kind, request).await
+                Box::pin(self.execute_query(session, statement, kind, request)).await
             }
             Statement::Merge { .. } => Err(EmulatorError::Unsupported(
                 "MERGE is not implemented by this emulator".to_string(),
@@ -371,6 +490,124 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// `CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`
+    /// (<https://docs.snowflake.com/en/sql-reference/sql/create-view>).
+    ///
+    /// The view's SQL is stored as text and expanded when it is referenced, so a
+    /// view sees its base tables as they are at query time. The body is planned
+    /// once here to reject a view that cannot be resolved, as Snowflake does.
+    async fn create_view(
+        &self,
+        session: &mut Session,
+        create: &datafusion::sql::sqlparser::ast::CreateView,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let _ = request;
+        if create.materialized {
+            return Err(EmulatorError::Unsupported(
+                "materialized views are not implemented".to_string(),
+            ));
+        }
+        let (database, schema, name) = resolve_table_name(&create.name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let existing_view = self
+            .catalog
+            .view_definition(&database, &schema, &name)
+            .await
+            .is_some();
+        if existing_view && !(create.or_replace || create.or_alter) && !create.if_not_exists {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a VIEW"
+            )));
+        }
+        if self
+            .catalog
+            .lookup_table_provider(&database, &schema, &name)
+            .await
+            .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a TABLE"
+            )));
+        }
+        if create.if_not_exists && existing_view {
+            return Ok(QueryResult::empty(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateView,
+            ));
+        }
+        // Validate the body and learn its column names without running it: the
+        // rewrite resolves every row source of the view, so an unknown table or
+        // column is reported here, and the view stays late-bound.
+        let sql = create.query.to_string();
+        let mut statement = Statement::Query(create.query.clone());
+        let registered =
+            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+        let planned_columns = match &statement {
+            Statement::Query(query) => {
+                match select_rewrite::query_output_columns(session, query, &Default::default())
+                    .await
+                {
+                    Some(columns) => columns,
+                    None => return Err(unresolved_view_query(&sql)),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let mut columns = create
+            .columns
+            .iter()
+            .map(|column| column.name.value.clone())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            columns = planned_columns;
+        } else if columns.len() != planned_columns.len() {
+            return Err(EmulatorError::Sql(format!(
+                "CREATE VIEW lists {} columns but the query returns {}",
+                columns.len(),
+                planned_columns.len()
+            )));
+        }
+        let definition = crate::catalog::ViewDefinition {
+            name: snowflake_name(&name),
+            sql,
+            columns,
+            comment: create.comment.clone(),
+            secure: create.secure,
+            created_on: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        self.catalog
+            .define_view(&database, &schema, definition)
+            .await?;
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::CreateView,
+            "View successfully created.",
+        ))
+    }
+
+    async fn drop_view(
+        &self,
+        session: &Session,
+        names: &[ObjectName],
+        if_exists: bool,
+    ) -> Result<QueryResult, EmulatorError> {
+        for name in names {
+            let (database, schema, view) = resolve_table_name(name, session)?;
+            if !self.catalog.drop_view(&database, &schema, &view).await && !if_exists {
+                return Err(EmulatorError::ObjectNotFound(format!(
+                    "{database}.{schema}.{view}"
+                )));
+            }
+        }
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::DropView,
+            "Statement executed successfully.",
+        ))
     }
 
     async fn execute_alter_session(
@@ -458,6 +695,26 @@ impl Engine {
                 session.set_timestamp_type_mapping(mapping)?;
                 Ok(true)
             }
+            "WEEK_START" => {
+                session.set_week_start(value)?;
+                Ok(true)
+            }
+            "WEEK_OF_YEAR_POLICY" => {
+                session.set_week_of_year_policy(value)?;
+                Ok(true)
+            }
+            name if date_time_format_parameter(name).is_some() => {
+                let input = matches!(
+                    date_time_format_parameter(name),
+                    Some(DateTimeFormatKind::Input)
+                );
+                session.set_date_time_format(name, value, input)?;
+                Ok(true)
+            }
+            "TWO_DIGIT_CENTURY_START" => {
+                session.set_two_digit_century_start(value)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -474,6 +731,44 @@ impl Engine {
             }
             "TIMESTAMP_TYPE_MAPPING" => {
                 session.set_timestamp_type_mapping(session.default_timestamp_type_mapping)?;
+            }
+            "WEEK_START" => {
+                session.set_week_start("0")?;
+            }
+            "WEEK_OF_YEAR_POLICY" => {
+                session.set_week_of_year_policy("0")?;
+            }
+            name if date_time_format_parameter(name).is_some() => {
+                let defaults = crate::engine::dt_format::DateTimeSettings::default();
+                let value = match name {
+                    "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
+                    "TIMESTAMP_TZ_OUTPUT_FORMAT" => defaults.timestamp_tz_output,
+                    other => Some(match other {
+                        "DATE_OUTPUT_FORMAT" => defaults.date_output,
+                        "TIME_OUTPUT_FORMAT" => defaults.time_output,
+                        "TIMESTAMP_OUTPUT_FORMAT" => defaults.timestamp_output,
+                        "TIMESTAMP_NTZ_OUTPUT_FORMAT" => {
+                            defaults.timestamp_ntz_output.unwrap_or_default()
+                        }
+                        "DATE_INPUT_FORMAT" => defaults.date_input,
+                        "TIME_INPUT_FORMAT" => defaults.time_input,
+                        _ => defaults.timestamp_input,
+                    }),
+                };
+                match value {
+                    Some(value) => session.set_date_time_format(name, &value, false)?,
+                    // `None` is the documented "not set" state.
+                    None => {
+                        if name == "TIMESTAMP_LTZ_OUTPUT_FORMAT" {
+                            session.date_time.timestamp_ltz_output = None;
+                        } else {
+                            session.date_time.timestamp_tz_output = None;
+                        }
+                    }
+                }
+            }
+            "TWO_DIGIT_CENTURY_START" => {
+                session.date_time.two_digit_century_start = 1970;
             }
             _ => {}
         }
@@ -525,9 +820,13 @@ impl Engine {
             }
             _ => {}
         }
-        Ok(QueryResult::empty(
+        // Snowflake reports "Statement executed successfully." rather than an
+        // empty result, and a result set with neither columns nor rows cannot be
+        // decoded by the driver's arrow reader.
+        Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::Use,
+            "Statement executed successfully.",
         ))
     }
 
@@ -640,6 +939,23 @@ impl Engine {
         let temporary = properties.kind == TableKind::Temporary;
         if !temporary {
             self.require_namespace(&database, &schema).await?;
+            // A table and a view cannot share a name in Snowflake.
+            if self
+                .catalog
+                .view_definition(&database, &schema, &table)
+                .await
+                .is_some()
+            {
+                return Err(EmulatorError::Sql(format!(
+                    "Object '{}' already exists as VIEW{}",
+                    table,
+                    if create.or_replace {
+                        "; drop the view first"
+                    } else {
+                        ""
+                    }
+                )));
+            }
         }
         // `IF NOT EXISTS` for a temporary table only looks at the temporary
         // namespace: a permanent table of the same name is shadowed, not
@@ -1146,7 +1462,7 @@ impl Engine {
         let schema = plan.schema();
         let mut columns = Vec::with_capacity(schema.fields().len());
         for (index, (qualifier, field)) in schema.iter().enumerate() {
-            if field.name().starts_with(HIDDEN_OFFSET_PREFIX) {
+            if is_hidden_column(field.name()) {
                 continue;
             }
             let mut declared = self
@@ -1309,8 +1625,29 @@ impl Engine {
             }
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
+                // Date/time functions that return their input type take it from
+                // the value argument, not from arrow (which cannot tell LTZ from
+                // TZ).
+                if let Some(index) = dt_udf::inherited_argument(name)
+                    && let Some(argument) = function.args.get(index)
+                    && let Some(inherited) =
+                        Box::pin(self.declared_expression(session, argument)).await
+                {
+                    // A sub-day DATEADD on a DATE returns TIMESTAMP_NTZ, so the
+                    // inherited DATE must be promoted rather than reused.
+                    if dt_udf::promotes_date_to_timestamp(name)
+                        && matches!(inherited.snowflake_type, SnowflakeType::Date)
+                    {
+                        return Some(DeclaredColumn::new(
+                            name.to_string(),
+                            SnowflakeType::TimestampNtz { precision: 9 },
+                        ));
+                    }
+                    return Some(inherited);
+                }
                 json_udf::function_type(name)
                     .or_else(|| str_udf::function_type(name))
+                    .or_else(|| dt_udf::function_type(name))
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
@@ -1476,10 +1813,19 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
+        // The same normalisation as a real execution, so `DESCRIBE` sees views,
+        // Time Travel and the other query rewrites.
+        // Boxed: the rewrite future is large, and DESCRIBE runs inside the
+        // engine's own call chain.
+        let registered =
+            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
+        dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
+        cast_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
@@ -1556,6 +1902,13 @@ impl Engine {
             return context;
         };
         let columns = provider_table.columns();
+        // The wildcard expander must see the columns the row source *produces*.
+        // For an aliased derived table that is the subquery's own projection, not
+        // the base table's catalog columns.
+        let visible_columns =
+            select_rewrite::visible_relation_columns(session, &select.from[0].relation)
+                .await
+                .unwrap_or_default();
         tz_rewrite::TzContext {
             table_key,
             table_name: table,
@@ -1564,7 +1917,7 @@ impl Engine {
                 .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
                 .map(|column| column.name.clone())
                 .collect(),
-            visible_columns: columns.iter().map(|column| column.name.clone()).collect(),
+            visible_columns,
             ..context
         }
     }
@@ -2044,11 +2397,16 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        let registered = select_rewrite::rewrite_statement(session, &mut statement).await?;
+        // Time Travel and RESULT_SCAN reads register temporary tables; they live
+        // exactly as long as this statement.
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
+        dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
@@ -2174,7 +2532,7 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self.rewrite_string_functions_in_sql(sql)?;
+        let sql = self.rewrite_string_functions_in_sql(session, sql)?;
         let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -2205,11 +2563,13 @@ impl Engine {
     /// the same expression would behave differently inside a CTAS. An
     /// unparseable statement is passed through unchanged so the normal error
     /// path still reports it.
-    fn rewrite_string_functions_in_sql(&self, sql: &str) -> Result<String, EmulatorError> {
+    fn rewrite_string_functions_in_sql(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
-            &str_lex::decode_literals(sql),
-        ));
+        let normalized = normalize_date_time_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             // Leave unparseable SQL untouched: the normal planning path reports
             // the parse error with better context than this helper could.
@@ -2218,6 +2578,7 @@ impl Engine {
         };
         for statement in &mut statements {
             str_rewrite::rewrite_statement(statement);
+            dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
         }
         Ok(str_lex::escape_literals(
@@ -2239,6 +2600,11 @@ impl Engine {
         handle: String,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
+        // A set operation whose branches disagree on a column type is rejected
+        // by Snowflake; DataFusion instead keeps the first branch's schema, which
+        // would put (for example) text values into a numeric column and produce a
+        // result set no client can decode.
+        validate_set_operations(frame.logical_plan())?;
         let frame = match params {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
@@ -2248,7 +2614,11 @@ impl Engine {
         } else {
             self.result_columns(session, &frame).await
         };
+        let plan_schema = frame.logical_plan().schema().clone();
         let batches = frame.collect().await?;
+        if !kind.is_dml() {
+            validate_batch_schemas(&batches, &plan_schema)?;
+        }
         if kind.is_dml() {
             let count = batches
                 .first()
@@ -2300,6 +2670,17 @@ impl Engine {
                 tables.push(name);
             }
         }
+        // Snowflake lists views in SHOW TABLES too, with kind VIEW.
+        for view in self
+            .catalog
+            .view_definitions(&session.database, &session.schema)
+            .await
+        {
+            let name = crate::model::types::snowflake_name(&view.name).to_lowercase();
+            if !tables.contains(&name) {
+                tables.push(name);
+            }
+        }
         let mut rows = Vec::with_capacity(tables.len());
         for name in tables {
             // A temporary table shadows a permanent one of the same name, so it
@@ -2315,7 +2696,7 @@ impl Engine {
                 });
             let (properties, stats) = match temporary {
                 Some((properties, path)) => {
-                    (Some(properties), crate::catalog::delta_stats(&path).await)
+                    (Some(properties), self.catalog.stats_by_path(&path).await)
                 }
                 None => (
                     self.catalog
@@ -2603,6 +2984,66 @@ struct SqlOutput {
     tz_offsets: HashMap<usize, ArrayRef>,
 }
 
+/// Name the object a `CREATE VIEW` body could not resolve, so the error matches
+/// Snowflake's "object does not exist or not authorized".
+fn unresolved_view_query(sql: &str) -> EmulatorError {
+    let mut names = Vec::new();
+    if let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, sql)
+        && let Some(statement) = statements.first()
+    {
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            names.push(name.to_string());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    match names.last() {
+        Some(name) => EmulatorError::ObjectNotFound(name.clone()),
+        None => EmulatorError::Sql(
+            "the view's query cannot be resolved: it references an unknown object".to_string(),
+        ),
+    }
+}
+
+/// Reject a result whose data does not match the plan's schema.
+///
+/// A set operation with incompatible column types plans against the first
+/// branch's schema, but can still yield Arrow arrays of the other branch's type.
+/// Encoding those values would put text into a numeric column, so the mismatch is
+/// reported instead (Snowflake rejects the statement at compile time).
+fn validate_batch_schemas(
+    batches: &[RecordBatch],
+    schema: &datafusion::common::DFSchema,
+) -> Result<(), EmulatorError> {
+    let fields = schema.fields();
+    for batch in batches {
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let Some(expected) = fields.get(index) else {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column {} is not part of the query's schema",
+                    index + 1
+                )));
+            };
+            if field.data_type() != expected.data_type() {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column '{}' has incompatible types {} and {}; set operation branches \
+                     must select compatible types",
+                    expected.name(),
+                    expected.data_type(),
+                    field.data_type()
+                )));
+            }
+        }
+        if batch.num_columns() != fields.len() {
+            return Err(EmulatorError::Sql(format!(
+                "Result row has {} columns but the query declares {}",
+                batch.num_columns(),
+                fields.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Make decimal batch columns match the declared `NUMBER(p, s)`.
 ///
 /// `cursor.description` reports the declared type while the driver parses the
@@ -2623,7 +3064,8 @@ fn align_declared_decimals(
                 break;
             }
             let array = batch.column(index);
-            if array.data_type() == target || !matches!(array.data_type(), DataType::Decimal128(..)) {
+            if array.data_type() == target || !matches!(array.data_type(), DataType::Decimal128(..))
+            {
                 continue;
             }
             let casted = datafusion::arrow::compute::cast(array, target)?;
@@ -2636,7 +3078,11 @@ fn align_declared_decimals(
                 .enumerate()
                 .map(|(position, field)| {
                     if position == index {
-                        Arc::new(Field::new(field.name(), target.clone(), field.is_nullable()))
+                        Arc::new(Field::new(
+                            field.name(),
+                            target.clone(),
+                            field.is_nullable(),
+                        ))
                     } else {
                         Arc::clone(field)
                     }
@@ -2652,6 +3098,67 @@ fn align_declared_decimals(
     Ok(())
 }
 
+/// Reject a `UNION` / `INTERSECT` / `EXCEPT` whose branches produced different
+/// column types, as Snowflake does at compile time.
+fn validate_set_operations(plan: &LogicalPlan) -> Result<(), EmulatorError> {
+    if let LogicalPlan::Union(union) = plan {
+        let schema = union.schema.clone();
+        for input in &union.inputs {
+            for (index, field) in input.schema().fields().iter().enumerate() {
+                let Some(expected) = schema.fields().get(index) else {
+                    continue;
+                };
+                if field.data_type() != expected.data_type()
+                    && !compatible_types(field.data_type(), expected.data_type())
+                {
+                    return Err(EmulatorError::Sql(format!(
+                        "Set operation column {} has incompatible types {} and {}",
+                        index + 1,
+                        expected.data_type(),
+                        field.data_type()
+                    )));
+                }
+            }
+        }
+    }
+    for input in plan.inputs() {
+        validate_set_operations(input)?;
+    }
+    Ok(())
+}
+
+/// Types DataFusion (and Snowflake) may combine in a set operation without an
+/// explicit cast: numeric with numeric, text with text, and `NULL` with anything.
+fn compatible_types(left: &DataType, right: &DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType::*;
+    fn class(data_type: &DataType) -> u8 {
+        match data_type {
+            Null => 0,
+            Int8
+            | Int16
+            | Int32
+            | Int64
+            | UInt8
+            | UInt16
+            | UInt32
+            | UInt64
+            | Float16
+            | Float32
+            | Float64
+            | Decimal128(_, _)
+            | Decimal256(_, _) => 1,
+            Utf8 | LargeUtf8 | Utf8View => 2,
+            Boolean => 3,
+            Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) => 4,
+            Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => 5,
+            _ => 6,
+        }
+    }
+    let left = class(left);
+    let right = class(right);
+    left == 0 || right == 0 || left == right
+}
+
 fn strip_hidden_columns(
     batches: Vec<RecordBatch>,
 ) -> Result<(Vec<RecordBatch>, HashMap<usize, ArrayRef>), EmulatorError> {
@@ -2663,7 +3170,7 @@ fn strip_hidden_columns(
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, field)| field.name().starts_with(HIDDEN_OFFSET_PREFIX))
+        .filter(|(_, field)| is_hidden_column(field.name()))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     if hidden_indices.is_empty() {
@@ -2691,7 +3198,11 @@ fn strip_hidden_columns(
     let mut offsets = HashMap::new();
     for hidden_index in hidden_indices {
         let name = schema.field(hidden_index).name();
-        let suffix = name.strip_prefix(HIDDEN_OFFSET_PREFIX).unwrap_or(name);
+        let Some(suffix) = name.strip_prefix(HIDDEN_OFFSET_PREFIX) else {
+            // Other hidden columns (for example the `TOP ... WITH TIES` ranking
+            // keys) are dropped without further interpretation.
+            continue;
+        };
         if let Some(position) = suffix
             .strip_prefix('#')
             .and_then(|position| position.parse::<usize>().ok())
@@ -2742,6 +3253,43 @@ fn attach_tz_offsets(
         output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
     }
     Ok(output)
+}
+
+/// Which kind of date/time format parameter a name is, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateTimeFormatKind {
+    Input,
+    Output,
+}
+
+fn date_time_format_parameter(name: &str) -> Option<DateTimeFormatKind> {
+    Some(match name {
+        "DATE_OUTPUT_FORMAT"
+        | "TIME_OUTPUT_FORMAT"
+        | "TIMESTAMP_OUTPUT_FORMAT"
+        | "TIMESTAMP_LTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_NTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_TZ_OUTPUT_FORMAT" => DateTimeFormatKind::Output,
+        "DATE_INPUT_FORMAT" | "TIME_INPUT_FORMAT" | "TIMESTAMP_INPUT_FORMAT" => {
+            DateTimeFormatKind::Input
+        }
+        _ => return None,
+    })
+}
+
+/// Session state the date/time rewriter needs: the zone for `TIMESTAMP_LTZ`
+/// wallclocks, the `TIMESTAMP` mapping, and the two week parameters.
+fn dt_context(session: &Session) -> dt_rewrite::DtContext {
+    dt_rewrite::DtContext {
+        date_time: session.date_time.clone(),
+        session_timezone: session
+            .timezone
+            .parse::<chrono_tz::Tz>()
+            .unwrap_or(chrono_tz::UTC),
+        timestamp_type_mapping: session.timestamp_type_mapping,
+        week_start: session.week_start,
+        week_of_year_policy: session.week_of_year_policy,
+    }
 }
 
 fn tz_context(session: &Session) -> tz_rewrite::TzContext {
@@ -2799,6 +3347,176 @@ fn is_text_arrow_type(data_type: &DataType) -> bool {
 /// Snowflake allows a single-quoted variant key directly after `:`
 /// (`v:'a'`), but the bundled sqlparser build only accepts an identifier or a
 /// double-quoted key there. Normalize the form to `v:['a']` before parsing.
+/// The SQL-text normalisations the date/time layer needs before parsing.
+///
+/// `sqlparser` has no `DATE_PART(<part> FROM <expr>)` form (only `EXTRACT`),
+/// although Snowflake documents both, so that call is rewritten into the
+/// parenthesised shape here.
+fn normalize_date_time_sql(sql: &str) -> String {
+    let normalized = normalize_timestamp_tz_literals(sql);
+    let normalized = normalize_json_path_quotes(&normalized);
+    normalize_date_part_from(&normalized)
+}
+
+/// `DATE_PART(<part> FROM <expr>)` → `DATE_PART(<part>, <expr>)`.
+///
+/// The scan understands the lexical contexts a `FROM` can hide in — line and
+/// block comments, single-quoted strings, double-quoted identifiers, and dollar
+/// quoting (`$$…$$`, `$tag$…$tag$`) — so it neither rewrites text inside a
+/// literal nor loses the rewrite after a comment that contains an apostrophe.
+fn normalize_date_part_from(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        // Comments and quoted runs are copied verbatim.
+        if character == '-' && characters.get(index + 1) == Some(&'-') {
+            while index < characters.len() && characters[index] != '\n' {
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push_str("/*");
+            index += 2;
+            while index < characters.len() {
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push_str("*/");
+                    index += 2;
+                    break;
+                }
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            index = copy_quoted(&characters, index, character, &mut output);
+            continue;
+        }
+        if character == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        if matches_word(&characters, index, "DATE_PART")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+        {
+            output.extend(characters[index..index + 9].iter());
+            index += 9;
+            index = rewrite_part_from(&characters, index, &mut output);
+            continue;
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+fn is_word_char(character: Option<&char>) -> bool {
+    character.is_some_and(|character| character.is_alphanumeric() || *character == '_')
+}
+
+/// Case-insensitive word match at `index` without allocating.
+fn matches_word(characters: &[char], index: usize, word: &str) -> bool {
+    let mut expected = word.chars();
+    let mut position = index;
+    loop {
+        match expected.next() {
+            Some(character) => match characters.get(position) {
+                Some(actual) if actual.eq_ignore_ascii_case(&character) => position += 1,
+                _ => return false,
+            },
+            None => return true,
+        }
+    }
+}
+
+/// Copy a `'…'` string or `"…"` identifier, doubled quotes included.
+fn copy_quoted(characters: &[char], start: usize, quote: char, output: &mut String) -> usize {
+    let mut index = start;
+    output.push(quote);
+    index += 1;
+    while index < characters.len() {
+        output.push(characters[index]);
+        if characters[index] == quote {
+            if characters.get(index + 1) == Some(&quote) {
+                output.push(quote);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+/// Length of a dollar-quote tag starting at `start` (`$$`, `$tag$`), if any.
+fn dollar_tag_length(characters: &[char], start: usize) -> Option<usize> {
+    let mut position = start + 1;
+    while let Some(character) = characters.get(position) {
+        if *character == '$' {
+            return Some(position + 1 - start);
+        }
+        if !character.is_alphanumeric() && *character != '_' {
+            return None;
+        }
+        position += 1;
+    }
+    None
+}
+
+fn copy_dollar_quoted(
+    characters: &[char],
+    start: usize,
+    tag_length: usize,
+    output: &mut String,
+) -> usize {
+    let tag: Vec<char> = characters[start..start + tag_length].to_vec();
+    output.extend(tag.iter());
+    let mut index = start + tag_length;
+    while index < characters.len() {
+        if characters[index..].starts_with(&tag) {
+            output.extend(tag.iter());
+            return index + tag_length;
+        }
+        output.push(characters[index]);
+        index += 1;
+    }
+    index
+}
+
+/// Rewrite the first top-level `FROM` inside a `DATE_PART(…)` argument list.
+fn rewrite_part_from(characters: &[char], mut index: usize, output: &mut String) -> usize {
+    let mut depth = 0usize;
+    while index < characters.len() {
+        let current = characters[index];
+        if current == '(' {
+            depth += 1;
+        } else if current == ')' {
+            if depth == 0 {
+                return index;
+            }
+            depth -= 1;
+        } else if depth == 1
+            && matches_word(characters, index, "FROM")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+            && !is_word_char(characters.get(index + 4))
+        {
+            output.push(',');
+            return index + 4;
+        }
+        output.push(current);
+        index += 1;
+    }
+    index
+}
+
 fn normalize_json_path_quotes(sql: &str) -> String {
     let characters = sql.chars().collect::<Vec<_>>();
     let mut output = String::with_capacity(sql.len() + 8);

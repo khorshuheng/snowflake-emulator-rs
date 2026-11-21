@@ -8,3 +8,8 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .venv/
+
+# Artifacts the Snowflake connector's Rust core writes when a problem is detected
+# during a test run (see SNOWFLAKE_TROUBLESHOOTING_ENABLED).
+sf_driver_troubleshooting.log
+SnowflakeConnectionTestReport.txt

@@ -282,15 +282,15 @@ fn numeric_type_parts(data_type: &SqlDataType) -> Option<(Option<u64>, Option<u6
             let scale = arguments.get(1).and_then(|value| value.parse().ok());
             Some((precision, scale))
         }
-        SqlDataType::Numeric(info)
-        | SqlDataType::Decimal(info)
-        | SqlDataType::Dec(info) => match info {
-            ExactNumberInfo::None => Some((None, None)),
-            ExactNumberInfo::Precision(precision) => Some((Some(*precision), None)),
-            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-                Some((Some(*precision), u64::try_from(*scale).ok()))
+        SqlDataType::Numeric(info) | SqlDataType::Decimal(info) | SqlDataType::Dec(info) => {
+            match info {
+                ExactNumberInfo::None => Some((None, None)),
+                ExactNumberInfo::Precision(precision) => Some((Some(*precision), None)),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                    Some((Some(*precision), u64::try_from(*scale).ok()))
+                }
             }
-        },
+        }
         _ => None,
     }
 }

@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
-    SelectItem, Statement, TimezoneInfo, UnaryOperator, Value, VisitMut, VisitorMut,
+    SelectItem, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -107,9 +107,6 @@ impl VisitorMut for NumVisitor {
                 ..
             } => {
                 if let Err(error) = normalize_numeric_type(data_type) {
-                    return ControlFlow::Break(error);
-                }
-                if let Err(error) = normalize_temporal_type(data_type) {
                     return ControlFlow::Break(error);
                 }
                 // `'1e3'::NUMBER(10,2)`: Arrow's string-to-decimal cast does not
@@ -211,7 +208,11 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     };
     let name = function.name.to_string().to_uppercase();
     // `TRUNCATE` and `TRUNC` are one function.
-    let name = if name == "TRUNCATE" { "TRUNC".to_string() } else { name };
+    let name = if name == "TRUNCATE" {
+        "TRUNC".to_string()
+    } else {
+        name
+    };
     if name == "ROUND" || name == "TRUNC" {
         return rewrite_rounding(function, &name);
     }
@@ -277,7 +278,10 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
             .get(1)
             .cloned()
             .unwrap_or_else(|| Expr::Value(Value::Number("0".into(), false).into()));
-        return Ok(Some(num_udf::call_expr(rounding.name(), vec![value, scale])));
+        return Ok(Some(num_udf::call_expr(
+            rounding.name(),
+            vec![value, scale],
+        )));
     }
     if name == "MOD" {
         let Some(args) = function_arguments(function) else {
@@ -286,17 +290,11 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
         if args.len() != 2 {
             return Ok(None);
         }
-        if args
-            .iter()
-            .any(|arg| matches!(arg, Expr::Interval(_)))
-        {
+        if args.iter().any(|arg| matches!(arg, Expr::Interval(_))) {
             return Ok(None);
         }
         let args = args.into_iter().map(arithmetic_operand).collect();
-        return Ok(Some(num_udf::call_expr(
-            NumFunction::Mod.name(),
-            args,
-        )));
+        return Ok(Some(num_udf::call_expr(NumFunction::Mod.name(), args)));
     }
     let Some(scalar) = num_udf::scalar_from_sql_name(&name) else {
         return Ok(None);
@@ -393,58 +391,19 @@ fn constant_integer(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
     let Value::Number(text, _) = &value.value else {
         return Ok(None);
     };
-    text.parse::<i64>().map(Some).map_err(|_| {
-        EmulatorError::Unsupported(format!("expected an integer, found {text}"))
-    })
+    text.parse::<i64>()
+        .map(Some)
+        .map_err(|_| EmulatorError::Unsupported(format!("expected an integer, found {text}")))
 }
 
 fn integer_literal(value: i64) -> Expr {
     Expr::Value(Value::Number(value.to_string(), false).into())
 }
 
-/// `TIMESTAMP_NTZ[(p)]` and its `DATETIME` alias reach the planner as types it
-/// does not map ("Unsupported SQL type TIMESTAMP_NTZ"). Translate them to the
-/// `Timestamp` node it understands, normalising a precision inside a storage
-/// unit to that unit's Arrow precision. `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` need the
-/// session timezone and the hidden offset column, so they stay with `tz_*`.
-fn normalize_temporal_type(data_type: &mut DataType) -> Result<(), EmulatorError> {
-    // `TIMESTAMP_TZ` casts are handled by `tz_rewrite` (which adds the hidden
-    // offset column), so they must reach it untouched. `TIMESTAMP_LTZ` has no
-    // such path and would only produce a planner message, so name the limit.
-    if let DataType::Custom(name, _) = data_type {
-        let canonical = name.to_string().to_uppercase();
-        if matches!(canonical.as_str(), "TIMESTAMP_LTZ" | "LTZ") {
-            return Err(EmulatorError::Unsupported(format!(
-                "CAST to {canonical} is not supported by the emulator: a TIMESTAMP_LTZ value is \
-                 displayed in the session timezone, which the emulator only tracks for columns; \
-                 insert into a TIMESTAMP_LTZ column instead"
-            )));
-        }
-    }
-    let precision = match data_type {
-        DataType::TimestampNtz(precision) | DataType::Datetime(precision) => *precision,
-        DataType::Custom(name, arguments)
-            if matches!(
-                name.to_string().to_uppercase().as_str(),
-                "TIMESTAMP_NTZ" | "DATETIME"
-            ) && arguments.len() <= 1 =>
-        {
-            arguments
-                .first()
-                .and_then(|argument| argument.parse::<u64>().ok())
-        }
-        _ => return Ok(()),
-    };
-    // DataFusion's planner accepts only the four Arrow precisions.
-    let precision = match precision.unwrap_or(9) {
-        0 => 0,
-        1..=3 => 3,
-        4..=6 => 6,
-        _ => 9,
-    };
-    *data_type = DataType::Timestamp(Some(precision), TimezoneInfo::None);
-    Ok(())
-}
+// Temporal casts (`TIMESTAMP_NTZ`, `DATETIME`, `TIMESTAMP_LTZ`, `TIMESTAMP_TZ`,
+// `TIME`) belong to the date/time layer: `dt_rewrite` turns them into its
+// conversion UDFs, and `tz_rewrite` owns the offset column for `TIMESTAMP_TZ`.
+// This module only normalises the numeric type spellings.
 
 fn decfloat_unsupported() -> EmulatorError {
     EmulatorError::Unsupported(crate::model::types::DECFLOAT_UNSUPPORTED.to_string())
@@ -542,9 +501,7 @@ fn rewrite_rounding(
 }
 
 /// Positional arguments of a plain call, or `None` for named/wildcard forms.
-fn function_arguments(
-    function: &datafusion::sql::sqlparser::ast::Function,
-) -> Option<Vec<Expr>> {
+fn function_arguments(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Vec<Expr>> {
     use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
     let FunctionArguments::List(list) = &function.args else {
         return None;
@@ -583,9 +540,7 @@ fn is_statically_numeric(expr: &Expr) -> bool {
         Expr::UnaryOp { op, expr } => {
             matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) && is_statically_numeric(expr)
         }
-        Expr::Function(function) => {
-            NumFunction::from_name(&function.name.to_string()).is_some()
-        }
+        Expr::Function(function) => NumFunction::from_name(&function.name.to_string()).is_some(),
         _ => false,
     }
 }
@@ -622,10 +577,7 @@ fn wrap_integer_literal(expr: Expr) -> Expr {
     Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(expr),
-        data_type: DataType::Numeric(ExactNumberInfo::PrecisionAndScale(
-            u64::from(precision),
-            0,
-        )),
+        data_type: DataType::Numeric(ExactNumberInfo::PrecisionAndScale(u64::from(precision), 0)),
         format: None,
         array: false,
     }
@@ -671,10 +623,7 @@ fn numeric_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, Emulato
     match data_type {
         DataType::Custom(name, arguments) => {
             let canonical = name.to_string().to_uppercase();
-            if !matches!(
-                canonical.as_str(),
-                "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC"
-            ) {
+            if !matches!(canonical.as_str(), "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC") {
                 return Ok(None);
             }
             if arguments.len() > 2 {
@@ -691,7 +640,10 @@ fn numeric_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, Emulato
                 })?;
             let spec = match numbers.as_slice() {
                 [] => (u64::from(crate::model::types::MAX_PRECISION), 0),
-                [precision] => (u64::try_from(*precision).map_err(|_| invalid_argument())?, 0),
+                [precision] => (
+                    u64::try_from(*precision).map_err(|_| invalid_argument())?,
+                    0,
+                ),
                 [precision, scale] => (
                     u64::try_from(*precision).map_err(|_| invalid_argument())?,
                     *scale,
@@ -705,14 +657,9 @@ fn numeric_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, Emulato
         // `(38, 10)` for a bare `DECIMAL`. Snowflake treats all four spellings
         // as NUMBER, whose default scale is 0.
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => match info {
-            ExactNumberInfo::None => Ok(Some((
-                u64::from(crate::model::types::MAX_PRECISION),
-                0,
-            ))),
+            ExactNumberInfo::None => Ok(Some((u64::from(crate::model::types::MAX_PRECISION), 0))),
             ExactNumberInfo::Precision(precision) => Ok(Some((*precision, 0))),
-            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-                Ok(Some((*precision, *scale)))
-            }
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => Ok(Some((*precision, *scale))),
         },
         _ => Ok(None),
     }
@@ -873,10 +820,7 @@ mod tests {
         ] {
             let error = try_rewrite(sql).expect_err("invalid spec");
             assert_eq!(error.code(), "001001", "{sql}");
-            assert!(
-                error.to_string().contains("NUMBER"),
-                "{sql} -> {error}"
-            );
+            assert!(error.to_string().contains("NUMBER"), "{sql} -> {error}");
         }
         // A scale argument that does not even fit `i64` is left to the planner,
         // which rejects the custom type instead of wrapping the value.
@@ -893,8 +837,14 @@ mod tests {
         assert!(rewrite("SELECT '1.5e3'::DECIMAL(10,2)").contains("'1500'"));
         assert!(rewrite("SELECT '1.35e-10'::NUMBER(30,12)").contains("'0.000000000135'"));
         // Non-numeric text and plain decimals are untouched.
-        assert_eq!(rewrite("SELECT 'abc'::NUMBER(10,2)"), "SELECT 'abc'::NUMERIC(10,2)");
-        assert_eq!(rewrite("SELECT '1000'::NUMBER(10,2)"), "SELECT '1000'::NUMERIC(10,2)");
+        assert_eq!(
+            rewrite("SELECT 'abc'::NUMBER(10,2)"),
+            "SELECT 'abc'::NUMERIC(10,2)"
+        );
+        assert_eq!(
+            rewrite("SELECT '1000'::NUMBER(10,2)"),
+            "SELECT '1000'::NUMERIC(10,2)"
+        );
         // A non-numeric cast target keeps its literal.
         assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
         // Out-of-range exponent values still fail...
@@ -902,8 +852,14 @@ mod tests {
         assert_eq!(error.code(), "100046");
         // ...but text that is not a number is left for the cast to reject,
         // even when it contains an `e` (the word "number" does).
-        assert_eq!(rewrite("SELECT 'not a number'::NUMBER(3,2)"), "SELECT 'not a number'::NUMERIC(3,2)");
-        assert_eq!(rewrite("SELECT 'abc'::NUMBER(3,2)"), "SELECT 'abc'::NUMERIC(3,2)");
+        assert_eq!(
+            rewrite("SELECT 'not a number'::NUMBER(3,2)"),
+            "SELECT 'not a number'::NUMERIC(3,2)"
+        );
+        assert_eq!(
+            rewrite("SELECT 'abc'::NUMBER(3,2)"),
+            "SELECT 'abc'::NUMERIC(3,2)"
+        );
     }
 
     #[test]
@@ -950,10 +906,7 @@ mod tests {
             rewrite("SELECT MOD(3, 2)"),
             "SELECT sf_num_mod(CAST(3 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
         );
-        assert_eq!(
-            rewrite("SELECT SIGN(-2.5)"),
-            "SELECT sf_num_sign(-2.5)"
-        );
+        assert_eq!(rewrite("SELECT SIGN(-2.5)"), "SELECT sf_num_sign(-2.5)");
         assert_eq!(rewrite("SELECT SQUARE(3.15)"), "SELECT sf_num_square(3.15)");
         assert_eq!(
             rewrite("SELECT FACTORIAL(5)"),
@@ -970,23 +923,41 @@ mod tests {
              CAST(200000 AS NUMERIC(6,0)), CAST(600000 AS NUMERIC(6,0)), \
              CAST(4 AS NUMERIC(1,0)))"
         );
-        assert_eq!(rewrite("SELECT LN(10)"), "SELECT sf_num_ln(CAST(10 AS NUMERIC(2,0)))");
+        assert_eq!(
+            rewrite("SELECT LN(10)"),
+            "SELECT sf_num_ln(CAST(10 AS NUMERIC(2,0)))"
+        );
         assert_eq!(
             rewrite("SELECT LOG(2, 8)"),
             "SELECT sf_num_log(CAST(2 AS NUMERIC(1,0)), CAST(8 AS NUMERIC(1,0)))"
         );
         // `TRUNCATE` is a synonym for `TRUNC`, and both are scale-aware.
-        assert_eq!(rewrite("SELECT TRUNCATE(3.14, 1)"), "SELECT sf_num_trunc(3.14, 1)");
+        assert_eq!(
+            rewrite("SELECT TRUNCATE(3.14, 1)"),
+            "SELECT sf_num_trunc(3.14, 1)"
+        );
     }
 
     #[test]
     fn rounding_functions_are_rewritten() {
-        assert_eq!(rewrite("SELECT CEIL(135.135, 1)"), "SELECT sf_num_ceil(135.135, 1)");
-        assert_eq!(rewrite("SELECT FLOOR(135.135, -2)"), "SELECT sf_num_floor(135.135, -2)");
+        assert_eq!(
+            rewrite("SELECT CEIL(135.135, 1)"),
+            "SELECT sf_num_ceil(135.135, 1)"
+        );
+        assert_eq!(
+            rewrite("SELECT FLOOR(135.135, -2)"),
+            "SELECT sf_num_floor(135.135, -2)"
+        );
         // The one-argument forms are `CEIL(x TO NoDateTime)` in the AST.
         assert_eq!(rewrite("SELECT CEIL(-1.9)"), "SELECT sf_num_ceil(-1.9, 0)");
-        assert_eq!(rewrite("SELECT FLOOR(-1.1)"), "SELECT sf_num_floor(-1.1, 0)");
-        assert_eq!(rewrite("SELECT ROUND(135.135)"), "SELECT sf_num_round(135.135, 0)");
+        assert_eq!(
+            rewrite("SELECT FLOOR(-1.1)"),
+            "SELECT sf_num_floor(-1.1, 0)"
+        );
+        assert_eq!(
+            rewrite("SELECT ROUND(135.135)"),
+            "SELECT sf_num_round(135.135, 0)"
+        );
         assert_eq!(
             rewrite("SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')"),
             "SELECT sf_num_round(2.5, 0, 'HALF_TO_EVEN')"
@@ -995,7 +966,10 @@ mod tests {
             rewrite("SELECT ROUND(EXPR => -2.5, SCALE => 0)"),
             "SELECT sf_num_round(-2.5, 0)"
         );
-        assert_eq!(rewrite("SELECT TRUNC(-9.6)"), "SELECT sf_num_trunc(-9.6, 0)");
+        assert_eq!(
+            rewrite("SELECT TRUNC(-9.6)"),
+            "SELECT sf_num_trunc(-9.6, 0)"
+        );
         // The temporal overload is `DATE_TRUNC`.
         assert_eq!(
             rewrite("SELECT TRUNC(CAST('2024-01-15' AS DATE), 'MONTH')"),
@@ -1006,7 +980,10 @@ mod tests {
     #[test]
     fn log_requires_two_arguments() {
         let error = try_rewrite("SELECT LOG(10)").expect_err("arity");
-        assert!(error.to_string().contains("requires 2 arguments"), "{error}");
+        assert!(
+            error.to_string().contains("requires 2 arguments"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1093,10 +1070,7 @@ mod tests {
             "SELECT 1000 AS x"
         );
         // Expressions this pass does not touch keep their name.
-        assert_eq!(
-            try_rewrite("SELECT 1").expect("rewrite"),
-            "SELECT 1"
-        );
+        assert_eq!(try_rewrite("SELECT 1").expect("rewrite"), "SELECT 1");
         // Nested selects are labelled as well.
         assert_eq!(
             try_rewrite("SELECT * FROM (SELECT 1/2) t").expect("rewrite"),
@@ -1106,33 +1080,21 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_ntz_casts_become_timestamp() {
+    fn temporal_casts_are_left_to_the_date_time_layer() {
+        // `dt_rewrite` owns temporal conversions (and the display semantics of a
+        // `TIMESTAMP_LTZ` cast); this rewriter must not touch them.
+        for sql in [
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ)",
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ(3))",
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_LTZ)",
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)",
+        ] {
+            assert_eq!(rewrite(sql), sql);
+        }
+        // Numeric casts keep being normalised here.
         assert_eq!(
-            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ)"),
-            "SELECT CAST('2024-01-15' AS TIMESTAMP(9))"
-        );
-        assert_eq!(
-            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_NTZ(3))"),
-            "SELECT CAST('2024-01-15' AS TIMESTAMP(3))"
-        );
-        // `DATETIME` is the documented alias; a precision inside a storage unit
-        // is normalised to the Arrow precision that can hold it.
-        assert_eq!(
-            rewrite("SELECT CAST('2024-01-15' AS DATETIME(5))"),
-            "SELECT CAST('2024-01-15' AS TIMESTAMP(6))"
-        );
-        // `TIMESTAMP_LTZ` is rejected by name rather than by the planner...
-        let error =
-            try_rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_LTZ)").expect_err("unsupported");
-        assert!(
-            error.to_string().contains("is not supported by the emulator"),
-            "{error}"
-        );
-        // ... while `TIMESTAMP_TZ` is left for `tz_rewrite`, which adds the
-        // hidden offset column.
-        assert_eq!(
-            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)"),
-            "SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)"
+            rewrite("SELECT CAST('1' AS NUMBER(10,2))"),
+            "SELECT CAST('1' AS NUMERIC(10,2))"
         );
     }
 

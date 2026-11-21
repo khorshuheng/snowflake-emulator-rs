@@ -11,6 +11,17 @@ use uuid::Uuid;
 use crate::catalog::validate_path_identifier;
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
+use crate::engine::dt_format::DateTimeSettings;
+
+/// Whether a format parameter must carry a date element, a time element, or both.
+fn format_family(name: &str) -> (bool, bool) {
+    match name {
+        "DATE_OUTPUT_FORMAT" | "DATE_INPUT_FORMAT" => (true, false),
+        "TIME_OUTPUT_FORMAT" | "TIME_INPUT_FORMAT" => (false, true),
+        // A timestamp format describes a date *and* a time.
+        _ => (true, true),
+    }
+}
 use crate::model::types::TimestampTypeMapping;
 
 pub struct Session {
@@ -29,9 +40,18 @@ pub struct Session {
     pub last_used: std::time::Instant,
     pub timezone: String,
     pub timestamp_type_mapping: TimestampTypeMapping,
+    /// `WEEK_START` (0–7): 0 is Snowflake's legacy Monday-first behaviour.
+    pub week_start: u8,
+    /// `WEEK_OF_YEAR_POLICY` (0–1): 0 is ISO-like week numbering.
+    pub week_of_year_policy: u8,
+    /// `DATE_OUTPUT_FORMAT`, `*_INPUT_FORMAT`, `TWO_DIGIT_CENTURY_START`, …
+    pub date_time: DateTimeSettings,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
+    /// Recent query results of this session, newest last. `RESULT_SCAN` and
+    /// `AT/BEFORE(STATEMENT => …)` read them.
+    recent: std::collections::VecDeque<crate::model::result::QueryResult>,
     catalog: Arc<CatalogStore>,
     temp: Arc<TempStore>,
 }
@@ -75,6 +95,9 @@ impl Session {
             master_token,
             session_id,
             user: "EMULATOR_USER".to_string(),
+            week_start: 0,
+            week_of_year_policy: 0,
+            date_time: DateTimeSettings::default(),
             database,
             schema,
             warehouse,
@@ -86,9 +109,41 @@ impl Session {
             default_timezone: timezone,
             default_timestamp_type_mapping: timestamp_type_mapping,
             context,
+            recent: std::collections::VecDeque::new(),
             catalog,
             temp,
         })
+    }
+
+    /// Remember a result so `RESULT_SCAN` and statement Time Travel can find it.
+    pub fn remember(&mut self, result: &crate::model::result::QueryResult) {
+        const KEEP: usize = 10;
+        if self
+            .recent
+            .iter()
+            .any(|existing| existing.handle == result.handle)
+        {
+            return;
+        }
+        self.recent.push_back(result.clone());
+        while self.recent.len() > KEEP {
+            self.recent.pop_front();
+        }
+    }
+
+    /// A recent result of this session by statement id.
+    pub fn recent_result(&self, handle: &str) -> Option<&crate::model::result::QueryResult> {
+        self.recent.iter().find(|result| result.handle == handle)
+    }
+
+    /// The most recent result, for `RESULT_SCAN(LAST_QUERY_ID())`.
+    pub fn last_result(&self) -> Option<&crate::model::result::QueryResult> {
+        self.recent.back()
+    }
+
+    /// The catalog this session resolves objects against.
+    pub fn catalog(&self) -> &Arc<CatalogStore> {
+        &self.catalog
     }
 
     /// Session-scoped temporary tables.
@@ -163,6 +218,110 @@ impl Session {
         self.timestamp_type_mapping = mapping;
         Ok(())
     }
+
+    /// `WEEK_START`: `0`–`7`, where `0` keeps Snowflake's legacy Monday-first
+    /// semantics and `1`–`7` name the first day (Monday–Sunday).
+    pub fn set_week_start(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        let start = value.trim().parse::<u8>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_START '{value}'; expected an integer from 0 to 7"
+            ))
+        })?;
+        if start > 7 {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_START '{value}'; expected an integer from 0 to 7"
+            )));
+        }
+        self.week_start = start;
+        Ok(())
+    }
+
+    /// A date/time format parameter. Output formats must parse; input formats
+    /// additionally accept `AUTO`.
+    pub fn set_date_time_format(
+        &mut self,
+        name: &str,
+        value: &str,
+        input: bool,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let trimmed = value.trim();
+        if !(input && trimmed.eq_ignore_ascii_case("auto")) {
+            let format = crate::engine::dt_format::Format::parse(trimmed).map_err(|error| {
+                crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}': {error}"))
+            })?;
+            // A format has to describe the value it formats: a `TIME` format
+            // without a time element renders an empty column for the whole
+            // session, which is worse than refusing the parameter.
+            let (needs_date, needs_time) = format_family(name);
+            if (needs_date && !format.has_date()) || (needs_time && !format.has_time()) {
+                let what = match (needs_date, needs_time) {
+                    (true, true) => "a date and a time element",
+                    (true, false) => "a date element",
+                    _ => "a time element",
+                };
+                return Err(crate::error::EmulatorError::Sql(format!(
+                    "Invalid {name} '{value}': needs {what}"
+                )));
+            }
+        }
+        let value = trimmed.to_string();
+        match name {
+            "DATE_OUTPUT_FORMAT" => self.date_time.date_output = value,
+            "TIME_OUTPUT_FORMAT" => self.date_time.time_output = value,
+            "TIMESTAMP_OUTPUT_FORMAT" => self.date_time.timestamp_output = value,
+            "TIMESTAMP_LTZ_OUTPUT_FORMAT" => self.date_time.timestamp_ltz_output = Some(value),
+            "TIMESTAMP_NTZ_OUTPUT_FORMAT" => self.date_time.timestamp_ntz_output = Some(value),
+            "TIMESTAMP_TZ_OUTPUT_FORMAT" => self.date_time.timestamp_tz_output = Some(value),
+            "DATE_INPUT_FORMAT" => self.date_time.date_input = value,
+            "TIME_INPUT_FORMAT" => self.date_time.time_input = value,
+            "TIMESTAMP_INPUT_FORMAT" => self.date_time.timestamp_input = value,
+            other => {
+                return Err(crate::error::EmulatorError::Unsupported(format!(
+                    "unknown date/time format parameter {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `TWO_DIGIT_CENTURY_START`, 1900–2100.
+    pub fn set_two_digit_century_start(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let start = value.trim().parse::<i32>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid TWO_DIGIT_CENTURY_START '{value}'; expected an integer from 1900 to 2100"
+            ))
+        })?;
+        if !(1900..=2100).contains(&start) {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid TWO_DIGIT_CENTURY_START '{value}'; expected an integer from 1900 to 2100"
+            )));
+        }
+        self.date_time.two_digit_century_start = start;
+        Ok(())
+    }
+
+    /// `WEEK_OF_YEAR_POLICY`: `0` (ISO-like) or `1` (January 1 always starts
+    /// week 1).
+    pub fn set_week_of_year_policy(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let policy = value.trim().parse::<u8>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_OF_YEAR_POLICY '{value}'; expected 0 or 1"
+            ))
+        })?;
+        if policy > 1 {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_OF_YEAR_POLICY '{value}'; expected 0 or 1"
+            )));
+        }
+        self.week_of_year_policy = policy;
+        Ok(())
+    }
 }
 
 impl Drop for Session {
@@ -218,6 +377,9 @@ fn build_context(
     for udf in crate::engine::json_udf::udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::dt_udf::udfs() {
+        context.register_udf(udf);
+    }
     for udf in crate::engine::num_udf::udfs() {
         context.register_udf(udf);
     }
@@ -247,6 +409,9 @@ fn build_context(
     }
     for udaf in crate::engine::str_codec::udafs() {
         context.register_udaf(udaf);
+    }
+    for udf in crate::engine::sample_udf::udfs() {
+        context.register_udf(udf);
     }
     Ok(context)
 }

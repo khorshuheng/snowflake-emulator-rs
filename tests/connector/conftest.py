@@ -108,11 +108,22 @@ def connector_factory(emulator_port):
                 pass
 
 
-@pytest.fixture()
-def connection(emulator_port):
+# Session parameters the suite may change; every test starts from these.
+DEFAULT_SESSION_STATEMENTS = (
+    "ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'",
+    "ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = TIMESTAMP_NTZ",
+    "ALTER SESSION SET WEEK_START = 0",
+    "ALTER SESSION SET WEEK_OF_YEAR_POLICY = 0",
+    "ALTER SESSION SET TWO_DIGIT_CENTURY_START = 1970",
+    "USE DATABASE emulator_db",
+    "USE SCHEMA emulator_db.public",
+)
+
+
+def _connect(emulator_port):
     import snowflake.connector
 
-    con = snowflake.connector.connect(
+    return snowflake.connector.connect(
         user="test_user",
         password="test_password",
         account="test_account",
@@ -123,7 +134,30 @@ def connection(emulator_port):
         login_timeout=10,
         network_timeout=10,
     )
+
+
+@pytest.fixture(scope="session")
+def shared_connection(emulator_port):
+    """One connection for the whole run.
+
+    Logging in costs ~40 ms here, and 37 ms of that is the connector's own Rust
+    core building a tokio runtime (a worker thread per core) inside
+    `connection_init`; the emulator answers the login itself in ~2 ms. A fresh
+    session per test would pay that ~236 times. Tests that need a *separate*
+    session (multi-session and temporary-table behaviour) ask
+    `connector_factory` for one, which is the only thing that requires it.
+    """
+    con = _connect(emulator_port)
     try:
         yield con
     finally:
         con.close()
+
+
+@pytest.fixture()
+def connection(shared_connection):
+    """The shared session, reset to the documented defaults for this test."""
+    cursor = shared_connection.cursor()
+    for statement in DEFAULT_SESSION_STATEMENTS:
+        cursor.execute(statement)
+    return shared_connection

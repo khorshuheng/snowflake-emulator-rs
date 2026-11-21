@@ -416,10 +416,7 @@ mod tests {
             Some(Cow::Borrowed("12.5"))
         ));
         // An interior space has to be filtered out, so this one is owned.
-        assert!(matches!(
-            clean_input(&parsed, "1 2.5"),
-            Some(Cow::Owned(_))
-        ));
+        assert!(matches!(clean_input(&parsed, "1 2.5"), Some(Cow::Owned(_))));
     }
 
     #[test]

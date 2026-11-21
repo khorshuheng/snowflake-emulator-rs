@@ -1,0 +1,4305 @@
+//! Snowflake query-syntax normalisation.
+//!
+//! DataFusion plans a subset of Snowflake's `SELECT` surface, and `sqlparser`'s
+//! Snowflake dialect parses rather more than DataFusion can plan. Statements are
+//! therefore normalised here, *before* the other rewrites, so that the planner
+//! only ever sees syntax it understands:
+//!
+//! * `SELECT * RENAME ...` — expanded from the resolved row source.
+//! * `ORDER BY ALL` — expanded to the select list, as documented in
+//!   <https://docs.snowflake.com/en/sql-reference/constructs/order-by>.
+//! * `TOP <n> [PERCENT] [WITH TIES]` and `FETCH ... [PERCENT|WITH TIES]` —
+//!   rewritten to `LIMIT` or to a row-number wrapper.
+//! * `MINUS` — Snowflake documents it as a synonym of `EXCEPT`
+//!   (<https://docs.snowflake.com/en/sql-reference/operators-query>).
+//! * `$<col_position>` — resolved against the `FROM` columns.
+//! * `COLLATE` — accepted and dropped: the emulator has no collation support,
+//!   so ordering stays byte-wise (documented in the README).
+//!
+//! The module also owns the column resolution the other rewrites need:
+//! [`relation_columns`] answers "what columns does this row source produce?",
+//! which is what wildcard expansion has to use instead of the base table's
+//! catalog columns.
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex};
+
+use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
+use datafusion::sql::sqlparser::ast::{
+    BinaryOperator, Expr, Fetch, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, Ident, LimitClause, NullTreatment, ObjectName, ObjectNamePart,
+    OrderBy, OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
+    TableVersion, TableWithJoins, Top, TopQuantity, Value, VisitMut, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions,
+};
+use datafusion::sql::sqlparser::ast::{
+    CaseWhen, ConnectByKind, Cte, ExcludeSelectItem, ExprWithAlias, IlikeSelectItem, Join,
+    JoinConstraint, JoinOperator, NullInclusion, PivotValueSource, RenameSelectItem,
+    ReplaceSelectElement, SetQuantifier, TableAliasColumnDef, TableSample, TableSampleKind,
+    TableSampleQuantity, TableSampleUnit, With,
+};
+
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+
+use crate::catalog::SnowflakeTable;
+use crate::engine::session::Session;
+use crate::engine::time_travel;
+use crate::error::EmulatorError;
+use crate::model::ident;
+use crate::model::types::HIDDEN_PREFIX;
+
+/// Columns of one row source, in the order `SELECT *` returns them.
+#[derive(Debug, Clone, Default)]
+pub struct Relation {
+    /// Alias (or table name) used to qualify the columns, when there is one.
+    pub qualifier: Option<String>,
+    pub columns: Vec<String>,
+}
+
+/// `WITH` bindings visible to the query being rewritten, plus the temporary
+/// tables the rewrite registered (Time Travel versions, `RESULT_SCAN` payloads).
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    ctes: HashMap<String, Vec<String>>,
+    registered: Arc<Mutex<Vec<String>>>,
+    /// How many views have been expanded, so a self-referencing view reports an
+    /// error instead of recursing forever.
+    view_depth: Arc<Mutex<usize>>,
+}
+
+impl Scope {
+    fn cte(&self, name: &str) -> Option<&Vec<String>> {
+        self.ctes.get(&name.to_lowercase())
+    }
+
+    fn enter_view(&self) -> Result<(), EmulatorError> {
+        let mut depth = self.view_depth.lock().expect("view depth lock");
+        *depth += 1;
+        if *depth > 32 {
+            return Err(EmulatorError::Sql(
+                "view definitions are nested too deeply (or a view references itself)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_view(&self) {
+        if let Ok(mut depth) = self.view_depth.lock() {
+            *depth = depth.saturating_sub(1);
+        }
+    }
+
+    fn register(&self, name: String) {
+        self.registered
+            .lock()
+            .expect("registration lock")
+            .push(name);
+    }
+
+    fn take_registered(&self) -> Vec<String> {
+        std::mem::take(&mut *self.registered.lock().expect("registration lock"))
+    }
+}
+
+/// Deregisters the temporary tables a rewrite registered, even when the query
+/// fails half-way through.
+pub struct TempTables {
+    context: datafusion::execution::context::SessionContext,
+    names: Vec<String>,
+}
+
+impl TempTables {
+    pub fn new(
+        context: datafusion::execution::context::SessionContext,
+        names: Vec<String>,
+    ) -> Self {
+        Self { context, names }
+    }
+}
+
+impl Drop for TempTables {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let _ = self.context.deregister_table(name.as_str());
+        }
+    }
+}
+
+/// `SELECT ... INTO :var` cannot even be parsed (the `:` binding is Snowflake
+/// Scripting syntax), so it is recognised from the statement text.
+pub fn select_into_variable(sql: &str) -> bool {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut index = 0;
+    let mut quote: Option<char> = None;
+    while index < characters.len() {
+        let character = characters[index];
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                index += 1;
+            }
+            '-' if characters.get(index + 1) == Some(&'-') => {
+                while index < characters.len() && characters[index] != '\n' {
+                    index += 1;
+                }
+            }
+            '/' if characters.get(index + 1) == Some(&'*') => {
+                index += 2;
+                while index + 1 < characters.len()
+                    && !(characters[index] == '*' && characters[index + 1] == '/')
+                {
+                    index += 1;
+                }
+                index += 2;
+            }
+            _ if character.is_ascii_alphabetic() || character == '_' => {
+                let start = index;
+                while index < characters.len()
+                    && (characters[index].is_ascii_alphanumeric() || characters[index] == '_')
+                {
+                    index += 1;
+                }
+                let word = characters[start..index].iter().collect::<String>();
+                if word.eq_ignore_ascii_case("into") {
+                    let mut lookahead = index;
+                    while lookahead < characters.len() && characters[lookahead].is_whitespace() {
+                        lookahead += 1;
+                    }
+                    if characters.get(lookahead) == Some(&':') {
+                        return true;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Snowflake resumes a query with `LIMIT <count> FROM '<query_id>'`
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/limit>). The emulator
+/// keeps every result in memory, so the resumption clause carries no
+/// information and is removed before parsing (sqlparser does not accept it).
+pub fn strip_limit_from_clause(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut quote: Option<char> = None;
+    while index < characters.len() {
+        let character = characters[index];
+        if let Some(open) = quote {
+            output.push(character);
+            if character == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            quote = Some(character);
+            output.push(character);
+            index += 1;
+            continue;
+        }
+        let rest = &characters[index..];
+        if starts_with_word(rest, "limit") {
+            // Copy `LIMIT <count>` then drop an immediately following
+            // `FROM '<query_id>'`.
+            let mut cursor = index + "limit".len();
+            while cursor < characters.len() && characters[cursor].is_whitespace() {
+                cursor += 1;
+            }
+            while cursor < characters.len()
+                && (characters[cursor].is_ascii_digit() || characters[cursor] == '.')
+            {
+                cursor += 1;
+            }
+            output.extend(characters[index..cursor].iter());
+            let mut lookahead = cursor;
+            while lookahead < characters.len() && characters[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if starts_with_word(&characters[lookahead..], "from")
+                && characters.get(lookahead + "from".len()) == Some(&' ')
+                && characters.get(lookahead + "from".len() + 1) == Some(&'\'')
+            {
+                let mut after = lookahead + "from".len() + 2;
+                while after < characters.len() && characters[after] != '\'' {
+                    after += 1;
+                }
+                index = (after + 1).min(characters.len());
+                continue;
+            }
+            index = cursor;
+            continue;
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+fn starts_with_word(characters: &[char], word: &str) -> bool {
+    if characters.len() < word.len() {
+        return false;
+    }
+    let candidate = characters[..word.len()]
+        .iter()
+        .collect::<String>()
+        .to_lowercase();
+    if candidate != word {
+        return false;
+    }
+    match characters.get(word.len()) {
+        Some(character) => !character.is_ascii_alphanumeric() && *character != '_',
+        None => true,
+    }
+}
+
+/// Rewrite every `SELECT` in a statement into planner-friendly syntax.
+pub async fn rewrite_statement(
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<Vec<String>, EmulatorError> {
+    let scope = Scope::default();
+    let outcome = match statement {
+        Statement::Query(query) => rewrite_query(session, query, &scope).await,
+        Statement::Insert(insert) => match insert.source.as_mut() {
+            Some(source) => rewrite_query(session, source, &scope).await,
+            None => Ok(()),
+        },
+        Statement::CreateTable(create) => match create.query.as_mut() {
+            Some(query) => rewrite_query(session, query, &scope).await,
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    };
+    // A failed rewrite may still have registered tables; they are handed back so
+    // the caller's guard can remove them.
+    let registered = scope.take_registered();
+    outcome.map(|()| registered)
+}
+
+fn rewrite_query<'a>(
+    session: &'a Session,
+    query: &'a mut Query,
+    outer_scope: &'a Scope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EmulatorError>> + Send + 'a>> {
+    Box::pin(async move {
+        let mut scope = outer_scope.clone();
+        if let Some(with) = query.with.as_mut() {
+            for cte in &mut with.cte_tables {
+                rewrite_query(session, &mut cte.query, &scope).await?;
+                let name = cte.alias.name.value.clone();
+                let columns = if cte.alias.columns.is_empty() {
+                    query_output_columns(session, &cte.query, &scope)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    cte.alias
+                        .columns
+                        .iter()
+                        .map(|column| column.name.value.clone())
+                        .collect()
+                };
+                scope.ctes.insert(name.to_lowercase(), columns);
+            }
+        }
+
+        // The body is moved out so the query-level clauses (`ORDER BY`, `LIMIT`) can
+        // be rewritten without aliasing the `SELECT` borrowed from it.
+        let mut body =
+            std::mem::replace(&mut *query.body, SetExpr::Select(Box::new(plain_select())));
+        rewrite_set_expr(session, &mut body, &scope).await?;
+        let mut consumed = false;
+        if let SetExpr::Select(select) = &mut body {
+            expand_order_by_all_wildcard(session, select, query.order_by.as_mut(), &scope).await;
+            if !select.connect_by.is_empty() {
+                let cte =
+                    build_connect_by(session, select, query.order_by.as_mut(), &scope).await?;
+                query.with = Some(match query.with.take() {
+                    Some(mut with) => {
+                        with.cte_tables.push(cte);
+                        with
+                    }
+                    None => With {
+                        with_token: AttachedToken::empty(),
+                        recursive: true,
+                        cte_tables: vec![cte],
+                    },
+                });
+            }
+            consumed = apply_top(session, query, select, &scope).await?;
+            if !consumed {
+                // `FETCH … PERCENT|WITH TIES` also replaces the query with a
+                // row-number wrapper.
+                consumed = apply_fetch(session, query, select, &scope).await?;
+                if !consumed {
+                    apply_order_by_all(select, query.order_by.as_mut())?;
+                }
+            }
+        }
+        if !consumed {
+            if let SetExpr::Select(select) = &body {
+                rewrite_order_by_positions(session, select, query, &scope).await;
+            }
+            *query.body = body;
+        }
+        Ok(())
+    })
+}
+
+async fn rewrite_set_expr(
+    session: &Session,
+    body: &mut SetExpr,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    match body {
+        SetExpr::Select(select) => rewrite_select(session, select, scope).await,
+        SetExpr::SetOperation {
+            op, left, right, ..
+        } => {
+            if matches!(op, SetOperator::Minus) {
+                *op = SetOperator::Except;
+            }
+            Box::pin(rewrite_set_expr(session, left, scope)).await?;
+            Box::pin(rewrite_set_expr(session, right, scope)).await
+        }
+        SetExpr::Query(query) => Box::pin(rewrite_query(session, query, scope)).await,
+        SetExpr::Values(_) => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+async fn rewrite_select(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let hoisted = rewrite_from(session, &mut select.from, scope).await?;
+    rewrite_lateral_join(select)?;
+    if !hoisted.is_empty() {
+        let combined = hoisted.into_iter().reduce(|left, right| {
+            binary(
+                Expr::Nested(Box::new(left)),
+                BinaryOperator::And,
+                Expr::Nested(Box::new(right)),
+            )
+        });
+        select.selection = Some(match select.selection.take() {
+            Some(existing) => binary(
+                Expr::Nested(Box::new(existing)),
+                BinaryOperator::And,
+                Expr::Nested(Box::new(combined.expect("hoisted filters"))),
+            ),
+            None => combined.expect("hoisted filters"),
+        });
+    }
+    rewrite_generator_sequence(select);
+    rewrite_asof_join(select).await?;
+    reject_select_into(select)?;
+    expand_wildcards(session, select, scope).await?;
+    rewrite_column_positions(session, select, scope).await?;
+    Ok(())
+}
+
+async fn rewrite_from(
+    session: &Session,
+    from: &mut Vec<TableWithJoins>,
+    scope: &Scope,
+) -> Result<Vec<Expr>, EmulatorError> {
+    let filters = hoist_lateral_joins(from);
+    for element in from.iter_mut() {
+        rewrite_factor(session, &mut element.relation, scope).await?;
+        for join in &mut element.joins {
+            rewrite_factor(session, &mut join.relation, scope).await?;
+        }
+    }
+    Ok(filters)
+}
+
+/// `JOIN LATERAL FLATTEN(...)` is a lateral table function, which DataFusion only
+/// accepts in the `FROM` list. It is hoisted into its own row source; an `ON`
+/// condition becomes a filter, which is equivalent for a lateral function.
+fn hoist_lateral_joins(from: &mut Vec<TableWithJoins>) -> Vec<Expr> {
+    let mut filters = Vec::new();
+    let mut hoisted = Vec::new();
+    for element in from.iter_mut() {
+        let mut kept = Vec::with_capacity(element.joins.len());
+        for join in std::mem::take(&mut element.joins) {
+            if !is_lateral_table_function(&join.relation) {
+                kept.push(join);
+                continue;
+            }
+            if let JoinConstraint::On(condition) = join_constraint(&join.join_operator) {
+                filters.push(condition.clone());
+            }
+            hoisted.push(join.relation);
+        }
+        element.joins = kept;
+    }
+    from.extend(hoisted.into_iter().map(|relation| TableWithJoins {
+        relation,
+        joins: Vec::new(),
+    }));
+    filters
+}
+
+fn join_constraint(operator: &JoinOperator) -> &JoinConstraint {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::AsOf { constraint, .. } => constraint,
+        // Apply/array/straight joins carry no `ON` clause this rewrite uses.
+        _ => &JoinConstraint::None,
+    }
+}
+
+fn is_lateral_table_function(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::Function { name, .. } => {
+            object_name_last(name).eq_ignore_ascii_case("flatten")
+        }
+        TableFactor::TableFunction { expr, .. } => matches!(expr,
+            Expr::Function(function)
+                if object_name_last(&function.name).eq_ignore_ascii_case("flatten")),
+        _ => false,
+    }
+}
+
+fn rewrite_factor<'a>(
+    session: &'a Session,
+    factor: &'a mut TableFactor,
+    scope: &'a Scope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EmulatorError>> + Send + 'a>> {
+    Box::pin(async move {
+        match factor {
+            _ if table_sample(factor).is_some() => rewrite_sample(session, factor, scope).await,
+            TableFactor::Table { .. } => {
+                if has_version_clause(factor) && is_view_reference(session, factor).await {
+                    return Err(EmulatorError::Unsupported(
+                        "Time Travel on a view is not supported; query the underlying tables \
+                         with AT/BEFORE instead"
+                            .to_string(),
+                    ));
+                }
+                if expand_view(session, factor, scope).await? {
+                    return Ok(());
+                }
+                match factor {
+                    TableFactor::Table { version, .. } if version.is_some() => {
+                        rewrite_time_travel(session, factor, scope).await
+                    }
+                    TableFactor::Table { name, .. } => {
+                        *name = resolve_identifier_function(name)?;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            TableFactor::TableFunction { .. } => {
+                rewrite_table_function(session, factor, scope).await
+            }
+            TableFactor::Pivot { .. } => rewrite_pivot(session, factor, scope).await,
+            TableFactor::Unpivot { .. } => rewrite_unpivot(session, factor, scope).await,
+            TableFactor::MatchRecognize { .. } => {
+                rewrite_match_recognize(session, factor, scope).await
+            }
+            TableFactor::SemanticView { .. } => {
+                crate::engine::semantic_view::expand(session, factor).await
+            }
+            TableFactor::Derived { subquery, .. } => rewrite_query(session, subquery, scope).await,
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                rewrite_factor(session, &mut table_with_joins.relation, scope).await?;
+                for join in &mut table_with_joins.joins {
+                    rewrite_factor(session, &mut join.relation, scope).await?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// IDENTIFIER(...) and TABLE(GENERATOR(...))
+// ---------------------------------------------------------------------------
+
+const GENERATOR_ROW: &str = "__sf_hidden_generator_row";
+const GENERATOR_CTE: &str = "__sf_generator";
+
+/// `FROM IDENTIFIER('my_table')` names the object with a string
+/// (<https://docs.snowflake.com/en/sql-reference/identifier-literal>).
+fn resolve_identifier_function(name: &ObjectName) -> Result<ObjectName, EmulatorError> {
+    let mut parts: Vec<ObjectNamePart> = Vec::new();
+    for part in &name.0 {
+        match part {
+            ObjectNamePart::Identifier(_) => parts.push(part.clone()),
+            ObjectNamePart::Function(function)
+                if function.name.value.eq_ignore_ascii_case("IDENTIFIER") =>
+            {
+                let Some(text) = function.args.first().and_then(|argument| match argument {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) => {
+                        match &value.value {
+                            Value::SingleQuotedString(text) => Some(text.clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }) else {
+                    return Err(EmulatorError::Sql(
+                        "IDENTIFIER() requires a string literal in this emulator".to_string(),
+                    ));
+                };
+                for piece in text.split('.') {
+                    parts.push(ObjectNamePart::Identifier(Ident::new(piece)));
+                }
+            }
+            ObjectNamePart::Function(function) => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "the {}() object-name function is not supported",
+                    function.name.value
+                )));
+            }
+        }
+    }
+    Ok(ObjectName(parts))
+}
+
+/// `TABLE(GENERATOR(ROWCOUNT => n))` becomes a recursive-CTE row source with a
+/// hidden zero-based row counter that `SEQ4()` / `SEQ8()` read.
+fn rewrite_table_function<'a>(
+    session: &'a Session,
+    factor: &'a mut TableFactor,
+    scope: &'a Scope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EmulatorError>> + Send + 'a>> {
+    Box::pin(async move { rewrite_table_function_inner(session, factor, scope).await })
+}
+
+async fn rewrite_table_function_inner(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::TableFunction { expr, alias } = factor else {
+        return Ok(());
+    };
+    let Expr::Function(function) = expr else {
+        return Ok(());
+    };
+    if object_name_last(&function.name).eq_ignore_ascii_case("result_scan") {
+        let handle = result_scan_handle(function)?;
+        let result = session_recent(session, &handle)?;
+        let schema = result
+            .batches
+            .first()
+            .map(|batch| batch.schema())
+            .unwrap_or_else(|| {
+                Arc::new(datafusion::arrow::datatypes::Schema::new(
+                    result
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            datafusion::arrow::datatypes::Field::new(
+                                column.name.to_lowercase(),
+                                column.arrow_type.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ))
+            });
+        let table = datafusion::datasource::MemTable::try_new(
+            schema,
+            if result.batches.is_empty() {
+                vec![Vec::new()]
+            } else {
+                vec![result.batches.clone()]
+            },
+        )
+        .map_err(|error| EmulatorError::Sql(error.to_string()))?;
+        let name = format!("__sf_hidden_result_scan_{}", uuid::Uuid::new_v4().simple());
+        session
+            .context
+            .register_table(name.as_str(), Arc::new(table))?;
+        scope.register(name.clone());
+        *factor = TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(name)]),
+            alias: alias.clone(),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        };
+        return Ok(());
+    }
+    if !object_name_last(&function.name).eq_ignore_ascii_case("generator") {
+        return Ok(());
+    }
+    let mut rowcount = None;
+    if let FunctionArguments::List(list) = &function.args {
+        for argument in &list.args {
+            let FunctionArg::Named { name, arg, .. } = argument else {
+                continue;
+            };
+            if !name.value.eq_ignore_ascii_case("rowcount") {
+                continue;
+            }
+            if let FunctionArgExpr::Expr(expr) = arg
+                && let Expr::Value(value) = expr
+                && let Value::Number(text, _) = &value.value
+            {
+                rowcount = text.parse::<u64>().ok();
+            }
+        }
+    }
+    let Some(rowcount) = rowcount else {
+        return Err(EmulatorError::Sql(
+            "TABLE(GENERATOR(...)) requires ROWCOUNT => <n>".to_string(),
+        ));
+    };
+    // WITH RECURSIVE __sf_generator (n) AS (
+    //   SELECT 0 UNION ALL SELECT n + 1 FROM __sf_generator WHERE n + 1 < <rowcount>
+    // ) SELECT n AS __sf_hidden_generator_row FROM __sf_generator
+    let mut anchor = plain_select();
+    anchor.projection = vec![SelectItem::ExprWithAlias {
+        expr: number("0"),
+        alias: Ident::new("n"),
+    }];
+    let mut recursive = plain_select();
+    recursive.projection = vec![SelectItem::ExprWithAlias {
+        expr: binary(
+            Expr::Identifier(Ident::new("n")),
+            BinaryOperator::Plus,
+            number("1"),
+        ),
+        alias: Ident::new("n"),
+    }];
+    recursive.from = vec![TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(GENERATOR_CTE)]),
+            alias: None,
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    }];
+    recursive.selection = Some(binary(
+        binary(
+            Expr::Identifier(Ident::new("n")),
+            BinaryOperator::Plus,
+            number("1"),
+        ),
+        BinaryOperator::Lt,
+        number(rowcount.to_string()),
+    ));
+    let mut outer = plain_select();
+    outer.projection = vec![SelectItem::ExprWithAlias {
+        expr: Expr::Identifier(Ident::new("n")),
+        alias: Ident::new(GENERATOR_ROW),
+    }];
+    outer.from = vec![TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(GENERATOR_CTE)]),
+            alias: None,
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    }];
+    let query = Query {
+        with: Some(With {
+            with_token: AttachedToken::empty(),
+            recursive: true,
+            cte_tables: vec![Cte {
+                alias: TableAlias {
+                    explicit: false,
+                    name: Ident::new(GENERATOR_CTE),
+                    columns: Vec::new(),
+                    at: None,
+                },
+                query: Box::new(Query {
+                    with: None,
+                    body: Box::new(SetExpr::SetOperation {
+                        op: SetOperator::Union,
+                        set_quantifier: SetQuantifier::All,
+                        left: Box::new(SetExpr::Select(Box::new(anchor))),
+                        right: Box::new(SetExpr::Select(Box::new(recursive))),
+                    }),
+                    order_by: None,
+                    limit_clause: None,
+                    fetch: None,
+                    locks: Vec::new(),
+                    for_clause: None,
+                    settings: None,
+                    format_clause: None,
+                    pipe_operators: Vec::new(),
+                }),
+                from: None,
+                materialized: None,
+                closing_paren_token: AttachedToken::empty(),
+            }],
+        }),
+        body: Box::new(SetExpr::Select(Box::new(outer))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: alias.clone().or_else(|| {
+            Some(TableAlias {
+                explicit: false,
+                name: Ident::new("__sf_hidden_generator"),
+                columns: Vec::new(),
+                at: None,
+            })
+        }),
+        sample: None,
+    };
+    Ok(())
+}
+
+/// `RESULT_SCAN(LAST_QUERY_ID())` or `RESULT_SCAN('<id>')`.
+fn result_scan_handle(function: &Function) -> Result<String, EmulatorError> {
+    let FunctionArguments::List(list) = &function.args else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN requires a statement id".to_string(),
+        ));
+    };
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))) = list.args.first() else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN requires a statement id".to_string(),
+        ));
+    };
+    if let Some(text) = expression_text(argument) {
+        return Ok(text);
+    }
+    if let Expr::Function(inner) = argument
+        && object_name_last(&inner.name).eq_ignore_ascii_case("LAST_QUERY_ID")
+    {
+        return Ok("__last_query_id__".to_string());
+    }
+    Err(EmulatorError::Sql(
+        "RESULT_SCAN requires LAST_QUERY_ID() or a statement id string".to_string(),
+    ))
+}
+
+/// `SEQ4()` / `SEQ8()` read the generator's row counter.
+fn session_recent(
+    session: &Session,
+    handle: &str,
+) -> Result<crate::model::result::QueryResult, EmulatorError> {
+    let resolved = if handle == "__last_query_id__" {
+        session.last_result().map(|result| result.handle.clone())
+    } else {
+        Some(handle.to_string())
+    };
+    let Some(resolved) = resolved else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN: no previous statement in this session".to_string(),
+        ));
+    };
+    session
+        .recent_result(&resolved)
+        .cloned()
+        .ok_or_else(|| EmulatorError::Sql(format!("Statement {resolved} not found")))
+}
+
+fn rewrite_generator_sequence(select: &mut Select) {
+    let has_generator = select.from.iter().any(|element| {
+        factor_is_generator(&element.relation)
+            || element
+                .joins
+                .iter()
+                .any(|join| factor_is_generator(&join.relation))
+    });
+    if !has_generator {
+        return;
+    }
+    struct Sequence;
+    impl VisitorMut for Sequence {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let name = object_name_last(&function.name).to_uppercase();
+            if name == "SEQ4" || name == "SEQ8" {
+                *expr = Expr::Identifier(Ident::new(GENERATOR_ROW));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    for item in select.projection.iter_mut() {
+        let _ = item.visit(&mut Sequence);
+        if let SelectItem::UnnamedExpr(Expr::Identifier(ident)) = item
+            && ident.value == GENERATOR_ROW
+        {
+            *item = SelectItem::ExprWithAlias {
+                expr: Expr::Identifier(Ident::new(GENERATOR_ROW)),
+                alias: Ident::new("SEQ4"),
+            };
+        }
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        let _ = selection.visit(&mut Sequence);
+    }
+    for item in select.projection.iter_mut() {
+        if let SelectItem::Wildcard(options) = item
+            && is_plain_wildcard(options)
+        {
+            *item = SelectItem::ExprWithAlias {
+                expr: Expr::Identifier(Ident::new(GENERATOR_ROW)),
+                alias: Ident::new("SEQ4"),
+            };
+        }
+    }
+}
+
+fn factor_is_generator(factor: &TableFactor) -> bool {
+    let TableFactor::Derived { subquery, .. } = factor else {
+        return false;
+    };
+    subquery.with.as_ref().is_some_and(|with| {
+        with.cte_tables
+            .iter()
+            .any(|cte| cte.alias.name.value == GENERATOR_CTE)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ASOF JOIN
+// ---------------------------------------------------------------------------
+
+const ASOF_ROW: &str = "__sf_hidden_asof_row";
+
+/// `a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.k = b.k` keeps, for each
+/// `a` row, the single `b` row with the closest match at or before `a.ts`
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/asof-join>).
+///
+/// It is rewritten as a left join plus a row-number filter:
+///
+/// ```sql
+/// SELECT ... FROM (SELECT *, ROW_NUMBER() OVER () AS __sf_hidden_asof_row FROM a) a
+///   LEFT JOIN b ON a.k = b.k AND a.ts >= b.ts
+///  QUALIFY ROW_NUMBER() OVER (PARTITION BY a.__sf_hidden_asof_row ORDER BY b.ts DESC) = 1
+/// ```
+async fn rewrite_asof_join(select: &mut Select) -> Result<(), EmulatorError> {
+    if select.from.len() != 1 {
+        return Ok(());
+    }
+    let asof = select.from[0]
+        .joins
+        .iter()
+        .position(|join| matches!(join.join_operator, JoinOperator::AsOf { .. }));
+    let Some(index) = asof else {
+        return Ok(());
+    };
+    if select.from[0].joins.len() != 1 {
+        return Err(EmulatorError::Unsupported(
+            "ASOF JOIN is only supported as the single join of a FROM clause".to_string(),
+        ));
+    }
+    if select.distinct.is_some()
+        || !matches!(select.group_by, GroupByExpr::Expressions(ref expressions, _) if expressions.is_empty())
+        || select.projection.iter().any(projection_has_aggregate)
+    {
+        return Err(EmulatorError::Unsupported(
+            "ASOF JOIN combined with DISTINCT, GROUP BY or aggregate functions is not supported"
+                .to_string(),
+        ));
+    }
+    let join = select.from[0].joins.remove(index);
+    let JoinOperator::AsOf {
+        match_condition,
+        constraint,
+    } = join.join_operator
+    else {
+        unreachable!()
+    };
+    let (direction, ordering) = asof_ordering(&match_condition)?;
+    let left = select.from[0].relation.clone();
+    let left_alias = factor_alias(&left).ok_or_else(|| {
+        EmulatorError::Unsupported("ASOF JOIN needs an alias on the left row source".to_string())
+    })?;
+    let mut inner = plain_select();
+    inner.projection = vec![
+        SelectItem::Wildcard(WildcardAdditionalOptions::default()),
+        SelectItem::ExprWithAlias {
+            expr: window_function("row_number", Vec::new(), Vec::new()),
+            alias: Ident::new(ASOF_ROW),
+        },
+    ];
+    inner.from = vec![TableWithJoins {
+        relation: left,
+        joins: Vec::new(),
+    }];
+    select.from[0].relation = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(Query {
+            with: None,
+            body: Box::new(SetExpr::Select(Box::new(inner))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        alias: Some(TableAlias {
+            explicit: false,
+            name: Ident::new(left_alias.clone()),
+            columns: Vec::new(),
+            at: None,
+        }),
+        sample: None,
+    };
+    let constraint = match constraint {
+        JoinConstraint::On(condition) => JoinConstraint::On(binary(
+            Expr::Nested(Box::new(condition)),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(match_condition)),
+        )),
+        other => other,
+    };
+    select.from[0].joins.push(Join {
+        relation: join.relation,
+        global: false,
+        join_operator: JoinOperator::Left(constraint),
+    });
+
+    let partition = vec![Expr::CompoundIdentifier(vec![
+        Ident::new(left_alias),
+        Ident::new(ASOF_ROW),
+    ])];
+    let rank = binary(
+        window_function_partitioned(
+            "row_number",
+            vec![OrderByExpr {
+                expr: ordering,
+                options: OrderByOptions {
+                    asc: Some(direction),
+                    nulls_first: None,
+                },
+                with_fill: None,
+            }],
+            Vec::new(),
+            partition,
+        ),
+        BinaryOperator::Eq,
+        number("1"),
+    );
+    select.qualify = Some(match select.qualify.take() {
+        Some(existing) => binary(
+            Expr::Nested(Box::new(existing)),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(rank)),
+        ),
+        None => rank,
+    });
+    Ok(())
+}
+
+/// Which way the right-hand side must be ordered, and that ordering expression.
+fn asof_ordering(condition: &Expr) -> Result<(bool, Expr), EmulatorError> {
+    let Expr::BinaryOp { op, right, .. } = condition else {
+        return Err(EmulatorError::Unsupported(
+            "ASOF JOIN MATCH_CONDITION must be a comparison".to_string(),
+        ));
+    };
+    let direction = match op {
+        BinaryOperator::Gt | BinaryOperator::GtEq => false,
+        BinaryOperator::Lt | BinaryOperator::LtEq => true,
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "ASOF JOIN MATCH_CONDITION does not support the {other} operator"
+            )));
+        }
+    };
+    Ok((direction, right.as_ref().clone()))
+}
+
+// ---------------------------------------------------------------------------
+// MATCH_RECOGNIZE
+// ---------------------------------------------------------------------------
+
+/// Materialise `MATCH_RECOGNIZE` and expose its result as a temporary table.
+///
+/// The operator is a backtracking row-pattern match, which SQL cannot express, so
+/// it runs in [`crate::engine::match_recognize`] over the input rows and the
+/// result is registered like a Time Travel view.
+async fn rewrite_match_recognize(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::MatchRecognize {
+        table,
+        partition_by,
+        order_by,
+        measures,
+        rows_per_match,
+        after_match_skip,
+        pattern,
+        symbols,
+        alias,
+    } = factor
+    else {
+        return Ok(());
+    };
+    let spec = crate::engine::match_recognize::compile(
+        partition_by,
+        order_by,
+        measures,
+        rows_per_match.as_ref(),
+        after_match_skip.as_ref(),
+        pattern,
+        symbols,
+    )?;
+    let mut inner = table.as_ref().clone();
+    let alias = alias.clone();
+    // The destructured borrows of `factor` end here, so it can be replaced below.
+    rewrite_factor(session, &mut inner, scope).await?;
+    let table = crate::engine::match_recognize::materialize(session, &inner, &spec).await?;
+    let name = format!(
+        "__sf_hidden_match_recognize_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    session.context.register_table(
+        name.as_str(),
+        table as Arc<dyn datafusion::datasource::TableProvider>,
+    )?;
+    scope.register(name.clone());
+    *factor = TableFactor::Table {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        alias,
+        args: None,
+        with_hints: Vec::new(),
+        version: None,
+        with_ordinality: false,
+        partitions: Vec::new(),
+        json_path: None,
+        sample: None,
+        index_hints: Vec::new(),
+    };
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Correlated LATERAL (top-N per group)
+// ---------------------------------------------------------------------------
+
+const LATERAL_ROW: &str = "__sf_hidden_lateral_row";
+const LATERAL_KEY: &str = "__sf_hidden_lateral_key";
+
+/// Rewrite a correlated `LATERAL` subquery into a windowed join.
+///
+/// DataFusion has no lateral join, so the recognisable shape is rewritten:
+///
+/// ```sql
+/// FROM customers c, LATERAL (
+///        SELECT amount FROM orders o
+///         WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) latest
+/// ```
+///
+/// becomes
+///
+/// ```sql
+/// FROM customers c JOIN (
+///        SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id
+///                                     ORDER BY amount DESC) AS __sf_hidden_lateral_row
+///          FROM orders o) latest
+///   ON latest.customer_id = c.id AND latest.__sf_hidden_lateral_row <= 1
+/// ```
+///
+/// Only the top-N-per-group shape is supported: exactly one correlation equality
+/// in the subquery's `WHERE`, no outer references in its projection or elsewhere,
+/// and an optional `ORDER BY`/`LIMIT`. Anything else keeps failing in the planner.
+fn rewrite_lateral_join(select: &mut Select) -> Result<(), EmulatorError> {
+    let Some((base, lateral_index)) = find_lateral(select) else {
+        return Ok(());
+    };
+    let outer_alias = factor_alias(&select.from[base].relation).ok_or_else(|| {
+        EmulatorError::Unsupported("LATERAL needs an alias on the outer row source".to_string())
+    })?;
+    let plan = plan_lateral(&select.from[lateral_index], &outer_alias)?;
+    let join = Join {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(plan.query),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(&plan.alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        global: false,
+        join_operator: if plan.left {
+            JoinOperator::Left(JoinConstraint::On(plan.on))
+        } else {
+            JoinOperator::Inner(JoinConstraint::On(plan.on))
+        },
+    };
+    if lateral_index == base {
+        // `JOIN LATERAL`: replace the join with the rewritten one.
+        select.from[base].joins.clear();
+    } else {
+        select.from.remove(lateral_index);
+    }
+    select.from[base].joins.push(join);
+    coalesce_counts(select, &plan.alias, &plan.counts);
+    Ok(())
+}
+
+/// `l.count` becomes `COALESCE(l.count, 0)`, matching the aggregate over an empty
+/// input for outer rows the lateral did not match.
+fn coalesce_counts(select: &mut Select, lateral_alias: &str, counts: &[String]) {
+    if counts.is_empty() {
+        return;
+    }
+    struct Coalescer<'a> {
+        alias: &'a str,
+        counts: &'a [String],
+    }
+    impl VisitorMut for Coalescer<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::CompoundIdentifier(idents) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let [alias, column] = idents.as_slice() else {
+                return ControlFlow::Continue(());
+            };
+            if !alias.value.eq_ignore_ascii_case(self.alias)
+                || !self
+                    .counts
+                    .iter()
+                    .any(|count| count.eq_ignore_ascii_case(&column.value))
+            {
+                return ControlFlow::Continue(());
+            }
+            let reference = Expr::CompoundIdentifier(idents.clone());
+            *expr = Expr::Function(Function {
+                name: ObjectName::from(vec![Ident::new("coalesce")]),
+                uses_odbc_syntax: false,
+                parameters: FunctionArguments::None,
+                args: FunctionArguments::List(FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args: vec![
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(reference)),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(number("0"))),
+                    ],
+                    clauses: Vec::new(),
+                }),
+                filter: None,
+                null_treatment: None,
+                over: None,
+                within_group: Vec::new(),
+            });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut coalescer = Coalescer {
+        alias: lateral_alias,
+        counts,
+    };
+    for item in &mut select.projection {
+        let _ = item.visit(&mut coalescer);
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        let _ = selection.visit(&mut coalescer);
+    }
+    if let Some(having) = select.having.as_mut() {
+        let _ = having.visit(&mut coalescer);
+    }
+    if let Some(qualify) = select.qualify.as_mut() {
+        let _ = qualify.visit(&mut coalescer);
+    }
+}
+
+/// The index of the row source a lateral join is attached to, and of the lateral
+/// element itself.
+fn find_lateral(select: &Select) -> Option<(usize, usize)> {
+    for (base, element) in select.from.iter().enumerate() {
+        // `a, LATERAL (...)` — a following element.
+        for (candidate, other) in select.from.iter().enumerate().skip(base + 1) {
+            if is_lateral(&other.relation) && other.joins.is_empty() {
+                return Some((base, candidate));
+            }
+        }
+        // `a JOIN LATERAL (...) ON …` — a join of this element.
+        if element.joins.len() == 1 && is_lateral(&element.joins[0].relation) {
+            return Some((base, base));
+        }
+    }
+    None
+}
+
+fn is_lateral(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Derived { lateral: true, .. })
+}
+
+struct LateralPlan {
+    query: Query,
+    alias: String,
+    left: bool,
+    on: Expr,
+    /// `COUNT` outputs, which read as 0 when the outer row has no match.
+    counts: Vec<String>,
+}
+
+/// Build the windowed query and the join condition for one lateral factor.
+fn plan_lateral(element: &TableWithJoins, outer_alias: &str) -> Result<LateralPlan, EmulatorError> {
+    // `element` is either the lateral's own element or the base element carrying
+    // it as its only join.
+    let (factor, join) = if is_lateral(&element.relation) {
+        (&element.relation, None)
+    } else {
+        let join = &element.joins[0];
+        (&join.relation, Some(join))
+    };
+    let TableFactor::Derived {
+        subquery,
+        alias: Some(alias),
+        ..
+    } = factor
+    else {
+        return Err(EmulatorError::Unsupported(
+            "LATERAL without an alias is not supported".to_string(),
+        ));
+    };
+    let left = matches!(
+        join.map(|join| &join.join_operator),
+        Some(JoinOperator::Left(_)) | Some(JoinOperator::LeftOuter(_))
+    );
+    let alias = alias.name.value.clone();
+    let mut inner = subquery.as_ref().clone();
+    let SetExpr::Select(select) = inner.body.as_mut() else {
+        return Err(unsupported_lateral());
+    };
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return Err(unsupported_lateral());
+    }
+    let inner_alias = factor_alias(&select.from[0].relation).ok_or_else(unsupported_lateral)?;
+    let Some(selection) = select.selection.take() else {
+        return Err(unsupported_lateral());
+    };
+    let mut conjuncts = Vec::new();
+    split_and(selection, &mut conjuncts);
+    let mut correlation = Vec::new();
+    let mut remaining = Vec::new();
+    for conjunct in conjuncts {
+        match lateral_equality(&conjunct, &inner_alias, outer_alias) {
+            Some(pair) => correlation.push(pair),
+            None => remaining.push(conjunct),
+        }
+    }
+    if correlation.len() != 1 {
+        return Err(unsupported_lateral());
+    }
+    let (inner_column, outer_column) = correlation.into_iter().next().expect("one");
+    if remaining
+        .iter()
+        .any(|conjunct| references_alias(conjunct, outer_alias))
+    {
+        return Err(unsupported_lateral());
+    }
+    // Any other outer reference (projection, ORDER BY) is outside the shape.
+    let mut found_outer_use = false;
+    let _ = visit_expressions(&select.projection, |expression| {
+        if references_alias(expression, outer_alias) {
+            found_outer_use = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    for order_by in inner
+        .order_by
+        .iter()
+        .flat_map(|order_by| match &order_by.kind {
+            OrderByKind::Expressions(expressions) => expressions.clone(),
+            OrderByKind::All(_) => Vec::new(),
+        })
+    {
+        if references_alias(&order_by.expr, outer_alias) {
+            found_outer_use = true;
+        }
+    }
+    if found_outer_use {
+        return Err(unsupported_lateral());
+    }
+
+    let order_by = inner
+        .order_by
+        .take()
+        .map(|order_by| match order_by.kind {
+            OrderByKind::Expressions(expressions) => expressions,
+            OrderByKind::All(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let limit = limit_count(inner.limit_clause.take());
+    inner.fetch = None;
+    select.selection = remaining.into_iter().reduce(|left, right| {
+        binary(
+            Expr::Nested(Box::new(left)),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(right)),
+        )
+    });
+
+    // The correlation key has to be part of the derived table's output. When the
+    // subquery aggregates, it becomes a grouping key.
+    let aggregating = !matches!(select.group_by, GroupByExpr::Expressions(ref expressions, _) if expressions.is_empty())
+        || select.projection.iter().any(projection_has_aggregate);
+    let key = SelectItem::ExprWithAlias {
+        expr: Expr::Identifier(ident::quote(&inner_column)),
+        alias: Ident::new(LATERAL_KEY),
+    };
+    let mut left = left;
+    let mut counts: Vec<String> = Vec::new();
+    if aggregating {
+        match &mut select.group_by {
+            GroupByExpr::Expressions(expressions, _) => {
+                expressions.push(Expr::Identifier(ident::quote(&inner_column)));
+            }
+            GroupByExpr::All(_) => return Err(unsupported_lateral()),
+        }
+        // An aggregate over no rows still yields one row, so the outer row must
+        // survive: the join becomes a left join and COUNT reads as 0.
+        left = true;
+        for item in &select.projection {
+            let (expr, alias) = match item {
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+                SelectItem::UnnamedExpr(expr) => (expr, None),
+                _ => continue,
+            };
+            let Expr::Function(function) = expr else {
+                continue;
+            };
+            if object_name_last(&function.name).eq_ignore_ascii_case("count")
+                && let Some(alias) = alias
+            {
+                counts.push(alias);
+            }
+        }
+        select.projection.push(key);
+    } else {
+        select.projection.push(key);
+        if let Some(limit) = limit {
+            // `ROW_NUMBER()` picks the first `limit` rows per key.
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: window_function_partitioned(
+                    "row_number",
+                    order_by,
+                    Vec::new(),
+                    vec![Expr::Identifier(ident::quote(&inner_column))],
+                ),
+                alias: Ident::new(LATERAL_ROW),
+            });
+            let _ = limit;
+        }
+    }
+
+    let mut on = binary(
+        Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(LATERAL_KEY)]),
+        BinaryOperator::Eq,
+        Expr::CompoundIdentifier(vec![Ident::new(outer_alias), ident::quote(&outer_column)]),
+    );
+    if let Some(limit) = limit {
+        on = binary(
+            Expr::Nested(Box::new(on)),
+            BinaryOperator::And,
+            binary(
+                Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(LATERAL_ROW)]),
+                BinaryOperator::LtEq,
+                number(limit.to_string()),
+            ),
+        );
+    }
+    if let Some(join) = join
+        && let JoinOperator::Inner(JoinConstraint::On(condition))
+        | JoinOperator::Join(JoinConstraint::On(condition))
+        | JoinOperator::Left(JoinConstraint::On(condition))
+        | JoinOperator::LeftOuter(JoinConstraint::On(condition)) = &join.join_operator
+        && !matches!(condition, Expr::Value(value) if matches!(value.value, Value::Boolean(true)))
+    {
+        on = binary(
+            Expr::Nested(Box::new(condition.clone())),
+            BinaryOperator::And,
+            Expr::Nested(Box::new(on)),
+        );
+    }
+    Ok(LateralPlan {
+        query: inner,
+        alias,
+        left,
+        on,
+        counts,
+    })
+}
+
+fn limit_count(clause: Option<LimitClause>) -> Option<u64> {
+    let LimitClause::LimitOffset { limit, .. } = clause? else {
+        return None;
+    };
+    match limit {
+        Some(Expr::Value(value)) => match value.value {
+            Value::Number(text, _) => text.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unsupported_lateral() -> EmulatorError {
+    EmulatorError::Unsupported(
+        "LATERAL is only supported for the top-N-per-group shape: a single correlation equality \
+         in the subquery's WHERE, no other outer references, and an optional ORDER BY / LIMIT"
+            .to_string(),
+    )
+}
+
+fn split_and(expression: Expr, out: &mut Vec<Expr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = expression
+    {
+        split_and(*left, out);
+        split_and(*right, out);
+    } else {
+        out.push(expression);
+    }
+}
+
+/// `inner.column = outer.column` (either side), when it is the correlation.
+fn lateral_equality(
+    expression: &Expr,
+    inner_alias: &str,
+    outer_alias: &str,
+) -> Option<(String, String)> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expression
+    else {
+        return None;
+    };
+    let columns = |expr: &Expr| -> Option<(String, String)> {
+        let Expr::CompoundIdentifier(idents) = expr else {
+            return None;
+        };
+        let [qualifier, column] = idents.as_slice() else {
+            return None;
+        };
+        Some((qualifier.value.clone(), column.value.clone()))
+    };
+    let (left_alias, left_column) = columns(left)?;
+    let (right_alias, right_column) = columns(right)?;
+    if left_alias.eq_ignore_ascii_case(inner_alias) && right_alias.eq_ignore_ascii_case(outer_alias)
+    {
+        return Some((left_column, right_column));
+    }
+    if right_alias.eq_ignore_ascii_case(inner_alias) && left_alias.eq_ignore_ascii_case(outer_alias)
+    {
+        return Some((right_column, left_column));
+    }
+    None
+}
+
+fn references_alias(expression: &Expr, alias: &str) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(expression, |expression| {
+        if let Expr::CompoundIdentifier(idents) = expression
+            && idents.len() == 2
+            && idents[0].value.eq_ignore_ascii_case(alias)
+        {
+            found = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// Whether the factor carries an `AT`/`BEFORE`/`CHANGES` clause.
+fn has_version_clause(factor: &TableFactor) -> bool {
+    matches!(
+        factor,
+        TableFactor::Table {
+            version: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether the factor names a stored view.
+async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
+    let TableFactor::Table { name, .. } = factor else {
+        return false;
+    };
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return false,
+    };
+    session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await
+        .is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+/// Replace a reference to a view with the view's own query.
+///
+/// Views are stored as text and expanded here, so a view sees its base tables as
+/// they are at query time. Returns `true` when the factor was a view.
+async fn expand_view(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<bool, EmulatorError> {
+    let TableFactor::Table { name, alias, .. } = factor else {
+        return Ok(false);
+    };
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return Ok(false),
+    };
+    let Some(definition) = session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await
+    else {
+        return Ok(false);
+    };
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).map_err(|error| {
+        EmulatorError::Sql(format!(
+            "stored definition of view '{}' no longer parses: {error}",
+            definition.name
+        ))
+    })?;
+    let Some(Statement::Query(mut query)) = statements.into_iter().next() else {
+        return Err(EmulatorError::Sql(format!(
+            "stored definition of view '{}' is not a query",
+            definition.name
+        )));
+    };
+    scope.enter_view()?;
+    let outcome = rewrite_query(session, &mut query, scope).await;
+    scope.leave_view();
+    outcome?;
+    let alias = alias.clone().or_else(|| {
+        Some(TableAlias {
+            explicit: false,
+            name: Ident::new(object_name_last(name)),
+            columns: Vec::new(),
+            at: None,
+        })
+    });
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: query,
+        alias,
+        sample: None,
+    };
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Time Travel: AT / BEFORE / CHANGES
+// ---------------------------------------------------------------------------
+
+/// Replace a `FROM t AT(...)` / `BEFORE(...)` / `CHANGES(...)` reference with a
+/// temporary view of the Delta version(s) the clause selects.
+///
+/// The version is pinned on the `SnowflakeTable` provider itself, so the column
+/// mapping (hidden `TIMESTAMP_TZ` offsets, time columns, variants) still applies;
+/// the only difference from a normal read is the Delta version.
+async fn rewrite_time_travel(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::Table {
+        name,
+        alias,
+        version,
+        ..
+    } = factor
+    else {
+        return Ok(());
+    };
+    let version = version.take().expect("has_version checked");
+    let name = name.clone();
+    let alias = alias
+        .as_ref()
+        .map(|alias| alias.name.value.clone())
+        .unwrap_or_else(|| object_name_last(&name));
+    let parts = object_name_parts(&name);
+    let (database, schema, table) = match parts.as_slice() {
+        [table] => (
+            session.database.clone(),
+            session.schema.clone(),
+            table.clone(),
+        ),
+        [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+        [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+        _ => return Err(EmulatorError::InvalidIdentifier(name.to_string())),
+    };
+    let provider = session.table_provider(&database, &schema, &table).await?;
+    let Some(snowflake) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Err(EmulatorError::Unsupported(
+            "Time Travel is only supported for Delta-backed tables".to_string(),
+        ));
+    };
+    let snowflake = snowflake.clone();
+
+    let (temporary, provider) = match &version {
+        TableVersion::Function(expression) => {
+            let clause = time_travel::parse_clause(expression)?;
+            let resolved = time_travel::resolve_version(session, &snowflake, &clause).await?;
+            let versioned = snowflake.at_version(Some(resolved)).await?;
+            (
+                format!("__sf_hidden_time_travel_{resolved}"),
+                Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
+            )
+        }
+        TableVersion::VersionAsOf(expression) => {
+            let resolved = match &expression {
+                Expr::Value(value) => match &value.value {
+                    Value::Number(text, _) => text.parse::<u64>().map_err(|_| {
+                        EmulatorError::Sql(format!("invalid table version '{text}'"))
+                    })?,
+                    _ => return Err(EmulatorError::Sql("invalid table version".to_string())),
+                },
+                _ => return Err(EmulatorError::Sql("invalid table version".to_string())),
+            };
+            time_travel::check_retention(&snowflake, resolved).await?;
+            let versioned = snowflake.at_version(Some(resolved)).await?;
+            (
+                format!("__sf_hidden_time_travel_{resolved}"),
+                Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
+            )
+        }
+        TableVersion::Changes { at, end, .. } => {
+            let provider =
+                super::time_travel::changes_view(session, &snowflake, at, end.as_ref()).await?;
+            ("__sf_hidden_changes".to_string(), provider)
+        }
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "{other} is not supported by this emulator"
+            )));
+        }
+    };
+
+    // One temporary table per (query, table): the name is unique per statement.
+    let temporary = format!("{temporary}_{}", uuid::Uuid::new_v4().simple());
+    session
+        .context
+        .register_table(temporary.as_str(), provider)?;
+    scope.register(temporary.clone());
+
+    *factor = TableFactor::Table {
+        name: ObjectName::from(vec![Ident::new(temporary)]),
+        alias: Some(TableAlias {
+            explicit: false,
+            name: Ident::new(alias),
+            columns: Vec::new(),
+            at: None,
+        }),
+        args: None,
+        with_hints: Vec::new(),
+        version: None,
+        with_ordinality: false,
+        partitions: Vec::new(),
+        json_path: None,
+        sample: None,
+        index_hints: Vec::new(),
+    };
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// PIVOT / UNPIVOT
+// ---------------------------------------------------------------------------
+
+/// `PIVOT` becomes conditional aggregation
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/pivot>):
+///
+/// ```sql
+/// SELECT <group columns>,
+///        SUM(IFF(dept = 1, amount, NULL)) AS "1"
+///   FROM ...
+///  GROUP BY <group columns>
+/// ```
+async fn rewrite_pivot(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::Pivot {
+        table,
+        aggregate_functions,
+        value_column,
+        value_source,
+        default_on_null,
+        alias,
+    } = factor.clone()
+    else {
+        return Ok(());
+    };
+    if value_column.len() != 1 {
+        return Err(EmulatorError::Unsupported(
+            "PIVOT with more than one FOR column is not supported".to_string(),
+        ));
+    }
+    let pivot_column = value_column[0].clone();
+    let values = match value_source {
+        PivotValueSource::List(values) => values,
+        _ => {
+            return Err(EmulatorError::Unsupported(
+                "PIVOT ... FOR ... IN (ANY | <subquery>) is not supported; list the values \
+                 explicitly"
+                    .to_string(),
+            ));
+        }
+    };
+    let relation = relation_columns(session, &table, scope)
+        .await
+        .ok_or_else(|| {
+            EmulatorError::Unsupported(
+                "PIVOT needs the row source's column list, which cannot be resolved for this \
+                 FROM clause"
+                    .to_string(),
+            )
+        })?;
+    let referenced = pivot_referenced_columns(&aggregate_functions, &pivot_column);
+    let group_columns: Vec<String> = relation
+        .columns
+        .iter()
+        .filter(|column| {
+            !referenced
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
+        })
+        .cloned()
+        .collect();
+
+    let mut select = plain_select();
+    select.projection = group_columns
+        .iter()
+        .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(ident::quote(column))))
+        .collect();
+    let multiple = aggregate_functions.len() > 1;
+    for aggregate in &aggregate_functions {
+        for value in &values {
+            let column = pivot_output_name(value, aggregate, multiple);
+            let expression = conditional_aggregate(
+                aggregate,
+                &pivot_column,
+                &value.expr,
+                default_on_null.as_ref(),
+            );
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: expression,
+                alias: ident::quote(&column),
+            });
+        }
+    }
+    if !group_columns.is_empty() {
+        select.group_by = GroupByExpr::Expressions(
+            group_columns
+                .iter()
+                .map(|column| Expr::Identifier(ident::quote(column)))
+                .collect(),
+            Vec::new(),
+        );
+    }
+    select.from = vec![TableWithJoins {
+        relation: *table,
+        joins: Vec::new(),
+    }];
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(Query {
+            with: None,
+            body: Box::new(SetExpr::Select(Box::new(select))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        alias: alias.or_else(|| {
+            relation.qualifier.map(|name| TableAlias {
+                explicit: false,
+                name: Ident::new(name),
+                columns: Vec::new(),
+                at: None,
+            })
+        }),
+        sample: None,
+    };
+    Ok(())
+}
+
+/// Columns the aggregate functions and the `FOR` column mention, which therefore
+/// cannot be grouping columns.
+fn pivot_referenced_columns(aggregates: &[ExprWithAlias], pivot_column: &Expr) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push = |expr: &Expr| {
+        let _ = visit_expressions(expr, |expr| {
+            if let Expr::Identifier(ident) = expr {
+                names.push(ident.value.clone());
+            }
+            if let Expr::CompoundIdentifier(idents) = expr
+                && let Some(ident) = idents.last()
+            {
+                names.push(ident.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    };
+    push(pivot_column);
+    for aggregate in aggregates {
+        push(&aggregate.expr);
+    }
+    names
+}
+
+fn pivot_output_name(value: &ExprWithAlias, aggregate: &ExprWithAlias, multiple: bool) -> String {
+    let base = value
+        .alias
+        .as_ref()
+        .map(|alias| alias.value.clone())
+        .unwrap_or_else(|| match &value.expr {
+            Expr::Value(value) => match &value.value {
+                Value::SingleQuotedString(text)
+                | Value::DoubleQuotedString(text)
+                | Value::Number(text, _) => text.clone(),
+                other => other.to_string(),
+            },
+            other => other.to_string(),
+        });
+    // An aggregate alias (or, with several aggregates, the function name) is
+    // appended as `_ALIAS` / `_FUNCTION`.
+    let suffix = aggregate
+        .alias
+        .as_ref()
+        .map(|alias| alias.value.clone())
+        .or_else(|| {
+            multiple.then(|| match &aggregate.expr {
+                Expr::Function(function) => object_name_last(&function.name).to_uppercase(),
+                _ => String::new(),
+            })
+        })
+        .unwrap_or_default();
+    if suffix.is_empty() {
+        base
+    } else {
+        format!("{base}_{}", suffix.to_uppercase())
+    }
+}
+
+/// `AGG(IFF(<pivot column> = <value>, <arg>, NULL) ...)`, or `AGG(1)` counting
+/// matches for `COUNT(*)`.
+fn conditional_aggregate(
+    aggregate: &ExprWithAlias,
+    pivot_column: &Expr,
+    value: &Expr,
+    default_on_null: Option<&Expr>,
+) -> Expr {
+    let Expr::Function(function) = &aggregate.expr else {
+        return aggregate.expr.clone();
+    };
+    let condition = binary(pivot_column.clone(), BinaryOperator::Eq, value.clone());
+    let mut function = function.clone();
+    if let FunctionArguments::List(list) = &function.args {
+        let mut args = Vec::with_capacity(list.args.len());
+        for argument in &list.args {
+            args.push(match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(number("1")))
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Case {
+                        case_token: AttachedToken::empty(),
+                        end_token: AttachedToken::empty(),
+                        operand: None,
+                        conditions: vec![CaseWhen {
+                            condition: condition.clone(),
+                            result: expr.clone(),
+                        }],
+                        else_result: Some(Box::new(Expr::Value(Value::Null.into()))),
+                    }))
+                }
+                other => other.clone(),
+            });
+        }
+        function.args = FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: list.duplicate_treatment,
+            args,
+            clauses: list.clauses.clone(),
+        });
+    }
+    let aggregated = Expr::Function(function);
+    match default_on_null {
+        Some(default) => Expr::Function(Function {
+            name: ObjectName::from(vec![Ident::new("coalesce")]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(aggregated)),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(default.clone())),
+                ],
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        }),
+        None => aggregated,
+    }
+}
+
+/// `UNPIVOT` becomes a `UNION ALL` of one branch per column
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/unpivot>).
+async fn rewrite_unpivot(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::Unpivot {
+        table,
+        value,
+        name,
+        columns,
+        null_inclusion,
+        alias,
+    } = factor.clone()
+    else {
+        return Ok(());
+    };
+    let relation = relation_columns(session, &table, scope)
+        .await
+        .ok_or_else(|| {
+            EmulatorError::Unsupported(
+                "UNPIVOT needs the row source's column list, which cannot be resolved for this \
+                 FROM clause"
+                    .to_string(),
+            )
+        })?;
+    let unpivoted: Vec<String> = columns
+        .iter()
+        .map(|column| match &column.expr {
+            Expr::Identifier(ident) => ident.value.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    let other_columns: Vec<String> = relation
+        .columns
+        .iter()
+        .filter(|column| {
+            !unpivoted
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
+        })
+        .cloned()
+        .collect();
+    let include_nulls = matches!(null_inclusion, Some(NullInclusion::IncludeNulls));
+    let mut branches: Vec<SetExpr> = Vec::new();
+    for (index, column) in columns.iter().enumerate() {
+        let mut select = plain_select();
+        select.projection = other_columns
+            .iter()
+            .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(ident::quote(column))))
+            .collect();
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: column.expr.clone(),
+            alias: ident::quote(&value.to_string()),
+        });
+        let label = match &column.alias {
+            Some(alias) => alias.value.clone(),
+            None => unpivoted[index].clone(),
+        };
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::Value(Value::SingleQuotedString(label).into()),
+            alias: ident::quote(&name.value),
+        });
+        if !include_nulls {
+            select.selection = Some(Expr::IsNotNull(Box::new(column.expr.clone())));
+        }
+        select.from = vec![TableWithJoins {
+            relation: (*table).clone(),
+            joins: Vec::new(),
+        }];
+        branches.push(SetExpr::Select(Box::new(select)));
+    }
+    let mut body = branches.remove(0);
+    for branch in branches {
+        body = SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left: Box::new(body),
+            right: Box::new(branch),
+        };
+    }
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(Query {
+            with: None,
+            body: Box::new(body),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        alias: alias.or_else(|| {
+            relation.qualifier.map(|name| TableAlias {
+                explicit: false,
+                name: Ident::new(name),
+                columns: Vec::new(),
+                at: None,
+            })
+        }),
+        sample: None,
+    };
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CONNECT BY
+// ---------------------------------------------------------------------------
+
+const CONNECT_BY_CTE: &str = "__sf_connect_by";
+const CONNECT_BY_LEVEL: &str = "__sf_hidden_level";
+const CONNECT_BY_ROOT: &str = "__sf_hidden_root_";
+const CONNECT_BY_PATH: &str = "__sf_hidden_path";
+
+/// Rewrite `SELECT ... START WITH ... CONNECT BY ...` into a recursive CTE
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/connect-by>).
+///
+/// The CTE carries the source columns plus a hidden `LEVEL`, so the original
+/// select list, `WHERE`, `GROUP BY` and `ORDER BY` keep working unchanged once
+/// the hierarchy has been materialised. `WHERE` filters the hierarchy, which is
+/// what the documentation specifies ("filters in a WHERE clause are processed
+/// after the CONNECT BY").
+async fn build_connect_by(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) -> Result<Cte, EmulatorError> {
+    let clauses = std::mem::take(&mut select.connect_by);
+    let mut start_with = None;
+    let mut relationships = Vec::new();
+    for clause in clauses {
+        match clause {
+            ConnectByKind::StartWith { condition, .. } => start_with = Some(*condition),
+            ConnectByKind::ConnectBy {
+                relationships: conditions,
+                ..
+            } => relationships.extend(conditions),
+        }
+    }
+    if relationships.is_empty() {
+        return Err(EmulatorError::Sql(
+            "CONNECT BY requires at least one relationship".to_string(),
+        ));
+    }
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return Err(EmulatorError::Unsupported(
+            "CONNECT BY is only implemented for a single table or view; joins inside the \
+             hierarchical source are not supported"
+                .to_string(),
+        ));
+    }
+    let relation = relation_columns(session, &select.from[0].relation, scope)
+        .await
+        .ok_or_else(|| {
+            EmulatorError::Unsupported(
+                "CONNECT BY needs the row source's column list, which cannot be resolved for \
+                 this FROM clause"
+                    .to_string(),
+            )
+        })?;
+    let source_alias = relation.qualifier.clone();
+    let columns = relation.columns.clone();
+    let parent = "p";
+
+    // Pseudo-columns referenced by the query become hidden CTE columns.
+    let roots = connect_by_roots(select);
+    let paths = connect_by_paths(select);
+
+    let source_columns = || -> Vec<SelectItem> {
+        columns
+            .iter()
+            .map(|column| {
+                // Always qualified: the recursive term joins the source to the
+                // CTE, so an unqualified column would be ambiguous.
+                SelectItem::ExprWithAlias {
+                    expr: column_ident(source_alias.as_deref(), column, true),
+                    alias: ident::quote(column),
+                }
+            })
+            .collect()
+    };
+
+    let mut anchor = plain_select();
+    anchor.projection = source_columns();
+    anchor.projection.push(SelectItem::ExprWithAlias {
+        expr: number("1"),
+        alias: Ident::new(CONNECT_BY_LEVEL),
+    });
+    for root in &roots {
+        anchor.projection.push(SelectItem::ExprWithAlias {
+            expr: column_ident(source_alias.as_deref(), root, false),
+            alias: Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+        });
+    }
+    for (index, path) in paths.iter().enumerate() {
+        anchor.projection.push(SelectItem::ExprWithAlias {
+            expr: column_ident(source_alias.as_deref(), &path.column, false),
+            alias: Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        });
+    }
+    anchor.from = select.from.clone();
+    anchor.selection = start_with;
+
+    let mut recursive = plain_select();
+    recursive.projection = source_columns();
+    recursive.projection.push(SelectItem::ExprWithAlias {
+        expr: binary(
+            Expr::CompoundIdentifier(vec![Ident::new(parent), Ident::new(CONNECT_BY_LEVEL)]),
+            BinaryOperator::Plus,
+            number("1"),
+        ),
+        alias: Ident::new(CONNECT_BY_LEVEL),
+    });
+    for root in &roots {
+        recursive.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![
+                Ident::new(parent),
+                Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+            ]),
+            alias: Ident::new(format!("{CONNECT_BY_ROOT}{root}")),
+        });
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let separator = path.separator.clone();
+        let mut step = Expr::CompoundIdentifier(vec![
+            Ident::new(parent),
+            Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        ]);
+        step = binary(step, BinaryOperator::StringConcat, separator);
+        step = binary(
+            step,
+            BinaryOperator::StringConcat,
+            column_ident(source_alias.as_deref(), &path.column, true),
+        );
+        recursive.projection.push(SelectItem::ExprWithAlias {
+            expr: step,
+            alias: Ident::new(format!("{CONNECT_BY_PATH}_{index}")),
+        });
+    }
+    recursive.from = select.from.clone();
+    recursive.from.push(TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(CONNECT_BY_CTE)]),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(parent),
+                columns: Vec::new(),
+                at: None,
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    });
+    // `PRIOR x` refers to the parent row; `LEVEL` bounds the recursion so that
+    // cyclic data terminates instead of looping forever.
+    let mut conditions = Vec::new();
+    for relationship in relationships {
+        let mut condition = prior_to_parent(relationship, parent);
+        // The side of the predicate without `PRIOR` belongs to the source row,
+        // which shares its column names with the parent CTE row.
+        if let Some(alias) = source_alias.as_deref() {
+            qualify_source_side(&mut condition, alias);
+        }
+        conditions.push(condition);
+    }
+    conditions.push(binary(
+        Expr::CompoundIdentifier(vec![Ident::new(parent), Ident::new(CONNECT_BY_LEVEL)]),
+        BinaryOperator::Lt,
+        number("1000"),
+    ));
+    // `conditions` always contains at least the recursion guard.
+    recursive.selection = Some(
+        conditions
+            .into_iter()
+            .reduce(|left, right| {
+                binary(
+                    Expr::Nested(Box::new(left)),
+                    BinaryOperator::And,
+                    Expr::Nested(Box::new(right)),
+                )
+            })
+            .expect("CONNECT BY conditions"),
+    );
+
+    let mut cte_columns: Vec<TableAliasColumnDef> = columns
+        .iter()
+        .map(|column| TableAliasColumnDef::from_name(column.clone()))
+        .collect();
+    cte_columns.push(TableAliasColumnDef::from_name(CONNECT_BY_LEVEL));
+    for root in &roots {
+        cte_columns.push(TableAliasColumnDef::from_name(format!(
+            "{CONNECT_BY_ROOT}{root}"
+        )));
+    }
+    for index in 0..paths.len() {
+        cte_columns.push(TableAliasColumnDef::from_name(format!(
+            "{CONNECT_BY_PATH}_{index}"
+        )));
+    }
+
+    // The outer query now reads the hierarchy through the CTE, keeping the
+    // original qualifier so `t.col` references still resolve.
+    rewrite_pseudo_columns(select, order_by, source_alias.as_deref(), &roots, &paths);
+    select.from = vec![TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(CONNECT_BY_CTE)]),
+            alias: source_alias.clone().map(|name| TableAlias {
+                explicit: false,
+                name: Ident::new(name),
+                columns: Vec::new(),
+                at: None,
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    }];
+
+    Ok(Cte {
+        alias: TableAlias {
+            explicit: false,
+            name: Ident::new(CONNECT_BY_CTE),
+            columns: cte_columns,
+            at: None,
+        },
+        query: Box::new(Query {
+            with: None,
+            body: Box::new(SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier: SetQuantifier::All,
+                left: Box::new(SetExpr::Select(Box::new(anchor))),
+                right: Box::new(SetExpr::Select(Box::new(recursive))),
+            }),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }),
+        from: None,
+        materialized: None,
+        closing_paren_token: AttachedToken::empty(),
+    })
+}
+
+/// Column names referenced as `CONNECT_BY_ROOT <column>`.
+fn connect_by_roots(select: &Select) -> Vec<String> {
+    pseudo_column_arguments(select, "CONNECT_BY_ROOT")
+}
+
+/// `SYS_CONNECT_BY_PATH(<column>, <separator>)` occurrences.
+fn connect_by_paths(select: &Select) -> Vec<PathSpec> {
+    struct Collector {
+        paths: Vec<PathSpec>,
+    }
+    impl VisitorMut for Collector {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            if !object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") {
+                return ControlFlow::Continue(());
+            }
+            let FunctionArguments::List(list) = &function.args else {
+                return ControlFlow::Continue(());
+            };
+            let mut arguments = list.args.iter().filter_map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident))) => {
+                    Some(Some(ident.value.clone()))
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expression_text(expr)),
+                _ => None,
+            });
+            let Some(Some(column)) = arguments.next() else {
+                return ControlFlow::Continue(());
+            };
+            let separator = arguments
+                .next()
+                .flatten()
+                .map(|text| Expr::Value(Value::SingleQuotedString(text).into()))
+                .unwrap_or_else(|| {
+                    Expr::Value(Value::SingleQuotedString(" -> ".to_string()).into())
+                });
+            let separator_text = expression_text(&separator).unwrap_or_else(|| " -> ".to_string());
+            self.paths.push(PathSpec {
+                column,
+                separator,
+                separator_text,
+            });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collector = Collector { paths: Vec::new() };
+    let mut copy = select.clone();
+    let _ = copy.visit(&mut collector);
+    collector.paths
+}
+
+#[derive(Clone)]
+struct PathSpec {
+    column: String,
+    separator: Expr,
+    separator_text: String,
+}
+
+/// `CONNECT_BY_ROOT (x)` keeps the parentheses as an `Expr::Nested`.
+fn unwrap_nested(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unwrap_nested(inner),
+        other => other,
+    }
+}
+
+fn expression_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text.clone()),
+            _ => None,
+        },
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        _ => None,
+    }
+}
+
+fn pseudo_column_arguments(select: &Select, name: &str) -> Vec<String> {
+    struct Collector {
+        name: String,
+        columns: Vec<String>,
+    }
+    impl VisitorMut for Collector {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            // `CONNECT_BY_ROOT x` parses as a prefix operator, not a call.
+            if let Expr::Prefixed { prefix, value } = expr
+                && prefix.value.eq_ignore_ascii_case(&self.name)
+                && let Expr::Identifier(ident) = unwrap_nested(value)
+            {
+                self.columns.push(ident.value.clone());
+                return ControlFlow::Continue(());
+            }
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            if !object_name_last(&function.name).eq_ignore_ascii_case(&self.name) {
+                return ControlFlow::Continue(());
+            }
+            if let FunctionArguments::List(list) = &function.args
+                && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = list.args.first()
+                && let Expr::Identifier(ident) = expr
+            {
+                self.columns.push(ident.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collector = Collector {
+        name: name.to_string(),
+        columns: Vec::new(),
+    };
+    let mut copy = select.clone();
+    let _ = copy.visit(&mut collector);
+    collector.columns.sort();
+    collector.columns.dedup();
+    collector.columns
+}
+
+/// `PRIOR x` in a `CONNECT BY` predicate becomes `p.x` (the parent row).
+fn prior_to_parent(expr: Expr, parent: &str) -> Expr {
+    struct PriorRewriter {
+        parent: String,
+    }
+    impl VisitorMut for PriorRewriter {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Prior(inner) = expr {
+                let mut replacement = inner.as_ref().clone();
+                qualify_columns(&mut replacement, &self.parent);
+                *expr = replacement;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expression = expr;
+    let _ = expression.visit(&mut PriorRewriter {
+        parent: parent.to_string(),
+    });
+    expression
+}
+
+/// Qualify bare column references with the source alias, leaving the parent
+/// (`p.`) side alone.
+fn qualify_source_side(expr: &mut Expr, qualifier: &str) {
+    struct Qualifier {
+        qualifier: String,
+    }
+    impl VisitorMut for Qualifier {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr
+                && !ident.value.eq_ignore_ascii_case("level")
+            {
+                *expr = Expr::CompoundIdentifier(vec![
+                    Ident::new(self.qualifier.clone()),
+                    ident.clone(),
+                ]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = expr.visit(&mut Qualifier {
+        qualifier: qualifier.to_string(),
+    });
+}
+
+fn qualify_columns(expr: &mut Expr, qualifier: &str) {
+    struct Qualifier {
+        qualifier: String,
+    }
+    impl VisitorMut for Qualifier {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr {
+                *expr = Expr::CompoundIdentifier(vec![
+                    Ident::new(self.qualifier.clone()),
+                    ident.clone(),
+                ]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = expr.visit(&mut Qualifier {
+        qualifier: qualifier.to_string(),
+    });
+}
+
+/// `LEVEL`, `CONNECT_BY_ROOT x` and `SYS_CONNECT_BY_PATH` now read the CTE's
+/// hidden columns.
+fn rewrite_pseudo_columns(
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    alias: Option<&str>,
+    roots: &[String],
+    paths: &[PathSpec],
+) {
+    let alias = alias.map(|alias| alias.to_string());
+    for item in select.projection.iter_mut() {
+        let mut visitor = PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: true,
+            level_output: None,
+            path_output: 0,
+        };
+        let _ = item.visit(&mut visitor);
+        // A pseudo-column that is projected bare would be stripped as an
+        // implementation detail, so it is given back its documented name.
+        if let SelectItem::UnnamedExpr(expr) = item
+            && let Some(name) = hidden_pseudo_alias(expr, roots, paths)
+        {
+            let expr = expr.clone();
+            *item = SelectItem::ExprWithAlias {
+                expr,
+                alias: ident::quote(&name),
+            };
+        }
+    }
+    if let Some(order_by) = order_by {
+        let _ = order_by.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(selection) = select.selection.as_mut() {
+        let _ = selection.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(having) = select.having.as_mut() {
+        let _ = having.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let Some(qualify) = select.qualify.as_mut() {
+        let _ = qualify.visit(&mut PseudoColumns {
+            alias: alias.clone(),
+            roots,
+            paths,
+            projected: false,
+            level_output: None,
+            path_output: 0,
+        });
+    }
+    if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+        for expression in expressions {
+            let _ = expression.visit(&mut PseudoColumns {
+                alias: alias.clone(),
+                roots,
+                paths,
+                projected: false,
+                level_output: None,
+                path_output: 0,
+            });
+        }
+    }
+}
+
+/// The documented output name of a rewritten pseudo-column reference.
+fn hidden_pseudo_alias(expr: &Expr, roots: &[String], paths: &[PathSpec]) -> Option<String> {
+    let Expr::CompoundIdentifier(idents) = expr else {
+        return None;
+    };
+    let name = idents.last()?.value.clone();
+    if name == CONNECT_BY_LEVEL {
+        return Some("LEVEL".to_string());
+    }
+    if let Some(root) = name.strip_prefix(CONNECT_BY_ROOT)
+        && roots.iter().any(|column| column == root)
+    {
+        return Some(root.to_string());
+    }
+    if let Some(index) = name.strip_prefix(&format!("{CONNECT_BY_PATH}_"))
+        && let Ok(index) = index.parse::<usize>()
+        && let Some(path) = paths.get(index)
+    {
+        return Some(format!(
+            "SYS_CONNECT_BY_PATH({}, {})",
+            path.column, path.separator_text
+        ));
+    }
+    None
+}
+
+struct PseudoColumns<'a> {
+    alias: Option<String>,
+    roots: &'a [String],
+    paths: &'a [PathSpec],
+    projected: bool,
+    level_output: Option<Expr>,
+    path_output: usize,
+}
+
+impl VisitorMut for PseudoColumns<'_> {
+    type Break = ();
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let reference = |column: &str, alias: &Option<String>| match alias {
+            Some(alias) => {
+                Expr::CompoundIdentifier(vec![Ident::new(alias.clone()), Ident::new(column)])
+            }
+            None => Expr::Identifier(Ident::new(column)),
+        };
+        match expr {
+            Expr::Identifier(ident)
+                if ident.value.eq_ignore_ascii_case("level") && ident.quote_style.is_none() =>
+            {
+                let reference = reference(CONNECT_BY_LEVEL, &self.alias);
+                if self.projected {
+                    self.level_output = Some(reference.clone());
+                }
+                *expr = reference;
+            }
+            Expr::CompoundIdentifier(idents)
+                if idents
+                    .last()
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("level"))
+                    && idents.len() == 2 =>
+            {
+                let reference = reference(CONNECT_BY_LEVEL, &self.alias);
+                if self.projected {
+                    self.level_output = Some(reference.clone());
+                }
+                *expr = reference;
+            }
+            // sqlparser reads `CONNECT_BY_ROOT x` as a prefix operator.
+            Expr::Prefixed { prefix, value }
+                if prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                let Expr::Identifier(ident) = unwrap_nested(value) else {
+                    return ControlFlow::Continue(());
+                };
+                let column = ident.value.clone();
+                if !self.roots.iter().any(|root| root == &column) {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
+            }
+            Expr::Function(function)
+                if object_name_last(&function.name).eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+            {
+                let column = match &function.args {
+                    FunctionArguments::List(list) => {
+                        list.args.first().and_then(|argument| match argument {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(
+                                ident,
+                            ))) => Some(ident.value.clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                let Some(column) = column else {
+                    return ControlFlow::Continue(());
+                };
+                if !self.roots.iter().any(|root| root == &column) {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
+            }
+            Expr::Function(function)
+                if object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
+            {
+                let index = self.path_output;
+                self.path_output += 1;
+                if index >= self.paths.len() {
+                    return ControlFlow::Continue(());
+                }
+                *expr = reference(&format!("{CONNECT_BY_PATH}_{index}"), &self.alias);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SAMPLE / TABLESAMPLE
+// ---------------------------------------------------------------------------
+
+/// The `SAMPLE`/`TABLESAMPLE` clause of a row source, if any.
+fn table_sample(factor: &TableFactor) -> Option<TableSample> {
+    match factor {
+        TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. } => {
+            sample.as_ref().map(|kind| match kind {
+                TableSampleKind::BeforeTableAlias(sample)
+                | TableSampleKind::AfterTableAlias(sample) => (**sample).clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn clear_table_sample(factor: &mut TableFactor) {
+    match factor {
+        TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. } => *sample = None,
+        _ => {}
+    }
+}
+
+/// Snowflake `SAMPLE` (<https://docs.snowflake.com/en/sql-reference/constructs/sample>):
+/// a percentage keeps each row with that probability, `n ROWS` returns exactly
+/// `n` rows, and `SEED` makes both deterministic. `BERNOULLI`/`ROW` and
+/// `SYSTEM`/`BLOCK` are both implemented as per-row sampling, the only
+/// difference being that block sampling is approximated (documented in the
+/// README).
+async fn rewrite_sample(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let Some(sample) = table_sample(factor) else {
+        return Ok(());
+    };
+    let columns = match relation_columns(session, factor, scope).await {
+        Some(relation) => relation.columns,
+        None => {
+            return Err(EmulatorError::Unsupported(
+                "SAMPLE needs the row source's column list, which cannot be resolved for this \
+                 FROM clause"
+                    .to_string(),
+            ));
+        }
+    };
+    let TableSampleQuantity { value, unit, .. } = sample.quantity.ok_or_else(|| {
+        EmulatorError::Sql("SAMPLE requires a percentage or a row count".to_string())
+    })?;
+    let seed = match sample.seed.as_ref() {
+        Some(seed) => match &seed.value.value {
+            Value::Number(text, _) => text
+                .parse::<i64>()
+                .map_err(|_| EmulatorError::Sql(format!("invalid SAMPLE seed '{text}'")))?,
+            other => {
+                return Err(EmulatorError::Sql(format!(
+                    "invalid SAMPLE seed '{other}': expected an integer"
+                )));
+            }
+        },
+        // Snowflake draws a fresh random seed for every execution when none is
+        // given, so the emulator does the same.
+        None => fresh_seed(),
+    };
+    let alias = factor_alias(factor);
+    let mut inner = factor.clone();
+    clear_table_sample(&mut inner);
+
+    let sample_call = |values: &[String]| {
+        let mut arguments = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+            Value::Number(seed.to_string(), false).into(),
+        )))];
+        arguments.extend(values.iter().map(|column| {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident::quote(
+                column,
+            ))))
+        }));
+        Expr::Function(Function {
+            name: ObjectName::from(vec![Ident::new(crate::engine::sample_udf::SAMPLE_FUNCTION)]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: arguments,
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        })
+    };
+
+    let mut select = plain_select();
+    select.projection = columns
+        .iter()
+        .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(ident::quote(column))))
+        .collect();
+    select.from = vec![TableWithJoins {
+        relation: inner,
+        joins: Vec::new(),
+    }];
+    let mut query = Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+
+    let rows = matches!(unit, Some(TableSampleUnit::Rows));
+    if rows {
+        let count = match &value {
+            Expr::Value(value) => match &value.value {
+                Value::Number(text, _) => text.parse::<u64>().map_err(|_| {
+                    EmulatorError::Sql(format!("invalid SAMPLE row count '{text}'"))
+                })?,
+                other => {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SAMPLE row count '{other}'"
+                    )));
+                }
+            },
+            _ => {
+                return Err(EmulatorError::Sql(
+                    "invalid SAMPLE row count: expected a non-negative integer constant"
+                        .to_string(),
+                ));
+            }
+        };
+        // Exactly `n` rows, chosen deterministically by the row hash.
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: sample_call(&columns),
+                alias: Ident::new("__sf_hidden_sample_key"),
+            });
+        }
+        query.order_by = Some(OrderBy {
+            kind: OrderByKind::Expressions(vec![OrderByExpr {
+                expr: Expr::Identifier(Ident::new("__sf_hidden_sample_key")),
+                options: OrderByOptions::default(),
+                with_fill: None,
+            }]),
+            interpolate: None,
+        });
+        set_limit(&mut query, Some(number(count.to_string())));
+        // The hash column is an implementation detail: project the source
+        // columns again from the sampled rows.
+        query = strip_hidden_projection(&columns, query);
+    } else {
+        let percent = match &value {
+            Expr::Value(value) => match &value.value {
+                Value::Number(text, _) => text.parse::<f64>().map_err(|_| {
+                    EmulatorError::Sql(format!("invalid SAMPLE percentage '{text}'"))
+                })?,
+                other => {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SAMPLE percentage '{other}'"
+                    )));
+                }
+            },
+            _ => {
+                return Err(EmulatorError::Sql(
+                    "invalid SAMPLE percentage: expected a numeric constant".to_string(),
+                ));
+            }
+        };
+        if !(0.0..=100.0).contains(&percent) {
+            return Err(EmulatorError::Sql(format!(
+                "SAMPLE percentage {percent} must be between 0 and 100"
+            )));
+        }
+        let threshold = Expr::Value(Value::Number(format!("{}", percent / 100.0), false).into());
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.selection = Some(binary(sample_call(&columns), BinaryOperator::Lt, threshold));
+        }
+    }
+
+    *factor = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: Ident::new(alias.unwrap_or_else(|| "__sf_sample".to_string())),
+            columns: Vec::new(),
+            at: None,
+        }),
+        sample: None,
+    };
+    Ok(())
+}
+
+/// Re-project the visible columns of a wrapped query so the hidden sampling key
+/// does not leak into the result.
+fn strip_hidden_projection(columns: &[String], inner: Query) -> Query {
+    const INNER_ALIAS: &str = "__sf_hidden_sample";
+    let mut select = plain_select();
+    select.projection = columns
+        .iter()
+        .map(|column| {
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                Ident::new(INNER_ALIAS),
+                ident::quote(column),
+            ]))
+        })
+        .collect();
+    select.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(INNER_ALIAS),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
+fn factor_alias(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { alias, name, .. } => Some(
+            alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| object_name_last(name)),
+        ),
+        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
+        _ => None,
+    }
+}
+
+fn fresh_seed() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or(42)
+}
+
+/// `SELECT ... INTO :var` is Snowflake Scripting only
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/into>), and the
+/// emulator has no scripting runtime.
+fn reject_select_into(select: &mut Select) -> Result<(), EmulatorError> {
+    if select.into.take().is_some() {
+        return Err(EmulatorError::Unsupported(
+            "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator does \
+             not implement"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Row-source columns
+// ---------------------------------------------------------------------------
+
+/// Columns produced by a row source, or `None` when they cannot be resolved
+/// without planning (table functions other than `FLATTEN`, semantic views, …).
+pub async fn relation_columns(
+    session: &Session,
+    factor: &TableFactor,
+    scope: &Scope,
+) -> Option<Relation> {
+    match factor {
+        TableFactor::Table {
+            name, alias, args, ..
+        } => {
+            if args.is_some() {
+                return None;
+            }
+            let columns = match scope.cte(&object_name_last(name)) {
+                Some(columns) => columns.clone(),
+                None => table_columns(session, name).await?,
+            };
+            Some(Relation {
+                qualifier: Some(
+                    alias
+                        .as_ref()
+                        .map(|alias| alias.name.value.clone())
+                        .unwrap_or_else(|| object_name_last(name)),
+                ),
+                columns: apply_alias_columns(columns, alias.as_ref()),
+            })
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            // `FROM (VALUES ...) AS v(a, b)` is a derived table over a `VALUES`
+            // body; its column names only exist in the alias.
+            let columns = match Box::pin(query_output_columns(session, subquery, scope)).await {
+                Some(columns) => columns,
+                None => alias
+                    .as_ref()
+                    .map(|alias| {
+                        alias
+                            .columns
+                            .iter()
+                            .map(|column| column.name.value.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            Some(Relation {
+                qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
+                columns: apply_alias_columns(columns, alias.as_ref()),
+            })
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            let mut relation =
+                Box::pin(relation_columns(session, &table_with_joins.relation, scope)).await?;
+            for join in &table_with_joins.joins {
+                let joined = Box::pin(relation_columns(session, &join.relation, scope)).await?;
+                relation.columns.extend(joined.columns);
+            }
+            if let Some(alias) = alias {
+                relation.qualifier = Some(alias.name.value.clone());
+            }
+            Some(relation)
+        }
+        TableFactor::Function { name, alias, .. } => {
+            if !object_name_last(name).eq_ignore_ascii_case("flatten") {
+                return None;
+            }
+            Some(Relation {
+                qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
+                columns: apply_alias_columns(flatten_columns(), alias.as_ref()),
+            })
+        }
+        TableFactor::TableFunction { expr, alias } => {
+            let Expr::Function(function) = expr else {
+                return None;
+            };
+            if !object_name_last(&function.name).eq_ignore_ascii_case("flatten") {
+                return None;
+            }
+            Some(Relation {
+                qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
+                columns: apply_alias_columns(flatten_columns(), alias.as_ref()),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The columns `FLATTEN` returns, in Snowflake's order.
+fn flatten_columns() -> Vec<String> {
+    ["seq", "key", "path", "index", "value", "this"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+fn apply_alias_columns(columns: Vec<String>, alias: Option<&TableAlias>) -> Vec<String> {
+    match alias {
+        Some(alias) if !alias.columns.is_empty() => alias
+            .columns
+            .iter()
+            .map(|column| column.name.value.clone())
+            .collect(),
+        _ => columns,
+    }
+}
+
+/// Every source of a `FROM` clause, in `SELECT *` order.
+pub async fn from_columns(
+    session: &Session,
+    from: &[TableWithJoins],
+    scope: &Scope,
+) -> Option<Vec<Relation>> {
+    let mut relations = Vec::new();
+    for element in from {
+        relations.push(Box::pin(relation_columns(session, &element.relation, scope)).await?);
+        for join in &element.joins {
+            relations.push(Box::pin(relation_columns(session, &join.relation, scope)).await?);
+        }
+    }
+    Some(relations)
+}
+
+/// Visible column names of one row source: the base table's, or the derived
+/// table's own projection when the source is a subquery.
+pub async fn visible_relation_columns(
+    session: &Session,
+    factor: &TableFactor,
+) -> Option<Vec<String>> {
+    relation_columns(session, factor, &Scope::default())
+        .await
+        .map(|relation| relation.columns)
+}
+
+/// Resolve a table name against the session and return its visible columns.
+async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+    if let Some(columns) = view_columns(session, name).await {
+        return Some(columns);
+    }
+    let parts = object_name_parts(name);
+    let (database, schema, table) = match parts.as_slice() {
+        [table] => (
+            session.database.clone(),
+            session.schema.clone(),
+            table.clone(),
+        ),
+        [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+        [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+        _ => return None,
+    };
+    let provider = match session.table_provider(&database, &schema, &table).await {
+        Ok(provider) => provider,
+        Err(error) => {
+            tracing::debug!("resolve {database}.{schema}.{table}: {error}");
+            return None;
+        }
+    };
+    if let Some(snowflake) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    {
+        return Some(
+            snowflake
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+        );
+    }
+    Some(
+        provider
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| !field.name().starts_with(HIDDEN_PREFIX))
+            .map(|field| field.name().clone())
+            .collect(),
+    )
+}
+
+/// Columns a view exposes, from its stored definition.
+async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+    let parts = object_name_parts(name);
+    let (database, schema, view) = match parts.as_slice() {
+        [view] => (
+            session.database.clone(),
+            session.schema.clone(),
+            view.clone(),
+        ),
+        [schema, view] => (session.database.clone(), schema.clone(), view.clone()),
+        [database, schema, view] => (database.clone(), schema.clone(), view.clone()),
+        _ => return None,
+    };
+    let definition = session
+        .catalog()
+        .view_definition(&database, &schema, &view)
+        .await?;
+    if !definition.columns.is_empty() {
+        return Some(definition.columns);
+    }
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).ok()?;
+    let Some(Statement::Query(query)) = statements.into_iter().next() else {
+        return None;
+    };
+    Box::pin(query_output_columns(session, &query, &Scope::default())).await
+}
+
+/// Output columns of a query, as a `SELECT *` over it would see them.
+pub async fn query_output_columns(
+    session: &Session,
+    query: &Query,
+    scope: &Scope,
+) -> Option<Vec<String>> {
+    match query.body.as_ref() {
+        SetExpr::Select(select) => select_output_columns(session, select, scope).await,
+        SetExpr::SetOperation { left, .. } => match left.as_ref() {
+            SetExpr::Select(select) => select_output_columns(session, select, scope).await,
+            SetExpr::Query(query) => Box::pin(query_output_columns(session, query, scope)).await,
+            _ => None,
+        },
+        SetExpr::Query(query) => Box::pin(query_output_columns(session, query, scope)).await,
+        _ => None,
+    }
+}
+
+async fn select_output_columns(
+    session: &Session,
+    select: &Select,
+    scope: &Scope,
+) -> Option<Vec<String>> {
+    let mut columns = Vec::new();
+    for (index, item) in select.projection.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
+                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
+                for relation in relations {
+                    columns.extend(relation.columns);
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, options) if is_plain_wildcard(options) => {
+                let qualifier = match kind {
+                    SelectItemQualifiedWildcardKind::ObjectName(name) => object_name_last(name),
+                    SelectItemQualifiedWildcardKind::Expr(_) => return None,
+                };
+                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
+                let relation = relations
+                    .into_iter()
+                    .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))?;
+                columns.extend(relation.columns);
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                columns.push(expr_output_name(expr).unwrap_or_else(|| format!("column_{index}")));
+            }
+            SelectItem::ExprWithAlias { alias, .. } => columns.push(alias.value.clone()),
+            SelectItem::ExprWithAliases { aliases, .. } => {
+                columns.extend(aliases.iter().map(|alias| alias.value.clone()));
+            }
+            _ => return None,
+        }
+    }
+    Some(columns)
+}
+
+fn is_plain_wildcard(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_ilike.is_none()
+        && options.opt_exclude.is_none()
+        && options.opt_except.is_none()
+        && options.opt_replace.is_none()
+        && options.opt_rename.is_none()
+        && options.opt_alias.is_none()
+}
+
+fn expr_output_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::CompoundIdentifier(idents) => idents.last().map(|ident| ident.value.clone()),
+        Expr::Function(function) => Some(object_name_last(&function.name)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT * RENAME ...
+// ---------------------------------------------------------------------------
+
+async fn expand_wildcards(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    if !select.projection.iter().any(has_wildcard_options) {
+        return Ok(());
+    }
+    let relations = from_columns(session, &select.from, scope)
+        .await
+        .ok_or_else(unresolvable_rename)?;
+    if relations.iter().all(|relation| relation.columns.is_empty()) {
+        return Err(unresolvable_rename());
+    }
+    let multiple = relations.len() > 1;
+    let mut expanded = Vec::with_capacity(select.projection.len());
+    for item in std::mem::take(&mut select.projection) {
+        let (kind, options) = match item {
+            SelectItem::Wildcard(options) => (None, options),
+            SelectItem::QualifiedWildcard(kind, options) => (Some(kind), options),
+            other => {
+                expanded.push(other);
+                continue;
+            }
+        };
+        let selected: Vec<(Option<String>, String)> = match &kind {
+            None => relations
+                .iter()
+                .flat_map(|relation| {
+                    relation
+                        .columns
+                        .iter()
+                        .map(|column| (relation.qualifier.clone(), column.clone()))
+                })
+                .collect(),
+            Some(SelectItemQualifiedWildcardKind::ObjectName(name)) => {
+                let qualifier = object_name_last(name);
+                let relation = relations
+                    .iter()
+                    .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))
+                    .ok_or_else(|| {
+                        EmulatorError::InvalidIdentifier(format!(
+                            "invalid identifier '{qualifier}' in SELECT {qualifier}.*"
+                        ))
+                    })?;
+                relation
+                    .columns
+                    .iter()
+                    .map(|column| (relation.qualifier.clone(), column.clone()))
+                    .collect()
+            }
+            Some(SelectItemQualifiedWildcardKind::Expr(_)) => {
+                return Err(EmulatorError::Unsupported(
+                    "SELECT <expr>.* RENAME is not supported".to_string(),
+                ));
+            }
+        };
+        expanded.extend(expand_wildcard_items(&selected, &options, multiple)?);
+    }
+    select.projection = expanded;
+    Ok(())
+}
+
+fn unresolvable_rename() -> EmulatorError {
+    EmulatorError::Unsupported(
+        "SELECT * with ILIKE / EXCLUDE / REPLACE / RENAME needs the row source's column list, \
+         which cannot be resolved for this FROM clause"
+            .to_string(),
+    )
+}
+
+fn has_wildcard_options(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+            !is_plain_wildcard(options)
+        }
+        _ => false,
+    }
+}
+
+/// Apply `ILIKE` / `EXCLUDE` / `REPLACE` / `RENAME` to one wildcard's columns,
+/// in the order the documentation requires: `ILIKE`, `EXCLUDE`, `REPLACE`,
+/// `RENAME` (<https://docs.snowflake.com/en/sql-reference/sql/select>).
+fn expand_wildcard_items(
+    columns: &[(Option<String>, String)],
+    options: &WildcardAdditionalOptions,
+    multiple_relations: bool,
+) -> Result<Vec<SelectItem>, EmulatorError> {
+    let mut columns: Vec<(Option<String>, String)> = columns.to_vec();
+
+    if options.opt_exclude.is_some() && options.opt_ilike.is_some() {
+        return Err(EmulatorError::Unsupported(
+            "ILIKE and EXCLUDE cannot be combined in one SELECT *".to_string(),
+        ));
+    }
+    if let Some(ilike) = options.opt_ilike.as_ref() {
+        columns = apply_ilike(columns, ilike);
+        if columns.is_empty() {
+            return Err(EmulatorError::Sql(
+                "001080 (42601): SELECT with no columns".to_string(),
+            ));
+        }
+    }
+    if let Some(exclude) = options.opt_exclude.as_ref() {
+        columns = apply_exclude(columns, exclude)?;
+    }
+    let replacements: Vec<ReplaceSelectElement> = options
+        .opt_replace
+        .as_ref()
+        .map(|replace| replace.items.iter().map(|item| (**item).clone()).collect())
+        .unwrap_or_default();
+    let renames = renames(options.opt_rename.as_ref());
+
+    let mut items = Vec::with_capacity(columns.len());
+    for (qualifier, column) in columns {
+        // REPLACE substitutes the value; RENAME then renames the (possibly
+        // replaced) output column. Both may apply to the same column.
+        let replaced = replacements
+            .iter()
+            .find(|replacement| replacement.column_name.value.eq_ignore_ascii_case(&column))
+            .map(|replacement| replacement.expr.clone());
+        let renamed = renames
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&column))
+            .map(|(_, renamed)| renamed.clone());
+        let expr = replaced
+            .unwrap_or_else(|| column_ident(qualifier.as_deref(), &column, multiple_relations));
+        match renamed {
+            Some(renamed) => items.push(SelectItem::ExprWithAlias {
+                expr,
+                alias: ident::quote(&renamed),
+            }),
+            None if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+                items.push(SelectItem::ExprWithAlias {
+                    expr,
+                    alias: ident::quote(&column),
+                });
+            }
+            None => items.push(SelectItem::UnnamedExpr(expr)),
+        }
+    }
+    Ok(items)
+}
+
+/// A column reference for an expanded wildcard. Qualified when the `FROM` has
+/// more than one source, bare otherwise so the output keeps its plain name.
+fn column_ident(qualifier: Option<&str>, column: &str, multiple_relations: bool) -> Expr {
+    match qualifier {
+        Some(qualifier) if multiple_relations => {
+            Expr::CompoundIdentifier(vec![ident::quote(qualifier), ident::quote(column)])
+        }
+        _ => Expr::Identifier(ident::quote(column)),
+    }
+}
+
+fn renames(rename: Option<&RenameSelectItem>) -> Vec<(String, String)> {
+    match rename {
+        None => Vec::new(),
+        Some(RenameSelectItem::Single(rename)) => {
+            vec![(rename.ident.value.clone(), rename.alias.value.clone())]
+        }
+        Some(RenameSelectItem::Multiple(renames)) => renames
+            .iter()
+            .map(|rename| (rename.ident.value.clone(), rename.alias.value.clone()))
+            .collect(),
+    }
+}
+
+fn apply_ilike(
+    columns: Vec<(Option<String>, String)>,
+    ilike: &IlikeSelectItem,
+) -> Vec<(Option<String>, String)> {
+    let pattern = ilike.pattern.to_lowercase();
+    columns
+        .into_iter()
+        .filter(|(_, column)| like_matches(&pattern, &column.to_lowercase()))
+        .collect()
+}
+
+/// Snowflake `ILIKE` wildcards: `_` matches one character, `%` any sequence.
+fn like_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let mut states = vec![vec![false; text.len() + 1]; pattern.len() + 1];
+    states[0][0] = true;
+    for index in 1..=pattern.len() {
+        if pattern[index - 1] == '%' {
+            states[index][0] = states[index - 1][0];
+        }
+    }
+    for index in 1..=pattern.len() {
+        for position in 1..=text.len() {
+            states[index][position] = match pattern[index - 1] {
+                '%' => states[index - 1][position] || states[index][position - 1],
+                '_' => states[index - 1][position - 1],
+                character => states[index - 1][position - 1] && character == text[position - 1],
+            };
+        }
+    }
+    states[pattern.len()][text.len()]
+}
+
+fn apply_exclude(
+    columns: Vec<(Option<String>, String)>,
+    exclude: &ExcludeSelectItem,
+) -> Result<Vec<(Option<String>, String)>, EmulatorError> {
+    let excluded: Vec<String> = match exclude {
+        ExcludeSelectItem::Single(name) => vec![object_name_last(name)],
+        ExcludeSelectItem::Multiple(names) => names.iter().map(object_name_last).collect(),
+    };
+    for name in &excluded {
+        if !columns
+            .iter()
+            .any(|(_, column)| column.eq_ignore_ascii_case(name))
+        {
+            return Err(EmulatorError::InvalidIdentifier(format!(
+                "invalid identifier '{name}' in SELECT * EXCLUDE"
+            )));
+        }
+    }
+    Ok(columns
+        .into_iter()
+        .filter(|(_, column)| {
+            !excluded
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// ORDER BY ALL
+// ---------------------------------------------------------------------------
+
+/// `ORDER BY ALL` with a wildcard projection orders by the row source's columns.
+async fn expand_order_by_all_wildcard(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) {
+    let Some(order_by) = order_by else {
+        return;
+    };
+    let options = match &order_by.kind {
+        OrderByKind::All(options) => *options,
+        OrderByKind::Expressions(expressions)
+            if expressions.len() == 1
+                && expressions[0].with_fill.is_none()
+                && is_all_identifier(&expressions[0].expr) =>
+        {
+            expressions[0].options
+        }
+        _ => return,
+    };
+    if !select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+        )
+    }) {
+        return;
+    }
+    let Some(relations) = from_columns(session, &select.from, scope).await else {
+        return;
+    };
+    let multiple = relations.len() > 1;
+    let mut expressions = Vec::new();
+    for relation in &relations {
+        for column in &relation.columns {
+            expressions.push(OrderByExpr {
+                expr: column_ident(relation.qualifier.as_deref(), column, multiple),
+                options,
+                with_fill: None,
+            });
+        }
+    }
+    if !expressions.is_empty() {
+        order_by.kind = OrderByKind::Expressions(expressions);
+    }
+}
+
+fn apply_order_by_all(
+    select: &Select,
+    order_by: Option<&mut OrderBy>,
+) -> Result<(), EmulatorError> {
+    let Some(order_by) = order_by else {
+        return Ok(());
+    };
+    let options = match &order_by.kind {
+        OrderByKind::All(options) => *options,
+        // `SnowflakeDialect` does not enable `supports_order_by_all`, so
+        // `ORDER BY ALL` arrives as a bare `all` identifier.
+        OrderByKind::Expressions(expressions)
+            if expressions.len() == 1
+                && expressions[0].with_fill.is_none()
+                && is_all_identifier(&expressions[0].expr) =>
+        {
+            expressions[0].options
+        }
+        _ => return Ok(()),
+    };
+    if select.projection.iter().any(projection_has_aggregate) {
+        // Snowflake: "You cannot specify ORDER BY ALL if a column in the SELECT
+        // list uses an aggregate function."
+        return Err(EmulatorError::Sql(
+            "001020 (42601): ORDER BY ALL is not allowed with an aggregate function in the \
+             SELECT list"
+                .to_string(),
+        ));
+    }
+    let mut expressions = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let expr = match item {
+            SelectItem::ExprWithAlias { alias, .. } => Expr::Identifier(alias.clone()),
+            SelectItem::UnnamedExpr(expr) => expr.clone(),
+            SelectItem::ExprWithAliases { aliases, .. } => match aliases.first() {
+                Some(alias) => Expr::Identifier(alias.clone()),
+                None => continue,
+            },
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                return Err(EmulatorError::Unsupported(
+                    "ORDER BY ALL with a wildcard projection is not supported".to_string(),
+                ));
+            }
+        };
+        expressions.push(OrderByExpr {
+            expr,
+            options,
+            with_fill: None,
+        });
+    }
+    order_by.kind = OrderByKind::Expressions(expressions);
+    Ok(())
+}
+
+fn is_all_identifier(expr: &Expr) -> bool {
+    matches!(expr, Expr::Identifier(ident)
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("all"))
+}
+
+fn projection_has_aggregate(item: &SelectItem) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(item, |expr| {
+        if let Expr::Function(function) = expr
+            && function.over.is_none()
+            && !function.within_group.is_empty()
+        {
+            found = true;
+        }
+        if let Expr::Function(function) = expr
+            && function.over.is_none()
+            && is_aggregate_name(&object_name_last(&function.name))
+        {
+            found = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+fn is_aggregate_name(name: &str) -> bool {
+    matches!(
+        name.to_uppercase().as_str(),
+        "COUNT"
+            | "SUM"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "MEDIAN"
+            | "STDDEV"
+            | "STDDEV_POP"
+            | "STDDEV_SAMP"
+            | "VARIANCE"
+            | "VAR_POP"
+            | "VAR_SAMP"
+            | "ARRAY_AGG"
+            | "OBJECT_AGG"
+            | "LISTAGG"
+            | "ANY_VALUE"
+            | "APPROX_COUNT_DISTINCT"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// TOP / FETCH
+// ---------------------------------------------------------------------------
+
+const HIDDEN_TOP_ROW: &str = "__sf_hidden_top_row";
+const HIDDEN_TOP_TIES: &str = "__sf_hidden_top_ties";
+const HIDDEN_TOP_TOTAL: &str = "__sf_hidden_top_total";
+const HIDDEN_TOP_KEY: &str = "__sf_hidden_top_key_";
+const TOP_ALIAS: &str = "__sf_hidden_top";
+
+/// Returns `true` when the query was replaced by a row-number wrapper, in which
+/// case the caller must not write the old body back.
+async fn apply_top(
+    session: &Session,
+    query: &mut Query,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<bool, EmulatorError> {
+    let Some(top) = select.top.take() else {
+        return Ok(false);
+    };
+    let quantity = top_quantity(&top)?;
+    let keys = order_by_keys(query.order_by.as_ref());
+    apply_row_limit(
+        session,
+        query,
+        select,
+        scope,
+        quantity,
+        top.percent,
+        top.with_ties,
+        keys,
+    )
+    .await
+}
+
+/// Returns `true` when the query was replaced by a row-number wrapper.
+async fn apply_fetch(
+    session: &Session,
+    query: &mut Query,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<bool, EmulatorError> {
+    let Some(fetch) = query.fetch.take() else {
+        return Ok(false);
+    };
+    let Fetch {
+        with_ties,
+        percent,
+        quantity,
+    } = fetch;
+    let count = match quantity.as_ref() {
+        Some(expr) => integer_quantity(expr)?,
+        None => Some(1),
+    };
+    if with_ties || percent {
+        let keys = order_by_keys(query.order_by.as_ref());
+        return apply_row_limit(
+            session, query, select, scope, count, percent, with_ties, keys,
+        )
+        .await;
+    }
+    set_limit(query, count.map(|count| number(count.to_string())));
+    Ok(false)
+}
+
+fn order_by_keys(order_by: Option<&OrderBy>) -> Vec<OrderByExpr> {
+    match order_by.map(|order_by| &order_by.kind) {
+        Some(OrderByKind::Expressions(expressions)) => expressions.clone(),
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_row_limit(
+    session: &Session,
+    query: &mut Query,
+    select: &mut Select,
+    scope: &Scope,
+    quantity: Option<u64>,
+    percent: bool,
+    with_ties: bool,
+    keys: Vec<OrderByExpr>,
+) -> Result<bool, EmulatorError> {
+    let Some(quantity) = quantity else {
+        return Ok(false);
+    };
+    if !percent && !with_ties {
+        set_limit(query, Some(number(quantity.to_string())));
+        return Ok(false);
+    }
+    let _ = (session, scope);
+    wrap_with_row_number(query, select, quantity, percent, with_ties, keys)?;
+    Ok(true)
+}
+
+/// Rewrite the enclosing query into
+///
+/// ```sql
+/// SELECT * FROM (SELECT <projection>, <order keys>, <rank columns> FROM ...) t
+///  WHERE <rank predicate> ORDER BY <keys>
+/// ```
+///
+/// The rank and key columns are hidden (`__sf_hidden_*`) and stripped from the
+/// result.
+fn wrap_with_row_number(
+    query: &mut Query,
+    select: &Select,
+    quantity: u64,
+    percent: bool,
+    with_ties: bool,
+    keys: Vec<OrderByExpr>,
+) -> Result<(), EmulatorError> {
+    if select.distinct.is_some() {
+        return Err(EmulatorError::Unsupported(
+            "TOP ... PERCENT / WITH TIES combined with DISTINCT is not supported".to_string(),
+        ));
+    }
+    let mut inner = select.clone();
+    let mut inner_query = query.clone();
+    inner_query.order_by = None;
+    inner_query.limit_clause = None;
+    inner_query.fetch = None;
+    let mut outer_order = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let name = format!("{HIDDEN_TOP_KEY}{index}");
+        inner.projection.push(SelectItem::ExprWithAlias {
+            expr: key.expr.clone(),
+            alias: Ident::new(&name),
+        });
+        outer_order.push(OrderByExpr {
+            expr: Expr::Identifier(Ident::new(name)),
+            options: key.options,
+            with_fill: None,
+        });
+    }
+    let window_order = keys;
+    inner.projection.push(SelectItem::ExprWithAlias {
+        expr: window_function("row_number", window_order.clone(), Vec::new()),
+        alias: Ident::new(HIDDEN_TOP_ROW),
+    });
+    if with_ties {
+        inner.projection.push(SelectItem::ExprWithAlias {
+            expr: window_function("rank", window_order, Vec::new()),
+            alias: Ident::new(HIDDEN_TOP_TIES),
+        });
+    }
+    if percent {
+        inner.projection.push(SelectItem::ExprWithAlias {
+            expr: window_function("count", Vec::new(), Vec::new()),
+            alias: Ident::new(HIDDEN_TOP_TOTAL),
+        });
+    }
+    *inner_query.body = SetExpr::Select(Box::new(inner));
+    let predicate = match (percent, with_ties) {
+        (true, true) => ceiling_predicate(HIDDEN_TOP_TIES, quantity),
+        (true, false) => ceiling_predicate(HIDDEN_TOP_ROW, quantity),
+        (false, true) => comparison_predicate(HIDDEN_TOP_TIES, quantity),
+        (false, false) => comparison_predicate(HIDDEN_TOP_ROW, quantity),
+    };
+    let mut select = plain_select();
+    select.projection = vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
+    select.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner_query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new(TOP_ALIAS),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    select.selection = Some(predicate);
+    *query = Query {
+        with: None,
+        body: Box::new(SetExpr::Select(Box::new(select))),
+        order_by: if outer_order.is_empty() {
+            None
+        } else {
+            Some(OrderBy {
+                kind: OrderByKind::Expressions(outer_order),
+                interpolate: None,
+            })
+        },
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    Ok(())
+}
+
+/// `rank <= n`
+fn comparison_predicate(column: &str, quantity: u64) -> Expr {
+    binary(
+        Expr::Identifier(Ident::new(column)),
+        BinaryOperator::LtEq,
+        number(quantity.to_string()),
+    )
+}
+
+/// `(rank - 1) * 100 < percent * total`, i.e. `rank <= ceil(percent/100 * total)`.
+fn ceiling_predicate(column: &str, percent: u64) -> Expr {
+    // Parenthesised so that rendering the statement and parsing it again (the
+    // engine rewrites queries by string round-trip) keeps the intended tree.
+    let rank = Expr::Nested(Box::new(binary(
+        Expr::Nested(Box::new(binary(
+            Expr::Identifier(Ident::new(column)),
+            BinaryOperator::Minus,
+            number("1"),
+        ))),
+        BinaryOperator::Multiply,
+        number("100"),
+    )));
+    let threshold = Expr::Nested(Box::new(binary(
+        number(percent.to_string()),
+        BinaryOperator::Multiply,
+        Expr::Identifier(Ident::new(HIDDEN_TOP_TOTAL)),
+    )));
+    binary(rank, BinaryOperator::Lt, threshold)
+}
+
+fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+fn number(text: impl Into<String>) -> Expr {
+    Expr::Value(Value::Number(text.into(), false).into())
+}
+
+fn window_function(name: &str, order_by: Vec<OrderByExpr>, args: Vec<Expr>) -> Expr {
+    window_function_partitioned(name, order_by, args, Vec::new())
+}
+
+fn window_function_partitioned(
+    name: &str,
+    order_by: Vec<OrderByExpr>,
+    args: Vec<Expr>,
+    partition_by: Vec<Expr>,
+) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: if args.is_empty() && name == "count" {
+                vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+            } else {
+                args.into_iter()
+                    .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                    .collect()
+            },
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None::<NullTreatment>,
+        over: Some(WindowType::WindowSpec(WindowSpec {
+            window_name: None,
+            partition_by,
+            order_by,
+            window_frame: None,
+        })),
+        within_group: Vec::new(),
+    })
+}
+
+fn top_quantity(top: &Top) -> Result<Option<u64>, EmulatorError> {
+    match &top.quantity {
+        None => Ok(None),
+        Some(TopQuantity::Constant(value)) => Ok(Some(*value)),
+        Some(TopQuantity::Expr(expr)) => integer_quantity(expr),
+    }
+}
+
+/// `NULL`, `''` and `$$$$` mean "no limit"
+/// (<https://docs.snowflake.com/en/sql-reference/constructs/limit>).
+fn integer_quantity(expr: &Expr) -> Result<Option<u64>, EmulatorError> {
+    let Expr::Value(value) = expr else {
+        return Err(EmulatorError::Sql(
+            "invalid row count: expected a non-negative integer constant".to_string(),
+        ));
+    };
+    match &value.value {
+        Value::Number(text, _) => text.parse::<u64>().map(Some).map_err(|_| {
+            EmulatorError::Sql(format!(
+                "invalid row count '{text}': expected a non-negative integer"
+            ))
+        }),
+        Value::Null => Ok(None),
+        Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) if text.is_empty() => {
+            Ok(None)
+        }
+        Value::DollarQuotedString(text) if text.value.is_empty() => Ok(None),
+        other => Err(EmulatorError::Sql(format!(
+            "invalid row count '{other}': expected a non-negative integer"
+        ))),
+    }
+}
+
+fn set_limit(query: &mut Query, limit: Option<Expr>) {
+    let offset = match query.limit_clause.take() {
+        Some(LimitClause::LimitOffset { offset, .. }) => offset,
+        Some(other) => {
+            query.limit_clause = Some(other);
+            return;
+        }
+        None => None,
+    };
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit,
+        offset,
+        limit_by: Vec::new(),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// $<col_position>
+// ---------------------------------------------------------------------------
+
+async fn rewrite_column_positions(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    if !select.projection.iter().any(item_has_position) {
+        return Ok(());
+    }
+    let Some(relations) = from_columns(session, &select.from, scope).await else {
+        return Ok(());
+    };
+    let mut flat: Vec<(Option<String>, String)> = Vec::new();
+    for relation in &relations {
+        for column in &relation.columns {
+            flat.push((relation.qualifier.clone(), column.clone()));
+        }
+    }
+    if flat.is_empty() {
+        return Ok(());
+    }
+    let multiple = relations.len() > 1;
+    let mut visitor = ColumnPosition {
+        columns: &flat,
+        multiple,
+    };
+    for item in &mut select.projection {
+        if let ControlFlow::Break(error) = item.visit(&mut visitor) {
+            return Err(error);
+        }
+    }
+    if let Some(selection) = select.selection.as_mut()
+        && let ControlFlow::Break(error) = selection.visit(&mut visitor)
+    {
+        return Err(error);
+    }
+    if let Some(having) = select.having.as_mut()
+        && let ControlFlow::Break(error) = having.visit(&mut visitor)
+    {
+        return Err(error);
+    }
+    if let Some(qualify) = select.qualify.as_mut()
+        && let ControlFlow::Break(error) = qualify.visit(&mut visitor)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// `$<n>` inside `ORDER BY` refers to the same `FROM` columns as the select
+/// list, so it is resolved against them here.
+async fn rewrite_order_by_positions(
+    session: &Session,
+    select: &Select,
+    query: &mut Query,
+    scope: &Scope,
+) {
+    let Some(order_by) = query.order_by.as_mut() else {
+        return;
+    };
+    let OrderByKind::Expressions(expressions) = &mut order_by.kind else {
+        return;
+    };
+    if !expressions
+        .iter()
+        .any(|expression| expression_has_position(&expression.expr))
+    {
+        return;
+    }
+    let Some(relations) = from_columns(session, &select.from, scope).await else {
+        return;
+    };
+    let mut flat: Vec<(Option<String>, String)> = Vec::new();
+    for relation in &relations {
+        for column in &relation.columns {
+            flat.push((relation.qualifier.clone(), column.clone()));
+        }
+    }
+    if flat.is_empty() {
+        return;
+    }
+    let multiple = relations.len() > 1;
+    let mut visitor = ColumnPosition {
+        columns: &flat,
+        multiple,
+    };
+    for expression in expressions {
+        let _ = expression.expr.visit(&mut visitor);
+    }
+}
+
+fn expression_has_position(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(expr, |expr| {
+        if column_position(expr).is_some() {
+            found = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+fn item_has_position(item: &SelectItem) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(item, |expr| {
+        if column_position(expr).is_some() {
+            found = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// `$<n>` parses as a placeholder; Snowflake reads it as the n-th (1-based)
+/// column of the `FROM` clause (<https://docs.snowflake.com/en/sql-reference/sql/select>).
+fn column_position(expr: &Expr) -> Option<usize> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    let Value::Placeholder(text) = &value.value else {
+        return None;
+    };
+    let digits = text.strip_prefix('$')?;
+    if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+struct ColumnPosition<'a> {
+    columns: &'a [(Option<String>, String)],
+    multiple: bool,
+}
+
+impl VisitorMut for ColumnPosition<'_> {
+    type Break = EmulatorError;
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EmulatorError> {
+        let Some(position) = column_position(expr) else {
+            return ControlFlow::Continue(());
+        };
+        let Some((qualifier, column)) = self.columns.get(position.wrapping_sub(1)) else {
+            return ControlFlow::Break(EmulatorError::Sql(format!(
+                "invalid column position: ${position} (the row source has {} columns)",
+                self.columns.len()
+            )));
+        };
+        *expr = column_ident(qualifier.as_deref(), column, self.multiple);
+        ControlFlow::Continue(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn plain_select() -> Select {
+    Select {
+        select_token: AttachedToken::empty(),
+        optimizer_hints: Vec::new(),
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection: Vec::new(),
+        exclude: None,
+        into: None,
+        from: Vec::new(),
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection: None,
+        connect_by: Vec::new(),
+        group_by: GroupByExpr::Expressions(Vec::new(), Vec::new()),
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: datafusion::sql::sqlparser::ast::SelectFlavor::Standard,
+    }
+}
+
+fn object_name_last(name: &ObjectName) -> String {
+    ident::idents(name)
+        .last()
+        .map(|ident| ident.value.to_lowercase())
+        .unwrap_or_default()
+}
+
+fn object_name_parts(name: &ObjectName) -> Vec<String> {
+    ident::idents(name)
+        .into_iter()
+        .map(|identifier| identifier.value.to_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_from_clause_is_removed() {
+        assert_eq!(
+            strip_limit_from_clause("SELECT 1 FROM t LIMIT 2 FROM 'abc'"),
+            "SELECT 1 FROM t LIMIT 2"
+        );
+        assert_eq!(
+            strip_limit_from_clause("SELECT 1 FROM t LIMIT 2"),
+            "SELECT 1 FROM t LIMIT 2"
+        );
+        assert_eq!(
+            strip_limit_from_clause("SELECT 'LIMIT 2 FROM x' AS s"),
+            "SELECT 'LIMIT 2 FROM x' AS s"
+        );
+        assert_eq!(
+            strip_limit_from_clause("SELECT 1 FROM t ORDER BY 1 LIMIT 10 OFFSET 2"),
+            "SELECT 1 FROM t ORDER BY 1 LIMIT 10 OFFSET 2"
+        );
+    }
+}

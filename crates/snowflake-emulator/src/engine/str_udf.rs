@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Int64Array, StringArray, StringViewArray,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
@@ -326,7 +326,15 @@ impl ScalarUDFImpl for StrUdf {
                 text_output(output, &arrays[0])
             }
             StrFunction::Concat => {
-                let columns = arrays.iter().map(text_column).collect::<Result<Vec<_>>>()?;
+                // `||` and CONCAT cast their arguments to text, so
+                // `'DEPT-' || 1` is 'DEPT-1'. Only the text flavours are accepted
+                // as-is; anything else (numbers, decimals, booleans, dates,
+                // variants) is cast to its Snowflake text form.
+                let casted = arrays
+                    .iter()
+                    .map(concat_text_argument)
+                    .collect::<Result<Vec<_>>>()?;
+                let columns = casted.iter().map(text_column).collect::<Result<Vec<_>>>()?;
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     // Snowflake: if any argument is NULL, the result is NULL.
@@ -471,6 +479,9 @@ impl ScalarUDFImpl for StrUdf {
                             }));
                         }
                     }
+                    // Temporal values render through the date/time layer's
+                    // format model: the argument is a Snowflake picture
+                    // (`YYYY-MM-DD HH24:MI:SS.FF3`), not a chrono format string.
                     DataType::Date32 => {
                         let values = value
                             .as_any()
@@ -482,12 +493,65 @@ impl ScalarUDFImpl for StrUdf {
                                 None
                             } else {
                                 let days = i64::from(values.value(row));
-                                let nanos = days * 86_400_000_000_000;
-                                Some(super::tz_udf::format_timestamp(
-                                    nanos,
-                                    0,
-                                    Some(format.unwrap_or("%Y-%m-%d")),
-                                ))
+                                let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
+                                    .map(|instant| instant.date_naive())
+                                    .unwrap_or_default();
+                                Some(temporal_text(
+                                    Some(date),
+                                    None,
+                                    None,
+                                    format,
+                                    super::dt_format::DATE_OUTPUT_FORMAT,
+                                )?)
+                            });
+                        }
+                    }
+                    DataType::Time32(_) | DataType::Time64(_) => {
+                        let nanos = time_nanos_column(value)?;
+                        for (row, nanos) in nanos.iter().enumerate().take(length) {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(match nanos {
+                                None => None,
+                                Some(nanos) => {
+                                    let time =
+                                        chrono::NaiveTime::from_num_seconds_from_midnight_opt(
+                                            u32::try_from(nanos.div_euclid(1_000_000_000))
+                                                .unwrap_or(0),
+                                            u32::try_from(nanos.rem_euclid(1_000_000_000))
+                                                .unwrap_or(0),
+                                        )
+                                        .unwrap_or_default();
+                                    Some(temporal_text(
+                                        None,
+                                        Some(time),
+                                        None,
+                                        format,
+                                        super::dt_format::TIME_OUTPUT_FORMAT,
+                                    )?)
+                                }
+                            });
+                        }
+                    }
+                    DataType::Timestamp(_, _) => {
+                        let values = timestamp_micros_column(value)?;
+                        for (row, micros) in values.iter().enumerate().take(length) {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(match micros {
+                                None => None,
+                                Some(micros) => {
+                                    let instant = chrono::DateTime::from_timestamp(
+                                        micros.div_euclid(1_000_000),
+                                        (micros.rem_euclid(1_000_000) * 1_000) as u32,
+                                    )
+                                    .unwrap_or_default();
+                                    Some(temporal_text(
+                                        Some(instant.date_naive()),
+                                        Some(instant.time()),
+                                        None,
+                                        format,
+                                        super::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT,
+                                    )?)
+                                }
                             });
                         }
                     }
@@ -996,6 +1060,17 @@ pub(crate) fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
     })
 }
 
+/// One `CONCAT`/`||` argument as text: the text flavours are passed through, and
+/// every other type is cast to its Snowflake text form.
+fn concat_text_argument(array: &ArrayRef) -> Result<ArrayRef> {
+    Ok(match array.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+            Arc::clone(array)
+        }
+        _ => datafusion::arrow::compute::cast(array, &DataType::Utf8)?,
+    })
+}
+
 /// Keep the input string flavour (`Utf8`/`LargeUtf8`) so a projection does not
 /// silently change wire types just because a string function touched it.
 pub(crate) fn text_output(values: Vec<Option<String>>, source: &ArrayRef) -> Result<ColumnarValue> {
@@ -1160,6 +1235,99 @@ pub fn udfs() -> Vec<ScalarUDF> {
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
     .collect()
+}
+
+/// Render one temporal value with a Snowflake picture (or the default).
+///
+/// `datetime_value` is wallclock text; the offset tokens render empty because a
+/// `TO_CHAR` on a non-TZ value has no offset to show.
+fn temporal_text(
+    date: Option<chrono::NaiveDate>,
+    time: Option<chrono::NaiveTime>,
+    offset_minutes: Option<i32>,
+    format: Option<&str>,
+    default: &str,
+) -> Result<String> {
+    let text = format.map(str::trim).filter(|text| !text.is_empty());
+    let parsed = match text {
+        Some(text) => super::dt_format::Format::parse(text).map_err(|error| {
+            DataFusionError::Execution(format!("invalid format '{text}': {error}"))
+        })?,
+        None => super::dt_format::Format::parse(default)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?,
+    };
+    Ok(parsed.render(date, time, offset_minutes))
+}
+
+/// Time values as nanoseconds since midnight.
+fn time_nanos_column(value: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    use datafusion::arrow::array::{
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    };
+    let mut output = Vec::with_capacity(value.len());
+    for row in 0..value.len() {
+        if value.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let nanos = match value.data_type() {
+            DataType::Time32(TimeUnit::Second) => value
+                .as_any()
+                .downcast_ref::<Time32SecondArray>()
+                .map(|values| i64::from(values.value(row)) * 1_000_000_000),
+            DataType::Time32(TimeUnit::Millisecond) => value
+                .as_any()
+                .downcast_ref::<Time32MillisecondArray>()
+                .map(|values| i64::from(values.value(row)) * 1_000_000),
+            DataType::Time64(TimeUnit::Microsecond) => value
+                .as_any()
+                .downcast_ref::<Time64MicrosecondArray>()
+                .map(|values| values.value(row) * 1_000),
+            DataType::Time64(TimeUnit::Nanosecond) => value
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .map(|values| values.value(row)),
+            _ => None,
+        };
+        output.push(nanos);
+    }
+    Ok(output)
+}
+
+/// Timestamp values as microseconds since the epoch.
+fn timestamp_micros_column(value: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    use datafusion::arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    let mut output = Vec::with_capacity(value.len());
+    for row in 0..value.len() {
+        if value.is_null(row) {
+            output.push(None);
+            continue;
+        }
+        let micros = match value.data_type() {
+            DataType::Timestamp(TimeUnit::Second, _) => value
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .map(|values| values.value(row) * 1_000_000),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .map(|values| values.value(row) * 1_000),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .map(|values| values.value(row)),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => value
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|values| values.value(row) / 1_000),
+            _ => None,
+        };
+        output.push(micros);
+    }
+    Ok(output)
 }
 
 /// Snowflake type of a string function's result, used for result metadata

@@ -61,6 +61,12 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
     if stripped.is_empty() {
         return Ok(None);
     }
+    // This runs before `sqlparser` on *every* statement, so a query is not
+    // tokenized at all: the tokenizer is not a SQL lexer, and a `'` inside a
+    // comment used to make it reject the statement outright.
+    if !starts_with_stage_command(stripped) {
+        return Ok(None);
+    }
     let tokens = tokenize(stripped)?;
     let Some(head) = tokens.first() else {
         return Ok(None);
@@ -136,6 +142,18 @@ pub(crate) fn strip_leading_comments(sql: &str) -> &str {
         }
         return rest;
     }
+}
+
+/// Whether the statement's first word is a stage command.
+fn starts_with_stage_command(sql: &str) -> bool {
+    let head: String = sql
+        .chars()
+        .take_while(|character| !character.is_whitespace())
+        .collect();
+    matches!(
+        head.to_uppercase().as_str(),
+        "PUT" | "GET" | "DESC" | "DESCRIBE"
+    )
 }
 
 /// Split a stage command into whitespace-separated tokens, honouring the

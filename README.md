@@ -40,8 +40,23 @@ Implemented:
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
+- Snowflake query syntax, normalised onto DataFusion's planner (see
+  [Query syntax](#query-syntax))
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
+- The date and time function family: `DATEADD`/`DATEDIFF` (with `TIMEADD`,
+  `TIMEDIFF`, `TIMESTAMPADD`, `TIMESTAMPDIFF`), `DATE_TRUNC`, `TRUNC` on
+  date/time values, `DATE_PART`/`EXTRACT` and the named part functions
+  (`YEAR`, `DAYOFWEEK`, `WEEKISO`, …), `ADD_MONTHS`, `MONTHS_BETWEEN`,
+  `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY`, `DAYNAME`, `MONTHNAME`, `TIME_SLICE`,
+  the `*_FROM_PARTS` constructors, `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP[_LTZ|_NTZ|_TZ]`
+  with their `TRY_` variants, `CONVERT_TIMEZONE`, and the `CURRENT_*`/`SYSDATE`
+  clock functions — all with Snowflake's documented return types, part aliases,
+  ISO-like week semantics, and the `WEEK_START`, `WEEK_OF_YEAR_POLICY`,
+  `TWO_DIGIT_CENTURY_START`, `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` session
+  parameters (output formats apply to the JSON API; drivers fetch typed values)
+- `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` casts (`'…'::TIMESTAMP_NTZ`,
+  `CAST(… AS TIMESTAMP_LTZ)`), which `sqlparser` cannot hand to DataFusion
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
@@ -79,8 +94,15 @@ Not implemented yet:
   coexist
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
-- Snowflake-specific functions outside the semi-structured family (for example
-  `IFF` or `QUALIFY`)
+- Snowflake-specific functions outside the semi-structured, date/time and string
+  families (for example `IFF`)
+- The full Snowflake format model (`YYYY`/`MON`/`FF[n]`/`TZHTZM`/quoted
+  literals are supported; `TZD` zone abbreviations and locale-dependent forms
+  are not)
+- `INTERVAL` data types and interval constants; `DATE ± integer` works, and
+  `DATEADD` covers the arithmetic that intervals would express
+- Correlated `LATERAL` subqueries outside the top-N-per-group shape (`JOIN
+  LATERAL FLATTEN` works)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -236,6 +258,21 @@ from Delta's Arrow schema, so they live in a `.sfemu_schema.json` sidecar:
 The same metadata is mirrored into the Delta table property `sfemu.column_types`
 and read back from there when no sidecar is present, so tables written by older
 builds keep their declared types.
+
+## Table statistics
+
+`SHOW TABLES` and `INFORMATION_SCHEMA.TABLES` report a table's row count, size and
+creation/changed timestamps. Those numbers are kept in a sidecar next to the table
+(`.sfemu_stats.json`), which records the transaction-log version it describes; the
+sidecar is rewritten whenever a statement writes to the table and while the catalog
+loads at startup (where the table handle is already open).
+
+They used to be derived by parsing the table's Delta transaction log on every
+metadata query, which cost ~5 ms per table and grew with the number of commits: 20
+tables made `SHOW TABLES` take 104 ms and `INFORMATION_SCHEMA.TABLES` 133 ms. The
+sidecar brings that to 15 ms / 7 ms, and a per-process map keyed on the sidecar file
+it read makes repeat queries 2 ms. A sidecar whose version does not match the log
+is recomputed, so a missed refresh costs speed rather than correctness.
 
 ## Table kinds
 
@@ -579,24 +616,228 @@ nothing is materialized. This matches Snowflake's documented
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
 
+## Views
+
+`CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`, `DROP VIEW`
+and `SELECT` from a view are supported. A definition is stored as
+`<storage>/<database>/<schema>/<view>/.sfemu_view.json` and expanded when the view
+is referenced, so views are late-bound: replacing or altering a base table is
+reflected by the next query, views can be nested, and a definition that no longer
+resolves fails at query time. `CREATE VIEW` validates the body (unknown objects
+and a column count that does not match are rejected) without running it, and a
+table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
+`VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
+
+Materialized views and `ALTER VIEW` are not implemented.
+
+## Correlated `LATERAL`
+
+DataFusion has no lateral join, so the recognisable shape is rewritten into a
+windowed join (`engine/select_rewrite.rs`):
+
+```sql
+FROM customers c, LATERAL (
+       SELECT amount FROM orders o
+        WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) latest
+-- becomes a join on ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC)
+```
+
+Supported: exactly one correlation equality in the subquery's `WHERE`, no other
+outer references, an optional `ORDER BY`/`LIMIT` (top-N per group), and correlated
+aggregates (`COUNT(*)`, `SUM(…)`), which become a left join with `COUNT` reading as
+`0`. `LEFT JOIN LATERAL … ON TRUE` keeps unmatched outer rows. Anything else keeps
+a clear error rather than a guess.
+
+## Semantic views
+
+`CREATE [OR REPLACE] SEMANTIC VIEW` stores logical tables, the relationships
+between them, and named facts, dimensions and metrics
+(`sql-reference/sql/create-semantic-view`). `sqlparser` has no grammar for it, so
+the statement is parsed from its text and kept as a sidecar
+(`.sfemu_semantic_view.json`) next to the schema's tables.
+
+```sql
+CREATE OR REPLACE SEMANTIC VIEW sales_view
+  TABLES (o AS orders PRIMARY KEY (id), c AS customers PRIMARY KEY (id))
+  RELATIONSHIPS (o (customer_id) REFERENCES c (id))
+  FACTS (o.amount AS o.amount)
+  DIMENSIONS (o.region AS o.region, c.name AS c.name)
+  METRICS (o.revenue AS SUM(o.amount), o.total_orders AS COUNT(*));
+
+SELECT * FROM SEMANTIC_VIEW(sales_view METRICS revenue DIMENSIONS region);
+```
+
+- The requested metrics/facts/dimensions are substituted by their definitions and
+  planned as one `SELECT … GROUP BY` over the logical tables, joined along the
+  declared relationships. Metrics aggregate, facts and dimensions do not.
+- The `WHERE` inside `SEMANTIC_VIEW(...)` takes the semantic names (they are
+  substituted by their definitions) and can also use table columns directly.
+- `DROP SEMANTIC VIEW` works; a name cannot be reused while it exists.
+- Ignored because they do not change results: `LABELS`, `WITH SYNONYMS`, `TAG`
+  and the AI/Cortex clauses. Not supported: window-function metrics,
+  `NON ADDITIVE BY`, `USING (relationship)`, and `SHOW`/`DESCRIBE SEMANTIC VIEW`.
+
+## Resampling
+
+`RESAMPLE` fills the gaps in a time series (`sql-reference/constructs/resample`).
+`sqlparser` cannot parse the clause, so it is lifted out of the statement text and
+the rows are resampled in the emulator:
+
+```sql
+SELECT * FROM sensor RESAMPLE(USING unixtime INCREMENT BY 1);
+SELECT * FROM temps  RESAMPLE(USING observed INCREMENT BY INTERVAL '5 minutes'
+                              PARTITION BY city
+                              METADATA_COLUMNS IS_GENERATED() AS gen, BUCKET_START());
+```
+
+- Input rows are returned unchanged; a bucket with no input row contributes one
+  generated row whose time column is the bucket start, partition columns keep their
+  values, and all other columns are `NULL`.
+- Buckets are aligned to 1970-01-01 (numeric increments divide the value,
+  `INTERVAL` increments divide the timestamp's own ticks), so the alignment matches
+  Snowflake for both `NUMBER` and `TIMESTAMP_NTZ` time columns.
+- `PARTITION BY` resamples each combination independently; `METADATA_COLUMNS`
+  adds `IS_GENERATED()` and/or `BUCKET_START()`.
+- `RESAMPLE` is applied before the statement's `WHERE`, as documented.
+- Intervals of months, quarters or years are rejected: they cannot be expressed as
+  a fixed number of seconds.
+
+## Row pattern recognition
+
+`MATCH_RECOGNIZE` is a backtracking regular-expression match over rows, which SQL
+cannot express, so the emulator runs it itself (`engine/match_recognize.rs`) and
+exposes the result:
+
+- `PARTITION BY` and `ORDER BY` split and order the input.
+- `PATTERN` supports symbols, concatenation, alternation, grouping and the greedy
+  quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}` and `{n,m}`; matching backtracks
+  like a regular-expression engine, as the documentation describes.
+- `DEFINE` predicates assign symbols to rows; a symbol that appears only in the
+  pattern matches every row.
+- `MEASURES` supports `FIRST`, `LAST`, the aggregates `SUM`/`AVG`/`MIN`/`MAX`/
+  `COUNT`, `MATCH_NUMBER()` and `CLASSIFIER()`. A bare expression is taken from the
+  match's last row (the current row in `ALL ROWS PER MATCH`).
+- `ONE ROW PER MATCH` (default) returns the partition columns and the measures;
+  `ALL ROWS PER MATCH` returns the input columns and the measures.
+- `AFTER MATCH SKIP` supports `PAST LAST ROW` (default), `TO NEXT ROW`, and
+  `TO [FIRST|LAST] <symbol>`.
+
+Not supported, and reported as errors rather than guessed: `PERMUTE`, exclusion
+`{- ... -}`, the `^`/`$` boundary symbols, reluctant quantifiers, `PREV`/`NEXT`
+navigation in `DEFINE`, `OMIT EMPTY MATCHES` and `WITH UNMATCHED ROWS`.
+`LAG`/`LEAD` inside `DEFINE` are rejected by DataFusion's window expression
+implementation.
+
+## Time Travel and change tracking
+
+Tables are Delta tables, so every write leaves a version behind and the history is
+already on disk. `AT` / `BEFORE` read one of those versions
+(<https://docs.snowflake.com/en/sql-reference/constructs/at-before>):
+
+```sql
+SELECT * FROM orders AT(TIMESTAMP => '2024-05-01 09:00:00'::TIMESTAMP_TZ);
+SELECT * FROM orders BEFORE(STATEMENT => '0190f8…');
+SELECT * FROM orders AT(OFFSET => -3600);          -- seconds relative to now
+```
+
+- `TIMESTAMP` picks the newest version committed at or before that instant;
+  `OFFSET` is a number of seconds relative to now; `STATEMENT` resolves to the
+  commit made by that statement of the current session (`BEFORE(STATEMENT)`
+  steps one version back). Timestamps use the session timezone for literals
+  without one.
+- The result has the schema the table had *then*: a column added afterwards is
+  not selected, as in Snowflake.
+- The retention window is the table's `DATA_RETENTION_TIME_IN_DAYS` (one day for
+  permanent tables, zero for transient and temporary ones). Expired versions
+  fail with "Time Travel data has expired". Files outside the window are purged
+  when Time Travel resolves a version — vacuuming lists the whole table directory,
+  so it is not paid on every write.
+- `CHANGES(...) AT(...) [END(...)]` returns the rows that differ between two
+  versions with `_METADATA$ACTION`, `_METADATA$ISUPDATE` and
+  `_METADATA$ROW_ID`. Tables have no enforced primary keys, so — as Snowflake
+  documents for a table without one — an update appears as a `DELETE` plus an
+  `INSERT` with `_METADATA$ISUPDATE = FALSE`.
+- `TABLE(RESULT_SCAN('<statement id>'))` and
+  `TABLE(RESULT_SCAN(LAST_QUERY_ID()))` re-read one of the last ten results of
+  the session. Both the statement history and those results live in memory, so
+  they do not survive a restart.
+
+## Query syntax
+
+`SELECT` is normalised before planning (`engine/select_rewrite.rs`), because
+`sqlparser`'s Snowflake dialect parses more than DataFusion can plan. The
+rewrites follow the documentation under `sql-reference/constructs`:
+
+- `SELECT *` with `ILIKE`, `EXCLUDE`, `REPLACE`, and `RENAME`, expanded from the
+  row source's *own* columns (a derived table's projection, not its base table's
+  catalog columns). The keyword order is `ILIKE`, `EXCLUDE`, `REPLACE`,
+  `RENAME`, and combining `ILIKE` with `EXCLUDE` is rejected.
+- `TOP <n>` becomes `LIMIT`; `TOP ... PERCENT` and `TOP ... WITH TIES` (and the
+  `FETCH` equivalents) become a row-number wrapper. Percentage row counts round
+  up, ties include every row sharing the boundary rank, and `NULL`/`''`/`$$$$`
+  mean "no limit".
+- `ORDER BY ALL` expands to the select list; it is rejected when the list
+  aggregates, as Snowflake does. `COLLATE` is policed by the string layer: the
+  binary/case-sensitive specs the emulator already implements are accepted, and a
+  case-insensitive spec fails instead of silently ordering differently.
+- `MINUS` is treated as `EXCEPT`; `FETCH FIRST/NEXT` becomes `LIMIT`.
+- `$<col_position>` reads the n-th column of the `FROM` clause.
+- `SAMPLE`/`TABLESAMPLE` sample per row: a percentage is a hash predicate, and
+  `n ROWS` orders by the same hash and takes `n`. `SEED` is deterministic per
+  row; without it a fresh seed is drawn per execution. `SYSTEM`/`BLOCK` share
+  the per-row implementation, so block-level sampling is approximated.
+- `CONNECT BY` becomes a recursive CTE carrying `LEVEL`, `CONNECT_BY_ROOT` and
+  `SYS_CONNECT_BY_PATH`; `WHERE` filters the hierarchy (documented order), and
+  recursion stops at level 1000. Only a single table or view is supported as the
+  hierarchical source.
+- `PIVOT` becomes conditional aggregation (`SUM(CASE WHEN ...)`), including the
+  documented `_<aggregate alias>` suffix and `DEFAULT ON NULL`. `FOR ... IN
+  (ANY | <subquery>)` is rejected. `UNPIVOT` becomes `UNION ALL`, with
+  `EXCLUDE NULLS` as the default.
+- `ASOF JOIN ... MATCH_CONDITION` becomes a left join plus a row-number filter.
+  It needs a single join in the `FROM` clause and cannot be combined with
+  `DISTINCT`, `GROUP BY` or aggregates.
+- `TABLE(GENERATOR(ROWCOUNT => n))` becomes a recursive CTE; `SEQ4()`/`SEQ8()`
+  read its row counter. `IDENTIFIER('...')` resolves the object name at rewrite
+  time. `LIMIT <n> FROM '<query_id>'` drops the resumption clause.
+- `SELECT ... INTO :var` reports that it is Snowflake Scripting only.
+
 ## Tests
 
-Rust-side:
+Rust-side (engine in-process, ~450 tests in ~2 s):
 
 ```bash
 cargo test --all-targets
 ```
 
-Connector compatibility (requires `snowflake-connector-python` and `pytest`):
+Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
+`pyproject.toml` declares the dev group and `uv.lock` pins it.
 
 ```bash
-# using the sibling Python emulator's environment
-PYTHON=../snowflake-emulator/.venv/bin/python make test-python
+make setup-python    # uv sync: creates .venv from the lock (~2 MB, it hardlinks the cache)
+make test-python     # uv run --frozen python -m pytest tests/connector -n auto
+uv run pytest        # the same, for anything that types `pytest` directly
 ```
 
+`pyproject.toml` sets `addopts = "-n auto"`, so a plain `python -m pytest` from the
+repository root is parallel too; `-n 0` runs serially when debugging a failure.
+
+Run `make setup-python` in each checkout or worktree — do not copy a `.venv` between
+them: the console scripts embed the interpreter path and the hardlinks turn into
+real copies, which is how a stale `pytest` shebang happens. To put the environment
+somewhere else (CI, a shared cache), set `UV_PROJECT_ENVIRONMENT`; uv honours it for
+both `sync` and `run`.
+
 The suite starts the compiled binary on a free port with a temporary storage
-directory, then exercises login, typed CRUD, row counts, `DESCRIBE`, Arrow
-results, bind parameters, `executemany`, `USE DATABASE`, and `INFORMATION_SCHEMA`.
+directory, then exercises what only a real driver can see: login and session
+parameters, `cursor.description` wire types, Arrow results, bind-parameter shapes,
+error mapping, and multi-session temporary tables. `pytest-xdist` runs one worker
+(and therefore one emulator) per core, which takes the suite from ~18 s serially to
+~3.7 s; `make test-python PYTEST_WORKERS=8` pins the count, and
+`make test-python PYTHON=/path/to/python` runs against another interpreter.
+
+`AGENTS.md` records which behaviour belongs in which suite; the short version is
+that SQL semantics go in Rust and the client side of the wire goes in Python.
 
 Session coverage lives in `crates/snowflake-emulator/tests/session.rs`
 (token validation, renewal, idle and absolute expiry, capacity eviction,

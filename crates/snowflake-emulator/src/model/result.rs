@@ -39,6 +39,8 @@ pub enum StatementKind {
     CreateDatabase,
     CreateSchema,
     CreateStage,
+    CreateView,
+    DropView,
     DropDatabase,
     DropSchema,
     DropStage,
@@ -75,6 +77,7 @@ impl StatementKind {
             Statement::CreateDatabase { .. } => Self::CreateDatabase,
             Statement::CreateSchema { .. } => Self::CreateSchema,
             Statement::CreateStage { .. } => Self::CreateStage,
+            Statement::CreateView(_) => Self::CreateView,
             Statement::List(_) => Self::ListStage,
             Statement::Remove(_) => Self::RemoveStage,
             Statement::CopyIntoSnowflake { .. } => Self::CopyInto,
@@ -82,6 +85,7 @@ impl StatementKind {
                 datafusion::sql::sqlparser::ast::ObjectType::Database => Self::DropDatabase,
                 datafusion::sql::sqlparser::ast::ObjectType::Schema => Self::DropSchema,
                 datafusion::sql::sqlparser::ast::ObjectType::Stage => Self::DropStage,
+                datafusion::sql::sqlparser::ast::ObjectType::View => Self::DropView,
                 _ => Self::DropTable,
             },
             Statement::AlterTable { .. } => Self::AlterTable,
@@ -115,6 +119,8 @@ impl StatementKind {
             | Self::CreateDatabase
             | Self::CreateSchema
             | Self::CreateStage
+            | Self::CreateView
+            | Self::DropView
             | Self::DropDatabase
             | Self::DropSchema
             | Self::DropStage
@@ -154,6 +160,8 @@ pub struct QueryResult {
     pub number_of_binds: usize,
     pub tz_offsets: HashMap<usize, ArrayRef>,
     pub timezone: Option<String>,
+    /// The session's date/time format parameters, applied when formatting.
+    pub date_time: Option<crate::engine::dt_format::DateTimeSettings>,
     /// Extra `data` fields merged into the wire response (file transfer
     /// metadata for `PUT`/`GET`, for example).
     pub extra: Option<serde_json::Value>,
@@ -176,6 +184,7 @@ impl QueryResult {
             number_of_binds: 0,
             tz_offsets: HashMap::new(),
             timezone: None,
+            date_time: None,
             extra: None,
         }
     }

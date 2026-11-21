@@ -155,7 +155,12 @@ async fn rewrite_insert_source(
     match body {
         SetExpr::Select(select) => {
             let context = engine.tz_context_for_select(session, select).await;
-            crate::engine::tz_rewrite::rewrite_select_for_insert(select, &context, positions)
+            crate::engine::tz_rewrite::rewrite_select_for_insert(
+                select,
+                &context,
+                positions,
+                Some(&crate::engine::dt_rewrite::DtContext::from_session(session)),
+            )
         }
         SetExpr::Query(query) => {
             Box::pin(rewrite_insert_source(
@@ -536,7 +541,16 @@ pub async fn rewrite_update_tz(
             .any(|column| column.eq_ignore_ascii_case(&target))
         {
             let hidden = format!("{HIDDEN_OFFSET_PREFIX}{}", target.to_lowercase());
-            let (instant, offset) = if is_offset_bearing(&assignment.value) {
+            let converted = crate::engine::dt_rewrite::tz_parts_from_snowflake(
+                &assignment.value,
+                &crate::engine::dt_rewrite::DtContext::from_session(session),
+            );
+            let (instant, offset) = if let Some((instant, offset)) = converted {
+                (
+                    inline_value(&instant, &mut cursor)?,
+                    inline_value(&offset, &mut cursor)?,
+                )
+            } else if is_offset_bearing(&assignment.value) {
                 tz_parts(&assignment.value, &mut cursor, session)?
             } else {
                 let instant = inline_value(&assignment.value, &mut cursor)?;

@@ -18,17 +18,23 @@ use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
+mod semantic_view;
 mod stage;
 mod table;
 mod temp;
+mod view;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
+pub use semantic_view::{
+    LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
+};
 pub use stage::{
     ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
     TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
 };
 pub use table::SnowflakeTable;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
+pub use view::{VIEW_SIDECAR, ViewDefinition};
 
 #[derive(Debug, Clone)]
 pub struct DeltaStats {
@@ -36,6 +42,93 @@ pub struct DeltaStats {
     pub bytes: Option<i64>,
     pub created_micros: Option<i64>,
     pub last_altered_micros: Option<i64>,
+}
+
+/// Statistics as stored next to a table (`.sfemu_stats.json`).
+const STATS_SIDECAR: &str = ".sfemu_stats.json";
+
+/// Identity of a statistics file (mtime in nanoseconds, length) and the numbers
+/// read from it.
+type CachedStats = ((u128, u64), DeltaStats);
+
+/// Write a table's statistics sidecar (shared with `SnowflakeTable`).
+pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
+    if let Some(version) = latest_log_version(path) {
+        StatsSidecar::of(stats, version).write(path).ok();
+    }
+}
+
+/// Highest `NNNNN.json` commit in the transaction log; a directory scan, used to
+/// decide whether a statistics sidecar is current.
+fn latest_log_version(path: &Path) -> Option<u64> {
+    let mut latest = None;
+    for entry in std::fs::read_dir(path.join("_delta_log")).ok()? {
+        let name = entry.ok()?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(stem) = name.strip_suffix(".json")
+            && let Ok(version) = stem.parse::<u64>()
+        {
+            latest = Some(latest.map_or(version, |current: u64| current.max(version)));
+        }
+    }
+    latest
+}
+
+/// Identity of a table's statistics file: last write time and length.
+fn sidecar_identity(path: &Path) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path.join(STATS_SIDECAR)).ok()?;
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StatsSidecar {
+    /// Transaction-log version these numbers describe, so a sidecar written by an
+    /// older build (or one a write failed to refresh) is detected and recomputed
+    /// instead of being served stale.
+    version: u64,
+    row_count: Option<i64>,
+    bytes: Option<i64>,
+    created_micros: Option<i64>,
+    last_altered_micros: Option<i64>,
+}
+
+impl StatsSidecar {
+    fn read(path: &Path) -> Option<Self> {
+        let contents = std::fs::read_to_string(path.join(STATS_SIDECAR)).ok()?;
+        serde_json::from_str(&contents).ok()
+    }
+
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path.join(STATS_SIDECAR), serde_json::to_vec_pretty(self)?)
+    }
+}
+
+impl StatsSidecar {
+    fn of(stats: &DeltaStats, version: u64) -> Self {
+        Self {
+            version,
+            row_count: stats.row_count,
+            bytes: stats.bytes,
+            created_micros: stats.created_micros,
+            last_altered_micros: stats.last_altered_micros,
+        }
+    }
+}
+
+impl From<StatsSidecar> for DeltaStats {
+    fn from(sidecar: StatsSidecar) -> Self {
+        Self {
+            row_count: sidecar.row_count,
+            bytes: sidecar.bytes,
+            created_micros: sidecar.created_micros,
+            last_altered_micros: sidecar.last_altered_micros,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +150,7 @@ pub struct SchemaSnapshot {
     /// `CREATE TRANSIENT SCHEMA`, recorded by a marker file.
     pub is_transient: bool,
     pub tables: Vec<TableSnapshot>,
+    pub views: Vec<ViewDefinition>,
 }
 
 /// Marker written inside a database or schema directory to record that it was
@@ -275,6 +369,13 @@ pub struct CatalogStore {
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
     /// generate the same value twice.
     sequences: Arc<Mutex<HashMap<String, i64>>>,
+    /// `"<db>.<schema>"` -> normalized view name -> definition.
+    views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
+    /// Fast path over the statistics sidecars, keyed by the file each entry was
+    /// read from. Never used as an invalidation signal.
+    stats_cache: Arc<RwLock<HashMap<PathBuf, CachedStats>>>,
+    /// `"<db>.<schema>"` -> normalized semantic view name -> definition.
+    semantic_views: Arc<RwLock<HashMap<String, HashMap<String, SemanticViewDefinition>>>>,
     /// Databases and schemas created with `TRANSIENT`, mirrored in
     /// [`TRANSIENT_MARKER`] files so the flag survives a restart.
     transient_databases: Arc<RwLock<HashSet<String>>>,
@@ -296,12 +397,17 @@ impl CatalogStore {
             stages: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
+            views: Arc::new(RwLock::new(HashMap::new())),
+            stats_cache: Arc::new(RwLock::new(HashMap::new())),
+            semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
         };
         store.load_existing().await?;
         store.load_stages().await?;
+        store.load_views().await?;
+        store.load_semantic_views().await?;
         Ok(store)
     }
 
@@ -386,6 +492,210 @@ impl CatalogStore {
         }
     }
 
+    fn view_key(database: &str, schema: &str) -> String {
+        format!("{}.{}", normalize(database), normalize(schema))
+    }
+
+    /// Directory holding a view's sidecar file.
+    pub fn view_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
+        self.table_path(database, schema, name)
+    }
+
+    /// Store (or replace) a view definition.
+    pub async fn define_view(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: ViewDefinition,
+    ) -> Result<(), EmulatorError> {
+        definition.write(&self.view_dir(database, schema, &definition.name))?;
+        self.views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(normalize(&definition.name), definition);
+        Ok(())
+    }
+
+    /// A view definition, if the schema holds one with this name.
+    pub async fn view_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Option<ViewDefinition> {
+        self.views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|views| views.get(&normalize(name)))
+            .cloned()
+    }
+
+    /// Every view of a schema, ordered by name.
+    pub async fn view_definitions(&self, database: &str, schema: &str) -> Vec<ViewDefinition> {
+        let mut views = self
+            .views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|views| views.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        views.sort_by(|left, right| left.name.cmp(&right.name));
+        views
+    }
+
+    /// Remove a view. `true` when it existed.
+    pub async fn drop_view(&self, database: &str, schema: &str, name: &str) -> bool {
+        let removed = self
+            .views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .remove(&normalize(name))
+            .is_some();
+        if removed {
+            let _ = std::fs::remove_dir_all(self.view_dir(database, schema, name));
+        }
+        removed
+    }
+
+    /// Store (or replace) a semantic view definition.
+    pub async fn define_semantic_view(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: SemanticViewDefinition,
+    ) -> Result<(), EmulatorError> {
+        definition.write(&self.view_dir(database, schema, &definition.name))?;
+        self.semantic_views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(normalize(&definition.name), definition);
+        Ok(())
+    }
+
+    pub async fn semantic_view_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Option<SemanticViewDefinition> {
+        self.semantic_views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|views| views.get(&normalize(name)))
+            .cloned()
+    }
+
+    pub async fn drop_semantic_view(&self, database: &str, schema: &str, name: &str) -> bool {
+        let removed = self
+            .semantic_views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .remove(&normalize(name))
+            .is_some();
+        if removed {
+            let _ = std::fs::remove_dir_all(self.view_dir(database, schema, name));
+        }
+        removed
+    }
+
+    async fn load_semantic_views(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                for entry in std::fs::read_dir(schema_entry.path())? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let Some(definition) = SemanticViewDefinition::read(&entry.path()) else {
+                        continue;
+                    };
+                    self.semantic_views
+                        .write()
+                        .await
+                        .entry(Self::view_key(&database, &schema))
+                        .or_default()
+                        .insert(normalize(&definition.name), definition);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_views(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                for view_entry in std::fs::read_dir(schema_entry.path())? {
+                    let view_entry = view_entry?;
+                    if !view_entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let Some(definition) = ViewDefinition::read(&view_entry.path()) else {
+                        continue;
+                    };
+                    self.ensure_database(&database).await?;
+                    self.ensure_schema(&database, &schema).await?;
+                    self.views
+                        .write()
+                        .await
+                        .entry(Self::view_key(&database, &schema))
+                        .or_default()
+                        .insert(normalize(&definition.name), definition);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
         Arc::clone(&self.catalogs)
     }
@@ -457,6 +767,14 @@ impl CatalogStore {
             // Open the table once: the declared types live in its metadata and
             // the storage schema comes from the same handle.
             let delta = load_table(&path).await.ok();
+            // Statistics are wanted by `SHOW TABLES` and `INFORMATION_SCHEMA`, and
+            // the handle is already open here, so record them now: the read path
+            // then never has to parse a log.
+            if let Some(table) = &delta
+                && let Some(stats) = stats_from_table(table)
+            {
+                write_stats(&path, &stats);
+            }
             let storage_schema = match &delta {
                 Some(table) => table
                     .table_provider()
@@ -665,6 +983,15 @@ impl CatalogStore {
                         }
                     }
                 }
+                // Views of the schema, for `INFORMATION_SCHEMA.VIEWS`.
+                let mut views = self
+                    .views
+                    .read()
+                    .await
+                    .get(&Self::view_key(&database_name, &schema_name))
+                    .map(|views| views.values().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                views.sort_by(|left, right| left.name.cmp(&right.name));
                 let is_transient = self
                     .transient_schemas
                     .read()
@@ -674,6 +1001,7 @@ impl CatalogStore {
                     name: schema_name,
                     is_transient,
                     tables,
+                    views,
                 });
             }
             databases.push(DatabaseSnapshot {
@@ -823,7 +1151,65 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Option<DeltaStats> {
-        delta_stats(&self.table_path(database, schema, table)).await
+        self.stats_by_path(&self.table_path(database, schema, table))
+            .await
+    }
+
+    /// Row count and size of a table.
+    ///
+    /// Reading these by parsing the Delta transaction log for every table made
+    /// `SHOW TABLES` cost 100 ms with a few dozen tables and scale with the number
+    /// of commits per table. The counts are therefore kept in a sidecar next to
+    /// the table (`.sfemu_stats.json`) and refreshed whenever the table is
+    /// written or opened; the log is read only for a table that has no sidecar
+    /// yet, and the result is written back.
+    pub async fn stats_by_path(&self, path: &Path) -> Option<DeltaStats> {
+        // The sidecar is the source of truth; this map only avoids re-reading the
+        // file, and is keyed on the file it read (mtime + length), so a rewritten
+        // sidecar or a different process wins. It carries no invalidation rule of
+        // its own.
+        let identity = sidecar_identity(path);
+        if let Some(identity) = identity
+            && let Some((cached, stats)) = self.stats_cache.read().await.get(path)
+            && *cached == identity
+        {
+            return Some(stats.clone());
+        }
+        let latest = latest_log_version(path);
+        if let Some(sidecar) = StatsSidecar::read(path)
+            && Some(sidecar.version) == latest
+        {
+            let stats: DeltaStats = sidecar.into();
+            if let Some(identity) = identity {
+                self.stats_cache
+                    .write()
+                    .await
+                    .insert(path.to_path_buf(), (identity, stats.clone()));
+            }
+            return Some(stats);
+        }
+        let stats = delta_stats(path).await?;
+        write_stats(path, &stats);
+        Some(stats)
+    }
+
+    /// Recompute a table's statistics from its transaction log and store them.
+    ///
+    /// Called after a statement wrote to the table, so the next metadata query
+    /// reads the sidecar instead of parsing a log. The read path also verifies the
+    /// sidecar's version, so a missed refresh costs correctness nothing.
+    pub async fn refresh_stats(&self, path: &Path) {
+        if let Some(table) = load_table(path).await.ok()
+            && let Some(stats) = stats_from_table(&table)
+        {
+            write_stats(path, &stats);
+        }
+    }
+
+    /// Forget a table's cached statistics (after it is dropped).
+    pub async fn forget_stats(&self, path: &Path) {
+        self.stats_cache.write().await.remove(path);
+        let _ = std::fs::remove_file(path.join(STATS_SIDECAR));
     }
 
     /// Declared columns of an existing table, used by `CREATE TABLE ... LIKE`
@@ -1017,6 +1403,8 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Result<bool, EmulatorError> {
+        self.forget_stats(&self.table_path(database, schema, table))
+            .await;
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -1194,6 +1582,12 @@ pub async fn load_table_for_alter(path: &Path) -> Result<DeltaTable, EmulatorErr
 
 pub async fn delta_stats(path: &Path) -> Option<DeltaStats> {
     let table = load_table(path).await.ok()?;
+    stats_from_table(&table)
+}
+
+/// Statistics from an already-open handle, so callers that hold one do not pay
+/// for a second transaction-log parse.
+pub fn stats_from_table(table: &DeltaTable) -> Option<DeltaStats> {
     let state = table.snapshot().ok()?;
     let last_altered_micros = state
         .version_timestamp(state.version())
