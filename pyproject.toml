@@ -20,8 +20,13 @@ dev = [
 package = false
 
 [tool.pytest.ini_options]
-# `pytest` from any directory collects the connector suite and runs it on every
-# core: `make test-python`, `uv run pytest` and a plain `python -m pytest` all get
-# the same behaviour without the caller having to remember a flag. Serial debugging
-# is one flag away: `python -m pytest -n 0`.
+# `pytest` from any directory collects the connector suite and runs it in
+# parallel: `uv run pytest` and a plain `python -m pytest` get the same behaviour
+# without the caller having to remember a flag. Serial debugging is one flag
+# away: `python -m pytest -n 0`.
+#
+# `auto` is the per-core ceiling rather than the optimum: each worker starts its
+# own emulator and pays the connector's ~300 ms login, so on a wide machine it
+# oversubscribes (measured on 32 cores: 3.9-4.7 s against 3.0-3.2 s at 8-16
+# workers). `make test-python` therefore pins half the cores, clamped to 4..16.
 addopts = "-n auto"

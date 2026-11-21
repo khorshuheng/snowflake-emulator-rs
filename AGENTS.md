@@ -39,10 +39,13 @@ for what the Rust tests structurally cannot see:
 - File transfer through the driver: `PUT`/`GET`/`LIST`/`REMOVE`.
 - Arrow result retrieval (`fetch_arrow_all`).
 
-Measured: ~235 tests, ~18 s serially and ~3.7 s under `pytest-xdist` (one emulator
-per worker). `pyproject.toml` sets `addopts = "-n auto"`, so a bare
+Measured: 251 tests, ~15 s serially and ~3.0 s under `pytest-xdist` at 16 workers
+(one emulator per worker). `pyproject.toml` sets `addopts = "-n auto"`, so a bare
 `python -m pytest` from the repository root is parallel too — no flag to remember;
-`-n 0` is the serial opt-out. `make setup-python` once per checkout creates the
+`-n 0` is the serial opt-out. `auto` is the per-core ceiling, not the optimum (on
+32 cores it measures 3.9-4.7 s against 3.0-3.2 s at 8-16 workers, because every
+worker pays the connector's ~300 ms login), so `make test-python` pins half the
+cores clamped to 4..16. `make setup-python` once per checkout creates the
 environment. Do not add a pure
 `SELECT … == value` case here — it belongs in Rust, and `tests/functions.rs` shows
 the shape.
