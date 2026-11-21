@@ -270,6 +270,16 @@ impl ScalarUDFImpl for TzUdf {
                 Ok(timestamp_ns_array(instants))
             }
             TzFunction::BinaryFromHex => {
+                // A value that is already binary is written as it is; a text
+                // value is the hex spelling (`BINARY_INPUT_FORMAT` default), so
+                // the cast can wrap every value written to a `BINARY` column.
+                if matches!(
+                    arrays[0].data_type(),
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                ) {
+                    let values = datafusion::arrow::compute::cast(&arrays[0], &DataType::Binary)?;
+                    return Ok(ColumnarValue::Array(values));
+                }
                 let values = string_values(&arrays[0])?;
                 let mut output = Vec::with_capacity(length);
                 for value in values {

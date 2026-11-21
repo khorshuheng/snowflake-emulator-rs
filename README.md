@@ -1065,11 +1065,28 @@ rewrites follow the documentation under `sql-reference/constructs`:
 
 ## Tests
 
-Rust-side (engine in-process, ~450 tests in ~2 s):
+Rust-side (engine in-process, 686 tests in ~3.4 s):
 
 ```bash
+make setup-nextest   # once per machine; `pacman -S cargo-nextest` is quicker
+make test            # cargo-nextest, with RUST_MIN_STACK (see below)
 cargo test --all-targets
 ```
+
+`make test` runs the suite under [cargo-nextest](https://nexte.st), which
+schedules individual tests across the ten integration binaries instead of running
+one binary after another: 3.4 s against 5.3 s, because `cargo test` pays each
+binary's slowest test in turn. Neither runner sees a doctest here — every fence in
+the source is tagged `sql` — so nothing moved out of the suite, and
+`cargo test --all-targets` remains the plain-runner reference.
+
+`make test` sets `RUST_MIN_STACK` to 32 MB (the variable takes bytes, not `32M`).
+A test thread gets the default 2 MiB
+stack, and in a debug build the deepest DDL statement needs slightly more than
+that inside DataFusion's planner, so `tests/ddl` aborts on the default alone. The
+demand is ~2.0-2.5 MB (it passes at 2.5 MB and fails at 2 MiB, deterministically);
+32 MB is headroom. Nothing else in the suite is close, and the server's own
+runtime is unaffected.
 
 Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 `pyproject.toml` declares the dev group and `uv.lock` pins it.

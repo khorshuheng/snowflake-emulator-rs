@@ -8,6 +8,7 @@ mod bitmap;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
+mod dml_rewrite;
 pub mod dt_format;
 mod dt_rewrite;
 mod dt_semantics;
@@ -45,6 +46,7 @@ mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
+mod update_from;
 mod window_rewrite;
 
 use std::any::Any;
@@ -579,25 +581,64 @@ impl Engine {
         ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
-        // `ADD COLUMN IF NOT EXISTS` and Snowflake's `SET`/`UNSET` property
-        // clauses are not in `sqlparser`'s grammar; the exact spellings are
-        // rewritten into forms it accepts.
-        let (normalized, add_column_if_not_exists) =
-            match ddl_rewrite::rewrite_alter_add_column_if_not_exists(&normalized) {
-                Some((rewritten, flags)) => (rewritten, flags),
-                None => (normalized, Vec::new()),
+        // `ALTER TABLE … ADD COLUMN IF NOT EXISTS` and Snowflake's `SET`/`UNSET`
+        // property clauses are not in `sqlparser`'s grammar, so the exact
+        // spellings are rewritten per statement. Two statements have no shape in
+        // `sqlparser` at all — conditional overwrite (`INSERT OVERWRITE …
+        // DELETING WHERE`) and the multi-table insert — so the request is taken
+        // one statement at a time: each piece is either expanded by
+        // `dml_rewrite` into the statements that have the documented semantics, or
+        // parsed normally. Parsing the whole text at once and rewriting only its
+        // first statement would drop the rest.
+        let pieces = dml_rewrite::statement_texts(&normalized);
+        let mut statements: Vec<Statement> = Vec::new();
+        // Per statement, aligned with `statements`: the `OR ALTER` recovery, the
+        // `CLONE` Time Travel clause, and the `ADD COLUMN IF NOT EXISTS` names.
+        let mut or_alter_flags: Vec<bool> = Vec::new();
+        let mut clone_clauses: Vec<Option<String>> = Vec::new();
+        let mut add_columns: Vec<Vec<String>> = Vec::new();
+        // One entry per request statement: the range of generated statements and
+        // whether they came from a multi-table insert.
+        let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
+        for piece in &pieces {
+            let start = statements.len();
+            let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(piece) {
+                Some((rewritten, names)) => (rewritten, names),
+                None => (piece.clone(), Vec::new()),
             };
-        let normalized = ddl_rewrite::rewrite_alter_set(&normalized).unwrap_or(normalized);
-        let mut statements = match Parser::parse_sql(&dialect, &normalized) {
-            Ok(statements) => statements,
-            Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
-                // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
-                // rewrite adds a placeholder type so the statement can be parsed.
-                Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
-                    .map_err(|_| EmulatorError::Parser(original))?,
-                None => return Err(EmulatorError::Parser(original)),
-            },
-        };
+            let piece = ddl_rewrite::rewrite_alter_set(&piece).unwrap_or(piece);
+            if let Some(split) = dml_rewrite::split(&piece)? {
+                let kind = Some(split.kind);
+                statements.extend(split.statements);
+                or_alter_flags.resize(statements.len(), false);
+                clone_clauses.resize(statements.len(), None);
+                add_columns.resize(statements.len(), Vec::new());
+                piece_ranges.push((start, statements.len(), kind));
+                continue;
+            }
+            let parsed = match Parser::parse_sql(&dialect, &piece) {
+                Ok(parsed) => parsed,
+                Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&piece) {
+                    // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
+                    // rewrite adds a placeholder type so the statement can be parsed.
+                    Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
+                        .map_err(|_| EmulatorError::Parser(original))?,
+                    None => return Err(EmulatorError::Parser(original)),
+                },
+            };
+            // `sqlparser` drops `OR ALTER` and the optional `AT|BEFORE (...)` of
+            // `CLONE`, so both are recovered from the statement text.
+            let count = parsed.len();
+            let flags = ddl_rewrite::create_or_alter_flags(&piece, count).unwrap_or_default();
+            let clones = ddl_rewrite::clone_time_travel_clauses(&piece, count).unwrap_or_default();
+            for (index, statement) in parsed.into_iter().enumerate() {
+                or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
+                clone_clauses.push(clones.get(index).cloned().flatten());
+                add_columns.push(names.get(index).cloned().unwrap_or_default());
+                statements.push(statement);
+            }
+            piece_ranges.push((start, statements.len(), None));
+        }
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
         // cast targets, exponent literals, temporal cast targets, the numeric
         // operators and the functions the planner has no signature for. Applied
@@ -612,7 +653,9 @@ impl Engine {
                 StatementKind::Unknown,
             ));
         }
-        check_multi_statement_count(statements.len(), request.multi_statement_count)?;
+        // The count the client sets refers to the statements it sent, not to the
+        // ones a rewrite produced.
+        check_multi_statement_count(pieces.len(), request.multi_statement_count)?;
 
         if let Some(timezone) = &request.timezone {
             let escaped = timezone.replace('\'', "''");
@@ -622,54 +665,45 @@ impl Engine {
                 .await;
         }
 
-        // sqlparser drops `OR ALTER` for `CREATE TABLE`, so it is recovered from
-        // the statement text.
-        let or_alter =
-            ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
-        // sqlparser also drops the optional `AT|BEFORE (...)` of `CLONE`.
-        let clone_clauses = ddl_rewrite::clone_time_travel_clauses(&normalized, statements.len())
-            .unwrap_or_default();
-        let mut last = None;
-        for (index, statement) in statements.iter_mut().enumerate() {
-            let clone_clause = clone_clauses
-                .get(index)
-                .and_then(|clause| clause.as_deref());
-            let or_alter = or_alter.get(index).copied().unwrap_or(false);
-            let _locks = if request.describe_only {
-                TableLocks::None
+        let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
+        for (start, end, kind) in piece_ranges.iter().copied() {
+            // A rewritten statement can touch several tables or commit more than
+            // once, so the versions of its targets are captured first: a failure
+            // that cannot be avoided (a writer error between two commits) is
+            // undone by restoring them.
+            let rewritten = matches!(
+                kind,
+                Some(
+                    dml_rewrite::SplitKind::ConditionalOverwrite
+                        | dml_rewrite::SplitKind::MultiTableInsert
+                )
+            );
+            let captured = if rewritten && !request.describe_only {
+                self.capture_versions(session, &statements[start..end])
+                    .await
             } else {
-                self.lock_statement(session, statement, or_alter).await
+                Vec::new()
             };
-            if or_alter
-                && !request.describe_only
-                && let Statement::CreateTable(create) = statement
-            {
-                last = Some(
-                    self.create_or_alter_table(session, create, &request)
-                        .await?,
-                );
-                continue;
-            }
-            // `@stage` references become temporary tables that must disappear
-            // again once the statement is done.
-            let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
-            // Boxed: the statement planner's future is large in debug builds and
-            // the chain already holds the parsed statement set.
-            let add_column_if_not_exists = add_column_if_not_exists
-                .get(index)
-                .cloned()
-                .unwrap_or_default();
-            let outcome = Box::pin(self.execute_statement(
+            // Boxed: the per-statement future is large in debug builds, and this
+            // chain already holds the parsed statement set.
+            let outcome = Box::pin(self.run_piece(
                 session,
-                statement,
+                &mut statements[start..end],
+                &or_alter_flags[start..end],
+                &clone_clauses[start..end],
+                &add_columns[start..end],
                 &request,
                 &transient_schemas,
-                clone_clause,
-                &add_column_if_not_exists,
+                kind,
             ))
             .await;
-            stage_tables.cleanup(session);
-            last = Some(outcome?);
+            match outcome {
+                Ok(piece_results) => results.extend(piece_results),
+                Err(error) => {
+                    let undo = self.restore_versions(session, &captured).await;
+                    return Err(with_undo_failure(error, undo));
+                }
+            }
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -678,7 +712,30 @@ impl Engine {
                 .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
                 .await;
         }
-        let mut last = last.expect("at least one statement was parsed");
+        // A multi-table insert reports one total, because the number of columns
+        // Snowflake returns for it is not documented. Only the inserted rows
+        // count: the `TRUNCATE`s of `OVERWRITE` are their own statements and
+        // would each contribute a row.
+        let multi_total = piece_ranges
+            .last()
+            .copied()
+            .filter(|(_, _, kind)| *kind == Some(dml_rewrite::SplitKind::MultiTableInsert))
+            .map(|(start, end, _)| {
+                statements[start..end]
+                    .iter()
+                    .zip(results[start..end].iter())
+                    .filter(|(statement, _)| matches!(statement, Statement::Insert(_)))
+                    .map(|(_, result)| result.dml_first_count())
+                    .sum::<u64>()
+            });
+        let mut last = results.pop().expect("at least one statement was parsed");
+        if let Some(total) = multi_total {
+            last = QueryResult::dml(
+                Uuid::new_v4().to_string(),
+                StatementKind::Insert,
+                vec![total],
+            );
+        }
         last.timezone = Some(session.timezone.clone());
         if !request.describe_only {
             session.remember(&last);
@@ -767,6 +824,345 @@ impl Engine {
                 );
             }
         }
+    }
+
+    /// Execute one statement of a request: the `OR ALTER` recovery, `@stage`
+    /// tables, and the statement itself.
+    // The DDL side of a statement (the `OR ALTER` and `CLONE` recoveries, and the
+    // `ADD COLUMN IF NOT EXISTS` names) arrives as separate slices the caller
+    // already has; bundling them would only move the unpacking elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_statement(
+        &self,
+        session: &mut Session,
+        statement: &mut Statement,
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+        or_alter: bool,
+        clone_clause: Option<&str>,
+        add_column_if_not_exists: &[String],
+    ) -> Result<QueryResult, EmulatorError> {
+        if or_alter
+            && !request.describe_only
+            && let Statement::CreateTable(create) = statement
+        {
+            return self.create_or_alter_table(session, create, request).await;
+        }
+        // `@stage` references become temporary tables that must disappear again
+        // once the statement is done.
+        let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
+        // Boxed: the statement planner's future is large in debug builds and the
+        // chain already holds the parsed statement set.
+        let outcome = Box::pin(self.execute_statement(
+            session,
+            statement,
+            request,
+            transient_schemas,
+            clone_clause,
+            add_column_if_not_exists,
+        ))
+        .await;
+        stage_tables.cleanup(session);
+        outcome
+    }
+
+    /// Run the statements of one request statement, including the ordering and
+    /// validation a rewrite needs.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_piece(
+        &self,
+        session: &mut Session,
+        statements: &mut [Statement],
+        or_alter_flags: &[bool],
+        clone_clauses: &[Option<String>],
+        add_columns: &[Vec<String>],
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+        kind: Option<dml_rewrite::SplitKind>,
+    ) -> Result<Vec<QueryResult>, EmulatorError> {
+        let mut results = Vec::with_capacity(statements.len());
+        if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
+            && !request.describe_only
+            && let Some((delete, insert)) = self
+                .run_conditional_overwrite(session, statements, request, transient_schemas)
+                .await?
+        {
+            results.push(delete);
+            results.push(insert);
+            return Ok(results);
+        }
+        // A multi-table insert commits one target at a time, so every clause's
+        // values are evaluated before the first one writes: a value a rule
+        // rejects then leaves every target untouched. The shared source is
+        // evaluated once per clause for this.
+        if kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && !request.describe_only {
+            for statement in statements.iter() {
+                if let Statement::Insert(insert) = statement {
+                    Box::pin(self.validate_insert(session, insert, request)).await?;
+                }
+            }
+        }
+        for (offset, statement) in statements.iter_mut().enumerate() {
+            let or_alter = or_alter_flags.get(offset).copied().unwrap_or(false);
+            let clone_clause = clone_clauses
+                .get(offset)
+                .and_then(|clause| clause.as_deref());
+            let add_column = add_columns.get(offset).map(Vec::as_slice).unwrap_or(&[]);
+            let _locks = if request.describe_only {
+                TableLocks::None
+            } else {
+                self.lock_statement(session, statement, or_alter).await
+            };
+            let result = Box::pin(self.run_statement(
+                session,
+                statement,
+                request,
+                transient_schemas,
+                or_alter,
+                clone_clause,
+                add_column,
+            ))
+            .await?;
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// The current Delta version of every table a statement writes to.
+    async fn capture_versions(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Vec<(String, String, String, u64)> {
+        let mut captured: Vec<(String, String, String, u64)> = Vec::new();
+        for statement in statements {
+            for name in statement_targets(statement) {
+                let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
+                    continue;
+                };
+                if captured.iter().any(|(d, s, t, _)| {
+                    d.eq_ignore_ascii_case(&database)
+                        && s.eq_ignore_ascii_case(&schema)
+                        && t.eq_ignore_ascii_case(&table)
+                }) {
+                    continue;
+                }
+                let Some(provider) = self
+                    .lookup_table_provider(session, &database, &schema, &table)
+                    .await
+                else {
+                    continue;
+                };
+                let Some(provider_table) =
+                    (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+                else {
+                    continue;
+                };
+                if let Ok(version) = provider_table.current_version().await {
+                    captured.push((database, schema, table, version));
+                }
+            }
+        }
+        captured
+    }
+
+    /// Undo the commits a failed statement made, newest table first.
+    /// Returns the tables the undo could not restore: the caller appends them
+    /// to the statement's error, so a partly-undone failure is not mistaken for
+    /// a clean one.
+    async fn restore_versions(
+        &self,
+        session: &Session,
+        captured: &[(String, String, String, u64)],
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (database, schema, table, version) in captured.iter().rev() {
+            let Some(provider) = self
+                .lookup_table_provider(session, database, schema, table)
+                .await
+            else {
+                continue;
+            };
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            match provider_table.restore_to(*version).await {
+                // The statistics sidecar described the writes that were just
+                // undone, and `after_write` does not run for a failed statement.
+                Ok(()) => {
+                    if let Err(error) = provider_table.refresh_stats().await {
+                        tracing::debug!("statistics refresh after undo skipped: {error}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not undo a failed statement on {database}.{schema}.{table}: {error}"
+                    );
+                    failures.push(format!("{database}.{schema}.{table}: {error}"));
+                }
+            }
+        }
+        failures
+    }
+
+    /// Run the `DELETE`/`INSERT` pair of a conditional overwrite.
+    ///
+    /// The insertion goes first when the rows to delete can be pinned by value:
+    /// a rejected insertion (the common failure — a value rule, a cast, an
+    /// unknown column) then changes nothing, instead of leaving the deletion
+    /// committed. When the matched set is too large to pin, the pair runs in
+    /// Snowflake's written order and the deletion cannot be taken back.
+    ///
+    /// Returns `None` when the statements are not the pair this handles.
+    async fn run_conditional_overwrite(
+        &self,
+        session: &mut Session,
+        statements: &mut [Statement],
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+    ) -> Result<Option<(QueryResult, QueryResult)>, EmulatorError> {
+        let [delete_statement, insert_statement] = statements else {
+            return Ok(None);
+        };
+        let Statement::Delete(delete) = &*delete_statement else {
+            return Ok(None);
+        };
+        let snapshot = dml_rewrite::plan_snapshot_delete(self, session, request, delete).await?;
+        // The insert runs before the delete for the pinned case, and the delete
+        // first otherwise; only one of them borrows the session at a time.
+        match snapshot {
+            dml_rewrite::DeletePlan::Nothing => {
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                    None,
+                    &[],
+                ))
+                .await?;
+                let deleted =
+                    QueryResult::dml(Uuid::new_v4().to_string(), StatementKind::Delete, vec![0]);
+                Ok(Some((deleted, inserted)))
+            }
+            dml_rewrite::DeletePlan::ByIdentity(mut identity) => {
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                    None,
+                    &[],
+                ))
+                .await?;
+                let deleted = self
+                    .delete_by_identity(session, delete, &mut identity, request)
+                    .await?;
+                let deleted = QueryResult::dml(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Delete,
+                    vec![deleted],
+                );
+                Ok(Some((deleted, inserted)))
+            }
+            _ => {
+                let deleted = Box::pin(self.run_statement(
+                    session,
+                    delete_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                    None,
+                    &[],
+                ))
+                .await?;
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                    None,
+                    &[],
+                ))
+                .await?;
+                Ok(Some((deleted, inserted)))
+            }
+        }
+    }
+
+    /// Delete the rows selected by an identity predicate, returning how many.
+    ///
+    /// The rows are read one chunk at a time and the chunk is removed before the
+    /// next one is read, so the matched set is never held in memory.
+    async fn delete_by_identity(
+        &self,
+        session: &mut Session,
+        delete: &datafusion::sql::sqlparser::ast::Delete,
+        plan: &mut dml_rewrite::IdentityDelete,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<u64, EmulatorError> {
+        // `plan_delete` only takes this path for a single plain-table target.
+        let tables = match &delete.from {
+            datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(tables)
+            | datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+        };
+        let Some(datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. }) =
+            tables.first().map(|table| &table.relation)
+        else {
+            return Err(EmulatorError::Unsupported(
+                "DELETE requires a plain target table".to_string(),
+            ));
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}.{table}"
+            )));
+        };
+        let mut deleted = 0u64;
+        loop {
+            let chunk = plan.next_chunk(self, session, request).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            // The session state is taken per chunk: reading the next chunk runs
+            // a query, which may register tables in it.
+            let state = session.context.state();
+            let mut chunk_deleted = 0u64;
+            for filter in &chunk {
+                let plan = provider.delete_from(&state, vec![filter.clone()]).await?;
+                let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+                chunk_deleted += batches
+                    .first()
+                    .and_then(|batch| batch.column_by_name("count"))
+                    .and_then(|column| {
+                        column
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+                    })
+                    .and_then(|values| values.iter().flatten().next())
+                    .unwrap_or(0);
+            }
+            if chunk_deleted == 0 {
+                // The rows the identity selected are still there; continuing
+                // would read the same chunk forever.
+                return Err(EmulatorError::Unsupported(
+                    "DELETE matched rows that its storage could not remove; the statement was \
+                     stopped to avoid deleting the same rows again"
+                        .to_string(),
+                ));
+            }
+            deleted += chunk_deleted;
+        }
+        Ok(deleted)
     }
 
     async fn execute_statement(
@@ -921,7 +1317,54 @@ impl Engine {
             Statement::Set(set) => self.execute_set(session, set).await,
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
-            Statement::Delete(_) | Statement::Query(_) => {
+            Statement::Delete(delete) => {
+                // DataFusion hands the table provider only the filters it could
+                // push into the scan; a subquery predicate or a predicate it
+                // folds to a constant leaves *no* filter, which deletes every
+                // row. The statement is therefore reduced to a shape that cannot
+                // be misread before anything is written.
+                let delete = dml_rewrite::normalize_target_alias(delete);
+                match dml_rewrite::plan_delete(self, session, request, &delete).await? {
+                    dml_rewrite::DeletePlan::Nothing => Ok(QueryResult::dml(
+                        Uuid::new_v4().to_string(),
+                        StatementKind::Delete,
+                        vec![0],
+                    )),
+                    dml_rewrite::DeletePlan::Everything => {
+                        // The predicate is true for every row, so the delete does
+                        // not need one, nor the joins that found it.
+                        let mut delete = dml_rewrite::delete_target_only(&delete);
+                        delete.selection = None;
+                        Box::pin(self.execute_query(
+                            session,
+                            &Statement::Delete(delete),
+                            kind,
+                            request,
+                        ))
+                        .await
+                    }
+                    dml_rewrite::DeletePlan::Filtered => {
+                        Box::pin(self.execute_query(
+                            session,
+                            &Statement::Delete(delete),
+                            kind,
+                            request,
+                        ))
+                        .await
+                    }
+                    dml_rewrite::DeletePlan::ByIdentity(mut identity) => {
+                        let deleted = self
+                            .delete_by_identity(session, &delete, &mut identity, request)
+                            .await?;
+                        Ok(QueryResult::dml(
+                            Uuid::new_v4().to_string(),
+                            StatementKind::Delete,
+                            vec![deleted],
+                        ))
+                    }
+                }
+            }
+            Statement::Query(_) => {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
             }
             Statement::Merge(merge) => {
@@ -1148,6 +1591,10 @@ impl Engine {
                 session.set_timestamp_type_mapping(mapping)?;
                 Ok(true)
             }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                session.set_error_on_nondeterministic_update(value)?;
+                Ok(true)
+            }
             "WEEK_START" => {
                 session.set_week_start(value)?;
                 Ok(true)
@@ -1188,6 +1635,9 @@ impl Engine {
             }
             "TIMESTAMP_TYPE_MAPPING" => {
                 session.set_timestamp_type_mapping(session.default_timestamp_type_mapping)?;
+            }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                session.set_error_on_nondeterministic_update("FALSE")?;
             }
             "WEEK_START" => {
                 session.set_week_start("0")?;
@@ -3456,28 +3906,11 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut insert = insert.clone();
-        let defaults_applied = self
-            .apply_insert_defaults(session, &mut insert, request)
+        let prepared = self
+            .prepare_insert(session, &mut insert, request, true)
             .await?;
-        let source_is_values = matches!(
-            insert.source.as_ref().map(|source| source.body.as_ref()),
-            Some(SetExpr::Values(_))
-        );
-        let tz_rewritten =
-            insert_rewrite::rewrite_insert_tz(self, session, &mut insert, request.bindings).await?;
-        let binary_rewritten =
-            insert_rewrite::rewrite_insert_binary(self, session, &mut insert, request.bindings)
-                .await?;
-        let variant_rewritten =
-            insert_rewrite::rewrite_insert_variant(self, session, &mut insert, request.bindings)
-                .await?;
-        let length_guarded = self.guard_insert_text_lengths(session, &mut insert).await?;
-        let rewritten = defaults_applied
-            || tz_rewritten
-            || binary_rewritten
-            || variant_rewritten
-            || length_guarded;
-        let bindings_inlined = tz_rewritten && source_is_values;
+        let rewritten = prepared.rewritten;
+        let bindings_inlined = prepared.bindings_inlined;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
         if rewritten {
@@ -3500,6 +3933,133 @@ impl Engine {
         }
     }
 
+    /// Apply the value rewrites an `INSERT` needs before it is planned.
+    ///
+    /// `reserve` controls whether an `AUTOINCREMENT`/`IDENTITY` column takes
+    /// sequence values: a validation pass must not consume them.
+    async fn prepare_insert(
+        &self,
+        session: &mut Session,
+        insert: &mut datafusion::sql::sqlparser::ast::Insert,
+        request: &ExecuteRequest<'_>,
+        reserve: bool,
+    ) -> Result<PreparedInsert, EmulatorError> {
+        self.check_multi_insert_tz(session, insert).await?;
+        let defaults_applied = self
+            .apply_insert_defaults(session, insert, request, reserve)
+            .await?;
+        let source_is_values = matches!(
+            insert.source.as_ref().map(|source| source.body.as_ref()),
+            Some(SetExpr::Values(_))
+        );
+        let tz_rewritten =
+            insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        let binary_rewritten =
+            insert_rewrite::rewrite_insert_binary(self, session, insert, request.bindings).await?;
+        let variant_rewritten =
+            insert_rewrite::rewrite_insert_variant(self, session, insert, request.bindings).await?;
+        let length_guarded = self.guard_insert_text_lengths(session, insert).await?;
+        Ok(PreparedInsert {
+            rewritten: defaults_applied
+                || tz_rewritten
+                || binary_rewritten
+                || variant_rewritten
+                || length_guarded,
+            bindings_inlined: tz_rewritten && source_is_values,
+        })
+    }
+
+    /// Refuse a multi-table clause that cannot expose a `TIMESTAMP_TZ` offset.
+    ///
+    /// The rewrite reads a tz column's hidden offset from the relation it sees;
+    /// the multi-table clause reads a derived table built from the user's source
+    /// projection, so only a wildcard source carries the offset through.
+    async fn check_multi_insert_tz(
+        &self,
+        session: &Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<(), EmulatorError> {
+        use datafusion::sql::sqlparser::ast::{SetExpr, TableFactor, TableObject};
+
+        let Some(source) = insert.source.as_deref() else {
+            return Ok(());
+        };
+        let SetExpr::Select(select) = &*source.body else {
+            return Ok(());
+        };
+        let Some(datafusion::sql::sqlparser::ast::TableWithJoins {
+            relation: TableFactor::Derived {
+                alias: Some(alias), ..
+            },
+            ..
+        }) = select.from.first()
+        else {
+            return Ok(());
+        };
+        if !alias.name.value.eq_ignore_ascii_case("__sf_multi_insert") {
+            return Ok(());
+        }
+        // A wildcard spreads the hidden offset columns; a named list does not.
+        if select.projection.len() == 1
+            && matches!(
+                select.projection[0],
+                datafusion::sql::sqlparser::ast::SelectItem::Wildcard(_)
+            )
+        {
+            return Ok(());
+        }
+        let TableObject::TableName(name) = &insert.table else {
+            return Ok(());
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(());
+        };
+        if provider_table
+            .columns()
+            .iter()
+            .any(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
+        {
+            return Err(EmulatorError::Unsupported(
+                "a multi-table insert into a TIMESTAMP_TZ column needs the source's offsets: \
+                 select the source columns with `*` instead of an explicit list"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluate an `INSERT`'s source without writing, so a value a rule rejects
+    /// fails before any target table is touched.
+    ///
+    /// Used by the multi-table insert, whose clauses commit one target at a time:
+    /// validating them all first is the closest the emulator gets to the atomic
+    /// statement Snowflake runs. It costs one extra evaluation of the shared
+    /// source per clause.
+    async fn validate_insert(
+        &self,
+        session: &mut Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<(), EmulatorError> {
+        let mut prepared = insert.clone();
+        self.prepare_insert(session, &mut prepared, request, false)
+            .await?;
+        let Some(source) = prepared.source.as_deref() else {
+            return Ok(());
+        };
+        let sql = format!("SELECT * FROM ({source}) AS __sf_validate");
+        let (_, _, _) = self.execute_query_data(session, &sql, request).await?;
+        Ok(())
+    }
+
     /// Fill columns omitted by `INSERT` with their declared `DEFAULT`.
     ///
     /// Snowflake applies a column default when the column is missing from the
@@ -3509,10 +4069,11 @@ impl Engine {
         session: &mut Session,
         insert: &mut datafusion::sql::sqlparser::ast::Insert,
         request: &ExecuteRequest<'_>,
+        reserve: bool,
     ) -> Result<bool, EmulatorError> {
         use datafusion::sql::sqlparser::ast::{ObjectNamePart, TableObject};
 
-        /// How an omitted column is filled for every inserted row.
+        /// How a column is filled for every inserted row.
         enum Fill {
             /// The same expression for every row.
             Constant(Box<SqlExpr>),
@@ -3534,63 +4095,225 @@ impl Engine {
         else {
             return Ok(false);
         };
-        if insert.columns.is_empty() {
-            return Ok(false);
-        }
+        let declared = table_provider.columns().to_vec();
+        // Target columns: the explicit list, or every declared column in order.
         let explicit = insert
             .columns
             .iter()
             .map(object_name_last)
             .collect::<Vec<_>>();
-        let declared = table_provider.columns().to_vec();
+        let has_column_list = !insert.columns.is_empty();
+        let target_names = if has_column_list {
+            explicit.clone()
+        } else {
+            declared
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // `DEFAULT` may also stand in for a value inside a `VALUES` row
+        // (INSERT page: "`DEFAULT`: Inserts the default value for the corresponding
+        // column"). `sqlparser` has no DEFAULT expression, so it arrives as a
+        // plain identifier; remember which positions need filling.
+        let markers = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Values(values)) => values
+                .rows
+                .iter()
+                .map(|row| {
+                    row.content
+                        .iter()
+                        .map(is_default_marker)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        // A `DEFAULT` marker can also sit in an `INSERT … SELECT` projection: the
+        // documented multi-table form `INTO t (a, b) VALUES (x, DEFAULT)` becomes
+        // one after the multi-table rewrite.
+        let select_markers = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Select(select)) => select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                    | datafusion::sql::sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                        is_default_marker(expr)
+                    }
+                    _ => false,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let marker_columns = declared
+            .iter()
+            .filter(|column| {
+                markers.iter().any(|row| {
+                    row.iter().enumerate().any(|(index, marker)| {
+                        *marker
+                            && target_names
+                                .get(index)
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&column.name))
+                    })
+                }) || select_markers.iter().enumerate().any(|(index, marker)| {
+                    *marker
+                        && target_names
+                            .get(index)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&column.name))
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        // Replace the markers of a query source before anything counts its rows:
+        // `SELECT …, DEFAULT` is not valid SQL, so the source has to be repaired
+        // first. A sequence value cannot be spelled as a projection position, so
+        // that case is refused instead of guessed.
+        if select_markers.iter().any(|marker| *marker) {
+            let Some(source) = insert.source.as_mut() else {
+                return Ok(false);
+            };
+            let SetExpr::Select(select) = source.body.as_mut() else {
+                return Ok(false);
+            };
+            for (index, item) in select.projection.iter_mut().enumerate() {
+                if !select_markers.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let column = target_names.get(index).and_then(|name| {
+                    declared
+                        .iter()
+                        .find(|column| column.name.eq_ignore_ascii_case(name))
+                });
+                let Some(column) = column else {
+                    return Err(EmulatorError::Sql(format!(
+                        "Insert value list does not match column list expecting {} but got {}",
+                        target_names.len(),
+                        select.projection.len()
+                    )));
+                };
+                if column.default_sql.is_none() && column.identity.is_some() {
+                    return Err(EmulatorError::Unsupported(format!(
+                        "DEFAULT for IDENTITY column '{}' in an INSERT … SELECT is not supported",
+                        column.display_name()
+                    )));
+                }
+                let value = if column.default_sql.is_some() {
+                    parse_column_default(column)?
+                } else {
+                    SqlExpr::Value(SqlValue::Null.into())
+                };
+                match item {
+                    datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
+                        *expr = value;
+                    }
+                    datafusion::sql::sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                        *expr = value;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Only an explicit target list can leave a column out; a `DEFAULT`
+        // marker works either way.
+        let omitted = if has_column_list {
+            declared
+                .iter()
+                .filter(|column| !explicit.iter().any(|name| name == &column.name))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let has_marker = markers.iter().any(|row| row.iter().any(|marker| *marker))
+            || select_markers.iter().any(|marker| *marker);
+        if omitted.is_empty() && marker_columns.is_empty() && !has_marker {
+            return Ok(false);
+        }
+
         // A sequence has to know how many values this statement consumes before
-        // it can reserve them.
+        // it can reserve them: one per row for an omitted column, and one per
+        // `DEFAULT` marker for a column that keeps its place in the list.
         let values_rows = match insert.source.as_deref().map(|source| &*source.body) {
             Some(SetExpr::Values(values)) => Some(values.rows.len() as i64),
             _ => None,
         };
-        let fill_count = match values_rows {
-            Some(rows) => rows,
-            None => match insert.source.as_deref() {
-                Some(source) => {
-                    self.count_query_rows(session, request, &source.to_string())
-                        .await?
-                }
-                None => return Ok(false),
-            },
+        let fill_count = if omitted
+            .iter()
+            .any(|column| column.default_sql.is_none() && column.identity.is_some())
+        {
+            match values_rows {
+                Some(count) => count,
+                None => match insert.source.as_deref() {
+                    Some(source) => {
+                        self.count_query_rows(session, request, &source.to_string())
+                            .await?
+                    }
+                    None => return Ok(false),
+                },
+            }
+        } else {
+            0
         };
+
         let mut fills: Vec<(String, Fill)> = Vec::new();
+        // Sequence state for a column that keeps its place in the target list
+        // because some (or all) rows spell `DEFAULT`.
+        let mut marker_sequences: Vec<(String, i64, i64)> = Vec::new();
         for column in &declared {
-            if explicit.iter().any(|name| name == &column.name) {
+            let omitted_here = omitted
+                .iter()
+                .any(|candidate| candidate.name == column.name);
+            let marked_here = marker_columns
+                .iter()
+                .any(|candidate| candidate.name == column.name);
+            if !omitted_here && !marked_here {
                 continue;
             }
-            if let Some(default) = &column.default_sql {
-                let expr = Parser::new(&SnowflakeDialect {})
-                    .try_with_sql(default)
-                    .and_then(|mut parser| parser.parse_expr())
-                    .map_err(|error| {
-                        EmulatorError::Unsupported(format!(
-                            "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
-                            column.display_name()
-                        ))
-                    })?;
-                fills.push((column.name.clone(), Fill::Constant(Box::new(expr))));
-            } else if let Some(identity) = &column.identity {
-                let base = self
-                    .reserve_identity_block(
+            if column.default_sql.is_some() {
+                if omitted_here {
+                    fills.push((
+                        column.name.clone(),
+                        Fill::Constant(Box::new(parse_column_default(column)?)),
+                    ));
+                }
+                continue;
+            }
+            let Some(identity) = &column.identity else {
+                continue;
+            };
+            // A validation pass starts at the declared origin instead of
+            // consuming sequence values it will never insert.
+            if omitted_here {
+                let first = if reserve {
+                    self.reserve_identity_block(
                         session, request, &database, &schema, &table, column, identity, fill_count,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    identity.start
+                };
                 fills.push((
                     column.name.clone(),
                     Fill::Sequence {
-                        first: base,
+                        first,
                         step: identity.step,
                     },
                 ));
             }
+            if marked_here {
+                let markers = marker_occurrences(&markers, &target_names, &column.name);
+                let first = if reserve {
+                    self.reserve_identity_block(
+                        session, request, &database, &schema, &table, column, identity, markers,
+                    )
+                    .await?
+                } else {
+                    identity.start
+                };
+                marker_sequences.push((column.name.clone(), first, identity.step));
+            }
         }
-        if fills.is_empty() {
+        if fills.is_empty() && marker_sequences.is_empty() && !has_marker {
             return Ok(false);
         }
 
@@ -3605,7 +4328,38 @@ impl Engine {
             return Ok(false);
         };
         if let SetExpr::Values(values) = source.body.as_mut() {
+            // One cursor per sequenced column: only the rows that spell `DEFAULT`
+            // consume a value, so an explicit value does not leave a gap.
+            let mut cursors = marker_sequences.clone();
             for (row_index, row) in values.rows.iter_mut().enumerate() {
+                for (index, value) in row.content.iter_mut().enumerate() {
+                    if !is_default_marker(value) {
+                        continue;
+                    }
+                    let column = target_names.get(index).and_then(|name| {
+                        declared
+                            .iter()
+                            .find(|column| column.name.eq_ignore_ascii_case(name))
+                    });
+                    let Some(column) = column else {
+                        return Err(EmulatorError::Sql(format!(
+                            "Insert value list does not match column list expecting {} but got {}",
+                            target_names.len(),
+                            row.content.len()
+                        )));
+                    };
+                    *value = if column.default_sql.is_some() {
+                        parse_column_default(column)?
+                    } else if let Some(cursor) =
+                        cursors.iter_mut().find(|(name, _, _)| name == &column.name)
+                    {
+                        let value = cursor.1;
+                        cursor.1 += cursor.2;
+                        sequence_literal(value)
+                    } else {
+                        SqlExpr::Value(SqlValue::Null.into())
+                    };
+                }
                 for (_, fill) in &fills {
                     row.push(match fill {
                         Fill::Constant(expr) => expr.as_ref().clone(),
@@ -3842,10 +4596,23 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut update = update.clone();
+        // The value rules of the column (hex text, JSON canonicalisation, the
+        // declared length, the hidden `TIMESTAMP_TZ` offset) are rewrite passes
+        // over the assignments, so they have to run for `UPDATE … FROM` too:
+        // that path writes through the Delta provider as well.
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        let binary_rewritten =
+            insert_rewrite::rewrite_update_binary(self, session, &mut update, request.bindings)
+                .await?;
         let variant_rewritten =
             insert_rewrite::rewrite_update_variant(self, session, &mut update).await?;
+        let length_guarded = self.guard_update_text_lengths(session, &mut update).await?;
+        // DataFusion has no `UPDATE … FROM`; the rows are computed and applied
+        // one at a time, which is the only write path that can join.
+        if update.from.is_some() {
+            return Box::pin(self.execute_update_from(session, &update, request)).await;
+        }
         self.rewrite_update_functions(session, &mut update).await?;
         let statement = Statement::Update(update);
         if tz_rewritten {
@@ -3859,10 +4626,166 @@ impl Engine {
             self.execute_query(session, &statement, StatementKind::Update, &request)
                 .await
         } else {
-            let _ = variant_rewritten;
+            let _ = (binary_rewritten, variant_rewritten, length_guarded);
             self.execute_query(session, &statement, StatementKind::Update, request)
                 .await
         }
+    }
+
+    /// Execute the documented `UPDATE … FROM` form one matched row at a time.
+    async fn execute_update_from(
+        &self,
+        session: &mut Session,
+        update: &datafusion::sql::sqlparser::ast::Update,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let (targets, rows, multi_joined) =
+            update_from::rows_to_update(self, session, request, update).await?;
+        if session.error_on_nondeterministic_update && multi_joined > 0 {
+            let offending = rows
+                .iter()
+                .find(|row| row.matches > 1)
+                .map(|row| row.values_text.as_slice())
+                .unwrap_or_default();
+            return Err(update_from::duplicate_row_error(offending));
+        }
+        let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } =
+            &update.table.relation
+        else {
+            return Err(EmulatorError::Unsupported(
+                "UPDATE … FROM requires a plain target table".to_string(),
+            ));
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}.{table}"
+            )));
+        };
+        if rows.is_empty() {
+            return Ok(QueryResult::dml(
+                Uuid::new_v4().to_string(),
+                StatementKind::Update,
+                vec![0, multi_joined],
+            ));
+        }
+        // One update for the whole statement: the filter selects every matched
+        // row and each assignment is a `CASE` that picks that row's value. A
+        // single Delta commit keeps the statement atomic, and the row-by-row
+        // alternative would commit once per row.
+        let filter = dml_rewrite::or_all(rows.iter().map(|row| row.filter.clone()).collect());
+        let assignments = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let branches = rows
+                    .iter()
+                    .filter_map(|row| {
+                        row.values.get(index).cloned().map(|value| {
+                            (
+                                Box::new(row.filter.clone()),
+                                Box::new(datafusion::logical_expr::Expr::Literal(value, None)),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let expression =
+                    datafusion::logical_expr::Expr::Case(datafusion::logical_expr::expr::Case {
+                        expr: None,
+                        when_then_expr: branches,
+                        // The filter already restricts the update to the matched
+                        // rows, so the fallback is never used.
+                        else_expr: Some(Box::new(datafusion::logical_expr::col(
+                            target.name.as_str(),
+                        ))),
+                    });
+                (target.name.clone(), expression)
+            })
+            .collect::<Vec<_>>();
+        let state = session.context.state();
+        let plan = provider.update(&state, assignments, vec![filter]).await?;
+        let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+        let updated = batches
+            .first()
+            .and_then(|batch| batch.column_by_name("count"))
+            .and_then(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            })
+            .and_then(|values| values.iter().flatten().next())
+            .unwrap_or(0);
+        Ok(QueryResult::dml(
+            Uuid::new_v4().to_string(),
+            StatementKind::Update,
+            vec![updated, multi_joined],
+        ))
+    }
+
+    /// Wrap `UPDATE ... SET` values that target a `VARCHAR(n)` column in a length
+    /// guard.
+    ///
+    /// `UPDATE` is planned through the Delta provider's `update`, which never
+    /// sees `catalog::write_batches`, so the declared length limit has to be
+    /// enforced on the assigned value. Snowflake raises error 100078 instead of
+    /// truncating, exactly as the `INSERT` guard does.
+    async fn guard_update_text_lengths(
+        &self,
+        session: &Session,
+        update: &mut datafusion::sql::sqlparser::ast::Update,
+    ) -> Result<bool, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::AssignmentTarget;
+
+        let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } =
+            &update.table.relation
+        else {
+            return Ok(false);
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(false);
+        };
+        let limits = provider_table
+            .columns()
+            .iter()
+            .filter_map(|column| match column.snowflake_type {
+                SnowflakeType::Text {
+                    length: Some(length),
+                } if length < crate::model::types::DEFAULT_VARCHAR_LENGTH => {
+                    Some((column.name.clone(), length as i64))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if limits.is_empty() {
+            return Ok(false);
+        }
+        let mut guarded = false;
+        for assignment in &mut update.assignments {
+            let AssignmentTarget::ColumnName(target) = &assignment.target else {
+                continue;
+            };
+            let target = object_name_last(target);
+            let Some((_, limit)) = limits
+                .iter()
+                .find(|(column, _)| column.eq_ignore_ascii_case(&target))
+            else {
+                continue;
+            };
+            assignment.value = length_guard(assignment.value.clone(), *limit);
+            guarded = true;
+        }
+        Ok(guarded)
     }
 
     async fn rewrite_update_functions(
@@ -5582,10 +6505,102 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
     Ok(identity)
 }
 
+/// What [`Engine::prepare_insert`] changed, so the caller knows whether the
+/// rewritten statement has to replace the original and whether the bindings were
+/// inlined into it.
+struct PreparedInsert {
+    rewritten: bool,
+    bindings_inlined: bool,
+}
+
+/// Attach the tables an undo could not restore to a statement's error.
+fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorError {
+    if failures.is_empty() {
+        return error;
+    }
+    EmulatorError::Sql(format!(
+        "{error} (the statement could not be fully undone: {})",
+        failures.join("; ")
+    ))
+}
+
+/// The tables a statement writes to.
+fn statement_targets(statement: &Statement) -> Vec<ObjectName> {
+    use datafusion::sql::sqlparser::ast::{FromTable, TableFactor, TableObject};
+    match statement {
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::Truncate(truncate) => truncate
+            .table_names
+            .iter()
+            .map(|table| table.name.clone())
+            .collect(),
+        Statement::Delete(delete) => {
+            let tables = match &delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+            };
+            tables
+                .iter()
+                .filter_map(|table| match &table.relation {
+                    TableFactor::Table { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn sequence_literal(value: i64) -> SqlExpr {
     SqlExpr::Value(datafusion::sql::sqlparser::ast::ValueWithSpan::from(
         SqlValue::Number(value.to_string(), false),
     ))
+}
+
+/// Is this expression the `DEFAULT` keyword of a `VALUES` row?
+///
+/// `sqlparser` has no DEFAULT expression, so the keyword arrives as an unquoted
+/// identifier; a column named `default` has to be quoted, so this cannot shadow
+/// a real column reference.
+fn is_default_marker(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Identifier(ident)
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
+}
+
+/// How many `VALUES` rows spell `DEFAULT` for `column`.
+fn marker_occurrences(markers: &[Vec<bool>], target_names: &[String], column: &str) -> i64 {
+    markers
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .filter(|(index, marker)| {
+                    **marker
+                        && target_names
+                            .get(*index)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(column))
+                })
+                .count() as i64
+        })
+        .sum()
+}
+
+/// Parse a column's declared `DEFAULT` so it can be inlined into an `INSERT`.
+fn parse_column_default(column: &DeclaredColumn) -> Result<SqlExpr, EmulatorError> {
+    let Some(default) = &column.default_sql else {
+        return Ok(SqlExpr::Value(SqlValue::Null.into()));
+    };
+    Parser::new(&SnowflakeDialect {})
+        .try_with_sql(default)
+        .and_then(|mut parser| parser.parse_expr())
+        .map_err(|error| {
+            EmulatorError::Unsupported(format!(
+                "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
+                column.display_name()
+            ))
+        })
 }
 
 fn integer_literal(expr: &SqlExpr) -> Option<i64> {

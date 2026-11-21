@@ -132,6 +132,14 @@ pub fn rewrite_select_for_insert(
             ));
             continue;
         }
+        // A bare offset-bearing literal is converted to the target's
+        // TIMESTAMP_TZ type, so it provides its own offset just like an explicit
+        // `'…'::TIMESTAMP_TZ` does. This is specific to an insert target: in a
+        // projection a string literal is still just a string.
+        if let Some(parts) = literal_tz_parts(expr, context) {
+            offsets.push((parts, target_hidden.clone()));
+            continue;
+        }
         let Some(parts) = tz_parts(context, expr) else {
             let target = target_hidden
                 .strip_prefix(HIDDEN_OFFSET_PREFIX)
@@ -160,6 +168,23 @@ pub fn rewrite_select_for_insert(
     }
     select.projection.extend(additions);
     Ok(())
+}
+
+/// Instant plus offset of a bare offset-bearing string literal, for an insert
+/// target that converts the literal to `TIMESTAMP_TZ`.
+fn literal_tz_parts(expr: &Expr, context: &TzContext) -> Option<TzParts> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    let Value::SingleQuotedString(text) = &value.value else {
+        return None;
+    };
+    let (instant, offset) = parse_literal(text, context)?;
+    Some(TzParts {
+        instant: tz_from_parts(instant, offset.clone()),
+        offset,
+        aggregated: false,
+    })
 }
 
 fn collect_output_offsets(select: &Select, context: &TzContext) -> Vec<(usize, TzParts, Expr)> {

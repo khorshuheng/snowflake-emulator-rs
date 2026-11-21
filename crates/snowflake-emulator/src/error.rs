@@ -67,6 +67,19 @@ pub const TOO_LONG_MESSAGE: &str = "is too long and would be truncated";
 /// `tests/connector/test_string_functions.py::test_varchar_overflow_reports_snowflake_error_code`
 /// pins the resulting code — if deltalake changes how it wraps errors, that test
 /// fails instead of the code silently degrading.
+/// Peel Delta's wrapper off a message it flattened an error into.
+///
+/// The write path runs a value rule inside Delta's writer, which reports the
+/// cause as `Generic DeltaTable error: External error: <cause>`. Left as it is,
+/// the same rejection reads differently depending on which path reached storage
+/// (an `INSERT` reports the plain message, an `INSERT OVERWRITE … DELETING WHERE`
+/// reported the wrapper too), and `DataFusionError::External` adds a second
+/// `External error:` in front. Keeping the cause makes the two agree.
+fn strip_delta_wrapper(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix("Generic DeltaTable error: ")?;
+    Some(rest.strip_prefix("External error: ").unwrap_or(rest))
+}
+
 fn is_too_long(error: &DataFusionError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -111,6 +124,9 @@ impl EmulatorError {
         if self.is_check_violation() || self.is_null_in_non_nullable() {
             return "22000";
         }
+        if self.to_string().contains(TOO_LONG_MESSAGE) {
+            return "22001";
+        }
         match self {
             Self::ObjectNotFound(_) => "42S02",
             Self::TextTooLong { .. } => "22001",
@@ -138,6 +154,11 @@ impl EmulatorError {
         }
         if self.is_null_in_non_nullable() {
             return "100072";
+        }
+        // The length limit is enforced inside a UDF or Delta's writer, so the
+        // error can arrive as a message rather than as `TextTooLong`.
+        if self.to_string().contains(TOO_LONG_MESSAGE) {
+            return "100078";
         }
         match self {
             Self::ObjectNotFound(_) => "002003",
@@ -175,7 +196,15 @@ impl From<DataFusionError> for EmulatorError {
         match error {
             DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {
                 Ok(inner) => *inner,
-                Err(other) => Self::DataFusion(DataFusionError::External(other)),
+                Err(other) => {
+                    let message = other.to_string();
+                    match strip_delta_wrapper(&message) {
+                        // Keep the variant (so `code`/`sql_state` still recognise
+                        // the value rule) but drop the wrapper from the message.
+                        Some(cause) => Self::Sql(cause.to_string()),
+                        None => Self::DataFusion(DataFusionError::External(other)),
+                    }
+                }
             },
             DataFusionError::Context(message, inner) => {
                 let inner = Self::from(*inner);
@@ -235,9 +264,48 @@ mod tests {
         assert_eq!(wrapped.sql_state(), "22000");
     }
 
+    /// The same rejection has to read the same whichever path reached storage.
+    #[test]
+    fn a_delta_wrapped_value_rule_keeps_the_cause_and_the_code() {
+        let too_long = EmulatorError::TextTooLong {
+            value: "new1".to_string(),
+        };
+        // What Delta's writer reports: its own prefix around the cause.
+        let wrapped = DataFusionError::External(Box::new(OpaqueDelta(format!(
+            "Generic DeltaTable error: External error: {too_long}"
+        ))));
+        let error = EmulatorError::from(wrapped);
+        assert_eq!(
+            error.to_string(),
+            "String 'new1' is too long and would be truncated"
+        );
+        assert_eq!(error.code(), "100078");
+        assert_eq!(error.sql_state(), "22001");
+    }
+
+    /// A Delta error that is not one of ours keeps its message unchanged.
+    #[test]
+    fn a_plain_delta_error_is_not_rewritten() {
+        let wrapped = DataFusionError::External(Box::new(OpaqueDelta(
+            "Generic DeltaTable error: Object Store error: disk full".to_string(),
+        )));
+        let error = EmulatorError::from(wrapped);
+        assert_eq!(error.to_string(), "Object Store error: disk full");
+    }
+
     /// The typed path must work with a message that does *not* contain
     /// Snowflake's phrase, otherwise it would be indistinguishable from the
     /// text fallback and would prove nothing.
+    /// A message Delta flattened an error into, as the writer reports it.
+    #[derive(Debug)]
+    struct OpaqueDelta(String);
+    impl std::fmt::Display for OpaqueDelta {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+    impl std::error::Error for OpaqueDelta {}
+
     #[test]
     fn the_length_error_is_recognised_by_type() {
         #[derive(Debug)]
