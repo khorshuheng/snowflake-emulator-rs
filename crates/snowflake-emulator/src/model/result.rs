@@ -39,6 +39,8 @@ pub enum StatementKind {
     CreateDatabase,
     CreateSchema,
     CreateStage,
+    CreateView,
+    DropView,
     DropDatabase,
     DropSchema,
     DropStage,
@@ -75,6 +77,7 @@ impl StatementKind {
             Statement::CreateDatabase { .. } => Self::CreateDatabase,
             Statement::CreateSchema { .. } => Self::CreateSchema,
             Statement::CreateStage { .. } => Self::CreateStage,
+            Statement::CreateView(_) => Self::CreateView,
             Statement::List(_) => Self::ListStage,
             Statement::Remove(_) => Self::RemoveStage,
             Statement::CopyIntoSnowflake { .. } => Self::CopyInto,
@@ -82,6 +85,7 @@ impl StatementKind {
                 datafusion::sql::sqlparser::ast::ObjectType::Database => Self::DropDatabase,
                 datafusion::sql::sqlparser::ast::ObjectType::Schema => Self::DropSchema,
                 datafusion::sql::sqlparser::ast::ObjectType::Stage => Self::DropStage,
+                datafusion::sql::sqlparser::ast::ObjectType::View => Self::DropView,
                 _ => Self::DropTable,
             },
             Statement::AlterTable { .. } => Self::AlterTable,
@@ -115,6 +119,8 @@ impl StatementKind {
             | Self::CreateDatabase
             | Self::CreateSchema
             | Self::CreateStage
+            | Self::CreateView
+            | Self::DropView
             | Self::DropDatabase
             | Self::DropSchema
             | Self::DropStage

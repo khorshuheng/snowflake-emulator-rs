@@ -18,17 +18,23 @@ use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
+mod semantic_view;
 mod stage;
 mod table;
 mod temp;
+mod view;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
+pub use semantic_view::{
+    LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
+};
 pub use stage::{
     ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
     TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
 };
 pub use table::SnowflakeTable;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
+pub use view::{VIEW_SIDECAR, ViewDefinition};
 
 #[derive(Debug, Clone)]
 pub struct DeltaStats {
@@ -57,6 +63,7 @@ pub struct SchemaSnapshot {
     /// `CREATE TRANSIENT SCHEMA`, recorded by a marker file.
     pub is_transient: bool,
     pub tables: Vec<TableSnapshot>,
+    pub views: Vec<ViewDefinition>,
 }
 
 /// Marker written inside a database or schema directory to record that it was
@@ -275,6 +282,10 @@ pub struct CatalogStore {
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
     /// generate the same value twice.
     sequences: Arc<Mutex<HashMap<String, i64>>>,
+    /// `"<db>.<schema>"` -> normalized view name -> definition.
+    views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
+    /// `"<db>.<schema>"` -> normalized semantic view name -> definition.
+    semantic_views: Arc<RwLock<HashMap<String, HashMap<String, SemanticViewDefinition>>>>,
     /// Databases and schemas created with `TRANSIENT`, mirrored in
     /// [`TRANSIENT_MARKER`] files so the flag survives a restart.
     transient_databases: Arc<RwLock<HashSet<String>>>,
@@ -293,11 +304,15 @@ impl CatalogStore {
             stages: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
+            views: Arc::new(RwLock::new(HashMap::new())),
+            semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
         };
         store.load_existing().await?;
         store.load_stages().await?;
+        store.load_views().await?;
+        store.load_semantic_views().await?;
         Ok(store)
     }
 
@@ -341,6 +356,210 @@ impl CatalogStore {
         if let Ok(mut sequences) = self.sequences.lock() {
             sequences.retain(|key, _| !key.starts_with(&prefix));
         }
+    }
+
+    fn view_key(database: &str, schema: &str) -> String {
+        format!("{}.{}", normalize(database), normalize(schema))
+    }
+
+    /// Directory holding a view's sidecar file.
+    pub fn view_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
+        self.table_path(database, schema, name)
+    }
+
+    /// Store (or replace) a view definition.
+    pub async fn define_view(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: ViewDefinition,
+    ) -> Result<(), EmulatorError> {
+        definition.write(&self.view_dir(database, schema, &definition.name))?;
+        self.views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(normalize(&definition.name), definition);
+        Ok(())
+    }
+
+    /// A view definition, if the schema holds one with this name.
+    pub async fn view_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Option<ViewDefinition> {
+        self.views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|views| views.get(&normalize(name)))
+            .cloned()
+    }
+
+    /// Every view of a schema, ordered by name.
+    pub async fn view_definitions(&self, database: &str, schema: &str) -> Vec<ViewDefinition> {
+        let mut views = self
+            .views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|views| views.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        views.sort_by(|left, right| left.name.cmp(&right.name));
+        views
+    }
+
+    /// Remove a view. `true` when it existed.
+    pub async fn drop_view(&self, database: &str, schema: &str, name: &str) -> bool {
+        let removed = self
+            .views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .remove(&normalize(name))
+            .is_some();
+        if removed {
+            let _ = std::fs::remove_dir_all(self.view_dir(database, schema, name));
+        }
+        removed
+    }
+
+    /// Store (or replace) a semantic view definition.
+    pub async fn define_semantic_view(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: SemanticViewDefinition,
+    ) -> Result<(), EmulatorError> {
+        definition.write(&self.view_dir(database, schema, &definition.name))?;
+        self.semantic_views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(normalize(&definition.name), definition);
+        Ok(())
+    }
+
+    pub async fn semantic_view_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Option<SemanticViewDefinition> {
+        self.semantic_views
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|views| views.get(&normalize(name)))
+            .cloned()
+    }
+
+    pub async fn drop_semantic_view(&self, database: &str, schema: &str, name: &str) -> bool {
+        let removed = self
+            .semantic_views
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .remove(&normalize(name))
+            .is_some();
+        if removed {
+            let _ = std::fs::remove_dir_all(self.view_dir(database, schema, name));
+        }
+        removed
+    }
+
+    async fn load_semantic_views(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                for entry in std::fs::read_dir(schema_entry.path())? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let Some(definition) = SemanticViewDefinition::read(&entry.path()) else {
+                        continue;
+                    };
+                    self.semantic_views
+                        .write()
+                        .await
+                        .entry(Self::view_key(&database, &schema))
+                        .or_default()
+                        .insert(normalize(&definition.name), definition);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_views(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                for view_entry in std::fs::read_dir(schema_entry.path())? {
+                    let view_entry = view_entry?;
+                    if !view_entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let Some(definition) = ViewDefinition::read(&view_entry.path()) else {
+                        continue;
+                    };
+                    self.ensure_database(&database).await?;
+                    self.ensure_schema(&database, &schema).await?;
+                    self.views
+                        .write()
+                        .await
+                        .entry(Self::view_key(&database, &schema))
+                        .or_default()
+                        .insert(normalize(&definition.name), definition);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
@@ -621,6 +840,15 @@ impl CatalogStore {
                         }
                     }
                 }
+                // Views of the schema, for `INFORMATION_SCHEMA.VIEWS`.
+                let mut views = self
+                    .views
+                    .read()
+                    .await
+                    .get(&Self::view_key(&database_name, &schema_name))
+                    .map(|views| views.values().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                views.sort_by(|left, right| left.name.cmp(&right.name));
                 let is_transient = self
                     .transient_schemas
                     .read()
@@ -630,6 +858,7 @@ impl CatalogStore {
                     name: schema_name,
                     is_transient,
                     tables,
+                    views,
                 });
             }
             databases.push(DatabaseSnapshot {

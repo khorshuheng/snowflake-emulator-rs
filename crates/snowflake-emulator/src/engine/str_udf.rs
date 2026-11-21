@@ -326,7 +326,15 @@ impl ScalarUDFImpl for StrUdf {
                 text_output(output, &arrays[0])
             }
             StrFunction::Concat => {
-                let columns = arrays.iter().map(text_column).collect::<Result<Vec<_>>>()?;
+                // `||` and CONCAT cast their arguments to text, so
+                // `'DEPT-' || 1` is 'DEPT-1'. Only the text flavours are accepted
+                // as-is; anything else (numbers, decimals, booleans, dates,
+                // variants) is cast to its Snowflake text form.
+                let casted = arrays
+                    .iter()
+                    .map(concat_text_argument)
+                    .collect::<Result<Vec<_>>>()?;
+                let columns = casted.iter().map(text_column).collect::<Result<Vec<_>>>()?;
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     // Snowflake: if any argument is NULL, the result is NULL.
@@ -1049,6 +1057,17 @@ pub(crate) fn text_column(array: &ArrayRef) -> Result<TextColumn<'_>> {
                 .ok_or_else(|| type_error(array))?,
         ),
         _ => return Err(type_error(array)),
+    })
+}
+
+/// One `CONCAT`/`||` argument as text: the text flavours are passed through, and
+/// every other type is cast to its Snowflake text form.
+fn concat_text_argument(array: &ArrayRef) -> Result<ArrayRef> {
+    Ok(match array.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+            Arc::clone(array)
+        }
+        _ => datafusion::arrow::compute::cast(array, &DataType::Utf8)?,
     })
 }
 
