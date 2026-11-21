@@ -51,6 +51,12 @@ Implemented:
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
+- `MERGE INTO` with `WHEN MATCHED ... THEN UPDATE`/`DELETE`, `WHEN NOT MATCHED
+  ... THEN INSERT`, `AND` predicates evaluated in clause order, and
+  `UPDATE`/`INSERT ALL BY NAME`; the three-column `MERGE` output reports the
+  inserted/updated/deleted counts Snowflake does, and
+  `ERROR_ON_NONDETERMINISTIC_MERGE` (default `TRUE`) decides whether a target row
+  matched by several updating source rows is an error
 - Snowflake query syntax, normalised onto DataFusion's planner (see
   [Query syntax](#query-syntax))
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
@@ -92,7 +98,6 @@ Implemented:
 
 Not implemented yet:
 
-- `MERGE`
 - `SHOW` metadata beyond tables/databases/schemas/columns/stages, including
   `SHOW PRIMARY KEYS`/`UNIQUE KEYS`/`IMPORTED KEYS` and the
   `INFORMATION_SCHEMA` constraint views

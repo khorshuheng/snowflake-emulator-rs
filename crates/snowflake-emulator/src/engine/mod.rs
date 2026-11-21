@@ -17,6 +17,7 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 mod match_recognize;
+mod merge;
 mod num_format;
 mod num_rewrite;
 mod num_semantics;
@@ -377,6 +378,13 @@ impl Engine {
                 }
                 visit(&mut sources);
             }
+            Statement::Merge(merge) => {
+                if let TableFactor::Table { name, .. } = &merge.table {
+                    targets.push(name.clone());
+                }
+                write_targets = true;
+                visit(&mut sources);
+            }
             _ => visit(&mut sources),
         }
         let resolve = |names: Vec<ObjectName>| {
@@ -563,6 +571,9 @@ impl Engine {
         // (`DATE_PART(part FROM …)`, timezone literals) run last and are
         // text-preserving.
         let decoded = str_lex::decode_literals(&resampled);
+        // `MERGE … THEN UPDATE ALL BY NAME` has no `sqlparser` grammar; the
+        // marker it becomes is expanded once the merge's relations are known.
+        let decoded = merge::rewrite_all_by_name(&decoded).unwrap_or(decoded);
         let normalized_sql = normalize_date_time_sql(&stage_file_format::normalize_inline_options(
             &select_rewrite::strip_limit_from_clause(&decoded),
         ));
@@ -913,9 +924,9 @@ impl Engine {
             Statement::Delete(_) | Statement::Query(_) => {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
             }
-            Statement::Merge { .. } => Err(EmulatorError::Unsupported(
-                "MERGE is not implemented by this emulator".to_string(),
-            )),
+            Statement::Merge(merge) => {
+                Box::pin(merge::execute(self, session, merge, request)).await
+            }
             _ => {
                 if kind == StatementKind::Unknown {
                     self.execute_query(session, statement, kind, request).await
@@ -1145,6 +1156,10 @@ impl Engine {
                 session.set_week_of_year_policy(value)?;
                 Ok(true)
             }
+            "ERROR_ON_NONDETERMINISTIC_MERGE" => {
+                session.set_error_on_nondeterministic_merge(value)?;
+                Ok(true)
+            }
             name if date_time_format_parameter(name).is_some() => {
                 let input = matches!(
                     date_time_format_parameter(name),
@@ -1179,6 +1194,9 @@ impl Engine {
             }
             "WEEK_OF_YEAR_POLICY" => {
                 session.set_week_of_year_policy("0")?;
+            }
+            "ERROR_ON_NONDETERMINISTIC_MERGE" => {
+                session.set_error_on_nondeterministic_merge("TRUE")?;
             }
             name if date_time_format_parameter(name).is_some() => {
                 let defaults = crate::engine::dt_format::DateTimeSettings::default();

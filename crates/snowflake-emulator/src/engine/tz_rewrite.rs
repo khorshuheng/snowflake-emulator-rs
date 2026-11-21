@@ -507,6 +507,38 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
     }
 }
 
+/// The hidden offset that belongs with a `TIMESTAMP_TZ` value.
+///
+/// Recognises the same shapes as the `INSERT`/`UPDATE` plumbing: a
+/// `TIMESTAMP_TZ`-producing date/time conversion, a `TIMESTAMP_TZ` column of
+/// `context`'s table, or an offset-bearing literal. `None` means the value
+/// carries no offset information, so the caller decides what to store.
+pub fn value_offset(
+    context: &TzContext,
+    expr: &Expr,
+    date_time: &super::dt_rewrite::DtContext,
+) -> Option<Expr> {
+    if let Some((_, offset)) = super::dt_rewrite::tz_parts_from_snowflake(expr, date_time) {
+        return Some(offset);
+    }
+    if let Some(parts) = tz_parts(context, expr) {
+        return Some(parts.offset);
+    }
+    // A bare string carries the offset it was written with when it has one.
+    let mut inner = expr;
+    while let Expr::Nested(nested) = inner {
+        inner = nested;
+    }
+    let Expr::Value(value) = inner else {
+        return None;
+    };
+    let text = match &value.value {
+        Value::SingleQuotedString(text) => text,
+        _ => return None,
+    };
+    parse_literal(text, context).map(|(_, offset)| offset)
+}
+
 /// Recognize expressions that produce a `TIMESTAMP_TZ` value and return the
 /// instant plus the offset that should be displayed for it.
 fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {

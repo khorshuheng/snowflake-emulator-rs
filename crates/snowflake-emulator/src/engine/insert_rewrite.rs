@@ -1,8 +1,10 @@
+use std::ops::ControlFlow;
+
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    Assignment, AssignmentTarget, Expr, Ident, Insert, ObjectName, Parens, Select, SelectItem,
-    SetExpr, TableObject, Update, Value,
+    Assignment, AssignmentTarget, Expr, Ident, Insert, Merge, ObjectName, Parens, Select,
+    SelectItem, SetExpr, TableObject, Update, Value, VisitMut, VisitorMut,
 };
 use serde_json::Value as JsonValue;
 
@@ -799,4 +801,66 @@ fn instant_literal(nanos: i64) -> Expr {
 
 fn offset_literal(minutes: i32) -> Expr {
     Expr::Value(Value::Number(minutes.to_string(), false).into())
+}
+
+/// Inline every bind value into a `MERGE` statement's expressions.
+///
+/// A merge is evaluated as a generated query in which the same written
+/// expression can appear in more than one place (a clause predicate decides both
+/// the action and the value, and the `ON` condition is repeated per
+/// `WHEN NOT MATCHED` branch), so a positional `?` placeholder would be
+/// renumbered once per occurrence and no longer line up with the parameters the
+/// client sent. Inlining the values first — in the order the statement writes
+/// them, which is the order their placeholders were sent in — keeps that
+/// correspondence.
+///
+/// Returns how many bind values were consumed.
+pub(super) fn inline_merge_bindings(
+    merge: &mut Merge,
+    bindings: &DecodedBindings,
+) -> Result<usize, EmulatorError> {
+    struct Inliner {
+        cursor: BindCursor,
+        error: Option<EmulatorError>,
+        count: usize,
+    }
+
+    impl VisitorMut for Inliner {
+        type Break = ();
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+            if self.error.is_some() {
+                return ControlFlow::Break(());
+            }
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let Value::Placeholder(name) = &value.value else {
+                return ControlFlow::Continue(());
+            };
+            let Some(entry) = self.cursor.next(Some(name)) else {
+                self.error = Some(EmulatorError::Sql(format!(
+                    "missing binding for placeholder '{name}'"
+                )));
+                return ControlFlow::Break(());
+            };
+            let replacement = bind_entry_expr(entry);
+            self.count += 1;
+            *expr = replacement;
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut inliner = Inliner {
+        cursor: BindCursor::new(bindings.clone()),
+        error: None,
+        count: 0,
+    };
+    // `Merge`'s own visitor order is `table`, `source`, `on`, `clauses`, which
+    // is the order the statement writes them in.
+    let _ = merge.visit(&mut inliner);
+    if let Some(error) = inliner.error {
+        return Err(error);
+    }
+    Ok(inliner.count)
 }

@@ -44,6 +44,9 @@ pub struct Session {
     pub week_start: u8,
     /// `WEEK_OF_YEAR_POLICY` (0–1): 0 is ISO-like week numbering.
     pub week_of_year_policy: u8,
+    /// `ERROR_ON_NONDETERMINISTIC_MERGE`: whether a `MERGE` that would update or
+    /// delete one target row from several source rows is an error.
+    pub error_on_nondeterministic_merge: bool,
     /// `DATE_OUTPUT_FORMAT`, `*_INPUT_FORMAT`, `TWO_DIGIT_CENTURY_START`, …
     pub date_time: DateTimeSettings,
     pub default_timezone: String,
@@ -97,6 +100,7 @@ impl Session {
             user: "EMULATOR_USER".to_string(),
             week_start: 0,
             week_of_year_policy: 0,
+            error_on_nondeterministic_merge: true,
             date_time: DateTimeSettings::default(),
             database,
             schema,
@@ -300,6 +304,26 @@ impl Session {
             )));
         }
         self.date_time.two_digit_century_start = start;
+        Ok(())
+    }
+
+    /// `ERROR_ON_NONDETERMINISTIC_MERGE`: `TRUE` (the default) rejects a `MERGE`
+    /// whose source rows would update or delete the same target row more than
+    /// once; `FALSE` performs one of them, as Snowflake does.
+    pub fn set_error_on_nondeterministic_merge(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let value = match value.trim().to_ascii_uppercase().as_str() {
+            "TRUE" => true,
+            "FALSE" => false,
+            other => {
+                return Err(crate::error::EmulatorError::Sql(format!(
+                    "Invalid ERROR_ON_NONDETERMINISTIC_MERGE '{other}'; expected TRUE or FALSE"
+                )));
+            }
+        };
+        self.error_on_nondeterministic_merge = value;
         Ok(())
     }
 

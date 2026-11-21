@@ -68,6 +68,26 @@ impl Harness {
         })
     }
 
+    /// Run a statement with bind parameters, in the shape the wire sends.
+    pub async fn try_exec_bound(
+        &mut self,
+        sql: &str,
+        bindings: &serde_json::Value,
+    ) -> Result<QueryResult, EmulatorError> {
+        self.engine
+            .execute(
+                &mut self.session,
+                ExecuteRequest {
+                    sql,
+                    bindings: Some(bindings),
+                    describe_only: false,
+                    multi_statement_count: None,
+                    timezone: None,
+                },
+            )
+            .await
+    }
+
     pub async fn try_exec(&mut self, sql: &str) -> Result<QueryResult, EmulatorError> {
         self.engine
             .execute(
