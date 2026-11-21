@@ -766,6 +766,17 @@ test suite is the natural place to pin it.
 - Result metadata no longer claims `FIXED` for text: the connector used to
   segfault decoding that payload.
 
+### What landed — phase 1 (string literals)
+
+| File | Change |
+|---|---|
+| `engine/str_lex.rs` | New: `decode_literals` owns Snowflake's full escape table (`\b \f \n \r \t \0 \ooo \xhh \uhhhh \Uhhhhhhhh`, unknown escape drops the backslash) and re-emits each literal canonically; `escape_literals` re-escapes backslashes after an AST is rendered to text. |
+| `engine/mod.rs` | The inbound pass runs in `Engine::execute` before the other normalisers; the outbound pass runs at every `to_string()` → parse boundary (`execute_query`, `describe_statement`, CTAS, `execute_query_data`). |
+
+Before this phase, the engine decoded escapes **twice** — once from the user's
+SQL, once after rendering the AST back to text — so `'a\\b'` became `a` + U+0008
+(the `b` eaten by `\b`) and `LENGTH('a\\b')` returned 2 instead of 3.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -779,6 +790,11 @@ test suite is the natural place to pin it.
    count raise errors — the docs specify the ranges but not the outcome.
 6. `CONCAT`/`||` reject non-string operands, per `functions/concat`
    ("must be all strings, or all binary values").
+7. Tagged dollar quotes (`$tag$…$tag$`) are accepted; Snowflake documents only
+   `$$…$$`.
+8. A malformed unicode escape (`\u` with fewer than four hex digits) consumes
+   the hex digits it finds instead of raising; a surrogate code point falls back
+   to the literal letter.
 
 ---
 

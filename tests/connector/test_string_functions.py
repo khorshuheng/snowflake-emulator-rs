@@ -150,3 +150,49 @@ def test_string_functions_work_inside_ctas(connection):
         assert cursor.fetchall() == [("ef",)]
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_ctas")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/literals: escape sequences in single-quoted strings.
+        ("SELECT 'it''s'", "it's"),
+        ("SELECT 'a\\nb'", "a\nb"),
+        ("SELECT 'a\\tb'", "a\tb"),
+        ("SELECT 'a\\rb'", "a\rb"),
+        ("SELECT 'a\\\\b'", "a\\b"),
+        ("SELECT 'a\\'b'", "a'b"),
+        ('SELECT \'a\\"b\'', 'a"b'),
+        # Unrecognised escapes drop the backslash.
+        ("SELECT 'a\\qb'", "aqb"),
+        # Hex, octal and unicode escapes: not decoded by the bundled parser.
+        ("SELECT 'a\\x41b'", "aAb"),
+        ("SELECT 'a\\101b'", "aAb"),
+        ("SELECT 'a\\u0041b'", "aAb"),
+        # `$$…$$` is literal: no escape processing at all.
+        ("SELECT $$a'b$$", "a'b"),
+        ("SELECT $$a\\nb$$", "a\\nb"),
+    ],
+)
+def test_string_escape_sequences(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_escaped_literals_survive_a_table_round_trip(connection):
+    """The AST→SQL round trip must not decode escapes a second time."""
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_escapes (v VARCHAR)")
+    try:
+        cursor.execute("INSERT INTO str_escapes VALUES ('a\\\\b'), ('c\\nd'), ('e\\x41f')")
+        cursor.execute("SELECT v, LENGTH(v) FROM str_escapes ORDER BY v")
+        rows = cursor.fetchall()
+        assert [row[0] for row in rows] == ["a\\b", "c\nd", "eAf"]
+        assert [row[1] for row in rows] == [3, 3, 3]
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_escapes")
+
+
+def test_nul_character_is_preserved(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT LENGTH('a\\0b') AS l")
+    assert cursor.fetchone()[0] == 3

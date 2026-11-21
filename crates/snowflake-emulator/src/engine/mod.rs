@@ -5,6 +5,7 @@ mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
 pub mod session;
+mod str_lex;
 mod str_rewrite;
 mod str_semantics;
 mod str_udf;
@@ -74,7 +75,11 @@ impl Engine {
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        // Escape decoding comes first: the later passes match SQL text, and a
+        // literal's contents must not look like syntax to them.
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
+            &str_lex::decode_literals(request.sql),
+        ));
         let statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
@@ -592,7 +597,11 @@ impl Engine {
             self.rewrite_set_expr(session, &mut query.body).await?;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
-                .execute_query_data(session, query.to_string().as_str(), request)
+                .execute_query_data(
+                    session,
+                    &str_lex::escape_literals(&query.to_string()),
+                    request,
+                )
                 .await?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
             let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
@@ -1211,7 +1220,8 @@ impl Engine {
             .await;
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
-        let (sql, bind_count) = rewrite_parameters(&statement.to_string());
+        let (sql, bind_count) =
+            rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, &statement, request.bindings)?;
@@ -1669,7 +1679,8 @@ impl Engine {
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, bind_count) = rewrite_parameters(&statement.to_string());
+        let (sql, bind_count) =
+            rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();
@@ -1824,7 +1835,9 @@ impl Engine {
     /// path still reports it.
     fn rewrite_string_functions_in_sql(&self, sql: &str) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(sql));
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
+            &str_lex::decode_literals(sql),
+        ));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             // Leave unparseable SQL untouched: the normal planning path reports
             // the parse error with better context than this helper could.
@@ -1834,11 +1847,13 @@ impl Engine {
         for statement in &mut statements {
             str_rewrite::rewrite_statement(statement);
         }
-        Ok(statements
-            .iter()
-            .map(|statement| statement.to_string())
-            .collect::<Vec<_>>()
-            .join("; "))
+        Ok(str_lex::escape_literals(
+            &statements
+                .iter()
+                .map(|statement| statement.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ))
     }
 
     async fn run_sql(
