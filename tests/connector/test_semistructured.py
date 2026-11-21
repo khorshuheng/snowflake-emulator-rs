@@ -175,8 +175,11 @@ def test_constructors_and_accessors(connection):
         "OBJECT_KEYS(OBJECT_CONSTRUCT('b', 1, 'a', 2)), "
         "ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))"
     )
+    # OBJECT_CONSTRUCT_KEEP_NULL keeps a SQL-NULL value as a JSON null
+    # [docs: `functions/object_construct_keep_null#usage-notes`]; the plain
+    # constructor drops the pair.
     assert cursor.fetchall() == [
-        ('{"a":2,"b":1}', '{"b":1}', '[1,"two"]', '["a","b"]', 3)
+        ('{"a":2,"b":1}', '{"a":null,"b":1}', '[1,"two"]', '["a","b"]', 3)
     ]
 
     cursor.execute(
@@ -187,6 +190,14 @@ def test_constructors_and_accessors(connection):
 
     cursor.execute("SELECT STRIP_NULL_VALUE(PARSE_JSON('null')), IS_OBJECT(PARSE_JSON('{}'))")
     assert cursor.fetchall() == [(None, True)]
+
+    # Value arguments are wrapped, not parsed: a VARCHAR that looks like a
+    # document stays a string, and a variant expression keeps its value.
+    cursor.execute(
+        "SELECT OBJECT_CONSTRUCT('k', '[1]'), "
+        "OBJECT_CONSTRUCT('k', PARSE_JSON('[1]'))"
+    )
+    assert cursor.fetchall() == [('{"k":"[1]"}', '{"k":[1]}')]
 
 
 def test_object_insert_and_array_append(connection):

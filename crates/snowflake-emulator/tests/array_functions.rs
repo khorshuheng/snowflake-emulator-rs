@@ -332,7 +332,9 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
     );
     assert_eq!(
         h.value(
-            "SELECT ARRAY_AGG(DISTINCT x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
+            // Without WITHIN GROUP the order of the elements is unspecified, so
+            // every multi-element assertion here pins one.
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
         )
         .await,
         "[1,2]"
@@ -587,4 +589,63 @@ async fn variant_casts_wrap_values_and_keep_their_type() {
             .await,
         "false"
     );
+}
+
+/// Object constructors read their *value* arguments the same way array elements
+/// are read: a SQL value is wrapped (so `'[1]'` stays a string), a variant
+/// expression keeps the value it holds (so `v:n` stays a number).
+#[tokio::test(flavor = "multi_thread")]
+async fn object_values_keep_their_sql_type() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        // A VARCHAR that looks like a document stays a string.
+        ("SELECT OBJECT_CONSTRUCT('k', '[1]')", "{\"k\":\"[1]\"}"),
+        (
+            // ... and one that looks like a number stays a string.
+            "SELECT OBJECT_CONSTRUCT('k', '1')",
+            "{\"k\":\"1\"}",
+        ),
+        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\"k\":1}"),
+        // A variant expression contributes its value, not its text.
+        (
+            "SELECT OBJECT_CONSTRUCT('k', PARSE_JSON('[1]'))",
+            "{\"k\":[1]}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT('s', v:s, 'n', v:n, 'a', v:a) FROM (SELECT PARSE_JSON('{\"s\":\"x\",\"n\":7,\"a\":[1]}') v)",
+            "{\"a\":[1],\"n\":7,\"s\":\"x\"}",
+        ),
+        // JSON null from a variant stays JSON null.
+        (
+            "SELECT OBJECT_CONSTRUCT('n', v:nil) FROM (SELECT PARSE_JSON('{\"nil\":null}') v)",
+            "{\"n\":null}",
+        ),
+        // SQL NULL: the pair is dropped, unless the KEEP_NULL variant is used.
+        ("SELECT OBJECT_CONSTRUCT('a', NULL, 'b', 1)", "{\"b\":1}"),
+        (
+            "SELECT OBJECT_CONSTRUCT_KEEP_NULL('a', NULL, 'b', 1)",
+            "{\"a\":null,\"b\":1}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT_KEEP_NULL('key_1', 'one', NULL, 'two')",
+            "{\"key_1\":\"one\"}",
+        ),
+        // NULL keys are dropped by both.
+        ("SELECT OBJECT_CONSTRUCT_KEEP_NULL(NULL, 'two')", "{}"),
+        // OBJECT_INSERT's value argument follows the same rule.
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', '[2]')",
+            "{\"a\":1,\"b\":\"[2]\"}",
+        ),
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', PARSE_JSON('[2]'))",
+            "{\"a\":1,\"b\":[2]}",
+        ),
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', 2)",
+            "{\"a\":1,\"b\":2}",
+        ),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
 }

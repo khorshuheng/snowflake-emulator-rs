@@ -434,6 +434,10 @@ SELECT ARRAYS_ZIP([1,2], ['a']);               -- [{"$1":1,"$2":"a"},{"$1":2,"$2
 SELECT '[1,2]'::ARRAY;                         -- validates and canonicalises
 ```
 
+- `OBJECT_CONSTRUCT`/`_KEEP_NULL`/`OBJECT_INSERT` wrap their value arguments
+  the way the array functions wrap elements: a VARCHAR that looks like a
+  document (`'[1]'`) stays a string, a variant expression keeps its value, and
+  `_KEEP_NULL` keeps a SQL NULL value as JSON null.
 - Scalars: `ARRAY_CONSTRUCT` (including `ARRAY_CONSTRUCT()` → `[]`),
   `ARRAY_CONSTRUCT_COMPACT`, `ARRAY_CONSTRUCT_STRUCTURED`, `ARRAY_APPEND`,
   `ARRAY_PREPEND`, `ARRAY_CAT`, `ARRAY_COMPACT`, `ARRAY_CONTAINS`,

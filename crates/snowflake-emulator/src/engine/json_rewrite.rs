@@ -140,6 +140,7 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 let wrap = match elements {
                     array_udf::ElementArgs::All => true,
                     array_udf::ElementArgs::Positions(positions) => positions.contains(&position),
+                    array_udf::ElementArgs::AlternatingValues => position % 2 == 1,
                 };
                 if !wrap {
                     continue;

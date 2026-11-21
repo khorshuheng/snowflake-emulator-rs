@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 
 use crate::model::types::SnowflakeType;
 
-use super::json_udf::{emit, json_argument, json_equal, parse_argument, strict_document};
+use super::json_udf::{canonical_argument, emit, json_argument, json_equal, parse_argument};
 
 static IMMUTABLE: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
@@ -611,18 +611,11 @@ fn element(array: &ArrayRef, row: usize) -> Value {
     element_value(array, row).unwrap_or(Value::Null)
 }
 
-/// Read an element argument as a JSON value.
-///
-/// [`super::json_rewrite`] wraps SQL-typed element arguments in `to_variant`, so
-/// they arrive as canonical JSON text and a strict parse is unambiguous:
-/// `'5'` → `"5"` (a string), `5` → `5`, `PARSE_JSON('null')` → `null`. When a
-/// statement skipped that rewrite (the `CTAS` text path), the text is parsed
-/// strictly when possible and otherwise kept as a string.
+/// Read an element argument as a JSON value: [`canonical_argument`] is the rule
+/// both the array and object functions use for arguments the rewrite wrapped in
+/// `to_variant`.
 fn element_value(array: &ArrayRef, row: usize) -> Option<Value> {
-    strict_document(array, row)
-        .ok()
-        .flatten()
-        .or_else(|| json_argument(array, row))
+    canonical_argument(array, row)
 }
 
 /// Parse one array argument. Non-arrays, invalid JSON, and SQL NULL all yield
@@ -862,14 +855,17 @@ fn arrays_zip(inputs: Vec<Vec<Value>>) -> Vec<Value> {
         .collect()
 }
 
-/// Which arguments of an array function are semi-structured *elements* rather
-/// than SQL values. [`super::json_rewrite`] wraps those in `to_variant` so the
-/// function receives canonical JSON and can tell `'5'` (a string) from `5`.
+/// Which arguments of a semi-structured function are *values* rather than SQL
+/// scalars. [`super::json_rewrite`] wraps those in `to_variant` so the function
+/// receives canonical JSON and can tell `'5'` (a string) from `5`.
 pub enum ElementArgs {
     /// Every argument, as in the `ARRAY_CONSTRUCT` family.
     All,
     /// Zero-based positions, in no particular order.
     Positions(&'static [usize]),
+    /// The values of a `(key, value, …)` list: every second argument, starting
+    /// at index 1. Keys are VARCHAR and are left alone.
+    AlternatingValues,
 }
 
 pub fn element_args(name: &str) -> Option<ElementArgs> {
@@ -886,6 +882,10 @@ pub fn element_args(name: &str) -> Option<ElementArgs> {
         "array_insert" => ElementArgs::Positions(&[2]),
         // ARRAY_REPEAT(<element>, <count>)
         "array_repeat" => ElementArgs::Positions(&[0]),
+        // OBJECT_CONSTRUCT(<key>, <value>, …) and its _KEEP_NULL variant.
+        "object_construct" | "object_construct_keep_null" => ElementArgs::AlternatingValues,
+        // OBJECT_INSERT(<object>, <key>, <value>[, <updateFlag>])
+        "object_insert" => ElementArgs::Positions(&[2]),
         _ => return None,
     })
 }

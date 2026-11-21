@@ -210,14 +210,14 @@ SELECT src['salesperson']['name']  FROM car_sales;
 
 | Function | Shape | Semantics |
 |---|---|---|
-| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Supports `(*)`, `(* ILIKE …)`, `(* EXCLUDE …)`. |
-| `OBJECT_CONSTRUCT_KEEP_NULL` | → `OBJECT` | SQL-NULL value is kept as JSON null; SQL-NULL key still omitted. |
+| `OBJECT_CONSTRUCT([k, v, …])` | → `OBJECT` | SQL-NULL key **or** value → pair omitted; JSON-null value is kept. Key order not preserved. Value arguments are wrapped like array elements (a VARCHAR `'[1]'` stays the string), and a variant expression keeps its value. `(*)` / `(* ILIKE …)` / `(* EXCLUDE …)` are **not** implemented. |
+| `OBJECT_CONSTRUCT_KEEP_NULL` | → `OBJECT` | SQL-NULL value is kept as JSON null [docs: `functions/object_construct_keep_null#usage-notes`]; SQL-NULL key still omitted. Value typing as above. |
 | `ARRAY_CONSTRUCT([e, …])` | → `ARRAY` | N args → N elements; SQL NULL becomes `undefined`, `PARSE_JSON('null')` becomes `null`; `ARRAY_CONSTRUCT()` → `[]`. |
 | `ARRAY_AGG([DISTINCT] e) [WITHIN GROUP (ORDER BY …)]` | → `ARRAY` | 128 MB cap per call; empty input → `[]`; without `WITHIN GROUP` the order is unpredictable. |
 | `OBJECT_KEYS(obj)` | → `ARRAY` | Top level only. |
 | `ARRAY_SIZE(arr)` | → `INTEGER` | Largest index + 1 (undefined slots counted); NULL → NULL; non-array VARIANT → NULL. |
 | `TYPEOF(e)` | → `VARCHAR` | Native type name (§7). |
-| `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. |
+| `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. The value argument is wrapped like the constructors' values. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
 
 ### Array functions (`engine/array_udf.rs`)

@@ -378,11 +378,19 @@ impl ScalarUDFImpl for JsonUdf {
                     let mut index = 0;
                     while index + 1 < arrays.len() {
                         let key = text_argument(&arrays[index], row);
-                        if let (Some(key), Some(value)) =
-                            (key, json_argument(&arrays[index + 1], row))
-                            && (!value.is_null() || keep_null)
-                        {
-                            map.insert(key, value);
+                        let value = &arrays[index + 1];
+                        if let Some(key) = key {
+                            if is_null_argument(value, row) {
+                                // OBJECT_CONSTRUCT drops a SQL-NULL value;
+                                // OBJECT_CONSTRUCT_KEEP_NULL keeps the pair with
+                                // a JSON null [docs:
+                                // `functions/object_construct_keep_null#usage-notes`].
+                                if keep_null {
+                                    map.insert(key, Value::Null);
+                                }
+                            } else if let Some(value) = canonical_argument(value, row) {
+                                map.insert(key, value);
+                            }
                         }
                         index += 2;
                     }
@@ -543,7 +551,7 @@ impl ScalarUDFImpl for JsonUdf {
                         continue;
                     };
                     let key = text_argument(&arrays[1], row);
-                    let value = json_argument(&arrays[2], row);
+                    let value = canonical_argument(&arrays[2], row);
                     let update = arrays
                         .get(3)
                         .and_then(|array| boolean_argument(array, row))
@@ -887,6 +895,27 @@ pub(crate) fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
         return Some(Value::String(text));
     }
     native_value(array, row)
+}
+
+/// Read a *value* argument that [`super::json_rewrite`] wrapped in `to_variant`.
+///
+/// The wrapped form is canonical JSON text, so a strict parse is unambiguous:
+/// `'5'` arrives as `"5"` (a string), `5` as `5`, a variant expression such as
+/// `v:a` as the document it holds, and `PARSE_JSON('null')` as JSON null. When an
+/// argument was not wrapped — a statement form that skips the rewrite, or a UDF
+/// called directly — the text is parsed when it is a document and otherwise kept
+/// as a string.
+pub(crate) fn canonical_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    strict_document(array, row)
+        .ok()
+        .flatten()
+        .or_else(|| json_argument(array, row))
+}
+
+/// `true` when the cell is SQL NULL. The untyped `NULL` literal arrives as a
+/// `Null` array, which carries no validity bitmap.
+pub(crate) fn is_null_argument(array: &ArrayRef, row: usize) -> bool {
+    matches!(array.data_type(), DataType::Null) || array.is_null(row)
 }
 
 /// Interpret one argument as a JSON value *without* parsing text: a string stays
@@ -1505,7 +1534,32 @@ mod tests {
                 text(vec![Some("1"), None]),
             ],
         ));
-        assert_eq!(output[0].as_deref(), Some("{\"b\":\"1\"}"));
+        // An unwrapped value argument is read strictly, so `"1"` is the number.
+        // The SQL path wraps a VARCHAR first (`to_variant('1')` → `"1"`), which
+        // keeps it a string — see `object_values_keep_their_sql_type`.
+        assert_eq!(output[0].as_deref(), Some("{\"b\":1}"));
+    }
+
+    #[test]
+    fn object_construct_keep_null_retains_a_null_value() {
+        // The value cell is SQL NULL: OBJECT_CONSTRUCT drops the pair,
+        // _KEEP_NULL keeps it with a JSON null.
+        let drop = strings(invoke(
+            JsonFunction::ObjectConstruct,
+            vec![
+                text(vec![Some("a")]),
+                ColumnarValue::Array(Arc::new(datafusion::arrow::array::NullArray::new(1))),
+            ],
+        ));
+        assert_eq!(drop[0].as_deref(), Some("{}"));
+        let keep = strings(invoke(
+            JsonFunction::ObjectConstructKeepNull,
+            vec![
+                text(vec![Some("a")]),
+                ColumnarValue::Array(Arc::new(datafusion::arrow::array::NullArray::new(1))),
+            ],
+        ));
+        assert_eq!(keep[0].as_deref(), Some("{\"a\":null}"));
     }
 
     #[test]
