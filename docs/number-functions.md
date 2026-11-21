@@ -999,9 +999,11 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    when the positional form needs precision > 38 (`1e308`) or scale > 37
    (`1.2e-39`, the docs' own example) is **not stated**; the docs only say such
    a value "can't be represented without losing some digits of precision"
-   [docs: `data-types-numeric`]. Options: round into `NUMBER(38,37)`, widen to
-   FLOAT, or raise 100046. Needs a probe. (The earlier "1e308 is FLOAT" reading
-   was wrong in kind: it is a positional NUMBER that no longer fits.)
+   [docs: `data-types-numeric`]. Decision (phase 1): raise `100046 (22003)`
+   rather than round or widen, because the docs' own wording says the value
+   "can't be represented". Implemented in `engine/num_rewrite.rs`; a live probe
+   can still refine the message text. (The earlier "1e308 is FLOAT" reading was
+   wrong in kind: it is a positional NUMBER that no longer fits.)
 2. **`ROUND`/`CEIL`/`FLOOR`/`TRUNC` output precision — ANSWERED from an archived
    page, with one caveat.** The 2023 snapshots give exact types: `ROUND`
    returns the *input* precision; `CEIL`/`FLOOR`/`TRUNCATE` return *input
@@ -1051,13 +1053,41 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-Nothing has landed. This document is the plan: `engine/num_*` does not exist,
-and every numeric call in the emulator is still DataFusion's builtin on top of
-DataFusion's decimal kernels.
+### What landed: phase 0 + the AST half of phase 1
 
-When phases land, this section should follow the `semi-structured-types.md` §14
-shape: a `What landed` file table, `Verified behaviour` bullets, and an explicit
-`Remaining deviations` list.
+| File | Change |
+|---|---|
+| `engine/num_semantics.rs` (new) | R2 operator table (`binary_result`) with the 38/37 caps, scale-argument clamping (`scale_arg_output`), the `ROUND` vs `CEIL`/`FLOOR`/`TRUNC` output-precision helpers, literal typing (`literal_precision_scale`) and exponent normalisation (`positional_number`). Pure functions, 9 unit tests. |
+| `engine/num_rewrite.rs` (new) | Context-free AST pass: `NUMBER`/`DECIMAL`/`NUMERIC`/`DEC` cast targets → `DataType::Numeric` (bare `NUMBER` and `NUMBER(p)` become scale 0, which is Snowflake's default and *not* DataFusion's `(38,10)`); exponent literals → positional; literals outside `NUMBER(38,37)` → `100046 (22003)`. 7 unit tests. |
+| `engine/mod.rs` | declares both modules and applies the pass once to every parsed statement, so `SELECT`, `INSERT`, `UPDATE`, CTAS and `DESCRIBE` all see it. |
+| `engine/json_rewrite.rs` | new `numeric_type_parts` helper so variant casts still route to `sf_cast_decimal` after `num_rewrite` has normalised the type — the two rewrites now commute. |
+| `error.rs` | `NumberOutOfRange` → code `100046`, SQL state `22003`. |
+
+Verified behaviour [probe, `target/debug/snowflake-emulator`]:
+
+- `1e3` → `1000`, `1E2` → `100`, `1.5e3` → `1500`, `1e10` → `10000000000`,
+  `1.35e-10` → `NUMBER(12,12)`.
+- `1e40`, `1e308`, `1e-39` and a 39-digit integer raise `100046 (22003)`; a
+  38-digit integer still round-trips.
+- `1::NUMBER` → `NUMBER(38,0)`, `1::NUMBER(3,2)` → `1.00` `NUMBER(3,2)`,
+  `CAST(1 AS NUMBER(3,2))` → same, `1::NUMBER(10)` → `NUMBER(10,0)`.
+- Variant regression: `PARSE_JSON('{"n": 1.005}'):n::NUMBER(3,2)` → `1.01`.
+- `cargo test --lib`: 55 passed. `cargo clippy --all-targets`: clean.
+
+### Remaining deviations
+
+- Integer literals are still `Int64`, so `SELECT 1` reports `NUMBER(38,0)`
+  (Snowflake: `NUMBER(1,0)`) and arithmetic operands use precision 38 (D4).
+- `/`, `*`, `%` still use DataFusion's decimal scale rules; no `sf_num_*` UDFs
+  yet (phase 2).
+- `CEIL`/`FLOOR`/`TRUNC` result types, `ROUND`'s third argument, and `MOD`,
+  `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, `LOG`/`LN` domains are
+  not implemented (phases 3–4).
+
+### Next
+
+Phase 1b (integer-literal typing with the exemption list), then phase 2
+(`sf_num_{add,sub,mul,div,mod}` plus the division-by-zero error identity).
 
 ---
 

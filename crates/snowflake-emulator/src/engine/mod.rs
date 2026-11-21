@@ -4,6 +4,8 @@ mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod num_rewrite;
+mod num_semantics;
 pub mod session;
 mod transient_rewrite;
 mod tz_rewrite;
@@ -88,6 +90,13 @@ impl Engine {
                 None => return Err(EmulatorError::Parser(original)),
             },
         };
+        let mut statements = statements;
+        // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
+        // cast targets and exponent literals. Applied once here so every
+        // statement path (select, insert, update, CTAS, describe) sees it.
+        for statement in statements.iter_mut() {
+            num_rewrite::rewrite_statement(statement)?;
+        }
         if statements.is_empty() {
             return Ok(QueryResult::empty(
                 Uuid::new_v4().to_string(),

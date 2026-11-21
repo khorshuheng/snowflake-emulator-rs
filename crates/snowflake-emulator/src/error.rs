@@ -13,6 +13,8 @@ pub enum EmulatorError {
     TableExists(String),
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
+    #[error("Number out of representable range: {0}")]
+    NumberOutOfRange(String),
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
@@ -39,6 +41,7 @@ impl EmulatorError {
             Self::ObjectNotFound(_) => "42S02",
             Self::TableExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
+            Self::NumberOutOfRange(_) => "22003",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
@@ -51,6 +54,7 @@ impl EmulatorError {
             Self::ObjectNotFound(_) => "002003",
             Self::TableExists(_) => "002002",
             Self::Unsupported(_) => "001001",
+            Self::NumberOutOfRange(_) => "100046",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             _ => "100132",
