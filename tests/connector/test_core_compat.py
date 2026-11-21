@@ -977,3 +977,80 @@ def test_empty_results_still_describe_their_columns(connection):
     # advertise no arrow payload rather than an empty one.
     cursor.execute("USE SCHEMA emulator_db.public")
     assert cursor.fetchall() == [("Statement executed successfully.",)]
+
+
+def test_update_from_keeps_unassigned_columns_and_offsets(connection):
+    """`UPDATE … FROM` applies one update per matched row, so the columns it does
+    not assign — including a TIMESTAMP_TZ value's own offset — survive."""
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE uf_target "
+        "(id INT, label VARCHAR, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute(
+        "INSERT INTO uf_target VALUES "
+        "(1, 'old', '2024-01-01 10:00:00.123456 +0100'), "
+        "(2, 'keep', '2024-01-01 10:00:00.654321 +0200')"
+    )
+    cursor.execute("CREATE OR REPLACE TABLE uf_source (id INT, label VARCHAR)")
+    cursor.execute("INSERT INTO uf_source VALUES (1, 'new')")
+
+    cursor.execute(
+        "UPDATE uf_target SET label = uf_source.label FROM uf_source "
+        "WHERE uf_target.id = uf_source.id"
+    )
+    assert cursor.rowcount in (None, -1, 1)
+
+    cursor.execute("SELECT id, label, ts FROM uf_target ORDER BY id")
+    rows = cursor.fetchall()
+    assert [row[1] for row in rows] == ["new", "keep"]
+    assert rows[0][2].utcoffset() == datetime.timedelta(hours=1)
+    assert rows[1][2].utcoffset() == datetime.timedelta(hours=2)
+    assert rows[0][2].replace(tzinfo=None) == datetime.datetime(2024, 1, 1, 10, 0, 0, 123456)
+
+
+def test_update_from_reports_multi_joined_rows(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE mj_target (k INT, v INT)")
+    cursor.execute("INSERT INTO mj_target VALUES (0, 10)")
+    cursor.execute("CREATE OR REPLACE TABLE mj_source (k INT, v INT)")
+    cursor.execute("INSERT INTO mj_source VALUES (0, 11), (0, 12)")
+
+    cursor.execute(
+        "UPDATE mj_target SET v = mj_source.v FROM mj_source "
+        "WHERE mj_target.k = mj_source.k"
+    )
+    # The query result is decoded by the driver: both counts are integers.
+    assert cursor.fetchall() == [(1, 1)]
+
+    cursor.execute("ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as failure:
+        cursor.execute(
+            "UPDATE mj_target SET v = mj_source.v FROM mj_source "
+            "WHERE mj_target.k = mj_source.k"
+        )
+    assert "Duplicate DML row" in str(failure.value)
+    cursor.execute("ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = FALSE")
+
+
+def test_update_from_moves_the_timestamp_tz_offset_with_the_instant(connection):
+    """Assigning a TIMESTAMP_TZ column from a joined table writes the source
+    row's offset into the hidden column, not the target row's old one."""
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE uft_target (id INT, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute("INSERT INTO uft_target VALUES (1, '2024-01-01 10:00:00 +0100')")
+    cursor.execute(
+        "CREATE OR REPLACE TABLE uft_source (id INT, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute("INSERT INTO uft_source VALUES (1, '2024-06-01 10:00:00 +0300')")
+
+    cursor.execute(
+        "UPDATE uft_target SET ts = uft_source.ts FROM uft_source "
+        "WHERE uft_target.id = uft_source.id"
+    )
+    cursor.execute("SELECT ts FROM uft_target")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=3)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 6, 1, 10, 0)

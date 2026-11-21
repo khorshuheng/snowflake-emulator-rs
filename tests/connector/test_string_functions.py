@@ -389,10 +389,16 @@ def test_varchar_overflow_reports_snowflake_error_code(connection):
 
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE TABLE str_len_code (a VARCHAR(2))")
+    # The UPDATE guard runs as a value expression, so a row has to exist for it
+    # to be evaluated.
+    cursor.execute("INSERT INTO str_len_code VALUES ('ab')")
     try:
         for sql in [
             "INSERT INTO str_len_code VALUES ('abcd')",
             "INSERT INTO str_len_code SELECT 'abcdef'",
+            # The same limit on the UPDATE path, which writes through the Delta
+            # provider's `update` instead of `catalog::write_batches`.
+            "UPDATE str_len_code SET a = 'abcdef'",
         ]:
             with pytest.raises(snowflake.connector.errors.ProgrammingError) as failure:
                 cursor.execute(sql)

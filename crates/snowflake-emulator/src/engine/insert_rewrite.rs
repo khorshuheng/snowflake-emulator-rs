@@ -239,42 +239,19 @@ pub async fn rewrite_insert_binary(
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
+    let _ = bindings;
     if let SetExpr::Values(values) = source.body.as_mut() {
-        let mut cursor = BindCursor::new(decode_bindings(bindings)?);
         let mut rewritten = false;
         for row in &mut values.rows {
             for (index, value) in row.content.iter_mut().enumerate() {
-                let binary = binary_positions.contains(&index);
-                let placeholder = match value {
-                    Expr::Value(value) => match &value.value {
-                        Value::Placeholder(name) => Some(name.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let entry = placeholder
-                    .as_deref()
-                    .and_then(|name| cursor.next(Some(name)));
-                if !binary {
+                if !binary_positions.contains(&index) {
                     continue;
                 }
-                let is_string = matches!(
-                    &*value,
-                    Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
-                );
-                if is_string {
-                    *value = binary_hex_expr(value.clone());
-                    rewritten = true;
-                    continue;
-                }
-                if placeholder.is_some() {
-                    let is_binary_bind =
-                        entry.is_some_and(|entry| entry.type_name.eq_ignore_ascii_case("BINARY"));
-                    if !is_binary_bind {
-                        *value = binary_hex_expr(value.clone());
-                        rewritten = true;
-                    }
-                }
+                // The cast decodes text and passes binary through, so every
+                // value written to the column goes through it — including a
+                // `VARCHAR` column, which an `INSERT … SELECT` copies.
+                *value = binary_hex_expr(value.clone());
+                rewritten = true;
             }
         }
         return Ok(rewritten);
@@ -314,16 +291,11 @@ fn rewrite_binary_projection(select: &mut Select, positions: &[usize], rewritten
         let expr = match item {
             SelectItem::UnnamedExpr(expr) => expr,
             SelectItem::ExprWithAlias { expr, .. } => expr,
+            // A wildcard spreads an unknown number of columns.
             _ => continue,
         };
-        let is_string = matches!(
-            &*expr,
-            Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
-        );
-        if is_string {
-            *expr = binary_hex_expr(expr.clone());
-            *rewritten = true;
-        }
+        *expr = binary_hex_expr(expr.clone());
+        *rewritten = true;
     }
 }
 
@@ -407,6 +379,61 @@ pub async fn rewrite_insert_variant(
             Ok(true)
         }
     }
+}
+
+/// Convert text values assigned by `UPDATE` into BINARY columns from Snowflake's
+/// default `BINARY_INPUT_FORMAT = HEX` representation to bytes, so an update
+/// stores the same bytes an equivalent `INSERT` would.
+pub async fn rewrite_update_binary(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+    bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let binary_columns = provider_table
+        .columns()
+        .iter()
+        .filter(|column| matches!(column.snowflake_type, SnowflakeType::Binary { .. }))
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    if binary_columns.is_empty() {
+        return Ok(false);
+    }
+    let _ = bindings;
+    let mut rewritten = false;
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = object_name_last(target);
+        let binary = binary_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&target));
+        if !binary {
+            continue;
+        }
+        // The cast decodes text and passes binary through, so every assigned
+        // value goes through it, including a text column.
+        assignment.value = binary_hex_expr(assignment.value.clone());
+        rewritten = true;
+    }
+    Ok(rewritten)
 }
 
 /// Canonicalise `UPDATE` assignments that target semi-structured columns.
