@@ -1,0 +1,2111 @@
+//! Snowflake date/time function implementations.
+//!
+//! Each function is a `ScalarUDF` named `sf_dt_*`; [`super::dt_rewrite`] maps
+//! the Snowflake name (and argument order) onto these, and
+//! [`super::dt_semantics`] holds the rules themselves. The split mirrors
+//! [`super::tz_udf`]/[`super::tz_rewrite`], which keep doing the offset-aware
+//! work for `TIMESTAMP_TZ` columns.
+//!
+//! Conventions every UDF in this module follows:
+//!
+//! - The **last argument is the session time zone**, appended by the rewriter.
+//!   `TIMESTAMP_LTZ` is stored as a UTC instant, so rendering its wallclock
+//!   needs it; `DATE`/`TIME`/`TIMESTAMP_NTZ` ignore it, and a `TIMESTAMP_TZ`
+//!   value that reaches this module (rather than `tz_rewrite`) has no offset
+//!   column to consult, so it is read as UTC.
+//! - Arguments may be scalars or arrays; every UDF materialises them and always
+//!   returns an array of the batch's row count.
+//! - A NULL in any argument yields NULL, never an error.
+
+use std::sync::LazyLock;
+
+use chrono::{
+    DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
+    Timelike, Utc,
+};
+use chrono_tz::Tz;
+use datafusion::arrow::array::{
+    Array, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, StringArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::Result;
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
+
+use super::dt_semantics::{
+    self, EpochUnit, Part, WeekPolicy, day_of_year, last_day_of_month, months_between, quarter,
+};
+
+static VARIADIC: LazyLock<Signature> =
+    LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
+
+/// Which storage class an arrow date/time type belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Date,
+    Time,
+    /// `TIMESTAMP_NTZ`: the stored value is the wallclock.
+    Ntz,
+    /// `TIMESTAMP_LTZ`: the stored value is a UTC instant.
+    Ltz,
+    /// `TIMESTAMP_TZ`: a UTC instant whose offset lives in a hidden column.
+    Tz,
+}
+
+fn kind_of(data_type: &DataType) -> Option<Kind> {
+    match data_type {
+        DataType::Date32 | DataType::Date64 => Some(Kind::Date),
+        DataType::Time32(_) | DataType::Time64(_) => Some(Kind::Time),
+        DataType::Timestamp(_, timezone) => Some(match timezone {
+            None => Kind::Ntz,
+            // The emulator has no way to say "LTZ" in arrow, so both LTZ and TZ
+            // arrive as `Timestamp(_, Some(tz))`. The rewriter's declared type
+            // (`function_type`) is what distinguishes them on the wire.
+            Some(_) => Kind::Ltz,
+        }),
+        _ => None,
+    }
+}
+
+/// A date/time value reduced to what the semantics module needs.
+#[derive(Debug, Clone, Copy)]
+struct Temporal {
+    kind: Kind,
+    /// The wallclock the value shows in the session time zone.
+    wallclock: NaiveDateTime,
+    /// The UTC instant, for epoch arithmetic.
+    instant: DateTime<Utc>,
+}
+
+fn resolve(kind: Kind, naive: NaiveDateTime, tz: Tz) -> Temporal {
+    let instant = match kind {
+        Kind::Ntz | Kind::Date | Kind::Time => naive.and_utc(),
+        Kind::Ltz | Kind::Tz => {
+            // `naive` is the UTC instant already.
+            naive.and_utc()
+        }
+    };
+    let wallclock = match kind {
+        Kind::Ntz | Kind::Date | Kind::Time => naive,
+        Kind::Ltz | Kind::Tz => instant.with_timezone(&tz).naive_local(),
+    };
+    Temporal {
+        kind,
+        wallclock,
+        instant,
+    }
+}
+
+/// Read one temporal value out of `array` at `row`.
+fn temporal_at(array: &ArrayRef, row: usize, tz: Tz) -> Result<Option<Temporal>> {
+    let Some(kind) = kind_of(array.data_type()) else {
+        return Err(DataFusionError::Execution(format!(
+            "expected a date, time, or timestamp, got {}",
+            array.data_type()
+        )));
+    };
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let value = match kind {
+        Kind::Date => {
+            let array = array
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| unsupported(array, row))?;
+            let days = i64::from(array.value(row));
+            let date = if days >= 0 {
+                epoch_date().checked_add_days(Days::new(days.unsigned_abs()))
+            } else {
+                epoch_date().checked_sub_days(Days::new(days.unsigned_abs()))
+            };
+            date.and_then(|date| date.and_hms_opt(0, 0, 0))
+        }
+        Kind::Time => {
+            let nanos = time_nanos(array, row)?;
+            let seconds = nanos.div_euclid(1_000_000_000);
+            NaiveTime::from_num_seconds_from_midnight_opt(
+                u32::try_from(seconds).unwrap_or(0) % 86_400,
+                u32::try_from(nanos.rem_euclid(1_000_000_000)).unwrap_or(0),
+            )
+            .map(|time| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().and_time(time))
+        }
+        Kind::Ntz | Kind::Ltz | Kind::Tz => timestamp_at(array, row)?,
+    };
+    Ok(value.map(|naive| resolve(kind, naive, tz)))
+}
+
+fn unsupported(array: &ArrayRef, row: usize) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "unsupported array layout {} for value {row}",
+        array.data_type()
+    ))
+}
+
+fn time_nanos(array: &ArrayRef, row: usize) -> Result<i64> {
+    let nanos = match array.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => array
+            .as_any()
+            .downcast_ref::<Time64NanosecondArray>()
+            .ok_or_else(|| unsupported(array, row))?
+            .value(row),
+        DataType::Time64(TimeUnit::Microsecond) => {
+            array
+                .as_any()
+                .downcast_ref::<Time64MicrosecondArray>()
+                .ok_or_else(|| unsupported(array, row))?
+                .value(row)
+                * 1_000
+        }
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported time layout {other}"
+            )));
+        }
+    };
+    Ok(nanos)
+}
+
+fn timestamp_at(array: &ArrayRef, row: usize) -> Result<Option<NaiveDateTime>> {
+    macro_rules! read {
+        ($array:ty, $per:expr) => {{
+            let value = array
+                .as_any()
+                .downcast_ref::<$array>()
+                .ok_or_else(|| unsupported(array, row))?
+                .value(row);
+            DateTime::from_timestamp_nanos(value * $per).naive_utc()
+        }};
+    }
+    let value = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => read!(TimestampSecondArray, 1_000_000_000),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            read!(TimestampMillisecondArray, 1_000_000)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            read!(TimestampMicrosecondArray, 1_000)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => read!(TimestampNanosecondArray, 1),
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported timestamp layout {other}"
+            )));
+        }
+    };
+    Ok(Some(value))
+}
+
+/// Snowflake's function surface for date/time values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DtFunction {
+    DateFromParts,
+    TimeFromParts,
+    TimestampFromPartsNtz,
+    TimestampFromPartsLtz,
+    TimestampFromPartsTz,
+    Extract,
+    DateAdd,
+    /// `DATEADD` with a part smaller than a day, which promotes a DATE result
+    /// to TIMESTAMP_NTZ. Split from [`Self::DateAdd`] because the SQL planner
+    /// promises a return type from the argument *types* alone, and those cannot
+    /// tell the two apart.
+    DateAddSubDay,
+    DateDiff,
+    DateTrunc,
+    AddMonths,
+    MonthsBetween,
+    LastDay,
+    NextDay,
+    PreviousDay,
+    DayName,
+    MonthName,
+    TimeSlice,
+    ToDate,
+    TryToDate,
+    ToTime,
+    TryToTime,
+    ToTimestampNtz,
+    TryToTimestampNtz,
+    ToTimestampLtz,
+    TryToTimestampLtz,
+    ToTimestampTz,
+    TryToTimestampTz,
+    ConvertTimezoneNtz,
+    /// 2-argument `CONVERT_TIMEZONE`: the UTC instant of a TZ result. The
+    /// display offset comes from [`Self::TzOffset`] in a hidden column.
+    TzConvertInstant,
+    /// The offset (seconds east of UTC) a TZ value should display.
+    TzOffset,
+    NowNtz,
+    NowLtz,
+}
+
+impl DtFunction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DateFromParts => "sf_dt_date_from_parts",
+            Self::TimeFromParts => "sf_dt_time_from_parts",
+            Self::TimestampFromPartsNtz => "sf_dt_timestamp_ntz_from_parts",
+            Self::TimestampFromPartsLtz => "sf_dt_timestamp_ltz_from_parts",
+            Self::TimestampFromPartsTz => "sf_dt_timestamp_tz_from_parts",
+            Self::Extract => "sf_dt_extract",
+            Self::DateAdd => "sf_dt_dateadd",
+            Self::DateAddSubDay => "sf_dt_dateadd_subday",
+            Self::DateDiff => "sf_dt_datediff",
+            Self::DateTrunc => "sf_dt_date_trunc",
+            Self::AddMonths => "sf_dt_add_months",
+            Self::MonthsBetween => "sf_dt_months_between",
+            Self::LastDay => "sf_dt_last_day",
+            Self::NextDay => "sf_dt_next_day",
+            Self::PreviousDay => "sf_dt_previous_day",
+            Self::DayName => "sf_dt_dayname",
+            Self::MonthName => "sf_dt_monthname",
+            Self::TimeSlice => "sf_dt_time_slice",
+            Self::ToDate => "sf_dt_to_date",
+            Self::TryToDate => "sf_dt_try_to_date",
+            Self::ToTime => "sf_dt_to_time",
+            Self::TryToTime => "sf_dt_try_to_time",
+            Self::ToTimestampNtz => "sf_dt_to_timestamp_ntz",
+            Self::TryToTimestampNtz => "sf_dt_try_to_timestamp_ntz",
+            Self::ToTimestampLtz => "sf_dt_to_timestamp_ltz",
+            Self::TryToTimestampLtz => "sf_dt_try_to_timestamp_ltz",
+            Self::ToTimestampTz => "sf_dt_to_timestamp_tz",
+            Self::TryToTimestampTz => "sf_dt_try_to_timestamp_tz",
+            Self::ConvertTimezoneNtz => "sf_dt_convert_timezone_ntz",
+            Self::TzConvertInstant => "sf_dt_tz_convert",
+            Self::TzOffset => "sf_dt_tz_offset",
+            Self::NowNtz => "sf_dt_now_ntz",
+            Self::NowLtz => "sf_dt_now_ltz",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DtUdf {
+    pub function: DtFunction,
+}
+
+impl ScalarUDFImpl for DtUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        // The value argument, which is not always the first one: `DATEADD` and
+        // `DATE_TRUNC` take the part first, `TO_TIMESTAMP_TZ` may take a zone.
+        let value = |index: usize| arg_types.get(index).cloned();
+        Ok(match self.function {
+            DtFunction::DateFromParts
+            | DtFunction::LastDay
+            | DtFunction::NextDay
+            | DtFunction::PreviousDay
+            | DtFunction::ToDate
+            | DtFunction::TryToDate => DataType::Date32,
+            DtFunction::TimeFromParts | DtFunction::ToTime | DtFunction::TryToTime => {
+                DataType::Time64(TimeUnit::Nanosecond)
+            }
+            DtFunction::TimestampFromPartsNtz
+            | DtFunction::ToTimestampNtz
+            | DtFunction::TryToTimestampNtz
+            | DtFunction::ConvertTimezoneNtz
+            | DtFunction::NowNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
+            DtFunction::TimestampFromPartsLtz
+            | DtFunction::ToTimestampLtz
+            | DtFunction::TryToTimestampLtz
+            | DtFunction::NowLtz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            DtFunction::TimestampFromPartsTz
+            | DtFunction::ToTimestampTz
+            | DtFunction::TryToTimestampTz
+            | DtFunction::TzConvertInstant => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            }
+            DtFunction::Extract | DtFunction::DateDiff | DtFunction::TzOffset => DataType::Int64,
+            DtFunction::MonthsBetween => DataType::Float64,
+            DtFunction::DayName | DtFunction::MonthName => DataType::Utf8,
+            // These follow their input: `DATEADD(day, …)` on a DATE is a DATE,
+            // on a TIME a TIME, on a TIMESTAMP the same timestamp type.
+            DtFunction::DateAdd => value(2).unwrap_or(DataType::Date32),
+            DtFunction::DateAddSubDay => match value(2) {
+                // A sub-day part promotes a DATE to TIMESTAMP_NTZ.
+                Some(DataType::Date32) | Some(DataType::Date64) => {
+                    DataType::Timestamp(TimeUnit::Microsecond, None)
+                }
+                Some(other) => other,
+                None => DataType::Timestamp(TimeUnit::Microsecond, None),
+            },
+            DtFunction::DateTrunc => value(1).unwrap_or(DataType::Date32),
+            DtFunction::AddMonths => value(0).unwrap_or(DataType::Date32),
+            DtFunction::TimeSlice => value(0).unwrap_or(DataType::Date32),
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // The rewriter appends three session arguments: the session time zone,
+        // `WEEK_START`, and `WEEK_OF_YEAR_POLICY`. They stay out of the payload
+        // so each function's own argument positions are stable.
+        let mut all = args.args;
+        if all.len() < 3 {
+            return Err(DataFusionError::Execution(format!(
+                "{} is missing its session arguments",
+                self.function.name()
+            )));
+        }
+        let session = all.split_off(all.len() - 3);
+        let session_tz = session_value(&session[0])
+            .and_then(|name| name.parse::<Tz>().ok())
+            .unwrap_or(Tz::UTC);
+        let policy = WeekPolicy::new(
+            session_value(&session[1])
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            session_value(&session[2])
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+        );
+        let rows = all
+            .iter()
+            .map(|value| match value {
+                ColumnarValue::Array(array) => array.len(),
+                ColumnarValue::Scalar(_) => 1,
+            })
+            .max()
+            .unwrap_or(1);
+        let arrays = all
+            .iter()
+            .map(|value| materialize(value, rows))
+            .collect::<Result<Vec<_>>>()?;
+        let output = match self.function {
+            DtFunction::DateFromParts => date_from_parts(&arrays, rows)?,
+            DtFunction::TimeFromParts => time_from_parts(&arrays, rows)?,
+            DtFunction::TimestampFromPartsNtz
+            | DtFunction::TimestampFromPartsLtz
+            | DtFunction::TimestampFromPartsTz => {
+                timestamp_from_parts(self.function, &arrays, rows, session_tz)?
+            }
+            DtFunction::Extract => extract(&arrays, rows, session_tz, policy)?,
+            DtFunction::DateAdd | DtFunction::DateAddSubDay => {
+                date_add(self.function, &arrays, rows, session_tz, policy)?
+            }
+            DtFunction::DateDiff => date_diff(&arrays, rows, session_tz, policy)?,
+            DtFunction::DateTrunc => date_trunc(&arrays, rows, session_tz, policy)?,
+            DtFunction::AddMonths => add_months_udf(&arrays, rows, session_tz)?,
+            DtFunction::MonthsBetween => months_between_udf(&arrays, rows, session_tz)?,
+            DtFunction::LastDay => last_day(&arrays, rows, session_tz, policy)?,
+            DtFunction::NextDay | DtFunction::PreviousDay => {
+                adjacent_day(self.function, &arrays, rows, session_tz)?
+            }
+            DtFunction::DayName => day_name(&arrays, rows, session_tz, policy)?,
+            DtFunction::MonthName => month_name(&arrays, rows, session_tz)?,
+            DtFunction::TimeSlice => time_slice(&arrays, rows, session_tz, policy)?,
+            DtFunction::ToDate | DtFunction::TryToDate => {
+                to_date(self.function, &arrays, rows, session_tz)?
+            }
+            DtFunction::ToTime | DtFunction::TryToTime => {
+                to_time(self.function, &arrays, rows, session_tz)?
+            }
+            DtFunction::ToTimestampNtz
+            | DtFunction::TryToTimestampNtz
+            | DtFunction::ToTimestampLtz
+            | DtFunction::TryToTimestampLtz
+            | DtFunction::ToTimestampTz
+            | DtFunction::TryToTimestampTz => {
+                to_timestamp(self.function, &arrays, rows, session_tz)?
+            }
+            DtFunction::ConvertTimezoneNtz => convert_timezone_ntz(&arrays, rows, session_tz)?,
+            DtFunction::TzConvertInstant => tz_convert_instant(&arrays, rows, session_tz)?,
+            DtFunction::TzOffset => tz_offset(&arrays, rows, session_tz)?,
+            DtFunction::NowNtz => now_ntz(rows),
+            DtFunction::NowLtz => now_ltz(rows),
+        };
+        // The planner promises `return_type`, which for the input-preserving
+        // functions is the argument's own timestamp precision (a `TIMESTAMP_NTZ(9)`
+        // column is stored as nanoseconds).
+        let expected = self.return_type(
+            &arrays
+                .iter()
+                .map(|array| array.data_type().clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let output = if output.data_type() == &expected {
+            output
+        } else {
+            cast(&output, &expected)?
+        };
+        Ok(ColumnarValue::Array(output))
+    }
+}
+
+fn materialize(value: &ColumnarValue, rows: usize) -> Result<ArrayRef> {
+    match value {
+        ColumnarValue::Array(array) => Ok(array.clone()),
+        ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(rows),
+    }
+}
+
+/// Read a session argument, which the rewriter always emits as a literal.
+fn session_value(value: &ColumnarValue) -> Option<String> {
+    match value {
+        ColumnarValue::Scalar(scalar) => match scalar {
+            datafusion::common::ScalarValue::Utf8(Some(text)) => Some(text.clone()),
+            datafusion::common::ScalarValue::Utf8View(Some(text)) => Some(text.to_string()),
+            datafusion::common::ScalarValue::Int64(Some(value)) => Some(value.to_string()),
+            datafusion::common::ScalarValue::UInt64(Some(value)) => Some(value.to_string()),
+            datafusion::common::ScalarValue::Int32(Some(value)) => Some(value.to_string()),
+            _ => None,
+        },
+        ColumnarValue::Array(_) => None,
+    }
+}
+
+fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
+    if array.is_null(row) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|array| array.value(row).to_string()),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+            .map(|array| array.value(row).to_string()),
+        _ => None,
+    }
+}
+
+fn number_at(array: &ArrayRef, row: usize) -> Result<Option<f64>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let casted = cast(array, &DataType::Float64)?;
+    let values = casted
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| unsupported(array, row))?;
+    Ok(Some(values.value(row)))
+}
+
+fn integer_at(array: &ArrayRef, row: usize) -> Result<Option<i64>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return Ok(Some(values.value(row)));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
+        return Ok(Some(i64::from(values.value(row))));
+    }
+    Ok(number_at(array, row)?.map(|value| value.round() as i64))
+}
+
+fn part_at(array: Option<&ArrayRef>, row: usize) -> Option<Part> {
+    array
+        .and_then(|array| text_at(array, row))
+        .and_then(|text| Part::parse(&text))
+}
+
+fn string_array(values: Vec<Option<String>>) -> ArrayRef {
+    std::sync::Arc::new(StringArray::from(values))
+}
+
+fn date_array(values: Vec<Option<NaiveDate>>) -> ArrayRef {
+    std::sync::Arc::new(Date32Array::from(
+        values
+            .iter()
+            .map(|value| value.map(|date| (date - epoch_date()).num_days() as i32))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn epoch_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+}
+
+fn time_array(values: Vec<Option<NaiveTime>>) -> ArrayRef {
+    std::sync::Arc::new(Time64NanosecondArray::from(
+        values
+            .iter()
+            .map(|value| value.map(time_nanos_of))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn time_nanos_of(time: NaiveTime) -> i64 {
+    i64::from(time.num_seconds_from_midnight()) * 1_000_000_000 + i64::from(time.nanosecond())
+}
+
+fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> ArrayRef {
+    let micros = values
+        .iter()
+        .map(|value| {
+            value.map(|naive| match kind {
+                Kind::Ltz | Kind::Tz => {
+                    let instant = tz
+                        .from_local_datetime(&naive)
+                        .single()
+                        .map(|value| value.with_timezone(&Utc))
+                        .unwrap_or_else(|| naive.and_utc());
+                    instant.timestamp_micros()
+                }
+                _ => naive.and_utc().timestamp_micros(),
+            })
+        })
+        .collect::<Vec<_>>();
+    match kind {
+        Kind::Ltz | Kind::Tz => {
+            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
+        }
+        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
+    }
+}
+
+/// Build a timestamp array from values that are already UTC instants.
+///
+/// [`timestamp_array`] takes wallclocks and localises them; this one is for the
+/// results of zone conversion, where the instant is the answer.
+fn timestamp_array_utc(kind: Kind, values: Vec<Option<NaiveDateTime>>) -> ArrayRef {
+    let micros = values
+        .iter()
+        .map(|value| value.map(|naive| naive.and_utc().timestamp_micros()))
+        .collect::<Vec<_>>();
+    match kind {
+        Kind::Ltz | Kind::Tz => {
+            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
+        }
+        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
+    }
+}
+
+fn int_array(values: Vec<Option<i64>>) -> ArrayRef {
+    std::sync::Arc::new(Int64Array::from(values))
+}
+
+fn float_array(values: Vec<Option<f64>>) -> ArrayRef {
+    std::sync::Arc::new(Float64Array::from(values))
+}
+
+fn date_from_parts(args: &[ArrayRef], rows: usize) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (Some(year), Some(month), Some(day)) = (
+            integer_at(&args[0], row)?,
+            integer_at(&args[1], row)?,
+            integer_at(&args[2], row)?,
+        ) else {
+            out.push(None);
+            continue;
+        };
+        out.push(parts_to_date(year, month, day));
+    }
+    Ok(date_array(out))
+}
+
+/// `DATE_FROM_PARTS` normalisation: months and days are 1-based with signed
+/// offsets, so month `0` is the month *before* January and day `0` the day
+/// before the 1st.
+fn parts_to_date(year: i64, month: i64, day: i64) -> Option<NaiveDate> {
+    let months = year.checked_mul(12)?.checked_add(month - 1)?;
+    let target_year = months.div_euclid(12);
+    let target_month = months.rem_euclid(12) + 1;
+    let year = i32::try_from(target_year).ok()?;
+    let month = u32::try_from(target_month).ok()?;
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let offset = day.checked_sub(1)?;
+    let magnitude = offset.unsigned_abs();
+    if offset >= 0 {
+        first.checked_add_days(Days::new(magnitude))
+    } else {
+        first.checked_sub_days(Days::new(magnitude))
+    }
+}
+
+fn time_from_parts(args: &[ArrayRef], rows: usize) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (Some(hour), Some(minute), Some(second)) = (
+            integer_at(&args[0], row)?,
+            integer_at(&args[1], row)?,
+            integer_at(&args[2], row)?,
+        ) else {
+            out.push(None);
+            continue;
+        };
+        let nanos = match args.get(3) {
+            Some(array) => integer_at(array, row)?,
+            None => Some(0),
+        };
+        let Some(nanos) = nanos else {
+            out.push(None);
+            continue;
+        };
+        out.push(parts_to_time(hour, minute, second, nanos));
+    }
+    Ok(time_array(out))
+}
+
+/// Time components carry into each other and wrap inside the day, which is the
+/// only representation a TIME has.
+fn parts_to_time(hour: i64, minute: i64, second: i64, nanos: i64) -> Option<NaiveTime> {
+    let total = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let seconds_of_day = total.rem_euclid(86_400);
+    let nanos = nanos.rem_euclid(1_000_000_000);
+    NaiveTime::from_num_seconds_from_midnight_opt(
+        u32::try_from(seconds_of_day).ok()?,
+        u32::try_from(nanos).ok()?,
+    )
+}
+
+fn timestamp_from_parts(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+) -> Result<ArrayRef> {
+    let kind = match function {
+        DtFunction::TimestampFromPartsNtz => Kind::Ntz,
+        DtFunction::TimestampFromPartsLtz => Kind::Ltz,
+        _ => Kind::Tz,
+    };
+    // The two-argument form takes a DATE and a TIME.
+    let date_and_time = args.len() >= 2
+        && matches!(
+            kind_of(args[0].data_type()),
+            Some(Kind::Date) | Some(Kind::Ntz) | Some(Kind::Ltz) | Some(Kind::Tz)
+        )
+        && matches!(
+            kind_of(args[1].data_type()),
+            Some(Kind::Time) | Some(Kind::Ntz)
+        );
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        if date_and_time {
+            let date = temporal_at(&args[0], row, session_tz)?;
+            let time = temporal_at(&args[1], row, session_tz)?;
+            match (date, time) {
+                (Some(date), Some(time)) => {
+                    out.push(Some(date.wallclock.date().and_time(time.wallclock.time())))
+                }
+                _ => out.push(None),
+            }
+            continue;
+        }
+        let Some(values) = (0..6)
+            .map(|index| integer_at(&args[index], row))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+        else {
+            out.push(None);
+            continue;
+        };
+        let nanos = match args.get(6) {
+            Some(array) if kind_of(array.data_type()).is_none() => integer_at(array, row)?,
+            _ => Some(0),
+        };
+        let Some(nanos) = nanos else {
+            out.push(None);
+            continue;
+        };
+        // A trailing string argument is a time zone name (`*_TZ_FROM_PARTS`).
+        let zone = args
+            .get(6)
+            .filter(|array| kind_of(array.data_type()).is_none())
+            .and_then(|array| text_at(array, row))
+            .or_else(|| args.get(7).and_then(|array| text_at(array, row)))
+            .and_then(|name| name.parse::<Tz>().ok());
+        let Some(mut wallclock) = timestamp_from_components(&values, nanos) else {
+            out.push(None);
+            continue;
+        };
+        if let Some(zone) = zone
+            && kind == Kind::Tz
+        {
+            wallclock = shift_into_session(wallclock, zone, session_tz);
+        }
+        out.push(Some(wallclock));
+    }
+    Ok(timestamp_array(kind, out, session_tz))
+}
+
+fn timestamp_from_components(values: &[i64], nanos: i64) -> Option<NaiveDateTime> {
+    let date = parts_to_date(values[0], values[1], values[2])?;
+    // Hour/minute/second/nanosecond overflow carries within the day, then into
+    // the date, matching the documented `-3600` seconds example.
+    let seconds = values[3]
+        .checked_mul(3_600)?
+        .checked_add(values[4].checked_mul(60)?)?
+        .checked_add(values[5])?;
+    let extra_nanos = nanos;
+    let total_nanos = seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(extra_nanos)?;
+    let base = date.and_hms_opt(0, 0, 0)?;
+    Some(base + Duration::nanoseconds(total_nanos))
+}
+
+/// Re-anchor a wallclock from `from` to `to`: same instant, different wallclock.
+fn shift_into_session(wallclock: NaiveDateTime, from: Tz, to: Tz) -> NaiveDateTime {
+    let instant = from
+        .from_local_datetime(&wallclock)
+        .single()
+        .or_else(|| from.from_local_datetime(&wallclock).earliest())
+        .map(|value| value.with_timezone(&Utc));
+    match instant {
+        Some(instant) => instant.with_timezone(&to).naive_local(),
+        None => wallclock,
+    }
+}
+
+/// Minutes east of UTC: the unit the hidden-offset column carries.
+fn instant_offset(instant: DateTime<Utc>, tz: Tz) -> i64 {
+    i64::from(instant.with_timezone(&tz).offset().fix().local_minus_utc()) / 60
+}
+
+/// The UTC instant of a value, reading a `TIMESTAMP_NTZ` wallclock in the
+/// session zone. `Temporal::instant` treats NTZ as UTC, which is right for epoch
+/// parts and wrong for zone conversion.
+fn utc_instant(value: Temporal, session_tz: Tz) -> DateTime<Utc> {
+    match value.kind {
+        Kind::Ntz | Kind::Date | Kind::Time => localize(value.wallclock, session_tz),
+        Kind::Ltz | Kind::Tz => value.instant,
+    }
+}
+
+fn localize(wallclock: NaiveDateTime, tz: Tz) -> DateTime<Utc> {
+    match tz.from_local_datetime(&wallclock) {
+        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => {
+            value.with_timezone(&Utc)
+        }
+        chrono::LocalResult::None => wallclock.and_utc(),
+    }
+}
+
+fn extract(args: &[ArrayRef], rows: usize, session_tz: Tz, policy: WeekPolicy) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(part) = part_at(args.first(), row) else {
+            out.push(None);
+            continue;
+        };
+        let Some(value) = temporal_at(&args[1], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        out.push(extract_part(part, value, session_tz, policy));
+    }
+    Ok(int_array(out))
+}
+
+fn extract_part(part: Part, value: Temporal, session_tz: Tz, policy: WeekPolicy) -> Option<i64> {
+    let wallclock = value.wallclock;
+    let date = wallclock.date();
+    let time = wallclock.time();
+    Some(match part {
+        Part::Year => i64::from(date.year()),
+        Part::Month => i64::from(date.month()),
+        Part::Day => i64::from(date.day()),
+        Part::Quarter => quarter(date),
+        Part::DayOfYear => day_of_year(date),
+        Part::DayOfWeek => policy.day_of_week(date),
+        Part::DayOfWeekIso => i64::from(date.weekday().number_from_monday()),
+        Part::Week => policy.week_of_year(date).1,
+        Part::WeekIso => i64::from(date.iso_week().week()),
+        Part::YearOfWeek => policy.week_of_year(date).0,
+        Part::YearOfWeekIso => i64::from(date.iso_week().year()),
+        Part::Hour => i64::from(time.hour()),
+        Part::Minute => i64::from(time.minute()),
+        Part::Second => i64::from(time.second()),
+        Part::Millisecond => i64::from(time.nanosecond() / 1_000_000),
+        Part::Microsecond => i64::from(time.nanosecond() / 1_000),
+        Part::Nanosecond => i64::from(time.nanosecond()),
+        Part::EpochSecond => value.instant.timestamp(),
+        Part::EpochMillisecond => value.instant.timestamp_millis(),
+        Part::EpochMicrosecond => value.instant.timestamp_micros(),
+        Part::EpochNanosecond => value.instant.timestamp_nanos_opt()?,
+        Part::TimezoneHour => match value.kind {
+            Kind::Ltz => instant_offset(value.instant, session_tz) / 3_600,
+            _ => 0,
+        },
+        Part::TimezoneMinute => match value.kind {
+            Kind::Ltz => (instant_offset(value.instant, session_tz) % 3_600) / 60,
+            _ => 0,
+        },
+    })
+}
+
+fn date_add(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let _ = policy;
+    let target = args[2].data_type().clone();
+    let Some(kind) = kind_of(&target) else {
+        return Err(DataFusionError::Execution(format!(
+            "DATEADD expects a date, time, or timestamp, got {target}"
+        )));
+    };
+    let mut dates = Vec::with_capacity(rows);
+    let mut times = Vec::with_capacity(rows);
+    let mut stamps = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(part) = part_at(args.first(), row) else {
+            push_none(kind, &mut dates, &mut times, &mut stamps);
+            continue;
+        };
+        let Some(amount) = number_at(&args[1], row)? else {
+            push_none(kind, &mut dates, &mut times, &mut stamps);
+            continue;
+        };
+        let Some(value) = temporal_at(&args[2], row, session_tz)? else {
+            push_none(kind, &mut dates, &mut times, &mut stamps);
+            continue;
+        };
+        debug_assert_eq!(
+            function == DtFunction::DateAddSubDay,
+            part.is_time_part(),
+            "the sub-day variant is selected by the part alone"
+        );
+        match kind {
+            Kind::Date => {
+                if part.is_time_part() {
+                    // A sub-day part promotes a DATE to TIMESTAMP_NTZ starting
+                    // at midnight.
+                    stamps.push(value.wallclock.date().and_hms_opt(0, 0, 0).map(|base| {
+                        base + Duration::nanoseconds(
+                            (amount * nanos_per_part(part) as f64).round() as i64
+                        )
+                    }));
+                } else {
+                    dates.push(date_add_date(value.wallclock.date(), part, amount));
+                }
+            }
+            Kind::Time => {
+                times.push(date_add_time(value.wallclock.time(), part, amount)?);
+            }
+            _ => {
+                let shifted = date_add_timestamp(value, part, amount, session_tz);
+                stamps.push(shifted);
+            }
+        }
+    }
+    Ok(match kind {
+        Kind::Date => {
+            if !stamps.is_empty() {
+                timestamp_array(Kind::Ntz, stamps, session_tz)
+            } else {
+                date_array(dates)
+            }
+        }
+        Kind::Time => time_array(times),
+        Kind::Ntz => timestamp_array(Kind::Ntz, stamps, session_tz),
+        _ => timestamp_array(Kind::Ltz, stamps, session_tz),
+    })
+}
+
+fn push_none(
+    kind: Kind,
+    dates: &mut Vec<Option<NaiveDate>>,
+    times: &mut Vec<Option<NaiveTime>>,
+    stamps: &mut Vec<Option<NaiveDateTime>>,
+) {
+    match kind {
+        Kind::Date => dates.push(None),
+        Kind::Time => times.push(None),
+        _ => stamps.push(None),
+    }
+}
+
+fn date_add_date(date: NaiveDate, part: Part, amount: f64) -> Option<NaiveDate> {
+    let whole = amount.round() as i64;
+    Some(match part {
+        Part::Year => dt_semantics::add_months(date, whole.checked_mul(12)?, false)?,
+        Part::Quarter => dt_semantics::add_months(date, whole.checked_mul(3)?, false)?,
+        Part::Month => dt_semantics::add_months(date, whole, false)?,
+        Part::Week | Part::WeekIso => shift_days(date, whole.checked_mul(7)?)?,
+        Part::Day => shift_days(date, whole)?,
+        // Sub-day parts promote to TIMESTAMP_NTZ; the caller handles that, and
+        // the wallclock addition happens on the promoted value.
+        _ => date,
+    })
+}
+
+/// Move `date` by a signed number of days.
+fn shift_days(date: NaiveDate, days: i64) -> Option<NaiveDate> {
+    let magnitude = days.unsigned_abs();
+    if days >= 0 {
+        date.checked_add_days(Days::new(magnitude))
+    } else {
+        date.checked_sub_days(Days::new(magnitude))
+    }
+}
+
+fn date_add_time(time: NaiveTime, part: Part, amount: f64) -> Result<Option<NaiveTime>> {
+    if !part.is_time_part() {
+        return Err(DataFusionError::Execution(format!(
+            "DATEADD with part '{}' is not supported for TIME values",
+            part_name(part)
+        )));
+    }
+    let nanos = (amount * nanos_per_part(part) as f64).round() as i64;
+    let shifted = time_nanos_of(time) + nanos;
+    Ok(NaiveTime::from_num_seconds_from_midnight_opt(
+        u32::try_from(shifted.div_euclid(1_000_000_000).rem_euclid(86_400)).unwrap_or(0),
+        u32::try_from(shifted.rem_euclid(1_000_000_000)).unwrap_or(0),
+    ))
+}
+
+fn nanos_per_part(part: Part) -> i64 {
+    match part {
+        Part::Hour => 3_600 * 1_000_000_000,
+        Part::Minute => 60 * 1_000_000_000,
+        Part::Second => 1_000_000_000,
+        Part::Millisecond => 1_000_000,
+        Part::Microsecond => 1_000,
+        _ => 1,
+    }
+}
+
+fn date_add_timestamp(
+    value: Temporal,
+    part: Part,
+    amount: f64,
+    session_tz: Tz,
+) -> Option<NaiveDateTime> {
+    // Calendar parts move the wallclock; sub-day parts move the instant.
+    let calendar = matches!(
+        part,
+        Part::Year | Part::Quarter | Part::Month | Part::Week | Part::WeekIso | Part::Day
+    );
+    if calendar {
+        let wallclock = value.wallclock;
+        let date = wallclock.date();
+        let whole = amount.round() as i64;
+        let shifted_date = match part {
+            Part::Year => dt_semantics::add_months(date, whole * 12, false)?,
+            Part::Quarter => dt_semantics::add_months(date, whole * 3, false)?,
+            Part::Month => dt_semantics::add_months(date, whole, false)?,
+            Part::Week | Part::WeekIso => shift_days(date, whole.checked_mul(7)?)?,
+            _ => shift_days(date, whole)?,
+        };
+        let _ = session_tz;
+        Some(shifted_date.and_time(wallclock.time()))
+    } else {
+        let nanos = (amount * nanos_per_part(part) as f64).round() as i64;
+        // Sub-day parts move the instant; the wallclock follows in the session
+        // zone for LTZ/TZ and is the transformed value for NTZ.
+        let instant = value.instant + Duration::nanoseconds(nanos);
+        Some(match value.kind {
+            Kind::Ntz => instant.naive_utc(),
+            _ => instant.with_timezone(&session_tz).naive_local(),
+        })
+    }
+}
+
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Year => "year",
+        Part::Month => "month",
+        Part::Day => "day",
+        Part::DayOfWeek => "dayofweek",
+        Part::DayOfWeekIso => "dayofweek_iso",
+        Part::DayOfYear => "dayofyear",
+        Part::Week => "week",
+        Part::WeekIso => "week_iso",
+        Part::Quarter => "quarter",
+        Part::YearOfWeek => "yearofweek",
+        Part::YearOfWeekIso => "yearofweekiso",
+        Part::Hour => "hour",
+        Part::Minute => "minute",
+        Part::Second => "second",
+        Part::Millisecond => "millisecond",
+        Part::Microsecond => "microsecond",
+        Part::Nanosecond => "nanosecond",
+        Part::EpochSecond => "epoch_second",
+        Part::EpochMillisecond => "epoch_millisecond",
+        Part::EpochMicrosecond => "epoch_microsecond",
+        Part::EpochNanosecond => "epoch_nanosecond",
+        Part::TimezoneHour => "timezone_hour",
+        Part::TimezoneMinute => "timezone_minute",
+    }
+}
+
+fn date_diff(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(part) = part_at(args.first(), row) else {
+            out.push(None);
+            continue;
+        };
+        let (Some(left), Some(right)) = (
+            temporal_at(&args[1], row, session_tz)?,
+            temporal_at(&args[2], row, session_tz)?,
+        ) else {
+            out.push(None);
+            continue;
+        };
+        out.push(Some(date_diff_part(part, left, right, policy)));
+    }
+    Ok(int_array(out))
+}
+
+/// Component-wise difference: the unit is what is compared, so nothing is
+/// rounded (`DATEDIFF(month, '2021-01-01', '2021-02-28')` is 1).
+fn date_diff_part(part: Part, left: Temporal, right: Temporal, policy: WeekPolicy) -> i64 {
+    let a = left.wallclock;
+    let b = right.wallclock;
+    let (da, db) = (a.date(), b.date());
+    match part {
+        Part::Year => i64::from(db.year()) - i64::from(da.year()),
+        Part::Quarter => {
+            (i64::from(db.year()) * 4 + quarter(db)) - (i64::from(da.year()) * 4 + quarter(da))
+        }
+        Part::Month => {
+            (i64::from(db.year()) * 12 + i64::from(db.month()))
+                - (i64::from(da.year()) * 12 + i64::from(da.month()))
+        }
+        Part::Week => policy.week_diff(da, db),
+        Part::WeekIso => {
+            (WeekPolicy::trunc_iso_week(db) - WeekPolicy::trunc_iso_week(da)).num_days() / 7
+        }
+        Part::Day => (db - da).num_days(),
+        Part::Hour => scalar_in_units(b, Part::Hour) - scalar_in_units(a, Part::Hour),
+        Part::Minute => scalar_in_units(b, Part::Minute) - scalar_in_units(a, Part::Minute),
+        Part::Second => scalar_in_units(b, Part::Second) - scalar_in_units(a, Part::Second),
+        Part::Millisecond => {
+            scalar_in_units(b, Part::Millisecond) - scalar_in_units(a, Part::Millisecond)
+        }
+        Part::Microsecond => {
+            scalar_in_units(b, Part::Microsecond) - scalar_in_units(a, Part::Microsecond)
+        }
+        Part::Nanosecond => {
+            scalar_in_units(b, Part::Nanosecond) - scalar_in_units(a, Part::Nanosecond)
+        }
+        // Extraction-only parts never reach DATEDIFF; the rewriter rejects them.
+        _ => 0,
+    }
+}
+
+fn scalar_in_units(value: NaiveDateTime, part: Part) -> i64 {
+    let date = value.date();
+    let time = value.time();
+    let days = (date - epoch_date()).num_days();
+    let nanos = i64::from(time.nanosecond());
+    match part {
+        Part::Hour => days * 24 + i64::from(time.hour()),
+        Part::Minute => (days * 24 + i64::from(time.hour())) * 60 + i64::from(time.minute()),
+        Part::Second => (days * 86_400) + i64::from(time.num_seconds_from_midnight()),
+        Part::Millisecond => {
+            (days * 86_400 + i64::from(time.num_seconds_from_midnight())) * 1_000
+                + nanos / 1_000_000
+        }
+        Part::Microsecond => {
+            (days * 86_400 + i64::from(time.num_seconds_from_midnight())) * 1_000_000
+                + nanos / 1_000
+        }
+        _ => value.and_utc().timestamp_nanos_opt().unwrap_or(i64::MAX),
+    }
+}
+
+fn date_trunc(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let Some(kind) = kind_of(args[1].data_type()) else {
+        return Err(DataFusionError::Execution(format!(
+            "DATE_TRUNC expects a date, time, or timestamp, got {}",
+            args[1].data_type()
+        )));
+    };
+    let mut dates = Vec::with_capacity(rows);
+    let mut times = Vec::with_capacity(rows);
+    let mut stamps = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(part) = part_at(args.first(), row) else {
+            push_none(kind, &mut dates, &mut times, &mut stamps);
+            continue;
+        };
+        let Some(value) = temporal_at(&args[1], row, session_tz)? else {
+            push_none(kind, &mut dates, &mut times, &mut stamps);
+            continue;
+        };
+        match kind {
+            Kind::Date => dates.push(trunc_date(value.wallclock.date(), part, policy)),
+            Kind::Time => {
+                if !part.is_time_part() {
+                    return Err(DataFusionError::Execution(format!(
+                        "DATE_TRUNC with part '{}' is not supported for TIME values",
+                        part_name(part)
+                    )));
+                }
+                times.push(trunc_time(value.wallclock.time(), part));
+            }
+            Kind::Ntz => stamps.push(trunc_stamp(value.wallclock, part, policy)),
+            _ => stamps.push(trunc_stamp(value.wallclock, part, policy)),
+        }
+    }
+    Ok(match kind {
+        Kind::Date => date_array(dates),
+        Kind::Time => time_array(times),
+        Kind::Ntz => timestamp_array(Kind::Ntz, stamps, session_tz),
+        _ => timestamp_array(Kind::Ltz, stamps, session_tz),
+    })
+}
+
+fn trunc_date(date: NaiveDate, part: Part, policy: WeekPolicy) -> Option<NaiveDate> {
+    Some(match part {
+        Part::Year => NaiveDate::from_ymd_opt(date.year(), 1, 1)?,
+        Part::Quarter => {
+            NaiveDate::from_ymd_opt(date.year(), (quarter(date) as u32 - 1) * 3 + 1, 1)?
+        }
+        Part::Month => NaiveDate::from_ymd_opt(date.year(), date.month(), 1)?,
+        Part::Week => policy.trunc_week(date),
+        Part::WeekIso => WeekPolicy::trunc_iso_week(date),
+        // A DATE has no smaller components, so a sub-day truncation is a no-op.
+        _ => date,
+    })
+}
+
+fn trunc_time(time: NaiveTime, part: Part) -> Option<NaiveTime> {
+    Some(match part {
+        Part::Hour => NaiveTime::from_hms_opt(time.hour(), 0, 0)?,
+        Part::Minute => NaiveTime::from_hms_opt(time.hour(), time.minute(), 0)?,
+        Part::Second => NaiveTime::from_hms_opt(time.hour(), time.minute(), time.second())?,
+        Part::Millisecond => NaiveTime::from_hms_nano_opt(
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.nanosecond() / 1_000_000 * 1_000_000,
+        )?,
+        Part::Microsecond => NaiveTime::from_hms_nano_opt(
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.nanosecond() / 1_000 * 1_000,
+        )?,
+        _ => time,
+    })
+}
+
+fn trunc_stamp(value: NaiveDateTime, part: Part, policy: WeekPolicy) -> Option<NaiveDateTime> {
+    if part.is_time_part() {
+        return Some(value.date().and_time(trunc_time(value.time(), part)?));
+    }
+    trunc_date(value.date(), part, policy)?.and_hms_opt(0, 0, 0)
+}
+
+fn add_months_udf(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    let Some(kind) = kind_of(args[0].data_type()) else {
+        return Err(DataFusionError::Execution(format!(
+            "ADD_MONTHS expects a date or timestamp, got {}",
+            args[0].data_type()
+        )));
+    };
+    let mut dates = Vec::with_capacity(rows);
+    let mut stamps = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let months = number_at(&args[1], row)?;
+        let value = temporal_at(&args[0], row, session_tz)?;
+        match (months, value) {
+            (Some(months), Some(value)) => {
+                let shifted =
+                    dt_semantics::add_months(value.wallclock.date(), months.round() as i64, true)
+                        .map(|date| date.and_time(value.wallclock.time()));
+                match kind {
+                    Kind::Date => dates.push(shifted.map(|value| value.date())),
+                    _ => stamps.push(shifted),
+                }
+            }
+            _ => match kind {
+                Kind::Date => dates.push(None),
+                _ => stamps.push(None),
+            },
+        }
+    }
+    Ok(match kind {
+        Kind::Date => date_array(dates),
+        Kind::Ntz => timestamp_array(Kind::Ntz, stamps, session_tz),
+        _ => timestamp_array(Kind::Ltz, stamps, session_tz),
+    })
+}
+
+fn months_between_udf(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (Some(left), Some(right)) = (
+            temporal_at(&args[0], row, session_tz)?,
+            temporal_at(&args[1], row, session_tz)?,
+        ) else {
+            out.push(None);
+            continue;
+        };
+        out.push(Some(months_between(left.wallclock, right.wallclock)));
+    }
+    Ok(float_array(out))
+}
+
+fn last_day(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let part = match part_at(args.get(1), row) {
+            Some(part) => part,
+            None if args.len() < 2 || args[1].is_null(row) => Part::Month,
+            None => Part::Month,
+        };
+        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        let date = value.wallclock.date();
+        let last = (|| -> Option<NaiveDate> {
+            Some(match part {
+                Part::Year => NaiveDate::from_ymd_opt(date.year(), 12, 31)?,
+                Part::Quarter => {
+                    let end_month = (quarter(date) as u32 - 1) * 3 + 3;
+                    last_day_of_month(NaiveDate::from_ymd_opt(date.year(), end_month, 1)?)
+                }
+                Part::Week => policy.last_day_of_week(date),
+                Part::WeekIso => WeekPolicy::trunc_iso_week(date) + Days::new(6),
+                _ => last_day_of_month(date),
+            })
+        })();
+        out.push(last);
+    }
+    Ok(date_array(out))
+}
+
+fn adjacent_day(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+) -> Result<ArrayRef> {
+    let forward = function == DtFunction::NextDay;
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(target) = args.get(1).and_then(|array| text_at(array, row)) else {
+            out.push(None);
+            continue;
+        };
+        let Some(weekday) = parse_day_of_week(&target) else {
+            return Err(DataFusionError::Execution(format!(
+                "invalid day of week '{target}'; expected a day name such as 'Monday' or 'mo'"
+            )));
+        };
+        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        let date = value.wallclock.date();
+        let current = i64::from(date.weekday().num_days_from_monday());
+        let target = i64::from(weekday.num_days_from_monday());
+        let delta = if forward {
+            let delta = (target - current).rem_euclid(7);
+            if delta == 0 { 7 } else { delta }
+        } else {
+            let delta = (current - target).rem_euclid(7);
+            if delta == 0 { -7 } else { -delta }
+        };
+        out.push(Some(date + Duration::days(delta)));
+    }
+    Ok(date_array(out))
+}
+
+/// Snowflake matches the first two characters of the day name,
+/// case-insensitively, ignoring leading spaces and trailing characters.
+fn parse_day_of_week(text: &str) -> Option<chrono::Weekday> {
+    use chrono::Weekday;
+    let trimmed = text.trim_start();
+    let prefix = trimmed.get(..2)?.to_ascii_lowercase();
+    Some(match prefix.as_str() {
+        "su" => Weekday::Sun,
+        "mo" => Weekday::Mon,
+        "tu" => Weekday::Tue,
+        "we" => Weekday::Wed,
+        "th" => Weekday::Thu,
+        "fr" => Weekday::Fri,
+        "sa" => Weekday::Sat,
+        _ => return None,
+    })
+}
+
+fn day_name(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    _policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        let name = match value.wallclock.date().weekday() {
+            chrono::Weekday::Mon => "Mon",
+            chrono::Weekday::Tue => "Tue",
+            chrono::Weekday::Wed => "Wed",
+            chrono::Weekday::Thu => "Thu",
+            chrono::Weekday::Fri => "Fri",
+            chrono::Weekday::Sat => "Sat",
+            chrono::Weekday::Sun => "Sun",
+        };
+        out.push(Some(name.to_string()));
+    }
+    Ok(string_array(out))
+}
+
+fn month_name(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    const NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        out.push(Some(NAMES[value.wallclock.month0() as usize].to_string()));
+    }
+    Ok(string_array(out))
+}
+
+fn time_slice(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    policy: WeekPolicy,
+) -> Result<ArrayRef> {
+    let Some(kind) = kind_of(args[0].data_type()) else {
+        return Err(DataFusionError::Execution(format!(
+            "TIME_SLICE expects a date or TIMESTAMP_NTZ, got {}",
+            args[0].data_type()
+        )));
+    };
+    let mut dates = Vec::with_capacity(rows);
+    let mut stamps = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let length = integer_at(&args[1], row)?;
+        let part = part_at(args.get(2), row);
+        let end = args
+            .get(3)
+            .and_then(|array| text_at(array, row))
+            .map(|text| text.trim().eq_ignore_ascii_case("end"))
+            .unwrap_or(false);
+        let value = temporal_at(&args[0], row, session_tz)?;
+        let (Some(length), Some(part), Some(value)) = (length, part, value) else {
+            match kind {
+                Kind::Date => dates.push(None),
+                _ => stamps.push(None),
+            }
+            continue;
+        };
+        let start = dt_semantics::time_slice_start(value.wallclock, length, part, policy);
+        let result = start.map(|start| {
+            if end {
+                slice_advance(start, length, part)
+            } else {
+                start
+            }
+        });
+        match kind {
+            Kind::Date => dates.push(result.map(|value| value.date())),
+            _ => stamps.push(result),
+        }
+    }
+    Ok(match kind {
+        Kind::Date => date_array(dates),
+        _ => timestamp_array(Kind::Ntz, stamps, session_tz),
+    })
+}
+
+/// The end of a slice is the start of the next one, not the last value in it.
+fn slice_advance(start: NaiveDateTime, length: i64, part: Part) -> NaiveDateTime {
+    match part {
+        Part::Year => dt_semantics::add_months(start.date(), length * 12, false)
+            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap_or(start),
+        Part::Quarter => dt_semantics::add_months(start.date(), length * 3, false)
+            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap_or(start),
+        Part::Month => dt_semantics::add_months(start.date(), length, false)
+            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap_or(start),
+        Part::Week | Part::WeekIso => start + Duration::weeks(length),
+        Part::Day => start + Duration::days(length),
+        Part::Hour => start + Duration::hours(length),
+        Part::Minute => start + Duration::minutes(length),
+        Part::Second => start + Duration::seconds(length),
+        _ => start,
+    }
+}
+
+fn to_date(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+) -> Result<ArrayRef> {
+    let strict = function == DtFunction::ToDate;
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let converted = convert_to_date(&args[0], row, session_tz);
+        match converted {
+            Ok(value) => out.push(value),
+            Err(error) if strict => return Err(error),
+            Err(_) => out.push(None),
+        }
+    }
+    Ok(date_array(out))
+}
+
+fn convert_to_date(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveDate>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Utf8 | DataType::Utf8View => {
+            let Some(text) = text_at(array, row) else {
+                return Ok(None);
+            };
+            if let Ok(integer) = text.trim().parse::<i64>() {
+                let unit = EpochUnit::from_magnitude(integer);
+                let (seconds, _) = unit.split(integer);
+                return Ok(Some(
+                    DateTime::from_timestamp(seconds, 0)
+                        .map(|value| value.naive_utc().date())
+                        .ok_or_else(|| conversion_error(&text, "DATE"))?,
+                ));
+            }
+            parse_date(&text)
+                .or_else(|| parse_timestamp(&text).map(|(value, _)| value.date()))
+                .map(Some)
+                .ok_or_else(|| conversion_error(&text, "DATE"))
+        }
+        DataType::Int64
+        | DataType::Int32
+        | DataType::Float64
+        | DataType::Float32
+        | DataType::Decimal128(_, _) => {
+            let Some(number) = number_at(array, row)? else {
+                return Ok(None);
+            };
+            let unit = EpochUnit::from_magnitude(number as i64);
+            let (seconds, nanos) = unit.split(number as i64);
+            Ok(DateTime::from_timestamp(seconds, nanos as u32)
+                .map(|value| value.naive_utc().date()))
+        }
+        _ => match kind_of(array.data_type()) {
+            Some(Kind::Date) => {
+                Ok(temporal_at(array, row, session_tz)?.map(|value| value.wallclock.date()))
+            }
+            Some(_) => Ok(temporal_at(array, row, session_tz)?.map(|value| value.wallclock.date())),
+            None => Err(DataFusionError::Execution(format!(
+                "cannot convert {} to DATE",
+                array.data_type()
+            ))),
+        },
+    }
+}
+
+fn to_time(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+) -> Result<ArrayRef> {
+    let strict = function == DtFunction::ToTime;
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        match convert_to_time(&args[0], row, session_tz) {
+            Ok(value) => out.push(value),
+            Err(error) if strict => return Err(error),
+            Err(_) => out.push(None),
+        }
+    }
+    Ok(time_array(out))
+}
+
+fn convert_to_time(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveTime>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Utf8 | DataType::Utf8View => {
+            let Some(text) = text_at(array, row) else {
+                return Ok(None);
+            };
+            if let Ok(integer) = text.trim().parse::<i64>() {
+                let unit = EpochUnit::from_magnitude(integer);
+                let (seconds, nanos) = unit.split(integer);
+                // The integer's instant is reduced modulo one day: its time of
+                // day, not its date, is what a TIME keeps.
+                let seconds_of_day = seconds.rem_euclid(86_400);
+                return Ok(NaiveTime::from_num_seconds_from_midnight_opt(
+                    seconds_of_day as u32,
+                    nanos as u32,
+                ));
+            }
+            if let Ok(time) = NaiveTime::parse_from_str(&text, "%H:%M:%S%.f") {
+                return Ok(Some(time));
+            }
+            Ok(parse_timestamp(&text).map(|(value, _)| value.time()))
+        }
+        DataType::Int64 | DataType::Int32 | DataType::Float64 | DataType::Float32 => {
+            let Some(number) = number_at(array, row)? else {
+                return Ok(None);
+            };
+            let unit = EpochUnit::from_magnitude(number as i64);
+            let (seconds, nanos) = unit.split(number as i64);
+            Ok(NaiveTime::from_num_seconds_from_midnight_opt(
+                seconds.rem_euclid(86_400) as u32,
+                nanos as u32,
+            ))
+        }
+        _ => match kind_of(array.data_type()) {
+            Some(_) => Ok(temporal_at(array, row, session_tz)?.map(|value| value.wallclock.time())),
+            None => Err(DataFusionError::Execution(format!(
+                "cannot convert {} to TIME",
+                array.data_type()
+            ))),
+        },
+    }
+}
+
+fn to_timestamp(
+    function: DtFunction,
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+) -> Result<ArrayRef> {
+    let strict = !matches!(
+        function,
+        DtFunction::TryToTimestampNtz
+            | DtFunction::TryToTimestampLtz
+            | DtFunction::TryToTimestampTz
+    );
+    let kind = match function {
+        DtFunction::ToTimestampNtz | DtFunction::TryToTimestampNtz => Kind::Ntz,
+        DtFunction::ToTimestampLtz | DtFunction::TryToTimestampLtz => Kind::Ltz,
+        _ => Kind::Tz,
+    };
+    // `_TZ` accepts an explicit time zone as the second argument.
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let zone = args
+            .get(1)
+            .and_then(|array| {
+                if kind_of(array.data_type()).is_some() {
+                    None
+                } else {
+                    text_at(array, row)
+                }
+            })
+            .and_then(|name| name.parse::<Tz>().ok());
+        let converted = match convert_to_timestamp(&args[0], row, session_tz, zone) {
+            Ok(value) => value,
+            Err(error) if strict => return Err(error),
+            Err(_) => {
+                out.push(None);
+                continue;
+            }
+        };
+        // NTZ keeps the wallclock (or the UTC one when the input was an
+        // instant); LTZ/TZ store the instant, and `timestamp_array` re-anchors
+        // the session wallclock it is handed.
+        out.push(converted.map(|converted| {
+            match (kind, converted) {
+                // NTZ has no zone: it keeps the wallclock as written, dropping any
+                // offset (functions/to_timestamp: "the time zone information is
+                // lost").
+                (Kind::Ntz, Converted::Instant(instant)) => instant.naive_utc(),
+                (Kind::Ntz, Converted::Wall { wallclock, .. }) => wallclock,
+                (_, Converted::Instant(instant)) => {
+                    instant.with_timezone(&session_tz).naive_local()
+                }
+                // An offset already fixes the instant; without one the wallclock
+                // belongs to the requested zone (or the session zone).
+                (_, Converted::Wall { wallclock, offset }) => match offset {
+                    Some(minutes) => (wallclock.and_utc() - Duration::minutes(i64::from(minutes)))
+                        .with_timezone(&session_tz)
+                        .naive_local(),
+                    None => localize(wallclock, zone.unwrap_or(session_tz))
+                        .with_timezone(&session_tz)
+                        .naive_local(),
+                },
+            }
+        }));
+    }
+    Ok(timestamp_array(kind, out, session_tz))
+}
+
+/// What a conversion produced.
+enum Converted {
+    /// A wallclock, plus the offset written next to it if there was one.
+    Wall {
+        wallclock: NaiveDateTime,
+        offset: Option<i32>,
+    },
+    /// An instant, from a numeric epoch argument.
+    Instant(DateTime<Utc>),
+}
+
+fn convert_to_timestamp(
+    array: &ArrayRef,
+    row: usize,
+    session_tz: Tz,
+    _zone: Option<Tz>,
+) -> Result<Option<Converted>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    match array.data_type() {
+        DataType::Utf8 | DataType::Utf8View => {
+            let Some(text) = text_at(array, row) else {
+                return Ok(None);
+            };
+            if let Ok(integer) = text.trim().parse::<i64>() {
+                let unit = EpochUnit::from_magnitude(integer);
+                let (seconds, nanos) = unit.split(integer);
+                return Ok(DateTime::from_timestamp(seconds, nanos as u32).map(Converted::Instant));
+            }
+            let (wallclock, offset) =
+                parse_timestamp(&text).ok_or_else(|| conversion_error(&text, "TIMESTAMP"))?;
+            Ok(Some(Converted::Wall { wallclock, offset }))
+        }
+        DataType::Int64 | DataType::Int32 | DataType::Float64 | DataType::Float32 => {
+            let Some(number) = number_at(array, row)? else {
+                return Ok(None);
+            };
+            let unit = EpochUnit::from_magnitude(number as i64);
+            let (seconds, nanos) = unit.split(number as i64);
+            Ok(DateTime::from_timestamp(seconds, nanos as u32).map(Converted::Instant))
+        }
+        _ => match kind_of(array.data_type()) {
+            // A DATE is midnight wallclock in the target mapping's zone.
+            Some(Kind::Date) => {
+                Ok(
+                    temporal_at(array, row, session_tz)?.map(|value| Converted::Wall {
+                        wallclock: value.wallclock.date().and_hms_opt(0, 0, 0).unwrap(),
+                        offset: None,
+                    }),
+                )
+            }
+            Some(_) => Ok(
+                temporal_at(array, row, session_tz)?.map(|value| Converted::Wall {
+                    wallclock: value.wallclock,
+                    offset: None,
+                }),
+            ),
+            None => Err(DataFusionError::Execution(format!(
+                "cannot convert {} to TIMESTAMP",
+                array.data_type()
+            ))),
+        },
+    }
+}
+
+fn conversion_error(text: &str, target: &str) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "cannot parse '{text}' as {target} (TIMESTAMP/DATE input formats are AUTO only)"
+    ))
+}
+
+fn parse_date(text: &str) -> Option<NaiveDate> {
+    let text = text.trim();
+    for format in ["%Y-%m-%d", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(value) = NaiveDate::parse_from_str(text, format) {
+            return Some(value);
+        }
+    }
+    NaiveDate::parse_from_str(text, "%Y%m%d")
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(text, "%d-%b-%Y").ok())
+}
+
+/// AUTO timestamp parsing: ISO-ish forms, optional `T` separator, optional
+/// offset suffix.
+///
+/// The offset is returned rather than applied: a `TIMESTAMP_NTZ` result keeps
+/// the wallclock as written and drops the offset, while `TIMESTAMP_LTZ`/`_TZ`
+/// results keep the instant.
+fn parse_timestamp(text: &str) -> Option<(NaiveDateTime, Option<i32>)> {
+    let normalized = text.trim().replace('T', " ");
+    if let Some((wallclock, offset)) = split_offset(&normalized) {
+        return Some((parse_naive_base(&wallclock)?, offset));
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
+        if let Ok(value) = NaiveDateTime::parse_from_str(&normalized, format) {
+            return Some((value, None));
+        }
+    }
+    parse_date(&normalized).map(|date| (date.and_hms_opt(0, 0, 0).unwrap(), None))
+}
+
+/// Split a trailing `Z`, `+HH:MM`, `+HHMM`, or `-HH:MM` off a timestamp.
+fn split_offset(text: &str) -> Option<(String, Option<i32>)> {
+    let trimmed = text.trim_end();
+    if let Some(base) = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+    {
+        return Some((base.trim_end().to_string(), Some(0)));
+    }
+    if trimmed.len() < 6 {
+        return None;
+    }
+    let (base, offset) = trimmed.split_at(trimmed.len() - 6);
+    let offset = offset.trim();
+    let sign = offset.chars().next()?;
+    if !matches!(sign, '+' | '-') {
+        return None;
+    }
+    // The body must look like `HHMM` or `HH:MM`; `2024-01-01` ends in something
+    // that would otherwise read as an offset.
+    let body = &offset[1..];
+    let digits: String = match body.len() {
+        4 => body.chars().filter(|c| c.is_ascii_digit()).collect(),
+        5 if body.as_bytes()[2] == b':' => body.chars().filter(|c| c.is_ascii_digit()).collect(),
+        _ => return None,
+    };
+    if digits.len() != 4 {
+        return None;
+    }
+    let hours: i32 = digits[..2].parse().ok()?;
+    let minutes: i32 = digits[2..].parse().ok()?;
+    if minutes > 59 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some((
+        base.trim_end().to_string(),
+        Some(if sign == '-' { -total } else { total }),
+    ))
+}
+
+fn parse_naive_base(text: &str) -> Option<NaiveDateTime> {
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
+        if let Ok(value) = NaiveDateTime::parse_from_str(text, format) {
+            return Some(value);
+        }
+    }
+    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+}
+
+fn convert_timezone_ntz(args: &[ArrayRef], rows: usize, _session_tz: Tz) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let source = args
+            .first()
+            .and_then(|array| text_at(array, row))
+            .and_then(|name| name.parse::<Tz>().ok());
+        let target = args
+            .get(1)
+            .and_then(|array| text_at(array, row))
+            .and_then(|name| name.parse::<Tz>().ok());
+        let value = temporal_at(&args[2], row, Tz::UTC)?;
+        match (source, target, value) {
+            (Some(source), Some(target), Some(value)) => {
+                out.push(Some(shift_into_session(value.wallclock, source, target)));
+            }
+            _ => out.push(None),
+        }
+    }
+    Ok(timestamp_array(Kind::Ntz, out, Tz::UTC))
+}
+
+/// The UTC instant a 2-argument `CONVERT_TIMEZONE` returns.
+///
+/// The source zone comes from the value: TZ keeps its own instant, LTZ is a UTC
+/// instant already, and NTZ/DATE are read as wallclock in the session zone.
+fn tz_convert_instant(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+            out.push(None);
+            continue;
+        };
+        out.push(Some(utc_instant(value, session_tz).naive_utc()));
+    }
+    Ok(timestamp_array_utc(Kind::Tz, out))
+}
+
+/// The offset a TZ value displays, in minutes east of UTC.
+///
+/// An offset written in the value wins (Snowflake stores the offset, not the
+/// zone); otherwise the requested zone's offset applies, and with no zone
+/// argument the session zone does.
+fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let zone = args
+            .get(1)
+            .and_then(|array| text_at(array, row))
+            .filter(|name| !name.trim().is_empty())
+            .and_then(|name| name.parse::<Tz>().ok());
+        let display_zone = zone.unwrap_or(session_tz);
+        if args[0].is_null(row) {
+            out.push(None);
+            continue;
+        }
+        if let Some(text) = text_at(&args[0], row) {
+            let Some((wallclock, offset)) = parse_timestamp(&text) else {
+                out.push(None);
+                continue;
+            };
+            out.push(Some(match offset {
+                Some(minutes) => i64::from(minutes),
+                None => instant_offset(localize(wallclock, session_tz), display_zone),
+            }));
+            continue;
+        }
+        match temporal_at(&args[0], row, session_tz)? {
+            Some(value) => out.push(Some(instant_offset(
+                utc_instant(value, session_tz),
+                display_zone,
+            ))),
+            None => out.push(None),
+        }
+    }
+    Ok(int_array(out))
+}
+
+fn now_ntz(rows: usize) -> ArrayRef {
+    let now = Utc::now().naive_utc();
+    timestamp_array(Kind::Ntz, vec![Some(now); rows], Tz::UTC)
+}
+
+fn now_ltz(rows: usize) -> ArrayRef {
+    let now = Utc::now().naive_utc();
+    timestamp_array(Kind::Ltz, vec![Some(now); rows], Tz::UTC)
+}
+
+pub fn udfs() -> Vec<ScalarUDF> {
+    const FUNCTIONS: [DtFunction; 33] = [
+        DtFunction::DateFromParts,
+        DtFunction::TimeFromParts,
+        DtFunction::TimestampFromPartsNtz,
+        DtFunction::TimestampFromPartsLtz,
+        DtFunction::TimestampFromPartsTz,
+        DtFunction::Extract,
+        DtFunction::DateAdd,
+        DtFunction::DateAddSubDay,
+        DtFunction::DateDiff,
+        DtFunction::DateTrunc,
+        DtFunction::AddMonths,
+        DtFunction::MonthsBetween,
+        DtFunction::LastDay,
+        DtFunction::NextDay,
+        DtFunction::PreviousDay,
+        DtFunction::DayName,
+        DtFunction::MonthName,
+        DtFunction::TimeSlice,
+        DtFunction::ToDate,
+        DtFunction::TryToDate,
+        DtFunction::ToTime,
+        DtFunction::TryToTime,
+        DtFunction::ToTimestampNtz,
+        DtFunction::TryToTimestampNtz,
+        DtFunction::ToTimestampLtz,
+        DtFunction::TryToTimestampLtz,
+        DtFunction::ToTimestampTz,
+        DtFunction::TryToTimestampTz,
+        DtFunction::ConvertTimezoneNtz,
+        DtFunction::TzConvertInstant,
+        DtFunction::TzOffset,
+        DtFunction::NowNtz,
+        DtFunction::NowLtz,
+    ];
+    FUNCTIONS
+        .into_iter()
+        .map(|function| ScalarUDF::from(DtUdf { function }))
+        .collect()
+}
+
+/// The Snowflake type a `sf_dt_*` result must be declared as.
+///
+/// Arrow cannot distinguish `TIMESTAMP_LTZ` from `TIMESTAMP_TZ` (both are
+/// `Timestamp(_, Some(tz))`), so the wire type comes from the function name.
+/// The argument position whose type a `sf_dt_*` result inherits, for the
+/// functions that return their input type.
+///
+/// Those results cannot be typed from the function name (a `TIMESTAMP_LTZ`
+/// input must stay LTZ), so `declared_expression` recurses into this argument
+/// instead.
+pub fn inherited_argument(name: &str) -> Option<usize> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "sf_dt_dateadd" | "sf_dt_dateadd_subday" => 2,
+        "sf_dt_date_trunc" => 1,
+        "sf_dt_add_months" | "sf_dt_time_slice" => 0,
+        _ => return None,
+    })
+}
+
+pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
+    use crate::model::types::SnowflakeType;
+    let name = name.to_ascii_lowercase();
+    Some(match name.as_str() {
+        "sf_dt_timestamp_ltz_from_parts"
+        | "sf_dt_to_timestamp_ltz"
+        | "sf_dt_try_to_timestamp_ltz"
+        | "sf_dt_now_ltz" => SnowflakeType::TimestampLtz { precision: 9 },
+        "sf_dt_timestamp_tz_from_parts"
+        | "sf_dt_to_timestamp_tz"
+        | "sf_dt_try_to_timestamp_tz"
+        | "sf_dt_tz_convert" => SnowflakeType::TimestampTz { precision: 9 },
+        "sf_dt_timestamp_ntz_from_parts"
+        | "sf_dt_to_timestamp_ntz"
+        | "sf_dt_try_to_timestamp_ntz"
+        | "sf_dt_convert_timezone_ntz"
+        | "sf_dt_now_ntz" => SnowflakeType::TimestampNtz { precision: 9 },
+        "sf_dt_to_date"
+        | "sf_dt_try_to_date"
+        | "sf_dt_date_from_parts"
+        | "sf_dt_last_day"
+        | "sf_dt_next_day"
+        | "sf_dt_previous_day" => SnowflakeType::Date,
+        "sf_dt_to_time" | "sf_dt_try_to_time" | "sf_dt_time_from_parts" => {
+            SnowflakeType::Time { precision: 9 }
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_from_parts_documented_cases() {
+        assert_eq!(
+            parts_to_date(1977, 8, 7).map(|date| date.to_string()),
+            Some("1977-08-07".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2010, 1, 100).map(|date| date.to_string()),
+            Some("2010-04-10".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2010, 25, 1).map(|date| date.to_string()),
+            Some("2012-01-01".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2004, 0, 1).map(|date| date.to_string()),
+            Some("2003-12-01".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2004, -1, 1).map(|date| date.to_string()),
+            Some("2003-11-01".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2004, 2, 0).map(|date| date.to_string()),
+            Some("2004-01-31".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2004, 2, -1).map(|date| date.to_string()),
+            Some("2004-01-30".to_string())
+        );
+        assert_eq!(
+            parts_to_date(2004, -1, -1).map(|date| date.to_string()),
+            Some("2003-10-30".to_string())
+        );
+    }
+
+    #[test]
+    fn time_from_parts_carries_within_the_day() {
+        assert_eq!(
+            parts_to_time(0, 100, 0, 0).map(|time| time.to_string()),
+            Some("01:40:00".to_string())
+        );
+        assert_eq!(
+            parts_to_time(12, 0, 12_345, 0).map(|time| time.to_string()),
+            Some("15:25:45".to_string())
+        );
+        assert_eq!(
+            parts_to_time(12, 34, 56, 987_654_321).map(|time| time.to_string()),
+            Some("12:34:56.987654321".to_string())
+        );
+    }
+
+    #[test]
+    fn timestamp_from_parts_handles_negative_seconds() {
+        let value = timestamp_from_components(&[2013, 4, 5, 12, 0, -3_600], 0).unwrap();
+        assert_eq!(value.to_string(), "2013-04-05 11:00:00");
+    }
+
+    #[test]
+    fn day_of_week_prefixes_parse() {
+        assert_eq!(parse_day_of_week("Friday"), Some(chrono::Weekday::Fri));
+        assert_eq!(parse_day_of_week("  sa"), Some(chrono::Weekday::Sat));
+        assert_eq!(parse_day_of_week("SU"), Some(chrono::Weekday::Sun));
+        assert_eq!(parse_day_of_week("moon"), Some(chrono::Weekday::Mon));
+        assert_eq!(parse_day_of_week("x"), None);
+    }
+
+    #[test]
+    fn auto_timestamp_parsing_separates_wallclock_from_offset() {
+        // The offset is reported, not applied: a TIMESTAMP_NTZ result keeps the
+        // wallclock and drops it, which is what the DATE_PART epoch example
+        // documents.
+        let (wallclock, offset) = parse_timestamp("2024-04-08T23:39:20.123-07:00").unwrap();
+        assert_eq!(wallclock.to_string(), "2024-04-08 23:39:20.123");
+        assert_eq!(offset, Some(-420));
+        let (wallclock, offset) = parse_timestamp("2024-04-08 23:39:20.123 +02:00").unwrap();
+        assert_eq!(wallclock.to_string(), "2024-04-08 23:39:20.123");
+        assert_eq!(offset, Some(120));
+        let (wallclock, offset) = parse_timestamp("2024-04-08 23:39:20.123Z").unwrap();
+        assert_eq!(wallclock.to_string(), "2024-04-08 23:39:20.123");
+        assert_eq!(offset, Some(0));
+        // No offset written.
+        let (wallclock, offset) = parse_timestamp("2024-04-08 23:39:20.123").unwrap();
+        assert_eq!(wallclock.to_string(), "2024-04-08 23:39:20.123");
+        assert_eq!(offset, None);
+        let (wallclock, offset) = parse_timestamp("2024-04-08").unwrap();
+        assert_eq!(wallclock.to_string(), "2024-04-08 00:00:00");
+        assert_eq!(offset, None);
+        assert!(parse_timestamp("not a timestamp").is_none());
+    }
+
+    #[test]
+    fn declared_types_distinguish_ltz_from_tz() {
+        use crate::model::types::SnowflakeType;
+        assert_eq!(
+            function_type("sf_dt_now_ltz"),
+            Some(SnowflakeType::TimestampLtz { precision: 9 })
+        );
+        assert_eq!(
+            function_type("sf_dt_to_timestamp_tz"),
+            Some(SnowflakeType::TimestampTz { precision: 9 })
+        );
+        assert_eq!(function_type("sf_dt_dateadd"), None);
+    }
+}

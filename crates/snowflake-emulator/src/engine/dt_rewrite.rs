@@ -1,0 +1,785 @@
+//! AST rewrite for Snowflake date/time functions.
+//!
+//! The functions live in [`super::dt_udf`]; this layer covers the calls whose
+//! *shape* is not a plain function call, and the ones whose name changes what
+//! the result type is:
+//!
+//! - `EXTRACT(part FROM x)` and `DATE_PART(part FROM x)` arrive as
+//!   `Expr::Extract`, never as `Expr::Function`.
+//! - `CAST(x AS TIMESTAMP_NTZ)` / `AS TIMESTAMP_LTZ` are rejected by the
+//!   DataFusion planner, so they become `sf_dt_to_timestamp_*` calls.
+//! - `TO_TIMESTAMP` and `TIMESTAMP_FROM_PARTS` map to a concrete
+//!   `_NTZ`/`_LTZ`/`_TZ` variant from `TIMESTAMP_TYPE_MAPPING`, because the
+//!   result type is otherwise not recoverable from the arrow type.
+//! - `TRUNC`/`TRUNCATE` is overloaded: the date form is `DATE_TRUNC` with the
+//!   arguments reversed, the numeric form stays DataFusion's.
+//!
+//! `TIMESTAMP_TZ` is deliberately *not* rewritten here: [`super::tz_rewrite`]
+//! already decomposes TZ expressions into an instant plus a hidden offset
+//! column, and routing those calls through a plain UDF would drop the offset.
+//! The single exception is 2-argument `CONVERT_TIMEZONE`, which *produces* a
+//! TZ value and is handed to `tz_rewrite` as an instant/offset pair.
+
+use std::ops::ControlFlow;
+
+use chrono_tz::Tz;
+use datafusion::sql::sqlparser::ast::{
+    CastKind, DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, Query, SelectItem, SetExpr, Statement, Value, VisitMut,
+    VisitorMut,
+};
+
+use super::dt_semantics::{Part, PartUse, part_allowed};
+use super::dt_udf::DtFunction;
+use super::query_names::{apply_projection_names, projection_names};
+use crate::error::EmulatorError;
+use crate::model::types::HIDDEN_OFFSET_PREFIX;
+use crate::model::types::TimestampTypeMapping;
+
+#[derive(Debug, Clone)]
+pub struct DtContext {
+    pub session_timezone: Tz,
+    pub timestamp_type_mapping: TimestampTypeMapping,
+    pub week_start: u8,
+    pub week_of_year_policy: u8,
+}
+
+impl DtContext {
+    /// The three trailing arguments every `sf_dt_*` call carries.
+    fn session_args(&self) -> Vec<Expr> {
+        vec![
+            string_literal(self.session_timezone.name()),
+            Expr::Value(Value::Number(self.week_start.to_string(), false).into()),
+            Expr::Value(Value::Number(self.week_of_year_policy.to_string(), false).into()),
+        ]
+    }
+}
+
+pub fn rewrite_statement(
+    statement: &mut Statement,
+    context: &DtContext,
+) -> Result<(), EmulatorError> {
+    let mut visitor = DtVisitor {
+        context,
+        projections: Vec::new(),
+        error: None,
+    };
+    let _ = statement.visit(&mut visitor);
+    match visitor.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+struct DtVisitor<'a> {
+    context: &'a DtContext,
+    /// Original text of each unnamed projection, so a rewritten expression can
+    /// keep the column name Snowflake would have shown.
+    projections: Vec<Vec<Option<String>>>,
+    error: Option<EmulatorError>,
+}
+
+impl VisitorMut for DtVisitor<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.projections.push(projection_names(&query.body));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let Some(originals) = self.projections.pop() else {
+            return ControlFlow::Continue(());
+        };
+        let mut cursor = 0usize;
+        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        append_tz_offsets(query.body.as_mut(), self.context);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        match rewrite_expr(expr, self.context) {
+            Ok(Some(rewritten)) => *expr = rewritten,
+            Ok(None) => {}
+            Err(error) => self.error = Some(error),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn rewrite_expr(expr: &Expr, context: &DtContext) -> Result<Option<Expr>, EmulatorError> {
+    match expr {
+        Expr::Extract {
+            field, expr: inner, ..
+        } => extract_call(&field.to_string(), inner, context),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type,
+            ..
+        } => Ok(cast_call(inner, data_type, context)),
+        Expr::Function(function) => rewrite_function(function, context),
+        _ => Ok(None),
+    }
+}
+
+/// `EXTRACT(part FROM x)` / `DATE_PART(part FROM x)`.
+fn extract_call(
+    part: &str,
+    inner: &Expr,
+    context: &DtContext,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(part) = Part::parse(part) else {
+        return Err(EmulatorError::Unsupported(format!(
+            "unknown date part '{part}'"
+        )));
+    };
+    let mut args = vec![string_literal(&part_name(part)), inner.clone()];
+    args.extend(context.session_args());
+    Ok(Some(function_expr(DtFunction::Extract, args)))
+}
+
+/// `CAST(x AS TIMESTAMP_NTZ)` and friends.
+///
+/// Only NTZ and LTZ are rewritten: `CAST(x AS TIMESTAMP_TZ)` already works, and
+/// rewriting it would hide the offset that `tz_rewrite` extracts from the
+/// literal.
+fn cast_call(inner: &Expr, data_type: &SqlDataType, context: &DtContext) -> Option<Expr> {
+    let function = match data_type {
+        SqlDataType::TimestampNtz(_) => DtFunction::ToTimestampNtz,
+        SqlDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("TIMESTAMP_LTZ") => {
+            DtFunction::ToTimestampLtz
+        }
+        _ => return None,
+    };
+    let mut args = vec![inner.clone()];
+    args.extend(context.session_args());
+    Some(function_expr(function, args))
+}
+
+fn rewrite_function(
+    function: &Function,
+    context: &DtContext,
+) -> Result<Option<Expr>, EmulatorError> {
+    let name = function.name.to_string().to_ascii_uppercase();
+    // `sf_tz_*` calls are produced by the timezone layer and already carry
+    // their offsets; never re-enter them.
+    if name.starts_with("SF_") {
+        return Ok(None);
+    }
+    let Some(args) = plain_args(function) else {
+        return Ok(None);
+    };
+    // A conversion format is a separate axis from the function itself; validate
+    // it before dispatching so the error names the offending format.
+    if matches!(
+        name.as_str(),
+        "TO_DATE"
+            | "DATE"
+            | "TRY_TO_DATE"
+            | "TO_TIME"
+            | "TRY_TO_TIME"
+            | "TO_TIMESTAMP"
+            | "TRY_TO_TIMESTAMP"
+            | "TO_TIMESTAMP_NTZ"
+            | "TRY_TO_TIMESTAMP_NTZ"
+            | "TO_TIMESTAMP_LTZ"
+            | "TRY_TO_TIMESTAMP_LTZ"
+    ) {
+        check_format(args.get(1))?;
+    }
+    // A part that Snowflake knows but this function does not take is an error,
+    // not a silently unrewritten call: `DATEADD(dayofweek, …)` would otherwise
+    // surface as "Invalid function 'dateadd'".
+    validate_part(&name, &args)?;
+    let converted: Option<Expr> = (|| {
+        Some(match name.as_str() {
+            "DATEADD" | "TIMEADD" | "TIMESTAMPADD" => date_add(&args, context)?,
+            "DATEDIFF" | "TIMEDIFF" | "TIMESTAMPDIFF" => date_diff(&args, context)?,
+            "DATE_PART" => extract_two_arg(&args, context)?,
+            "DATE_TRUNC" => date_trunc(&args, context)?,
+            "ADD_MONTHS" => add_months(&args, context)?,
+            "MONTHS_BETWEEN" => months_between(&args, context)?,
+            "LAST_DAY" => last_day(&args, context)?,
+            "NEXT_DAY" => adjacent_day(DtFunction::NextDay, &args, context)?,
+            "PREVIOUS_DAY" => adjacent_day(DtFunction::PreviousDay, &args, context)?,
+            "DAYNAME" => simple(DtFunction::DayName, &args, context)?,
+            "MONTHNAME" => simple(DtFunction::MonthName, &args, context)?,
+            "TIME_SLICE" => time_slice(&args, context)?,
+            "YEAR" => named_part(&args, Part::Year, context)?,
+            "YEAROFWEEK" => named_part(&args, Part::YearOfWeek, context)?,
+            "YEAROFWEEKISO" => named_part(&args, Part::YearOfWeekIso, context)?,
+            "MONTH" => named_part(&args, Part::Month, context)?,
+            "DAY" | "DAYOFMONTH" => named_part(&args, Part::Day, context)?,
+            "DAYOFWEEK" => named_part(&args, Part::DayOfWeek, context)?,
+            "DAYOFWEEKISO" => named_part(&args, Part::DayOfWeekIso, context)?,
+            "DAYOFYEAR" => named_part(&args, Part::DayOfYear, context)?,
+            "WEEK" | "WEEKOFYEAR" => named_part(&args, Part::Week, context)?,
+            "WEEKISO" => named_part(&args, Part::WeekIso, context)?,
+            "QUARTER" => named_part(&args, Part::Quarter, context)?,
+            "HOUR" => named_part(&args, Part::Hour, context)?,
+            "MINUTE" => named_part(&args, Part::Minute, context)?,
+            "SECOND" => named_part(&args, Part::Second, context)?,
+            "TO_DATE" | "DATE" => to_date(DtFunction::ToDate, &args, context)?,
+            "TRY_TO_DATE" => to_date(DtFunction::TryToDate, &args, context)?,
+            "TO_TIME" | "TIME" => to_time(DtFunction::ToTime, &args, context)?,
+            "TRY_TO_TIME" => to_time(DtFunction::TryToTime, &args, context)?,
+            "TO_TIMESTAMP" | "TRY_TO_TIMESTAMP" => {
+                let try_ = name.starts_with("TRY_");
+                let function = match (context.timestamp_type_mapping, try_) {
+                    (TimestampTypeMapping::Ntz, false) => DtFunction::ToTimestampNtz,
+                    (TimestampTypeMapping::Ltz, false) => DtFunction::ToTimestampLtz,
+                    (TimestampTypeMapping::Tz, false) => DtFunction::ToTimestampTz,
+                    (TimestampTypeMapping::Ntz, true) => DtFunction::TryToTimestampNtz,
+                    (TimestampTypeMapping::Ltz, true) => DtFunction::TryToTimestampLtz,
+                    (TimestampTypeMapping::Tz, true) => DtFunction::TryToTimestampTz,
+                };
+                to_timestamp(function, &args, context)?
+            }
+            "TO_TIMESTAMP_NTZ" => to_timestamp(DtFunction::ToTimestampNtz, &args, context)?,
+            "TRY_TO_TIMESTAMP_NTZ" => to_timestamp(DtFunction::TryToTimestampNtz, &args, context)?,
+            "TO_TIMESTAMP_LTZ" => to_timestamp(DtFunction::ToTimestampLtz, &args, context)?,
+            "TRY_TO_TIMESTAMP_LTZ" => to_timestamp(DtFunction::TryToTimestampLtz, &args, context)?,
+            "TO_TIMESTAMP_TZ" => to_timestamp(DtFunction::ToTimestampTz, &args, context)?,
+            "TRY_TO_TIMESTAMP_TZ" => to_timestamp(DtFunction::TryToTimestampTz, &args, context)?,
+            "TIMESTAMP_FROM_PARTS" => timestamp_from_parts(None, &args, context)?,
+            "TIMESTAMP_NTZ_FROM_PARTS" => {
+                timestamp_from_parts(Some(DtFunction::TimestampFromPartsNtz), &args, context)?
+            }
+            "TIMESTAMP_LTZ_FROM_PARTS" => {
+                timestamp_from_parts(Some(DtFunction::TimestampFromPartsLtz), &args, context)?
+            }
+            "TIMESTAMP_TZ_FROM_PARTS" => {
+                timestamp_from_parts(Some(DtFunction::TimestampFromPartsTz), &args, context)?
+            }
+            "DATE_FROM_PARTS" | "DATEFROMPARTS" => {
+                simple(DtFunction::DateFromParts, &args, context)?
+            }
+            "TIME_FROM_PARTS" | "TIMEFROMPARTS" => {
+                simple(DtFunction::TimeFromParts, &args, context)?
+            }
+            "CONVERT_TIMEZONE" => convert_timezone(&args, context)?,
+            "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "GETDATE" | "SYSTIMESTAMP" => {
+                now(DtFunction::NowLtz, &args, context)?
+            }
+            "SYSDATE" => now(DtFunction::NowNtz, &args, context)?,
+            "TRUNC" | "TRUNCATE" => trunc(&args, context)?,
+            _ => return None,
+        })
+    })();
+    Ok(converted)
+}
+
+/// Reject a recognised part used with a function that does not accept it.
+fn validate_part(name: &str, args: &[Expr]) -> Result<(), EmulatorError> {
+    let use_ = match name {
+        "DATEADD" | "TIMEADD" | "TIMESTAMPADD" => PartUse::DateAdd,
+        "DATEDIFF" | "TIMEDIFF" | "TIMESTAMPDIFF" => PartUse::DateDiff,
+        "DATE_PART" => PartUse::DatePart,
+        "DATE_TRUNC" => PartUse::DateTrunc,
+        "LAST_DAY" => PartUse::LastDay,
+        // `TRUNC(value, part)` keeps the part second.
+        "TRUNC" | "TRUNCATE" => PartUse::DateTrunc,
+        _ => return Ok(()),
+    };
+    let argument = if name == "TRUNC" || name == "TRUNCATE" {
+        args.get(1)
+    } else {
+        args.first()
+    };
+    let Some(part) = argument.and_then(part_argument) else {
+        return Ok(());
+    };
+    if part_allowed(use_, part) {
+        return Ok(());
+    }
+    Err(EmulatorError::Unsupported(format!(
+        "{} does not support the '{}' date part",
+        use_.name(),
+        part_name(part)
+    )))
+}
+
+fn part_name(part: Part) -> String {
+    let name = match part {
+        Part::Year => "year",
+        Part::Month => "month",
+        Part::Day => "day",
+        Part::DayOfWeek => "dayofweek",
+        Part::DayOfWeekIso => "dayofweek_iso",
+        Part::DayOfYear => "dayofyear",
+        Part::Week => "week",
+        Part::WeekIso => "week_iso",
+        Part::Quarter => "quarter",
+        Part::YearOfWeek => "yearofweek",
+        Part::YearOfWeekIso => "yearofweekiso",
+        Part::Hour => "hour",
+        Part::Minute => "minute",
+        Part::Second => "second",
+        Part::Millisecond => "millisecond",
+        Part::Microsecond => "microsecond",
+        Part::Nanosecond => "nanosecond",
+        Part::EpochSecond => "epoch_second",
+        Part::EpochMillisecond => "epoch_millisecond",
+        Part::EpochMicrosecond => "epoch_microsecond",
+        Part::EpochNanosecond => "epoch_nanosecond",
+        Part::TimezoneHour => "timezone_hour",
+        Part::TimezoneMinute => "timezone_minute",
+    };
+    name.to_string()
+}
+
+/// Read a part argument, which Snowflake accepts quoted (`'day'`) or bare
+/// (`day`).
+fn part_argument(expr: &Expr) -> Option<Part> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Part::parse(text),
+            Value::DoubleQuotedString(text) => Part::parse(text),
+            _ => None,
+        },
+        Expr::Identifier(ident) => Part::parse(&ident.value),
+        Expr::CompoundIdentifier(parts) => parts.last().and_then(|ident| Part::parse(&ident.value)),
+        _ => None,
+    }
+}
+
+fn checked_part(expr: &Expr, use_: PartUse) -> Option<Part> {
+    let part = part_argument(expr)?;
+    if !part_allowed(use_, part) {
+        return None;
+    }
+    Some(part)
+}
+fn date_add(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let part = checked_part(args.first()?, PartUse::DateAdd)?;
+    // A sub-day part promotes a DATE result to TIMESTAMP_NTZ, which the plain
+    // `DATEADD` return type cannot express from argument types alone.
+    let function = if part.is_time_part() {
+        DtFunction::DateAddSubDay
+    } else {
+        DtFunction::DateAdd
+    };
+    let mut call = vec![
+        string_literal(&part_name(part)),
+        args.get(1)?.clone(),
+        args.get(2)?.clone(),
+    ];
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn date_diff(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let part = checked_part(args.first()?, PartUse::DateDiff)?;
+    let mut call = vec![
+        string_literal(&part_name(part)),
+        args.get(1)?.clone(),
+        args.get(2)?.clone(),
+    ];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::DateDiff, call))
+}
+
+/// `DATE_PART(part, x)` — the `FROM` form is `Expr::Extract`, handled above.
+fn extract_two_arg(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let part = checked_part(args.first()?, PartUse::DatePart)?;
+    let mut call = vec![string_literal(&part_name(part)), args.get(1)?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::Extract, call))
+}
+
+fn named_part(args: &[Expr], part: Part, context: &DtContext) -> Option<Expr> {
+    let mut call = vec![string_literal(&part_name(part)), args.first()?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::Extract, call))
+}
+
+fn date_trunc(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let part = checked_part(args.first()?, PartUse::DateTrunc)?;
+    let mut call = vec![string_literal(&part_name(part)), args.get(1)?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::DateTrunc, call))
+}
+
+/// `TRUNC(value, part)` — the date/time overload, argument-reversed relative to
+/// `DATE_TRUNC`. A numeric second argument leaves the call to DataFusion.
+fn trunc(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let part = checked_part(args.get(1)?, PartUse::DateTrunc)?;
+    let mut call = vec![string_literal(&part_name(part)), args.first()?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::DateTrunc, call))
+}
+
+fn add_months(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone(), args.get(1)?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::AddMonths, call))
+}
+
+fn months_between(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone(), args.get(1)?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::MonthsBetween, call))
+}
+
+fn last_day(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone()];
+    match args.get(1) {
+        Some(expr) => {
+            let part = checked_part(expr, PartUse::LastDay)?;
+            call.push(string_literal(&part_name(part)));
+        }
+        None => call.push(Expr::Value(Value::Null.into())),
+    }
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::LastDay, call))
+}
+
+fn adjacent_day(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone(), args.get(1)?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn simple(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = args.to_vec();
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn time_slice(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let length = args.get(1)?.clone();
+    let part = part_argument(args.get(2)?)?;
+    let start_or_end = match args.get(3) {
+        Some(expr) => expr.clone(),
+        None => string_literal("START"),
+    };
+    let mut call = vec![
+        args.first()?.clone(),
+        length,
+        string_literal(&part_name(part)),
+        start_or_end,
+    ];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::TimeSlice, call))
+}
+
+fn to_date(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn to_time(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone()];
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn to_timestamp(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    let mut call = vec![args.first()?.clone()];
+    // `TO_TIMESTAMP_TZ(x, 'America/Los_Angeles')` is a time zone, not a format.
+    if (function == DtFunction::ToTimestampTz || function == DtFunction::TryToTimestampTz)
+        && let Some(zone) = args.get(1)
+    {
+        call.push(zone.clone());
+    }
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn timestamp_from_parts(
+    explicit: Option<DtFunction>,
+    args: &[Expr],
+    context: &DtContext,
+) -> Option<Expr> {
+    let function = match explicit {
+        Some(function) => function,
+        None => match context.timestamp_type_mapping {
+            TimestampTypeMapping::Ntz => DtFunction::TimestampFromPartsNtz,
+            TimestampTypeMapping::Ltz => DtFunction::TimestampFromPartsLtz,
+            TimestampTypeMapping::Tz => DtFunction::TimestampFromPartsTz,
+        },
+    };
+    let mut call = args.to_vec();
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+fn now(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
+    // The documented optional argument is fractional-second precision, which
+    // the wire type already carries as TIME(9)/TIMESTAMP(9); it is accepted and
+    // ignored rather than rejected.
+    if args.len() > 1 {
+        return None;
+    }
+    let mut call = Vec::new();
+    call.extend(context.session_args());
+    Some(function_expr(function, call))
+}
+
+/// `CONVERT_TIMEZONE`.
+///
+/// The 3-argument form returns TIMESTAMP_NTZ and is a plain UDF. The 2-argument
+/// form returns TIMESTAMP_TZ, whose offset lives in a hidden column, so it is
+/// left for [`super::tz_rewrite`] — but only when it is not a bare UDF call;
+/// this rewrite returns `None` in that case and `tz_rewrite` recognises the
+/// original function.
+fn convert_timezone(args: &[Expr], context: &DtContext) -> Option<Expr> {
+    if args.len() >= 3 {
+        let mut call = vec![args[0].clone(), args[1].clone(), args[2].clone()];
+        call.extend(context.session_args());
+        return Some(function_expr(DtFunction::ConvertTimezoneNtz, call));
+    }
+    // Two arguments: the result is TIMESTAMP_TZ, so the instant goes through
+    // the UDF and the display offset is appended by `append_tz_offsets`.
+    let mut call = vec![args[1].clone(), args[0].clone()];
+    call.extend(context.session_args());
+    Some(function_expr(DtFunction::TzConvertInstant, call))
+}
+
+/// Format strings are a separate axis (`DATE_INPUT_FORMAT` and friends); only
+/// the default `AUTO` is understood, so anything else is refused rather than
+/// silently ignored.
+fn check_format(expr: Option<&Expr>) -> Result<(), EmulatorError> {
+    let Some(expr) = expr else {
+        return Ok(());
+    };
+    let Some(text) = string_value(expr) else {
+        return Err(EmulatorError::Unsupported(
+            "conversion format arguments must be string literals".to_string(),
+        ));
+    };
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(());
+    }
+    Err(EmulatorError::Unsupported(format!(
+        "conversion format '{text}' is not supported; only AUTO (the default) is"
+    )))
+}
+
+fn string_value(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `TIMESTAMP_TZ` results carry their offset in a hidden column (the same
+/// convention [`super::tz_rewrite`] uses). Two date/time functions can produce a
+/// TZ value, and both are turned into an instant expression here, so the offset
+/// has to be appended alongside the projection.
+fn append_tz_offsets(body: &mut SetExpr, context: &DtContext) {
+    let SetExpr::Select(select) = body else {
+        if let SetExpr::SetOperation { left, right, .. } = body {
+            append_tz_offsets(left, context);
+            append_tz_offsets(right, context);
+        }
+        return;
+    };
+    let grouped = matches!(
+        select.distinct,
+        Some(datafusion::sql::sqlparser::ast::Distinct::Distinct)
+            | Some(datafusion::sql::sqlparser::ast::Distinct::On(_))
+    ) || match &select.group_by {
+        GroupByExpr::Expressions(expressions, _) => !expressions.is_empty(),
+        GroupByExpr::All(_) => true,
+    };
+    let mut additions = Vec::new();
+    for (index, item) in select.projection.iter().enumerate() {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) => expr,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        let Some(offset) = tz_offset_expr(expr, context) else {
+            continue;
+        };
+        // Grouping and DISTINCT need one offset per group, exactly as the
+        // timezone layer does for TZ columns.
+        let offset = if grouped {
+            aggregate_expr("MIN", offset)
+        } else {
+            offset
+        };
+        additions.push(SelectItem::ExprWithAlias {
+            expr: offset,
+            alias: Ident::with_quote('"', format!("{HIDDEN_OFFSET_PREFIX}#{index}")),
+        });
+    }
+    select.projection.extend(additions);
+}
+
+/// Build the offset expression for a TZ-producing projection.
+fn tz_offset_expr(expr: &Expr, context: &DtContext) -> Option<Expr> {
+    let Expr::Function(function) = strip_alias(expr) else {
+        return None;
+    };
+    let name = function.name.to_string().to_ascii_lowercase();
+    let args = plain_args(function)?;
+    let value = args.first()?.clone();
+    match name.as_str() {
+        // `CONVERT_TIMEZONE(target_tz, value)` keeps the value's instant and
+        // takes the target zone's offset.
+        "sf_dt_tz_convert" => Some(offset_call(value, args.get(1).cloned(), context)),
+        // `TO_TIMESTAMP_TZ(value[, zone])` keeps an offset written in the
+        // value, and otherwise takes the zone's (or session's) offset.
+        "sf_dt_to_timestamp_tz" | "sf_dt_try_to_timestamp_tz" => {
+            Some(offset_call(value, args.get(1).cloned(), context))
+        }
+        _ => None,
+    }
+}
+
+fn offset_call(value: Expr, zone: Option<Expr>, context: &DtContext) -> Expr {
+    let mut args = vec![
+        value,
+        zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
+    ];
+    args.extend(context.session_args());
+    function_expr(DtFunction::TzOffset, args)
+}
+
+fn strip_alias(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => strip_alias(inner),
+        _ => expr,
+    }
+}
+
+fn aggregate_expr(name: &str, expr: Expr) -> Expr {
+    let mut function = match function_expr(DtFunction::Extract, vec![expr]) {
+        Expr::Function(function) => function,
+        other => return other,
+    };
+    function.name = datafusion::sql::sqlparser::ast::ObjectName::from(vec![Ident::new(name)]);
+    Expr::Function(function)
+}
+
+fn plain_args(function: &Function) -> Option<Vec<Expr>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn function_expr(function: DtFunction, args: Vec<Expr>) -> Expr {
+    use datafusion::sql::sqlparser::ast::{
+        Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+        ObjectName,
+    };
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(function.name())]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
+}
+
+fn string_literal(value: &str) -> Expr {
+    Expr::Value(Value::SingleQuotedString(value.to_string()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    fn context() -> DtContext {
+        DtContext {
+            session_timezone: "America/Los_Angeles".parse().unwrap(),
+            timestamp_type_mapping: TimestampTypeMapping::Ntz,
+            week_start: 0,
+            week_of_year_policy: 0,
+        }
+    }
+
+    fn rewrite(sql: &str) -> String {
+        let dialect = SnowflakeDialect {};
+        let mut statements = Parser::parse_sql(&dialect, sql).unwrap();
+        rewrite_statement(&mut statements[0], &context()).unwrap();
+        statements[0].to_string()
+    }
+
+    #[test]
+    fn rewrites_bare_and_quoted_parts() {
+        assert!(rewrite("SELECT DATEADD(day, 1, d)").contains("sf_dt_dateadd('day', 1, d"));
+        assert!(
+            rewrite("SELECT DATEADD(hour, 1, d)").contains("sf_dt_dateadd_subday('hour', 1, d")
+        );
+        assert!(rewrite("SELECT DATEADD('day', 1, d)").contains("sf_dt_dateadd('day', 1, d"));
+        assert!(rewrite("SELECT DATEADD(mons, 1, d)").contains("sf_dt_dateadd('month', 1, d"));
+    }
+
+    #[test]
+    fn rewrites_extract_and_date_part_forms() {
+        assert!(rewrite("SELECT EXTRACT(year FROM d)").contains("sf_dt_extract('year', d"));
+        assert!(rewrite("SELECT DATE_PART(quarter, d)").contains("sf_dt_extract('quarter', d"));
+        // `DATE_PART(… FROM …)` is documented but `sqlparser` refuses it, so
+        // the parenthesised form is the one that has to work.
+        assert!(rewrite("SELECT DATE_PART('week_iso', d)").contains("sf_dt_extract('week_iso', d"));
+    }
+
+    #[test]
+    fn rewrites_ntz_and_ltz_casts() {
+        assert!(rewrite("SELECT x::TIMESTAMP_NTZ").contains("sf_dt_to_timestamp_ntz(x"));
+        assert!(rewrite("SELECT CAST(x AS TIMESTAMP_LTZ)").contains("sf_dt_to_timestamp_ltz(x"));
+        // TZ stays a plain cast: its offset is recovered elsewhere.
+        assert!(rewrite("SELECT x::TIMESTAMP_TZ").contains("TIMESTAMP_TZ"));
+    }
+
+    #[test]
+    fn maps_to_timestamp_through_the_session_mapping() {
+        let mut context = context();
+        context.timestamp_type_mapping = TimestampTypeMapping::Ltz;
+        let dialect = SnowflakeDialect {};
+        let mut statements = Parser::parse_sql(&dialect, "SELECT TO_TIMESTAMP(x)").unwrap();
+        rewrite_statement(&mut statements[0], &context).unwrap();
+        assert!(
+            statements[0]
+                .to_string()
+                .contains("sf_dt_to_timestamp_ltz(x")
+        );
+    }
+
+    #[test]
+    fn leaves_unknown_parts_and_numeric_trunc_alone() {
+        assert_eq!(rewrite("SELECT TRUNC(3.14, 1)"), "SELECT TRUNC(3.14, 1)");
+        assert_eq!(rewrite("SELECT FOO(day, 1)"), "SELECT FOO(day, 1)");
+    }
+
+    #[test]
+    fn keeps_the_output_column_name() {
+        assert!(
+            rewrite("SELECT DATE_TRUNC('month', d) FROM t")
+                .contains("AS \"DATE_TRUNC('month', d)\"")
+        );
+    }
+}

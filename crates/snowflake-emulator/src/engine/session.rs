@@ -22,6 +22,10 @@ pub struct Session {
     pub last_used: std::time::Instant,
     pub timezone: String,
     pub timestamp_type_mapping: TimestampTypeMapping,
+    /// `WEEK_START` (0–7): 0 is Snowflake's legacy Monday-first behaviour.
+    pub week_start: u8,
+    /// `WEEK_OF_YEAR_POLICY` (0–1): 0 is ISO-like week numbering.
+    pub week_of_year_policy: u8,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -56,6 +60,8 @@ impl Session {
         Ok(Self {
             token,
             user: "EMULATOR_USER".to_string(),
+            week_start: 0,
+            week_of_year_policy: 0,
             database,
             schema,
             warehouse,
@@ -118,6 +124,43 @@ impl Session {
         self.timestamp_type_mapping = mapping;
         Ok(())
     }
+
+    /// `WEEK_START`: `0`–`7`, where `0` keeps Snowflake's legacy Monday-first
+    /// semantics and `1`–`7` name the first day (Monday–Sunday).
+    pub fn set_week_start(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        let start = value.trim().parse::<u8>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_START '{value}'; expected an integer from 0 to 7"
+            ))
+        })?;
+        if start > 7 {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_START '{value}'; expected an integer from 0 to 7"
+            )));
+        }
+        self.week_start = start;
+        Ok(())
+    }
+
+    /// `WEEK_OF_YEAR_POLICY`: `0` (ISO-like) or `1` (January 1 always starts
+    /// week 1).
+    pub fn set_week_of_year_policy(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let policy = value.trim().parse::<u8>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_OF_YEAR_POLICY '{value}'; expected 0 or 1"
+            ))
+        })?;
+        if policy > 1 {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid WEEK_OF_YEAR_POLICY '{value}'; expected 0 or 1"
+            )));
+        }
+        self.week_of_year_policy = policy;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,6 +202,9 @@ fn build_context(
         context.register_udf(udf);
     }
     for udf in crate::engine::json_udf::udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::dt_udf::udfs() {
         context.register_udf(udf);
     }
     for udf in crate::engine::str_udf::udfs() {

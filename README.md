@@ -40,6 +40,18 @@ Implemented:
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
+- The date and time function family: `DATEADD`/`DATEDIFF` (with `TIMEADD`,
+  `TIMEDIFF`, `TIMESTAMPADD`, `TIMESTAMPDIFF`), `DATE_TRUNC`, `TRUNC` on
+  date/time values, `DATE_PART`/`EXTRACT` and the named part functions
+  (`YEAR`, `DAYOFWEEK`, `WEEKISO`, …), `ADD_MONTHS`, `MONTHS_BETWEEN`,
+  `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY`, `DAYNAME`, `MONTHNAME`, `TIME_SLICE`,
+  the `*_FROM_PARTS` constructors, `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP[_LTZ|_NTZ|_TZ]`
+  with their `TRY_` variants, `CONVERT_TIMEZONE`, and the `CURRENT_*`/`SYSDATE`
+  clock functions — all with Snowflake's documented return types, part aliases,
+  ISO-like week semantics, and `WEEK_START`/`WEEK_OF_YEAR_POLICY` session
+  parameters
+- `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` casts (`'…'::TIMESTAMP_NTZ`,
+  `CAST(… AS TIMESTAMP_LTZ)`), which `sqlparser` cannot hand to DataFusion
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
 - `SHOW COLUMNS` (whole session schema, `IN TABLE`/`IN SCHEMA`/`IN DATABASE`/
@@ -63,8 +75,14 @@ Not implemented yet:
 - Stages, `PUT`/`GET`, `COPY INTO`, file formats
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
-- Snowflake-specific functions outside the semi-structured family (for example
-  `IFF` or `QUALIFY`)
+- Snowflake-specific functions outside the semi-structured and date/time
+  families (for example `IFF` or `QUALIFY`)
+- Conversion format strings (`TO_DATE(x, 'YYYY-MM-DD')`); only the documented
+  `AUTO` input formats are parsed. `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`
+  and the `TIMESTAMP_*_OUTPUT_FORMAT` parameters are not applied either — the
+  wire carries typed values
+- `INTERVAL` data types and interval constants; `DATE ± integer` works, and
+  `DATEADD` covers the arithmetic that intervals would express
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)

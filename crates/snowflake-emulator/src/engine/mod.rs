@@ -1,9 +1,13 @@
 pub mod bindings;
 mod ddl_rewrite;
+mod dt_rewrite;
+mod dt_semantics;
+mod dt_udf;
 mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod query_names;
 pub mod session;
 mod str_rewrite;
 mod str_semantics;
@@ -330,6 +334,14 @@ impl Engine {
                 session.set_timestamp_type_mapping(mapping)?;
                 Ok(true)
             }
+            "WEEK_START" => {
+                session.set_week_start(value)?;
+                Ok(true)
+            }
+            "WEEK_OF_YEAR_POLICY" => {
+                session.set_week_of_year_policy(value)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -346,6 +358,12 @@ impl Engine {
             }
             "TIMESTAMP_TYPE_MAPPING" => {
                 session.set_timestamp_type_mapping(session.default_timestamp_type_mapping)?;
+            }
+            "WEEK_START" => {
+                session.set_week_start("0")?;
+            }
+            "WEEK_OF_YEAR_POLICY" => {
+                session.set_week_of_year_policy("0")?;
             }
             _ => {}
         }
@@ -1045,8 +1063,17 @@ impl Engine {
             }
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
+                // Date/time functions that return their input type take it from
+                // the value argument, not from arrow (which cannot tell LTZ from
+                // TZ).
+                if let Some(index) = dt_udf::inherited_argument(name)
+                    && let Some(argument) = function.args.get(index)
+                {
+                    return Box::pin(self.declared_expression(session, argument)).await;
+                }
                 json_udf::function_type(name)
                     .or_else(|| str_udf::function_type(name))
+                    .or_else(|| dt_udf::function_type(name))
                     .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
             }
             _ => None,
@@ -1211,6 +1238,7 @@ impl Engine {
             .await;
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
+        dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
@@ -1668,6 +1696,7 @@ impl Engine {
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
+        dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
@@ -1791,7 +1820,7 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self.rewrite_string_functions_in_sql(sql)?;
+        let sql = self.rewrite_string_functions_in_sql(session, sql)?;
         let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -1822,7 +1851,11 @@ impl Engine {
     /// the same expression would behave differently inside a CTAS. An
     /// unparseable statement is passed through unchanged so the normal error
     /// path still reports it.
-    fn rewrite_string_functions_in_sql(&self, sql: &str) -> Result<String, EmulatorError> {
+    fn rewrite_string_functions_in_sql(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
@@ -1833,6 +1866,7 @@ impl Engine {
         };
         for statement in &mut statements {
             str_rewrite::rewrite_statement(statement);
+            dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
         }
         Ok(statements
             .iter()
@@ -2303,6 +2337,20 @@ fn attach_tz_offsets(
         output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
     }
     Ok(output)
+}
+
+/// Session state the date/time rewriter needs: the zone for `TIMESTAMP_LTZ`
+/// wallclocks, the `TIMESTAMP` mapping, and the two week parameters.
+fn dt_context(session: &Session) -> dt_rewrite::DtContext {
+    dt_rewrite::DtContext {
+        session_timezone: session
+            .timezone
+            .parse::<chrono_tz::Tz>()
+            .unwrap_or(chrono_tz::UTC),
+        timestamp_type_mapping: session.timestamp_type_mapping,
+        week_start: session.week_start,
+        week_of_year_policy: session.week_of_year_policy,
+    }
 }
 
 fn tz_context(session: &Session) -> tz_rewrite::TzContext {

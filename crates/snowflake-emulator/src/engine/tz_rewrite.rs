@@ -892,12 +892,16 @@ fn negate_amount(amount: Expr) -> Expr {
     }
 }
 
+/// A date/time part argument: Snowflake accepts it quoted (`'day'`) or bare
+/// (`day`), and a bare part parses into an identifier.
 fn string_literal(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(value) => match &value.value {
             Value::SingleQuotedString(value) => Some(value.clone()),
             _ => None,
         },
+        Expr::Identifier(identifier) => Some(identifier.value.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().map(|ident| ident.value.clone()),
         _ => None,
     }
 }
