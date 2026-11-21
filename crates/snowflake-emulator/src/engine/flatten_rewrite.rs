@@ -23,16 +23,127 @@ use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
-    TableWithJoins, Value, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
 use crate::engine::tz_udf::function_expr;
 
-const FLATTEN: &str = "flatten";
+/// How the generated struct fields map onto Snowflake's output columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowShape {
+    /// `FLATTEN` hands out `SEQ, KEY, PATH, INDEX, VALUE, THIS` as-is.
+    Flatten,
+    /// `SPLIT_TO_TABLE`/`STRTOK_SPLIT_TO_TABLE` reuse the `FLATTEN` struct over
+    /// the ARRAY that `SPLIT`/`STRTOK_TO_ARRAY` produce, with two adjustments:
+    /// `INDEX` is 1-based, and `VALUE` is the token text rather than its JSON
+    /// encoding.
+    Split,
+}
+
+/// A row-generating table function.
+#[derive(Debug)]
+struct RowSourceKind {
+    /// Table-function names, lowercase.
+    names: &'static [&'static str],
+    /// Output columns, in Snowflake's order.
+    outputs: &'static [&'static str],
+    shape: RowShape,
+}
+
+const FLATTEN_SOURCE: RowSourceKind = RowSourceKind {
+    names: &["flatten"],
+    outputs: &["seq", "key", "path", "index", "value", "this"],
+    shape: RowShape::Flatten,
+};
+
+const SPLIT_SOURCE: RowSourceKind = RowSourceKind {
+    names: &["split_to_table", "strtok_split_to_table"],
+    outputs: &["seq", "index", "value"],
+    shape: RowShape::Split,
+};
+
+impl RowSourceKind {
+    /// Prefix of the generated `UNNEST` column.
+    fn column_prefix(&self) -> &'static str {
+        match self.shape {
+            RowShape::Flatten => "__sf_flatten_",
+            RowShape::Split => "__sf_split_",
+        }
+    }
+
+    /// Expression that reads `field` out of a generated struct column.
+    ///
+    /// Both shapes sit on `sf_flat_*` (the `SPLIT` variants unnest the ARRAY the
+    /// string functions already produce), so there is exactly one `UNNEST`
+    /// generator and one accessor family in the engine.
+    fn field_expr(&self, column: &str, field: &str) -> Option<Expr> {
+        if !self
+            .outputs
+            .iter()
+            .any(|output| output.eq_ignore_ascii_case(field))
+        {
+            return None;
+        }
+        let base = |name: &str| function_expr(name, vec![Expr::Identifier(Ident::new(column))]);
+        match (self.shape, field.to_ascii_lowercase().as_str()) {
+            // FLATTEN's own fields.
+            (RowShape::Flatten, _) => {
+                Some(base(&format!("sf_flat_{}", field.to_ascii_lowercase())))
+            }
+            // A 0-based unnest index becomes Snowflake's 1-based INDEX.
+            (RowShape::Split, "index") => Some(Expr::BinaryOp {
+                left: Box::new(base("sf_flat_index")),
+                op: BinaryOperator::Plus,
+                right: Box::new(Expr::Value(Value::Number("1".to_string(), false).into())),
+            }),
+            // The unnest value is the token's JSON text; the column is VARCHAR.
+            (RowShape::Split, "value") => Some(base_value_text(column)),
+            (RowShape::Split, "seq") => Some(base("sf_flat_seq")),
+            (RowShape::Split, _) => None,
+        }
+    }
+
+    /// The Snowflake field name a projection expression reads, when it is one of
+    /// this kind's accessors.
+    fn output_field(&self, expr: &Expr, column: &str) -> Option<&'static str> {
+        let rendered = expr.to_string();
+        self.outputs.iter().copied().find(|field| {
+            self.field_expr(column, field)
+                .is_some_and(|built| built.to_string() == rendered)
+        })
+    }
+}
+
+/// `sf_json_text(sf_flat_value(column))`: the token, not its JSON encoding.
+fn base_value_text(column: &str) -> Expr {
+    function_expr(
+        "sf_json_text",
+        vec![function_expr(
+            "sf_flat_value",
+            vec![Expr::Identifier(Ident::new(column))],
+        )],
+    )
+}
+
+const ROW_SOURCES: [&RowSourceKind; 2] = [&FLATTEN_SOURCE, &SPLIT_SOURCE];
+
+/// `true` when the rendered SQL mentions any row-generating table function.
+///
+/// Cheap gate for the statement rewriter: it avoids the catalog lookups that
+/// building [`TableColumns`] needs for statements that cannot contain one.
+pub fn mentions_row_source(sql: &str) -> bool {
+    let text = sql.to_ascii_lowercase();
+    ROW_SOURCES
+        .iter()
+        .flat_map(|kind| kind.names.iter())
+        .any(|name| text.contains(name))
+}
+
 const BASE_FALLBACK_ALIAS: &str = "__sf_base";
 
 /// Result of rewriting a `SELECT`.
@@ -40,8 +151,11 @@ const BASE_FALLBACK_ALIAS: &str = "__sf_base";
 pub struct FlattenContext {
     /// `true` when at least one `FLATTEN` was rewritten.
     pub rewritten: bool,
-    /// Flatten alias (lowercase) → generated `UNNEST` column name.
-    pub targets: HashMap<String, String>,
+    /// Row-source alias (lowercase) → its generated `UNNEST` column.
+    pub targets: HashMap<String, RowTarget>,
+    /// Columns of the base relation, so a bare name that belongs to the table is
+    /// never rewritten into a row-source accessor.
+    pub base_columns: Vec<String>,
 }
 
 /// Column names per referenced relation, keyed by the lowercase table name.
@@ -91,12 +205,23 @@ static TEMPLATES: LazyLock<Templates> = LazyLock::new(|| {
 
 #[derive(Debug, Clone)]
 struct Spec {
+    kind: &'static RowSourceKind,
     alias: Option<String>,
-    input: Expr,
-    path: Option<Expr>,
-    outer: Option<Expr>,
-    recursive: Option<Expr>,
-    mode: Option<Expr>,
+    /// Generator arguments, already ordered and defaulted for this kind.
+    args: Vec<Expr>,
+}
+
+/// Where an alias's generated column lives, and what kind of row source it is.
+#[derive(Debug, Clone)]
+pub struct RowTarget {
+    column: String,
+    kind: &'static RowSourceKind,
+}
+
+impl RowTarget {
+    fn field_expr(&self, field: &str) -> Option<Expr> {
+        self.kind.field_expr(&self.column, field)
+    }
 }
 
 /// Rewrite every `FLATTEN` in a statement, including nested subqueries and the
@@ -125,6 +250,7 @@ impl VisitorMut for FlattenRewriter<'_> {
                 let rewritten = rewrite_select(select, &base_columns);
                 context.rewritten = rewritten.rewritten;
                 context.targets = rewritten.targets;
+                context.base_columns = rewritten.base_columns;
             }
             SetExpr::SetOperation { left, right, .. } => {
                 rewrite_branch(left, self.tables, &mut context);
@@ -165,15 +291,21 @@ fn rewrite_order_by(
     order_by: &mut datafusion::sql::sqlparser::ast::OrderBy,
     context: &FlattenContext,
 ) {
-    let mut visitor = FlattenVisitor {
+    let mut visitor = RowSourceVisitor {
         targets: &context.targets,
+        bare: context
+            .targets
+            .values()
+            .next()
+            .filter(|_| context.targets.len() == 1),
+        base_columns: &context.base_columns,
     };
     let _ = order_by.visit(&mut visitor);
 }
 
 fn base_table_name(select: &Select) -> Option<String> {
     for element in &select.from {
-        if is_flatten_factor(&element.relation) {
+        if is_row_source_factor(&element.relation) {
             continue;
         }
         if let TableFactor::Table { name, .. } = &element.relation {
@@ -203,11 +335,11 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
 
     let mut current = base;
     let mut level_alias = base_alias.clone();
-    let mut targets: HashMap<String, String> = HashMap::new();
-    let mut flatten_aliases: Vec<String> = Vec::new();
+    let mut targets: HashMap<String, RowTarget> = HashMap::new();
+    let mut row_aliases: Vec<String> = Vec::new();
 
     for (index, spec) in specs.iter().enumerate() {
-        let column = format!("__sf_flatten_{}", index + 1);
+        let column = format!("{}{}", spec.kind.column_prefix(), index + 1);
         let mut inner = TEMPLATES.select.clone();
         inner.distinct = None;
         inner.projection = Vec::new();
@@ -222,7 +354,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
             ));
         }
         inner.projection.push(SelectItem::ExprWithAlias {
-            expr: function_expr("unnest", vec![flatten_call(spec)]),
+            expr: function_expr("unnest", vec![generator_call(spec)]),
             alias: Ident::new(&column),
         });
         inner.selection = None;
@@ -266,12 +398,15 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
             sample: None,
         });
 
-        let flatten_alias = spec
-            .alias
-            .clone()
-            .unwrap_or_else(|| format!("flatten{index}"));
-        flatten_aliases.push(flatten_alias.clone());
-        targets.insert(flatten_alias.to_ascii_lowercase(), column);
+        let row_alias = spec.alias.clone().unwrap_or_else(|| format!("row{index}"));
+        row_aliases.push(row_alias.clone());
+        targets.insert(
+            row_alias.to_ascii_lowercase(),
+            RowTarget {
+                column,
+                kind: spec.kind,
+            },
+        );
     }
 
     if let Some(relation) = current {
@@ -281,7 +416,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
         }];
     }
 
-    let multi = flatten_aliases.len() > 1;
+    let multi = row_aliases.len() > 1;
     select.projection = select
         .projection
         .iter()
@@ -290,14 +425,21 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
                 item,
                 base_columns,
                 &base_alias,
-                &flatten_aliases,
+                &row_aliases,
                 &targets,
                 multi,
             )
         })
         .collect();
 
-    let mut visitor = FlattenVisitor { targets: &targets };
+    let single = (targets.len() == 1)
+        .then(|| targets.values().next())
+        .flatten();
+    let mut visitor = RowSourceVisitor {
+        targets: &targets,
+        bare: single,
+        base_columns,
+    };
     let _ = select.visit(&mut visitor);
     // A bare `f.value` projection should be named VALUE (Snowflake's column
     // name), not after the generated `UNNEST` column.
@@ -305,7 +447,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
         .projection
         .iter()
         .map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => match flat_output_field(expr) {
+            SelectItem::UnnamedExpr(expr) => match row_output_field(expr, &targets) {
                 Some(field) => SelectItem::ExprWithAlias {
                     expr: expr.clone(),
                     alias: Ident::new(field),
@@ -319,6 +461,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
     FlattenContext {
         rewritten: true,
         targets,
+        base_columns: base_columns.to_vec(),
     }
 }
 
@@ -332,7 +475,7 @@ fn classify(from: &[TableWithJoins]) -> Option<(Vec<Spec>, Option<TableFactor>)>
         if !element.joins.is_empty() {
             return None;
         }
-        match flatten_spec(&element.relation) {
+        match row_source_spec(&element.relation) {
             Some(spec) => specs.push(spec),
             None => {
                 if base.is_some() {
@@ -346,62 +489,65 @@ fn classify(from: &[TableWithJoins]) -> Option<(Vec<Spec>, Option<TableFactor>)>
     Some((specs, base))
 }
 
-/// `true` when the table factor is a `FLATTEN` table function.
-pub fn is_flatten_factor(factor: &TableFactor) -> bool {
-    flatten_spec(factor).is_some()
+/// `true` when the table factor is any row-generating table function this
+/// rewriter understands (`FLATTEN`, `SPLIT_TO_TABLE`, `STRTOK_SPLIT_TO_TABLE`).
+pub fn is_row_source_factor(factor: &TableFactor) -> bool {
+    row_source_spec(factor).is_some()
 }
 
-fn is_flatten(name: &ObjectName) -> bool {
-    name.0
-        .last()
-        .and_then(|part| part.as_ident())
-        .is_some_and(|ident| ident.value.eq_ignore_ascii_case(FLATTEN))
-}
-
-fn flatten_spec(factor: &TableFactor) -> Option<Spec> {
-    match factor {
+fn row_source_spec(factor: &TableFactor) -> Option<Spec> {
+    let (name, args, alias) = match factor {
         TableFactor::Function {
             lateral: true,
             name,
             args,
             alias,
             ..
-        } if is_flatten(name) => spec_from_positional(
-            args.iter()
-                .map(|arg| match arg {
-                    FunctionArg::Named { name, arg, .. } => {
-                        Some((Some(name.value.clone()), function_arg_expr(arg)?))
-                    }
-                    FunctionArg::Unnamed(arg) => Some((None, function_arg_expr(arg)?)),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?,
-            alias,
-        ),
+        } => (name, args, alias),
         TableFactor::TableFunction {
             expr: Expr::Function(function),
             alias,
             ..
-        } if is_flatten(&function.name) => {
-            let FunctionArguments::List(list) = &function.args else {
-                return None;
-            };
-            spec_from_positional(
-                list.args
-                    .iter()
-                    .map(|arg| match arg {
-                        FunctionArg::Named { name, arg, .. } => {
-                            Some((Some(name.value.clone()), function_arg_expr(arg)?))
-                        }
-                        FunctionArg::Unnamed(arg) => Some((None, function_arg_expr(arg)?)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-                alias,
-            )
+        } => (&function.name, function_arguments(function)?, alias),
+        _ => return None,
+    };
+    let kind = kind_for(name)?;
+    let args = args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Named { name, arg, .. } => {
+                Some((Some(name.value.clone()), function_arg_expr(arg)?))
+            }
+            FunctionArg::Unnamed(arg) => Some((None, function_arg_expr(arg)?)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let alias = alias.as_ref().map(|alias| alias.name.value.clone());
+    match kind.shape {
+        RowShape::Flatten => flatten_spec(args, alias),
+        RowShape::Split => {
+            // The matched name, not the kind, decides the semantics: one kind
+            // holds both SPLIT_TO_TABLE and STRTOK_SPLIT_TO_TABLE.
+            let tokenize = object_name_last(name).eq_ignore_ascii_case("strtok_split_to_table");
+            split_spec(kind, tokenize, args, alias)
         }
-        _ => None,
     }
+}
+
+fn function_arguments(function: &Function) -> Option<&Vec<FunctionArg>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    Some(&list.args)
+}
+
+fn kind_for(name: &ObjectName) -> Option<&'static RowSourceKind> {
+    let last = name.0.last().and_then(|part| part.as_ident())?;
+    ROW_SOURCES.iter().copied().find(|kind| {
+        kind.names
+            .iter()
+            .any(|name| last.value.eq_ignore_ascii_case(name))
+    })
 }
 
 fn function_arg_expr(arg: &FunctionArgExpr) -> Option<Expr> {
@@ -411,20 +557,15 @@ fn function_arg_expr(arg: &FunctionArgExpr) -> Option<Expr> {
     }
 }
 
-fn spec_from_positional(
-    args: Vec<(Option<String>, Expr)>,
-    alias: &Option<TableAlias>,
-) -> Option<Spec> {
+/// `FLATTEN(INPUT => …, PATH => …, OUTER => …, RECURSIVE => …, MODE => …)`.
+fn flatten_spec(args: Vec<(Option<String>, Expr)>, alias: Option<String>) -> Option<Spec> {
     let mut spec = Spec {
-        alias: alias.as_ref().map(|alias| alias.name.value.clone()),
-        input: Expr::Value(Value::Null.into()),
-        path: None,
-        outer: None,
-        recursive: None,
-        mode: None,
+        kind: &FLATTEN_SOURCE,
+        alias,
+        args: vec![Expr::Value(Value::Null.into())],
     };
+    let mut slots: [Option<Expr>; 5] = [None, None, None, None, None];
     let mut positional = 0;
-    let mut seen_input = false;
     for (name, expr) in args {
         let slot = match name {
             Some(name) => match name.to_ascii_uppercase().as_str() {
@@ -440,40 +581,83 @@ fn spec_from_positional(
                 Some(positional - 1)
             }
         };
-        match slot {
-            Some(0) => {
-                spec.input = expr;
-                seen_input = true;
-            }
-            Some(1) => spec.path = Some(expr),
-            Some(2) => spec.outer = Some(expr),
-            Some(3) => spec.recursive = Some(expr),
-            Some(4) => spec.mode = Some(expr),
-            _ => {}
+        if let Some(slot) = slot
+            && let Some(target) = slots.get_mut(slot)
+        {
+            *target = Some(expr);
         }
     }
-    seen_input.then_some(spec)
+    let input = slots[0].take()?;
+    spec.args = vec![
+        input,
+        slots[1]
+            .take()
+            .unwrap_or_else(|| Expr::Value(Value::SingleQuotedString(String::new()).into())),
+        slots[2]
+            .take()
+            .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
+        slots[3]
+            .take()
+            .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
+        slots[4]
+            .take()
+            .unwrap_or_else(|| Expr::Value(Value::SingleQuotedString("BOTH".to_string()).into())),
+    ];
+    Some(spec)
 }
 
-fn flatten_call(spec: &Spec) -> Expr {
-    function_expr(
-        "sf_flatten_list",
-        vec![
-            spec.input.clone(),
-            spec.path
-                .clone()
-                .unwrap_or_else(|| Expr::Value(Value::SingleQuotedString(String::new()).into())),
-            spec.outer
-                .clone()
-                .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
-            spec.recursive
-                .clone()
-                .unwrap_or_else(|| Expr::Value(Value::Boolean(false).into())),
-            spec.mode.clone().unwrap_or_else(|| {
-                Expr::Value(Value::SingleQuotedString("BOTH".to_string()).into())
-            }),
+/// `SPLIT_TO_TABLE(string, delimiter)` / `STRTOK_SPLIT_TO_TABLE(string[,
+/// delimiter_set])`.
+///
+/// The ARRAY these produce is exactly what `FLATTEN` already unnests, so the spec
+/// is a `FLATTEN` argument list with the string function composed in: `SPLIT`
+/// keeps empty parts (`SPLIT_TO_TABLE('')` is one empty token) while
+/// `STRTOK_TO_ARRAY` drops them (`STRTOK_SPLIT_TO_TABLE('')` is no rows).
+fn split_spec(
+    kind: &'static RowSourceKind,
+    tokenize: bool,
+    args: Vec<(Option<String>, Expr)>,
+    alias: Option<String>,
+) -> Option<Spec> {
+    let mut positional = args
+        .into_iter()
+        .filter(|(name, _)| name.is_none())
+        .map(|(_, expr)| expr)
+        .collect::<Vec<_>>();
+    if positional.is_empty() {
+        return None;
+    }
+    let subject = positional.remove(0);
+    let mut array_args = vec![subject];
+    let function = if tokenize {
+        array_args.push(
+            positional
+                .pop()
+                .unwrap_or_else(|| Expr::Value(Value::SingleQuotedString(" ".to_string()).into())),
+        );
+        "sf_str_strtok_to_array"
+    } else {
+        // SPLIT_TO_TABLE requires its delimiter.
+        array_args.push(positional.pop()?);
+        "sf_str_split"
+    };
+    Some(Spec {
+        kind,
+        alias,
+        args: vec![
+            function_expr(function, array_args),
+            Expr::Value(Value::SingleQuotedString(String::new()).into()),
+            Expr::Value(Value::Boolean(false).into()),
+            Expr::Value(Value::Boolean(false).into()),
+            Expr::Value(Value::SingleQuotedString("BOTH".to_string()).into()),
         ],
-    )
+    })
+}
+
+/// Both shapes unnest through `sf_flatten_list`; a split spec pre-composes its
+/// argument list as `<array expression>, '', FALSE, FALSE, 'BOTH'`.
+fn generator_call(spec: &Spec) -> Expr {
+    function_expr("sf_flatten_list", spec.args.clone())
 }
 
 fn factor_alias(factor: &TableFactor) -> Option<String> {
@@ -499,36 +683,22 @@ fn object_name_last(name: &ObjectName) -> String {
         .unwrap_or_default()
 }
 
-fn flat_accessor(field: &str) -> Option<&'static str> {
-    Some(match field.to_ascii_lowercase().as_str() {
-        "seq" => "sf_flat_seq",
-        "key" => "sf_flat_key",
-        "path" => "sf_flat_path",
-        "index" => "sf_flat_index",
-        "value" => "sf_flat_value",
-        "this" => "sf_flat_this",
-        _ => return None,
-    })
-}
-
-const FLATTEN_OUTPUTS: [&str; 6] = ["seq", "key", "path", "index", "value", "this"];
-
 fn expand_projection(
     item: &SelectItem,
     base_columns: &[String],
     base_alias: &Option<String>,
-    flatten_aliases: &[String],
-    targets: &HashMap<String, String>,
+    row_aliases: &[String],
+    targets: &HashMap<String, RowTarget>,
     multi: bool,
 ) -> Vec<SelectItem> {
     match item {
         SelectItem::Wildcard(_) => {
             let mut items = base_column_items(base_columns, base_alias.as_deref());
-            for (index, alias) in flatten_aliases.iter().enumerate() {
-                let Some(column) = targets.get(&alias.to_ascii_lowercase()) else {
+            for (index, alias) in row_aliases.iter().enumerate() {
+                let Some(target) = targets.get(&alias.to_ascii_lowercase()) else {
                     continue;
                 };
-                items.extend(flatten_output_items(column, index, multi));
+                items.extend(row_output_items(target, index, multi));
             }
             items
         }
@@ -538,12 +708,12 @@ fn expand_projection(
             };
             let qualifier = object_name_last(name);
             let lower = qualifier.to_ascii_lowercase();
-            if let Some(column) = targets.get(&lower) {
-                let index = flatten_aliases
+            if let Some(target) = targets.get(&lower) {
+                let index = row_aliases
                     .iter()
                     .position(|alias| alias.eq_ignore_ascii_case(&qualifier))
                     .unwrap_or(0);
-                return flatten_output_items(column, index, multi);
+                return row_output_items(target, index, multi);
             }
             if base_alias
                 .as_deref()
@@ -571,64 +741,78 @@ fn base_column_items(base_columns: &[String], alias: Option<&str>) -> Vec<Select
         .collect()
 }
 
-fn flatten_output_items(column: &str, index: usize, multi: bool) -> Vec<SelectItem> {
-    FLATTEN_OUTPUTS
+fn row_output_items(target: &RowTarget, index: usize, multi: bool) -> Vec<SelectItem> {
+    target
+        .kind
+        .outputs
         .iter()
-        .map(|field| {
-            let name = match flat_accessor(field) {
-                Some(name) => name,
-                None => return SelectItem::UnnamedExpr(Expr::Value(Value::Null.into())),
-            };
-            SelectItem::ExprWithAlias {
-                expr: function_expr(name, vec![Expr::Identifier(Ident::new(column))]),
+        .filter_map(|field| {
+            let expr = target.field_expr(field)?;
+            Some(SelectItem::ExprWithAlias {
+                expr,
                 alias: Ident::new(if multi {
                     format!("{field}_{}", index + 1)
                 } else {
                     (*field).to_string()
                 }),
-            }
+            })
         })
         .collect()
 }
 
-fn flat_output_field(expr: &Expr) -> Option<&'static str> {
-    let Expr::Function(function) = expr else {
-        return None;
-    };
-    let name = function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())?
-        .value
-        .to_ascii_lowercase();
-    FLATTEN_OUTPUTS
-        .iter()
-        .copied()
-        .find(|field| flat_accessor(field) == Some(name.as_str()))
+/// The Snowflake field name a projection expression reads, when it came from a
+/// row source. Which source produced it is decided by comparing against the
+/// expression that source builds for each of its fields.
+fn row_output_field(expr: &Expr, targets: &HashMap<String, RowTarget>) -> Option<&'static str> {
+    targets
+        .values()
+        .find_map(|target| target.kind.output_field(expr, &target.column))
 }
 
-struct FlattenVisitor<'a> {
-    targets: &'a HashMap<String, String>,
+struct RowSourceVisitor<'a> {
+    targets: &'a HashMap<String, RowTarget>,
+    /// The single row source, when there is exactly one: a bare `value` in
+    /// `SELECT value FROM TABLE(SPLIT_TO_TABLE(…))` refers to it.
+    bare: Option<&'a RowTarget>,
+    /// Columns of the base relation, which win over a bare field name.
+    base_columns: &'a [String],
 }
 
-impl VisitorMut for FlattenVisitor<'_> {
+impl VisitorMut for RowSourceVisitor<'_> {
     type Break = ();
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // A bare `value`/`index`/`seq`, when only one row source is present and
+        // the base relation has no column of that name.
+        if let Expr::Identifier(ident) = expr {
+            let Some(target) = self.bare else {
+                return ControlFlow::Continue(());
+            };
+            let shadowed = self
+                .base_columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(&ident.value));
+            if shadowed {
+                return ControlFlow::Continue(());
+            }
+            if let Some(built) = target.field_expr(&ident.value) {
+                *expr = built;
+            }
+            return ControlFlow::Continue(());
+        }
         let Expr::CompoundIdentifier(parts) = expr else {
             return ControlFlow::Continue(());
         };
         if parts.len() != 2 {
             return ControlFlow::Continue(());
         }
-        let Some(column) = self.targets.get(&parts[0].value.to_ascii_lowercase()) else {
+        let Some(target) = self.targets.get(&parts[0].value.to_ascii_lowercase()) else {
             return ControlFlow::Continue(());
         };
-        let Some(accessor) = flat_accessor(&parts[1].value) else {
+        let Some(built) = target.field_expr(&parts[1].value) else {
             return ControlFlow::Continue(());
         };
-        *expr = function_expr(accessor, vec![Expr::Identifier(Ident::new(column))]);
+        *expr = built;
         ControlFlow::Continue(())
     }
 }
@@ -734,6 +918,146 @@ mod tests {
             sql.to_ascii_lowercase()
                 .contains("'a', true, true, 'array'"),
             "{sql}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_split {
+    use super::*;
+
+    fn rewrite(sql: &str) -> String {
+        let mut statement = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .expect("parse")
+            .remove(0);
+        rewrite_statement(&mut statement, &TableColumns::default());
+        statement.to_string()
+    }
+
+    #[test]
+    fn split_to_table_unnests_the_split_array() {
+        let sql = rewrite("SELECT value FROM TABLE(SPLIT_TO_TABLE('a,,c', ','))");
+        let lower = sql.to_ascii_lowercase();
+        // SPLIT keeps empty parts; STRTOK_TO_ARRAY would drop them.
+        assert!(lower.contains("sf_str_split('a,,c', ',')"), "{sql}");
+        assert!(lower.contains("unnest(sf_flatten_list("), "{sql}");
+        assert!(
+            lower.contains("sf_json_text(sf_flat_value(__sf_split_1))"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn strtok_split_to_table_unnests_the_token_array() {
+        let sql = rewrite("SELECT value FROM TABLE(STRTOK_SPLIT_TO_TABLE('a@b.c', '@.'))");
+        let lower = sql.to_ascii_lowercase();
+        assert!(
+            lower.contains("sf_str_strtok_to_array('a@b.c', '@.')"),
+            "{sql}"
+        );
+        // An omitted delimiter set defaults to a space.
+        let default = rewrite("SELECT value FROM TABLE(STRTOK_SPLIT_TO_TABLE('a b'))");
+        assert!(
+            default
+                .to_ascii_lowercase()
+                .contains("sf_str_strtok_to_array('a b', ' ')"),
+            "{default}"
+        );
+        // SPLIT_TO_TABLE has no default delimiter.
+        assert!(
+            !rewrite("SELECT value FROM TABLE(SPLIT_TO_TABLE('a,b'))")
+                .to_ascii_lowercase()
+                .contains("sf_flatten_list")
+        );
+    }
+
+    #[test]
+    fn index_is_one_based_and_value_is_text() {
+        let sql =
+            rewrite("SELECT x.index, x.value, x.seq FROM t, LATERAL SPLIT_TO_TABLE(t.s, ',') x");
+        let lower = sql.to_ascii_lowercase();
+        assert!(
+            lower.contains("sf_flat_index(__sf_split_1) + 1 as index"),
+            "{sql}"
+        );
+        assert!(
+            lower.contains("sf_json_text(sf_flat_value(__sf_split_1)) as value"),
+            "{sql}"
+        );
+        // SEQ comes from the same accessor family.
+        assert!(lower.contains("sf_flat_seq(__sf_split_1)"), "{sql}");
+    }
+
+    #[test]
+    fn wildcard_expands_to_the_three_output_columns() {
+        let sql = rewrite("SELECT * FROM TABLE(SPLIT_TO_TABLE('a,b', ','))");
+        let lower = sql.to_ascii_lowercase();
+        for column in ["as seq", "as index", "as value"] {
+            assert!(lower.contains(column), "missing {column} in {sql}");
+        }
+    }
+
+    #[test]
+    fn a_base_column_wins_over_a_bare_field_name() {
+        let mut tables = TableColumns::default();
+        tables.insert("t", vec!["id".to_string(), "value".to_string()]);
+        let mut statement = Parser::parse_sql(
+            &SnowflakeDialect {},
+            "SELECT value FROM t, LATERAL SPLIT_TO_TABLE(t.id, ',') x",
+        )
+        .expect("parse")
+        .remove(0);
+        rewrite_statement(&mut statement, &tables);
+        // `value` belongs to `t`, so it must not become the split accessor.
+        assert!(
+            !statement
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("sf_json_text")
+        );
+    }
+}
+
+#[cfg(test)]
+mod order_by_tests {
+    use super::*;
+
+    /// `ORDER BY value` must keep referring to the base table's `value` column:
+    /// rewriting it into a row-source accessor silently reorders the result.
+    #[test]
+    fn a_base_column_in_order_by_is_not_rewritten() {
+        let mut tables = TableColumns::default();
+        tables.insert("rv", vec!["g".into(), "v".into(), "value".into()]);
+        let mut statement = Parser::parse_sql(
+            &SnowflakeDialect {},
+            "SELECT v FROM rv, LATERAL SPLIT_TO_TABLE(rv.v, ',') x ORDER BY value",
+        )
+        .expect("parse")
+        .remove(0);
+        rewrite_statement(&mut statement, &tables);
+        let sql = statement.to_string();
+        let tail = sql.split("ORDER BY").nth(1).unwrap_or_default().trim();
+        assert_eq!(tail, "value", "{sql}");
+    }
+
+    /// The same statement without a base `value` column does resolve to the row
+    /// source, which is what makes the check above meaningful.
+    #[test]
+    fn a_bare_field_in_order_by_resolves_to_the_row_source() {
+        let mut tables = TableColumns::default();
+        tables.insert("rv", vec!["g".into(), "v".into()]);
+        let mut statement = Parser::parse_sql(
+            &SnowflakeDialect {},
+            "SELECT v FROM rv, LATERAL SPLIT_TO_TABLE(rv.v, ',') x ORDER BY value",
+        )
+        .expect("parse")
+        .remove(0);
+        rewrite_statement(&mut statement, &tables);
+        assert!(
+            statement
+                .to_string()
+                .contains("ORDER BY sf_json_text(sf_flat_value(__sf_split_1))"),
+            "{statement}"
         );
     }
 }

@@ -44,6 +44,12 @@ Implemented:
   semi-structured, geospatial, and vector-compatible columns
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
+- Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
+  for named (`@stage`), user (`@~`), and table (`@%table`) stages
+- Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
+  `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
+  (SELECT ...)` transformations, and `COPY INTO <location>` unloads, for CSV,
+  JSON and Parquet files
 - `SHOW COLUMNS` (whole session schema, `IN TABLE`/`IN SCHEMA`/`IN DATABASE`/
   `IN ACCOUNT`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`) with the Snowflake
   `data_type` JSON payload and a BOOLEAN `null?` column
@@ -51,6 +57,13 @@ Implemented:
 Not implemented yet:
 
 - `MERGE`
+- `SHOW` metadata beyond tables/databases/schemas/columns/stages
+- Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
+  'format_name'`), and `COPY INTO ... PARTITION_BY`
+- `PUT`/`GET` against remote clients: file transfer uses `locationType:
+  LOCAL_FS`, so the emulator and the client must share a filesystem
+- `PUT`/`GET` through the SQL API (`/api/v2/statements` rejects them, as Snowflake
+  does)
 - Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`). `AUTOINCREMENT` values are
   tracked in memory per table column (seeded once from the column maximum), so
   they survive deletes but not a restart
@@ -61,8 +74,6 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- `SHOW` metadata beyond tables/databases/schemas/columns
-- Stages, `PUT`/`GET`, `COPY INTO`, file formats
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
@@ -193,6 +204,109 @@ databases and schemas are restored on startup even when they hold no tables.
 The emulator does not implement Time Travel, Fail-safe, or `UNDROP`, so the only
 observable difference between permanent and transient tables is the reported
 kind.
+
+Stages store their files outside the Delta log:
+
+```text
+<storage>/<database>/<schema>/<stage>/
+  .sfemu_stage.json          # stage definition (format, URL, comment)
+  *.csv[.gz]|*.parquet
+<storage>/__sfemu_users__/<user>/          # @~ user stage files
+<storage>/<database>/<schema>/<table>/__stage__/   # @%table files
+```
+
+## Stages
+
+`PUT` and `GET` answer with `stageInfo.locationType = "LOCAL_FS"` and a directory
+under the storage root. `snowflake-connector-python` then moves the bytes itself,
+so no S3/Azure/GCS emulation is involved and no client-side encryption is
+negotiated:
+
+```python
+cur.execute("CREATE STAGE my_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+cur.execute("PUT file:///tmp/data/*.csv @my_stage")
+cur.execute("LIST @my_stage")
+cur.execute("COPY INTO my_table FROM @my_stage")
+cur.execute("SELECT $1, $2 FROM @my_stage/data.csv")
+cur.execute("COPY INTO my_table FROM (SELECT $1::INT, UPPER($2) FROM @my_stage)")
+cur.execute("COPY INTO @export FROM (SELECT * FROM my_table) FILE_FORMAT=(TYPE=PARQUET)")
+cur.execute("GET @my_stage file:///tmp/downloaded/")
+cur.execute("REMOVE @my_stage")
+```
+
+Behaviour worth knowing:
+
+- `PUT` expands `file://` globs server-side, honours `AUTO_COMPRESS` (default
+  `TRUE`, so files are uploaded as `.csv.gz`) and `OVERWRITE`/`PARALLEL`.
+- Stage paths are supported everywhere (`@stage/sub/dir`), and stage names may be
+  schema- or database-qualified (`@db.schema.stage`).
+- `COPY INTO` supports `FILES = (...)`, `PATTERN = '...'`, `SIZE_LIMIT`,
+  `FILE_FORMAT` overrides, and the full `ON_ERROR` set: `CONTINUE` (the
+  default), `SKIP_FILE`, `SKIP_FILE_<n>`, `SKIP_FILE_<n>%`, and
+  `ABORT_STATEMENT`. CSV columns are matched to table columns by position,
+  Parquet columns by name; `COPY INTO t (a, b)` selects and reorders target
+  columns. Copy options the emulator does not implement (`VALIDATION_MODE`,
+  `PURGE`, `FORCE`, `INCLUDE_QUERY_ID`, ...) are rejected instead of ignored.
+- Staged values are cast strictly: a value that does not fit the target type
+  rejects that row (`CONTINUE`), the whole file (`SKIP_FILE*`), or the statement
+  (`ABORT_STATEMENT`) instead of becoming `NULL`. A partially loaded file reports
+  `PARTIALLY_LOADED` with `rows_parsed`/`rows_loaded`/`errors_seen`.
+- Structural mismatches are file-level failures, not row errors: a file with
+  more or fewer columns than the target is reported as `LOAD_FAILED` (or aborts
+  the statement under `ABORT_STATEMENT`) unless
+  `ERROR_ON_COLUMN_COUNT_MISMATCH=FALSE` asks for truncation. Only files whose
+  name ends in the format's extension are loaded (`mycsv` is ignored).
+- `FILE_FORMAT` understands `TYPE`, `SKIP_HEADER`, `FIELD_DELIMITER`,
+  `RECORD_DELIMITER`, `FIELD_OPTIONALLY_ENCLOSED_BY`, `ESCAPE`,
+  `ESCAPE_UNENCLOSED_FIELD`, `NULL_IF`, `EMPTY_FIELD_AS_NULL`, `TRIM_SPACE`,
+  `SKIP_BLANK_LINES`, `ERROR_ON_COLUMN_COUNT_MISMATCH`, `COMPRESSION`
+  (`AUTO`/`GZIP`/`BZ2`/`ZSTD`/`BROTLI`/`DEFLATE`/`RAW_DEFLATE`/`NONE`),
+  `BINARY_FORMAT` (`HEX`/`BASE64`/`UTF8`), `DATE_FORMAT`, `TIME_FORMAT`,
+  `TIMESTAMP_FORMAT`, `ENCODING`, `FILE_EXTENSION`, and the JSON options
+  `MULTI_LINE`, `STRIP_OUTER_ARRAY`, `STRIP_NULL_VALUES`. Snowflake date pictures
+  (`YYYY-MM-DD`, `DD/MM/YYYY`, `HH24:MI:SS`, `FF3`, ...) are translated to the
+  equivalent `chrono` format, including offset pictures (`TZHTZM`, `TZH:TZM`),
+  whose values keep their own UTC offset in `TIMESTAMP_TZ` columns.
+- Staged files are relations: `SELECT ... FROM @stage[/path]` reads the stage's
+  files with the stage's file format (or an inline
+  `(FILE_FORMAT => (TYPE=CSV, SKIP_HEADER=1))` override, comma- or space
+  separated). CSV and JSON columns are `TEXT`/`VARIANT` and can be addressed by
+  position (`$1`, `$2`), by header name, or by Parquet column name.
+  `METADATA$FILENAME` (the file path relative to the stage) and
+  `METADATA$FILE_ROW_NUMBER` are available per row, and are only loaded when the
+  statement mentions them. `$n` always refers to the *first* stage in the
+  statement when several are joined, and every file of a stage is read with the
+  first file's column names. An existing stage with no matching files reads as an
+  empty relation (`SELECT COUNT(*)` is `0`, `COPY INTO` loads nothing); a stage
+  path that does not exist is an error.
+- `COPY INTO <table> FROM (SELECT ...)` loads a query over a stage, so
+  `$1::INT`, `UPPER($2)`, `WHERE`, and joins all work; the result is projected
+  onto the target columns by position or by an explicit column list.
+- `COPY INTO @stage[/path] FROM <table> | (SELECT ...)` unloads rows to the stage
+  as `.csv.gz` (default), `PARQUET`, or JSON, honouring `HEADER` (default
+  `TRUE`), `SINGLE`, `MAX_FILE_SIZE` (CSV/JSON, split on batch boundaries),
+  `OVERWRITE`, and `COMPRESSION`. It reports `file`/`size`/`row_count`/`row_parsed`.
+  A single-column JSON unload writes the raw value per line; a wider source is
+  written as one JSON object per row with `TEXT` values. Only `SINGLE`,
+  `OVERWRITE`, `HEADER`, and `MAX_FILE_SIZE` apply; other copy options are
+  rejected.
+- `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` columns interpret staged timestamps in the
+  session `TIMEZONE`, and `TIMESTAMP_TZ` also stores the resulting offset.
+- `LIST`/`REMOVE`/`COPY INTO` report the staged path (`STAGE/file.csv`), and
+  `md5` is emitted as an empty string rather than computed.
+- Each staged file is read into memory in full (and parsed into rows), so a very
+  large file needs multiples of its size; `SIZE_LIMIT` bounds how much a single
+  `COPY INTO` reads.
+- A quoted empty field (`""`) stays an empty string; `EMPTY_FIELD_AS_NULL` only
+  converts *unenclosed* empty fields, and `SKIP_BLANK_LINES` skips only truly
+  empty lines, not records whose fields are all empty.
+- `FIELD_DELIMITER` accepts any single character (including non-ASCII), and
+  `RECORD_DELIMITER` any string; `ESCAPE_UNENCLOSED_FIELD` applies inside
+  unenclosed fields (Snowflake's default backslash is honoured, so `\N` is still
+  the default `NULL_IF` value).
+- Files the emulator itself keeps (`.sfemu_*.json`) are hidden from listings.
+- `SHOW STAGES` ignores an `IN SCHEMA`/`IN DATABASE` qualifier and lists the
+  stages of the session schema.
 
 ## Types and precision
 
@@ -414,3 +528,18 @@ PYTHON=../snowflake-emulator/.venv/bin/python make test-python
 The suite starts the compiled binary on a free port with a temporary storage
 directory, then exercises login, typed CRUD, row counts, `DESCRIBE`, Arrow
 results, bind parameters, `executemany`, `USE DATABASE`, and `INFORMATION_SCHEMA`.
+
+Stage coverage lives in `crates/snowflake-emulator/tests/stage.rs` and drives the
+engine directly: it asserts the `PUT`/`GET` transfer payloads, plays the driver's
+part by copying files in and out of `stageInfo.location`, and covers `LIST`,
+`REMOVE`, `COPY INTO` (CSV, gzipped CSV, Parquet, `FILES`/`PATTERN`/`ON_ERROR`,
+column reordering, `TIMESTAMP_TZ` offsets), stage relations (`SELECT`, joins,
+CTAS, `INSERT ... SELECT`), `COPY INTO ... FROM (SELECT ...)` transformations,
+unloads, file-format options, JSON/VARIANT loads, stage persistence across
+restarts, and stage/table namespace collisions.
+
+`tests/connector/test_stages.py` repeats the stage flows through
+`snowflake-connector-python`: a `URL = 'file://...'` stage covers querying,
+loading and unloading for any connector, while `PUT`/`GET` transfers run when the
+driver still supports `locationType: LOCAL_FS` (connector 3.x) and are skipped on
+newer releases.

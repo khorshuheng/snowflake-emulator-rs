@@ -75,6 +75,18 @@ pub struct StatementResponse {
 
 impl StatementResponse {
     pub fn from_result(result: &QueryResult) -> Result<Self, EmulatorError> {
+        if let Some(data) = &result.extra
+            && data.get("command").is_some()
+        {
+            return Err(EmulatorError::Unsupported(format!(
+                "{} is not supported by the SQL API; use a Snowflake driver or the SnowSQL CLI",
+                if data.get("command").and_then(Value::as_str) == Some("DOWNLOAD") {
+                    "GET"
+                } else {
+                    "PUT"
+                }
+            )));
+        }
         let rows = sql_api_data(result)?;
         Ok(Self {
             statement_handle: result.handle.clone(),

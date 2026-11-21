@@ -18,10 +18,15 @@ use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
+mod stage;
 mod table;
 mod temp;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
+pub use stage::{
+    ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
+    TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
+};
 pub use table::SnowflakeTable;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
 
@@ -263,6 +268,8 @@ pub struct CatalogStore {
     root: Arc<PathBuf>,
     catalogs: Arc<dyn CatalogProviderList>,
     databases: Arc<RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>>,
+    /// `"<db>.<schema>"` -> normalized stage name -> definition.
+    stages: Arc<RwLock<HashMap<String, HashMap<String, StageDefinition>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
     /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
@@ -283,12 +290,14 @@ impl CatalogStore {
             root: Arc::new(root),
             catalogs,
             databases: Arc::new(RwLock::new(HashMap::new())),
+            stages: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
         };
         store.load_existing().await?;
+        store.load_stages().await?;
         Ok(store)
     }
 
@@ -889,6 +898,15 @@ impl CatalogStore {
         }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
+        if self
+            .stage_definition(database, schema, table)
+            .await
+            .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot create table '{database}.{schema}.{table}' because a stage with the same name already exists."
+            )));
+        }
         if let Some(existing) = schema_provider.table(&key).await? {
             if !is_emulator_table(&existing) {
                 // Snowflake keeps tables and views in one namespace and refuses to
@@ -988,6 +1006,7 @@ impl CatalogStore {
                 .write()
                 .await
                 .remove(&(key, normalize(schema)));
+            self.forget_schema_stages(database, schema).await;
             let path = self.database_path(database).join(normalize(schema));
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -1005,6 +1024,7 @@ impl CatalogStore {
                 .write()
                 .await
                 .retain(|(database, _)| database != &key);
+            self.forget_database_stages(database).await;
             let path = self.root.join(&key);
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -1250,6 +1270,7 @@ pub(crate) async fn write_batches(
             .collect::<Vec<Field>>(),
     ));
     let batches = cast_batches_to_schema(batches, &storage_schema)?;
+    enforce_text_lengths(columns, &batches)?;
     if batches.is_empty() {
         // A `CREATE TABLE ... AS SELECT` that returns no rows still creates an
         // empty table, and an empty Delta commit is not needed for that.
@@ -1261,6 +1282,64 @@ pub(crate) async fn write_batches(
         .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
         .await?;
     Ok(())
+}
+
+/// Reject a value longer than its declared `VARCHAR(n)`.
+///
+/// Snowflake raises error 100078 ("String '…' is too long and would be
+/// truncated") rather than truncating, and it does so on write — so this runs on
+/// the single funnel every insert and `CREATE TABLE … AS SELECT` passes through,
+/// not in the encoders where the row has already been stored.
+fn enforce_text_lengths(
+    columns: &[DeclaredColumn],
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> Result<(), EmulatorError> {
+    use datafusion::arrow::array::Array;
+
+    for (index, column) in columns.iter().enumerate() {
+        let SnowflakeType::Text {
+            length: Some(length),
+        } = column.snowflake_type
+        else {
+            continue;
+        };
+        // `VARCHAR` without an explicit length carries the 16 MB default and is
+        // not worth scanning on every write.
+        if length >= crate::model::types::DEFAULT_VARCHAR_LENGTH {
+            continue;
+        }
+        for batch in batches {
+            let Some(array) = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+            else {
+                continue;
+            };
+            for row in 0..array.len() {
+                if array.is_null(row) {
+                    continue;
+                }
+                let value = array.value(row);
+                if value.chars().count() as u64 > length {
+                    return Err(EmulatorError::TextTooLong {
+                        value: truncate_for_message(value),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snowflake quotes the offending value; keep the message bounded.
+fn truncate_for_message(value: &str) -> String {
+    const LIMIT: usize = 64;
+    if value.chars().count() <= LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(LIMIT).collect();
+    format!("{prefix}…")
 }
 
 pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {

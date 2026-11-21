@@ -1,4 +1,6 @@
 pub mod bindings;
+mod cast_rewrite;
+mod copy_into;
 mod ddl_rewrite;
 mod flatten_rewrite;
 mod insert_rewrite;
@@ -9,6 +11,19 @@ mod num_rewrite;
 mod num_semantics;
 mod num_udf;
 pub mod session;
+mod stage;
+mod stage_file_format;
+mod stage_reader;
+mod stage_scan;
+mod str_codec;
+mod str_convert;
+mod str_lex;
+mod str_misc;
+mod str_regexp;
+mod str_rewrite;
+mod str_semantics;
+mod str_split;
+mod str_udf;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -48,6 +63,18 @@ use self::bindings::{
 };
 use self::session::Session;
 
+/// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
+///
+/// The SQL API does not implement file transfer, so the REST handlers use this
+/// to reject those statements before execution.
+pub fn file_transfer_statement(sql: &str) -> Result<Option<&'static str>, EmulatorError> {
+    Ok(match stage::parse_text_command(sql)? {
+        Some(stage::TextStageCommand::Put(_)) => Some("PUT"),
+        Some(stage::TextStageCommand::Get(_)) => Some("GET"),
+        _ => None,
+    })
+}
+
 #[derive(Clone)]
 pub struct Engine {
     catalog: Arc<CatalogStore>,
@@ -75,14 +102,70 @@ impl Engine {
         session: &mut Session,
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        if let Some(command) = stage::parse_text_command(request.sql)? {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Unknown,
+                ));
+            }
+            return self.execute_text_stage_command(session, command).await;
+        }
+        // `COPY INTO ... FROM (SELECT ...)` cannot go through sqlparser: the
+        // parenthesised source is only understood as a stage column list, so the
+        // subquery is extracted from the statement text first.
+        if let Some(copy) = copy_into::parse_copy_from_query(request.sql)? {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::CopyInto,
+                ));
+            }
+            check_multi_statement_count(1, request.multi_statement_count)?;
+            if let Some(timezone) = &request.timezone {
+                let escaped = timezone.replace('\'', "''");
+                let _ = session
+                    .context
+                    .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
+                    .await;
+            }
+            let mut query = copy.query.clone();
+            let stage_tables = stage_scan::attach(&self.catalog, session, &mut query).await?;
+            let outcome = self
+                .copy_into_from_query(
+                    session,
+                    copy_into::CopyFromQuery {
+                        statement: copy.statement,
+                        query,
+                    },
+                    &request,
+                )
+                .await;
+            stage_tables.cleanup(session);
+            if request.timezone.is_some() {
+                let escaped = session.timezone.replace('\'', "''");
+                let _ = session
+                    .context
+                    .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
+                    .await;
+            }
+            let mut result = outcome?;
+            result.timezone = Some(session.timezone.clone());
+            return Ok(result);
+        }
         let dialect = SnowflakeDialect {};
-        let normalized_sql =
-            normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        // Escape decoding comes first: the later passes match SQL text, and a
+        // literal's contents must not look like syntax to them.
+        let decoded = str_lex::decode_literals(request.sql);
+        // Inline stage options are comma-filled before parsing, and
         // `sqlparser` has no `CREATE TRANSIENT SCHEMA`, so the keyword is
-        // blanked out before parsing and the intent is handed to the engine.
+        // blanked out and the intent is handed to the engine.
+        let normalized_sql = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
+            &stage_file_format::normalize_inline_options(&decoded),
+        ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
-        let statements = match Parser::parse_sql(&dialect, &normalized) {
+        let mut statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
                 // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
@@ -92,10 +175,11 @@ impl Engine {
                 None => return Err(EmulatorError::Parser(original)),
             },
         };
-        let mut statements = statements;
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
-        // cast targets and exponent literals. Applied once here so every
-        // statement path (select, insert, update, CTAS, describe) sees it.
+        // cast targets, exponent literals, temporal cast targets, the numeric
+        // operators and the functions the planner has no signature for. Applied
+        // once here so every statement path (select, insert, update, CTAS,
+        // describe) sees it.
         for statement in statements.iter_mut() {
             num_rewrite::rewrite_statement(statement)?;
         }
@@ -120,7 +204,7 @@ impl Engine {
         let or_alter =
             ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
         let mut last = None;
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, statement) in statements.iter_mut().enumerate() {
             let or_alter = or_alter.get(index).copied().unwrap_or(false);
             if or_alter
                 && !request.describe_only
@@ -132,10 +216,14 @@ impl Engine {
                 );
                 continue;
             }
-            last = Some(
-                self.execute_statement(session, statement, &request, &transient_schemas)
-                    .await?,
-            );
+            // `@stage` references become temporary tables that must disappear
+            // again once the statement is done.
+            let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
+            let outcome = self
+                .execute_statement(session, statement, &request, &transient_schemas)
+                .await;
+            stage_tables.cleanup(session);
+            last = Some(outcome?);
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -184,14 +272,31 @@ impl Engine {
                     .await
             }
             Statement::CreateTable(create) => self.create_table(session, create, request).await,
+            Statement::CreateStage { .. } => self.create_stage(session, statement).await,
+            Statement::List(staging) => {
+                self.list_stage(session, &staging.stage, staging.pattern.as_ref())
+                    .await
+            }
+            Statement::Remove(staging) => {
+                self.remove_stage_files(session, &staging.stage, staging.pattern.as_ref())
+                    .await
+            }
+            Statement::CopyIntoSnowflake { .. } => self.copy_into(session, statement).await,
             Statement::Drop {
                 object_type,
                 if_exists,
                 names,
                 ..
             } => {
-                self.drop_objects(session, object_type, *if_exists, names)
-                    .await
+                if matches!(
+                    object_type,
+                    datafusion::sql::sqlparser::ast::ObjectType::Stage
+                ) {
+                    self.drop_stage(session, names, *if_exists).await
+                } else {
+                    self.drop_objects(session, object_type, *if_exists, names)
+                        .await
+                }
             }
             Statement::AlterTable(alter) => {
                 self.alter_table(session, &alter.name, &alter.operations)
@@ -220,6 +325,13 @@ impl Engine {
                 ))
             }
             Statement::ShowTables { .. } => self.show_tables(session).await,
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("STAGES")) =>
+            {
+                self.show_stages(session).await
+            }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
             Statement::ShowColumns { show_options, .. } => {
@@ -637,7 +749,11 @@ impl Engine {
             self.rewrite_set_expr(session, &mut query.body).await?;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
-                .execute_query_data(session, query.to_string().as_str(), request)
+                .execute_query_data(
+                    session,
+                    &str_lex::escape_literals(&query.to_string()),
+                    request,
+                )
                 .await?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
             let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
@@ -1185,10 +1301,15 @@ impl Engine {
             LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
                 Box::pin(self.declared_expression(session, &cast.expr)).await
             }
-            LogicalExpr::ScalarFunction(function) => json_udf::function_type(function.func.name())
-                .map(|snowflake_type| {
-                    DeclaredColumn::new(function.func.name().to_string(), snowflake_type)
-                }),
+            LogicalExpr::ScalarFunction(function) => {
+                let name = function.func.name();
+                json_udf::function_type(name)
+                    .or_else(|| str_udf::function_type(name))
+                    .or_else(|| str_codec::function_type(name))
+                    .or_else(|| str_misc::function_type(name))
+                    .or_else(|| str_convert::function_type(name))
+                    .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
+            }
             _ => None,
         }
     }
@@ -1207,6 +1328,15 @@ impl Engine {
         });
         let mut columns = Vec::new();
         for name in relations {
+            // Stage tables are registered in the session context rather than the
+            // catalog, and their `$1` column is semi-structured for JSON files.
+            let relation = object_name_parts(&name).join(".");
+            if let Ok(provider) = session.context.table_provider(relation).await
+                && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
+            {
+                columns.extend(variant);
+                continue;
+            }
             let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
                 continue;
             };
@@ -1232,17 +1362,14 @@ impl Engine {
         json_rewrite::JsonContext::with_columns(columns)
     }
 
-    /// Rewrite `FLATTEN` table functions into nested `UNNEST` derived tables.
+    /// Rewrite row-generating table functions (`FLATTEN`, `SPLIT_TO_TABLE`,
+    /// `STRTOK_SPLIT_TO_TABLE`) into nested `UNNEST` derived tables.
     ///
     /// This covers every statement kind, including `INSERT ... SELECT` sources
-    /// and nested subqueries. Statements that do not mention `FLATTEN` skip the
-    /// catalog lookups entirely.
-    async fn rewrite_flatten_statement(&self, session: &Session, statement: &mut Statement) {
-        if !statement
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("flatten")
-        {
+    /// and nested subqueries. Statements that mention none of those functions
+    /// skip the catalog lookups entirely.
+    async fn rewrite_row_sources(&self, session: &Session, statement: &mut Statement) {
+        if !flatten_rewrite::mentions_row_source(&statement.to_string()) {
             return;
         }
         let mut tables = flatten_rewrite::TableColumns::default();
@@ -1344,10 +1471,11 @@ impl Engine {
         }
         let mut statement = statement.clone();
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.rewrite_flatten_statement(session, &mut statement)
-            .await;
+        self.rewrite_row_sources(session, &mut statement).await;
         self.apply_json_rewrite(session, &mut statement).await;
-        let (sql, bind_count) = rewrite_parameters(&statement.to_string());
+        str_rewrite::rewrite_statement(&mut statement);
+        let (sql, bind_count) =
+            rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, &statement, request.bindings)?;
@@ -1457,7 +1585,12 @@ impl Engine {
         let variant_rewritten =
             insert_rewrite::rewrite_insert_variant(self, session, &mut insert, request.bindings)
                 .await?;
-        let rewritten = defaults_applied || tz_rewritten || binary_rewritten || variant_rewritten;
+        let length_guarded = self.guard_insert_text_lengths(session, &mut insert).await?;
+        let rewritten = defaults_applied
+            || tz_rewritten
+            || binary_rewritten
+            || variant_rewritten
+            || length_guarded;
         let bindings_inlined = tz_rewritten && source_is_values;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
@@ -1707,6 +1840,115 @@ impl Engine {
         Ok(last)
     }
 
+    /// Wrap insert values that target a `VARCHAR(n)` column in a length guard.
+    ///
+    /// `INSERT` is planned by DataFusion through the Delta provider's
+    /// `insert_into`, which never sees `catalog::write_batches`, so the declared
+    /// length limit has to be enforced on the value expression. Snowflake raises
+    /// error 100078 instead of truncating.
+    async fn guard_insert_text_lengths(
+        &self,
+        session: &Session,
+        insert: &mut datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<bool, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::SelectItem;
+
+        // `insert.table` is a `TableObject`; only a plain table reference has a
+        // resolvable name.
+        let name = match &insert.table {
+            datafusion::sql::sqlparser::ast::TableObject::TableName(name) => name,
+            _ => return Ok(false),
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .catalog
+            .lookup_table_provider(&database, &schema, &table)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(false);
+        };
+        let declared = provider_table.columns();
+        let limits: Vec<Option<u64>> = declared
+            .iter()
+            .map(|column| match column.snowflake_type {
+                SnowflakeType::Text {
+                    length: Some(length),
+                } if length < crate::model::types::DEFAULT_VARCHAR_LENGTH => Some(length),
+                _ => None,
+            })
+            .collect();
+        if limits.iter().all(Option::is_none) {
+            return Ok(false);
+        }
+        // An explicit column list reorders the target columns.
+        let order: Vec<usize> = if insert.columns.is_empty() {
+            (0..limits.len()).collect()
+        } else {
+            insert
+                .columns
+                .iter()
+                .filter_map(|name| {
+                    let column = object_name_last(name);
+                    declared
+                        .iter()
+                        .position(|declared| declared.name.eq_ignore_ascii_case(&column))
+                })
+                .collect()
+        };
+        let limit_for = |index: usize| -> Option<i64> {
+            order
+                .get(index)
+                .and_then(|target| limits.get(*target).copied().flatten())
+                .map(|length| length as i64)
+        };
+        if (0..order.len()).all(|index| limit_for(index).is_none()) {
+            return Ok(false);
+        }
+
+        let mut guarded = false;
+        let Some(source) = insert.source.as_deref_mut() else {
+            return Ok(false);
+        };
+        match source.body.as_mut() {
+            SetExpr::Values(values) => {
+                for row in &mut values.rows {
+                    for (index, value) in row.iter_mut().enumerate() {
+                        if let Some(limit) = limit_for(index) {
+                            *value = length_guard(value.clone(), limit);
+                            guarded = true;
+                        }
+                    }
+                }
+            }
+            SetExpr::Select(select) => {
+                for (index, item) in select.projection.iter_mut().enumerate() {
+                    let Some(limit) = limit_for(index) else {
+                        continue;
+                    };
+                    match item {
+                        SelectItem::UnnamedExpr(expr) => {
+                            *expr = length_guard(expr.clone(), limit);
+                            guarded = true;
+                        }
+                        SelectItem::ExprWithAlias { expr, .. } => {
+                            *expr = length_guard(expr.clone(), limit);
+                            guarded = true;
+                        }
+                        // A wildcard or qualified wildcard spreads an unknown
+                        // number of columns; leave it to the planner.
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(guarded)
+    }
+
     async fn execute_update(
         &self,
         session: &mut Session,
@@ -1796,13 +2038,15 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
-        self.rewrite_flatten_statement(session, &mut statement)
-            .await;
+        self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
+        str_rewrite::rewrite_statement(&mut statement);
+        cast_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, bind_count) = rewrite_parameters(&statement.to_string());
+        let (sql, bind_count) =
+            rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();
@@ -1924,7 +2168,8 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let (sql, bind_count) = rewrite_parameters(sql);
+        let sql = self.rewrite_string_functions_in_sql(sql)?;
+        let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let params = match decoded {
@@ -1944,6 +2189,38 @@ impl Engine {
             )
             .await?;
         Ok((output.columns, output.batches, output.tz_offsets))
+    }
+
+    /// Apply the string-function rewrite to a raw SQL statement.
+    ///
+    /// [`execute_query_data`] is handed text by the CTAS and `INSERT … SELECT`
+    /// paths rather than an AST, so the rewrite that every other path gets from
+    /// [`str_rewrite::rewrite_statement`] has to be re-applied here; without it
+    /// the same expression would behave differently inside a CTAS. An
+    /// unparseable statement is passed through unchanged so the normal error
+    /// path still reports it.
+    fn rewrite_string_functions_in_sql(&self, sql: &str) -> Result<String, EmulatorError> {
+        let dialect = SnowflakeDialect {};
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
+            &str_lex::decode_literals(sql),
+        ));
+        let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
+            // Leave unparseable SQL untouched: the normal planning path reports
+            // the parse error with better context than this helper could.
+            tracing::debug!("string rewrite skipped; SQL does not parse: {sql}");
+            return Ok(sql.to_string());
+        };
+        for statement in &mut statements {
+            str_rewrite::rewrite_statement(statement);
+            cast_rewrite::rewrite_statement(statement);
+        }
+        Ok(str_lex::escape_literals(
+            &statements
+                .iter()
+                .map(|statement| statement.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ))
     }
 
     async fn run_sql(
@@ -2488,7 +2765,7 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
                 return None;
             };
             for element in &select.from {
-                if flatten_rewrite::is_flatten_factor(&element.relation) {
+                if flatten_rewrite::is_row_source_factor(&element.relation) {
                     continue;
                 }
                 return Some((alias, row_source_identity(&element.relation)?.1));
@@ -3463,6 +3740,18 @@ fn object_name_parts(name: &ObjectName) -> Vec<String> {
 
 fn object_name_last(name: &ObjectName) -> String {
     object_name_parts(name).last().cloned().unwrap_or_default()
+}
+
+/// `sf_str_check_length(value, limit)`: passes the value through, or raises
+/// Snowflake's "String … is too long" error (100078).
+fn length_guard(value: SqlExpr, limit: i64) -> SqlExpr {
+    str_udf::function_expr(
+        "sf_str_check_length",
+        vec![
+            value,
+            SqlExpr::Value(SqlValue::Number(limit.to_string(), false).into()),
+        ],
+    )
 }
 
 fn rewrite_session_functions(sql: &str, session: &Session) -> String {

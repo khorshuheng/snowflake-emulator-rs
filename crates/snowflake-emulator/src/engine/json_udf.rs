@@ -47,6 +47,12 @@ pub enum JsonFunction {
     AsObject,
     AsArray,
     AsVarchar,
+    IsVarchar,
+    IsNumber,
+    IsInteger,
+    IsDecimal,
+    IsDouble,
+    IsBoolean,
     ToArray,
     ToObject,
     Get,
@@ -95,6 +101,12 @@ impl JsonFunction {
             Self::AsObject => "as_object",
             Self::AsArray => "as_array",
             Self::AsVarchar => "as_varchar",
+            Self::IsVarchar => "is_varchar",
+            Self::IsNumber => "is_number",
+            Self::IsInteger => "is_integer",
+            Self::IsDecimal => "is_decimal",
+            Self::IsDouble => "is_double",
+            Self::IsBoolean => "is_boolean",
             Self::ToArray => "to_array",
             Self::ToObject => "to_object",
             Self::Get => "get",
@@ -234,6 +246,12 @@ impl ScalarUDFImpl for JsonUdf {
             JsonFunction::IsObject
             | JsonFunction::IsArray
             | JsonFunction::IsNullValue
+            | JsonFunction::IsVarchar
+            | JsonFunction::IsNumber
+            | JsonFunction::IsInteger
+            | JsonFunction::IsDecimal
+            | JsonFunction::IsDouble
+            | JsonFunction::IsBoolean
             | JsonFunction::JsonEq => DataType::Boolean,
             JsonFunction::CastNumber => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             JsonFunction::CastDecimal => {
@@ -272,11 +290,36 @@ impl ScalarUDFImpl for JsonUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
             }
-            JsonFunction::IsObject | JsonFunction::IsArray | JsonFunction::IsNullValue => {
+            JsonFunction::IsObject
+            | JsonFunction::IsArray
+            | JsonFunction::IsNullValue
+            | JsonFunction::IsVarchar
+            | JsonFunction::IsNumber
+            | JsonFunction::IsInteger
+            | JsonFunction::IsDecimal
+            | JsonFunction::IsDouble
+            | JsonFunction::IsBoolean => {
                 let parsed = parse_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for value in parsed {
                     output.push(value.map(|value| match self.function {
+                        JsonFunction::IsVarchar => {
+                            matches!(value, serde_json::Value::String(_))
+                        }
+                        JsonFunction::IsNumber => value.is_number(),
+                        JsonFunction::IsInteger => {
+                            crate::model::json::number_kind(&value)
+                                == Some(crate::model::json::NumberKind::Integer)
+                        }
+                        JsonFunction::IsDecimal => {
+                            crate::model::json::number_kind(&value)
+                                == Some(crate::model::json::NumberKind::Decimal)
+                        }
+                        JsonFunction::IsDouble => {
+                            crate::model::json::number_kind(&value)
+                                == Some(crate::model::json::NumberKind::Double)
+                        }
+                        JsonFunction::IsBoolean => value.is_boolean(),
                         JsonFunction::IsObject => value.is_object(),
                         JsonFunction::IsArray => value.is_array(),
                         _ => value.is_null(),
@@ -1316,6 +1359,12 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::ArraySize,
         JsonFunction::TypeOf,
         JsonFunction::IsObject,
+        JsonFunction::IsVarchar,
+        JsonFunction::IsNumber,
+        JsonFunction::IsInteger,
+        JsonFunction::IsDecimal,
+        JsonFunction::IsDouble,
+        JsonFunction::IsBoolean,
         JsonFunction::IsArray,
         JsonFunction::IsNullValue,
         JsonFunction::StripNullValue,
