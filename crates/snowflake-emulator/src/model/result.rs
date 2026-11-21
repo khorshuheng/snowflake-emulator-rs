@@ -240,6 +240,19 @@ impl QueryResult {
         ))
     }
 
+    /// The first number of a DML result, i.e. `number of rows inserted`.
+    ///
+    /// [`Self::count_value`] reads the internal `count` column a planned write
+    /// produces; a result built by [`Self::dml`] carries a Snowflake-named
+    /// column instead.
+    pub fn dml_first_count(&self) -> u64 {
+        self.batches
+            .first()
+            .and_then(|batch| batch.column(0).as_any().downcast_ref::<UInt64Array>())
+            .and_then(|values| values.iter().flatten().next())
+            .unwrap_or(0)
+    }
+
     pub fn count_value(&self) -> u64 {
         let Some(batch) = self.batches.first() else {
             return 0;

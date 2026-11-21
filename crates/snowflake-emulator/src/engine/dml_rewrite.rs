@@ -16,8 +16,8 @@
 //! statements. See `docs/dml.md`.
 
 use datafusion::sql::sqlparser::ast::{
-    Delete, Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
-    TableFactor, Value,
+    Delete, Expr, FromTable, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
+    TableAlias, TableFactor, Value,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -55,6 +55,146 @@ pub fn split(sql: &str) -> Result<Option<Split>, EmulatorError> {
         return split_multi_table_insert(sql);
     }
     split_conditional_overwrite(sql)
+}
+
+/// Split a request into its statements, keeping each statement's text.
+///
+/// The rewrites below parse with the token API, which stops at the end of the
+/// statement it recognises; handing them a whole multi-statement request would
+/// silently drop the statements after it. A `;` inside a literal, a quoted
+/// identifier, a dollar-quoted string or a comment does not split.
+pub fn statement_texts(sql: &str) -> Vec<String> {
+    let characters = sql.chars().collect::<Vec<_>>();
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    let mut quote: Option<char> = None;
+    let mut dollar: Option<String> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let push = |current: &mut String, pieces: &mut Vec<String>| {
+        let piece = current.trim();
+        if !piece.is_empty() {
+            pieces.push(piece.to_string());
+        }
+        current.clear();
+    };
+    while index < characters.len() {
+        let character = characters[index];
+        if line_comment {
+            current.push(character);
+            if character == '\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            current.push(character);
+            if character == '*' && characters.get(index + 1) == Some(&'/') {
+                current.push('/');
+                index += 2;
+                block_comment = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(open) = quote {
+            current.push(character);
+            if character == open {
+                if characters.get(index + 1) == Some(&open) {
+                    current.push(open);
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(tag) = &dollar {
+            if character == '$' {
+                let rest = characters[index..].iter().collect::<String>();
+                if rest.starts_with(tag.as_str()) {
+                    current.push_str(tag);
+                    index += tag.chars().count();
+                    dollar = None;
+                    continue;
+                }
+            }
+            current.push(character);
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                current.push(character);
+                index += 1;
+            }
+            '-' if characters.get(index + 1) == Some(&'-') => {
+                line_comment = true;
+                current.push(character);
+                index += 1;
+            }
+            '/' if characters.get(index + 1) == Some(&'*') => {
+                block_comment = true;
+                current.push(character);
+                index += 1;
+            }
+            '$' => match dollar_tag(&characters, index) {
+                Some(tag) => {
+                    current.push_str(&tag);
+                    index += tag.chars().count();
+                    dollar = Some(tag);
+                }
+                None => {
+                    current.push(character);
+                    index += 1;
+                }
+            },
+            ';' => {
+                push(&mut current, &mut pieces);
+                index += 1;
+            }
+            _ => {
+                current.push(character);
+                index += 1;
+            }
+        }
+    }
+    push(&mut current, &mut pieces);
+    pieces
+}
+
+/// The `$tag$` opener of a dollar-quoted string that starts at `start`.
+fn dollar_tag(characters: &[char], start: usize) -> Option<String> {
+    if characters.get(start) != Some(&'$') {
+        return None;
+    }
+    let mut index = start + 1;
+    while let Some(character) = characters.get(index) {
+        if *character == '$' {
+            return Some(characters[start..=index].iter().collect());
+        }
+        if !(character.is_ascii_alphanumeric() || *character == '_') {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// A rewrite has to consume the whole statement; anything left over means the
+/// caller handed it a request it does not understand.
+fn expect_end(parser: &Parser) -> Result<(), EmulatorError> {
+    match &parser.peek_token_ref().token {
+        Token::EOF | Token::Whitespace(_) => Ok(()),
+        token => Err(EmulatorError::Sql(format!(
+            "unexpected input after the statement: {token}"
+        ))),
+    }
 }
 
 /// `INSERT [OVERWRITE] {ALL|FIRST}` starts a multi-table insert.
@@ -137,6 +277,23 @@ fn split_conditional_overwrite(sql: &str) -> Result<Option<Split>, EmulatorError
             .map_err(EmulatorError::Parser)?;
         let _ = parser.parse_keyword(Keyword::AS);
         let delta = parser.parse_identifier().map_err(EmulatorError::Parser)?;
+        // The USING query may not reference its own alias: inlining it would
+        // expand the query into itself. Snowflake refuses the same statement
+        // ("The USING query can't reference the target alias").
+        let mut relations = Vec::new();
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(&query, |name| {
+            relations.push(last_ident(name));
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        if relations
+            .iter()
+            .any(|relation| relation.eq_ignore_ascii_case(&delta.value))
+        {
+            return Err(EmulatorError::Unsupported(format!(
+                "the USING query cannot reference its own alias '{}'",
+                delta.value
+            )));
+        }
         Some((query, delta))
     } else {
         None
@@ -167,6 +324,7 @@ fn split_conditional_overwrite(sql: &str) -> Result<Option<Split>, EmulatorError
         Vec::new()
     };
     let source = parser.parse_query().map_err(EmulatorError::Parser)?;
+    expect_end(&parser)?;
 
     // The target alias is only a spelling in the predicate: DataFusion cannot
     // resolve a `DELETE` alias, so qualify with the table name instead.
@@ -174,7 +332,7 @@ fn split_conditional_overwrite(sql: &str) -> Result<Option<Split>, EmulatorError
         replace_qualifier(&mut predicate, &alias.value, &last_ident(&target));
     }
     if let Some((query, delta)) = &using {
-        inline_relation(&mut predicate, &delta.value, query);
+        inline_relation(&mut predicate, &delta.value, query)?;
     }
 
     let predicate_text = predicate.to_string();
@@ -189,7 +347,7 @@ fn split_conditional_overwrite(sql: &str) -> Result<Option<Split>, EmulatorError
         && let Statement::Insert(insert) = &mut insert
         && let Some(source) = insert.source.as_mut()
     {
-        inline_relation_in_query(source, &delta.value, query);
+        inline_relation_in_query(source, &delta.value, query)?;
     }
     Ok(Some(Split {
         kind: SplitKind::ConditionalOverwrite,
@@ -302,6 +460,7 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
         }
     }
     let source = parser.parse_query().map_err(EmulatorError::Parser)?;
+    expect_end(&parser)?;
     if branches.iter().all(|branch| branch.into.is_empty()) {
         return Err(EmulatorError::Sql(
             "multi-table INSERT has no INTO clause".to_string(),
@@ -507,20 +666,23 @@ fn replace_qualifier(expr: &mut Expr, alias: &str, table: &str) {
     let _ = expr.visit(&mut visitor);
 }
 
+/// One replacement's worth of nesting. A self-referential `USING` query is
+/// rejected before this runs, so the budget is a backstop: without it a query
+/// that reaches itself through an alias chain would expand until memory runs out
+/// (which terminated the process once).
+const INLINE_BUDGET: usize = 64;
+
 /// Replace every table reference to `alias` with `query` itself, keeping the
 /// alias so qualified columns still resolve.
-fn inline_relation(expr: &mut Expr, alias: &str, query: &Query) {
+fn inline_relation(expr: &mut Expr, alias: &str, query: &Query) -> Result<(), EmulatorError> {
     use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut};
     struct Rewriter<'a> {
         alias: &'a str,
         query: &'a Query,
+        budget: usize,
     }
-    impl VisitorMut for Rewriter<'_> {
-        type Break = ();
-        fn pre_visit_table_factor(
-            &mut self,
-            factor: &mut TableFactor,
-        ) -> std::ops::ControlFlow<()> {
+    impl Rewriter<'_> {
+        fn rewrite(&mut self, factor: &mut TableFactor) -> std::ops::ControlFlow<()> {
             if let TableFactor::Table { name, .. } = factor
                 && name.0.len() == 1
                 && name
@@ -529,6 +691,10 @@ fn inline_relation(expr: &mut Expr, alias: &str, query: &Query) {
                     .and_then(|part| part.as_ident())
                     .is_some_and(|ident| ident.value.eq_ignore_ascii_case(self.alias))
             {
+                if self.budget == 0 {
+                    return std::ops::ControlFlow::Break(());
+                }
+                self.budget -= 1;
                 *factor = TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(self.query.clone()),
@@ -544,15 +710,39 @@ fn inline_relation(expr: &mut Expr, alias: &str, query: &Query) {
             std::ops::ControlFlow::Continue(())
         }
     }
-    let mut visitor = Rewriter { alias, query };
+    impl VisitorMut for Rewriter<'_> {
+        type Break = ();
+        fn pre_visit_table_factor(
+            &mut self,
+            factor: &mut TableFactor,
+        ) -> std::ops::ControlFlow<()> {
+            self.rewrite(factor)
+        }
+    }
+    let mut visitor = Rewriter {
+        alias,
+        query,
+        budget: INLINE_BUDGET,
+    };
     let _ = expr.visit(&mut visitor);
+    if visitor.budget == 0 {
+        return Err(EmulatorError::Unsupported(format!(
+            "the USING relation '{alias}' expands more than {INLINE_BUDGET} times"
+        )));
+    }
+    Ok(())
 }
 
-fn inline_relation_in_query(query: &mut Query, alias: &str, using: &Query) {
+fn inline_relation_in_query(
+    query: &mut Query,
+    alias: &str,
+    using: &Query,
+) -> Result<(), EmulatorError> {
     use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut};
     struct Rewriter<'a> {
         alias: &'a str,
         query: &'a Query,
+        budget: usize,
     }
     impl VisitorMut for Rewriter<'_> {
         type Break = ();
@@ -568,6 +758,10 @@ fn inline_relation_in_query(query: &mut Query, alias: &str, using: &Query) {
                     .and_then(|part| part.as_ident())
                     .is_some_and(|ident| ident.value.eq_ignore_ascii_case(self.alias))
             {
+                if self.budget == 0 {
+                    return std::ops::ControlFlow::Break(());
+                }
+                self.budget -= 1;
                 *factor = TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(self.query.clone()),
@@ -586,8 +780,15 @@ fn inline_relation_in_query(query: &mut Query, alias: &str, using: &Query) {
     let mut visitor = Rewriter {
         alias,
         query: using,
+        budget: INLINE_BUDGET,
     };
     let _ = query.visit(&mut visitor);
+    if visitor.budget == 0 {
+        return Err(EmulatorError::Unsupported(format!(
+            "the USING relation '{alias}' expands more than {INLINE_BUDGET} times"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject a `DELETE` whose predicate would be turned into a join by DataFusion.
@@ -617,6 +818,91 @@ pub async fn guard_delete_predicate(
     Ok(())
 }
 
+/// What a `DELETE` predicate amounts to.
+///
+/// DataFusion calls the table provider's `delete_from` with the filters it could
+/// push into the scan. A predicate it can fold to a boolean constant leaves *no*
+/// filter, and the provider then deletes every row — `DELETE … WHERE 1 = 0`
+/// removed the whole table before this check existed. The match count is
+/// therefore evaluated here, and the statement is reduced to one of three cases
+/// the provider cannot get wrong.
+pub enum DeleteKind {
+    /// The predicate matches no row.
+    Nothing,
+    /// The predicate matches every row.
+    Everything,
+    /// A selective predicate that reaches the provider as a filter.
+    Filtered,
+}
+
+/// Classify a `DELETE` by evaluating its predicate.
+pub async fn classify_delete(
+    engine: &crate::engine::Engine,
+    session: &mut crate::engine::session::Session,
+    request: &crate::engine::ExecuteRequest<'_>,
+    delete: &Delete,
+) -> Result<DeleteKind, EmulatorError> {
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    let Some(table) = tables.first() else {
+        return Ok(DeleteKind::Filtered);
+    };
+    let Some(selection) = &delete.selection else {
+        return Ok(DeleteKind::Everything);
+    };
+    // A joined target cannot be counted through its own `FROM` clause; leave it
+    // to the planner, which rejects the shape.
+    if !table.joins.is_empty() || tables.len() != 1 {
+        return Ok(DeleteKind::Filtered);
+    }
+    let table = table.relation.to_string();
+    let total = count_rows(
+        engine,
+        session,
+        request,
+        &format!("SELECT COUNT(*) FROM {table}"),
+    )
+    .await?;
+    if total == 0 {
+        return Ok(DeleteKind::Nothing);
+    }
+    let matched = count_rows(
+        engine,
+        session,
+        request,
+        &format!("SELECT COUNT(*) FROM {table} WHERE ({selection})"),
+    )
+    .await?;
+    Ok(if matched == 0 {
+        DeleteKind::Nothing
+    } else if matched >= total {
+        DeleteKind::Everything
+    } else {
+        DeleteKind::Filtered
+    })
+}
+
+async fn count_rows(
+    engine: &crate::engine::Engine,
+    session: &mut crate::engine::session::Session,
+    request: &crate::engine::ExecuteRequest<'_>,
+    sql: &str,
+) -> Result<i64, EmulatorError> {
+    let (_, batches, _) = engine.execute_query_data(session, sql, request).await?;
+    Ok(batches
+        .first()
+        .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
+        .and_then(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .map(|values| values.value(0))
+        })
+        .unwrap_or(0))
+}
+
 /// Evaluate every `x IN (SELECT …)` and inline the values, so the predicate can
 /// be pushed into the table provider.
 async fn fold_in_subqueries(
@@ -626,9 +912,17 @@ async fn fold_in_subqueries(
     expr: &mut Expr,
 ) -> Result<(), EmulatorError> {
     use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut};
+    /// Whole-condition placeholder, so an empty subquery can become `FALSE`
+    /// rather than a comparison inside an empty list (which does not parse).
+    struct Placeholder {
+        marker: String,
+        left: String,
+        subquery: Query,
+        negated: bool,
+    }
     struct Collector {
         found: bool,
-        placeholders: Vec<(String, Query, bool)>,
+        placeholders: Vec<Placeholder>,
     }
     impl VisitorMut for Collector {
         type Break = ();
@@ -640,14 +934,14 @@ async fn fold_in_subqueries(
             } = expr
             {
                 self.found = true;
-                let name = format!("__sf_inline_{}", self.placeholders.len());
-                self.placeholders
-                    .push((name.clone(), (**subquery).clone(), *negated));
-                *expr = Expr::InList {
-                    expr: left.clone(),
-                    list: vec![Expr::Value(Value::Placeholder(name).into())],
+                let marker = format!("__sf_inline_{}", self.placeholders.len());
+                self.placeholders.push(Placeholder {
+                    marker: marker.clone(),
+                    left: left.to_string(),
+                    subquery: (**subquery).clone(),
                     negated: *negated,
-                };
+                });
+                *expr = Expr::Value(Value::Placeholder(marker).into());
             }
             std::ops::ControlFlow::Continue(())
         }
@@ -661,8 +955,8 @@ async fn fold_in_subqueries(
         return Ok(());
     }
     let mut text = expr.to_string();
-    for (name, subquery, negated) in collector.placeholders {
-        let sql = format!("SELECT * FROM ({subquery}) AS __sf_inline");
+    for placeholder in collector.placeholders {
+        let sql = format!("SELECT * FROM ({}) AS __sf_inline", placeholder.subquery);
         let (columns, batches, _) = engine.execute_query_data(session, &sql, request).await?;
         if columns.len() != 1 {
             return Err(EmulatorError::Unsupported(
@@ -674,20 +968,29 @@ async fn fold_in_subqueries(
             for row in 0..batch.num_rows() {
                 values.push(literal_of(batch.column(0), row));
             }
+            if values.len() > MAX_FOLDED_VALUES {
+                return Err(EmulatorError::Unsupported(format!(
+                    "IN (SELECT …) returned more than {MAX_FOLDED_VALUES} rows, which cannot be                      folded into a pushable predicate"
+                )));
+            }
         }
+        // `x IN (<empty>)` is false and `x NOT IN (<empty>)` is true; neither can
+        // be spelled as an empty list, so the whole condition becomes a literal.
         let replacement = if values.is_empty() {
-            // `x IN (<empty>)` is false and `x NOT IN (<empty>)` is true, but an
-            // empty `IN ()` list does not parse; the idempotent spelling is a
-            // comparison against the value itself.
-            if negated {
-                "1 = 1".to_string()
+            if placeholder.negated {
+                "(TRUE)".to_string()
             } else {
-                "1 = 0".to_string()
+                "(FALSE)".to_string()
             }
         } else {
-            values.join(", ")
+            format!(
+                "({} {}IN ({}))",
+                placeholder.left,
+                if placeholder.negated { "NOT " } else { "" },
+                values.join(", ")
+            )
         };
-        text = text.replace(&name, &replacement);
+        text = text.replace(&placeholder.marker, &replacement);
     }
     *expr = Parser::new(&SnowflakeDialect {})
         .try_with_sql(&text)
@@ -696,6 +999,10 @@ async fn fold_in_subqueries(
         .map_err(EmulatorError::Parser)?;
     Ok(())
 }
+
+/// How many values an `IN (SELECT …)` fold may produce. The folded list is a
+/// SQL text that is re-parsed, so it cannot grow with the table.
+const MAX_FOLDED_VALUES: usize = 10_000;
 
 /// A SQL literal for one cell of a result set.
 fn literal_of(array: &datafusion::arrow::array::ArrayRef, row: usize) -> String {

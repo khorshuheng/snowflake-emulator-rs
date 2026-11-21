@@ -218,17 +218,31 @@ impl Engine {
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
         // Two statements have no shape in `sqlparser`: conditional overwrite
-        // (`INSERT OVERWRITE … DELETING WHERE`) and the multi-table insert. Both
-        // are expanded here into the statements that have the documented
-        // semantics; everything else goes through the normal parser.
-        let split = dml_rewrite::split(&normalized)?;
-        let split_kind = split.as_ref().map(|split| split.kind);
-        let single_user_statement = split.is_some();
-        let mut statements = match split {
-            Some(split) => split.statements,
-            None => match Parser::parse_sql(&dialect, &normalized) {
-                Ok(statements) => statements,
-                Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
+        // (`INSERT OVERWRITE … DELETING WHERE`) and the multi-table insert. The
+        // request is taken one statement at a time: each piece is either
+        // expanded by `dml_rewrite` into the statements that have the documented
+        // semantics, or parsed normally. Parsing the whole text at once and
+        // rewriting only its first statement would drop the rest.
+        let pieces = dml_rewrite::statement_texts(&normalized);
+        let mut statements: Vec<Statement> = Vec::new();
+        // `sqlparser` drops `OR ALTER` for `CREATE TABLE`, so it is recovered per
+        // statement text.
+        let mut or_alter_flags: Vec<bool> = Vec::new();
+        // One entry per request statement: the range of generated statements and
+        // whether they came from a multi-table insert.
+        let mut piece_ranges: Vec<(usize, usize, bool)> = Vec::new();
+        for piece in &pieces {
+            let start = statements.len();
+            if let Some(split) = dml_rewrite::split(piece)? {
+                let multi = split.kind == dml_rewrite::SplitKind::MultiTableInsert;
+                statements.extend(split.statements);
+                or_alter_flags.resize(statements.len(), false);
+                piece_ranges.push((start, statements.len(), multi));
+                continue;
+            }
+            let parsed = match Parser::parse_sql(&dialect, piece) {
+                Ok(parsed) => parsed,
+                Err(original) => match ddl_rewrite::rewrite_names_only_ctas(piece) {
                     // `CREATE TABLE t (a, b) AS SELECT ...` has no column types;
                     // the rewrite adds a placeholder type so the statement can be
                     // parsed.
@@ -236,8 +250,14 @@ impl Engine {
                         .map_err(|_| EmulatorError::Parser(original))?,
                     None => return Err(EmulatorError::Parser(original)),
                 },
-            },
-        };
+            };
+            let flags = ddl_rewrite::create_or_alter_flags(piece, parsed.len()).unwrap_or_default();
+            for (index, statement) in parsed.into_iter().enumerate() {
+                or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
+                statements.push(statement);
+            }
+            piece_ranges.push((start, statements.len(), false));
+        }
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
         // cast targets, exponent literals, temporal cast targets, the numeric
         // operators and the functions the planner has no signature for. Applied
@@ -252,11 +272,9 @@ impl Engine {
                 StatementKind::Unknown,
             ));
         }
-        // A rewrite produced several statements from one user statement, so the
-        // client's multi-statement count does not apply.
-        if !single_user_statement {
-            check_multi_statement_count(statements.len(), request.multi_statement_count)?;
-        }
+        // The count the client sets refers to the statements it sent, not to the
+        // ones a rewrite produced.
+        check_multi_statement_count(pieces.len(), request.multi_statement_count)?;
 
         if let Some(timezone) = &request.timezone {
             let escaped = timezone.replace('\'', "''");
@@ -266,19 +284,14 @@ impl Engine {
                 .await;
         }
 
-        // sqlparser drops `OR ALTER` for `CREATE TABLE`, so it is recovered from
-        // the statement text.
-        let or_alter =
-            ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
-        let mut last = None;
-        let mut multi_table_counts: Vec<u64> = Vec::new();
+        let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
         for (index, statement) in statements.iter_mut().enumerate() {
-            let or_alter = or_alter.get(index).copied().unwrap_or(false);
+            let or_alter = or_alter_flags.get(index).copied().unwrap_or(false);
             if or_alter
                 && !request.describe_only
                 && let Statement::CreateTable(create) = statement
             {
-                last = Some(
+                results.push(
                     self.create_or_alter_table(session, create, &request)
                         .await?,
                 );
@@ -293,12 +306,7 @@ impl Engine {
                 Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
                     .await;
             stage_tables.cleanup(session);
-            let result = outcome?;
-            if split_kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && result.kind.is_dml()
-            {
-                multi_table_counts.push(result.count_value());
-            }
-            last = Some(result);
+            results.push(outcome?);
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -307,11 +315,24 @@ impl Engine {
                 .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
                 .await;
         }
-        let mut last = last.expect("at least one statement was parsed");
-        if split_kind == Some(dml_rewrite::SplitKind::MultiTableInsert) {
-            // A multi-table insert reports one total, because the number of
-            // columns Snowflake returns for it is not documented.
-            let total: u64 = multi_table_counts.iter().sum();
+        // A multi-table insert reports one total, because the number of columns
+        // Snowflake returns for it is not documented. Only the inserted rows
+        // count: the `TRUNCATE`s of `OVERWRITE` are their own statements and
+        // would each contribute a row.
+        let multi_total = piece_ranges
+            .last()
+            .copied()
+            .filter(|(_, _, multi)| *multi)
+            .map(|(start, end, _)| {
+                statements[start..end]
+                    .iter()
+                    .zip(results[start..end].iter())
+                    .filter(|(statement, _)| matches!(statement, Statement::Insert(_)))
+                    .map(|(_, result)| result.dml_first_count())
+                    .sum::<u64>()
+            });
+        let mut last = results.pop().expect("at least one statement was parsed");
+        if let Some(total) = multi_total {
             last = QueryResult::dml(
                 Uuid::new_v4().to_string(),
                 StatementKind::Insert,
@@ -515,13 +536,43 @@ impl Engine {
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(delete) => {
-                // DataFusion plans a subquery predicate as a join and then hands
-                // the provider no filter at all, which deletes every row; the
-                // guard folds what it can and refuses the rest.
+                // DataFusion plans a subquery predicate as a join and drops a
+                // predicate it can fold to a constant; both hand the provider no
+                // filter at all, which deletes every row. The guard folds the
+                // subqueries it can, refuses the rest, and decides what the
+                // predicate means before anything is written.
                 let mut delete = delete.clone();
                 dml_rewrite::guard_delete_predicate(self, session, request, &mut delete).await?;
-                Box::pin(self.execute_query(session, &Statement::Delete(delete), kind, request))
-                    .await
+                match dml_rewrite::classify_delete(self, session, request, &delete).await? {
+                    dml_rewrite::DeleteKind::Nothing => Ok(QueryResult::dml(
+                        Uuid::new_v4().to_string(),
+                        StatementKind::Delete,
+                        vec![0],
+                    )),
+                    dml_rewrite::DeleteKind::Everything => {
+                        // The predicate is true for every row, so the delete does
+                        // not need one; a constant predicate would be folded away
+                        // and the provider would receive no filter at all.
+                        let mut delete = delete.clone();
+                        delete.selection = None;
+                        Box::pin(self.execute_query(
+                            session,
+                            &Statement::Delete(delete),
+                            kind,
+                            request,
+                        ))
+                        .await
+                    }
+                    dml_rewrite::DeleteKind::Filtered => {
+                        Box::pin(self.execute_query(
+                            session,
+                            &Statement::Delete(delete),
+                            kind,
+                            request,
+                        ))
+                        .await
+                    }
+                }
             }
             Statement::Query(_) => {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
@@ -2589,12 +2640,11 @@ impl Engine {
         update: &datafusion::sql::sqlparser::ast::Update,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        // DataFusion has no `UPDATE … FROM`; the rows are computed and applied
-        // one at a time, which is the only write path that can join.
-        if update.from.is_some() {
-            return Box::pin(self.execute_update_from(session, update, request)).await;
-        }
         let mut update = update.clone();
+        // The value rules of the column (hex text, JSON canonicalisation, the
+        // declared length, the hidden `TIMESTAMP_TZ` offset) are rewrite passes
+        // over the assignments, so they have to run for `UPDATE … FROM` too:
+        // that path writes through the Delta provider as well.
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
         let binary_rewritten =
@@ -2603,6 +2653,11 @@ impl Engine {
         let variant_rewritten =
             insert_rewrite::rewrite_update_variant(self, session, &mut update).await?;
         let length_guarded = self.guard_update_text_lengths(session, &mut update).await?;
+        // DataFusion has no `UPDATE … FROM`; the rows are computed and applied
+        // one at a time, which is the only write path that can join.
+        if update.from.is_some() {
+            return Box::pin(self.execute_update_from(session, &update, request)).await;
+        }
         self.rewrite_update_functions(session, &mut update).await?;
         let statement = Statement::Update(update);
         if tz_rewritten {
@@ -2655,9 +2710,11 @@ impl Engine {
                 "{database}.{schema}.{table}"
             )));
         };
+        // The session state does not change between the row updates, so it is
+        // built once instead of once per row.
+        let state = session.context.state();
         let mut updated = 0u64;
         for row in updates {
-            let state = session.context.state();
             let plan = provider
                 .update(&state, row.assignments, vec![row.filter])
                 .await?;

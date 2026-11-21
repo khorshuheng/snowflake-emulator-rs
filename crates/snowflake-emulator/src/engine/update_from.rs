@@ -14,27 +14,37 @@
 //! * `ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE` turns a multi-joined row into an
 //!   error instead of an update.
 //!
+//! Every value is cast to its column's storage type, and every `NOT NULL`
+//! assignment is checked, *before* the first write, so a statement that would be
+//! rejected leaves the table untouched. The residual window is a writer/IO
+//! failure in the middle of the per-row commits, which the emulator has no
+//! transaction to roll back.
+//!
 //! Cost: one Delta commit per distinct matched row. The alternative — rewriting
 //! the whole table — would make `CHANGES` report every row and lose the hidden
 //! `TIMESTAMP_TZ` offsets, so the slow-but-faithful path wins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
 use datafusion::sql::sqlparser::ast::{
-    AssignmentTarget, ObjectName, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
+    AssignmentTarget, Expr, ObjectName, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
 
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
 use crate::engine::{Engine, ExecuteRequest, resolve_table_name};
 use crate::error::EmulatorError;
+use crate::model::types::{HIDDEN_OFFSET_PREFIX, is_hidden_column};
 
 /// The update to apply to one target row.
 pub struct RowUpdate {
-    /// `IS NOT DISTINCT FROM` on every visible column of the current row.
+    /// Equality on every visible column of the current row.
     pub filter: LogicalExpr,
     /// One literal per column the statement assigns.
     pub assignments: Vec<(String, LogicalExpr)>,
@@ -44,9 +54,20 @@ pub struct RowUpdate {
     pub values: Vec<String>,
 }
 
+/// One `SET` target, with everything needed to cast and validate its value.
+struct Target {
+    /// Column name the write addresses (a visible column or a hidden one).
+    name: String,
+    /// Arrow type the storage expects.
+    storage_type: DataType,
+    /// Declared `NOT NULL`.
+    nullable: bool,
+}
+
 /// One group of joined rows, i.e. one target row.
 struct Group {
     matches: u64,
+    first: usize,
     current: Vec<ScalarValue>,
     assigned: Vec<ScalarValue>,
 }
@@ -111,25 +132,91 @@ pub async fn rows_to_update(
             "UPDATE … FROM on a non-Delta table".to_string(),
         ));
     };
-    let columns = provider_table
-        .columns()
+    let declared = provider_table.columns().to_vec();
+    let columns = declared
         .iter()
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
-    let assigned = update
-        .assignments
+    // The `TIMESTAMP_TZ` offsets a tz assignment writes alongside its instant.
+    let tz_columns = declared
         .iter()
-        .filter_map(|assignment| {
-            let AssignmentTarget::ColumnName(target) = &assignment.target else {
-                return None;
-            };
-            let name = object_name_last(target);
-            columns
-                .iter()
-                .find(|column| column.eq_ignore_ascii_case(&name))
-                .cloned()
+        .filter(|column| {
+            matches!(
+                column.snowflake_type,
+                crate::model::types::SnowflakeType::TimestampTz { .. }
+            )
         })
+        .cloned()
         .collect::<Vec<_>>();
+    let source_tz = relation_tz_columns(engine, session, from_tables).await;
+
+    let mut targets: Vec<Target> = Vec::new();
+    let mut projections: Vec<String> = Vec::new();
+    // The result layer strips every column whose name looks hidden, so a hidden
+    // offset is projected under a name of its own.
+    let mut offset_projection = Vec::new();
+    // The instant expression of every `TIMESTAMP_TZ` column assignment, so the
+    // hidden offset that follows it can be taken from the same row.
+    let mut tz_instants: HashMap<String, Expr> = HashMap::new();
+    for assignment in &update.assignments {
+        let AssignmentTarget::ColumnName(target_name) = &assignment.target else {
+            continue;
+        };
+        let name = object_name_last(target_name);
+        if let Some(column) = declared
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(&name))
+        {
+            if tz_columns
+                .iter()
+                .any(|tz| tz.name.eq_ignore_ascii_case(&column.name))
+            {
+                tz_instants.insert(column.name.clone(), assignment.value.clone());
+            }
+            targets.push(Target {
+                name: column.name.clone(),
+                storage_type: column.snowflake_type.storage_arrow_type(),
+                nullable: column.nullable,
+            });
+            projections.push(assignment.value.to_string());
+            offset_projection.push(false);
+            continue;
+        }
+        let Some(column) = tz_columns
+            .iter()
+            .find(|column| column.hidden_offset_name().eq_ignore_ascii_case(&name))
+        else {
+            continue;
+        };
+        let offset_type = column
+            .storage_fields()
+            .get(1)
+            .map(|field| field.data_type().clone())
+            .unwrap_or(DataType::Int32);
+        // `rewrite_update_tz` leaves the target's own offset column in place when
+        // it could not derive the offset; that value belongs to the old row.
+        let keeps_old_offset = matches!(&assignment.value, Expr::Identifier(identifier)
+            if identifier.value.eq_ignore_ascii_case(&column.hidden_offset_name()));
+        let sql = if keeps_old_offset {
+            offset_for_joined_instant(
+                &column.name,
+                tz_instants.get(&column.name),
+                &declared,
+                &tz_columns,
+                &target_reference,
+                &source_tz,
+            )?
+        } else {
+            assignment.value.to_string()
+        };
+        targets.push(Target {
+            name: column.hidden_offset_name(),
+            storage_type: offset_type,
+            nullable: false,
+        });
+        projections.push(sql);
+        offset_projection.push(true);
+    }
 
     let target_from = match alias {
         Some(alias) => format!("{name} AS {}", alias.name),
@@ -140,25 +227,43 @@ pub async fn rows_to_update(
         .as_ref()
         .map(|selection| selection.to_string())
         .unwrap_or_else(|| "TRUE".to_string());
-    let old_columns = columns
+    let mut identity_columns = columns.clone();
+    identity_columns.extend(tz_columns.iter().map(|column| column.hidden_offset_name()));
+    let old_columns = identity_columns
         .iter()
-        .map(|column| {
-            format!(
+        .enumerate()
+        .map(|(index, column)| {
+            let qualified = format!(
                 "{}.{}",
                 crate::model::ident::quote(&target_reference),
                 crate::model::ident::quote(column)
-            )
+            );
+            // The result layer strips a column whose name looks hidden; the
+            // offset is only needed to tell two rows apart, so it is read under
+            // a name of its own.
+            if is_hidden_column(column) {
+                format!(
+                    "{qualified} AS {}",
+                    crate::model::ident::quote(&format!("dml_ident_{index}"))
+                )
+            } else {
+                qualified
+            }
         })
-        .collect::<Vec<_>>();
-    let new_values = update
-        .assignments
-        .iter()
-        .map(|assignment| assignment.value.to_string())
         .collect::<Vec<_>>();
     let projection = old_columns
         .iter()
         .cloned()
-        .chain(new_values.iter().cloned())
+        .chain(projections.iter().enumerate().map(|(index, sql)| {
+            if offset_projection.get(index).copied().unwrap_or(false) {
+                format!(
+                    "{sql} AS {}",
+                    crate::model::ident::quote(&format!("dml_offset_{index}"))
+                )
+            } else {
+                sql.clone()
+            }
+        }))
         .collect::<Vec<_>>()
         .join(", ");
     let from_sql = from_tables
@@ -169,38 +274,20 @@ pub async fn rows_to_update(
     let sql = format!("SELECT {projection} FROM {target_from}, {from_sql} WHERE ({condition})");
     let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
 
-    // Group the joined rows by the target row they matched. The display value is
-    // only the grouping key; the typed scalar is what the filter compares.
-    let mut groups: HashMap<Vec<String>, Group> = HashMap::new();
-    for batch in &batches {
-        for row in 0..batch.num_rows() {
-            let key = (0..columns.len())
-                .map(|index| display(batch.column(index), row))
-                .collect::<Vec<_>>();
-            let entry = groups.entry(key).or_insert_with(|| Group {
-                matches: 0,
-                current: (0..columns.len())
-                    .map(|index| scalar(batch.column(index), row))
-                    .collect(),
-                assigned: (columns.len()..batch.num_columns())
-                    .map(|index| scalar(batch.column(index), row))
-                    .collect(),
-            });
-            entry.matches += 1;
-        }
-    }
+    // Group the joined rows by the target row they matched. The key is the
+    // Arrow row encoding, which is typed: a display string would merge distinct
+    // values that print the same (`NULL` and the text `<null>`, for example).
+    let groups = group_rows(&batches, identity_columns.len(), columns.len())?;
 
     let mut updates = Vec::with_capacity(groups.len());
     let mut multi_joined = 0u64;
-    for (values, group) in groups {
+    for (group, key) in groups {
         if group.matches > 1 {
             multi_joined += 1;
         }
-        // A `NULL` current value needs `IS NULL`; equality covers the rest. A
-        // NaN would not compare equal to itself, which `IS NOT DISTINCT FROM`
-        // would, but that only affects the row filter of a float column.
         let mut filter = lit(true);
-        for (column, value) in columns.iter().zip(group.current.iter()) {
+        // A `NULL` current value needs `IS NULL`; equality covers the rest.
+        for (column, value) in identity_columns.iter().zip(group.current.iter()) {
             let matches = if value.is_null() {
                 col(column.as_str()).is_null()
             } else {
@@ -208,31 +295,173 @@ pub async fn rows_to_update(
             };
             filter = filter.and(matches);
         }
-        let assignments = assigned
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                (
-                    column.clone(),
-                    LogicalExpr::Literal(
-                        group
-                            .assigned
-                            .get(index)
-                            .cloned()
-                            .unwrap_or(ScalarValue::Null),
-                        None,
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut assignments = Vec::with_capacity(targets.len());
+        for (index, target) in targets.iter().enumerate() {
+            let value = group
+                .assigned
+                .get(index)
+                .cloned()
+                .unwrap_or(ScalarValue::Null);
+            if value.is_null() && !target.nullable {
+                return Err(EmulatorError::Sql(format!(
+                    "NULL result in a non-nullable column '{}'",
+                    target.name
+                )));
+            }
+            // Casting here reports a bad value before the first write instead of
+            // halfway through the row-by-row commits.
+            let value = value.cast_to(&target.storage_type).map_err(|error| {
+                EmulatorError::Sql(format!(
+                    "cannot assign the computed value to column '{}': {error}",
+                    target.name
+                ))
+            })?;
+            assignments.push((target.name.clone(), LogicalExpr::Literal(value, None)));
+        }
         updates.push(RowUpdate {
             filter,
             assignments,
             matches: group.matches,
-            values,
+            values: key,
         });
     }
     Ok((updates, multi_joined))
+}
+
+/// Group the joined rows by the target row they matched, returning the first
+/// joined row of every group plus the row's display values for error messages.
+fn group_rows(
+    batches: &[datafusion::arrow::array::RecordBatch],
+    key_count: usize,
+    visible_count: usize,
+) -> Result<Vec<(Group, Vec<String>)>, EmulatorError> {
+    let Some(schema) = batches.first().map(|batch| batch.schema()) else {
+        return Ok(Vec::new());
+    };
+    let merged = concat_batches(&schema, batches)?;
+    if merged.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let key_columns = (0..key_count)
+        .map(|index| merged.column(index).clone())
+        .collect::<Vec<ArrayRef>>();
+    let fields = key_columns
+        .iter()
+        .map(|column| SortField::new(column.data_type().clone()))
+        .collect::<Vec<_>>();
+    let converter = RowConverter::new(fields)?;
+    let rows = converter.convert_columns(&key_columns)?;
+    let mut groups: HashMap<Row<'_>, Group> = HashMap::new();
+    let mut order: Vec<Row<'_>> = Vec::new();
+    for row in 0..merged.num_rows() {
+        let key = rows.row(row);
+        match groups.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().matches += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                order.push(key);
+                entry.insert(Group {
+                    matches: 1,
+                    first: row,
+                    current: (0..key_count)
+                        .map(|index| scalar(merged.column(index), row))
+                        .collect(),
+                    assigned: (key_count..merged.num_columns())
+                        .map(|index| scalar(merged.column(index), row))
+                        .collect(),
+                });
+            }
+        }
+    }
+    Ok(order
+        .into_iter()
+        .map(|key| {
+            let group = groups.remove(&key).expect("the key was inserted");
+            // The duplicate-row message reports the target row's visible values.
+            let values = (0..visible_count)
+                .map(|index| display(merged.column(index), group.first))
+                .collect();
+            (group, values)
+        })
+        .collect())
+}
+
+/// The SQL that reads the offset matching the instant a `TIMESTAMP_TZ`
+/// assignment produced.
+///
+/// `instant` is the assignment that produced the new instant; both a joined tz
+/// column and a target tz column carry their offset in a hidden column, so the
+/// offset can be read from the row the instant came from.
+fn offset_for_joined_instant(
+    column: &str,
+    instant: Option<&Expr>,
+    declared: &[crate::model::types::DeclaredColumn],
+    tz_columns: &[crate::model::types::DeclaredColumn],
+    target_reference: &str,
+    source_tz: &HashMap<String, HashSet<String>>,
+) -> Result<String, EmulatorError> {
+    let hidden = |qualifier: &str, name: &str| {
+        format!(
+            "{}.{}",
+            crate::model::ident::quote(qualifier),
+            crate::model::ident::quote(&format!("{HIDDEN_OFFSET_PREFIX}{name}"))
+        )
+    };
+    match instant {
+        // `<relation>.<tz column>`: the offset is that row's hidden column.
+        Some(Expr::CompoundIdentifier(parts)) if parts.len() == 2 => {
+            let qualifier = &parts[0].value;
+            let name = &parts[1].value;
+            if qualifier.eq_ignore_ascii_case(target_reference)
+                && tz_columns
+                    .iter()
+                    .any(|tz| tz.name.eq_ignore_ascii_case(name))
+            {
+                return Ok(hidden(target_reference, name));
+            }
+            let known = source_tz
+                .get(&relation_key(source_tz, qualifier))
+                .is_some_and(|columns| {
+                    columns
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(name))
+                });
+            if known {
+                return Ok(hidden(qualifier, name));
+            }
+            Err(unsupported_tz(column))
+        }
+        // An unqualified column of the target table.
+        Some(Expr::Identifier(identifier))
+            if declared
+                .iter()
+                .any(|declared| declared.name.eq_ignore_ascii_case(&identifier.value))
+                && tz_columns
+                    .iter()
+                    .any(|tz| tz.name.eq_ignore_ascii_case(&identifier.value)) =>
+        {
+            Ok(hidden(target_reference, &identifier.value))
+        }
+        _ => Err(unsupported_tz(column)),
+    }
+}
+
+/// Case-insensitive lookup of a relation reference in the tz column map.
+fn relation_key(source_tz: &HashMap<String, HashSet<String>>, reference: &str) -> String {
+    source_tz
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(reference))
+        .cloned()
+        .unwrap_or_else(|| reference.to_string())
+}
+
+fn unsupported_tz(column: &str) -> EmulatorError {
+    EmulatorError::Unsupported(format!(
+        "assigning TIMESTAMP_TZ column '{column}' in UPDATE … FROM needs an instant with a \
+         known offset: use a TIMESTAMP_TZ column of the target or of a table in FROM, or an \
+         offset-bearing literal"
+    ))
 }
 
 fn scalar(array: &ArrayRef, row: usize) -> ScalarValue {
@@ -241,7 +470,7 @@ fn scalar(array: &ArrayRef, row: usize) -> ScalarValue {
 
 fn display(array: &ArrayRef, row: usize) -> String {
     if array.is_null(row) {
-        return "<null>".to_string();
+        return "NULL".to_string();
     }
     datafusion::arrow::util::display::array_value_to_string(array, row).unwrap_or_default()
 }
@@ -278,6 +507,59 @@ fn collect_factor(factor: &TableFactor, out: &mut Vec<String>) {
         } => collect_relations(table_with_joins, out),
         _ => {}
     }
+}
+
+/// Which `TIMESTAMP_TZ` columns each plain-table `FROM` relation has, keyed by
+/// the name the query uses for the relation.
+async fn relation_tz_columns(
+    engine: &Engine,
+    session: &Session,
+    from_tables: &[TableWithJoins],
+) -> HashMap<String, HashSet<String>> {
+    let mut out = HashMap::new();
+    for relation in from_tables {
+        let mut factors = vec![&relation.relation];
+        factors.extend(relation.joins.iter().map(|join| &join.relation));
+        for factor in factors {
+            let TableFactor::Table { name, alias, .. } = factor else {
+                continue;
+            };
+            let reference = alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| object_name_last(name));
+            let Ok((database, schema, table)) = resolve_table_name(name, session) else {
+                continue;
+            };
+            let Some(provider) = engine
+                .lookup_table_provider(session, &database, &schema, &table)
+                .await
+            else {
+                continue;
+            };
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            out.insert(reference, tz_column_names(provider_table));
+        }
+    }
+    out
+}
+
+fn tz_column_names(table: &SnowflakeTable) -> HashSet<String> {
+    table
+        .columns()
+        .iter()
+        .filter(|column| {
+            matches!(
+                column.snowflake_type,
+                crate::model::types::SnowflakeType::TimestampTz { .. }
+            )
+        })
+        .map(|column| column.name.clone())
+        .collect()
 }
 
 /// Snowflake reports a multi-joined row as a duplicate DML row when

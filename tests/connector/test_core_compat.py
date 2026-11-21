@@ -1031,3 +1031,26 @@ def test_update_from_reports_multi_joined_rows(connection):
         )
     assert "Duplicate DML row" in str(failure.value)
     cursor.execute("ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = FALSE")
+
+
+def test_update_from_moves_the_timestamp_tz_offset_with_the_instant(connection):
+    """Assigning a TIMESTAMP_TZ column from a joined table writes the source
+    row's offset into the hidden column, not the target row's old one."""
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE uft_target (id INT, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute("INSERT INTO uft_target VALUES (1, '2024-01-01 10:00:00 +0100')")
+    cursor.execute(
+        "CREATE OR REPLACE TABLE uft_source (id INT, ts TIMESTAMP_TZ(6))"
+    )
+    cursor.execute("INSERT INTO uft_source VALUES (1, '2024-06-01 10:00:00 +0300')")
+
+    cursor.execute(
+        "UPDATE uft_target SET ts = uft_source.ts FROM uft_source "
+        "WHERE uft_target.id = uft_source.id"
+    )
+    cursor.execute("SELECT ts FROM uft_target")
+    value = cursor.fetchone()[0]
+    assert value.utcoffset() == datetime.timedelta(hours=3)
+    assert value.replace(tzinfo=None) == datetime.datetime(2024, 6, 1, 10, 0)

@@ -706,3 +706,270 @@ async fn update_from_self_join_needs_an_alias() {
     .await;
     assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
 }
+
+// ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+/// Inlining the `USING` query into itself used to expand without bound and
+/// terminate the server with an allocation failure. The alias is now refused.
+#[tokio::test]
+async fn conditional_overwrite_rejects_a_self_referencing_using() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE cwu (id INT)").await;
+    exec(&mut h, "INSERT INTO cwu VALUES (1)").await;
+    let error = failure(
+        &mut h,
+        "INSERT OVERWRITE INTO cwu USING (SELECT * FROM delta) AS delta \
+         DELETING WHERE (id IN (SELECT id FROM delta)) VALUES (2)",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    assert_eq!(select_all(&mut h, "cwu").await, vec![vec!["1".to_string()]]);
+}
+
+/// A rewritten statement used to swallow the statements after it, and only
+/// worked as the first statement of a request.
+#[tokio::test]
+async fn rewrites_keep_the_surrounding_statements() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mss_target (id INT)").await;
+    // The rewrite is first: the SELECT that follows still runs and is the answer.
+    let result = h
+        .try_exec(
+            "INSERT OVERWRITE INTO mss_target DELETING WHERE (id = 99) VALUES (1); \
+             SELECT 42 AS marker",
+        )
+        .await
+        .expect("conditional overwrite with a following statement");
+    assert_eq!(rows(&result), vec![vec!["42".to_string()]]);
+    // The rewrite is last: it runs, and its count is the answer.
+    let result = h
+        .try_exec(
+            "SELECT 1 AS marker; \
+             INSERT OVERWRITE INTO mss_target DELETING WHERE (id = 1) VALUES (2)",
+        )
+        .await
+        .expect("conditional overwrite after another statement");
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+    assert_eq!(
+        select_all(&mut h, "mss_target").await,
+        vec![vec!["2".to_string()]]
+    );
+}
+
+/// `INSERT OVERWRITE ALL` counts inserted rows only; the `TRUNCATE` that
+/// `OVERWRITE` emits used to add one row per target table.
+#[tokio::test]
+async fn multi_table_insert_overwrite_reports_only_inserted_rows() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE mto_c1 (v INTEGER)").await;
+    exec(&mut h, "CREATE TABLE mto_c2 (v INTEGER)").await;
+    exec(&mut h, "CREATE TABLE mto_cs (v INTEGER)").await;
+    exec(&mut h, "INSERT INTO mto_cs VALUES (1), (2)").await;
+    let result = h
+        .try_exec("INSERT OVERWRITE ALL INTO mto_c1 INTO mto_c2 SELECT v FROM mto_cs")
+        .await
+        .expect("multi-table overwrite");
+    assert_eq!(rows(&result), vec![vec!["4".to_string()]]);
+    exec(&mut h, "INSERT INTO mto_c1 VALUES (9)").await;
+    let result = h
+        .try_exec("INSERT OVERWRITE ALL INTO mto_c1 INTO mto_c2 SELECT v FROM mto_cs")
+        .await
+        .expect("multi-table overwrite with rows to truncate");
+    // Four inserted rows, not four plus the truncated ones.
+    assert_eq!(rows(&result), vec![vec!["4".to_string()]]);
+}
+
+/// An empty `IN (SELECT …)` folds to `FALSE`, and `NOT IN` to `TRUE`. A
+/// predicate that DataFusion can fold to a constant used to lose its filter
+/// entirely, which deleted every row.
+#[tokio::test]
+async fn delete_with_an_empty_in_subquery_removes_nothing() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dei (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dei VALUES (1), (2)").await;
+    exec(&mut h, "CREATE TABLE deis (id INTEGER)").await;
+    let result = h
+        .try_exec("DELETE FROM dei WHERE id IN (SELECT id FROM deis)")
+        .await
+        .expect("empty IN");
+    assert_eq!(rows(&result), vec![vec!["0".to_string()]]);
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dei").await[0][0], "2");
+    let result = h
+        .try_exec("DELETE FROM dei WHERE id NOT IN (SELECT id FROM deis)")
+        .await
+        .expect("empty NOT IN");
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dei").await[0][0], "0");
+}
+
+/// A predicate that simplifies to a constant is evaluated before the delete, so
+/// `WHERE 1 = 0` no longer removes the table.
+#[tokio::test]
+async fn delete_with_a_constant_false_predicate_removes_nothing() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dcf (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dcf VALUES (1), (2)").await;
+    for predicate in ["1 = 0", "NULL", "id > 5 AND 1 = 0", "id > 5 AND FALSE"] {
+        let result = h
+            .try_exec(&format!("DELETE FROM dcf WHERE {predicate}"))
+            .await
+            .expect("constant false predicate");
+        assert_eq!(rows(&result), vec![vec!["0".to_string()]], "{predicate}");
+        assert_eq!(
+            exec(&mut h, "SELECT COUNT(*) FROM dcf").await[0][0],
+            "2",
+            "{predicate}"
+        );
+    }
+    let result = h
+        .try_exec("DELETE FROM dcf WHERE 1 = 1")
+        .await
+        .expect("constant true predicate");
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+}
+
+/// `UPDATE … FROM` writes through the same value rules as a plain `UPDATE`:
+/// declared length, hex text for `BINARY`, JSON canonicalisation, and the
+/// hidden `TIMESTAMP_TZ` offset of the row the instant came from.
+#[tokio::test]
+async fn update_from_enforces_the_value_rules() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE uvr (id INTEGER, s VARCHAR(2), b BINARY, j VARIANT, tz TIMESTAMP_TZ)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO uvr VALUES (1, 'ab', '4142', '{\"a\":1}', '2024-01-01 10:00:00 +0100')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "CREATE TABLE uvrs (id INTEGER, s VARCHAR(8), b VARCHAR(8), j VARCHAR(40), tz TIMESTAMP_TZ)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO uvrs VALUES (1, 'toolong', '4142', '{ \"b\" : 2 }', '2024-06-01 10:00:00 +0300')",
+    )
+    .await;
+    let error = failure(
+        &mut h,
+        "UPDATE uvr SET s = uvrs.s FROM uvrs WHERE uvr.id = uvrs.id",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    assert_eq!(exec(&mut h, "SELECT s FROM uvr").await[0][0], "ab");
+    // A hex literal is decoded on the way in, exactly as an INSERT decodes it.
+    exec(
+        &mut h,
+        "UPDATE uvr SET b = '4142' FROM uvrs WHERE uvr.id = uvrs.id",
+    )
+    .await;
+    assert_eq!(exec(&mut h, "SELECT LENGTH(b) FROM uvr").await[0][0], "2");
+    exec(
+        &mut h,
+        "UPDATE uvr SET j = uvrs.j FROM uvrs WHERE uvr.id = uvrs.id",
+    )
+    .await;
+    assert_eq!(exec(&mut h, "SELECT j FROM uvr").await[0][0], "{\"b\":2}");
+    exec(
+        &mut h,
+        "UPDATE uvr SET tz = uvrs.tz FROM uvrs WHERE uvr.id = uvrs.id",
+    )
+    .await;
+    // The instant is the joined value; the offset travels with it, so the local
+    // time is the source's 10:00 at +03:00.
+    assert_eq!(
+        exec(&mut h, "SELECT tz FROM uvr").await[0][0],
+        "2024-06-01T07:00:00Z"
+    );
+}
+
+/// A row that fails validation leaves the table untouched: the values are
+/// checked before the first per-row commit.
+#[tokio::test]
+async fn update_from_rejects_the_whole_statement_before_writing() {
+    let mut h = Harness::new().await;
+    for _ in 0..3 {
+        exec(
+            &mut h,
+            "CREATE OR REPLACE TABLE urw (id INTEGER, v INTEGER NOT NULL)",
+        )
+        .await;
+        exec(&mut h, "INSERT INTO urw VALUES (1, 1), (2, 2)").await;
+        exec(
+            &mut h,
+            "CREATE OR REPLACE TABLE urws (id INTEGER, v INTEGER)",
+        )
+        .await;
+        exec(&mut h, "INSERT INTO urws VALUES (1, 10), (2, NULL)").await;
+        let error = failure(
+            &mut h,
+            "UPDATE urw SET v = urws.v FROM urws WHERE urw.id = urws.id",
+        )
+        .await;
+        assert!(error.to_string().contains("non-nullable"), "{error}");
+        assert_eq!(
+            select_all(&mut h, "urw").await,
+            vec![
+                vec!["1".to_string(), "1".to_string()],
+                vec!["2".to_string(), "2".to_string()],
+            ]
+        );
+    }
+}
+
+/// Two target rows with the same instant but different `TIMESTAMP_TZ` offsets
+/// are different rows: each matched one source row, so neither is multi-joined.
+#[tokio::test]
+async fn update_from_tells_same_instant_offsets_apart() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE uof (k INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO uof VALUES (1, '2024-01-01 10:00:00 +0100'), (1, '2024-01-01 09:00:00 +0000')",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE uofs (k INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO uofs VALUES (1, '2024-02-02 10:00:00 +0100')",
+    )
+    .await;
+    let result = h
+        .try_exec("UPDATE uof SET ts = uofs.ts FROM uofs WHERE uof.k = uofs.k")
+        .await
+        .expect("joined tz update");
+    assert_eq!(rows(&result), vec![vec!["2".to_string(), "0".to_string()]]);
+}
+
+/// The folded `IN` list is SQL text that is re-parsed, so it is bounded.
+#[tokio::test]
+async fn delete_with_too_many_in_values_is_refused() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dfold (id INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO dfold SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 10001))",
+    )
+    .await;
+    let error = failure(
+        &mut h,
+        "DELETE FROM dfold WHERE id IN (SELECT id FROM dfold)",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    assert_eq!(
+        exec(&mut h, "SELECT COUNT(*) FROM dfold").await[0][0],
+        "10001"
+    );
+}
