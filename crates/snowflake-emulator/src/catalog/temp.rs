@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use async_trait::async_trait;
 use datafusion::catalog::memory::MemoryCatalogProvider;
@@ -21,8 +21,8 @@ use crate::error::EmulatorError;
 use crate::model::types::DeclaredColumn;
 
 use super::{
-    SnowflakeTable, TableProperties, copy_dir, create_delta_table, normalize, write_batches,
-    write_schema_sidecar,
+    CatalogStore, SnowflakeTable, TableProperties, copy_dir, create_delta_table,
+    information_schema_provider, normalize, write_batches, write_schema_sidecar,
 };
 
 /// Root directory (relative to the storage path) holding session temp tables.
@@ -226,6 +226,33 @@ impl TempStore {
             .flatten()
     }
 
+    /// Remove the temporary tables of one schema, used by `DROP SCHEMA`.
+    pub fn drop_schema(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
+        let database_key = normalize(database);
+        let schema_key = normalize(schema);
+        if let Some(catalog) = self.database(&database_key) {
+            let _ = catalog.deregister_schema(&schema_key, true);
+        }
+        let path = self.root.join(&database_key).join(&schema_key);
+        if path.exists() {
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the temporary tables of one database, used by `DROP DATABASE`.
+    pub fn drop_database(&self, database: &str) -> Result<(), EmulatorError> {
+        let database_key = normalize(database);
+        if let Ok(mut databases) = self.databases.write() {
+            databases.remove(&database_key);
+        }
+        let path = self.root.join(&database_key);
+        if path.exists() {
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+
     /// Remove every temporary table of this session.
     pub fn drop_all(&self) {
         if self.root.exists() {
@@ -279,11 +306,20 @@ impl TempStore {
 pub struct SessionCatalogList {
     base: Arc<dyn CatalogProviderList>,
     temp: Arc<TempStore>,
+    catalog: Weak<CatalogStore>,
 }
 
 impl SessionCatalogList {
-    pub fn new(base: Arc<dyn CatalogProviderList>, temp: Arc<TempStore>) -> Self {
-        Self { base, temp }
+    pub fn new(
+        base: Arc<dyn CatalogProviderList>,
+        temp: Arc<TempStore>,
+        catalog: Weak<CatalogStore>,
+    ) -> Self {
+        Self {
+            base,
+            temp,
+            catalog,
+        }
     }
 }
 
@@ -304,7 +340,13 @@ impl CatalogProviderList for SessionCatalogList {
         let base = self.base.catalog(name);
         let temp = self.temp.database(name);
         match (base, temp) {
-            (Some(base), Some(temp)) => Some(Arc::new(TempCatalog { base, temp })),
+            (Some(base), Some(temp)) => Some(Arc::new(TempCatalog {
+                base,
+                temp,
+                store: Arc::clone(&self.temp),
+                catalog: self.catalog.clone(),
+                name: name.to_string(),
+            })),
             (None, Some(temp)) => Some(temp as Arc<dyn CatalogProvider>),
             (base, _) => base,
         }
@@ -316,6 +358,9 @@ impl CatalogProviderList for SessionCatalogList {
 struct TempCatalog {
     base: Arc<dyn CatalogProvider>,
     temp: Arc<MemoryCatalogProvider>,
+    store: Arc<TempStore>,
+    catalog: Weak<CatalogStore>,
+    name: String,
 }
 
 impl CatalogProvider for TempCatalog {
@@ -330,6 +375,15 @@ impl CatalogProvider for TempCatalog {
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        // The metadata views are rebuilt per session so that the querying
+        // session's temporary tables show up in them and other sessions keep
+        // seeing only the shared tables.
+        if name == "information_schema"
+            && let Some(catalog) = self.catalog.upgrade()
+        {
+            let temp = Some(Arc::clone(&self.store));
+            return information_schema_provider(&self.name, &catalog, temp).ok();
+        }
         match (self.base.schema(name), self.temp.schema(name)) {
             (Some(base), Some(temp)) => Some(Arc::new(TempSchema { base, temp })),
             (base, _) => base,

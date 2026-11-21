@@ -97,6 +97,20 @@ impl Session {
         &self.temp
     }
 
+    /// Resolve a table the way the session sees it: a temporary table shadows a
+    /// permanent one with the same name.
+    pub async fn table_provider(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, crate::error::EmulatorError> {
+        match self.temp.table_provider(database, schema, table).await {
+            Some(provider) => Ok(provider),
+            None => self.catalog.table_provider(database, schema, table).await,
+        }
+    }
+
     /// Drop every temporary table of this session.
     pub fn drop_temp_tables(&self) {
         self.temp.drop_all();
@@ -265,9 +279,12 @@ fn build_context(
         .set_str("datafusion.execution.time_zone", timezone)
         .set_usize("datafusion.execution.target_partitions", 1);
     // Temporary tables of this session shadow the shared catalogs.
-    let catalog_list: Arc<dyn datafusion::catalog::CatalogProviderList> = Arc::new(
-        SessionCatalogList::new(catalog.catalog_list(), Arc::clone(temp)),
-    );
+    let catalog_list: Arc<dyn datafusion::catalog::CatalogProviderList> =
+        Arc::new(SessionCatalogList::new(
+            catalog.catalog_list(),
+            Arc::clone(temp),
+            Arc::downgrade(catalog),
+        ));
     let state = SessionStateBuilder::new_with_default_features()
         .with_config(config)
         .with_catalog_list(catalog_list)

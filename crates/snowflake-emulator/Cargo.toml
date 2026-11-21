@@ -11,15 +11,21 @@ path = "src/main.rs"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
+brotli = "8"
+bzip2 = "0.6"
 bytes = "1"
 chrono = "0.4"
 chrono-tz = "0.10"
 config = "0.15"
+csv = "1"
 datafusion = "55.2"
 deltalake = { version = "1.1", features = ["datafusion", "nanosecond-timestamps"] }
 dotenv = "0.15"
+flate2 = "1"
 futures = "0.3"
+glob = "0.3"
 hex = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"
@@ -27,8 +33,9 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "decompression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
-uuid = { version = "1", features = ["v4"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3"

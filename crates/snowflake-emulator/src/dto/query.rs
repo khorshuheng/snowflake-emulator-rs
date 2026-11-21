@@ -53,6 +53,12 @@ pub fn query_response(
         return Ok(json!({"success": true, "message": Value::Null, "data": data}));
     }
 
+    if let Some(Value::Object(extra)) = &result.extra {
+        for (key, value) in extra {
+            data[key] = value.clone();
+        }
+    }
+
     if is_dml {
         data["queryResultFormat"] = json!("json");
         data["rowset"] = json!(wire_rowset(result)?);

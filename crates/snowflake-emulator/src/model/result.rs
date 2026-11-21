@@ -18,6 +18,7 @@ pub const TYPE_SHOW: i64 = 0x4400;
 pub const TYPE_DESCRIBE: i64 = 0x4500;
 pub const TYPE_TCL: i64 = 0x5000;
 pub const TYPE_DDL: i64 = 0x6000;
+pub const TYPE_COPY: i64 = 0x7100;
 
 pub const DML_TYPE_IDS: [i64; 5] = [TYPE_DML, TYPE_INSERT, TYPE_UPDATE, TYPE_DELETE, TYPE_MERGE];
 
@@ -37,9 +38,16 @@ pub enum StatementKind {
     CreateTableAs,
     CreateDatabase,
     CreateSchema,
+    CreateStage,
     DropDatabase,
     DropSchema,
+    DropStage,
     DropTable,
+    ListStage,
+    RemoveStage,
+    PutStage,
+    GetStage,
+    CopyInto,
     AlterTable,
     Truncate,
     Use,
@@ -66,9 +74,14 @@ impl StatementKind {
             }
             Statement::CreateDatabase { .. } => Self::CreateDatabase,
             Statement::CreateSchema { .. } => Self::CreateSchema,
+            Statement::CreateStage { .. } => Self::CreateStage,
+            Statement::List(_) => Self::ListStage,
+            Statement::Remove(_) => Self::RemoveStage,
+            Statement::CopyIntoSnowflake { .. } => Self::CopyInto,
             Statement::Drop { object_type, .. } => match object_type {
                 datafusion::sql::sqlparser::ast::ObjectType::Database => Self::DropDatabase,
                 datafusion::sql::sqlparser::ast::ObjectType::Schema => Self::DropSchema,
+                datafusion::sql::sqlparser::ast::ObjectType::Stage => Self::DropStage,
                 _ => Self::DropTable,
             },
             Statement::AlterTable { .. } => Self::AlterTable,
@@ -101,11 +114,16 @@ impl StatementKind {
             | Self::CreateTableAs
             | Self::CreateDatabase
             | Self::CreateSchema
+            | Self::CreateStage
             | Self::DropDatabase
             | Self::DropSchema
+            | Self::DropStage
             | Self::DropTable
             | Self::AlterTable
             | Self::Truncate => TYPE_DDL,
+            Self::ListStage | Self::RemoveStage => TYPE_SHOW,
+            Self::CopyInto => TYPE_COPY,
+            Self::PutStage | Self::GetStage => TYPE_UNKNOWN,
             Self::Unknown => TYPE_UNKNOWN,
         }
     }
@@ -138,6 +156,9 @@ pub struct QueryResult {
     pub timezone: Option<String>,
     /// The session's date/time format parameters, applied when formatting.
     pub date_time: Option<crate::engine::dt_format::DateTimeSettings>,
+    /// Extra `data` fields merged into the wire response (file transfer
+    /// metadata for `PUT`/`GET`, for example).
+    pub extra: Option<serde_json::Value>,
 }
 
 impl QueryResult {
@@ -158,7 +179,14 @@ impl QueryResult {
             tz_offsets: HashMap::new(),
             timezone: None,
             date_time: None,
+            extra: None,
         }
+    }
+
+    /// Attach extra wire fields merged into the response `data` object.
+    pub fn with_extra(mut self, extra: serde_json::Value) -> Self {
+        self.extra = Some(extra);
+        self
     }
 
     pub fn empty(handle: String, kind: StatementKind) -> Self {

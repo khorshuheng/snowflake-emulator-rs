@@ -28,6 +28,15 @@ pub async fn submit_statement(
     headers: HeaderMap,
     Json(body): Json<StatementRequest>,
 ) -> Response {
+    if let Ok(Some(name)) = crate::engine::file_transfer_statement(&body.statement) {
+        return error_status(
+            format!(
+                "{name} is not supported by the SQL API; use a Snowflake driver or the SnowSQL CLI"
+            ),
+            "0A000",
+            "001001",
+        );
+    }
     let token = extract_token(&headers);
     let session = match state.sessions.get_or_create(token.as_deref()).await {
         Ok(session) => session,
