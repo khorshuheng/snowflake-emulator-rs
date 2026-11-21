@@ -36,6 +36,9 @@ use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 use crate::model::types::TimestampTypeMapping;
 
+/// How many session arguments every rewritten `sf_dt_*` call carries.
+const SESSION_ARGS: usize = 3;
+
 #[derive(Debug, Clone)]
 pub struct DtContext {
     pub session_timezone: Tz,
@@ -45,6 +48,16 @@ pub struct DtContext {
 }
 
 impl DtContext {
+    /// The session state the rewriter needs.
+    pub fn from_session(session: &super::session::Session) -> Self {
+        Self {
+            session_timezone: session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC),
+            timestamp_type_mapping: session.timestamp_type_mapping,
+            week_start: session.week_start,
+            week_of_year_policy: session.week_of_year_policy,
+        }
+    }
+
     /// The three trailing arguments every `sf_dt_*` call carries.
     fn session_args(&self) -> Vec<Expr> {
         vec![
@@ -63,6 +76,10 @@ pub fn rewrite_statement(
         context,
         projections: Vec::new(),
         error: None,
+        // `INSERT … SELECT` gets its hidden offset columns from the insert
+        // rewrite, which names them after the target columns; adding one here
+        // would not line up with the insert target list.
+        append_offsets: !matches!(statement, Statement::Insert(_)),
     };
     let _ = statement.visit(&mut visitor);
     match visitor.error {
@@ -73,6 +90,7 @@ pub fn rewrite_statement(
 
 struct DtVisitor<'a> {
     context: &'a DtContext,
+    append_offsets: bool,
     /// Original text of each unnamed projection, so a rewritten expression can
     /// keep the column name Snowflake would have shown.
     projections: Vec<Vec<Option<String>>>,
@@ -93,7 +111,9 @@ impl VisitorMut for DtVisitor<'_> {
         };
         let mut cursor = 0usize;
         apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
-        append_tz_offsets(query.body.as_mut(), self.context);
+        if self.append_offsets {
+            append_tz_offsets(query.body.as_mut());
+        }
         ControlFlow::Continue(())
     }
 
@@ -108,6 +128,26 @@ impl VisitorMut for DtVisitor<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Rewrite one expression, for callers that need the rewritten form before the
+/// statement-level pass runs (the `TIMESTAMP_TZ` hidden-offset plumbing does).
+pub fn rewrite_expression(expr: &Expr, context: &DtContext) -> Option<Expr> {
+    rewrite_expr(expr, context).ok().flatten()
+}
+
+/// The instant and offset of a `TIMESTAMP_TZ`-producing date/time call, whether
+/// it is still written as Snowflake SQL or already rewritten.
+///
+/// The `INSERT`/`UPDATE` rewrites run before the statement-level pass, so they
+/// see the Snowflake names; they hand the expression here to get the same
+/// two-column decomposition.
+pub fn tz_parts_from_snowflake(expr: &Expr, context: &DtContext) -> Option<(Expr, Expr)> {
+    if let Some(parts) = tz_parts(expr) {
+        return Some(parts);
+    }
+    let rewritten = rewrite_expression(expr, context)?;
+    tz_parts(&rewritten)
 }
 
 fn rewrite_expr(expr: &Expr, context: &DtContext) -> Result<Option<Expr>, EmulatorError> {
@@ -285,12 +325,24 @@ fn validate_part(name: &str, args: &[Expr]) -> Result<(), EmulatorError> {
         "TRUNC" | "TRUNCATE" => PartUse::DateTrunc,
         _ => return Ok(()),
     };
-    let argument = if name == "TRUNC" || name == "TRUNCATE" {
+    // `TRUNC(value, part)` and `LAST_DAY(value[, part])` carry the part second.
+    let argument = if matches!(name, "TRUNC" | "TRUNCATE" | "LAST_DAY") {
         args.get(1)
     } else {
         args.first()
     };
-    let Some(part) = argument.and_then(part_argument) else {
+    let Some(argument) = argument else {
+        return Ok(());
+    };
+    let Some(part) = part_argument(argument) else {
+        // A NULL part would otherwise leave the call unrewritten and surface as
+        // "Invalid function 'dateadd'", which names an internal detail.
+        if matches!(argument, Expr::Value(value) if matches!(value.value, Value::Null)) {
+            return Err(EmulatorError::Unsupported(format!(
+                "{} requires a date part, not NULL",
+                use_.name()
+            )));
+        }
         return Ok(());
     };
     if part_allowed(use_, part) {
@@ -572,24 +624,16 @@ fn string_value(expr: &Expr) -> Option<String> {
 }
 
 /// `TIMESTAMP_TZ` results carry their offset in a hidden column (the same
-/// convention [`super::tz_rewrite`] uses). Two date/time functions can produce a
-/// TZ value, and both are turned into an instant expression here, so the offset
-/// has to be appended alongside the projection.
-fn append_tz_offsets(body: &mut SetExpr, context: &DtContext) {
+/// convention [`super::tz_rewrite`] uses). A projection holding a TZ-producing
+/// date/time call therefore becomes two columns: the instant it already
+/// computes, plus `__sf_offset_#<index>`.
+fn append_tz_offsets(body: &mut SetExpr) {
     let SetExpr::Select(select) = body else {
         if let SetExpr::SetOperation { left, right, .. } = body {
-            append_tz_offsets(left, context);
-            append_tz_offsets(right, context);
+            append_tz_offsets(left);
+            append_tz_offsets(right);
         }
         return;
-    };
-    let grouped = matches!(
-        select.distinct,
-        Some(datafusion::sql::sqlparser::ast::Distinct::Distinct)
-            | Some(datafusion::sql::sqlparser::ast::Distinct::On(_))
-    ) || match &select.group_by {
-        GroupByExpr::Expressions(expressions, _) => !expressions.is_empty(),
-        GroupByExpr::All(_) => true,
     };
     let mut additions = Vec::new();
     for (index, item) in select.projection.iter().enumerate() {
@@ -598,52 +642,131 @@ fn append_tz_offsets(body: &mut SetExpr, context: &DtContext) {
             SelectItem::ExprWithAlias { expr, .. } => expr,
             _ => continue,
         };
-        let Some(offset) = tz_offset_expr(expr, context) else {
+        let Some((_, offset)) = tz_parts(expr) else {
             continue;
         };
-        // Grouping and DISTINCT need one offset per group, exactly as the
-        // timezone layer does for TZ columns.
-        let offset = if grouped {
+        // Idempotent: the `INSERT`/`UPDATE` paths rewrite the same statement
+        // twice, and appending the same offset twice would change the column
+        // count of an `INSERT … SELECT`.
+        let already = select.projection.iter().any(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                alias.value.starts_with(HIDDEN_OFFSET_PREFIX) && *expr == offset
+            }
+            _ => false,
+        });
+        if already {
+            continue;
+        }
+        additions.push((format!("{HIDDEN_OFFSET_PREFIX}#{index}"), offset));
+    }
+    if additions.is_empty() {
+        return;
+    }
+    // `DISTINCT` has to become a grouping query: the hidden offset is an
+    // aggregate once the projection is grouped.
+    let distinct = matches!(
+        select.distinct,
+        Some(datafusion::sql::sqlparser::ast::Distinct::Distinct)
+    );
+    let mut grouped = false;
+    if distinct {
+        grouped = convert_distinct_to_group_by(select);
+    }
+    let already_grouped = matches!(
+        select.distinct,
+        Some(datafusion::sql::sqlparser::ast::Distinct::Distinct)
+            | Some(datafusion::sql::sqlparser::ast::Distinct::On(_))
+    ) || !matches!(
+        &select.group_by,
+        GroupByExpr::Expressions(expressions, _) if expressions.is_empty()
+    );
+    for (alias, offset) in additions {
+        let offset = if grouped || already_grouped {
             aggregate_expr("MIN", offset)
         } else {
             offset
         };
-        additions.push(SelectItem::ExprWithAlias {
+        select.projection.push(SelectItem::ExprWithAlias {
             expr: offset,
-            alias: Ident::with_quote('"', format!("{HIDDEN_OFFSET_PREFIX}#{index}")),
+            alias: Ident::with_quote('"', alias),
         });
     }
-    select.projection.extend(additions);
 }
 
-/// Build the offset expression for a TZ-producing projection.
-fn tz_offset_expr(expr: &Expr, context: &DtContext) -> Option<Expr> {
+/// `DISTINCT` → `GROUP BY` over the projection, the same trade
+/// [`super::tz_rewrite`] makes when it needs a per-group offset.
+fn convert_distinct_to_group_by(select: &mut datafusion::sql::sqlparser::ast::Select) -> bool {
+    let Some(expressions) = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(expr) => Some(expr.clone()),
+            SelectItem::ExprWithAlias { expr, .. } => Some(expr.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    select.group_by = GroupByExpr::Expressions(expressions, Vec::new());
+    select.distinct = None;
+    true
+}
+
+/// The instant and offset expressions of a `TIMESTAMP_TZ`-producing date/time
+/// call.
+///
+/// This is the single recogniser for both this module's own projections and the
+/// `INSERT`/`UPDATE` hidden-offset plumbing in [`super::tz_rewrite`]. The call
+/// itself is the instant; the offset is recovered from the same arguments by
+/// [`DtFunction::TzOffset`], which reads a written offset from a string value
+/// and otherwise takes the requested zone's offset (or the session's).
+pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
     let Expr::Function(function) = strip_alias(expr) else {
         return None;
     };
     let name = function.name.to_string().to_ascii_lowercase();
     let args = plain_args(function)?;
-    let value = args.first()?.clone();
-    match name.as_str() {
-        // `CONVERT_TIMEZONE(target_tz, value)` keeps the value's instant and
-        // takes the target zone's offset.
-        "sf_dt_tz_convert" => Some(offset_call(value, args.get(1).cloned(), context)),
-        // `TO_TIMESTAMP_TZ(value[, zone])` keeps an offset written in the
-        // value, and otherwise takes the zone's (or session's) offset.
-        "sf_dt_to_timestamp_tz" | "sf_dt_try_to_timestamp_tz" => {
-            Some(offset_call(value, args.get(1).cloned(), context))
-        }
-        _ => None,
-    }
-}
-
-fn offset_call(value: Expr, zone: Option<Expr>, context: &DtContext) -> Expr {
-    let mut args = vec![
-        value,
+    let payload = args.len().saturating_sub(SESSION_ARGS);
+    // The offset is read from the *source* expression, not from the instant: a
+    // string keeps the offset it was written with, and `TO_TIMESTAMP_TZ` has
+    // already converted the value by the time the instant exists.
+    let (source, zone) = match name.as_str() {
+        // `CONVERT_TIMEZONE(target_tz, value)` → the target zone.
+        "sf_dt_tz_convert" => (
+            args.first()?.clone(),
+            (payload >= 2).then(|| args.get(1)).flatten().cloned(),
+        ),
+        // `TO_TIMESTAMP_TZ(value[, zone])` → the optional zone.
+        "sf_dt_to_timestamp_tz" | "sf_dt_try_to_timestamp_tz" => (
+            args.first()?.clone(),
+            (payload >= 2).then(|| args.get(1)).flatten().cloned(),
+        ),
+        // `TIMESTAMP_TZ_FROM_PARTS(y, m, d, h, mi, s[, ns][, zone])` has no
+        // single source value: the instant it computes is the source, and the
+        // last argument is the zone in the 8-argument form, or is either the
+        // nanoseconds or the zone in the 7-argument form. Passing a numeric
+        // argument here is harmless — the offset UDF only reads text.
+        "sf_dt_timestamp_tz_from_parts" => (
+            Expr::Function(function.clone()),
+            match payload {
+                8 => args.get(7).cloned(),
+                7 => args.get(6).cloned(),
+                _ => None,
+            },
+        ),
+        _ => return None,
+    };
+    let mut offset_args = vec![
+        source,
         zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
     ];
-    args.extend(context.session_args());
-    function_expr(DtFunction::TzOffset, args)
+    // The session arguments the instant call already carries ride along.
+    offset_args.extend(args.iter().skip(payload).cloned());
+    Some((
+        Expr::Function(function.clone()),
+        function_expr(DtFunction::TzOffset, offset_args),
+    ))
 }
 
 fn strip_alias(expr: &Expr) -> &Expr {

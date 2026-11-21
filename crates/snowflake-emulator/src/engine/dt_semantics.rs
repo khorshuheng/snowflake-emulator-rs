@@ -18,6 +18,13 @@ use chrono::{
     Datelike, Days, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday,
 };
 
+/// Upper bound on `TIME_SLICE`'s `slice_length`.
+///
+/// The documented domain is "an integer greater than or equal to 1" with no
+/// upper bound; this bound is what keeps the epoch alignment inside `chrono`'s
+/// representable range instead of panicking on a hostile length.
+pub const MAX_SLICE_LENGTH: i64 = 1_000_000_000;
+
 /// A Snowflake date or time part.
 ///
 /// `DayOfWeek`/`Week`/`YearOfWeek` are the parameter-controlled variants;
@@ -394,7 +401,10 @@ pub fn time_slice_start(
     part: Part,
     policy: WeekPolicy,
 ) -> Option<NaiveDateTime> {
-    if length < 1 {
+    // A slice is a window on the calendar; the bound keeps every duration and
+    // year computation inside chrono's range instead of panicking on a
+    // caller-supplied length.
+    if !(1..=MAX_SLICE_LENGTH).contains(&length) {
         return None;
     }
     let date = value.date();
@@ -419,48 +429,53 @@ pub fn time_slice_start(
         _ => return None,
     };
     let start = match part {
-        Part::Year => shift_years(truncated, length),
-        Part::Quarter => shift_months(truncated, length * 3),
-        Part::Month => shift_months(truncated, length),
+        Part::Year => shift_years(truncated, length)?,
+        Part::Quarter => shift_months(truncated, length.checked_mul(3)?)?,
+        Part::Month => shift_months(truncated, length)?,
         Part::Week | Part::WeekIso => {
             let zero = policy.week_zero().and_time(NaiveTime::MIN);
-            let weeks = (truncated - zero).num_days().div_euclid(7 * length) * length;
-            zero + Duration::weeks(weeks)
+            let window = length.checked_mul(7)?;
+            let weeks = (truncated - zero).num_days().div_euclid(window) * length;
+            zero + Duration::try_weeks(weeks)?
         }
-        Part::Day => slice_by_duration(truncated, Duration::days(length)),
-        Part::Hour => slice_by_duration(truncated, Duration::hours(length)),
-        Part::Minute => slice_by_duration(truncated, Duration::minutes(length)),
-        Part::Second => slice_by_duration(truncated, Duration::seconds(length)),
+        Part::Day => slice_by_duration(truncated, Duration::try_days(length)?)?,
+        Part::Hour => slice_by_duration(truncated, Duration::try_hours(length)?)?,
+        Part::Minute => slice_by_duration(truncated, Duration::try_minutes(length)?)?,
+        Part::Second => slice_by_duration(truncated, Duration::try_seconds(length)?)?,
         _ => return None,
     };
     Some(start)
 }
 
-fn shift_years(value: NaiveDateTime, length: i64) -> NaiveDateTime {
+fn shift_years(value: NaiveDateTime, length: i64) -> Option<NaiveDateTime> {
     let date = value.date();
     let years = i64::from(date.year()) - 1970;
-    let offset = years.div_euclid(length) * length;
-    NaiveDate::from_ymd_opt(1970 + offset as i32, 1, 1)
-        .unwrap()
-        .and_time(NaiveTime::MIN)
+    let offset = years.div_euclid(length).checked_mul(length)?;
+    let year = i32::try_from(1970_i64.checked_add(offset)?).ok()?;
+    NaiveDate::from_ymd_opt(year, 1, 1).map(|date| date.and_time(NaiveTime::MIN))
 }
 
-fn shift_months(value: NaiveDateTime, length: i64) -> NaiveDateTime {
+fn shift_months(value: NaiveDateTime, length: i64) -> Option<NaiveDateTime> {
     let date = value.date();
-    let months = (i64::from(date.year()) - 1970) * 12 + (i64::from(date.month()) - 1);
-    let offset = months.div_euclid(length) * length;
-    let year = 1970 + offset.div_euclid(12);
-    let month = offset.rem_euclid(12) + 1;
-    NaiveDate::from_ymd_opt(year as i32, month as u32, 1)
-        .unwrap()
-        .and_time(NaiveTime::MIN)
+    let months = (i64::from(date.year()) - 1970)
+        .checked_mul(12)?
+        .checked_add(i64::from(date.month()) - 1)?;
+    let offset = months.div_euclid(length).checked_mul(length)?;
+    let year = i32::try_from(1970_i64.checked_add(offset.div_euclid(12))?).ok()?;
+    let month = u32::try_from(offset.rem_euclid(12) + 1).ok()?;
+    NaiveDate::from_ymd_opt(year, month, 1).map(|date| date.and_time(NaiveTime::MIN))
 }
 
 /// Align `value` to a fixed-width window anchored at the Unix epoch.
-fn slice_by_duration(value: NaiveDateTime, length: Duration) -> NaiveDateTime {
-    let nanos = length.num_nanoseconds().unwrap_or(i64::MAX);
-    let offset = naive_nanos(value).div_euclid(nanos) * nanos;
-    chrono::DateTime::from_timestamp_nanos(offset).naive_utc()
+fn slice_by_duration(value: NaiveDateTime, length: Duration) -> Option<NaiveDateTime> {
+    let nanos = length.num_nanoseconds()?;
+    if nanos <= 0 {
+        return None;
+    }
+    let offset = naive_nanos(value).div_euclid(nanos).checked_mul(nanos)?;
+    chrono::DateTime::from_timestamp_nanos(offset)
+        .naive_utc()
+        .into()
 }
 
 #[cfg(test)]
@@ -631,6 +646,33 @@ mod tests {
         let unit = EpochUnit::from_magnitude(31_536_002_789);
         assert_eq!(unit, EpochUnit::Millisecond);
         assert_eq!(unit.split(31_536_002_789), (31_536_002, 789_000_000));
+    }
+
+    #[test]
+    fn time_slice_length_is_bounded_instead_of_panicking() {
+        // `Duration::seconds/days/…` panics past its range; the bound is what
+        // keeps the alignment inside chrono.
+        for length in [0, -1, i64::MAX, 4_294_967_296] {
+            assert_eq!(
+                time_slice_start(
+                    stamp("2024-01-01 00:00:00"),
+                    length,
+                    Part::Second,
+                    WeekPolicy::default()
+                ),
+                None,
+                "{length}"
+            );
+        }
+        assert!(
+            time_slice_start(
+                stamp("2024-01-01 00:00:00"),
+                1_000_000_000,
+                Part::Second,
+                WeekPolicy::default()
+            )
+            .is_some()
+        );
     }
 
     #[test]

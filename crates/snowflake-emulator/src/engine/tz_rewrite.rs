@@ -90,6 +90,7 @@ pub fn rewrite_select_for_insert(
     select: &mut Select,
     context: &TzContext,
     targets: &[(usize, String)],
+    date_time: Option<&super::dt_rewrite::DtContext>,
 ) -> Result<(), EmulatorError> {
     expand_wildcards(select, context);
     let mut visitor = TzVisitor { context };
@@ -116,6 +117,21 @@ pub fn rewrite_select_for_insert(
                     .to_string(),
             ));
         };
+        // A `TIMESTAMP_TZ`-producing date/time conversion (still written as
+        // Snowflake SQL at this point) provides its own instant and offset.
+        let converted = date_time
+            .and_then(|date_time| super::dt_rewrite::tz_parts_from_snowflake(expr, date_time));
+        if let Some((instant, offset)) = converted {
+            offsets.push((
+                TzParts {
+                    instant,
+                    offset,
+                    aggregated: false,
+                },
+                target_hidden.clone(),
+            ));
+            continue;
+        }
         let Some(parts) = tz_parts(context, expr) else {
             let target = target_hidden
                 .strip_prefix(HIDDEN_OFFSET_PREFIX)
@@ -462,6 +478,16 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
 /// Recognize expressions that produce a `TIMESTAMP_TZ` value and return the
 /// instant plus the offset that should be displayed for it.
 fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
+    // A date/time conversion that produces a `TIMESTAMP_TZ` already carries its
+    // instant and offset as two expressions; recognising it here is what gives
+    // `INSERT … SELECT` and `UPDATE` the hidden offset column for such a value.
+    if let Some((instant, offset)) = super::dt_rewrite::tz_parts(expr) {
+        return Some(TzParts {
+            instant,
+            offset,
+            aggregated: false,
+        });
+    }
     match expr {
         Expr::Identifier(identifier) => direct_parts(context, None, &identifier.value),
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => {

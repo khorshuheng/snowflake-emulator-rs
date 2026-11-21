@@ -642,3 +642,185 @@ def test_ltz_column_keeps_its_type_through_arithmetic(session):
         "ADD_MONTHS(ts, 1)",
     ):
         assert type_code(session, f"SELECT {expression} FROM ltz_cols") == TIMESTAMP_LTZ, expression
+
+
+# --- regressions: inputs that used to panic the request ----------------------
+
+
+def test_timestamp_parsing_of_multibyte_text_does_not_kill_the_request(session):
+    # The offset scan used to slice the last six *bytes*, which panics when a
+    # multibyte character straddles the boundary and drops the HTTP connection.
+    for text in ("€ü€ü€", "2024-01-01 €ü€ü€", "áéíóú"):
+        with pytest.raises(Exception) as error:
+            one(session, f"SELECT TO_TIMESTAMP('{text}')")
+        assert "cannot parse" in str(error.value)
+    # The server is still serving after those calls.
+    assert one(session, "SELECT 1") == 1
+
+
+def test_time_slice_length_is_bounded(session):
+    # A huge length used to overflow `chrono::Duration` and panic the worker.
+    for length in ("9223372036854775807", "4294967296", "0", "-1"):
+        with pytest.raises(Exception) as error:
+            one(session, f"SELECT TIME_SLICE('2024-01-01'::DATE, {length}, 'SECOND')")
+        assert "slice_length" in str(error.value), length
+    assert one(session, "SELECT TIME_SLICE('2024-01-01'::DATE, 1, 'DAY')") == datetime.date(
+        2024, 1, 1
+    )
+
+
+# --- regressions: declared types on columns ---------------------------------
+
+
+def test_dateadd_sub_day_part_on_a_date_column_returns_a_timestamp(session):
+    # This used to answer 1970-01-01 typed DATE: the declared type was inherited
+    # from the DATE argument although the result is a TIMESTAMP_NTZ.
+    session.execute("CREATE OR REPLACE TABLE dt_col (d DATE)")
+    session.execute("INSERT INTO dt_col VALUES ('2024-02-15')")
+    session.execute("SELECT DATEADD(hour, 2, d), DATEADD(minute, 30, d) FROM dt_col")
+    hours, minutes = session.fetchone()
+    assert hours == datetime.datetime(2024, 2, 15, 2, 0)
+    assert minutes == datetime.datetime(2024, 2, 15, 0, 30)
+    assert type_code(session, "SELECT DATEADD(hour, 2, d) FROM dt_col") == TIMESTAMP_NTZ
+
+
+# --- regressions: NULL arguments --------------------------------------------
+
+
+def test_null_arguments_yield_null(session):
+    # A bare NULL is implicitly-null in arrow: `is_null` answers false for it, so
+    # the numeric readers used to see a zero.
+    assert one(session, "SELECT DATEADD(day, NULL, '2024-02-15'::DATE)") is None
+    assert one(session, "SELECT ADD_MONTHS('2024-01-31'::DATE, NULL)") is None
+    assert one(session, "SELECT DATE_FROM_PARTS(NULL, 1, 1)") is None
+    assert one(session, "SELECT DATE_FROM_PARTS(2024, NULL, 1)") is None
+    # The driver decodes a NULL TIME as midnight (a stored NULL TIME column
+    # behaves the same way), so nullness is asserted server-side instead.
+    assert one(session, "SELECT TIME_FROM_PARTS(NULL, 0, 0) IS NULL") is True
+    assert one(session, "SELECT DATEDIFF(day, NULL, '2024-01-01'::DATE)") is None
+    assert one(session, "SELECT DATEDIFF(day, '2024-01-01'::DATE, NULL)") is None
+    assert one(session, "SELECT MONTHS_BETWEEN(NULL, '2024-01-01'::DATE)") is None
+    assert one(session, "SELECT DAYNAME(NULL)") is None
+    assert one(session, "SELECT TO_DATE(NULL)") is None
+    assert one(session, "SELECT TO_TIMESTAMP_NTZ(NULL)") is None
+    assert one(session, "SELECT TIME_SLICE('2024-01-01'::DATE, NULL, 'DAY')") is None
+    # An explicitly typed NULL behaves the same way.
+    assert one(session, "SELECT DATEADD(day, CAST(NULL AS INT), '2024-02-15'::DATE)") is None
+
+
+def test_null_date_part_is_reported_as_such(session):
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT DATEADD(NULL, 1, '2024-01-01'::DATE)")
+    assert "not NULL" in str(error.value)
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT LAST_DAY('2024-01-31'::DATE, NULL)")
+    assert "not NULL" in str(error.value)
+
+
+# --- regressions: TIMESTAMP_TZ plumbing -------------------------------------
+
+
+def test_convert_timezone_rejects_an_unsupported_zone_name(session):
+    # Abbreviations are not supported by Snowflake; falling back to the session
+    # zone silently answered a different question.
+    for sql in (
+        "SELECT CONVERT_TIMEZONE('PDT', TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))",
+        "SELECT CONVERT_TIMEZONE('PDT', 'America/New_York', "
+        "TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))",
+        "SELECT TO_TIMESTAMP_TZ('2024-02-15 11:22:33', 'PDT')",
+    ):
+        with pytest.raises(Exception) as error:
+            one(session, sql)
+        assert "invalid time zone" in str(error.value), sql
+
+
+def test_timestamp_tz_from_parts_carries_its_zone(session):
+    # Both documented shapes: with and without the nanoseconds argument.
+    for sql in (
+        "SELECT TIMESTAMP_TZ_FROM_PARTS(2013, 4, 5, 12, 0, 0, 'America/Los_Angeles')",
+        "SELECT TIMESTAMP_TZ_FROM_PARTS(2013, 4, 5, 12, 0, 0, 0, 'America/Los_Angeles')",
+    ):
+        session.execute(sql)
+        assert session.fetchone()[0] == datetime.datetime(
+            2013, 4, 5, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-7))
+        ), sql
+
+
+def test_distinct_over_a_tz_conversion(session):
+    # `DISTINCT` used to fail to plan once the hidden offset became an aggregate.
+    session.execute("CREATE OR REPLACE TABLE tz_distinct (v VARCHAR)")
+    session.execute(
+        "INSERT INTO tz_distinct VALUES ('2024-02-15 11:22:33 +0200'), "
+        "('2024-03-15 11:22:33 +0500')"
+    )
+    session.execute("SELECT DISTINCT TO_TIMESTAMP_TZ(v) FROM tz_distinct")
+    values = sorted(session.fetchall(), key=lambda row: row[0].astimezone(datetime.timezone.utc))
+    assert values == [
+        (
+            datetime.datetime(
+                2024, 2, 15, 11, 22, 33, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+            ),
+        ),
+        (
+            datetime.datetime(
+                2024, 3, 15, 11, 22, 33, tzinfo=datetime.timezone(datetime.timedelta(hours=5))
+            ),
+        ),
+    ]
+
+
+def test_insert_select_and_update_store_the_converted_offset(session):
+    session.execute("CREATE OR REPLACE TABLE tz_io (id INT, ts TIMESTAMP_TZ)")
+    session.execute("CREATE OR REPLACE TABLE tz_io_src (id INT)")
+    session.execute("INSERT INTO tz_io_src VALUES (1), (2)")
+
+    # INSERT … SELECT used to be rejected outright.
+    session.execute(
+        "INSERT INTO tz_io (id, ts) SELECT id, TO_TIMESTAMP_TZ('2024-02-15 11:22:33 +0200') "
+        "FROM tz_io_src"
+    )
+    session.execute("SELECT id, ts FROM tz_io ORDER BY id")
+    expected = datetime.datetime(
+        2024, 2, 15, 11, 22, 33, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+    )
+    assert [row[1] for row in session.fetchall()] == [expected, expected]
+
+    # UPDATE used to keep each row's previous offset.
+    session.execute("UPDATE tz_io SET ts = TO_TIMESTAMP_TZ('2024-04-01 10:00:00 +0400')")
+    session.execute("SELECT ts FROM tz_io")
+    updated = datetime.datetime(
+        2024, 4, 1, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=4))
+    )
+    assert [row[0] for row in session.fetchall()] == [updated, updated]
+
+
+# --- regressions: type mismatches and row scaling ---------------------------
+
+
+def test_time_values_reject_date_parts(session):
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT TO_DATE(TO_TIME('11:22:33'))")
+    assert "cannot convert TIME to DATE" in str(error.value)
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT DATE_PART(year, TO_TIME('11:22:33'))")
+    assert "not supported for TIME" in str(error.value)
+    # Time parts still work.
+    assert one(session, "SELECT DATE_PART(hour, TO_TIME('11:22:33'))") == 11
+
+
+def test_numeric_arguments_work_when_they_come_from_a_column(session):
+    # A per-row cast of the argument array made every numeric argument
+    # quadratic; this exercises the column path over enough rows to notice.
+    session.execute("CREATE OR REPLACE TABLE dt_row_seed (k INT)")
+    session.execute("INSERT INTO dt_row_seed SELECT 1")
+    session.execute("CREATE OR REPLACE TABLE dt_rows (d DATE, n INT)")
+    session.execute(
+        "INSERT INTO dt_rows SELECT CAST('2024-01-01' AS DATE), 1 "
+        "FROM dt_row_seed a, dt_row_seed b, dt_row_seed c, dt_row_seed d, "
+        "dt_row_seed e, dt_row_seed f, dt_row_seed g, dt_row_seed h, dt_row_seed i, "
+        "dt_row_seed j, dt_row_seed k"
+    )
+    session.execute("SELECT COUNT(*), SUM(DATEDIFF(day, '2024-01-01'::DATE, DATEADD(day, n, d))) "
+                    "FROM dt_rows")
+    count, total = session.fetchone()
+    assert count == total  # every row moved exactly one day

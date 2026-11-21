@@ -101,17 +101,26 @@ fn resolve(kind: Kind, naive: NaiveDateTime, tz: Tz) -> Temporal {
     }
 }
 
+/// Whether `array` holds NULL at `row`.
+///
+/// `Array::is_null` answers *false* for a `DataType::Null` array — that type is
+/// implicitly null and carries no validity bitmap — so a bare `NULL` argument
+/// would otherwise be read as a zero. Every value reader goes through here.
+fn is_null_value(array: &ArrayRef, row: usize) -> bool {
+    matches!(array.data_type(), DataType::Null) || array.is_null(row)
+}
+
 /// Read one temporal value out of `array` at `row`.
 fn temporal_at(array: &ArrayRef, row: usize, tz: Tz) -> Result<Option<Temporal>> {
+    if is_null_value(array, row) {
+        return Ok(None);
+    }
     let Some(kind) = kind_of(array.data_type()) else {
         return Err(DataFusionError::Execution(format!(
             "expected a date, time, or timestamp, got {}",
             array.data_type()
         )));
     };
-    if array.is_null(row) {
-        return Ok(None);
-    }
     let value = match kind {
         Kind::Date => {
             let array = array
@@ -466,8 +475,49 @@ fn session_value(value: &ColumnarValue) -> Option<String> {
     }
 }
 
+/// Read an optional time-zone argument.
+///
+/// A name that does not parse is an error: `functions/convert_timezone` says
+/// abbreviations are not supported, so silently substituting the session zone
+/// would answer a different question than the one asked.
+fn zone_argument(array: Option<&ArrayRef>, row: usize) -> Result<Option<Tz>> {
+    let Some(name) = array.and_then(|array| text_at(array, row)) else {
+        return Ok(None);
+    };
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<Tz>() {
+        Ok(zone) => Ok(Some(zone)),
+        Err(_) => Err(DataFusionError::Execution(format!(
+            "invalid time zone '{trimmed}'; use an IANA name such as 'America/Los_Angeles' \
+             (abbreviations are not supported)"
+        ))),
+    }
+}
+
+/// Whether an arrow type is a numeric argument type.
+fn is_numeric_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
+}
+
 fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
-    if array.is_null(row) {
+    if is_null_value(array, row) {
         return None;
     }
     match array.data_type() {
@@ -483,20 +533,76 @@ fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
     }
 }
 
+/// Read a numeric argument at `row`.
+///
+/// The concrete arrow types are matched instead of casting the array to
+/// `Float64`, because this is called once per row: casting per row made every
+/// numeric argument quadratic in the row count.
 fn number_at(array: &ArrayRef, row: usize) -> Result<Option<f64>> {
-    if array.is_null(row) {
+    use datafusion::arrow::array::{
+        Decimal128Array, Decimal256Array, Float32Array, Int8Array, Int16Array, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array,
+    };
+    if is_null_value(array, row) {
         return Ok(None);
     }
+    macro_rules! read {
+        ($type:ty, $convert:expr) => {
+            array
+                .as_any()
+                .downcast_ref::<$type>()
+                .map(|values| Some($convert(values.value(row))))
+        };
+    }
+    let value = read!(Float64Array, |value: f64| value)
+        .or_else(|| read!(Float32Array, |value: f32| f64::from(value)))
+        .or_else(|| read!(Int64Array, |value: i64| value as f64))
+        .or_else(|| read!(Int32Array, |value: i32| f64::from(value)))
+        .or_else(|| read!(Int16Array, |value: i16| f64::from(value)))
+        .or_else(|| read!(Int8Array, |value: i8| f64::from(value)))
+        .or_else(|| read!(UInt64Array, |value: u64| value as f64))
+        .or_else(|| read!(UInt32Array, |value: u32| f64::from(value)))
+        .or_else(|| read!(UInt16Array, |value: u16| f64::from(value)))
+        .or_else(|| read!(UInt8Array, |value: u8| f64::from(value)));
+    if let Some(value) = value {
+        return Ok(value);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>() {
+        let scale = match array.data_type() {
+            DataType::Decimal128(_, scale) => *scale,
+            _ => 0,
+        };
+        return Ok(Some(
+            values.value(row) as f64 / 10_f64.powi(i32::from(scale)),
+        ));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Decimal256Array>() {
+        let scale = match array.data_type() {
+            DataType::Decimal256(_, scale) => *scale,
+            _ => 0,
+        };
+        let value = values.value(row);
+        let as_string = value.to_string();
+        return Ok(as_string
+            .parse::<f64>()
+            .ok()
+            .map(|value| value / 10_f64.powi(i32::from(scale))));
+    }
+    // Anything else (a string, say) still gets one cast; it is not a path any
+    // arithmetic argument takes in practice.
     let casted = cast(array, &DataType::Float64)?;
     let values = casted
         .as_any()
         .downcast_ref::<Float64Array>()
         .ok_or_else(|| unsupported(array, row))?;
+    if values.is_null(row) {
+        return Ok(None);
+    }
     Ok(Some(values.value(row)))
 }
 
 fn integer_at(array: &ArrayRef, row: usize) -> Result<Option<i64>> {
-    if array.is_null(row) {
+    if is_null_value(array, row) {
         return Ok(None);
     }
     if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
@@ -711,8 +817,12 @@ fn timestamp_from_parts(
             out.push(None);
             continue;
         };
+        // Argument 7 is the nanoseconds when it is numeric, and the time zone
+        // when it is text: `TIMESTAMP_TZ_FROM_PARTS(…, s, 'America/New_York')`
+        // and `(…, s, 0, 'America/New_York')` are both documented.
         let nanos = match args.get(6) {
-            Some(array) if kind_of(array.data_type()).is_none() => integer_at(array, row)?,
+            Some(array) if is_numeric_type(array.data_type()) => integer_at(array, row)?,
+            Some(array) if is_null_value(array, row) => None,
             _ => Some(0),
         };
         let Some(nanos) = nanos else {
@@ -721,10 +831,13 @@ fn timestamp_from_parts(
         };
         // A trailing string argument is a time zone name (`*_TZ_FROM_PARTS`).
         let zone = args
-            .get(6)
-            .filter(|array| kind_of(array.data_type()).is_none())
+            .get(7)
             .and_then(|array| text_at(array, row))
-            .or_else(|| args.get(7).and_then(|array| text_at(array, row)))
+            .or_else(|| {
+                args.get(6)
+                    .filter(|array| !is_numeric_type(array.data_type()))
+                    .and_then(|array| text_at(array, row))
+            })
             .and_then(|name| name.parse::<Tz>().ok());
         let Some(mut wallclock) = timestamp_from_components(&values, nanos) else {
             out.push(None);
@@ -753,7 +866,7 @@ fn timestamp_from_components(values: &[i64], nanos: i64) -> Option<NaiveDateTime
         .checked_mul(1_000_000_000)?
         .checked_add(extra_nanos)?;
     let base = date.and_hms_opt(0, 0, 0)?;
-    Some(base + Duration::nanoseconds(total_nanos))
+    base.checked_add_signed(Duration::nanoseconds(total_nanos))
 }
 
 /// Re-anchor a wallclock from `from` to `to`: same instant, different wallclock.
@@ -804,6 +917,12 @@ fn extract(args: &[ArrayRef], rows: usize, session_tz: Tz, policy: WeekPolicy) -
             out.push(None);
             continue;
         };
+        if value.kind == Kind::Time && !part.is_time_part() {
+            return Err(DataFusionError::Execution(format!(
+                "date part '{}' is not supported for TIME values",
+                part_name(part).to_uppercase()
+            )));
+        }
         out.push(extract_part(part, value, session_tz, policy));
     }
     Ok(int_array(out))
@@ -813,6 +932,10 @@ fn extract_part(part: Part, value: Temporal, session_tz: Tz, policy: WeekPolicy)
     let wallclock = value.wallclock;
     let date = wallclock.date();
     let time = wallclock.time();
+    // A TIME value has no date components to extract.
+    if value.kind == Kind::Time && !part.is_time_part() {
+        return None;
+    }
     Some(match part {
         Part::Year => i64::from(date.year()),
         Part::Month => i64::from(date.month()),
@@ -886,11 +1009,17 @@ fn date_add(
                 if part.is_time_part() {
                     // A sub-day part promotes a DATE to TIMESTAMP_NTZ starting
                     // at midnight.
-                    stamps.push(value.wallclock.date().and_hms_opt(0, 0, 0).map(|base| {
-                        base + Duration::nanoseconds(
-                            (amount * nanos_per_part(part) as f64).round() as i64
-                        )
-                    }));
+                    stamps.push(
+                        value
+                            .wallclock
+                            .date()
+                            .and_hms_opt(0, 0, 0)
+                            .and_then(|base| {
+                                base.checked_add_signed(Duration::nanoseconds(
+                                    (amount * nanos_per_part(part) as f64).round() as i64,
+                                ))
+                            }),
+                    );
                 } else {
                     dates.push(date_add_date(value.wallclock.date(), part, amount));
                 }
@@ -1009,7 +1138,9 @@ fn date_add_timestamp(
         let nanos = (amount * nanos_per_part(part) as f64).round() as i64;
         // Sub-day parts move the instant; the wallclock follows in the session
         // zone for LTZ/TZ and is the transformed value for NTZ.
-        let instant = value.instant + Duration::nanoseconds(nanos);
+        let instant = value
+            .instant
+            .checked_add_signed(Duration::nanoseconds(nanos))?;
         Some(match value.kind {
             Kind::Ntz => instant.naive_utc(),
             _ => instant.with_timezone(&session_tz).naive_local(),
@@ -1276,7 +1407,7 @@ fn last_day(
     for row in 0..rows {
         let part = match part_at(args.get(1), row) {
             Some(part) => part,
-            None if args.len() < 2 || args[1].is_null(row) => Part::Month,
+            None if args.len() < 2 || is_null_value(&args[1], row) => Part::Month,
             None => Part::Month,
         };
         let Some(value) = temporal_at(&args[0], row, session_tz)? else {
@@ -1333,7 +1464,7 @@ fn adjacent_day(
             let delta = (current - target).rem_euclid(7);
             if delta == 0 { -7 } else { -delta }
         };
-        out.push(Some(date + Duration::days(delta)));
+        out.push(date.checked_add_signed(Duration::days(delta)));
     }
     Ok(date_array(out))
 }
@@ -1427,14 +1558,17 @@ fn time_slice(
             }
             continue;
         };
+        if !(1..=dt_semantics::MAX_SLICE_LENGTH).contains(&length) {
+            return Err(DataFusionError::Execution(format!(
+                "TIME_SLICE slice_length must be between 1 and {}, got {length}",
+                dt_semantics::MAX_SLICE_LENGTH
+            )));
+        }
         let start = dt_semantics::time_slice_start(value.wallclock, length, part, policy);
-        let result = start.map(|start| {
-            if end {
-                slice_advance(start, length, part)
-            } else {
-                start
-            }
-        });
+        let result = match start {
+            Some(start) if end => slice_advance(start, length, part),
+            other => other,
+        };
         match kind {
             Kind::Date => dates.push(result.map(|value| value.date())),
             _ => stamps.push(result),
@@ -1447,23 +1581,20 @@ fn time_slice(
 }
 
 /// The end of a slice is the start of the next one, not the last value in it.
-fn slice_advance(start: NaiveDateTime, length: i64, part: Part) -> NaiveDateTime {
+fn slice_advance(start: NaiveDateTime, length: i64, part: Part) -> Option<NaiveDateTime> {
     match part {
-        Part::Year => dt_semantics::add_months(start.date(), length * 12, false)
-            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
-            .unwrap_or(start),
-        Part::Quarter => dt_semantics::add_months(start.date(), length * 3, false)
-            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
-            .unwrap_or(start),
+        Part::Year => dt_semantics::add_months(start.date(), length.checked_mul(12)?, false)
+            .and_then(|date| date.and_hms_opt(0, 0, 0)),
+        Part::Quarter => dt_semantics::add_months(start.date(), length.checked_mul(3)?, false)
+            .and_then(|date| date.and_hms_opt(0, 0, 0)),
         Part::Month => dt_semantics::add_months(start.date(), length, false)
-            .map(|date| date.and_hms_opt(0, 0, 0).unwrap())
-            .unwrap_or(start),
-        Part::Week | Part::WeekIso => start + Duration::weeks(length),
-        Part::Day => start + Duration::days(length),
-        Part::Hour => start + Duration::hours(length),
-        Part::Minute => start + Duration::minutes(length),
-        Part::Second => start + Duration::seconds(length),
-        _ => start,
+            .and_then(|date| date.and_hms_opt(0, 0, 0)),
+        Part::Week | Part::WeekIso => start.checked_add_signed(Duration::try_weeks(length)?),
+        Part::Day => start.checked_add_signed(Duration::try_days(length)?),
+        Part::Hour => start.checked_add_signed(Duration::try_hours(length)?),
+        Part::Minute => start.checked_add_signed(Duration::try_minutes(length)?),
+        Part::Second => start.checked_add_signed(Duration::try_seconds(length)?),
+        _ => Some(start),
     }
 }
 
@@ -1487,7 +1618,7 @@ fn to_date(
 }
 
 fn convert_to_date(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveDate>> {
-    if array.is_null(row) {
+    if is_null_value(array, row) {
         return Ok(None);
     }
     match array.data_type() {
@@ -1523,9 +1654,11 @@ fn convert_to_date(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Optio
                 .map(|value| value.naive_utc().date()))
         }
         _ => match kind_of(array.data_type()) {
-            Some(Kind::Date) => {
-                Ok(temporal_at(array, row, session_tz)?.map(|value| value.wallclock.date()))
-            }
+            // `functions/to_date`: a TIME has no date, and "for all other
+            // values, a conversion error is generated".
+            Some(Kind::Time) => Err(DataFusionError::Execution(
+                "cannot convert TIME to DATE".to_string(),
+            )),
             Some(_) => Ok(temporal_at(array, row, session_tz)?.map(|value| value.wallclock.date())),
             None => Err(DataFusionError::Execution(format!(
                 "cannot convert {} to DATE",
@@ -1554,7 +1687,7 @@ fn to_time(
 }
 
 fn convert_to_time(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveTime>> {
-    if array.is_null(row) {
+    if is_null_value(array, row) {
         return Ok(None);
     }
     match array.data_type() {
@@ -1683,7 +1816,7 @@ fn convert_to_timestamp(
     session_tz: Tz,
     _zone: Option<Tz>,
 ) -> Result<Option<Converted>> {
-    if array.is_null(row) {
+    if is_null_value(array, row) {
         return Ok(None);
     }
     match array.data_type() {
@@ -1770,6 +1903,10 @@ fn parse_timestamp(text: &str) -> Option<(NaiveDateTime, Option<i32>)> {
 }
 
 /// Split a trailing `Z`, `+HH:MM`, `+HHMM`, or `-HH:MM` off a timestamp.
+///
+/// The scan is char-based on purpose: slicing the last six *bytes* of a string
+/// panics when a multibyte character straddles that boundary, and the text here
+/// comes from user data.
 fn split_offset(text: &str) -> Option<(String, Option<i32>)> {
     let trimmed = text.trim_end();
     if let Some(base) = trimmed
@@ -1778,36 +1915,43 @@ fn split_offset(text: &str) -> Option<(String, Option<i32>)> {
     {
         return Some((base.trim_end().to_string(), Some(0)));
     }
-    if trimmed.len() < 6 {
-        return None;
+    // Take the last offset-looking suffix, so the `-` of `2024-01-01` (whose
+    // tail is not an offset) never wins over a real one.
+    let mut found = None;
+    for (index, character) in trimmed.char_indices() {
+        if !matches!(character, '+' | '-') {
+            continue;
+        }
+        let body = &trimmed[index + character.len_utf8()..];
+        let Some(minutes) = parse_offset_body(body) else {
+            continue;
+        };
+        let signed = if character == '-' { -minutes } else { minutes };
+        found = Some((trimmed[..index].trim_end().to_string(), signed));
     }
-    let (base, offset) = trimmed.split_at(trimmed.len() - 6);
-    let offset = offset.trim();
-    let sign = offset.chars().next()?;
-    if !matches!(sign, '+' | '-') {
-        return None;
-    }
-    // The body must look like `HHMM` or `HH:MM`; `2024-01-01` ends in something
-    // that would otherwise read as an offset.
-    let body = &offset[1..];
-    let digits: String = match body.len() {
-        4 => body.chars().filter(|c| c.is_ascii_digit()).collect(),
-        5 if body.as_bytes()[2] == b':' => body.chars().filter(|c| c.is_ascii_digit()).collect(),
+    found.map(|(base, minutes)| (base, Some(minutes)))
+}
+
+/// `HHMM` or `HH:MM` → minutes, unsigned.
+///
+/// Strict on purpose: `2024-01-01` also ends in something that looks like an
+/// offset after the `-`.
+fn parse_offset_body(body: &str) -> Option<i32> {
+    let body = body.trim_end();
+    let digits: String = match body.char_indices().count() {
+        4 => body.chars().collect(),
+        5 if body.as_bytes().get(2) == Some(&b':') => body.replace(':', ""),
         _ => return None,
     };
-    if digits.len() != 4 {
+    if digits.len() != 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     let hours: i32 = digits[..2].parse().ok()?;
     let minutes: i32 = digits[2..].parse().ok()?;
-    if minutes > 59 {
+    if hours > 18 || minutes > 59 {
         return None;
     }
-    let total = hours * 60 + minutes;
-    Some((
-        base.trim_end().to_string(),
-        Some(if sign == '-' { -total } else { total }),
-    ))
+    Some(hours * 60 + minutes)
 }
 
 fn parse_naive_base(text: &str) -> Option<NaiveDateTime> {
@@ -1824,14 +1968,8 @@ fn parse_naive_base(text: &str) -> Option<NaiveDateTime> {
 fn convert_timezone_ntz(args: &[ArrayRef], rows: usize, _session_tz: Tz) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let source = args
-            .first()
-            .and_then(|array| text_at(array, row))
-            .and_then(|name| name.parse::<Tz>().ok());
-        let target = args
-            .get(1)
-            .and_then(|array| text_at(array, row))
-            .and_then(|name| name.parse::<Tz>().ok());
+        let source = zone_argument(args.first(), row)?;
+        let target = zone_argument(args.get(1), row)?;
         let value = temporal_at(&args[2], row, Tz::UTC)?;
         match (source, target, value) {
             (Some(source), Some(target), Some(value)) => {
@@ -1867,13 +2005,9 @@ fn tz_convert_instant(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<
 fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let zone = args
-            .get(1)
-            .and_then(|array| text_at(array, row))
-            .filter(|name| !name.trim().is_empty())
-            .and_then(|name| name.parse::<Tz>().ok());
+        let zone = zone_argument(args.get(1), row)?;
         let display_zone = zone.unwrap_or(session_tz);
-        if args[0].is_null(row) {
+        if is_null_value(&args[0], row) {
             out.push(None);
             continue;
         }
@@ -1968,6 +2102,16 @@ pub fn inherited_argument(name: &str) -> Option<usize> {
         "sf_dt_add_months" | "sf_dt_time_slice" => 0,
         _ => return None,
     })
+}
+
+/// Whether the function returns TIMESTAMP_NTZ when its value argument is a
+/// DATE.
+///
+/// `DATEADD` with a part smaller than a day promotes a DATE to TIMESTAMP_NTZ
+/// (`functions/dateadd`, "Returns"), so inheriting the DATE type would make the
+/// encoder reinterpret a timestamp as a date.
+pub fn promotes_date_to_timestamp(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sf_dt_dateadd_subday")
 }
 
 pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
@@ -2093,6 +2237,68 @@ mod tests {
         assert_eq!(wallclock.to_string(), "2024-04-08 00:00:00");
         assert_eq!(offset, None);
         assert!(parse_timestamp("not a timestamp").is_none());
+    }
+
+    #[test]
+    fn offset_split_is_char_safe_and_strict() {
+        // Slicing the last six *bytes* panics on these; the scan must not.
+        assert_eq!(split_offset("€ü€ü€"), None);
+        assert_eq!(split_offset("2024-01-01 €ü€ü€"), None);
+        // Real offsets, both shapes.
+        let (base, offset) = split_offset("2024-04-08 23:39:20 +02:00").unwrap();
+        assert_eq!(base, "2024-04-08 23:39:20");
+        assert_eq!(offset, Some(120));
+        assert_eq!(
+            split_offset("2024-04-08 23:39:20 -0730").map(|(_, offset)| offset),
+            Some(Some(-450))
+        );
+        assert_eq!(
+            split_offset("2024-04-08 23:39:20Z").map(|(_, offset)| offset),
+            Some(Some(0))
+        );
+        // A date is not an offset.
+        assert_eq!(split_offset("2024-01-01"), None);
+        assert_eq!(split_offset("2024-01-01 10:00:00"), None);
+        assert_eq!(split_offset("2024-13-99"), None);
+    }
+
+    #[test]
+    fn numeric_readers_handle_concrete_and_null_types() {
+        use datafusion::arrow::array::{Int32Array, Int64Array, new_null_array};
+        use datafusion::common::ScalarValue;
+        let ints: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![Some(4), None]));
+        assert_eq!(number_at(&ints, 0).unwrap(), Some(4.0));
+        assert_eq!(number_at(&ints, 1).unwrap(), None);
+        let small: ArrayRef = std::sync::Arc::new(Int32Array::from(vec![Some(-2)]));
+        assert_eq!(integer_at(&small, 0).unwrap(), Some(-2));
+        // Decimal columns keep their scale.
+        let decimal: ArrayRef = std::sync::Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![1250_i128])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        assert_eq!(number_at(&decimal, 0).unwrap(), Some(12.5));
+        // A bare NULL is `DataType::Null`, whose `is_null` is always false.
+        let nulls = new_null_array(&DataType::Null, 1);
+        assert!(!nulls.is_null(0), "arrow reports false for NullArray");
+        assert_eq!(number_at(&nulls, 0).unwrap(), None);
+        assert_eq!(integer_at(&nulls, 0).unwrap(), None);
+        // And a NULL scalar materialises to that same representation.
+        let materialised = materialize(&ColumnarValue::Scalar(ScalarValue::Null), 2).unwrap();
+        assert_eq!(materialised.data_type(), &DataType::Null);
+        assert_eq!(number_at(&materialised, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn timestamp_from_parts_rejects_out_of_range_components_without_panicking() {
+        assert_eq!(
+            timestamp_from_components(&[2013, 4, 5, 12, 0, 999_999_999_999], 0),
+            None
+        );
+        assert_eq!(
+            timestamp_from_components(&[2013, 4, 5, 999_999_999_999, 0, 0], 0),
+            None
+        );
     }
 
     #[test]

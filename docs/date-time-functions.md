@@ -593,6 +593,42 @@ live emulator.
    reports `DATEADD does not support the 'dayofweek' date part` instead of
    leaking DataFusion's `Invalid function 'dateadd'`.
 
+---
+
+## 8. Defects found in review, and what changed
+
+A correctness/performance review of the first cut of this layer found thirteen
+defects that the test suite did not catch. All are fixed here, each with a
+regression test in `tests/connector/test_date_time_functions.py` and a
+constructed-input reproduction below.
+
+| # | Defect | Cause | Fix |
+|---|---|---|---|
+| 1 | `TO_TIMESTAMP`/`TO_DATE`/`TO_TIME` on text whose last six *bytes* split a multibyte character killed the request (worker panic, no SQL error) | `str::split_at(len - 6)` in the offset scan | scan the string on char boundaries; strict `HHMM` / `HH:MM` body check |
+| 2 | `TIME_SLICE(date, <huge>, 'SECOND')` panicked (`TimeDelta::seconds out of bounds`) | caller-supplied length fed straight into `chrono::Duration` | `slice_length` bounded to `1..=1_000_000_000`, every duration built with `Duration::try_*` and added with `checked_add_signed` |
+| 3 | `DATEADD(hour, 2, date_column)` answered `1970-01-01` typed DATE | the declared type was inherited from the DATE argument although the result is TIMESTAMP_NTZ | `promotes_date_to_timestamp` promotes the inherited DATE for the sub-day variant |
+| 4 | `UPDATE tz_col = TO_TIMESTAMP_TZ(…)` stored the right instant with the row's **previous** offset | `insert_rewrite::is_offset_bearing` did not recognise the new conversions, so the stale hidden offset was reused | `dt_rewrite::tz_parts_from_snowflake` is consulted by the update/insert rewrites |
+| 5 | `SELECT DISTINCT <col>, TO_TIMESTAMP_TZ(…)` failed to plan | the hidden offset was appended as `MIN(offset)` to a still-`DISTINCT` projection | `DISTINCT` is converted to `GROUP BY` first (as the timezone layer does) |
+| 6 | bare `NULL` arguments were treated as **zero** (`DATEADD(day, NULL, x)` returned `x`), and `NULL` temporal arguments raised an internal error | Arrow's `NullArray::is_null(row)` is always `false` (the type is implicitly null), so every `is_null` guard missed `DataType::Null` | one `is_null_value` predicate used by every reader; `NULL` now propagates in all argument positions |
+| 7 | `DATEADD(day, 1, d)` over N rows was O(N²): 1.07 s at 6.5k rows | `number_at` cast the whole argument array *inside* the per-row loop | concrete-type readers (integers, floats, decimals), cast only as a last resort |
+| 8 | `TIMESTAMP_TZ_FROM_PARTS(…, '<zone>')` displayed `+0000` | the offset projection was emitted for only two of the three TZ-producing functions | `tz_parts` covers `sf_dt_timestamp_tz_from_parts` too |
+| 9 | `CONVERT_TIMEZONE('PDT', …)` silently used the session zone | an unparseable zone fell back to `session_tz` | an invalid zone is an error naming the zone |
+| 10 | `INSERT INTO tz_table SELECT <tz conversion>` was rejected | the offset column was named `__sf_offset_#<index>` rather than after the target | `rewrite_select_for_insert` decomposes the conversion to the target's hidden column |
+| 11 | `TIME_SLICE(x, 0|−1, …)` returned NULL | out-of-range length only produced `None` | bounded length is an error, like Snowflake's "greater than or equal to 1" |
+| 12 | `TO_DATE(TIME)` returned `1970-01-01`; `DATE_PART(year, TIME)` returned `1970` | a TIME was read as a wallclock on the epoch date | both are conversion/part errors |
+| 13 | `DATEADD(NULL, 1, x)` leaked `Invalid function 'dateadd'` | a NULL part left the call unrewritten | the rewrite reports "requires a date part, not NULL" |
+
+Two ordering constraints fell out of the fixes and are worth keeping in mind:
+
+- `INSERT`/`UPDATE` run their hidden-offset rewrites **before** the statement
+  level date/time rewrite. They must therefore recognise the Snowflake
+  spellings (`TO_TIMESTAMP_TZ`, `TIMESTAMP_TZ_FROM_PARTS`, …) themselves, via
+  `dt_rewrite::tz_parts_from_snowflake`. Running the date/time rewrite first
+  instead is wrong: a `DATEADD(…, tz_column)` source has to stay visible to the
+  timezone layer, which is the only one that can read the column's offset.
+- `dt_rewrite` never appends its own hidden offset inside an `INSERT`, because
+  the insert rewrite owns that column and names it after the target.
+
 Known remaining gaps (deliberate, each with the reason):
 
 - **Conversion format strings** (`TO_DATE(x, 'YYYY-MM-DD')` and friends) are
@@ -603,7 +639,9 @@ Known remaining gaps (deliberate, each with the reason):
   the session zone rather than the value's own offset. The offset lives in a
   hidden column that a scalar UDF cannot read; `DATEADD`, `DATEDIFF`,
   `DATE_TRUNC`, `DATE_PART`/`EXTRACT` and `TO_CHAR` do get it, because
-  `tz_rewrite` decomposes those into instant + offset.
+  `tz_rewrite` decomposes those into instant + offset. The same applies to a TZ
+  value nested inside a larger expression: the offset column is added for a
+  top-level projection of a conversion, not for one buried under arithmetic.
 - **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
   interval type [code]. `DATE ± integer` works.
 - **Output formats** §7.1.

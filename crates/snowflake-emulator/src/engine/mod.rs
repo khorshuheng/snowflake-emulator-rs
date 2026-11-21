@@ -1068,8 +1068,20 @@ impl Engine {
                 // TZ).
                 if let Some(index) = dt_udf::inherited_argument(name)
                     && let Some(argument) = function.args.get(index)
+                    && let Some(inherited) =
+                        Box::pin(self.declared_expression(session, argument)).await
                 {
-                    return Box::pin(self.declared_expression(session, argument)).await;
+                    // A sub-day DATEADD on a DATE returns TIMESTAMP_NTZ, so the
+                    // inherited DATE must be promoted rather than reused.
+                    if dt_udf::promotes_date_to_timestamp(name)
+                        && matches!(inherited.snowflake_type, SnowflakeType::Date)
+                    {
+                        return Some(DeclaredColumn::new(
+                            name.to_string(),
+                            SnowflakeType::TimestampNtz { precision: 9 },
+                        ));
+                    }
+                    return Some(inherited);
                 }
                 json_udf::function_type(name)
                     .or_else(|| str_udf::function_type(name))
