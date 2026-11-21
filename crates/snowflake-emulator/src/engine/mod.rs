@@ -2290,7 +2290,7 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self.rewrite_string_functions_in_sql(session, sql)?;
+        let sql = self.rewrite_statement_sql(session, sql).await?;
         let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -2313,15 +2313,17 @@ impl Engine {
         Ok((output.columns, output.batches, output.tz_offsets))
     }
 
-    /// Apply the string-function rewrite to a raw SQL statement.
+    /// Re-apply every statement rewrite to raw SQL text.
     ///
-    /// [`execute_query_data`] is handed text by the CTAS and `INSERT … SELECT`
-    /// paths rather than an AST, so the rewrite that every other path gets from
-    /// [`str_rewrite::rewrite_statement`] has to be re-applied here; without it
-    /// the same expression would behave differently inside a CTAS. An
-    /// unparseable statement is passed through unchanged so the normal error
-    /// path still reports it.
-    fn rewrite_string_functions_in_sql(
+    /// [`execute_query_data`] is handed text by the CTAS path (and by the row
+    /// count helper) rather than an AST, so the rewrites that every other path
+    /// applies to the statement have to be applied here too; without them the
+    /// same expression would behave differently inside a `CREATE TABLE AS
+    /// SELECT`. The chain matches `execute_query`: row sources (FLATTEN /
+    /// SPLIT_TO_TABLE), the semi-structured rewrite, then the string, date/time
+    /// and cast rewrites. An unparseable statement is passed through unchanged so
+    /// the normal error path still reports the parse error with better context.
+    async fn rewrite_statement_sql(
         &self,
         session: &Session,
         sql: &str,
@@ -2329,12 +2331,15 @@ impl Engine {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_date_time_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
-            // Leave unparseable SQL untouched: the normal planning path reports
-            // the parse error with better context than this helper could.
-            tracing::debug!("string rewrite skipped; SQL does not parse: {sql}");
+            tracing::debug!("statement rewrite skipped; SQL does not parse: {sql}");
             return Ok(sql.to_string());
         };
         for statement in &mut statements {
+            // The JSON context reads the catalog, so it is built after the row
+            // sources have been rewritten and before the JSON pass runs.
+            self.rewrite_row_sources(session, statement).await;
+            let context = self.json_context(session, statement).await;
+            json_rewrite::rewrite_statement(statement, &context);
             str_rewrite::rewrite_statement(statement);
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);

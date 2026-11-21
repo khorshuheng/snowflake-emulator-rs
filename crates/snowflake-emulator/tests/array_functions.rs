@@ -649,3 +649,64 @@ async fn object_values_keep_their_sql_type() {
         assert_eq!(h.value(sql).await, expected, "{sql}");
     }
 }
+
+/// `CREATE TABLE AS SELECT` re-enters the planner from text, so it used to miss
+/// every rewrite except the string/date/cast ones: array literals degraded to
+/// Arrow list text and `v:name` did not plan at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctas_applies_the_same_rewrites_as_select() {
+    let mut h = Harness::new().await;
+    h.rows(
+        "CREATE TABLE ctas_src AS SELECT PARSE_JSON('{\"name\":\"bob\",\"tags\":[\"a\",\"b\"]}') AS v",
+    )
+    .await;
+    h.rows(
+        "CREATE TABLE ctas_out AS SELECT [1,2] AS arr, ARRAY_CONTAINS('a', ['a']) AS has, 'abc'::VARIANT AS var, ARRAY_SIZE(v:tags) AS n, v:name AS name FROM ctas_src",
+    )
+    .await;
+    let (columns, rows) = h
+        .try_run("SELECT arr, has, var, n, name FROM ctas_out")
+        .await
+        .unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|(_, wire)| wire.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            "array".to_string(),
+            "boolean".to_string(),
+            "variant".to_string(),
+            "fixed".to_string(),
+            "variant".to_string(),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "[1,2]".to_string(),
+            "true".to_string(),
+            "\"abc\"".to_string(),
+            "2".to_string(),
+            "\"bob\"".to_string(),
+        ]]
+    );
+
+    // FLATTEN is a row-source rewrite, so it has to run on this path too.
+    h.rows("CREATE TABLE ctas_flat AS SELECT key, value FROM TABLE(FLATTEN(INPUT => ARRAY_CONSTRUCT('a','b')))")
+        .await;
+    assert_eq!(
+        h.rows("SELECT value FROM ctas_flat ORDER BY value").await,
+        vec![
+            vec!["\"a\"".to_string()],
+            vec!["\"b\"".to_string()]
+        ]
+    );
+
+    // Aggregates introduced on this branch work through the same path.
+    h.rows(
+        "CREATE TABLE ctas_agg AS SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) AS a FROM (SELECT 1 x UNION ALL SELECT 2)",
+    )
+    .await;
+    assert_eq!(h.value("SELECT a FROM ctas_agg").await, "[1,2]");
+}
