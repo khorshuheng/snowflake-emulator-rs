@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""sf-grep — grep the cached Snowflake docs and attribute hits to pages.
+
+    sf-grep "no default escape"            # cached pages only
+    sf-grep -i "anchors a pattern"         # case-insensitive
+    sf-grep --bulk "leftmost-longest"      # also scan bulk/llms-full.txt
+    sf-grep --bulk --download "…"          # fetch llms-full.txt (~90 MB) first
+
+The page cache (`$SF_DOC_CACHE/pages/en/**/*.md`) is the primary source: each
+file is the docs' own markdown, so hits map to a page you can then read with
+`sf-doc <path>`.
+
+`--bulk` searches the whole-documentation file instead. Every page there is
+delimited by a frontmatter block whose `source:` line is the page URL, so hits
+still carry a page path. The bulk file is a concatenation of the same pages —
+it adds no content the per-page files lack, only one-pass coverage of docs you
+have not downloaded yet. Opt in only when that is what you need.
+"""
+import argparse
+import os
+import pathlib
+import re
+import sys
+
+BASE = "https://docs.snowflake.com/en/"
+BULK_URL = "https://docs.snowflake.com/llms-full.txt"
+
+
+def cache_root() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("SF_DOC_CACHE", pathlib.Path.home() / ".cache" / "sf-docs"))
+
+
+def grep_pages(root: pathlib.Path, pattern: re.Pattern, limit: int):
+    hits = 0
+    for path in sorted((root / "pages" / "en").rglob("*.md")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        matched = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if pattern.search(line):
+                matched.append((number, line.strip()[:200]))
+        if not matched:
+            continue
+        print(f"\n{path.relative_to(root / 'pages' / 'en').with_suffix('')}")
+        for number, line in matched[:limit]:
+            print(f"  {number}: {line}")
+        hits += len(matched)
+        if hits >= limit * 40:
+            print("\n(sf-grep: hit limit reached, narrow the pattern)", file=sys.stderr)
+            break
+    return hits
+
+
+def bulk_pages(text: str):
+    """Yield (page_path, body, line_offset) for every page in llms-full.txt.
+
+    Pages are delimited by a frontmatter block (`---`, `title:`, `source:`, …,
+    `---`), NOT by a bare `---` line: page bodies contain markdown horizontal
+    rules, so splitting on the fence fragments pages and loses the fragments
+    that no longer carry a `source:` line.
+    """
+    lines = text.split("\n")
+    starts = [
+        index
+        for index in range(len(lines) - 2)
+        if lines[index].strip() == "---"
+        and lines[index + 1].startswith("title:")
+        and lines[index + 2].startswith("source:")
+    ]
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(lines)
+        url = lines[start + 2].split("source:", 1)[1].strip()
+        body_start = start + 3
+        # Skip the rest of the frontmatter up to its closing fence.
+        while body_start < end and lines[body_start].strip() != "---":
+            body_start += 1
+        body_start += 1
+        page_path = url[len(BASE) : -len(".md")] if url.startswith(BASE) else url
+        yield page_path, lines[body_start:end]
+
+
+def grep_bulk(root: pathlib.Path, pattern: re.Pattern, limit: int):
+    path = root / "bulk" / "llms-full.txt"
+    if not path.exists():
+        print(f"sf-grep: {path} missing — pass --download first", file=sys.stderr)
+        return 0
+    hits = 0
+    for page_path, lines in bulk_pages(path.read_text(encoding="utf-8", errors="replace")):
+        matched = [
+            (number, line.strip()[:200])
+            for number, line in enumerate(lines, 1)
+            if pattern.search(line)
+        ]
+        if not matched:
+            continue
+        print(f"\n{page_path}")
+        for number, line in matched[:limit]:
+            print(f"  {number}: {line}")
+        hits += len(matched)
+    return hits
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("pattern")
+    ap.add_argument("-i", "--ignore-case", action="store_true")
+    ap.add_argument("--bulk", action="store_true", help="search bulk/llms-full.txt")
+    ap.add_argument("--download", action="store_true", help="fetch llms-full.txt first")
+    ap.add_argument("-n", "--limit", type=int, default=4, help="lines shown per page")
+    args = ap.parse_args()
+
+    root = cache_root()
+    if args.download:
+        import subprocess
+
+        dest = root / "bulk" / "llms-full.txt"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        print(f"sf-grep: downloading {BULK_URL} (~90 MB) -> {dest}", file=sys.stderr)
+        subprocess.run(["curl", "-fsSL", "-o", str(dest), BULK_URL], check=True)
+
+    flags = re.IGNORECASE if args.ignore_case else 0
+    try:
+        pattern = re.compile(args.pattern, flags)
+    except re.error as error:
+        print(f"sf-grep: bad regex: {error}", file=sys.stderr)
+        return 2
+
+    hits = 0
+    if args.bulk:
+        hits += grep_bulk(root, pattern, args.limit)
+    else:
+        hits += grep_pages(root, pattern, args.limit)
+
+    print(f"\n{'-' * 40}\n{hits} matching line(s)")
+    return 0 if hits else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
