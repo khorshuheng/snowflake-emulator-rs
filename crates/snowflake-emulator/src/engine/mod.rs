@@ -1332,7 +1332,12 @@ impl Engine {
         let variant_rewritten =
             insert_rewrite::rewrite_insert_variant(self, session, &mut insert, request.bindings)
                 .await?;
-        let rewritten = defaults_applied || tz_rewritten || binary_rewritten || variant_rewritten;
+        let length_guarded = self.guard_insert_text_lengths(session, &mut insert).await?;
+        let rewritten = defaults_applied
+            || tz_rewritten
+            || binary_rewritten
+            || variant_rewritten
+            || length_guarded;
         let bindings_inlined = tz_rewritten && source_is_values;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
@@ -1580,6 +1585,115 @@ impl Engine {
                     .map(|values| values.value(0))
             });
         Ok(last)
+    }
+
+    /// Wrap insert values that target a `VARCHAR(n)` column in a length guard.
+    ///
+    /// `INSERT` is planned by DataFusion through the Delta provider's
+    /// `insert_into`, which never sees `catalog::write_batches`, so the declared
+    /// length limit has to be enforced on the value expression. Snowflake raises
+    /// error 100078 instead of truncating.
+    async fn guard_insert_text_lengths(
+        &self,
+        session: &Session,
+        insert: &mut datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<bool, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::SelectItem;
+
+        // `insert.table` is a `TableObject`; only a plain table reference has a
+        // resolvable name.
+        let name = match &insert.table {
+            datafusion::sql::sqlparser::ast::TableObject::TableName(name) => name,
+            _ => return Ok(false),
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .catalog
+            .lookup_table_provider(&database, &schema, &table)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(false);
+        };
+        let declared = provider_table.columns();
+        let limits: Vec<Option<u64>> = declared
+            .iter()
+            .map(|column| match column.snowflake_type {
+                SnowflakeType::Text {
+                    length: Some(length),
+                } if length < crate::model::types::DEFAULT_VARCHAR_LENGTH => Some(length),
+                _ => None,
+            })
+            .collect();
+        if limits.iter().all(Option::is_none) {
+            return Ok(false);
+        }
+        // An explicit column list reorders the target columns.
+        let order: Vec<usize> = if insert.columns.is_empty() {
+            (0..limits.len()).collect()
+        } else {
+            insert
+                .columns
+                .iter()
+                .filter_map(|name| {
+                    let column = object_name_last(name);
+                    declared
+                        .iter()
+                        .position(|declared| declared.name.eq_ignore_ascii_case(&column))
+                })
+                .collect()
+        };
+        let limit_for = |index: usize| -> Option<i64> {
+            order
+                .get(index)
+                .and_then(|target| limits.get(*target).copied().flatten())
+                .map(|length| length as i64)
+        };
+        if (0..order.len()).all(|index| limit_for(index).is_none()) {
+            return Ok(false);
+        }
+
+        let mut guarded = false;
+        let Some(source) = insert.source.as_deref_mut() else {
+            return Ok(false);
+        };
+        match source.body.as_mut() {
+            SetExpr::Values(values) => {
+                for row in &mut values.rows {
+                    for (index, value) in row.iter_mut().enumerate() {
+                        if let Some(limit) = limit_for(index) {
+                            *value = length_guard(value.clone(), limit);
+                            guarded = true;
+                        }
+                    }
+                }
+            }
+            SetExpr::Select(select) => {
+                for (index, item) in select.projection.iter_mut().enumerate() {
+                    let Some(limit) = limit_for(index) else {
+                        continue;
+                    };
+                    match item {
+                        SelectItem::UnnamedExpr(expr) => {
+                            *expr = length_guard(expr.clone(), limit);
+                            guarded = true;
+                        }
+                        SelectItem::ExprWithAlias { expr, .. } => {
+                            *expr = length_guard(expr.clone(), limit);
+                            guarded = true;
+                        }
+                        // A wildcard or qualified wildcard spreads an unknown
+                        // number of columns; leave it to the planner.
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(guarded)
     }
 
     async fn execute_update(
@@ -3321,6 +3435,18 @@ fn object_name_parts(name: &ObjectName) -> Vec<String> {
 
 fn object_name_last(name: &ObjectName) -> String {
     object_name_parts(name).last().cloned().unwrap_or_default()
+}
+
+/// `sf_str_check_length(value, limit)`: passes the value through, or raises
+/// Snowflake's "String … is too long" error (100078).
+fn length_guard(value: SqlExpr, limit: i64) -> SqlExpr {
+    str_udf::function_expr(
+        "sf_str_check_length",
+        vec![
+            value,
+            SqlExpr::Value(SqlValue::Number(limit.to_string(), false).into()),
+        ],
+    )
 }
 
 fn rewrite_session_functions(sql: &str, session: &Session) -> String {

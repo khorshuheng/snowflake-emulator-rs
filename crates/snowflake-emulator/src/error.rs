@@ -11,6 +11,8 @@ pub enum EmulatorError {
     ObjectNotFound(String),
     #[error("Table '{0}' already exists.")]
     TableExists(String),
+    #[error("String '{value}' is too long and would be truncated")]
+    TextTooLong { value: String },
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
     #[error("Invalid identifier: {0}")]
@@ -33,10 +35,19 @@ pub enum EmulatorError {
     Delta(deltalake::DeltaTableError),
 }
 
+/// Snowflake's message for a value that overflows its declared `VARCHAR(n)`.
+const TOO_LONG: &str = "is too long and would be truncated";
+
+fn is_too_long(message: &str) -> bool {
+    message.contains(TOO_LONG)
+}
+
 impl EmulatorError {
     pub fn sql_state(&self) -> &'static str {
         match self {
             Self::ObjectNotFound(_) => "42S02",
+            Self::TextTooLong { .. } => "22001",
+            Self::DataFusion(error) if is_too_long(&error.to_string()) => "22001",
             Self::TableExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::InvalidIdentifier(_) => "42000",
@@ -49,6 +60,11 @@ impl EmulatorError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ObjectNotFound(_) => "002003",
+            // Snowflake's "String is too long and would be truncated" code.
+            Self::TextTooLong { .. } => "100078",
+            // The limit is enforced inside a UDF, so the error arrives wrapped in
+            // a DataFusion/Delta error; recognise it rather than losing the code.
+            Self::DataFusion(error) if is_too_long(&error.to_string()) => "100078",
             Self::TableExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::InvalidIdentifier(_) => "001003",

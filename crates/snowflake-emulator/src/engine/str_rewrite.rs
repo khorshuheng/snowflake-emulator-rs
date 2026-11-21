@@ -194,6 +194,44 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
             StrFunction::Position.name(),
             vec![(**expr).clone(), (**r#in).clone()],
         )),
+        // `EQUAL_NULL(a, b)` is NULL-safe equality.
+        Expr::Function(function)
+            if function.name.to_string().eq_ignore_ascii_case("EQUAL_NULL") =>
+        {
+            let args = plain_args(function)?;
+            let [left, right] = <[Expr; 2]>::try_from(args).ok()?;
+            Some(Expr::IsNotDistinctFrom(Box::new(left), Box::new(right)))
+        }
+        // `IFF(cond, a, b)` is Snowflake's ternary.
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("IFF") => {
+            let args = plain_args(function)?;
+            let [condition, then_value, else_value] = <[Expr; 3]>::try_from(args).ok()?;
+            Some(case_expr(
+                None,
+                vec![(condition, then_value)],
+                Some(else_value),
+            ))
+        }
+        // `NVL2(x, a, b)` is "a when x is not null, else b".
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("NVL2") => {
+            let args = plain_args(function)?;
+            let [value, then_value, else_value] = <[Expr; 3]>::try_from(args).ok()?;
+            let condition = Expr::IsNotNull(Box::new(value));
+            Some(case_expr(
+                None,
+                vec![(condition, then_value)],
+                Some(else_value),
+            ))
+        }
+        // `IFNULL(x, y)` is two-argument COALESCE.
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("IFNULL") => {
+            let args = plain_args(function)?;
+            Some(function_expr("coalesce", args))
+        }
+        // `DECODE(expr, search1, result1, …, default)`.
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("DECODE") => {
+            decode_expr(plain_args(function)?)
+        }
         Expr::Function(function) => {
             let name = function.name.to_string().to_ascii_uppercase();
             let target = match name.as_str() {
@@ -221,6 +259,11 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "STRTOK" => StrFunction::Strtok,
                 "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
                 "ARRAY_TO_STRING" => StrFunction::ArrayToString,
+                // `TO_CHAR` for TIMESTAMP_TZ is rewritten earlier by
+                // `tz_rewrite`; everything else dispatches on the runtime type.
+                "TO_CHAR" | "TO_VARCHAR" => StrFunction::ToChar,
+                "TO_BINARY" => StrFunction::ToBinary,
+                "TRY_TO_BINARY" => StrFunction::TryToBinary,
                 // STARTSWITH/ENDSWITH are spelled with underscores upstream.
                 "STARTSWITH" => {
                     let args = plain_args(function)?;
@@ -411,6 +454,48 @@ fn like_all_patterns(pattern: &Expr) -> Option<Vec<Expr>> {
                 })
                 .collect::<Option<Vec<_>>>()
         })
+}
+
+/// Build a `CASE` expression; `operand` makes it a simple (`CASE x WHEN …`) form.
+fn case_expr(operand: Option<Expr>, arms: Vec<(Expr, Expr)>, else_result: Option<Expr>) -> Expr {
+    use datafusion::sql::sqlparser::ast::CaseWhen;
+    use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: operand.map(Box::new),
+        conditions: arms
+            .into_iter()
+            .map(|(condition, result)| CaseWhen { condition, result })
+            .collect(),
+        else_result: else_result.map(Box::new),
+    }
+}
+
+/// `DECODE(expr, search1, result1, …, default)` as a simple `CASE`.
+///
+/// Snowflake matches with `IS NOT DISTINCT FROM` semantics (NULL matches NULL),
+/// which a plain `CASE expr WHEN …` does not provide, so the operand is compared
+/// explicitly.
+fn decode_expr(args: Vec<Expr>) -> Option<Expr> {
+    if args.len() < 3 {
+        return None;
+    }
+    let mut args = args.into_iter();
+    let operand = args.next()?;
+    let mut pairs = Vec::new();
+    let mut rest: Vec<Expr> = args.collect();
+    let default = if rest.len() % 2 == 1 {
+        rest.pop()
+    } else {
+        None
+    };
+    for pair in rest.chunks(2) {
+        let condition =
+            Expr::IsNotDistinctFrom(Box::new(operand.clone()), Box::new(pair[0].clone()));
+        pairs.push((condition, pair[1].clone()));
+    }
+    Some(case_expr(None, pairs, default))
 }
 
 /// `NOT <expr>` when `negated`, otherwise the expression unchanged.
@@ -658,6 +743,49 @@ mod tests {
         assert_eq!(
             rewrite("SELECT REGEXP_EXTRACT_ALL(a, 'x') FROM t"),
             "SELECT sf_str_regexp_substr_all(a, 'x') AS \"REGEXP_EXTRACT_ALL(a, 'x')\" FROM t"
+        );
+    }
+
+    #[test]
+    fn conditional_functions_become_case_expressions() {
+        assert_eq!(
+            rewrite("SELECT IFF(a > 1, 'x', 'y') FROM t"),
+            "SELECT CASE WHEN a > 1 THEN 'x' ELSE 'y' END AS \"IFF(a > 1, 'x', 'y')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT NVL2(a, 'x', 'y') FROM t"),
+            "SELECT CASE WHEN a IS NOT NULL THEN 'x' ELSE 'y' END AS \"NVL2(a, 'x', 'y')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT IFNULL(a, 'x') FROM t"),
+            "SELECT coalesce(a, 'x') AS \"IFNULL(a, 'x')\" FROM t"
+        );
+        // DECODE matches NULL against NULL, which needs IS NOT DISTINCT FROM.
+        assert_eq!(
+            rewrite("SELECT DECODE(a, 1, 'one', 'other') FROM t"),
+            "SELECT CASE WHEN a IS NOT DISTINCT FROM 1 THEN 'one' ELSE 'other' END \
+             AS \"DECODE(a, 1, 'one', 'other')\" FROM t"
+        );
+    }
+
+    #[test]
+    fn equal_null_becomes_a_null_safe_comparison() {
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE EQUAL_NULL(a, b)"),
+            "SELECT 1 FROM t WHERE a IS NOT DISTINCT FROM b"
+        );
+    }
+
+    #[test]
+    fn to_char_and_to_binary_are_dispatched() {
+        assert_eq!(
+            rewrite("SELECT TO_CHAR(a), TO_VARCHAR(a) FROM t"),
+            "SELECT sf_str_to_char(a) AS \"TO_CHAR(a)\", sf_str_to_char(a) AS \"TO_VARCHAR(a)\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT TO_BINARY(a, 'BASE64'), TRY_TO_BINARY(a) FROM t"),
+            "SELECT sf_str_to_binary(a, 'BASE64') AS \"TO_BINARY(a, 'BASE64')\", \
+             sf_str_try_to_binary(a) AS \"TRY_TO_BINARY(a)\" FROM t"
         );
     }
 }

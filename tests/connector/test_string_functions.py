@@ -627,3 +627,78 @@ def test_parse_ip_object(connection):
 )
 def test_prefix_predicates(connection, sql, expected):
     assert one(connection, sql) is expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/to_char dispatches on the value's type.
+        ("SELECT TO_CHAR(TRUE)", "true"),
+        ("SELECT TO_VARCHAR(FALSE)", "false"),
+        ("SELECT TO_CHAR(42)", "42"),
+        ("SELECT TO_CHAR(-7)", "-7"),
+        ("SELECT TO_CHAR(TO_DATE('2024-03-05'))", "2024-03-05"),
+        ("SELECT TO_CHAR(TO_DATE('2024-03-05'), 'YYYY/MM/DD')", "2024/03/05"),
+    ],
+)
+def test_to_char(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_to_char_rejects_numeric_format_models(connection):
+    with pytest.raises(Exception):
+        one(connection, "SELECT TO_CHAR(42, '999')")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # HEX is Snowflake's default binary input format.
+        ("SELECT HEX_ENCODE(TO_BINARY('414243'))", "414243"),
+        ("SELECT HEX_ENCODE(TO_BINARY('QUJD', 'BASE64'))", "414243"),
+        ("SELECT HEX_ENCODE(TO_BINARY('abc', 'UTF-8'))", "616263"),
+        # TRY_ returns NULL instead of raising.
+        ("SELECT TRY_TO_BINARY('zz', 'HEX')", None),
+    ],
+)
+def test_to_binary(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/equal_null: NULL is equal to NULL here.
+        ("SELECT EQUAL_NULL(NULL, NULL)", True),
+        ("SELECT EQUAL_NULL(1, NULL)", False),
+        ("SELECT EQUAL_NULL(1, 1)", True),
+        # functions/iff, nvl2, ifnull.
+        ("SELECT IFF(1 > 0, 'yes', 'no')", "yes"),
+        ("SELECT NVL2(NULL, 'a', 'b')", "b"),
+        ("SELECT NVL2(1, 'a', 'b')", "a"),
+        ("SELECT IFNULL(NULL, 'x')", "x"),
+        # functions/decode matches NULL against NULL.
+        ("SELECT DECODE(NULL, NULL, 'matched', 'other')", "matched"),
+        ("SELECT DECODE(2, 1, 'one', 2, 'two', 'other')", "two"),
+        ("SELECT DECODE(9, 1, 'one', 'other')", "other"),
+    ],
+)
+def test_conditional_functions(connection, sql, expected):
+    value = one(connection, sql)
+    assert value is expected if isinstance(expected, bool) else value == expected
+
+
+def test_varchar_length_is_enforced_on_insert(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_len (a VARCHAR(3), b VARCHAR)")
+    try:
+        cursor.execute("INSERT INTO str_len VALUES ('abc', 'anything')")
+        # Characters, not bytes: 'héé' is three characters.
+        cursor.execute("INSERT INTO str_len VALUES ('héé', 'x')")
+        with pytest.raises(Exception) as overflow:
+            cursor.execute("INSERT INTO str_len VALUES ('abcd', 'x')")
+        assert "too long" in str(overflow.value)
+        with pytest.raises(Exception):
+            cursor.execute("INSERT INTO str_len SELECT 'abcdef', 'x'")
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_len")

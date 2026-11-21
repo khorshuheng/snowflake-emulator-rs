@@ -835,6 +835,18 @@ until the per-argument hashes were combined commutatively; `SOUNDEX_P123` was
 indistinguishable from `SOUNDEX` until the "keep the second letter's code" rule
 was implemented.
 
+### What landed — phase 5a (conversion and conditionals)
+
+| File | Change |
+|---|---|
+| `engine/str_udf.rs` | `TO_CHAR`/`TO_VARCHAR` dispatching on the runtime type (VARCHAR pass-through, BOOLEAN → `true`/`false`, numbers → decimal text, DATE/`TIMESTAMP_NTZ` through the shared formatter), `TO_BINARY`/`TRY_TO_BINARY` (HEX default, BASE64, UTF-8), and the internal `sf_str_check_length` guard. |
+| `engine/str_rewrite.rs` | `EQUAL_NULL` → `IS NOT DISTINCT FROM`, `IFF`/`NVL2`/`DECODE` → `CASE` (`DECODE` compares with `IS NOT DISTINCT FROM` so NULL matches NULL), `IFNULL` → `COALESCE`, `TO_CHAR`/`TO_VARCHAR`/`TO_BINARY`/`TRY_TO_BINARY` dispatch. |
+| `catalog/mod.rs`, `engine/mod.rs`, `error.rs` | `VARCHAR(n)` is enforced on write with Snowflake's error 100078 (`String '…' is too long and would be truncated`, SQLSTATE 22001). `INSERT` bypasses `catalog::write_batches` (DataFusion writes through the Delta provider), so the limit is also guarded on the insert value expressions; CTAS and other writes are caught in `write_batches`. |
+
+`varianCHAR` is enforced by **character** count, never truncating, and only for an
+explicit length below the 16 MB default — `VARCHAR` without a length is not
+scanned on every write.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -881,6 +893,12 @@ was implemented.
     `entity_analyzer`-based fields.
 20. `LIKE ANY (subquery)`/`REGEXP_*` `position` follow the emulator's own
     scanning rules where Snowflake's docs are silent.
+21. `TO_CHAR` supports numeric values only *without* a format model; a numeric
+    format string (`'999,990.00'`) is rejected with a clear error rather than
+    silently ignored. `TO_CHAR` of a `VARIANT` is handled by `json_rewrite`
+    (`sf_json_text`), not here.
+22. `LISTAGG`/`HASH_AGG` and collation (`COLLATE`/`COLLATION`) are not
+    implemented yet; they are the remaining items of the researched surface.
 
 ---
 

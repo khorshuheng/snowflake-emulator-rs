@@ -58,6 +58,11 @@ pub enum StrFunction {
     Strtok,
     StrtokToArray,
     ArrayToString,
+    /// Internal: validates a `VARCHAR(n)` write and passes the value through.
+    CheckLength,
+    ToChar,
+    ToBinary,
+    TryToBinary,
 }
 
 impl StrFunction {
@@ -87,6 +92,10 @@ impl StrFunction {
             Self::Strtok => "sf_str_strtok",
             Self::StrtokToArray => "sf_str_strtok_to_array",
             Self::ArrayToString => "sf_str_array_to_string",
+            Self::CheckLength => "sf_str_check_length",
+            Self::ToChar => "sf_str_to_char",
+            Self::ToBinary => "sf_str_to_binary",
+            Self::TryToBinary => "sf_str_try_to_binary",
         }
     }
 
@@ -116,6 +125,10 @@ impl StrFunction {
             "sf_str_strtok" => Self::Strtok,
             "sf_str_strtok_to_array" => Self::StrtokToArray,
             "sf_str_array_to_string" => Self::ArrayToString,
+            "sf_str_check_length" => Self::CheckLength,
+            "sf_str_to_char" => Self::ToChar,
+            "sf_str_to_binary" => Self::ToBinary,
+            "sf_str_try_to_binary" => Self::TryToBinary,
             _ => return None,
         })
     }
@@ -148,6 +161,13 @@ impl StrFunction {
             Self::StrtokToArray => (1, Some(2)),
             // array, separator
             Self::ArrayToString => (2, Some(2)),
+            // value, declared length
+            Self::CheckLength => (2, Some(2)),
+            // value[, format]
+            Self::ToChar => (1, Some(2)),
+            // value[, format]
+            Self::ToBinary => (1, Some(2)),
+            Self::TryToBinary => (1, Some(2)),
         }
     }
 }
@@ -176,6 +196,7 @@ impl ScalarUDFImpl for StrUdf {
             StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
                 DataType::Utf8
             }
+            StrFunction::ToBinary | StrFunction::TryToBinary => DataType::Binary,
             _ => DataType::Utf8,
         })
     }
@@ -687,6 +708,152 @@ impl ScalarUDFImpl for StrUdf {
                 }
                 text_output(output, &arrays[0])
             }
+            StrFunction::ToChar => {
+                // Dispatch on the runtime type: STRING/VARIANT pass through,
+                // BOOLEAN renders true/false, numbers use the (documented
+                // subset) format model, and date/time types share the TIMESTAMP
+                // formatter with `SF_TZ_TO_CHAR`.
+                let value = &arrays[0];
+                let formats = opt_text_column(&arrays, 1)?;
+                let mut output = Vec::with_capacity(length);
+                match value.data_type() {
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                        let values = text_column(value)?;
+                        for row in 0..length {
+                            output.push(values.value(row).map(str::to_string));
+                        }
+                    }
+                    DataType::Boolean => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .ok_or_else(|| type_error(value))?;
+                        for row in 0..length {
+                            output.push((!values.is_null(row)).then(|| {
+                                if values.value(row) { "true" } else { "false" }.to_string()
+                            }));
+                        }
+                    }
+                    DataType::Date32 => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::Date32Array>()
+                            .ok_or_else(|| type_error(value))?;
+                        for row in 0..length {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            output.push(if values.is_null(row) {
+                                None
+                            } else {
+                                let days = i64::from(values.value(row));
+                                let nanos = days * 86_400_000_000_000;
+                                Some(super::tz_udf::format_timestamp(
+                                    nanos,
+                                    0,
+                                    Some(format.unwrap_or("%Y-%m-%d")),
+                                ))
+                            });
+                        }
+                    }
+                    // Numbers render as their plain decimal text. Snowflake's
+                    // numeric format models are a subsystem of their own; a
+                    // format argument here is rejected rather than ignored.
+                    other if is_numeric(other) => {
+                        let values = numeric_text_column(value)?;
+                        for row in 0..length {
+                            let format = optional_value(&formats, row).unwrap_or(None);
+                            let Some(text_value) =
+                                values.get(row).and_then(|value| value.as_deref())
+                            else {
+                                output.push(None);
+                                continue;
+                            };
+                            if let Some(format) = format
+                                && !format.is_empty()
+                            {
+                                return Err(DataFusionError::Execution(format!(
+                                    "numeric format model '{format}' is not supported by TO_CHAR yet"
+                                )));
+                            }
+                            output.push(Some(text_value.to_string()));
+                        }
+                    }
+                    other => {
+                        return Err(DataFusionError::Execution(format!(
+                            "TO_CHAR/TO_VARCHAR does not support {other} values yet"
+                        )));
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            StrFunction::ToBinary | StrFunction::TryToBinary => {
+                let values = text_column(&arrays[0])?;
+                let formats = opt_text_column(&arrays, 1)?;
+                let tolerated = self.function == StrFunction::TryToBinary;
+                let mut output: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
+                for row in 0..length {
+                    let format = optional_value(&formats, row).unwrap_or(Some("HEX"));
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(format) = format else {
+                        output.push(None);
+                        continue;
+                    };
+                    let decoded = match format.to_ascii_uppercase().as_str() {
+                        // `HEX` is Snowflake's default binary input format.
+                        "HEX" => hex::decode(value)
+                            .map_err(|error| format!("invalid hexadecimal input: {error}")),
+                        "BASE64" => {
+                            use base64::Engine as _;
+                            base64::engine::general_purpose::STANDARD.decode(value.as_bytes())
+                        }
+                        .map_err(|error| format!("invalid base64 input: {error}")),
+                        "UTF-8" | "UTF8" => Ok(value.as_bytes().to_vec()),
+                        other => Err(format!(
+                            "'{other}' is not a supported binary format; expected HEX, BASE64 or UTF-8"
+                        )),
+                    };
+                    match decoded {
+                        Ok(bytes) => output.push(Some(bytes)),
+                        Err(error) if tolerated => {
+                            let _ = error;
+                            output.push(None);
+                        }
+                        Err(error) => return Err(DataFusionError::Execution(error)),
+                    }
+                }
+                let borrowed: Vec<Option<&[u8]>> =
+                    output.iter().map(|value| value.as_deref()).collect();
+                Ok(ColumnarValue::Array(Arc::new(
+                    datafusion::arrow::array::BinaryArray::from(borrowed),
+                )))
+            }
+            StrFunction::CheckLength => {
+                // `INSERT` reaches the Delta provider without passing through
+                // `catalog::write_batches`, so the declared `VARCHAR(n)` limit is
+                // enforced here, on the value itself.
+                let values = text_column(&arrays[0])?;
+                let limits = int_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    if let Some(limit) = limits.value(row) {
+                        let limit = limit.max(0) as usize;
+                        if value.chars().count() > limit {
+                            return Err(DataFusionError::Execution(format!(
+                                "String '{}' is too long and would be truncated",
+                                truncate_for_message(value)
+                            )));
+                        }
+                    }
+                    output.push(Some(value.to_string()));
+                }
+                text_output(output, &arrays[0])
+            }
             StrFunction::ArrayToString => {
                 let arrays_arg = text_column(&arrays[0])?;
                 let separators = text_column(&arrays[1])?;
@@ -726,6 +893,16 @@ impl ScalarUDFImpl for StrUdf {
             }
         }
     }
+}
+
+/// Keep the offending value in the message bounded.
+fn truncate_for_message(value: &str) -> String {
+    const LIMIT: usize = 64;
+    if value.chars().count() <= LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(LIMIT).collect();
+    format!("{prefix}…")
 }
 
 /// Canonical JSON text for an ARRAY value, which is how this emulator stores
@@ -1078,6 +1255,95 @@ fn initcap(value: &str, delimiters: Option<&str>) -> String {
     output
 }
 
+fn is_numeric(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
+}
+
+/// Render numbers as text, preserving a decimal's scale.
+fn numeric_text_column(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    use datafusion::arrow::datatypes::{
+        Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    let render = |value: &dyn std::fmt::Display| value.to_string();
+    let values: Vec<Option<String>> = match array.data_type() {
+        DataType::Int8 => collect_numeric::<Int8Type>(array, |value| render(&value))?,
+        DataType::Int16 => collect_numeric::<Int16Type>(array, |value| render(&value))?,
+        DataType::Int32 => collect_numeric::<Int32Type>(array, |value| render(&value))?,
+        DataType::Int64 => collect_numeric::<Int64Type>(array, |value| render(&value))?,
+        DataType::UInt8 => collect_numeric::<UInt8Type>(array, |value| render(&value))?,
+        DataType::UInt16 => collect_numeric::<UInt16Type>(array, |value| render(&value))?,
+        DataType::UInt32 => collect_numeric::<UInt32Type>(array, |value| render(&value))?,
+        DataType::UInt64 => collect_numeric::<UInt64Type>(array, |value| render(&value))?,
+        DataType::Float32 => collect_numeric::<Float32Type>(array, |value| render(&value))?,
+        DataType::Float64 => collect_numeric::<Float64Type>(array, |value| render(&value))?,
+        DataType::Decimal128(_, scale) => {
+            let scale = *scale as i32;
+            collect_numeric::<Decimal128Type>(array, move |value| {
+                format_decimal_i128(value, scale)
+            })?
+        }
+        other => return Err(type_error(array).context(format!("numeric type {other}"))),
+    };
+    Ok(values)
+}
+
+/// Render every non-null value of a primitive numeric array.
+fn collect_numeric<T>(
+    array: &ArrayRef,
+    render: impl Fn(T::Native) -> String,
+) -> Result<Vec<Option<String>>>
+where
+    T: datafusion::arrow::array::ArrowPrimitiveType,
+    T::Native: Copy,
+    datafusion::arrow::array::PrimitiveArray<T>: Array,
+{
+    let values = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::PrimitiveArray<T>>()
+        .ok_or_else(|| type_error(array))?;
+    Ok((0..values.len())
+        .map(|row| (!values.is_null(row)).then(|| render(values.value(row))))
+        .collect())
+}
+
+/// `12345` with scale 2 renders as `123.45`.
+fn format_decimal_i128(value: i128, scale: i32) -> String {
+    if scale <= 0 {
+        return value.to_string();
+    }
+    let negative = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let (whole, fraction) = if digits.len() > scale {
+        digits.split_at(digits.len() - scale)
+    } else {
+        ("0", digits.as_str())
+    };
+    let padding = "0".repeat(scale.saturating_sub(fraction.len()));
+    format!(
+        "{}{}.{}{}",
+        if negative { "-" } else { "" },
+        whole,
+        padding,
+        fraction
+    )
+}
+
 /// Per-row borrowed view over the logical string types.
 ///
 /// Borrowing matters: a `SUBSTR` over a 1M-row column would otherwise copy every
@@ -1231,6 +1497,10 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::Strtok,
         StrFunction::StrtokToArray,
         StrFunction::ArrayToString,
+        StrFunction::CheckLength,
+        StrFunction::ToChar,
+        StrFunction::ToBinary,
+        StrFunction::TryToBinary,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
@@ -1324,6 +1594,21 @@ mod tests {
             .expect("expected Utf8");
         (0..array.len())
             .map(|row| (!array.is_null(row)).then(|| array.value(row).to_string()))
+            .collect()
+    }
+
+    fn bytes(value: ColumnarValue) -> Vec<Option<String>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+            .expect("expected Binary");
+        (0..array.len())
+            .map(|row| {
+                (!array.is_null(row)).then(|| String::from_utf8_lossy(array.value(row)).to_string())
+            })
             .collect()
     }
 
@@ -1912,5 +2197,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(out), vec![None]);
+    }
+
+    #[test]
+    fn to_char_dispatches_on_type() {
+        let booleans =
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false)])) as Arc<dyn Array>;
+        let out = run(StrFunction::ToChar, vec![booleans]).unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("true".to_string()), Some("false".to_string())]
+        );
+        let numbers = Arc::new(Int64Array::from(vec![Some(42), Some(-7)])) as Arc<dyn Array>;
+        let out = run(StrFunction::ToChar, vec![numbers]).unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("42".to_string()), Some("-7".to_string())]
+        );
+        // A VARCHAR passes through.
+        let out = run(StrFunction::ToChar, vec![strings(vec![Some("as-is")])]).unwrap();
+        assert_eq!(text(out), vec![Some("as-is".to_string())]);
+        // A numeric format model is rejected rather than ignored.
+        assert!(
+            run(
+                StrFunction::ToChar,
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(42)])) as Arc<dyn Array>,
+                    strings(vec![Some("999")]),
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn to_binary_decodes_each_format() {
+        let hex_out = run(StrFunction::ToBinary, vec![strings(vec![Some("414243")])]).unwrap();
+        assert_eq!(bytes(hex_out), vec![Some("ABC".to_string())]);
+        let base64_out = run(
+            StrFunction::ToBinary,
+            vec![strings(vec![Some("QUJD")]), strings(vec![Some("BASE64")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(base64_out), vec![Some("ABC".to_string())]);
+        let utf8_out = run(
+            StrFunction::ToBinary,
+            vec![strings(vec![Some("abc")]), strings(vec![Some("UTF-8")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(utf8_out), vec![Some("abc".to_string())]);
+        // TRY_ returns NULL; the plain form raises.
+        assert!(
+            run(
+                StrFunction::ToBinary,
+                vec![strings(vec![Some("zz")]), strings(vec![Some("HEX")])],
+            )
+            .is_err()
+        );
+        let tolerated = run(
+            StrFunction::TryToBinary,
+            vec![strings(vec![Some("zz")]), strings(vec![Some("HEX")])],
+        )
+        .unwrap();
+        assert_eq!(bytes(tolerated), vec![None]);
+    }
+
+    #[test]
+    fn check_length_passes_short_values_and_rejects_long_ones() {
+        let ok = run(
+            StrFunction::CheckLength,
+            vec![
+                strings(vec![Some("abc"), Some("héé")]),
+                ints(vec![Some(3), Some(3)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(ok),
+            vec![Some("abc".to_string()), Some("héé".to_string())]
+        );
+        // Character-counted, so 'héél' is four characters and overflows.
+        let over = run(
+            StrFunction::CheckLength,
+            vec![strings(vec![Some("héél")]), ints(vec![Some(3)])],
+        );
+        assert!(over.is_err());
+        // NULL passes through.
+        let null = run(
+            StrFunction::CheckLength,
+            vec![strings(vec![None]), ints(vec![Some(3)])],
+        )
+        .unwrap();
+        assert_eq!(text(null), vec![None]);
     }
 }
