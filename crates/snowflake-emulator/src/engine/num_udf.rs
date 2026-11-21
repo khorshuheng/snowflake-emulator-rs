@@ -1458,3 +1458,464 @@ impl NumToNumberUdf {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bitwise functions, VARIANT type predicates and seeded data generation (6b)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumBit {
+    And,
+    Or,
+    Xor,
+    Not,
+    ShiftLeft,
+    ShiftRight,
+    Bin,
+}
+
+impl NumBit {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::And => "sf_num_bitand",
+            Self::Or => "sf_num_bitor",
+            Self::Xor => "sf_num_bitxor",
+            Self::Not => "sf_num_bitnot",
+            Self::ShiftLeft => "sf_num_bitshiftleft",
+            Self::ShiftRight => "sf_num_bitshiftright",
+            Self::Bin => "sf_num_bin",
+        }
+    }
+
+    pub(crate) fn from_sql_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "BITAND" => Self::And,
+            "BITOR" => Self::Or,
+            "BITXOR" => Self::Xor,
+            "BITNOT" => Self::Not,
+            "BITSHIFTLEFT" => Self::ShiftLeft,
+            "BITSHIFTRIGHT" => Self::ShiftRight,
+            "BIN" => Self::Bin,
+            _ => return Option::None,
+        })
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::Not | Self::Bin => 1,
+            _ => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumBitUdf {
+    pub function: NumBit,
+}
+
+impl ScalarUDFImpl for NumBitUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match self.function {
+            NumBit::Bin => DataType::Utf8,
+            _ => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        if arrays.len() != self.function.arity() {
+            return Err(DataFusionError::Plan(format!(
+                "{} expects {} argument(s), got {}",
+                self.function.name(),
+                self.function.arity(),
+                arrays.len()
+            )));
+        }
+        let (left, _) = decimal_values(&arrays[0])?;
+        let right = if self.function.arity() == 2 {
+            Some(decimal_values(&arrays[1])?.0)
+        } else {
+            None
+        };
+        let length = args.number_rows;
+        if matches!(self.function, NumBit::Bin) {
+            let mut output: Vec<Option<String>> = Vec::with_capacity(length);
+            for value in &left {
+                output.push(match value {
+                    Some(value) => Some(format!("{:b}", to_bit_integer(*value)?)),
+                    None => None,
+                });
+            }
+            return Ok(ColumnarValue::Array(Arc::new(
+                datafusion::arrow::array::StringArray::from(output),
+            )));
+        }
+        let mut output: Vec<Option<i128>> = Vec::with_capacity(length);
+        for index in 0..length {
+            let Some(value) = left[index] else {
+                output.push(None);
+                continue;
+            };
+            let value = to_bit_integer(value)?;
+            let result = match self.function {
+                NumBit::And | NumBit::Or | NumBit::Xor => {
+                    let Some(other) = right.as_ref().and_then(|values| values[index]) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let other = to_bit_integer(other)?;
+                    match self.function {
+                        NumBit::And => value & other,
+                        NumBit::Or => value | other,
+                        NumBit::Xor => value ^ other,
+                        _ => unreachable!(),
+                    }
+                }
+                NumBit::Not => !value,
+                NumBit::ShiftLeft | NumBit::ShiftRight => {
+                    let Some(other) = right.as_ref().and_then(|values| values[index]) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let shift = to_bit_integer(other)?;
+                    shift_bits(self.function, value, shift)?
+                }
+                NumBit::Bin => unreachable!(),
+            };
+            output.push(Some(i128::from(result)));
+        }
+        let array = Decimal128Array::from(output)
+            .with_precision_and_scale(crate::model::types::MAX_PRECISION, 0)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+        Ok(ColumnarValue::Array(Arc::new(array)))
+    }
+}
+
+/// Bitwise functions are documented for integers; 64 bits is the widest
+/// Snowflake's own operators cover.
+fn to_bit_integer(value: i128) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        EmulatorError::NumberOutOfRange(format!("{value} does not fit a 64-bit integer")).into()
+    })
+}
+
+fn shift_bits(function: NumBit, value: i64, shift: i64) -> Result<i64> {
+    // A negative shift moves the other way, like `<<` with a signed count.
+    let (function, shift) = if shift < 0 {
+        let opposite = match function {
+            NumBit::ShiftLeft => NumBit::ShiftRight,
+            _ => NumBit::ShiftLeft,
+        };
+        (opposite, -shift)
+    } else {
+        (function, shift)
+    };
+    if shift >= 64 {
+        return Ok(match function {
+            NumBit::ShiftLeft => 0,
+            _ => if value < 0 { -1 } else { 0 },
+        });
+    }
+    Ok(match function {
+        NumBit::ShiftLeft => ((value as u64) << shift) as i64,
+        _ => value >> shift,
+    })
+}
+
+/// `IS_INTEGER` / `IS_DECIMAL` / `IS_DOUBLE` on a VARIANT value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumVariantType {
+    Integer,
+    Decimal,
+    Double,
+}
+
+impl NumVariantType {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "sf_num_is_integer",
+            Self::Decimal => "sf_num_is_decimal",
+            Self::Double => "sf_num_is_double",
+        }
+    }
+
+    pub(crate) fn from_sql_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "IS_INTEGER" => Self::Integer,
+            "IS_DECIMAL" => Self::Decimal,
+            "IS_DOUBLE" | "IS_REAL" => Self::Double,
+            _ => return Option::None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumVariantTypeUdf {
+    pub function: NumVariantType,
+}
+
+impl ScalarUDFImpl for NumVariantTypeUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let texts = text_values(&arrays[0])?;
+        let mut output: Vec<Option<bool>> = Vec::with_capacity(args.number_rows);
+        for text in &texts {
+            let Some(text) = text else {
+                output.push(None);
+                continue;
+            };
+            output.push(Some(match classify_variant_number(text) {
+                // `IS_DECIMAL` covers fixed-point numbers *and* integers.
+                Some(VariantNumber::Integer) => {
+                    matches!(self.function, NumVariantType::Integer | NumVariantType::Decimal)
+                }
+                Some(VariantNumber::Decimal) => matches!(self.function, NumVariantType::Decimal),
+                Some(VariantNumber::Double) => matches!(self.function, NumVariantType::Double),
+                None => false,
+            }));
+        }
+        Ok(ColumnarValue::Array(Arc::new(
+            datafusion::arrow::array::BooleanArray::from(output),
+        )))
+    }
+}
+
+enum VariantNumber {
+    Integer,
+    Decimal,
+    Double,
+}
+
+/// Classify the JSON text a VARIANT holds. Quoted strings, booleans and `null`
+/// are not numbers.
+fn classify_variant_number(text: &str) -> Option<VariantNumber> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || matches!(trimmed, "true" | "false" | "null")
+    {
+        return None;
+    }
+    if !is_numeric_literal(trimmed) {
+        return None;
+    }
+    let has_exponent = trimmed.contains(['e', 'E']);
+    let has_point = trimmed.contains('.');
+    Some(if has_exponent {
+        VariantNumber::Double
+    } else if has_point {
+        VariantNumber::Decimal
+    } else {
+        VariantNumber::Integer
+    })
+}
+
+/// A plain decimal literal: optional sign, digits, optional fraction and
+/// exponent. `abc` must not be classified as a number just because it is not
+/// quoted.
+fn is_numeric_literal(text: &str) -> bool {
+    let digits_only = |value: &str| value.chars().all(|character| character.is_ascii_digit());
+    let body = text.trim().trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (body, None),
+    };
+    if let Some(exponent) = exponent {
+        let exponent = exponent.trim_start_matches(['+', '-']);
+        if exponent.is_empty() || !digits_only(exponent) {
+            return false;
+        }
+    }
+    let mut parts = mantissa.split('.');
+    let integer = parts.next().unwrap_or("");
+    let fraction = parts.next();
+    if parts.next().is_some() || !digits_only(integer) {
+        return false;
+    }
+    match fraction {
+        Some(fraction) => {
+            digits_only(fraction) && (!integer.is_empty() || !fraction.is_empty())
+        }
+        None => !integer.is_empty(),
+    }
+}
+
+/// `NORMAL` and `UNIFORM`, seeded so a `gen` argument reproduces its sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumDataGen {
+    Normal,
+    Uniform,
+}
+
+impl NumDataGen {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "sf_num_normal",
+            Self::Uniform => "sf_num_uniform",
+        }
+    }
+
+    pub(crate) fn from_sql_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "NORMAL" => Self::Normal,
+            "UNIFORM" => Self::Uniform,
+            _ => return Option::None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumDataGenUdf {
+    pub function: NumDataGen,
+}
+
+impl ScalarUDFImpl for NumDataGenUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        // UNIFORM returns an integer when both bounds are integers.
+        if matches!(self.function, NumDataGen::Uniform)
+            && arg_types.len() >= 2
+            && arg_types[..2].iter().all(is_integer_type)
+        {
+            return Ok(DataType::Decimal128(crate::model::types::MAX_PRECISION, 0));
+        }
+        Ok(DataType::Float64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        let first = float_values(&arrays[0])?;
+        let second = float_values(&arrays[1])?;
+        let seed = arrays.get(2).map(float_values).transpose()?;
+        let integral = matches!(args.return_field.data_type(), DataType::Decimal128(..));
+        let mut values = Vec::with_capacity(length);
+        let mut floats = Vec::with_capacity(length);
+        for index in 0..length {
+            let (Some(first), Some(second)) = (first[index], second[index]) else {
+                values.push(None);
+                floats.push(None);
+                continue;
+            };
+            let mut generator = SplitMix64::new(seed_from(seed.as_ref(), index));
+            let value = match self.function {
+                NumDataGen::Uniform => {
+                    let unit = generator.next_unit();
+                    if integral {
+                        let low = first.ceil();
+                        let high = second.floor();
+                        if high < low {
+                            values.push(None);
+                            floats.push(None);
+                            continue;
+                        }
+                        let span = (high - low) as i128 + 1;
+                        let pick = (unit * span as f64).floor() as i128;
+                        values.push(Some(low as i128 + pick));
+                        floats.push(None);
+                        continue;
+                    }
+                    first + unit * (second - first)
+                }
+                NumDataGen::Normal => first + second * generator.next_normal(),
+            };
+            values.push(None);
+            floats.push(Some(value));
+        }
+        if integral {
+            let array = Decimal128Array::from(values)
+                .with_precision_and_scale(crate::model::types::MAX_PRECISION, 0)
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            return Ok(ColumnarValue::Array(Arc::new(array)));
+        }
+        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(floats))))
+    }
+}
+
+/// A deterministic seed: the `gen` argument's bits, or an arbitrary value when
+/// the caller did not give one. Deterministic per (seed, row) so repeated
+/// calls in one statement still differ.
+fn seed_from(seed: Option<&Vec<Option<f64>>>, index: usize) -> u64 {
+    let base = seed
+        .and_then(|values| values.get(index).copied().flatten())
+        .map(|value| value.to_bits())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as u64)
+                .unwrap_or(0)
+        });
+    // Mix in the row so one seeded call per row is not the same number.
+    base.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(index as u64)
+}
+
+/// splitmix64: tiny, deterministic, and good enough for a seeded emulator.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_unit().max(f64::MIN_POSITIVE);
+        let u2 = self.next_unit();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+}
+
+pub(crate) fn extra_udfs() -> Vec<ScalarUDF> {
+    let bits = [NumBit::And, NumBit::Or, NumBit::Xor, NumBit::Not, NumBit::ShiftLeft, NumBit::ShiftRight, NumBit::Bin]
+        .into_iter()
+        .map(|function| ScalarUDF::new_from_impl(NumBitUdf { function }));
+    let types = [NumVariantType::Integer, NumVariantType::Decimal, NumVariantType::Double]
+        .into_iter()
+        .map(|function| ScalarUDF::new_from_impl(NumVariantTypeUdf { function }));
+    let generators = [NumDataGen::Normal, NumDataGen::Uniform]
+        .into_iter()
+        .map(|function| ScalarUDF::new_from_impl(NumDataGenUdf { function }));
+    bits.chain(types).chain(generators).collect()
+}

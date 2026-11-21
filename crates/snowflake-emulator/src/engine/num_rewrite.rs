@@ -158,6 +158,34 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     if name == "ROUND" || name == "TRUNC" {
         return rewrite_rounding(function, &name);
     }
+    if let Some(bit) = num_udf::NumBit::from_sql_name(&name) {
+        let Some(args) = function_arguments(function) else {
+            return Ok(None);
+        };
+        if args.len() != bit.arity() {
+            return Ok(None);
+        }
+        let args = args.into_iter().map(arithmetic_operand).collect();
+        return Ok(Some(num_udf::call_expr(bit.name(), args)));
+    }
+    if let Some(predicate) = num_udf::NumVariantType::from_sql_name(&name) {
+        let Some(args) = function_arguments(function) else {
+            return Ok(None);
+        };
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        return Ok(Some(num_udf::call_expr(predicate.name(), args)));
+    }
+    if let Some(generator) = num_udf::NumDataGen::from_sql_name(&name) {
+        let Some(args) = function_arguments(function) else {
+            return Ok(None);
+        };
+        if args.len() < 2 || args.len() > 3 {
+            return Ok(None);
+        }
+        return Ok(Some(num_udf::call_expr(generator.name(), args)));
+    }
     if matches!(
         name.as_str(),
         "TO_NUMBER"
