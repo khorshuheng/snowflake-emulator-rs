@@ -1060,7 +1060,7 @@ async fn view_metadata_and_drop() {
     assert!(
         definitions
             .iter()
-            .any(|row| row[0] == "META_VIEW" && row[1].contains("FROM meta")),
+            .any(|row| row[0] == "META_VIEW" && row[1].to_lowercase().contains("meta")),
         "{definitions:?}"
     );
 

@@ -277,13 +277,11 @@ impl InformationSchemaTable {
                 let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
                 for table in &temp_tables {
                     let stats = self.stats(&table.path).await;
-                    rows.push(table_row(
-                        database,
-                        schema,
-                        &table.name,
-                        TableKind::Temporary,
-                        stats,
-                    ));
+                    let properties = crate::catalog::TableProperties {
+                        kind: TableKind::Temporary,
+                        ..Default::default()
+                    };
+                    rows.push(table_row(database, schema, &table.name, &properties, stats));
                 }
                 for table in &schema.tables {
                     if temp_tables.iter().any(|temp| temp.name == table.name) {
@@ -294,7 +292,7 @@ impl InformationSchemaTable {
                         database,
                         schema,
                         &table.name,
-                        table.properties.kind,
+                        &table.properties,
                         stats,
                     ));
                 }
@@ -576,9 +574,10 @@ fn table_row(
     database: &DatabaseSnapshot,
     schema: &SchemaSnapshot,
     table: &str,
-    kind: TableKind,
+    properties: &crate::catalog::TableProperties,
     stats: Option<DeltaStats>,
 ) -> Vec<Value> {
+    let kind = properties.kind;
     let (row_count, bytes, created, last_altered) = match stats {
         Some(stats) => (
             stats.row_count.map_or(Value::Null, Value::from),
@@ -595,10 +594,10 @@ fn table_row(
         Value::Null,
         kind.table_type(),
         kind.is_transient_flag(),
-        Value::Null,
+        properties.cluster_by_display(),
         row_count,
         bytes,
-        1,
+        properties.data_retention_time_in_days.unwrap_or(1),
         Value::Null,
         Value::Null,
         Value::Null,
@@ -612,7 +611,7 @@ fn table_row(
         Value::Null,
         Value::Null,
         false,
-        Value::Null,
+        properties.comment.clone().map_or(Value::Null, Value::from),
         kind.is_temporary_flag(),
         "N",
         "N",

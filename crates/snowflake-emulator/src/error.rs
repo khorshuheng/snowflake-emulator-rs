@@ -17,6 +17,10 @@ pub enum EmulatorError {
     TextTooLong { value: String },
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
+    #[error("NULL result in a non-nullable column")]
+    NullInNonNullableColumn,
+    #[error("CHECK constraint '{0}' is violated.")]
+    CheckViolation(String),
     #[error("Number out of representable range: {0}")]
     NumberOutOfRange(String),
     #[error("Division by zero")]
@@ -90,7 +94,23 @@ impl EmulatorError {
 }
 
 impl EmulatorError {
+    /// The write path runs inside Delta's writer, which flattens a typed
+    /// `EmulatorError` into a message, so the constraint errors are recognised
+    /// by their text as well as by their variant.
+    fn is_check_violation(&self) -> bool {
+        let text = self.to_string();
+        text.contains("CHECK constraint") && text.contains("is violated")
+    }
+
+    fn is_null_in_non_nullable(&self) -> bool {
+        self.to_string()
+            .contains("NULL result in a non-nullable column")
+    }
+
     pub fn sql_state(&self) -> &'static str {
+        if self.is_check_violation() || self.is_null_in_non_nullable() {
+            return "22000";
+        }
         match self {
             Self::ObjectNotFound(_) => "42S02",
             Self::TextTooLong { .. } => "22001",
@@ -99,6 +119,7 @@ impl EmulatorError {
             Self::StageExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::NumberOutOfRange(_) => "22003",
+            Self::NullInNonNullableColumn | Self::CheckViolation(_) => "22000",
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) => "22003",
             Self::InvalidNumber(_) => "22018",
@@ -112,6 +133,12 @@ impl EmulatorError {
     }
 
     pub fn code(&self) -> &'static str {
+        if self.is_check_violation() {
+            return "100069";
+        }
+        if self.is_null_in_non_nullable() {
+            return "100072";
+        }
         match self {
             Self::ObjectNotFound(_) => "002003",
             // Snowflake's "String is too long and would be truncated" code.
@@ -123,6 +150,10 @@ impl EmulatorError {
             Self::StageExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::NumberOutOfRange(_) => "100046",
+            // Snowflake's "NULL result in a non-nullable column" and
+            // "CHECK constraint is violated" codes.
+            Self::NullInNonNullableColumn => "100072",
+            Self::CheckViolation(_) => "100069",
             Self::DivisionByZero => "100051",
             Self::NumericValueOutOfRange(_) => "100039",
             Self::InvalidNumber(_) => "100038",
@@ -155,6 +186,8 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::NumericValueOutOfRange(_)
                     | Self::InvalidNumber(_)
                     | Self::TextTooLong { .. }
+                    | Self::NullInNonNullableColumn
+                    | Self::CheckViolation(_)
                     | Self::Unsupported(_) => inner,
                     // Otherwise keep the data-error code but show the cause.
                     other => {
@@ -184,6 +217,23 @@ impl From<deltalake::DeltaTableError> for EmulatorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constraint_errors_keep_their_snowflake_codes_through_delta() {
+        let wrapped = EmulatorError::Sql(format!(
+            "Generic DeltaTable error: External error: {}",
+            EmulatorError::CheckViolation("CK".to_string())
+        ));
+        assert_eq!(wrapped.code(), "100069");
+        assert_eq!(wrapped.sql_state(), "22000");
+
+        let wrapped = EmulatorError::Sql(format!(
+            "Generic DeltaTable error: {}",
+            EmulatorError::NullInNonNullableColumn
+        ));
+        assert_eq!(wrapped.code(), "100072");
+        assert_eq!(wrapped.sql_state(), "22000");
+    }
 
     /// The typed path must work with a message that does *not* contain
     /// Snowflake's phrase, otherwise it would be indistinguishable from the

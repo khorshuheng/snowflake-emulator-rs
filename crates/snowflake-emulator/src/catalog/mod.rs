@@ -173,6 +173,7 @@ impl From<&DeclaredColumn> for SidecarColumn {
             display: column.display.clone(),
             nullable: column.nullable,
             default_sql: column.default_sql.clone(),
+            default_locked: column.default_locked,
             identity: column.identity.as_ref().map(|identity| SidecarIdentity {
                 start: identity.start,
                 step: identity.step,
@@ -197,6 +198,7 @@ impl SidecarColumn {
             display: self.display,
             nullable: self.nullable,
             default_sql: self.default_sql,
+            default_locked: self.default_locked,
             identity: self.identity.map(|identity| ColumnIdentity {
                 start: identity.start,
                 step: identity.step,
@@ -236,6 +238,8 @@ struct SidecarColumn {
     nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_sql: Option<String>,
+    #[serde(default)]
+    default_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<SidecarIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +315,86 @@ impl TableKind {
     }
 }
 
+/// Kind of a constraint recorded on a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    PrimaryKey,
+    Unique,
+    ForeignKey,
+    Check,
+}
+
+impl ConstraintKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PrimaryKey => "PRIMARY KEY",
+            Self::Unique => "UNIQUE",
+            Self::ForeignKey => "FOREIGN KEY",
+            Self::Check => "CHECK",
+        }
+    }
+}
+
+/// One constraint as declared on a table.
+///
+/// Column flags on [`DeclaredColumn`] stay the source of truth for `DESCRIBE`
+/// and nullability; this record keeps the constraint's identity (its name), its
+/// column list, and — for `CHECK` — the expression that has to hold on writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstraintDefinition {
+    /// Snowflake display name; `None` means Snowflake generated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub kind: ConstraintKind,
+    /// Storage keys of the constrained columns, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+    /// `CHECK` expression, rendered as SQL exactly as the user wrote it (used
+    /// by `DESCRIBE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// The same `CHECK` expression after the engine's function/identifier
+    /// rewrites, used on the write path. `None` for constraints recorded before
+    /// this field existed (the expression is then used as-is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_sql: Option<String>,
+    /// `FOREIGN KEY` target, rendered as `TABLE(COL, ...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
+    /// `RELY` property; metadata only, as on standard tables.
+    #[serde(default)]
+    pub rely: bool,
+}
+
+impl ConstraintDefinition {
+    pub fn check(name: Option<String>, expression: String, columns: Vec<String>) -> Self {
+        Self {
+            name,
+            kind: ConstraintKind::Check,
+            columns,
+            expression: Some(expression),
+            enforced_sql: None,
+            references: None,
+            rely: false,
+        }
+    }
+
+    /// Name used in messages and by `DROP`/`RENAME CONSTRAINT` when the
+    /// declaration did not name the constraint.
+    pub fn resolved_name(&self, table: &str, index: usize) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!(
+                "SYS_CONSTRAINT_{}_{}_{}",
+                table.to_uppercase(),
+                self.kind.label().replace(' ', "_"),
+                index + 1
+            ),
+        }
+    }
+}
+
 /// Table-level DDL metadata that Snowflake surfaces through `SHOW TABLES`,
 /// `DESCRIBE TABLE`, and `INFORMATION_SCHEMA`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -334,6 +418,9 @@ pub struct TableProperties {
     pub default_ddl_collation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_schema_evolution: Option<bool>,
+    /// Declared constraints, including `CHECK` expressions enforced on writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<ConstraintDefinition>,
 }
 
 impl TableProperties {
@@ -346,6 +433,77 @@ impl TableProperties {
 
     pub fn label(&self) -> &'static str {
         self.kind.label()
+    }
+
+    /// Constraints derived from the per-column flags, for tables written before
+    /// constraint definitions were recorded (and for `LIKE`/`CLONE` copies of
+    /// them).
+    pub fn derived_constraints(columns: &[DeclaredColumn]) -> Vec<ConstraintDefinition> {
+        let mut constraints = Vec::new();
+        let primary_key: Vec<String> = columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect();
+        if !primary_key.is_empty() {
+            constraints.push(ConstraintDefinition {
+                name: None,
+                kind: ConstraintKind::PrimaryKey,
+                columns: primary_key,
+                expression: None,
+                enforced_sql: None,
+                references: None,
+                rely: false,
+            });
+        }
+        for column in columns {
+            if column.unique {
+                constraints.push(ConstraintDefinition {
+                    name: None,
+                    kind: ConstraintKind::Unique,
+                    columns: vec![column.name.clone()],
+                    expression: None,
+                    enforced_sql: None,
+                    references: None,
+                    rely: false,
+                });
+            }
+            if let Some(references) = &column.references {
+                constraints.push(ConstraintDefinition {
+                    name: None,
+                    kind: ConstraintKind::ForeignKey,
+                    columns: vec![column.name.clone()],
+                    expression: None,
+                    enforced_sql: None,
+                    references: Some(references.clone()),
+                    rely: false,
+                });
+            }
+            if let Some(expression) = &column.check_sql {
+                constraints.push(ConstraintDefinition::check(
+                    None,
+                    expression.clone(),
+                    vec![column.name.clone()],
+                ));
+            }
+        }
+        constraints
+    }
+
+    /// The `CHECK` constraints that have to hold on every written row.
+    pub fn checks(&self) -> impl Iterator<Item = &ConstraintDefinition> {
+        self.constraints
+            .iter()
+            .filter(|constraint| constraint.kind == ConstraintKind::Check)
+    }
+
+    /// Effective Time Travel retention in whole days (Permanent defaults to 1,
+    /// transient/temporary to 0), matching [`SnowflakeTable::retention`].
+    pub fn retention_days(&self) -> u64 {
+        self.data_retention_time_in_days.unwrap_or(match self.kind {
+            TableKind::Permanent => 1,
+            _ => 0,
+        })
     }
 
     /// Clustering key rendered the way Snowflake shows it in `SHOW TABLES`.
@@ -383,6 +541,9 @@ pub struct CatalogStore {
     /// Weak handles to every live session's temporary namespace. They are used
     /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
     temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
+    /// Per-table async locks: DML takes a read lock, a schema rewrite takes a
+    /// write lock, so a rebuild cannot discard a concurrent write.
+    table_locks: Arc<StdRwLock<HashMap<String, Weak<tokio::sync::RwLock<()>>>>>,
 }
 
 impl CatalogStore {
@@ -403,6 +564,7 @@ impl CatalogStore {
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
+            table_locks: Arc::new(StdRwLock::new(HashMap::new())),
         };
         store.load_existing().await?;
         store.load_stages().await?;
@@ -456,6 +618,45 @@ impl CatalogStore {
             }
             let _ = store.drop_schema(database, schema);
         }
+    }
+
+    /// The async lock guarding one table's data.
+    ///
+    /// DML takes the read side for the duration of its statement; a statement
+    /// that rewrites the table's storage (`ALTER TABLE`, `CREATE OR ALTER`, a
+    /// replacing create, truncate, drop, rename or swap) takes the write side.
+    /// Entries are weak, so a lock is dropped once no statement holds or waits
+    /// for it.
+    pub fn table_lock(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        self.named_lock(format!(
+            "t:{}.{}.{}",
+            normalize(database),
+            normalize(schema),
+            normalize(table)
+        ))
+    }
+
+    /// A lock for an arbitrary lock key (`t:` table, `s:` schema, `d:` database).
+    pub fn named_lock(&self, key: String) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self
+            .table_locks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        // Drop dead entries occasionally so the map stays bounded.
+        if locks.len() > 64 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Seed a sequence with the highest value the table already contains.
@@ -750,6 +951,10 @@ impl CatalogStore {
                             continue;
                         }
                         let table = table_entry.file_name().to_string_lossy().to_string();
+                        if table.starts_with('.') {
+                            // A clone staging directory left behind by a crash.
+                            continue;
+                        }
                         if table_entry.path().join("_delta_log").is_dir() {
                             pending.push((
                                 database.clone(),
@@ -815,6 +1020,8 @@ impl CatalogStore {
                     (columns, TableProperties::default())
                 }
             };
+            let retention = properties.retention_days();
+            let history_path = path.clone();
             self.ensure_database(&database).await?;
             self.ensure_schema(&database, &schema).await?;
             let provider = match storage_schema {
@@ -825,28 +1032,13 @@ impl CatalogStore {
             };
             self.register_table_provider(&database, &schema, &table_name, Arc::new(provider))
                 .await?;
+            purge_history_path(&history_path, retention);
         }
         Ok(())
     }
 
     fn read_sidecar(&self, path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
-        let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
-        let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
-        let columns = sidecar
-            .columns
-            .into_iter()
-            .map(SidecarColumn::into_declared)
-            .collect::<Option<Vec<_>>>()?;
-        Some((columns, sidecar.properties.unwrap_or_default()))
-    }
-
-    fn write_sidecar(
-        &self,
-        path: &Path,
-        columns: &[DeclaredColumn],
-        properties: &TableProperties,
-    ) -> Result<(), EmulatorError> {
-        write_schema_sidecar(path, columns, properties)
+        read_table_sidecar(path)
     }
 
     /// Rewrite the stored Snowflake column types, used after `ALTER TABLE`.
@@ -879,6 +1071,100 @@ impl CatalogStore {
         }
     }
 }
+
+/// Read a table's declared columns and properties from its sidecar.
+///
+/// Also used for the archived pre-rebuild snapshots, whose directory has the
+/// same layout.
+pub fn read_table_sidecar(path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
+    let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
+    let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
+    let columns = sidecar
+        .columns
+        .into_iter()
+        .map(SidecarColumn::into_declared)
+        .collect::<Option<Vec<_>>>()?;
+    let mut properties = sidecar.properties.unwrap_or_default();
+    // Tables written before constraints were recorded keep them only in the
+    // per-column flags; derive the list so `ALTER` and enforcement see them.
+    if properties.constraints.is_empty() {
+        properties.constraints = TableProperties::derived_constraints(&columns);
+    }
+    Some((columns, properties))
+}
+
+/// Metadata stored beside an archived pre-rebuild table.
+const HISTORY_META: &str = ".sfemu_history.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HistoryMeta {
+    /// First Delta commit of the snapshot (milliseconds since the epoch).
+    pub first_millis: Option<i64>,
+    /// Last Delta commit of the snapshot.
+    pub last_millis: Option<i64>,
+}
+
+fn read_history_meta(path: &Path) -> Option<HistoryMeta> {
+    let contents = std::fs::read_to_string(path.join(HISTORY_META)).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+/// Archived pre-rebuild snapshots of a table, oldest first.
+/// Delete archived snapshots of the table at `table_path` that have aged out
+/// of `retention_days` (0 removes all).
+pub fn purge_history_path(table_path: &Path, retention_days: u64) {
+    let Some(schema_dir) = table_path.parent() else {
+        return;
+    };
+    let Some(name) = table_path.file_name() else {
+        return;
+    };
+    let root = schema_dir.join(HISTORY_ROOT).join(name);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let cutoff = now_millis() - (retention_days as i64).saturating_mul(86_400_000);
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let last = read_history_meta(&path)
+            .and_then(|meta| meta.last_millis)
+            .unwrap_or(0);
+        // Keep a one-hour margin so a concurrent Time Travel reader cannot have
+        // its just-selected snapshot deleted at the retention boundary.
+        if retention_days == 0 || last < cutoff - 3_600_000 {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn history_snapshots(table_path: &Path) -> Vec<(PathBuf, HistoryMeta)> {
+    let Some(schema_dir) = table_path.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = table_path.file_name() else {
+        return Vec::new();
+    };
+    let root = schema_dir.join(HISTORY_ROOT).join(name);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut snapshots = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            read_history_meta(&path).map(|meta| (path, meta))
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by_key(|(_, meta)| meta.first_millis.unwrap_or(i64::MIN));
+    snapshots
+}
+
+/// Directory (inside a schema) holding archived table snapshots.
+const HISTORY_ROOT: &str = ".sf_history";
 
 pub(crate) fn write_schema_sidecar(
     path: &Path,
@@ -1233,7 +1519,13 @@ impl CatalogStore {
     ///
     /// `CREATE TABLE ... CLONE` copies the column definitions and every row, so
     /// copying the Delta directory keeps the data, the transaction log, and the
-    /// hidden `TIMESTAMP_TZ` offset columns intact.
+    /// hidden `TIMESTAMP_TZ` offset columns intact. When `version` is given the
+    /// copy is restored to that Delta version, which is how
+    /// `CLONE ... AT|BEFORE (...)` reads Time Travel history.
+    ///
+    /// The copy is staged next to the target and swapped in only after it opens
+    /// successfully, so `OR REPLACE` never destroys the existing table (or the
+    /// source, when it is the same object) before the replacement exists.
     #[allow(clippy::too_many_arguments)]
     pub async fn clone_table(
         &self,
@@ -1241,7 +1533,8 @@ impl CatalogStore {
         schema: &str,
         table: &str,
         source: &Path,
-        columns: Vec<DeclaredColumn>,
+        version: Option<u64>,
+        mut columns: Vec<DeclaredColumn>,
         properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
@@ -1250,10 +1543,12 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
+        let path = self.table_path(database, schema, table);
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
-        if let Some(existing) = schema_provider.table(&key).await? {
-            if !is_emulator_table(&existing) {
+        let existing = schema_provider.table(&key).await?;
+        if let Some(existing) = &existing {
+            if !is_emulator_table(existing) {
                 return Err(EmulatorError::Sql(format!(
                     "Object '{}' already exists as VIEW.",
                     properties.display(table)
@@ -1264,17 +1559,329 @@ impl CatalogStore {
                     "{database}.{schema}.{table}"
                 )));
             }
-            schema_provider.deregister_table(&key)?;
         }
+        let staging =
+            path.with_file_name(format!(".sfemu_clone_{}", uuid::Uuid::new_v4().simple()));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        if let Err(error) = self
+            .prepare_clone(source, &staging, version, &mut columns, &properties)
+            .await
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if existing.is_some() {
+            schema_provider.deregister_table(&key)?;
+            self.remove_history(database, schema, table);
+        }
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+        if let Err(error) = std::fs::rename(&staging, &path) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        Ok(())
+    }
+
+    async fn prepare_clone(
+        &self,
+        source: &Path,
+        staging: &Path,
+        version: Option<u64>,
+        columns: &mut Vec<DeclaredColumn>,
+        properties: &TableProperties,
+    ) -> Result<(), EmulatorError> {
+        copy_dir(source, staging)?;
+        if let Some(version) = version {
+            let staged = load_table_for_alter(staging).await?;
+            let latest = staged.version().unwrap_or(0);
+            if version < latest {
+                staged.restore().with_version_to_restore(version).await?;
+            } else if version > latest {
+                return Err(EmulatorError::Sql(format!(
+                    "cannot read version {version} of the cloned table: the log has {latest} versions"
+                )));
+            }
+            // A column added after the requested version does not exist in the
+            // restored table; drop it from the clone's declaration.
+            let restored = load_table(staging).await?;
+            let restored_schema = restored
+                .table_provider()
+                .build()
+                .await
+                .map_err(|error| EmulatorError::Sql(error.to_string()))?
+                .schema();
+            columns.retain(|column| {
+                column
+                    .storage_fields()
+                    .iter()
+                    .all(|field| restored_schema.field_with_name(field.name()).is_ok())
+            });
+        }
+        write_schema_sidecar(staging, columns, properties)?;
+        // Open the staged copy so a broken restore fails before the target is
+        // touched.
+        SnowflakeTable::new(staging.to_path_buf(), columns.clone(), properties.clone()).await?;
+        Ok(())
+    }
+
+    /// Clone every table, view, and stage of a schema into a new schema.
+    ///
+    /// Used by `CREATE SCHEMA ... CLONE` (which a database clone reuses). The
+    /// new schema must not exist unless `or_replace` is set.
+    pub async fn clone_schema(
+        &self,
+        source_database: &str,
+        source_schema: &str,
+        target_database: &str,
+        target_schema: &str,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if normalize(target_schema) == "information_schema" {
+            return Err(EmulatorError::Unsupported(
+                "INFORMATION_SCHEMA is read-only".to_string(),
+            ));
+        }
+        if normalize(source_database) == normalize(target_database)
+            && normalize(source_schema) == normalize(target_schema)
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot clone schema '{source_database}.{source_schema}' onto itself."
+            )));
+        }
+        if !self
+            .schema_names(source_database)
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(source_schema))
+        {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{source_database}.{source_schema}"
+            )));
+        }
+        let exists = self
+            .schema_names(target_database)
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(target_schema));
+        if exists {
+            if !or_replace {
+                return Err(EmulatorError::Sql(format!(
+                    "Schema '{target_database}.{target_schema}' already exists."
+                )));
+            }
+            self.drop_schema(target_database, target_schema).await?;
+        }
+        self.ensure_schema(target_database, target_schema).await?;
+        if self
+            .transient_schemas
+            .read()
+            .await
+            .contains(&(normalize(source_database), normalize(source_schema)))
+        {
+            self.set_schema_transient(target_database, target_schema, true)
+                .await?;
+        }
+        for name in self.table_names(source_database, source_schema).await {
+            let provider = self
+                .table_provider(source_database, source_schema, &name)
+                .await?;
+            let Some(table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            let columns = table.columns().to_vec();
+            // The source display name (including a quoted spelling) is copied
+            // with the definition.
+            let properties = table.properties().clone();
+            let source_path = self.table_path(source_database, source_schema, &name);
+            self.clone_table(
+                target_database,
+                target_schema,
+                &name,
+                &source_path,
+                None,
+                columns,
+                properties,
+                false,
+            )
+            .await?;
+        }
+        for view in self.view_definitions(source_database, source_schema).await {
+            self.define_view(target_database, target_schema, view)
+                .await?;
+        }
+        for name in self.stage_names(source_database, source_schema).await {
+            let Some(definition) = self
+                .stage_definition(source_database, source_schema, &name)
+                .await
+            else {
+                continue;
+            };
+            let external = definition.url.is_some();
+            self.create_stage(target_database, target_schema, definition, false)
+                .await?;
+            if !external {
+                let source_dir = self.stage_dir(source_database, source_schema, &name);
+                let target_dir = self.stage_dir(target_database, target_schema, &name);
+                copy_dir(&source_dir, &target_dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clone every schema of a database into a new database.
+    pub async fn clone_database(
+        &self,
+        source: &str,
+        target: &str,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        validate_path_identifier("database", target)?;
+        if normalize(source) == normalize(target) {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot clone database '{source}' onto itself."
+            )));
+        }
+        if !self
+            .database_names()
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(source))
+        {
+            return Err(EmulatorError::ObjectNotFound(source.to_string()));
+        }
+        let exists = self
+            .database_names()
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(target));
+        if exists {
+            if !or_replace {
+                return Err(EmulatorError::Sql(format!(
+                    "Database '{target}' already exists."
+                )));
+            }
+            self.drop_database(target).await?;
+        }
+        self.ensure_database(target).await?;
+        if self
+            .transient_databases
+            .read()
+            .await
+            .contains(&normalize(source))
+        {
+            self.set_database_transient(target, true).await?;
+        }
+        for schema in self.schema_names(source).await {
+            if schema == normalize("information_schema") {
+                continue;
+            }
+            self.clone_schema(source, &schema, target, &schema, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Directory holding a table's pre-rebuild snapshots.
+    fn history_root(&self, database: &str, schema: &str, table: &str) -> PathBuf {
+        self.database_path(database)
+            .join(normalize(schema))
+            .join(HISTORY_ROOT)
+            .join(normalize(table))
+    }
+
+    fn remove_history(&self, database: &str, schema: &str, table: &str) {
+        let root = self.history_root(database, schema, table);
+        if root.exists() {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// Move the active table directory aside as a pre-rebuild snapshot.
+    ///
+    /// The snapshot keeps its own `_delta_log`, data files, and schema sidecar,
+    /// so Time Travel queries before the rebuild can open it with the schema it
+    /// had then.
+    pub async fn archive_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<PathBuf>, EmulatorError> {
+        if normalize(schema) == "information_schema" {
+            return Ok(None);
+        }
+        let path = self.table_path(database, schema, table);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let timestamps = delta_commit_timestamps(&path).await;
+        let first_millis = timestamps.iter().flatten().min().copied();
+        let last_millis = timestamps.iter().flatten().max().copied();
+        let schema_provider = self.schema_provider(database, schema).await?;
+        let key = normalize(table);
+        let root = self.history_root(database, schema, table);
+        std::fs::create_dir_all(&root)?;
+        let id = format!(
+            "{:020}_{}",
+            last_millis.unwrap_or_else(now_millis),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let snapshot = root.join(id);
+        let meta = HistoryMeta {
+            first_millis,
+            last_millis,
+        };
+        // Write the metadata next to the sidecar before the move, so a failure
+        // leaves the active table untouched.
+        std::fs::write(path.join(HISTORY_META), serde_json::to_vec_pretty(&meta)?)?;
+        let _ = schema_provider.deregister_table(&key);
+        self.clear_sequences(database, schema, table);
+        if let Err(error) = std::fs::rename(&path, &snapshot) {
+            // Put the registration back; the directory never moved.
+            if let Some((columns, properties)) = read_table_sidecar(&path) {
+                let provider = SnowflakeTable::new(path, columns, properties).await?;
+                self.register_table_provider(database, schema, table, Arc::new(provider))
+                    .await?;
+            }
+            return Err(error.into());
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Put an archived snapshot back after a failed replacement.
+    pub async fn restore_archived(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        snapshot: &Path,
+    ) -> Result<(), EmulatorError> {
         let path = self.table_path(database, schema, table);
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        copy_dir(source, &path)?;
-        self.write_sidecar(&path, &columns, &properties)?;
-        let provider = SnowflakeTable::new(path, columns, properties).await?;
-        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        std::fs::rename(snapshot, &path)?;
+        // The archive marker belongs to the snapshot, not the restored table.
+        let _ = std::fs::remove_file(path.join(HISTORY_META));
+        if let Some((columns, properties)) = read_table_sidecar(&path) {
+            let provider = SnowflakeTable::new(path, columns, properties).await?;
+            self.register_table_provider(database, schema, table, Arc::new(provider))
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Delete snapshots that have aged out of the table's retention window.
+    pub fn purge_history(&self, database: &str, schema: &str, table: &str, retention_days: u64) {
+        let path = self.table_path(database, schema, table);
+        purge_history_path(&path, retention_days);
     }
 
     pub async fn lookup_table_provider(
@@ -1307,6 +1914,432 @@ impl CatalogStore {
         }
         schema_provider.register_table(key, provider)?;
         Ok(())
+    }
+
+    /// Rebuild a table's registration (and sidecar) after a metadata-only
+    /// `ALTER TABLE`, leaving its data files untouched.
+    pub async fn update_table_metadata(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+    ) -> Result<(), EmulatorError> {
+        let path = self.table_path(database, schema, table);
+        write_schema_sidecar(&path, &columns, &properties)?;
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        self.register_table_provider(database, schema, table, Arc::new(provider))
+            .await
+    }
+
+    /// Move a table's directory and registration to a new name, database, or
+    /// schema. `properties` carries the new display name.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn move_table(
+        &self,
+        from_database: &str,
+        from_schema: &str,
+        from_table: &str,
+        to_database: &str,
+        to_schema: &str,
+        to_table: &str,
+        properties: TableProperties,
+    ) -> Result<(), EmulatorError> {
+        if normalize(from_schema) == "information_schema"
+            || normalize(to_schema) == "information_schema"
+        {
+            return Err(EmulatorError::Unsupported(
+                "INFORMATION_SCHEMA is read-only".to_string(),
+            ));
+        }
+        let source_schema = self.schema_provider(from_database, from_schema).await?;
+        let source = source_schema
+            .table(&normalize(from_table))
+            .await?
+            .ok_or_else(|| {
+                EmulatorError::ObjectNotFound(format!("{from_database}.{from_schema}.{from_table}"))
+            })?;
+        let columns = (source.as_ref() as &dyn Any)
+            .downcast_ref::<SnowflakeTable>()
+            .map(|table| table.columns().to_vec())
+            .ok_or_else(|| {
+                EmulatorError::Unsupported("only Delta-backed tables can be renamed".to_string())
+            })?;
+        if self
+            .view_definition(to_database, to_schema, to_table)
+            .await
+            .is_some()
+            || self
+                .stage_definition(to_database, to_schema, to_table)
+                .await
+                .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{to_schema}.{to_table}' already exists."
+            )));
+        }
+        let target_schema = self.schema_provider(to_database, to_schema).await?;
+        if target_schema.table(&normalize(to_table)).await?.is_some() {
+            return Err(EmulatorError::TableExists(format!(
+                "{to_database}.{to_schema}.{to_table}"
+            )));
+        }
+        let from_path = self.table_path(from_database, from_schema, from_table);
+        let to_path = self.table_path(to_database, to_schema, to_table);
+        // Keep the original metadata so a failed move can put the source back
+        // exactly as it was (the caller's properties carry the new name).
+        let original_metadata = read_table_sidecar(&from_path);
+        let from_history = self.history_root(from_database, from_schema, from_table);
+        let to_history = self.history_root(to_database, to_schema, to_table);
+        // Move the history first: if it fails, the table is still intact and
+        // registered under its old name.
+        let history_moved = if from_history.exists() {
+            if let Some(parent) = to_history.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.remove_history(to_database, to_schema, to_table);
+            std::fs::rename(&from_history, &to_history)?;
+            true
+        } else {
+            false
+        };
+        let rollback = |restore_table: bool| {
+            if restore_table {
+                let _ = std::fs::rename(&to_path, &from_path);
+                if let Some((columns, properties)) = &original_metadata {
+                    let _ = write_schema_sidecar(&from_path, columns, properties);
+                }
+            }
+            if history_moved {
+                let _ = std::fs::rename(&to_history, &from_history);
+            }
+        };
+        source_schema.deregister_table(&normalize(from_table))?;
+        self.clear_sequences(from_database, from_schema, from_table);
+        if let Some(parent) = to_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Err(error) = std::fs::rename(&from_path, &to_path) {
+            rollback(false);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error.into());
+        }
+        if let Err(error) = write_schema_sidecar(&to_path, &columns, &properties) {
+            rollback(true);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error);
+        }
+        let provider = match SnowflakeTable::new(to_path.clone(), columns, properties).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                rollback(true);
+                self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .register_table_provider(to_database, to_schema, to_table, Arc::new(provider))
+            .await
+        {
+            rollback(true);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn restore_table_registration(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        path: &Path,
+    ) {
+        let Some((columns, properties)) = read_table_sidecar(path) else {
+            return;
+        };
+        if let Ok(provider) = SnowflakeTable::new(path.to_path_buf(), columns, properties).await {
+            let _ = self
+                .register_table_provider(database, schema, table, Arc::new(provider))
+                .await;
+        }
+    }
+
+    /// `ALTER TABLE a SWAP WITH b`: exchange the two tables' data and
+    /// definitions, leaving both names in place.
+    pub async fn swap_tables(
+        &self,
+        database: &str,
+        schema: &str,
+        first: &str,
+        second: &str,
+    ) -> Result<(), EmulatorError> {
+        if normalize(schema) == "information_schema" {
+            return Err(EmulatorError::Unsupported(
+                "INFORMATION_SCHEMA is read-only".to_string(),
+            ));
+        }
+        let schema_provider = self.schema_provider(database, schema).await?;
+        let first_provider = schema_provider
+            .table(&normalize(first))
+            .await?
+            .ok_or_else(|| EmulatorError::ObjectNotFound(format!("{database}.{schema}.{first}")))?;
+        let second_provider = schema_provider
+            .table(&normalize(second))
+            .await?
+            .ok_or_else(|| {
+                EmulatorError::ObjectNotFound(format!("{database}.{schema}.{second}"))
+            })?;
+        let (first_columns, second_columns, first_properties, second_properties) = match (
+            (first_provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>(),
+            (second_provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>(),
+        ) {
+            (Some(first), Some(second)) => (
+                first.columns().to_vec(),
+                second.columns().to_vec(),
+                first.properties().clone(),
+                second.properties().clone(),
+            ),
+            _ => {
+                return Err(EmulatorError::Unsupported(
+                    "SWAP WITH is only supported for Delta-backed tables".to_string(),
+                ));
+            }
+        };
+        let first_display = first_properties.display_name.clone();
+        let second_display = second_properties.display_name.clone();
+        let first_path = self.table_path(database, schema, first);
+        let second_path = self.table_path(database, schema, second);
+        let first_original = read_table_sidecar(&first_path);
+        let second_original = read_table_sidecar(&second_path);
+        let spare = self.table_path(
+            database,
+            schema,
+            &format!("__sfemu_swap_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let first_history = self.history_root(database, schema, first);
+        let second_history = self.history_root(database, schema, second);
+        let spare_history = self.history_root(
+            database,
+            schema,
+            &format!("__sfemu_swap_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let first_history_exists = first_history.exists();
+        let second_history_exists = second_history.exists();
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let move_one = |from: &Path, to: &Path, done: &mut Vec<(PathBuf, PathBuf)>| {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(from, to)?;
+            done.push((from.to_path_buf(), to.to_path_buf()));
+            Ok::<(), std::io::Error>(())
+        };
+        let moved = (|| -> std::io::Result<()> {
+            move_one(&first_path, &spare, &mut done)?;
+            move_one(&second_path, &first_path, &mut done)?;
+            move_one(&spare, &second_path, &mut done)?;
+            if first_history_exists {
+                move_one(&first_history, &spare_history, &mut done)?;
+            }
+            if second_history_exists {
+                move_one(&second_history, &first_history, &mut done)?;
+            }
+            if first_history_exists {
+                move_one(&spare_history, &second_history, &mut done)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = moved {
+            // Undo the completed renames in reverse order so both tables (and
+            // their histories) end up where they started.
+            for (from, to) in done.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(error.into());
+        }
+        // The table now called `first` holds the second table's data, so its
+        // properties are the second table's; only the display name follows the
+        // object name. (The display spelling of a quoted name is preserved.)
+        let mut first_name_properties = second_properties;
+        first_name_properties.display_name =
+            first_display.or_else(|| Some(crate::model::types::snowflake_name(first)));
+        let mut second_name_properties = first_properties;
+        second_name_properties.display_name =
+            second_display.or_else(|| Some(crate::model::types::snowflake_name(second)));
+
+        let rollback = |done: &[(PathBuf, PathBuf)]| {
+            for (from, to) in done.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            if let Some((columns, properties)) = &first_original {
+                let _ = write_schema_sidecar(&first_path, columns, properties);
+            }
+            if let Some((columns, properties)) = &second_original {
+                let _ = write_schema_sidecar(&second_path, columns, properties);
+            }
+        };
+        if let Err(error) =
+            write_schema_sidecar(&first_path, &second_columns, &first_name_properties)
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error);
+        }
+        if let Err(error) =
+            write_schema_sidecar(&second_path, &first_columns, &second_name_properties)
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error);
+        }
+        let first_table =
+            match SnowflakeTable::new(first_path.clone(), second_columns, first_name_properties)
+                .await
+            {
+                Ok(table) => table,
+                Err(error) => {
+                    rollback(&done);
+                    self.restore_swap_registrations(
+                        &schema_provider,
+                        database,
+                        schema,
+                        first,
+                        second,
+                        &first_path,
+                        &second_path,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+        let second_table =
+            match SnowflakeTable::new(second_path.clone(), first_columns, second_name_properties)
+                .await
+            {
+                Ok(table) => table,
+                Err(error) => {
+                    rollback(&done);
+                    self.restore_swap_registrations(
+                        &schema_provider,
+                        database,
+                        schema,
+                        first,
+                        second,
+                        &first_path,
+                        &second_path,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+        if let Err(error) = schema_provider.deregister_table(&normalize(first)) {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) = schema_provider.deregister_table(&normalize(second)) {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) = schema_provider.register_table(normalize(first), Arc::new(first_table))
+        {
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        if let Err(error) =
+            schema_provider.register_table(normalize(second), Arc::new(second_table))
+        {
+            let _ = schema_provider.deregister_table(&normalize(first));
+            rollback(&done);
+            self.restore_swap_registrations(
+                &schema_provider,
+                database,
+                schema,
+                first,
+                second,
+                &first_path,
+                &second_path,
+            )
+            .await;
+            return Err(error.into());
+        }
+        self.clear_sequences(database, schema, first);
+        self.clear_sequences(database, schema, second);
+        Ok(())
+    }
+
+    /// Re-register both tables after a failed swap (their directories and
+    /// sidecars have been restored by the caller).
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_swap_registrations(
+        &self,
+        schema_provider: &Arc<dyn datafusion::catalog::SchemaProvider>,
+        database: &str,
+        schema: &str,
+        first: &str,
+        second: &str,
+        first_path: &Path,
+        second_path: &Path,
+    ) {
+        let _ = schema_provider.deregister_table(&normalize(first));
+        let _ = schema_provider.deregister_table(&normalize(second));
+        self.restore_table_registration(database, schema, first, first_path)
+            .await;
+        self.restore_table_registration(database, schema, second, second_path)
+            .await;
     }
 
     pub async fn create_table(
@@ -1355,6 +2388,7 @@ impl CatalogStore {
             }
             schema_provider.deregister_table(&key)?;
             self.clear_sequences(database, schema, table);
+            self.remove_history(database, schema, table);
         }
         let path = self.table_path(database, schema, table);
         if path.exists() {
@@ -1418,6 +2452,7 @@ impl CatalogStore {
         if path.exists() {
             std::fs::remove_dir_all(path)?;
         }
+        self.remove_history(database, schema, table);
         Ok(removed)
     }
 
@@ -1826,6 +2861,27 @@ fn truncate_for_message(value: &str) -> String {
     format!("{prefix}…")
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+async fn delta_commit_timestamps(path: &Path) -> Vec<Option<i64>> {
+    let Ok(table) = load_table(path).await else {
+        return Vec::new();
+    };
+    let mut history = table.history(None);
+    let mut timestamps = Vec::new();
+    while let Some(info) = futures::StreamExt::next(&mut history).await {
+        if let Ok(info) = info {
+            timestamps.push(info.timestamp);
+        }
+    }
+    timestamps
+}
+
 pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
@@ -1890,4 +2946,31 @@ fn parse_sql_type(sql_type: &str) -> Option<SnowflakeType> {
     };
     let column = create.columns.first()?;
     SnowflakeType::from_sql(&column.data_type).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write guard excludes readers and readers share the lock; the registry
+    /// hands out the same lock for the same table key.
+    #[tokio::test]
+    async fn table_locks_are_shared_and_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = CatalogStore::open(dir.path().to_path_buf()).await.unwrap();
+        let first = catalog.table_lock("db", "schema", "table");
+        let second = catalog.table_lock("DB", "SCHEMA", "TABLE");
+        assert!(Arc::ptr_eq(&first, &second), "same key shares one lock");
+
+        let write = first.clone().write_owned().await;
+        assert!(
+            second.clone().try_read().is_err(),
+            "write excludes a reader"
+        );
+        drop(write);
+        let read = second.try_read().unwrap();
+        assert!(first.try_read().is_ok(), "readers share the lock");
+        drop(read);
+        assert!(first.try_write().is_ok());
+    }
 }

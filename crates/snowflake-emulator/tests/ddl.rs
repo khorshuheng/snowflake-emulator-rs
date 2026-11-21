@@ -1,0 +1,1356 @@
+//! Table DDL fidelity: constraints, `ALTER TABLE`, clones, and
+//! `CREATE OR ALTER TABLE`.
+//!
+//! Snowflake documents which of these are metadata-only and which are enforced
+//! (`sql-reference/constraints`), so the cases here are the observable behaviour
+//! rather than the parser's.
+
+mod common;
+
+use common::{Harness, rows};
+
+fn cells(result: &snowflake_emulator::model::result::QueryResult) -> Vec<Vec<String>> {
+    rows(result)
+}
+
+async fn error_of(harness: &mut Harness, sql: &str) -> String {
+    match harness.try_exec(sql).await {
+        Ok(_) => panic!("expected `{sql}` to fail"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn check_constraint_rejects_false_and_allows_null() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE checked (a INT CHECK (a > 0), b INT)")
+        .await;
+    harness.exec("INSERT INTO checked VALUES (NULL, 1)").await;
+
+    let message = error_of(&mut harness, "INSERT INTO checked VALUES (-1, 1)").await;
+    assert!(
+        message.contains("CHECK constraint") && message.contains("is violated"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(cells(&harness.exec("SELECT a FROM checked").await), [[""]]);
+
+    // UPDATE is enforced too, and a violation leaves the table untouched.
+    harness.exec("INSERT INTO checked VALUES (2, 1)").await;
+    let message = error_of(&mut harness, "UPDATE checked SET a = -1 WHERE a = 2").await;
+    assert!(
+        message.contains("CHECK constraint"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT COUNT(*) FROM checked WHERE a IS NULL")
+                .await
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT a FROM checked WHERE a IS NOT NULL")
+                .await
+        ),
+        [["2"]]
+    );
+
+    // A NOT NULL violation on UPDATE is also rejected before the commit.
+    harness.exec("CREATE TABLE strict (x INT NOT NULL)").await;
+    harness.exec("INSERT INTO strict VALUES (1)").await;
+    let message = error_of(&mut harness, "UPDATE strict SET x = NULL").await;
+    assert!(
+        message.contains("non-nullable column"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn out_of_line_check_is_reported_on_the_referenced_column() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE chk (a INT, b INT, CONSTRAINT chk_b CHECK (b > 0))")
+        .await;
+    let described = cells(&harness.exec("DESCRIBE TABLE chk").await);
+    assert_eq!(
+        described[0][7], "",
+        "the check does not cover A: {described:?}"
+    );
+    assert_eq!(described[1][7], "b > 0");
+}
+
+#[tokio::test]
+async fn adding_a_check_validates_existing_rows() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE rows (b INT)").await;
+    harness.exec("INSERT INTO rows VALUES (1)").await;
+    let message = error_of(
+        &mut harness,
+        "ALTER TABLE rows ADD CONSTRAINT ck CHECK (b > 5)",
+    )
+    .await;
+    assert!(
+        message.contains("CHECK constraint"),
+        "unexpected error: {message}"
+    );
+    let described = cells(&harness.exec("DESCRIBE TABLE rows").await);
+    assert_eq!(described[0][7], "");
+    assert_eq!(
+        cells(&harness.exec("SELECT COUNT(*) FROM rows").await),
+        [["1"]]
+    );
+
+    harness
+        .exec("ALTER TABLE rows ADD CONSTRAINT ck CHECK (b > 0)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE TABLE rows").await)[0][7],
+        "b > 0"
+    );
+}
+
+#[tokio::test]
+async fn alter_column_rename_type_and_comment_rewrite_the_data() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE t (a INT NOT NULL, b VARCHAR DEFAULT 'x', c INT CHECK (c > 0))")
+        .await;
+    harness.exec("INSERT INTO t (a, c) VALUES (1, 5)").await;
+
+    harness.exec("ALTER TABLE t RENAME COLUMN b TO b2").await;
+    harness
+        .exec("ALTER TABLE t ALTER COLUMN a SET DATA TYPE NUMBER(10,0)")
+        .await;
+    harness
+        .exec("ALTER TABLE t ALTER COLUMN b2 DROP NOT NULL")
+        .await;
+    harness
+        .exec("ALTER TABLE t ALTER COLUMN a COMMENT 'key'")
+        .await;
+
+    let described = cells(&harness.exec("DESCRIBE TABLE t").await);
+    assert_eq!(
+        described
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B2", "C"]
+    );
+    assert_eq!(described[0][1], "NUMBER(10,0)");
+    assert_eq!(described[0][9], "key");
+    assert_eq!(described[1][4], "'x'");
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b2, c FROM t").await),
+        [["1", "x", "5"]]
+    );
+}
+
+#[tokio::test]
+async fn added_default_column_backfills_and_drop_column_rewrites() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE t (a INT NOT NULL, b VARCHAR DEFAULT 'x', c INT CHECK (c > 0))")
+        .await;
+    harness.exec("INSERT INTO t (a, c) VALUES (1, 5)").await;
+
+    // `alter-table` usage notes: existing rows are populated with the default.
+    harness
+        .exec("ALTER TABLE t ADD COLUMN d INT DEFAULT 9")
+        .await;
+    harness.exec("INSERT INTO t (a, c) VALUES (2, 6)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b, c, d FROM t ORDER BY a").await),
+        [["1", "x", "5", "9"], ["2", "x", "6", "9"]]
+    );
+
+    harness.exec("ALTER TABLE t DROP COLUMN c").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM t ORDER BY a").await),
+        [["1", "x"], ["2", "x"]]
+    );
+}
+
+#[tokio::test]
+async fn adding_a_not_null_column_without_a_default_is_rejected() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE t (a INT)").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let message = error_of(&mut harness, "ALTER TABLE t ADD COLUMN b INT NOT NULL").await;
+    assert!(
+        message.contains("non-nullable column"),
+        "unexpected error: {message}"
+    );
+    // The failed ALTER must leave the table readable.
+    assert_eq!(cells(&harness.exec("SELECT * FROM t").await), [["1"]]);
+    harness.exec("ALTER TABLE t ADD COLUMN b INT").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM t").await),
+        [["1", ""]]
+    );
+}
+
+#[tokio::test]
+async fn adding_an_autoincrement_column_backfills_existing_rows() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE t (a INT)").await;
+    harness.exec("INSERT INTO t VALUES (1), (2)").await;
+    harness
+        .exec("ALTER TABLE t ADD COLUMN id INT AUTOINCREMENT")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, id FROM t ORDER BY a").await),
+        [["1", "1"], ["2", "2"]]
+    );
+    harness.exec("INSERT INTO t (a) VALUES (3)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM t WHERE a = 3").await),
+        [["3"]]
+    );
+}
+
+#[tokio::test]
+async fn inline_constraints_on_an_added_column_are_kept() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE t (a INT)").await;
+    harness
+        .exec("ALTER TABLE t ADD COLUMN b INT CHECK (b > 0)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE TABLE t").await)[1][7],
+        "b > 0"
+    );
+    let message = error_of(&mut harness, "INSERT INTO t VALUES (1, -1)").await;
+    assert!(
+        message.contains("CHECK constraint"),
+        "unexpected error: {message}"
+    );
+    harness.exec("INSERT INTO t VALUES (1, 1)").await;
+
+    harness.exec("ALTER TABLE t ADD COLUMN c INT UNIQUE").await;
+    assert_eq!(cells(&harness.exec("DESCRIBE TABLE t").await)[2][6], "Y");
+}
+
+#[tokio::test]
+async fn check_expressions_use_snowflake_names_and_semantics() {
+    let mut harness = Harness::new().await;
+    // A quoted mixed-case column resolves exactly like it does in a SELECT.
+    harness
+        .exec("CREATE TABLE qc (\"Weird Col\" INT CHECK (\"Weird Col\" > 0))")
+        .await;
+    harness.exec("INSERT INTO qc VALUES (1)").await;
+    let message = error_of(&mut harness, "INSERT INTO qc VALUES (-1)").await;
+    assert!(message.contains("CHECK constraint"));
+
+    // RLIKE and LEFT keep the engine's Snowflake implementations.
+    harness
+        .exec("CREATE TABLE rx (c VARCHAR CHECK (RLIKE(c, 'x.*')))")
+        .await;
+    harness.exec("INSERT INTO rx VALUES ('xy')").await;
+    let message = error_of(&mut harness, "INSERT INTO rx VALUES ('ab')").await;
+    assert!(message.contains("CHECK constraint"));
+
+    harness
+        .exec("CREATE TABLE lc (c VARCHAR CHECK (LEFT(c, -1) = ''))")
+        .await;
+    harness.exec("INSERT INTO lc VALUES ('abc')").await;
+    harness
+        .exec("CREATE TABLE sc (c VARCHAR CHECK (SUBSTR(c, 1, -1) = ''))")
+        .await;
+    harness.exec("INSERT INTO sc VALUES ('abc')").await;
+}
+
+#[tokio::test]
+async fn invalid_checks_are_rejected_when_the_table_is_created() {
+    let mut harness = Harness::new().await;
+    let message = error_of(&mut harness, "CREATE TABLE bad (a INT CHECK (a + 1))").await;
+    assert!(
+        message.contains("must be a boolean expression"),
+        "unexpected error: {message}"
+    );
+    let message = error_of(
+        &mut harness,
+        "CREATE TABLE missing (a INT CHECK (nope > 0))",
+    )
+    .await;
+    assert!(
+        message.contains("No field named nope"),
+        "unexpected error: {message}"
+    );
+    let message = error_of(&mut harness, "DESCRIBE TABLE bad").await;
+    assert!(
+        message.contains("not found") || message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn unicode_alter_text_round_trips() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE utf (a INT)").await;
+    harness
+        .exec("ALTER TABLE utf SET COMMENT = 'héllo wörld'")
+        .await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'UTF'")
+                .await
+        ),
+        [["héllo wörld"]]
+    );
+
+    harness
+        .exec("CREATE TABLE \"utf tbl\" (\"café\" INT)")
+        .await;
+    harness
+        .exec("ALTER TABLE \"utf tbl\" ALTER COLUMN \"café\" COMMENT 'déjà'")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE TABLE \"utf tbl\"").await)[0][9],
+        "déjà"
+    );
+    harness
+        .exec("ALTER TABLE \"utf tbl\" ADD COLUMN IF NOT EXISTS \"naïve\" INT")
+        .await;
+    harness
+        .exec("ALTER TABLE \"utf tbl\" ADD COLUMN IF NOT EXISTS \"naïve\" INT")
+        .await;
+}
+
+#[tokio::test]
+async fn clone_rejects_a_missing_source_but_allows_a_self_replace() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE selfc (a INT)").await;
+    harness.exec("INSERT INTO selfc VALUES (1)").await;
+    // A staged self-clone is safe, so replacing a table with its own clone works.
+    harness
+        .exec("CREATE OR REPLACE TABLE selfc CLONE selfc")
+        .await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM selfc").await), [["1"]]);
+
+    let message = error_of(&mut harness, "CREATE SCHEMA ghost CLONE missing_schema").await;
+    assert!(
+        message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+    let message = error_of(&mut harness, "CREATE DATABASE ghost CLONE missing_db").await;
+    assert!(
+        message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn clustering_key_columns_cannot_be_renamed_and_drop_clears_the_key() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE clu (a INT, b INT) CLUSTER BY (a)")
+        .await;
+    let message = error_of(&mut harness, "ALTER TABLE clu RENAME COLUMN a TO aa").await;
+    assert!(
+        message.contains("clustering key"),
+        "unexpected error: {message}"
+    );
+    harness.exec("ALTER TABLE clu DROP COLUMN a").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT CLUSTERING_KEY FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'CLU'"
+                )
+                .await
+        ),
+        [[""]]
+    );
+}
+
+#[tokio::test]
+async fn add_column_if_not_exists_is_a_no_op_but_a_duplicate_errors() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE dup (a INT)").await;
+    harness.exec("ALTER TABLE dup ADD COLUMN b INT").await;
+    harness
+        .exec("ALTER TABLE dup ADD COLUMN IF NOT EXISTS b INT")
+        .await;
+    harness
+        .exec("ALTER TABLE dup ADD COLUMN IF NOT EXISTS c VARCHAR")
+        .await;
+    let message = error_of(&mut harness, "ALTER TABLE dup ADD COLUMN b INT").await;
+    assert!(
+        message.contains("already exists"),
+        "unexpected error: {message}"
+    );
+    let described = cells(&harness.exec("DESCRIBE TABLE dup").await);
+    assert_eq!(
+        described
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B", "C"]
+    );
+}
+
+#[tokio::test]
+async fn alter_table_properties_are_reported() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE props (a INT)").await;
+    harness
+        .exec("ALTER TABLE props SET COMMENT = 'table comment'")
+        .await;
+    harness
+        .exec("ALTER TABLE props SET DATA_RETENTION_TIME_IN_DAYS = 2 CHANGE_TRACKING = TRUE")
+        .await;
+    assert_eq!(
+        cells(&harness.exec(
+            "SELECT COMMENT, RETENTION_TIME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'PROPS'"
+        ).await),
+        [["table comment", "2"]]
+    );
+    harness.exec("ALTER TABLE props UNSET COMMENT").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'PROPS'")
+                .await
+        ),
+        [[""]]
+    );
+}
+
+#[tokio::test]
+async fn alter_table_clustering_key_can_be_set_and_dropped() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE clu (a INT)").await;
+    harness.exec("ALTER TABLE clu CLUSTER BY (a)").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT CLUSTERING_KEY FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'CLU'"
+                )
+                .await
+        ),
+        [["LINEAR(a)"]]
+    );
+    harness.exec("ALTER TABLE clu DROP CLUSTERING KEY").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT CLUSTERING_KEY FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'CLU'"
+                )
+                .await
+        ),
+        [[""]]
+    );
+}
+
+#[tokio::test]
+async fn alter_table_constraints_can_be_added_renamed_and_dropped() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE props (a INT)").await;
+    harness
+        .exec("ALTER TABLE props ADD CONSTRAINT pk_props PRIMARY KEY (a)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE TABLE props").await)[0][5],
+        "Y"
+    );
+    harness
+        .exec("ALTER TABLE props RENAME CONSTRAINT pk_props TO pk_props2")
+        .await;
+    harness
+        .exec("ALTER TABLE props DROP CONSTRAINT pk_props2")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE TABLE props").await)[0][5],
+        "N"
+    );
+    let message = error_of(&mut harness, "ALTER TABLE props DROP CONSTRAINT pk_props2").await;
+    assert!(
+        message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn alter_table_rename_and_swap_move_the_objects() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE first (a INT)").await;
+    harness.exec("INSERT INTO first VALUES (1)").await;
+    harness.exec("CREATE TABLE second (z INT)").await;
+    harness.exec("INSERT INTO second VALUES (99)").await;
+
+    harness.exec("ALTER TABLE first SWAP WITH second").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM first").await), [["99"]]);
+    assert_eq!(cells(&harness.exec("SELECT * FROM second").await), [["1"]]);
+
+    harness.exec("ALTER TABLE second RENAME TO renamed").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM renamed").await), [["1"]]);
+    let message = error_of(&mut harness, "SELECT * FROM second").await;
+    assert!(
+        message.contains("not found") || message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+
+    // `ALTER TABLE IF EXISTS` on a missing table is a no-op.
+    harness
+        .exec("ALTER TABLE IF EXISTS missing ADD COLUMN x INT")
+        .await;
+}
+
+#[tokio::test]
+async fn alter_table_on_a_temporary_table_keeps_it_session_scoped() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMPORARY TABLE tmp (a INT, b VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO tmp VALUES (1, 'x')").await;
+    harness.exec("ALTER TABLE tmp RENAME COLUMN b TO c").await;
+    harness.exec("ALTER TABLE tmp DROP COLUMN c").await;
+    harness.exec("ALTER TABLE tmp RENAME TO tmp2").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM tmp2").await), [["1"]]);
+}
+
+#[tokio::test]
+async fn create_or_alter_is_a_target_state() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE shaped (a INT, b VARCHAR, junk INT)")
+        .await;
+    harness.exec("INSERT INTO shaped VALUES (1, 'x', 7)").await;
+    harness
+        .exec("CREATE OR ALTER TABLE shaped (a NUMBER(10,0), extra VARCHAR)")
+        .await;
+    let described = cells(&harness.exec("DESCRIBE TABLE shaped").await);
+    assert_eq!(
+        described
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        ["A", "EXTRA"]
+    );
+    assert_eq!(described[0][1], "NUMBER(10,0)");
+    // Kept column keeps its data; the new one is NULL for existing rows.
+    assert_eq!(
+        cells(&harness.exec("SELECT a, extra FROM shaped").await),
+        [["1", ""]]
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT COUNT(*) FROM shaped").await),
+        [["1"]]
+    );
+}
+
+#[tokio::test]
+async fn clone_at_a_statement_reads_that_version() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE source (a INT)").await;
+    let handle = harness.exec("INSERT INTO source VALUES (1)").await.handle;
+    // The statement handle's timestamp is millisecond-granular; a short gap
+    // keeps the second commit in a later millisecond so the two versions differ.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("INSERT INTO source VALUES (2)").await;
+    harness
+        .exec(&format!(
+            "CREATE TABLE historical CLONE source AT (STATEMENT => '{handle}')"
+        ))
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM historical ORDER BY a").await),
+        [["1"]]
+    );
+    // A point before the first version fails rather than silently cloning now.
+    let message = error_of(
+        &mut harness,
+        "CREATE TABLE too_old CLONE source AT (OFFSET => -86400)",
+    )
+    .await;
+    assert!(
+        message.contains("older than the table's first version"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn like_and_clone_carry_the_source_definition() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE base (a INT PRIMARY KEY) CLUSTER BY (a) \
+             DATA_RETENTION_TIME_IN_DAYS = 3 COMMENT = 'base'",
+        )
+        .await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+
+    harness.exec("CREATE TABLE copied LIKE base").await;
+    let described = cells(&harness.exec("DESCRIBE TABLE copied").await);
+    assert_eq!(described[0][5], "Y", "primary key is copied: {described:?}");
+    assert_eq!(
+        cells(&harness.exec(
+            "SELECT CLUSTERING_KEY, COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'COPIED'"
+        ).await),
+        [["LINEAR(a)", ""]]
+    );
+
+    harness.exec("CREATE TABLE cloned CLONE base").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT CLUSTERING_KEY, COMMENT, RETENTION_TIME FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_NAME = 'CLONED'"
+                )
+                .await
+        ),
+        [["LINEAR(a)", "base", "3"]]
+    );
+    assert_eq!(cells(&harness.exec("SELECT * FROM cloned").await), [["1"]]);
+}
+
+#[tokio::test]
+async fn schema_clone_copies_its_children() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA source_schema").await;
+    harness.exec("CREATE TABLE source_schema.t (a INT)").await;
+    harness.exec("INSERT INTO source_schema.t VALUES (7)").await;
+    harness
+        .exec("CREATE VIEW source_schema.v AS SELECT * FROM source_schema.t")
+        .await;
+    harness.exec("CREATE STAGE source_schema.st").await;
+    harness
+        .exec("CREATE SCHEMA cloned_schema CLONE source_schema")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM cloned_schema.t").await),
+        [["7"]]
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM cloned_schema.v").await),
+        [["7"]]
+    );
+    harness.exec("USE SCHEMA cloned_schema").await;
+    let stages = cells(&harness.exec("SHOW STAGES").await);
+    assert!(
+        stages.iter().any(|row| row[1] == "ST"),
+        "stage was not cloned: {stages:?}"
+    );
+}
+
+#[tokio::test]
+async fn schema_clone_keeps_quoted_table_names() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA quoted_source").await;
+    harness
+        .exec("CREATE TABLE quoted_source.\"Tbl Sp\" (a INT)")
+        .await;
+    harness
+        .exec("CREATE SCHEMA quoted_clone CLONE quoted_source")
+        .await;
+    harness.exec("USE SCHEMA quoted_clone").await;
+    let names = cells(&harness.exec("SHOW TABLES").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        names.iter().any(|name| name == "Tbl Sp"),
+        "quoted display name was not kept: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn checks_and_locked_defaults_survive_a_restart() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE kept (a INT CHECK (a > 0))")
+        .await;
+    harness.exec("INSERT INTO kept VALUES (1)").await;
+    harness
+        .exec("ALTER TABLE kept ADD COLUMN b INT DEFAULT 7")
+        .await;
+    let mut harness = harness.restart().await;
+    let message = error_of(&mut harness, "INSERT INTO kept VALUES (-1, 7)").await;
+    assert!(
+        message.contains("CHECK constraint"),
+        "unexpected error: {message}"
+    );
+    let message = error_of(&mut harness, "ALTER TABLE kept ALTER COLUMN b DROP DEFAULT").await;
+    assert!(
+        message.contains("Cannot drop the default"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn database_clone_copies_its_schemas() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE source_db").await;
+    harness
+        .exec("CREATE TABLE source_db.public.t (a INT)")
+        .await;
+    harness
+        .exec("INSERT INTO source_db.public.t VALUES (8)")
+        .await;
+    harness
+        .exec("CREATE DATABASE cloned_db CLONE source_db")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM cloned_db.public.t").await),
+        [["8"]]
+    );
+}
+
+#[tokio::test]
+async fn renamed_columns_update_stored_expressions() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE expressions (a INT, b INT CHECK (a > 0))")
+        .await;
+    harness
+        .exec("ALTER TABLE expressions RENAME COLUMN a TO aa")
+        .await;
+    let described = cells(&harness.exec("DESCRIBE TABLE expressions").await);
+    assert_eq!(described[0][0], "AA");
+    assert!(
+        described[0][7].to_lowercase().contains("aa"),
+        "check expression should follow the rename: {described:?}"
+    );
+    // The constraint is still the one enforced on writes.
+    let message = error_of(&mut harness, "INSERT INTO expressions VALUES (-1, 1)").await;
+    assert!(
+        message.contains("CHECK constraint"),
+        "unexpected error: {message}"
+    );
+    harness.exec("INSERT INTO expressions VALUES (3, 1)").await;
+}
+
+#[tokio::test]
+async fn dropping_the_default_of_an_added_column_is_rejected() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE dl (a INT)").await;
+    harness.exec("INSERT INTO dl VALUES (1)").await;
+    harness
+        .exec("ALTER TABLE dl ADD COLUMN b INT DEFAULT 7")
+        .await;
+    let message = error_of(&mut harness, "ALTER TABLE dl ALTER COLUMN b DROP DEFAULT").await;
+    assert!(
+        message.contains("Cannot drop the default"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(cells(&harness.exec("SELECT b FROM dl").await), [["7"]]);
+}
+
+#[tokio::test]
+async fn type_changes_follow_the_number_and_text_rule() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE ty (s VARCHAR(5))").await;
+    let message = error_of(
+        &mut harness,
+        "ALTER TABLE ty ALTER COLUMN s SET DATA TYPE VARCHAR(2)",
+    )
+    .await;
+    assert!(
+        message.contains("Cannot reduce the length"),
+        "unexpected error: {message}"
+    );
+    harness
+        .exec("ALTER TABLE ty ALTER COLUMN s SET DATA TYPE VARCHAR(10)")
+        .await;
+    harness
+        .exec("ALTER TABLE ty ALTER COLUMN s SET DATA TYPE NUMBER(10,0)")
+        .await;
+}
+
+#[tokio::test]
+async fn create_or_alter_backfills_new_columns() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE coa (a INT)").await;
+    harness.exec("INSERT INTO coa VALUES (1), (2)").await;
+    harness
+        .exec("CREATE OR ALTER TABLE coa (a INT, d INT DEFAULT 7)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, d FROM coa ORDER BY a").await),
+        [["1", "7"], ["2", "7"]]
+    );
+
+    harness.exec("CREATE TABLE ids (a INT)").await;
+    harness.exec("INSERT INTO ids VALUES (1)").await;
+    harness
+        .exec("CREATE OR ALTER TABLE ids (a INT, id INT AUTOINCREMENT)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, id FROM ids").await),
+        [["1", "1"]]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_check_validation_does_not_replace_the_old_table() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE replaced (a INT)").await;
+    harness.exec("INSERT INTO replaced VALUES (1)").await;
+    let message = error_of(
+        &mut harness,
+        "CREATE OR REPLACE TABLE replaced (a INT CHECK (a + 1))",
+    )
+    .await;
+    assert!(
+        message.contains("must be a boolean expression"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM replaced").await),
+        [["1"]]
+    );
+}
+
+#[tokio::test]
+async fn a_literal_null_check_passes_every_row() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE nullcheck (a INT CHECK (NULL))")
+        .await;
+    harness.exec("INSERT INTO nullcheck VALUES (1)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM nullcheck").await),
+        [["1"]]
+    );
+}
+
+#[tokio::test]
+async fn dml_and_schema_rewrites_take_table_locks() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE locked (a INT)").await;
+    let lock = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "locked");
+
+    // A rebuild holds the write side; DML waits instead of writing into the
+    // table that is about to be replaced.
+    let write = lock.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("INSERT INTO locked VALUES (1)"),
+    )
+    .await;
+    assert!(blocked.is_err(), "INSERT should wait for the write lock");
+    drop(write);
+    harness.exec("INSERT INTO locked VALUES (1)").await;
+
+    // A DML statement holds the read side; a schema rewrite waits for it.
+    let read = lock.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("ALTER TABLE locked ADD COLUMN b INT"),
+    )
+    .await;
+    assert!(blocked.is_err(), "ALTER should wait for the read lock");
+    drop(read);
+    harness.exec("ALTER TABLE locked ADD COLUMN b INT").await;
+    assert_eq!(cells(&harness.exec("SELECT a FROM locked").await), [["1"]]);
+}
+
+/// Capture the real UTC time between a write and a schema change.
+///
+/// `CURRENT_TIMESTAMP()` renders in the session timezone, so the test takes the
+/// time from the clock directly; the Time Travel anchors are UTC milliseconds.
+fn captured_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn time_travel_reads_the_schema_from_before_a_rebuild() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b VARCHAR)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 'x')").await;
+    let captured = captured_timestamp();
+    // Keep the rebuild commit in a later millisecond than the captured point.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist RENAME COLUMN b TO c").await;
+
+    // The current table has A, C; the old point still has A, B.
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM hist").await),
+        [["1", "x"]]
+    );
+    let old = cells(
+        &harness
+            .exec(&format!(
+                "SELECT a, b FROM hist AT (TIMESTAMP => '{captured}')"
+            ))
+            .await,
+    );
+    assert_eq!(old, [["1", "x"]], "old column B should be queryable");
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT c FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("c") && (message.contains("No field") || message.contains("not found")),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn time_travel_history_survives_a_restart_and_a_rename() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    harness.exec("ALTER TABLE hist RENAME TO hist2").await;
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, b FROM hist2 AT (TIMESTAMP => '{captured}')"
+                ))
+                .await
+        ),
+        [["1", "2"]]
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_table_discards_its_history() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist ADD COLUMN b INT").await;
+    harness.exec("DROP TABLE hist").await;
+    harness.exec("CREATE TABLE hist (a INT)").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("older than the table's first version"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_transient_rebuild_keeps_no_history() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TRANSIENT TABLE hist (a INT, b INT)")
+        .await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("Time Travel"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn time_travel_chain_spans_several_rebuilds() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE hist (a INT, b INT, c INT)")
+        .await;
+    harness.exec("INSERT INTO hist VALUES (1, 2, 3)").await;
+    let first = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    let second = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN c").await;
+
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, b, c FROM hist AT (TIMESTAMP => '{first}')"
+                ))
+                .await
+        ),
+        [["1", "2", "3"]]
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec(&format!(
+                    "SELECT a, c FROM hist AT (TIMESTAMP => '{second}')"
+                ))
+                .await
+        ),
+        [["1", "3"]]
+    );
+    // The middle snapshot has no B.
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT b FROM hist AT (TIMESTAMP => '{second}')"),
+    )
+    .await;
+    assert!(message.contains("No field"), "unexpected error: {message}");
+    assert_eq!(cells(&harness.exec("SELECT a FROM hist").await), [["1"]]);
+}
+
+#[tokio::test]
+async fn replacing_a_table_discards_its_history() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE hist DROP COLUMN b").await;
+    harness.exec("CREATE OR REPLACE TABLE hist (a INT)").await;
+    let message = error_of(
+        &mut harness,
+        &format!("SELECT * FROM hist AT (TIMESTAMP => '{captured}')"),
+    )
+    .await;
+    assert!(
+        message.contains("older than the table's first version"),
+        "unexpected error: {message}"
+    );
+}
+
+#[tokio::test]
+async fn cloning_at_the_current_point_works() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE clone_now (a INT)").await;
+    harness.exec("INSERT INTO clone_now VALUES (1)").await;
+    harness
+        .exec("CREATE TABLE clone_now_copy CLONE clone_now AT (OFFSET => 0)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM clone_now_copy").await),
+        [["1"]]
+    );
+}
+
+#[tokio::test]
+async fn cloning_before_a_rebuild_uses_the_snapshot() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE clone_hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO clone_hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness
+        .exec("ALTER TABLE clone_hist RENAME COLUMN b TO c")
+        .await;
+    harness
+        .exec(&format!(
+            "CREATE TABLE clone_hist_old CLONE clone_hist AT (TIMESTAMP => '{captured}')"
+        ))
+        .await;
+    // The clone keeps the schema and rows from before the rebuild.
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM clone_hist_old").await),
+        [["1", "2"]]
+    );
+}
+
+#[tokio::test]
+async fn before_a_rebuild_crosses_to_the_archived_table() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE before_hist (a INT, b INT)")
+        .await;
+    harness.exec("INSERT INTO before_hist VALUES (1, 2)").await;
+    harness
+        .exec("ALTER TABLE before_hist RENAME COLUMN b TO c")
+        .await;
+    // `OFFSET => 0` lands after the rebuild: BEFORE must show the pre-rebuild
+    // table (2 rows), not the rebuild's internal staging create (0 rows).
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT COUNT(*) FROM before_hist BEFORE (OFFSET => 0)")
+                .await
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT b FROM before_hist BEFORE (OFFSET => 0)")
+                .await
+        ),
+        [["2"]]
+    );
+}
+
+#[tokio::test]
+async fn a_view_read_locks_its_base_table() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE lock_base (a INT)").await;
+    harness
+        .exec("CREATE VIEW lock_view AS SELECT * FROM lock_base")
+        .await;
+    let base = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "lock_base");
+    let write = base.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("SELECT * FROM lock_view"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "a view read must take the base table's read lock"
+    );
+    drop(write);
+    harness.exec("SELECT * FROM lock_view").await;
+}
+
+#[tokio::test]
+async fn dropping_a_view_waits_for_its_readers() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE view_lock_base (a INT)").await;
+    harness
+        .exec("CREATE VIEW view_lock AS SELECT * FROM view_lock_base")
+        .await;
+    let view = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "view_lock");
+    let read = view.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("DROP VIEW view_lock"),
+    )
+    .await;
+    assert!(blocked.is_err(), "DROP VIEW should take the write lock");
+    drop(read);
+    harness.exec("DROP VIEW view_lock").await;
+}
+
+#[tokio::test]
+async fn dropping_a_schema_waits_for_statements_in_it() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA guarded").await;
+    harness.exec("CREATE TABLE guarded.t (a INT)").await;
+    let schema = harness
+        .catalog()
+        .named_lock("s:emulator_db.guarded".to_string());
+    let read = schema.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("DROP SCHEMA guarded"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "DROP SCHEMA should take the schema's write lock"
+    );
+    drop(read);
+    harness.exec("DROP SCHEMA guarded").await;
+}
+
+#[tokio::test]
+async fn views_resolve_unqualified_tables_in_the_view_schema() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA s2").await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+    harness.exec("CREATE TABLE s2.base (a INT)").await;
+    harness.exec("INSERT INTO s2.base VALUES (2)").await;
+    // Created from the public session, but the body belongs to s2.
+    harness.exec("CREATE VIEW s2.v AS SELECT * FROM base").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM s2.v").await), [["2"]]);
+    harness.exec("USE SCHEMA s2").await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM v").await), [["2"]]);
+}
+
+#[tokio::test]
+async fn a_cross_schema_view_locks_the_table_it_reads() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA s2").await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+    harness.exec("CREATE TABLE s2.base (a INT)").await;
+    harness.exec("INSERT INTO s2.base VALUES (2)").await;
+    harness.exec("CREATE VIEW s2.v AS SELECT * FROM base").await;
+
+    // The view reads s2.base, so a lock on public.base must not matter.
+    let public = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "base");
+    let held = public.clone().write_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("SELECT * FROM s2.v"),
+    )
+    .await;
+    assert!(
+        ran.is_ok(),
+        "the view must not be blocked by the unrelated public.base"
+    );
+    drop(held);
+
+    // The table it does read must block it.
+    let s2 = harness.catalog().table_lock("emulator_db", "s2", "base");
+    let held = s2.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("SELECT * FROM s2.v"),
+    )
+    .await;
+    assert!(blocked.is_err(), "the view reads s2.base and must lock it");
+    drop(held);
+    assert_eq!(cells(&harness.exec("SELECT * FROM s2.v").await), [["2"]]);
+}
+
+#[tokio::test]
+async fn replacing_ddl_takes_read_locks_on_sources() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base (a INT)").await;
+    harness.exec("CREATE TABLE source_t (a INT)").await;
+    harness.exec("CREATE TABLE target_t (a INT)").await;
+    let base = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "base");
+    let held = base.clone().read_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE OR REPLACE VIEW v AS SELECT * FROM base"),
+    )
+    .await;
+    assert!(
+        ran.is_ok(),
+        "a source read lock must not block a view replace"
+    );
+    drop(held);
+
+    let source = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "source_t");
+    let held = source.clone().read_owned().await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE OR REPLACE TABLE target_t CLONE source_t"),
+    )
+    .await;
+    assert!(ran.is_ok(), "a source read lock must not block a clone");
+    drop(held);
+}
+
+#[tokio::test]
+async fn create_schema_takes_the_schema_lock() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    let lock = harness
+        .catalog()
+        .named_lock("s:emulator_db.new_schema".to_string());
+    let held = lock.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(300),
+        harness.try_exec("CREATE SCHEMA new_schema"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "CREATE SCHEMA should take the schema lock"
+    );
+    drop(held);
+    harness.exec("CREATE SCHEMA new_schema").await;
+}
+
+#[tokio::test]
+async fn swap_keeps_properties_with_the_data_and_names_with_the_object() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE first (x INT) CLUSTER BY (x) COMMENT 'A' \
+             DATA_RETENTION_TIME_IN_DAYS = 3",
+        )
+        .await;
+    harness.exec("INSERT INTO first VALUES (1)").await;
+    harness
+        .exec(
+            "CREATE TABLE second (y INT) CLUSTER BY (y) COMMENT 'B' \
+             DATA_RETENTION_TIME_IN_DAYS = 5",
+        )
+        .await;
+    harness.exec("INSERT INTO second VALUES (2)").await;
+    harness.exec("ALTER TABLE first SWAP WITH second").await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT TABLE_NAME, COMMENT, CLUSTERING_KEY, RETENTION_TIME \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_NAME IN ('FIRST','SECOND') ORDER BY TABLE_NAME"
+                )
+                .await
+        ),
+        [
+            ["FIRST", "B", "LINEAR(y)", "5"],
+            ["SECOND", "A", "LINEAR(x)", "3"]
+        ]
+    );
+    assert_eq!(cells(&harness.exec("SELECT * FROM first").await), [["2"]]);
+    assert_eq!(cells(&harness.exec("SELECT * FROM second").await), [["1"]]);
+
+    harness.exec("CREATE TABLE \"Table A\" (a INT)").await;
+    harness.exec("CREATE TABLE \"Table B\" (b INT)").await;
+    harness
+        .exec("ALTER TABLE \"Table A\" SWAP WITH \"Table B\"")
+        .await;
+    let names = cells(&harness.exec("SHOW TABLES").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(names.iter().any(|name| name == "Table A"), "{names:?}");
+    assert!(names.iter().any(|name| name == "Table B"), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_table_can_replace_itself_with_a_clone() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE selfc (a INT)").await;
+    harness.exec("INSERT INTO selfc VALUES (1)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE selfc CLONE selfc")
+        .await;
+    assert_eq!(cells(&harness.exec("SELECT * FROM selfc").await), [["1"]]);
+
+    harness.exec("CREATE TABLE selfh (a INT, b INT)").await;
+    harness.exec("INSERT INTO selfh VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness.exec("ALTER TABLE selfh DROP COLUMN b").await;
+    harness
+        .exec(&format!(
+            "CREATE OR REPLACE TABLE selfh CLONE selfh AT (TIMESTAMP => '{captured}')"
+        ))
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM selfh").await),
+        [["1", "2"]]
+    );
+}

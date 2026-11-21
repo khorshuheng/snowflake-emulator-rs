@@ -15,8 +15,11 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SetExpr, Statement, TableFactor,
+    TableVersion, Value,
 };
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
 use deltalake::DeltaTableBuilder;
 use url::Url;
 
@@ -103,6 +106,35 @@ pub fn parse_clause(expr: &Expr) -> Result<Clause, EmulatorError> {
 
 fn unsupported_clause() -> EmulatorError {
     EmulatorError::Unsupported("AT/BEFORE expects TIMESTAMP, OFFSET or STATEMENT".to_string())
+}
+
+/// Parse the `AT | BEFORE (...)` text recovered from a `CREATE ... CLONE`
+/// statement.
+///
+/// The clause is read back through the same grammar as a Time Travel `FROM`
+/// clause, so both spellings share one parser.
+pub fn parse_clone_clause(text: &str) -> Result<Clause, EmulatorError> {
+    let sql = format!("SELECT * FROM __sf_clone_source {text}");
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &sql)
+        .map_err(|error| EmulatorError::Unsupported(format!("invalid CLONE clause: {error}")))?;
+    let Some(Statement::Query(query)) = statements.first() else {
+        return Err(unsupported_clause());
+    };
+    let expression = clone_version_expression(query).ok_or_else(unsupported_clause)?;
+    parse_clause(&expression)
+}
+
+fn clone_version_expression(query: &Query) -> Option<Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    match &select.from.first()?.relation {
+        TableFactor::Table {
+            version: Some(TableVersion::Function(expression)),
+            ..
+        } => Some(expression.clone()),
+        _ => None,
+    }
 }
 
 /// A string literal, however it was wrapped (`'…'`, `'…'::TIMESTAMP_NTZ`, or a
@@ -400,8 +432,95 @@ pub async fn resolve_version(
     clause: &Clause,
 ) -> Result<u64, EmulatorError> {
     let timestamp = anchor_timestamp(session, &clause.anchor)?;
-    let version = version_at(table, timestamp).await?;
+    resolve_at(table, timestamp, clause.mode).await
+}
+
+/// Resolve an `AT`/`BEFORE` clause to the table (or pre-rebuild snapshot) and
+/// version that held the data at that time.
+///
+/// A schema-changing `ALTER TABLE` archives the old table under the schema's
+/// `.sf_history` directory; a point before the current table's first commit is
+/// served from the newest snapshot that had started by then, with the schema
+/// that snapshot carried.
+pub async fn resolve_table(
+    session: &Session,
+    table: &SnowflakeTable,
+    clause: &Clause,
+) -> Result<(SnowflakeTable, u64), EmulatorError> {
+    let timestamp = anchor_timestamp(session, &clause.anchor)?;
+    let snapshots = crate::catalog::history_snapshots(table.path());
+    let active_first = table.first_version_timestamp().await?;
+
+    // Pick the segment (an archived snapshot, or the active table) that held
+    // the data at the requested time.
+    let (segment, index) = if active_first.is_some_and(|first| timestamp >= first) {
+        (table.clone(), snapshots.len())
+    } else {
+        let mut found = None;
+        for (index, (path, meta)) in snapshots.iter().enumerate().rev() {
+            if !meta.first_millis.is_some_and(|first| first <= timestamp) {
+                continue;
+            }
+            found = Some((load_history_snapshot(path).await?, index));
+            break;
+        }
+        match found {
+            Some(found) => found,
+            None => {
+                return Err(EmulatorError::Sql(
+                    "Time Travel data is not available for this table: the requested timestamp is older than the table's first version"
+                        .to_string(),
+                ));
+            }
+        }
+    };
+
+    let version = version_at(&segment, timestamp).await?;
+    // A rebuild's first two versions are its internal staging create (0) and the
+    // copy (1); the user-visible state before them is the previous snapshot.
+    // `Before` at those versions, and `At` inside the staging window, must cross
+    // the rebuild boundary instead of exposing the staging table.
+    let rebuilt = index > 0;
+    let cross_boundary =
+        rebuilt && version <= 1 && (matches!(clause.mode, Mode::Before) || version == 0);
+    if cross_boundary
+        && let Some((path, _)) = snapshots.get(index.saturating_sub(1))
+        && index > 0
+    {
+        let previous = load_history_snapshot(path).await?;
+        let last = previous.current_version().await?;
+        check_retention(&previous, last).await?;
+        return Ok((previous, last));
+    }
+
     let version = match clause.mode {
+        Mode::At => version,
+        Mode::Before => version.checked_sub(1).ok_or_else(|| {
+            EmulatorError::Sql(
+                "BEFORE(...) points before the first version of this table".to_string(),
+            )
+        })?,
+    };
+    check_retention(&segment, version).await?;
+    Ok((segment, version))
+}
+
+async fn load_history_snapshot(path: &std::path::Path) -> Result<SnowflakeTable, EmulatorError> {
+    let Some((columns, properties)) = crate::catalog::read_table_sidecar(path) else {
+        return Err(EmulatorError::Sql(
+            "a Time Travel snapshot is missing its schema".to_string(),
+        ));
+    };
+    SnowflakeTable::new(path.to_path_buf(), columns, properties).await
+}
+
+async fn resolve_at(
+    table: &SnowflakeTable,
+    timestamp: i64,
+    mode: Mode,
+) -> Result<u64, EmulatorError> {
+    let version = version_at(table, timestamp).await?;
+    let version = match mode {
         Mode::At => version,
         Mode::Before => version.checked_sub(1).ok_or_else(|| {
             EmulatorError::Sql(

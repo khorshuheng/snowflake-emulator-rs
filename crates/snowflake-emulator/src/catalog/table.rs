@@ -4,15 +4,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{RecordBatch, UInt64Array};
+use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Result as DfResult, ScalarValue};
+use datafusion::common::{DFSchema, Result as DfResult, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{BinaryExpr, Cast, Expr, Operator, TableType};
+use datafusion::logical_expr::{
+    BinaryExpr, Cast, Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableType,
+};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column as PhysicalColumn};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -21,11 +23,12 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
+use datafusion::prelude::SessionContext;
 use deltalake::{DeltaTable, DeltaTableBuilder};
 use futures::future::BoxFuture;
 use url::Url;
 
-use crate::catalog::TableProperties;
+use crate::catalog::{ConstraintKind, TableProperties};
 use crate::error::EmulatorError;
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
@@ -64,6 +67,19 @@ pub struct SnowflakeTable {
     visible_count: usize,
     /// Delta version this provider reads, or the newest one.
     version: Option<u64>,
+    /// `CHECK` constraints that have to hold on every written row.
+    checks: Vec<DeclaredCheck>,
+}
+
+/// A `CHECK` constraint kept as SQL text so the write path can plan it in a
+/// session that has the emulator's functions registered.
+#[derive(Debug, Clone)]
+struct DeclaredCheck {
+    name: String,
+    sql: String,
+    /// Columns the expression names, so an UPDATE only has to re-check the
+    /// constraints whose inputs it actually changes.
+    columns: Vec<String>,
 }
 
 impl SnowflakeTable {
@@ -99,76 +115,26 @@ impl SnowflakeTable {
         ))
     }
 
+    /// Planner schema for a table that has not been created yet, so `CHECK`
+    /// expressions can be validated before an `OR REPLACE` removes the old
+    /// table.
+    pub fn planner_schema_for_columns(
+        columns: &[DeclaredColumn],
+    ) -> Result<SchemaRef, EmulatorError> {
+        let storage_schema = Self::storage_schema_from_columns(columns);
+        compute_mappings(columns, &storage_schema).map(|(_, _, schema)| schema)
+    }
+
     fn build(
         path: PathBuf,
         columns: Vec<DeclaredColumn>,
         properties: TableProperties,
         storage_schema: SchemaRef,
     ) -> Result<Self, EmulatorError> {
-        let mut mappings = Vec::with_capacity(columns.len());
-        let mut hidden_fields = Vec::new();
-        for column in columns.iter() {
-            let storage_index = storage_schema
-                .fields()
-                .iter()
-                .position(|field| field.name() == &column.name)
-                .ok_or_else(|| {
-                    EmulatorError::Sql(format!(
-                        "column '{}' is missing from the Delta storage schema",
-                        column.name
-                    ))
-                })?;
-            let storage_field = storage_schema.field(storage_index);
-            let storage_type = storage_field.data_type().clone();
-            let declared_type = column.snowflake_type.arrow_type();
-            let (user_type, kind) = match &column.snowflake_type {
-                SnowflakeType::Time { .. } => {
-                    if storage_type == DataType::Int64 {
-                        (DataType::Time64(TimeUnit::Nanosecond), MappingKind::Time)
-                    } else {
-                        (storage_type.clone(), MappingKind::Plain)
-                    }
-                }
-                SnowflakeType::TimestampTz { .. } => {
-                    let offset_name = column.hidden_offset_name();
-                    if let Some(offset_index) = storage_schema
-                        .fields()
-                        .iter()
-                        .position(|field| field.name() == &offset_name)
-                    {
-                        let offset_field = storage_schema.field(offset_index);
-                        hidden_fields.push(HiddenField {
-                            name: offset_name,
-                            storage_name: offset_field.name().clone(),
-                            storage_index: offset_index,
-                        });
-                        (declared_type, MappingKind::TimestampTz { offset_index })
-                    } else {
-                        (declared_type, MappingKind::Plain)
-                    }
-                }
-                _ => (declared_type, MappingKind::Plain),
-            };
-            mappings.push(ColumnMapping {
-                storage_index,
-                user_name: column.name.clone(),
-                storage_name: storage_field.name().clone(),
-                user_type,
-                storage_type,
-                kind,
-            });
-        }
+        let (mappings, hidden_fields, planner_schema) =
+            compute_mappings(&columns, &storage_schema)?;
         let visible_count = mappings.len();
-        let mut planner_fields = mappings
-            .iter()
-            .map(|mapping| Field::new(&mapping.user_name, mapping.user_type.clone(), true))
-            .collect::<Vec<_>>();
-        planner_fields.extend(
-            hidden_fields
-                .iter()
-                .map(|hidden| Field::new(&hidden.name, DataType::Int32, true)),
-        );
-        let planner_schema = Arc::new(Schema::new(planner_fields));
+        let checks = declared_checks(&columns, &properties, &path);
         Ok(Self {
             path,
             columns,
@@ -177,6 +143,7 @@ impl SnowflakeTable {
             mappings,
             hidden_fields,
             visible_count,
+            checks,
             version: None,
         })
     }
@@ -191,6 +158,175 @@ impl SnowflakeTable {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Compile the declared `CHECK` constraints against the planner schema.
+    async fn compiled_checks(
+        &self,
+        state: &dyn Session,
+        only_columns: Option<&std::collections::HashSet<String>>,
+    ) -> DfResult<Vec<(String, Arc<dyn PhysicalExpr>)>> {
+        let selected = self
+            .checks
+            .iter()
+            .filter(|check| match only_columns {
+                Some(columns) => {
+                    check.columns.is_empty()
+                        || check.columns.iter().any(|column| columns.contains(column))
+                }
+                None => true,
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = DFSchema::try_from(Arc::clone(&self.planner_schema))?;
+        // A throwaway context turns each expression back into a logical `Expr`;
+        // the write session then compiles it, so no sqlparser-to-logical
+        // translation has to be duplicated here.
+        let context = check_context(state, &self.planner_schema)?;
+        let mut compiled = Vec::with_capacity(selected.len());
+        for check in selected {
+            let dataframe = context
+                .sql(&format!(
+                    "SELECT ({}) AS ok FROM __sf_check_source",
+                    check.sql
+                ))
+                .await?;
+            let LogicalPlan::Projection(projection) = dataframe.logical_plan() else {
+                return Err(DataFusionError::Internal(format!(
+                    "CHECK constraint '{}' did not plan to a projection",
+                    check.name
+                )));
+            };
+            let expression = unqualify_columns(projection.expr[0].clone())?;
+            compiled.push((
+                check.name.clone(),
+                state.create_physical_expr(expression, &schema)?,
+            ));
+        }
+        Ok(compiled)
+    }
+
+    /// Compile one `CHECK` expression against this table's schema.
+    ///
+    /// Used by DDL so a non-boolean expression, an unknown column, or a function
+    /// the engine cannot plan fails at creation instead of on every write.
+    pub async fn validate_check_sql(
+        &self,
+        state: &dyn Session,
+        name: &str,
+        sql: &str,
+    ) -> Result<(), EmulatorError> {
+        Self::validate_check_sql_on_schema(state, &self.planner_schema, name, sql).await
+    }
+
+    /// Compile a `CHECK` against a planner schema (used before a table exists).
+    pub async fn validate_check_sql_on_schema(
+        state: &dyn Session,
+        schema: &SchemaRef,
+        name: &str,
+        sql: &str,
+    ) -> Result<(), EmulatorError> {
+        let context = check_context(state, schema).map_err(EmulatorError::from)?;
+        let dataframe = context
+            .sql(&format!("SELECT ({sql}) AS ok FROM __sf_check_source"))
+            .await
+            .map_err(|error| {
+                EmulatorError::Sql(format!("CHECK constraint '{name}' is invalid: {error}"))
+            })?;
+        let LogicalPlan::Projection(projection) = dataframe.logical_plan() else {
+            return Err(EmulatorError::Sql(format!(
+                "CHECK constraint '{name}' is invalid: the expression did not plan to a projection"
+            )));
+        };
+        // A literal NULL is a boolean expression in Snowflake: the row passes.
+        if !matches!(
+            projection.schema.field(0).data_type(),
+            DataType::Boolean | DataType::Null
+        ) {
+            return Err(EmulatorError::Sql(format!(
+                "CHECK constraint '{name}' must be a boolean expression"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compile the declared `CHECK` constraints and append a validation node to
+    /// the write plan.
+    async fn check_constraints(
+        &self,
+        state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let compiled = self.compiled_checks(state, None).await?;
+        if compiled.is_empty() {
+            return Ok(input);
+        }
+        Ok(Arc::new(CheckConstraintExec::new(input, compiled)))
+    }
+
+    /// Validate the rows an `UPDATE` is about to write.
+    ///
+    /// The changed rows are planned from the pre-update scan, with the
+    /// assignments applied, and the same constraint nodes as `INSERT` run over
+    /// the result.
+    async fn validate_update(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+        assignments: &[(String, Expr)],
+    ) -> DfResult<()> {
+        // Only the columns this UPDATE writes can become NULL or violate a
+        // CHECK; validating the rest is pure extra I/O on the hot path.
+        let assigned = assignments
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let required = self
+            .columns
+            .iter()
+            .filter(|column| !column.nullable && assigned.contains(&column.name))
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let checks = self.compiled_checks(state, Some(&assigned)).await?;
+        if checks.is_empty() && required.is_empty() {
+            return Ok(());
+        }
+        let provider: Arc<dyn TableProvider> = Arc::new(self.clone());
+        let source = Arc::new(datafusion::datasource::DefaultTableSource::new(provider));
+        let mut builder = LogicalPlanBuilder::scan("__sf_update_scan", source, None)?;
+        for filter in filters {
+            builder = builder.filter(filter.clone())?;
+        }
+        let mut projection = Vec::new();
+        for column in &self.columns {
+            let expression = assignments
+                .iter()
+                .find(|(name, _)| name == &column.name)
+                .map(|(_, expression)| expression.clone())
+                .unwrap_or_else(|| {
+                    Expr::Column(datafusion::common::Column::from_name(&column.name))
+                });
+            projection.push(expression.alias(&column.name));
+        }
+        let plan = builder.project(projection)?.build()?;
+        let mut physical = state.create_physical_plan(&plan).await?;
+        if !checks.is_empty() {
+            physical = Arc::new(CheckConstraintExec::new(physical, checks));
+        }
+        if !required.is_empty() {
+            physical = Arc::new(NotNullCheckExec::new(physical, required));
+        }
+        let context = Arc::new(TaskContext::default());
+        use futures::StreamExt;
+        for partition in 0..physical.properties().partitioning.partition_count() {
+            let mut stream = physical.execute(partition, Arc::clone(&context))?;
+            while let Some(batch) = stream.next().await {
+                let _ = batch?;
+            }
+        }
+        Ok(())
     }
 
     pub fn visible_count(&self) -> usize {
@@ -434,6 +570,165 @@ async fn load_delta_schema(path: &std::path::Path) -> Option<SchemaRef> {
     Some(provider.schema())
 }
 
+/// Storage/planner mapping shared by `build` and the pre-creation `CHECK`
+/// validation path.
+fn compute_mappings(
+    columns: &[DeclaredColumn],
+    storage_schema: &SchemaRef,
+) -> Result<(Vec<ColumnMapping>, Vec<HiddenField>, SchemaRef), EmulatorError> {
+    let mut mappings = Vec::with_capacity(columns.len());
+    let mut hidden_fields = Vec::new();
+    for column in columns.iter() {
+        let storage_index = storage_schema
+            .fields()
+            .iter()
+            .position(|field| field.name() == &column.name)
+            .ok_or_else(|| {
+                EmulatorError::Sql(format!(
+                    "column '{}' is missing from the Delta storage schema",
+                    column.name
+                ))
+            })?;
+        let storage_field = storage_schema.field(storage_index);
+        let storage_type = storage_field.data_type().clone();
+        let declared_type = column.snowflake_type.arrow_type();
+        let (user_type, kind) = match &column.snowflake_type {
+            SnowflakeType::Time { .. } => {
+                if storage_type == DataType::Int64 {
+                    (DataType::Time64(TimeUnit::Nanosecond), MappingKind::Time)
+                } else {
+                    (storage_type.clone(), MappingKind::Plain)
+                }
+            }
+            SnowflakeType::TimestampTz { .. } => {
+                let offset_name = column.hidden_offset_name();
+                if let Some(offset_index) = storage_schema
+                    .fields()
+                    .iter()
+                    .position(|field| field.name() == &offset_name)
+                {
+                    let offset_field = storage_schema.field(offset_index);
+                    hidden_fields.push(HiddenField {
+                        name: offset_name,
+                        storage_name: offset_field.name().clone(),
+                        storage_index: offset_index,
+                    });
+                    (declared_type, MappingKind::TimestampTz { offset_index })
+                } else {
+                    (declared_type, MappingKind::Plain)
+                }
+            }
+            _ => (declared_type, MappingKind::Plain),
+        };
+        mappings.push(ColumnMapping {
+            storage_index,
+            user_name: column.name.clone(),
+            storage_name: storage_field.name().clone(),
+            user_type,
+            storage_type,
+            kind,
+        });
+    }
+    let mut planner_fields = mappings
+        .iter()
+        .map(|mapping| Field::new(&mapping.user_name, mapping.user_type.clone(), true))
+        .collect::<Vec<_>>();
+    planner_fields.extend(
+        hidden_fields
+            .iter()
+            .map(|hidden| Field::new(&hidden.name, DataType::Int32, true)),
+    );
+    Ok((
+        mappings,
+        hidden_fields,
+        Arc::new(Schema::new(planner_fields)),
+    ))
+}
+
+/// A throwaway planning context for `CHECK` expressions.
+///
+/// The write session's scalar functions are registered so expressions rewritten
+/// to the engine's UDFs (`sf_str_left`, `sf_str_substr`, …) resolve; without
+/// that a valid Snowflake check would fail in a fresh context.
+fn check_context(state: &dyn Session, schema: &SchemaRef) -> DfResult<SessionContext> {
+    let context = SessionContext::new();
+    for udf in state.scalar_functions().values() {
+        context.register_udf((**udf).clone());
+    }
+    context.register_batch(
+        "__sf_check_source",
+        RecordBatch::new_empty(Arc::clone(schema)),
+    )?;
+    Ok(context)
+}
+
+/// The `CHECK` constraints a table enforces, in declaration order.
+///
+/// Tables written before constraints were recorded keep them in the per-column
+/// flags only, so those are used as a fallback.
+fn declared_checks(
+    columns: &[DeclaredColumn],
+    properties: &TableProperties,
+    path: &std::path::Path,
+) -> Vec<DeclaredCheck> {
+    let table = properties
+        .display_name
+        .clone()
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+    let mut raw = Vec::new();
+    for (index, constraint) in properties.constraints.iter().enumerate() {
+        if constraint.kind != ConstraintKind::Check {
+            continue;
+        }
+        let sql = constraint
+            .enforced_sql
+            .as_ref()
+            .or(constraint.expression.as_ref());
+        if let Some(sql) = sql {
+            raw.push((
+                constraint.resolved_name(&table, index),
+                sql.clone(),
+                constraint.columns.clone(),
+            ));
+        }
+    }
+    if raw.is_empty() {
+        for column in columns {
+            if let Some(expression) = &column.check_sql {
+                raw.push((
+                    format!(
+                        "SYS_CONSTRAINT_{}_CHECK_{}",
+                        table.to_uppercase(),
+                        column.display_name()
+                    ),
+                    expression.clone(),
+                    vec![column.name.clone()],
+                ));
+            }
+        }
+    }
+    raw.into_iter()
+        .map(|(name, sql, columns)| DeclaredCheck { name, sql, columns })
+        .collect()
+}
+
+/// Drop table qualifiers from a planned expression so it binds against the
+/// table's own planner schema.
+fn unqualify_columns(expr: Expr) -> DfResult<Expr> {
+    expr.transform_up(|expr| match expr {
+        Expr::Column(mut column) => {
+            column.relation = None;
+            Ok(Transformed::yes(Expr::Column(column)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|transformed| transformed.data)
+}
+
 #[async_trait]
 impl TableProvider for SnowflakeTable {
     fn schema(&self) -> SchemaRef {
@@ -512,6 +807,9 @@ impl TableProvider for SnowflakeTable {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        // `CHECK` expressions are written against the planner's columns, so they
+        // are compiled and evaluated before the storage projection.
+        let input = self.check_constraints(state, input).await?;
         let table = self.load_delta().await?;
         table.update_datafusion_session(state)?;
         let provider = table.table_provider().build().await?;
@@ -590,6 +888,9 @@ impl TableProvider for SnowflakeTable {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        // Validate the new row values before the Delta commit, so a constraint
+        // violation leaves the table untouched.
+        self.validate_update(state, &filters, &assignments).await?;
         let table = self.load_delta().await?;
         table.update_datafusion_session(state)?;
         let time_columns = self.time_columns();
@@ -730,8 +1031,122 @@ impl ExecutionPlan for NotNullCheckExec {
                     continue;
                 };
                 if column.null_count() > 0 {
+                    return Err(DataFusionError::External(Box::new(
+                        EmulatorError::NullInNonNullableColumn,
+                    )));
+                }
+            }
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, checked)))
+    }
+}
+
+/// Rejects batches where a `CHECK` constraint evaluates to `FALSE`.
+///
+/// A `NULL` result passes, as it does in Snowflake.
+struct CheckConstraintExec {
+    input: Arc<dyn ExecutionPlan>,
+    checks: Vec<(String, Arc<dyn PhysicalExpr>)>,
+    properties: Arc<PlanProperties>,
+}
+
+impl CheckConstraintExec {
+    fn new(input: Arc<dyn ExecutionPlan>, checks: Vec<(String, Arc<dyn PhysicalExpr>)>) -> Self {
+        let schema = input.schema();
+        let properties = PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            input.properties().partitioning.clone(),
+            EmissionType::Incremental,
+            input.properties().boundedness,
+        );
+        Self {
+            input,
+            checks,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl fmt::Debug for CheckConstraintExec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CheckConstraintExec")
+    }
+}
+
+impl DisplayAs for CheckConstraintExec {
+    fn fmt_as(&self, _type: DisplayFormatType, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self
+            .checks
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        write!(formatter, "CheckConstraintExec: {names:?}")
+    }
+}
+
+impl ExecutionPlan for CheckConstraintExec {
+    fn name(&self) -> &str {
+        "CheckConstraintExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn PhysicalExpr>,
+        ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let input = children.pop().ok_or_else(|| {
+            DataFusionError::Internal("CheckConstraintExec needs one child".into())
+        })?;
+        Ok(Arc::new(CheckConstraintExec::new(
+            input,
+            self.checks.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let checks = self.checks.clone();
+        let stream = self.input.execute(partition, context)?;
+        let schema = stream.schema();
+        use futures::StreamExt;
+        let checked = stream.map(move |batch| {
+            let batch = batch?;
+            for (name, expression) in &checks {
+                let value = expression.evaluate(&batch)?;
+                let array = value.into_array(batch.num_rows())?;
+                let Some(values) = array.as_any().downcast_ref::<BooleanArray>() else {
+                    // A NULL-only expression (`CHECK (NULL)`) is a null boolean:
+                    // every row passes.
+                    if array.data_type() == &DataType::Null {
+                        continue;
+                    }
                     return Err(DataFusionError::Execution(format!(
-                        "NULL result in a non-nullable column '{name}'"
+                        "CHECK constraint '{name}' is not a boolean expression"
+                    )));
+                };
+                if (0..values.len()).any(|row| values.is_valid(row) && !values.value(row)) {
+                    return Err(DataFusionError::External(Box::new(
+                        EmulatorError::CheckViolation(name.clone()),
                     )));
                 }
             }
