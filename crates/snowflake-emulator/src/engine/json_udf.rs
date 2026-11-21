@@ -352,7 +352,7 @@ impl ScalarUDFImpl for JsonUdf {
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(
-                        json_argument(&arrays[0], index)
+                        wrap_argument(&arrays[0], index)
                             .map(|value| emit(&value))
                             .transpose()?,
                     );
@@ -866,9 +866,12 @@ fn lenient_document(array: &ArrayRef, row: usize) -> Option<Value> {
     json_argument(array, row)
 }
 
-/// Interpret one argument as a JSON value. Text is treated as a JSON string
-/// unless it is an embedded object/array document; numbers and booleans keep
-/// their native type.
+/// Interpret one argument as a JSON value, parsing text that is an embedded
+/// document. Numbers and booleans keep their native type.
+///
+/// This is the *lenient* reading used by `TO_JSON`, the object constructors and
+/// the variant comparisons; `TO_VARIANT` must not use it (see
+/// [`wrap_argument`]).
 pub(crate) fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return None;
@@ -882,6 +885,23 @@ pub(crate) fn json_argument(array: &ArrayRef, row: usize) -> Option<Value> {
             return Some(value);
         }
         return Some(Value::String(text));
+    }
+    native_value(array, row)
+}
+
+/// Interpret one argument as a JSON value *without* parsing text: a string stays
+/// a JSON string even when the text happens to be a JSON document.
+///
+/// `TO_VARIANT` and the `::VARIANT` cast both mean this, and the difference is
+/// observable: `PARSE_JSON('{"PI":3.14}')` is an OBJECT while
+/// `TO_VARIANT('{"PI":3.14}')` is the VARCHAR `{"PI":3.14}`, and the two do not
+/// compare equal. [docs: `functions/parse_json#comparing-parse_json-and-to_variant`]
+fn wrap_argument(array: &ArrayRef, row: usize) -> Option<Value> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return None;
+    }
+    if is_text(array.data_type()) {
+        return Some(Value::String(text_at(array, row).unwrap_or_default()));
     }
     native_value(array, row)
 }
@@ -1416,6 +1436,32 @@ mod tests {
                     .then(|| values.value(index).to_string())
             })
             .collect()
+    }
+
+    #[test]
+    fn to_variant_wraps_text_instead_of_parsing_it() {
+        // `PARSE_JSON('{"PI":3.14}')` is an OBJECT; `TO_VARIANT` of the same
+        // text is the VARCHAR, and a document is not reinterpreted.
+        let output = strings(invoke(
+            JsonFunction::ToVariant,
+            vec![text(vec![
+                Some("{\"PI\":3.14}"),
+                Some("[1,2]"),
+                Some("abc"),
+                None,
+            ])],
+        ));
+        assert_eq!(output[0].as_deref(), Some("\"{\\\"PI\\\":3.14}\""));
+        assert_eq!(output[1].as_deref(), Some("\"[1,2]\""));
+        assert_eq!(output[2].as_deref(), Some("\"abc\""));
+        assert_eq!(output[3], None);
+
+        // Non-text values keep their native type.
+        let output = strings(invoke(
+            JsonFunction::ToVariant,
+            vec![ColumnarValue::Array(Arc::new(Int64Array::from(vec![54])))],
+        ));
+        assert_eq!(output[0].as_deref(), Some("54"));
     }
 
     #[test]
