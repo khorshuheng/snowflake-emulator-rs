@@ -1058,7 +1058,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
      is `NUMBER(38, s+6)` and the batch is rescaled to match.
    - `MEDIAN` remains unverified: the docs example prints `MEDIAN(DECIMAL(10,2))`
      as `20.00000` (five decimals), which does not follow from either rule, so it
-     keeps the argument's own type (the values are exact).
+     keeps the argument's own type. That rounds an even-count median to the
+     input scale — `MEDIAN(1.25, 2.50)` at `NUMBER(10,2)` is `1.87`, not
+     `1.87500` — so the deviation is a value-precision one, not just metadata.
 6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
    below `-inf`, violating R5; `-0.0 = 0.0` is FALSE under `totalOrder` while
    IEEE/Snowflake treat the two as equal (the docs only show `-0.0::FLOAT` as a
@@ -1271,7 +1273,7 @@ deviation — there are no silent gaps:
 | Item | State | Why it is not done |
 |---|---|---|
 | `TO_NUMBER` format models outside the numeric subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, `TM9`, with group positions, currency position and the `0`-digit rule enforced; everything else (`X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals) rejected explicitly | the remaining elements are output-oriented or hexadecimal forms; a wrong guess would silently misparse |
-| `MEDIAN` result type | DataFusion's (the argument's own type) | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`; the values are exact, so a guessed metadata rule would be worse than the input's own type |
+| `MEDIAN` type and value precision | DataFusion's (the argument's own type), so an even-count median is rounded to the input scale | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`. The deviation is not metadata-only: `MEDIAN` over `(1.25, 2.50)` at `NUMBER(10,2)` returns `1.87`, where Snowflake keeps five decimals (`1.87500`). Fixing it means declaring `NUMBER(38,?)` *and* rescaling the batch, and the `?` needs one `SYSTEM$TYPEOF(MEDIAN(x))` probe. |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
 | `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |
 | full `DECFLOAT` | excluded (D7), one explicit message | storage/ordering/arithmetic subsystem (§9 sketches the shape) |
