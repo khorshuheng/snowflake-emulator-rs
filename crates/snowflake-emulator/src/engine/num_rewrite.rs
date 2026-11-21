@@ -158,6 +158,18 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     if name == "ROUND" || name == "TRUNC" {
         return rewrite_rounding(function, &name);
     }
+    if matches!(
+        name.as_str(),
+        "TO_NUMBER"
+            | "TO_DECIMAL"
+            | "TO_NUMERIC"
+            | "TRY_TO_NUMBER"
+            | "TRY_TO_DECIMAL"
+            | "TRY_TO_NUMERIC"
+            | "AS_NUMBER"
+    ) {
+        return rewrite_to_number(function, &name);
+    }
     if name == "CEIL" || name == "FLOOR" {
         // The parser uses a dedicated `Expr::Ceil`/`Expr::Floor` node only for
         // simple forms; a general second argument arrives as a plain call.
@@ -215,6 +227,86 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     }
     let args = args.into_iter().map(arithmetic_operand).collect();
     Ok(Some(num_udf::call_expr(scalar.udf_name(), args)))
+}
+
+/// `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC`, their `TRY_` forms and `AS_NUMBER`.
+///
+/// The signature is `TO_NUMBER(expr [, format] [, precision [, scale]])`. An
+/// empty format is dropped; a non-empty format model is rejected explicitly
+/// rather than ignored. Precision/scale must be constants, because they decide
+/// the declared result type.
+fn rewrite_to_number(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    name: &str,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(mut args) = function_arguments(function) else {
+        return Ok(None);
+    };
+    let fallible = name.starts_with("TRY_");
+    if name == "AS_NUMBER" {
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        return Ok(Some(num_udf::call_expr(
+            num_udf::NumToNumberUdf::udf_name(false),
+            vec![args.remove(0), integer_literal(38), integer_literal(0)],
+        )));
+    }
+    if let Some(Expr::Value(value)) = args.get(1)
+        && let Value::SingleQuotedString(format) = &value.value
+    {
+        if !format.is_empty() {
+            return Err(EmulatorError::Unsupported(
+                "TO_NUMBER format models are not supported yet".to_string(),
+            ));
+        }
+        args.remove(1);
+    }
+    if args.is_empty() || args.len() > 3 {
+        return Ok(None);
+    }
+    let precision = match args.get(1) {
+        Some(expr) => constant_integer(expr)?,
+        None => None,
+    };
+    let scale = match args.get(2) {
+        Some(expr) => constant_integer(expr)?,
+        None => None,
+    };
+    if (args.len() >= 2 && precision.is_none()) || (args.len() == 3 && scale.is_none()) {
+        // A non-constant precision/scale cannot decide the declared type.
+        return Ok(None);
+    }
+    let precision = precision
+        .map(|value| u64::try_from(value).unwrap_or(0))
+        .unwrap_or(u64::from(crate::model::types::MAX_PRECISION));
+    let scale = scale.unwrap_or(0);
+    // Validates the same ranges a NUMBER declaration does.
+    crate::model::types::parse_number_type(precision, scale)?;
+    Ok(Some(num_udf::call_expr(
+        num_udf::NumToNumberUdf::udf_name(fallible),
+        vec![
+            args.remove(0),
+            integer_literal(i64::try_from(precision).unwrap_or(38)),
+            integer_literal(scale),
+        ],
+    )))
+}
+
+fn constant_integer(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
+    let Expr::Value(value) = expr else {
+        return Ok(None);
+    };
+    let Value::Number(text, _) = &value.value else {
+        return Ok(None);
+    };
+    text.parse::<i64>().map(Some).map_err(|_| {
+        EmulatorError::Unsupported(format!("expected an integer, found {text}"))
+    })
+}
+
+fn integer_literal(value: i64) -> Expr {
+    Expr::Value(Value::Number(value.to_string(), false).into())
 }
 
 /// `CEIL`/`FLOOR` carry their scale argument in a dedicated AST node.
@@ -730,6 +822,39 @@ mod tests {
     fn log_requires_two_arguments() {
         let error = try_rewrite("SELECT LOG(10)").expect_err("arity");
         assert!(error.to_string().contains("requires 2 arguments"), "{error}");
+    }
+
+    #[test]
+    fn conversion_names_become_udfs() {
+        assert_eq!(
+            rewrite("SELECT TO_NUMBER('12.3456')"),
+            "SELECT sf_num_to_number('12.3456', 38, 0)"
+        );
+        assert_eq!(
+            rewrite("SELECT TO_NUMBER(expr, 10, 1) FROM t"),
+            "SELECT sf_num_to_number(expr, 10, 1) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT TRY_TO_DECIMAL('x', 9, 5)"),
+            "SELECT sf_num_try_to_number('x', 9, 5)"
+        );
+        assert_eq!(
+            rewrite("SELECT TO_NUMERIC('1', '')"),
+            "SELECT sf_num_to_number('1', 38, 0)"
+        );
+        assert_eq!(
+            rewrite("SELECT AS_NUMBER(1.5)"),
+            "SELECT sf_num_to_number(1.5, 38, 0)"
+        );
+        // A format model is rejected explicitly rather than ignored.
+        assert!(try_rewrite("SELECT TO_NUMBER('1', '99.9')").is_err());
+        // Out-of-range precision is the same error as a NUMBER declaration.
+        assert!(try_rewrite("SELECT TO_NUMBER('1', 39, 0)").is_err());
+        // A non-constant precision cannot decide the result type.
+        assert_eq!(
+            rewrite("SELECT TO_NUMBER(s, p) FROM t"),
+            "SELECT TO_NUMBER(s, p) FROM t"
+        );
     }
 
     #[test]

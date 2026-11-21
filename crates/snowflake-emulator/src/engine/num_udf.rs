@@ -1224,3 +1224,237 @@ mod rounding_tests {
         assert_eq!(round(NumRounding::Trunc, 135135, 3, -2, false), 100);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Conversion functions (phase 6)
+// ---------------------------------------------------------------------------
+
+/// `TO_NUMBER` / `TO_DECIMAL` / `TO_NUMERIC` and their `TRY_` forms.
+///
+/// Snowflake's signature is `TO_NUMBER(expr [, format] [, precision [, scale]])`
+/// with precision defaulting to 38 and scale to 0. The rewrite strips an empty
+/// format and passes precision/scale positionally, so this UDF always takes
+/// `(expr, precision, scale)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumToNumberUdf {
+    pub fallible: bool,
+}
+
+impl NumToNumberUdf {
+    fn name(&self) -> &'static str {
+        if self.fallible {
+            "sf_num_try_to_number"
+        } else {
+            "sf_num_to_number"
+        }
+    }
+
+    /// Precision and scale from the constant arguments, defaulting to 38/0.
+    fn precision_scale(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> (u8, u8) {
+        let precision = args
+            .scalar_arguments
+            .get(1)
+            .and_then(|value| value.and_then(scalar_as_i64))
+            .unwrap_or(i64::from(crate::model::types::MAX_PRECISION));
+        let scale = args
+            .scalar_arguments
+            .get(2)
+            .and_then(|value| value.and_then(scalar_as_i64))
+            .unwrap_or(0);
+        let precision = u8::try_from(precision).unwrap_or(crate::model::types::MAX_PRECISION);
+        let precision = precision.clamp(1, crate::model::types::MAX_PRECISION);
+        let scale = u8::try_from(scale).unwrap_or(0);
+        (precision, scale.min(precision))
+    }
+}
+
+impl ScalarUDFImpl for NumToNumberUdf {
+    fn name(&self) -> &str {
+        self.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Decimal128(crate::model::types::MAX_PRECISION, 0))
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let (precision, scale) = self.precision_scale(args);
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            "ignored_name",
+            DataType::Decimal128(precision, scale as i8),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (precision, scale) = match args.return_field.data_type() {
+            DataType::Decimal128(precision, scale) => (*precision, (*scale).max(0) as u8),
+            _ => (crate::model::types::MAX_PRECISION, 0),
+        };
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        let texts = text_values(&arrays[0])?;
+        let mut output = Vec::with_capacity(length);
+        for text in texts.iter() {
+            let Some(text) = text else {
+                output.push(None);
+                continue;
+            };
+            match crate::engine::json_udf::parse_decimal(text, scale, precision) {
+                Some(value) => output.push(Some(value)),
+                None if self.fallible => output.push(None),
+                None => {
+                    return Err(if looks_numeric(text) {
+                        EmulatorError::NumericValueOutOfRange(format!("'{text}'"))
+                    } else {
+                        EmulatorError::InvalidNumber(text.clone())
+                    }
+                    .into());
+                }
+            }
+        }
+        let array = Decimal128Array::from(output)
+            .with_precision_and_scale(precision, scale as i8)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+        Ok(ColumnarValue::Array(Arc::new(array)))
+    }
+}
+
+/// A value's textual form, which is what every conversion path parses. VARIANT
+/// is stored as JSON text here, so quoted strings are unwrapped and JSON
+/// booleans/`null` map to 1/0/NULL.
+fn text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+    use datafusion::arrow::array::{BooleanArray, Float32Array, Float64Array, StringArray};
+    if matches!(array.data_type(), DataType::Null) {
+        return Ok(vec![None; array.len()]);
+    }
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        return Ok((0..values.len())
+            .map(|index| {
+                if values.is_valid(index) {
+                    normalise_variant_text(values.value(index))
+                } else {
+                    None
+                }
+            })
+            .collect());
+    }
+    if let Some(values) = array.as_any().downcast_ref::<BooleanArray>() {
+        return Ok((0..values.len())
+            .map(|index| {
+                values
+                    .is_valid(index)
+                    .then(|| if values.value(index) { "1" } else { "0" }.to_string())
+            })
+            .collect());
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
+        return Ok((0..values.len())
+            .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+            .collect());
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
+        return Ok((0..values.len())
+            .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+            .collect());
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>() {
+        let scale = match array.data_type() {
+            DataType::Decimal128(_, scale) => (*scale).max(0) as u32,
+            _ => 0,
+        };
+        return Ok((0..values.len())
+            .map(|index| {
+                values
+                    .is_valid(index)
+                    .then(|| format_decimal(values.value(index), scale))
+            })
+            .collect());
+    }
+    // Integers: cast to a string via Arrow.
+    let cast = cast(array, &DataType::Utf8)?;
+    let values = cast.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+        DataFusionError::Plan(format!("cannot convert {} to text", array.data_type()))
+    })?;
+    Ok((0..values.len())
+        .map(|index| values.is_valid(index).then(|| values.value(index).to_string()))
+        .collect())
+}
+
+fn format_decimal(value: i128, scale: u32) -> String {
+    if scale == 0 {
+        return value.to_string();
+    }
+    let divisor = 10i128.pow(scale);
+    let sign = if value < 0 { "-" } else { "" };
+    let magnitude = value.unsigned_abs();
+    format!(
+        "{sign}{}.{:0width$}",
+        magnitude / divisor.unsigned_abs(),
+        magnitude % divisor.unsigned_abs(),
+        width = scale as usize
+    )
+}
+
+/// VARIANT is JSON text: unwrap a quoted string, map `true`/`false`, and JSON
+/// `null` to SQL NULL. Surrounding whitespace and a space after the sign are
+/// tolerated, as in Snowflake (`TO_NUMBER('- 0.1')`).
+fn normalise_variant_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return Some(normalise_numeric_text(inner));
+    }
+    match trimmed {
+        "true" => Some("1".to_string()),
+        "false" => Some("0".to_string()),
+        "null" => None,
+        _ => Some(normalise_numeric_text(trimmed)),
+    }
+}
+
+fn normalise_numeric_text(text: &str) -> String {
+    let trimmed = text.trim();
+    let (sign, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => match trimmed.strip_prefix('+') {
+            Some(rest) => ("+", rest),
+            None => ("", trimmed),
+        },
+    };
+    format!("{sign}{}", rest.trim_start())
+}
+
+fn looks_numeric(text: &str) -> bool {
+    let body = text.trim().trim_start_matches(['+', '-']).trim_start();
+    !body.is_empty()
+        && body
+            .chars()
+            .all(|character| character.is_ascii_digit() || matches!(character, '.' | 'e' | 'E' | '+' | '-'))
+}
+
+pub(crate) fn conversion_udfs() -> Vec<ScalarUDF> {
+    [false, true]
+        .into_iter()
+        .map(|fallible| ScalarUDF::new_from_impl(NumToNumberUdf { fallible }))
+        .collect()
+}
+
+impl NumToNumberUdf {
+    pub(crate) fn udf_name(fallible: bool) -> &'static str {
+        if fallible {
+            "sf_num_try_to_number"
+        } else {
+            "sf_num_to_number"
+        }
+    }
+}

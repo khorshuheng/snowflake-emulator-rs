@@ -1018,7 +1018,7 @@ fn int_value(value: &datafusion::common::ScalarValue) -> Option<i64> {
 ///
 /// The exponent is bounded by the target precision before any padding happens,
 /// so a value such as `1e999999999` cannot allocate gigabytes.
-fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128> {
+pub(crate) fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128> {
     let text = text.trim();
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(index) => (&text[..index], text[index + 1..].parse::<i32>().ok()?),

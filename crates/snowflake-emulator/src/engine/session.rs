@@ -187,6 +187,9 @@ fn build_context(
     for udf in crate::engine::num_udf::rounding_udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::num_udf::conversion_udfs() {
+        context.register_udf(udf);
+    }
     Ok(context)
 }
 

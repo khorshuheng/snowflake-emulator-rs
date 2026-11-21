@@ -17,6 +17,10 @@ pub enum EmulatorError {
     NumberOutOfRange(String),
     #[error("Division by zero")]
     DivisionByZero,
+    #[error("Numeric value {0} is out of range")]
+    NumericValueOutOfRange(String),
+    #[error("Numeric value '{0}' is not recognized")]
+    InvalidNumber(String),
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
@@ -45,6 +49,8 @@ impl EmulatorError {
             Self::Unsupported(_) => "0A000",
             Self::NumberOutOfRange(_) => "22003",
             Self::DivisionByZero => "22012",
+            Self::NumericValueOutOfRange(_) => "22003",
+            Self::InvalidNumber(_) => "22018",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
@@ -59,6 +65,8 @@ impl EmulatorError {
             Self::Unsupported(_) => "001001",
             Self::NumberOutOfRange(_) => "100046",
             Self::DivisionByZero => "100051",
+            Self::NumericValueOutOfRange(_) => "100039",
+            Self::InvalidNumber(_) => "100038",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             _ => "100132",

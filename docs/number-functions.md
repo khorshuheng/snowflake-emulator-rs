@@ -1058,7 +1058,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phases 0–4
+### What landed: phases 0–4 and 6a
 
 | File | Change |
 |---|---|
@@ -1072,7 +1072,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_rewrite.rs` | name dispatch for those functions (with literal wrapping and `MOD` → `sf_num_mod`), `LOG` arity enforcement, and `TRUNCATE` → `TRUNC`.
 | `engine/num_udf.rs` | `sf_num_round`, `sf_num_ceil`, `sf_num_floor`, `sf_num_trunc`: output `(precision, scale)` from the input type and the *constant* scale argument (`return_field_from_args`), with `ROUND` keeping the input precision and the other three adding one carry digit. Values are rounded at the requested position (negative scales included) with half-away-from-zero, half-to-even, ceil, floor and truncation modes; `FLOAT` in ⇒ `FLOAT` out.
 | `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), and numeric `TRUNC`/`TRUNCATE`; `TRUNC(date, 'MONTH')` is left to the temporal path.
-| `engine/session.rs` | registers the three `sf_num_*` UDF sets.
+| `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable, NULL for the `TRY_` forms.
+| `engine/num_rewrite.rs` | name dispatch for that family; an empty format string is dropped, a non-empty format model is rejected explicitly, and non-constant precision/scale is left unrewritten.
+| `engine/session.rs` | registers the four `sf_num_*` UDF sets.
 | `error.rs` | `NumberOutOfRange` → `100046 (22003)`, `DivisionByZero` → `100051 (22012)`; `From<DataFusionError>` now unwraps emulator errors carried out of a UDF via `DataFusionError::External`, and `From<EmulatorError> for DataFusionError` wraps them. |
 
 Verified behaviour [probe, `target/debug/snowflake-emulator`]:
@@ -1181,6 +1183,21 @@ Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
   rather than with a conversion error. Snowflake errors too, so the behaviour
   matches; the message is the remaining gap.
 
+Phase 6a conversions [probe] — matches the docs' own example table:
+
+| expression | result |
+|---|---|
+| `TO_NUMBER('12.3456')` / `TO_NUMBER('98.76546')` | `12` / `99` |
+| `TO_NUMBER('12.3456',10,1)` / `('98.76546',10,1)` | `12.3` / `98.8` |
+| `TO_NUMBER('12.3456',10,8)` | `12.34560000` `NUMBER(10,8)` |
+| `TO_NUMBER('12.3456',10,9)` | error `100039 (22003)` |
+| `TO_NUMBER('- 0.1',9,5)` | `-0.10000` |
+| `TO_NUMBER('1e3')` / `('1', '')` | `1000` / `1` |
+| `TO_NUMBER('abc')` / `TRY_TO_NUMBER('abc')` | error `100038 (22018)` / NULL |
+| `AS_NUMBER(1.5)`, `TO_NUMBER(TRUE)`, `TO_NUMBER(1.5::FLOAT)` | `2`, `1`, `2` |
+| `TO_NUMBER(varchar_col, 10, 2)` on `'12.3456'` | `12.35` — closes the string-column case F2 left open |
+| `TO_NUMBER(PARSE_JSON('123.45'),10,2)`, `TO_NUMBER(PARSE_JSON('"1e3"'))` | `123.45`, `1000` |
+
 ### Phase 8 status: closed by construction
 
 - `LN(-1)` now raises `001003 Invalid argument to LN: -1`, so the negative-NaN
@@ -1197,10 +1214,14 @@ Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
   are not documented in any snapshot (§12 Q5), and the values are already
   exact, so implementing a guessed metadata rule would be worse than leaving
   DataFusion's. One `SYSTEM$TYPEOF(SUM(x))` / `(AVG(x))` probe unblocks it.
-- **Phase 6 (conversions, predicates, data generation, bitwise)** and **phase 7
-  (DECFLOAT)** are untouched: both are subsystems rather than rewrites.
-  `TO_NUMBER`/`TRY_TO_*` would also fix the string→`NUMBER` column case left in
-  §13's remaining deviations.
+- **Phase 6 remains partly open:** format models (`TO_NUMBER(x, '99.9')`) are
+  rejected rather than implemented; bitwise functions (`BITAND`/`BITOR`/
+  `BITXOR`/`BITNOT`/`BITSHIFTLEFT`/`BITSHIFTRIGHT`/`BIN`), `NORMAL`/`UNIFORM`,
+  and the VARIANT type predicates (`IS_INTEGER`/`IS_DECIMAL`/`IS_DOUBLE`) are
+  still to do. `IS_NUMERIC` does not exist in Snowflake's reference — the plan
+  listed it speculatively; the real predicates are `IS_INTEGER`, `IS_DECIMAL`
+  and `IS_DOUBLE`/`IS_REAL`.
+- **Phase 7 (DECFLOAT)** is untouched: it is a new type, not a rewrite.
 
 ---
 
