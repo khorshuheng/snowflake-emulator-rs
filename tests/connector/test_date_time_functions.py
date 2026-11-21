@@ -824,3 +824,159 @@ def test_numeric_arguments_work_when_they_come_from_a_column(session):
                     "FROM dt_rows")
     count, total = session.fetchone()
     assert count == total  # every row moved exactly one day
+
+
+# --- formats: DATE_PART FROM, DATETIME, input and output formats -------------
+
+
+def _session_api(port, sql):
+    """Run SQL against the JSON API and return the rows it rendered.
+
+    Output formats are only visible in the rendered strings, and a raw request
+    starts a fresh session, so the statement carries its own `ALTER SESSION`.
+    """
+    import json
+    import urllib.request
+
+    from conftest import _wait_for_health
+
+    _wait_for_health(port)
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/v2/statements",
+        data=json.dumps({"statement": sql}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request) as response:
+        payload = json.load(response)
+    return payload["data"]
+
+
+def test_date_part_from_form_is_accepted(session):
+    # Documented as equivalent to `DATE_PART(part, x)`, but `sqlparser` has no
+    # such form; the SQL-text normaliser rewrites it before parsing.
+    assert one(session, "SELECT DATE_PART(year FROM '2024-02-15'::DATE)") == 2024
+    assert one(session, "SELECT DATE_PART(month FROM '2024-02-15'::DATE)") == 2
+    assert one(session, "SELECT DATE_PART('week_iso' FROM '2024-02-15'::DATE)") == 7
+
+
+def test_datetime_cast_is_timestamp_ntz(session):
+    # `DATETIME` is documented as a synonym of TIMESTAMP_NTZ.
+    assert type_code(session, "SELECT CAST('2024-02-15 11:22:33' AS DATETIME)") == TIMESTAMP_NTZ
+    assert one(session, "SELECT '2024-02-15 11:22:33'::DATETIME") == datetime.datetime(
+        2024, 2, 15, 11, 22, 33
+    )
+
+
+def test_conversion_format_arguments(session):
+    assert one(session, "SELECT TO_DATE('15/02/2024', 'DD/MM/YYYY')") == datetime.date(
+        2024, 2, 15
+    )
+    assert one(session, "SELECT TO_DATE('20240215', 'YYYYMMDD')") == datetime.date(2024, 2, 15)
+    assert one(session, "SELECT TO_DATE('15-FEB-2024', 'DD-MON-YYYY')") == datetime.date(
+        2024, 2, 15
+    )
+    assert one(session, "SELECT TO_TIME('11:22:33 PM', 'HH12:MI:SS AM')") == datetime.time(
+        23, 22, 33
+    )
+    assert one(
+        session,
+        "SELECT TO_TIMESTAMP('15-FEB-2024 11:22:33', 'DD-MON-YYYY HH24:MI:SS')",
+    ) == datetime.datetime(2024, 2, 15, 11, 22, 33)
+    # A format argument wins over the epoch-integer reading of a digit string.
+    assert one(session, "SELECT TO_DATE('20240215', 'YYYYMMDD')") == datetime.date(2024, 2, 15)
+    # An offset written next to the format is still honoured.
+    session.execute(
+        "SELECT TO_TIMESTAMP_TZ('15/02/2024 11:22:33 +0200', 'DD/MM/YYYY HH24:MI:SS TZHTZM')"
+    )
+    assert session.fetchone()[0].utcoffset() == datetime.timedelta(hours=2)
+
+
+def test_a_bad_format_is_reported_with_the_format(session):
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT TO_DATE('nope', 'YYYY/MM/DD')")
+    assert "YYYY/MM/DD" in str(error.value)
+    with pytest.raises(Exception) as error:
+        one(session, "SELECT TO_DATE('2024-02-15', 'NOT-A-FORMAT')")
+    assert "invalid" in str(error.value).lower()
+
+
+def test_input_format_session_parameters(session):
+    assert one(session, "SELECT TO_DATE('15/02/2024', 'DD/MM/YYYY')") == datetime.date(
+        2024, 2, 15
+    )
+    session.execute("ALTER SESSION SET DATE_INPUT_FORMAT = 'DD/MM/YYYY'")
+    assert one(session, "SELECT TO_DATE('15/02/2024')") == datetime.date(2024, 2, 15)
+    session.execute("ALTER SESSION SET DATE_INPUT_FORMAT = 'AUTO'")
+    with pytest.raises(Exception):
+        one(session, "SELECT TO_DATE('15/02/2024')")
+    session.execute("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'YYYYMMDD HH24MISS'")
+    assert one(session, "SELECT TO_TIMESTAMP_NTZ('20240215 112233')") == datetime.datetime(
+        2024, 2, 15, 11, 22, 33
+    )
+    session.execute("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'AUTO'")
+    with pytest.raises(Exception) as error:
+        session.execute("ALTER SESSION SET DATE_OUTPUT_FORMAT = 'NOPE'")
+    assert "no date/time format elements" in str(error.value)
+
+
+def test_output_format_parameters(emulator_port):
+    # Output formats only affect the strings the JSON API renders; a driver like
+    # snowflake-connector-python fetches typed values (see the Arrow note in the
+    # docs). Every request states the format it asserts, because token-less API
+    # calls share the server's anonymous session.
+    default_time = _session_api(
+        emulator_port,
+        "ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH24:MI:SS'; "
+        "SELECT TO_TIME('08:50:48.123456') AS t",
+    )
+    assert default_time[0][0] == "08:50:48"
+
+    fractional = _session_api(
+        emulator_port,
+        "ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF6'; "
+        "SELECT TO_TIME('08:50:48.123456') AS t",
+    )
+    assert fractional[0][0] == "08:50:48.123456"
+
+    date = _session_api(
+        emulator_port,
+        "ALTER SESSION SET DATE_OUTPUT_FORMAT = 'DD-MON-YYYY'; SELECT CURRENT_DATE AS d",
+    )
+    assert "-Nov-" in date[0][0] and date[0][0].endswith("2026")
+
+    timestamp = _session_api(
+        emulator_port,
+        "ALTER SESSION SET TIMESTAMP_NTZ_OUTPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS.FF9'; "
+        "SELECT TO_TIMESTAMP_NTZ('2024-02-15 11:22:33.123456789') AS v",
+    )
+    assert timestamp[0][0] == "2024/02/15 11:22:33.123456000"
+
+    # A `TZ` format renders the offset; quoted text is punctuation.
+    zoned = _session_api(
+        emulator_port,
+        'ALTER SESSION SET TIMESTAMP_TZ_OUTPUT_FORMAT = '
+        "'YYYY-MM-DD\"T\"HH24:MI:SS.FF3TZH:TZM'; "
+        "SELECT TO_TIMESTAMP_TZ('2024-02-15 11:22:33.123456 +0200') AS v",
+    )
+    assert zoned[0][0] == "2024-02-15T11:22:33.123+02:00"
+
+    # LTZ falls back to TIMESTAMP_OUTPUT_FORMAT, whose default ends in TZHTZM.
+    ltz = _session_api(emulator_port, "SELECT TO_TIMESTAMP_LTZ('2024-02-15 11:22:33') AS v")
+    assert ltz[0][0].endswith("-0800")
+
+
+def test_time_value_keeps_full_precision_for_drivers(session):
+    # The connector fetches typed values, so the fractional part survives even
+    # with the default display format (which has no FF element).
+    session.execute("SELECT TO_TIME('11:22:33.123456')")
+    assert session.fetchone()[0] == datetime.time(11, 22, 33, 123456)
+
+
+def test_two_digit_century_start(session):
+    # TWO_DIGIT_CENTURY_START = 1970 (default): 99 is 1999, 24 is 2024.
+    assert one(session, "SELECT TO_DATE('99-02-15', 'YY-MM-DD')").year == 1999
+    assert one(session, "SELECT TO_DATE('24-02-15', 'YY-MM-DD')").year == 2024
+    session.execute("ALTER SESSION SET TWO_DIGIT_CENTURY_START = 1900")
+    assert one(session, "SELECT TO_DATE('99-02-15', 'YY-MM-DD')").year == 1999
+    assert one(session, "SELECT TO_DATE('24-02-15', 'YY-MM-DD')").year == 1924
+    session.execute("ALTER SESSION SET TWO_DIGIT_CENTURY_START = 1970")

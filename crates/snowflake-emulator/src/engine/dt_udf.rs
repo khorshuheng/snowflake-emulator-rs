@@ -37,6 +37,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
+use super::dt_format::{self, Century, DateTimeSettings, Format, InputFamily};
 use super::dt_semantics::{
     self, EpochUnit, Part, WeekPolicy, day_of_year, last_day_of_month, months_between, quarter,
 };
@@ -358,17 +359,18 @@ impl ScalarUDFImpl for DtUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // The rewriter appends three session arguments: the session time zone,
-        // `WEEK_START`, and `WEEK_OF_YEAR_POLICY`. They stay out of the payload
-        // so each function's own argument positions are stable.
+        // The rewriter appends the session arguments last (zone, the two week
+        // parameters, the three input formats, the century start). They stay out
+        // of the payload so each function's own argument positions are stable.
+        const SESSION_ARGS: usize = 7;
         let mut all = args.args;
-        if all.len() < 3 {
+        if all.len() < SESSION_ARGS {
             return Err(DataFusionError::Execution(format!(
                 "{} is missing its session arguments",
                 self.function.name()
             )));
         }
-        let session = all.split_off(all.len() - 3);
+        let session = all.split_off(all.len() - SESSION_ARGS);
         let session_tz = session_value(&session[0])
             .and_then(|name| name.parse::<Tz>().ok())
             .unwrap_or(Tz::UTC);
@@ -380,6 +382,15 @@ impl ScalarUDFImpl for DtUdf {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0),
         );
+        let settings = DateTimeSettings {
+            date_input: session_value(&session[3]).unwrap_or_else(|| "AUTO".to_string()),
+            time_input: session_value(&session[4]).unwrap_or_else(|| "AUTO".to_string()),
+            timestamp_input: session_value(&session[5]).unwrap_or_else(|| "AUTO".to_string()),
+            two_digit_century_start: session_value(&session[6])
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1970),
+            ..DateTimeSettings::default()
+        };
         let rows = all
             .iter()
             .map(|value| match value {
@@ -416,10 +427,10 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::MonthName => month_name(&arrays, rows, session_tz)?,
             DtFunction::TimeSlice => time_slice(&arrays, rows, session_tz, policy)?,
             DtFunction::ToDate | DtFunction::TryToDate => {
-                to_date(self.function, &arrays, rows, session_tz)?
+                to_date(self.function, &arrays, rows, session_tz, &settings)?
             }
             DtFunction::ToTime | DtFunction::TryToTime => {
-                to_time(self.function, &arrays, rows, session_tz)?
+                to_time(self.function, &arrays, rows, session_tz, &settings)?
             }
             DtFunction::ToTimestampNtz
             | DtFunction::TryToTimestampNtz
@@ -427,7 +438,7 @@ impl ScalarUDFImpl for DtUdf {
             | DtFunction::TryToTimestampLtz
             | DtFunction::ToTimestampTz
             | DtFunction::TryToTimestampTz => {
-                to_timestamp(self.function, &arrays, rows, session_tz)?
+                to_timestamp(self.function, &arrays, rows, session_tz, &settings)?
             }
             DtFunction::ConvertTimezoneNtz => convert_timezone_ntz(&arrays, rows, session_tz)?,
             DtFunction::TzConvertInstant => tz_convert_instant(&arrays, rows, session_tz)?,
@@ -473,6 +484,19 @@ fn session_value(value: &ColumnarValue) -> Option<String> {
         },
         ColumnarValue::Array(_) => None,
     }
+}
+
+/// Read an optional format argument, when it applies to this row.
+fn format_at(array: Option<&ArrayRef>, row: usize) -> Result<Option<Format>> {
+    let Some(text) = array.and_then(|array| text_at(array, row)) else {
+        return Ok(None);
+    };
+    if text.trim().eq_ignore_ascii_case("auto") || text.trim().is_empty() {
+        return Ok(None);
+    }
+    Format::parse(&text)
+        .map(Some)
+        .map_err(|error| DataFusionError::Execution(format!("invalid format '{text}': {error}")))
 }
 
 /// Read an optional time-zone argument.
@@ -1603,11 +1627,19 @@ fn to_date(
     args: &[ArrayRef],
     rows: usize,
     session_tz: Tz,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let strict = function == DtFunction::ToDate;
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let converted = convert_to_date(&args[0], row, session_tz);
+        let converted = convert_to_date(
+            &args[0],
+            row,
+            session_tz,
+            settings,
+            InputFamily::Date,
+            args.get(1),
+        );
         match converted {
             Ok(value) => out.push(value),
             Err(error) if strict => return Err(error),
@@ -1617,7 +1649,14 @@ fn to_date(
     Ok(date_array(out))
 }
 
-fn convert_to_date(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveDate>> {
+fn convert_to_date(
+    array: &ArrayRef,
+    row: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+    family: InputFamily,
+    format_argument: Option<&ArrayRef>,
+) -> Result<Option<NaiveDate>> {
     if is_null_value(array, row) {
         return Ok(None);
     }
@@ -1626,6 +1665,17 @@ fn convert_to_date(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Optio
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
+            if let Some(format) = input_format(format_argument, row, settings, family)? {
+                let parsed = format
+                    .parse_text(&text, settings.century())
+                    .map_err(|error| {
+                        DataFusionError::Execution(format!(
+                            "cannot parse '{text}' as DATE with format '{}': {error}",
+                            format_source(format_argument, settings, family)
+                        ))
+                    })?;
+                return Ok(Some(parsed.wallclock.date()));
+            }
             if let Ok(integer) = text.trim().parse::<i64>() {
                 let unit = EpochUnit::from_magnitude(integer);
                 let (seconds, _) = unit.split(integer);
@@ -1673,11 +1723,12 @@ fn to_time(
     args: &[ArrayRef],
     rows: usize,
     session_tz: Tz,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let strict = function == DtFunction::ToTime;
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        match convert_to_time(&args[0], row, session_tz) {
+        match convert_to_time(&args[0], row, session_tz, settings, args.get(1)) {
             Ok(value) => out.push(value),
             Err(error) if strict => return Err(error),
             Err(_) => out.push(None),
@@ -1686,7 +1737,13 @@ fn to_time(
     Ok(time_array(out))
 }
 
-fn convert_to_time(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Option<NaiveTime>> {
+fn convert_to_time(
+    array: &ArrayRef,
+    row: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+    format_argument: Option<&ArrayRef>,
+) -> Result<Option<NaiveTime>> {
     if is_null_value(array, row) {
         return Ok(None);
     }
@@ -1695,6 +1752,17 @@ fn convert_to_time(array: &ArrayRef, row: usize, session_tz: Tz) -> Result<Optio
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
+            if let Some(format) = input_format(format_argument, row, settings, InputFamily::Time)? {
+                let parsed = format
+                    .parse_text(&text, settings.century())
+                    .map_err(|error| {
+                        DataFusionError::Execution(format!(
+                            "cannot parse '{text}' as TIME with format '{}': {error}",
+                            format_source(format_argument, settings, InputFamily::Time)
+                        ))
+                    })?;
+                return Ok(Some(parsed.wallclock.time()));
+            }
             if let Ok(integer) = text.trim().parse::<i64>() {
                 let unit = EpochUnit::from_magnitude(integer);
                 let (seconds, nanos) = unit.split(integer);
@@ -1737,6 +1805,7 @@ fn to_timestamp(
     args: &[ArrayRef],
     rows: usize,
     session_tz: Tz,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let strict = !matches!(
         function,
@@ -1749,20 +1818,46 @@ fn to_timestamp(
         DtFunction::ToTimestampLtz | DtFunction::TryToTimestampLtz => Kind::Ltz,
         _ => Kind::Tz,
     };
-    // `_TZ` accepts an explicit time zone as the second argument.
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let zone = args
-            .get(1)
-            .and_then(|array| {
-                if kind_of(array.data_type()).is_some() {
-                    None
-                } else {
-                    text_at(array, row)
-                }
-            })
-            .and_then(|name| name.parse::<Tz>().ok());
-        let converted = match convert_to_timestamp(&args[0], row, session_tz, zone) {
+        // The second argument of a `TIMESTAMP_TZ` conversion is a time zone or a
+        // format: an IANA name is a zone, anything else is a format.
+        let second = args.get(1).and_then(|array| text_at(array, row));
+        let second_is_zone = second
+            .as_deref()
+            .is_some_and(|text| text.trim().parse::<Tz>().is_ok());
+        let zone = if second_is_zone {
+            second
+                .as_deref()
+                .and_then(|text| text.trim().parse::<Tz>().ok())
+        } else {
+            None
+        };
+        let format_argument = if second_is_zone { None } else { args.get(1) };
+        // The second argument is documented as a time zone for the `_TZ`
+        // variants and as a format for the `timestampFunction(<string>, <format>)`
+        // shape; when it is neither, say so instead of reporting a parse miss
+        // against a format that was meant to be a zone (or vice versa).
+        if let Some(text) = second
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            && !second_is_zone
+            && !Format::parse(text).is_ok_and(|format| format.has_tokens())
+        {
+            return Err(DataFusionError::Execution(format!(
+                "invalid time zone or format '{text}'; use an IANA name such as \
+                 'America/Los_Angeles' or a format such as 'YYYY-MM-DD'"
+            )));
+        }
+        let converted = match convert_to_timestamp(
+            &args[0],
+            row,
+            session_tz,
+            zone,
+            settings,
+            format_argument,
+        ) {
             Ok(value) => value,
             Err(error) if strict => return Err(error),
             Err(_) => {
@@ -1815,6 +1910,8 @@ fn convert_to_timestamp(
     row: usize,
     session_tz: Tz,
     _zone: Option<Tz>,
+    settings: &DateTimeSettings,
+    format_argument: Option<&ArrayRef>,
 ) -> Result<Option<Converted>> {
     if is_null_value(array, row) {
         return Ok(None);
@@ -1824,6 +1921,22 @@ fn convert_to_timestamp(
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
+            if let Some(format) =
+                input_format(format_argument, row, settings, InputFamily::Timestamp)?
+            {
+                let parsed = format
+                    .parse_text(&text, settings.century())
+                    .map_err(|error| {
+                        DataFusionError::Execution(format!(
+                            "cannot parse '{text}' as TIMESTAMP with format '{}': {error}",
+                            format_source(format_argument, settings, InputFamily::Timestamp)
+                        ))
+                    })?;
+                return Ok(Some(Converted::Wall {
+                    wallclock: parsed.wallclock,
+                    offset: parsed.offset_minutes,
+                }));
+            }
             if let Ok(integer) = text.trim().parse::<i64>() {
                 let unit = EpochUnit::from_magnitude(integer);
                 let (seconds, nanos) = unit.split(integer);
@@ -1863,6 +1976,43 @@ fn convert_to_timestamp(
             ))),
         },
     }
+}
+
+/// The input format for this row: the explicit argument, else the session
+/// parameter, else `None` (AUTO).
+fn input_format(
+    format_argument: Option<&ArrayRef>,
+    row: usize,
+    settings: &DateTimeSettings,
+    family: InputFamily,
+) -> Result<Option<Format>> {
+    let explicit = format_argument.and_then(|array| text_at(array, row));
+    let Some(text) =
+        dt_format::resolve_input_format(explicit.as_deref(), settings.input_format(family))
+    else {
+        return Ok(None);
+    };
+    let format = Format::parse(text).map_err(|error| {
+        DataFusionError::Execution(format!("invalid {family:?} format '{text}': {error}"))
+    })?;
+    if !format.has_tokens() {
+        return Err(DataFusionError::Execution(format!(
+            "invalid {family:?} input format '{text}': no date/time format elements"
+        )));
+    }
+    Ok(Some(format))
+}
+
+/// The format string an error message should quote.
+fn format_source(
+    format_argument: Option<&ArrayRef>,
+    settings: &DateTimeSettings,
+    family: InputFamily,
+) -> String {
+    format_argument
+        .and_then(|array| text_at(array, 0))
+        .filter(|text| !text.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or_else(|| settings.input_format(family).to_string())
 }
 
 fn conversion_error(text: &str, target: &str) -> DataFusionError {
@@ -2012,7 +2162,16 @@ fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef>
             continue;
         }
         if let Some(text) = text_at(&args[0], row) {
-            let Some((wallclock, offset)) = parse_timestamp(&text) else {
+            // A conversion that was given a format reads the offset with it; the
+            // AUTO parser cannot know where the offset sits in a custom layout.
+            let parsed = format_at(args.get(2), row)?.and_then(|format| {
+                format
+                    .parse_text(&text, Century::default())
+                    .ok()
+                    .map(|parsed| (parsed.wallclock, parsed.offset_minutes))
+            });
+            let parsed = parsed.or_else(|| parse_timestamp(&text));
+            let Some((wallclock, offset)) = parsed else {
                 out.push(None);
                 continue;
             };

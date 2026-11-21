@@ -9,6 +9,7 @@ use datafusion::prelude::SessionConfig;
 
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
+use crate::engine::dt_format::DateTimeSettings;
 use crate::model::types::TimestampTypeMapping;
 
 pub struct Session {
@@ -26,6 +27,8 @@ pub struct Session {
     pub week_start: u8,
     /// `WEEK_OF_YEAR_POLICY` (0–1): 0 is ISO-like week numbering.
     pub week_of_year_policy: u8,
+    /// `DATE_OUTPUT_FORMAT`, `*_INPUT_FORMAT`, `TWO_DIGIT_CENTURY_START`, …
+    pub date_time: DateTimeSettings,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -62,6 +65,7 @@ impl Session {
             user: "EMULATOR_USER".to_string(),
             week_start: 0,
             week_of_year_policy: 0,
+            date_time: DateTimeSettings::default(),
             database,
             schema,
             warehouse,
@@ -139,6 +143,67 @@ impl Session {
             )));
         }
         self.week_start = start;
+        Ok(())
+    }
+
+    /// A date/time format parameter. Output formats must parse; input formats
+    /// additionally accept `AUTO`.
+    pub fn set_date_time_format(
+        &mut self,
+        name: &str,
+        value: &str,
+        input: bool,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let trimmed = value.trim();
+        if input && trimmed.eq_ignore_ascii_case("auto") {
+            // Accepted as-is below.
+        } else {
+            let format = crate::engine::dt_format::Format::parse(trimmed).map_err(|error| {
+                crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}': {error}"))
+            })?;
+            // A string with no format tokens is not a format.
+            if !format.has_tokens() {
+                return Err(crate::error::EmulatorError::Sql(format!(
+                    "Invalid {name} '{value}': no date/time format elements"
+                )));
+            }
+        }
+        let value = trimmed.to_string();
+        match name {
+            "DATE_OUTPUT_FORMAT" => self.date_time.date_output = value,
+            "TIME_OUTPUT_FORMAT" => self.date_time.time_output = value,
+            "TIMESTAMP_OUTPUT_FORMAT" => self.date_time.timestamp_output = value,
+            "TIMESTAMP_LTZ_OUTPUT_FORMAT" => self.date_time.timestamp_ltz_output = Some(value),
+            "TIMESTAMP_NTZ_OUTPUT_FORMAT" => self.date_time.timestamp_ntz_output = Some(value),
+            "TIMESTAMP_TZ_OUTPUT_FORMAT" => self.date_time.timestamp_tz_output = Some(value),
+            "DATE_INPUT_FORMAT" => self.date_time.date_input = value,
+            "TIME_INPUT_FORMAT" => self.date_time.time_input = value,
+            "TIMESTAMP_INPUT_FORMAT" => self.date_time.timestamp_input = value,
+            other => {
+                return Err(crate::error::EmulatorError::Unsupported(format!(
+                    "unknown date/time format parameter {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `TWO_DIGIT_CENTURY_START`, 1900–2100.
+    pub fn set_two_digit_century_start(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let start = value.trim().parse::<i32>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid TWO_DIGIT_CENTURY_START '{value}'; expected an integer from 1900 to 2100"
+            ))
+        })?;
+        if !(1900..=2100).contains(&start) {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid TWO_DIGIT_CENTURY_START '{value}'; expected an integer from 1900 to 2100"
+            )));
+        }
+        self.date_time.two_digit_century_start = start;
         Ok(())
     }
 

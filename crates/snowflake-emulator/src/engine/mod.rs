@@ -1,5 +1,6 @@
 pub mod bindings;
 mod ddl_rewrite;
+pub mod dt_format;
 mod dt_rewrite;
 mod dt_semantics;
 mod dt_udf;
@@ -78,7 +79,7 @@ impl Engine {
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        let normalized = normalize_date_time_sql(request.sql);
         let statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
@@ -133,6 +134,7 @@ impl Engine {
         }
         let mut last = last.expect("at least one statement was parsed");
         last.timezone = Some(session.timezone.clone());
+        last.date_time = Some(session.date_time.clone());
         Ok(last)
     }
 
@@ -342,6 +344,18 @@ impl Engine {
                 session.set_week_of_year_policy(value)?;
                 Ok(true)
             }
+            name if date_time_format_parameter(name).is_some() => {
+                let input = matches!(
+                    date_time_format_parameter(name),
+                    Some(DateTimeFormatKind::Input)
+                );
+                session.set_date_time_format(name, value, input)?;
+                Ok(true)
+            }
+            "TWO_DIGIT_CENTURY_START" => {
+                session.set_two_digit_century_start(value)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -364,6 +378,38 @@ impl Engine {
             }
             "WEEK_OF_YEAR_POLICY" => {
                 session.set_week_of_year_policy("0")?;
+            }
+            name if date_time_format_parameter(name).is_some() => {
+                let defaults = crate::engine::dt_format::DateTimeSettings::default();
+                let value = match name {
+                    "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
+                    "TIMESTAMP_TZ_OUTPUT_FORMAT" => defaults.timestamp_tz_output,
+                    other => Some(match other {
+                        "DATE_OUTPUT_FORMAT" => defaults.date_output,
+                        "TIME_OUTPUT_FORMAT" => defaults.time_output,
+                        "TIMESTAMP_OUTPUT_FORMAT" => defaults.timestamp_output,
+                        "TIMESTAMP_NTZ_OUTPUT_FORMAT" => {
+                            defaults.timestamp_ntz_output.unwrap_or_default()
+                        }
+                        "DATE_INPUT_FORMAT" => defaults.date_input,
+                        "TIME_INPUT_FORMAT" => defaults.time_input,
+                        _ => defaults.timestamp_input,
+                    }),
+                };
+                match value {
+                    Some(value) => session.set_date_time_format(name, &value, false)?,
+                    // `None` is the documented "not set" state.
+                    None => {
+                        if name == "TIMESTAMP_LTZ_OUTPUT_FORMAT" {
+                            session.date_time.timestamp_ltz_output = None;
+                        } else {
+                            session.date_time.timestamp_tz_output = None;
+                        }
+                    }
+                }
+            }
+            "TWO_DIGIT_CENTURY_START" => {
+                session.date_time.two_digit_century_start = 1970;
             }
             _ => {}
         }
@@ -1869,7 +1915,7 @@ impl Engine {
         sql: &str,
     ) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(sql));
+        let normalized = normalize_date_time_sql(sql);
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             // Leave unparseable SQL untouched: the normal planning path reports
             // the parse error with better context than this helper could.
@@ -2351,10 +2397,33 @@ fn attach_tz_offsets(
     Ok(output)
 }
 
+/// Which kind of date/time format parameter a name is, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateTimeFormatKind {
+    Input,
+    Output,
+}
+
+fn date_time_format_parameter(name: &str) -> Option<DateTimeFormatKind> {
+    Some(match name {
+        "DATE_OUTPUT_FORMAT"
+        | "TIME_OUTPUT_FORMAT"
+        | "TIMESTAMP_OUTPUT_FORMAT"
+        | "TIMESTAMP_LTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_NTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_TZ_OUTPUT_FORMAT" => DateTimeFormatKind::Output,
+        "DATE_INPUT_FORMAT" | "TIME_INPUT_FORMAT" | "TIMESTAMP_INPUT_FORMAT" => {
+            DateTimeFormatKind::Input
+        }
+        _ => return None,
+    })
+}
+
 /// Session state the date/time rewriter needs: the zone for `TIMESTAMP_LTZ`
 /// wallclocks, the `TIMESTAMP` mapping, and the two week parameters.
 fn dt_context(session: &Session) -> dt_rewrite::DtContext {
     dt_rewrite::DtContext {
+        date_time: session.date_time.clone(),
         session_timezone: session
             .timezone
             .parse::<chrono_tz::Tz>()
@@ -2420,6 +2489,89 @@ fn is_text_arrow_type(data_type: &DataType) -> bool {
 /// Snowflake allows a single-quoted variant key directly after `:`
 /// (`v:'a'`), but the bundled sqlparser build only accepts an identifier or a
 /// double-quoted key there. Normalize the form to `v:['a']` before parsing.
+/// The SQL-text normalisations the date/time layer needs before parsing.
+///
+/// `sqlparser` has no `DATE_PART(<part> FROM <expr>)` form (only `EXTRACT`),
+/// although Snowflake documents both, so that call is rewritten into the
+/// parenthesised shape here.
+fn normalize_date_time_sql(sql: &str) -> String {
+    let normalized = normalize_timestamp_tz_literals(sql);
+    let normalized = normalize_json_path_quotes(&normalized);
+    normalize_date_part_from(&normalized)
+}
+
+/// `DATE_PART(<part> FROM <expr>)` → `DATE_PART(<part>, <expr>)`.
+fn normalize_date_part_from(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\'' || character == '"' {
+            // Copy a quoted run verbatim so a `FROM` inside a string is safe.
+            let quote = character;
+            output.push(character);
+            index += 1;
+            while index < characters.len() {
+                output.push(characters[index]);
+                if characters[index] == quote {
+                    if characters.get(index + 1) == Some(&quote) {
+                        output.push(quote);
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        let rest: String = characters[index..].iter().take(9).collect();
+        if rest.eq_ignore_ascii_case("DATE_PART") {
+            // Copy the name, then look for the first top-level `FROM`.
+            output.push_str(&characters[index..index + 9].iter().collect::<String>());
+            index += 9;
+            let mut depth = 0usize;
+            while index < characters.len() {
+                let current = characters[index];
+                if current == '(' {
+                    depth += 1;
+                } else if current == ')' {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                } else if depth == 1 {
+                    let word: String = characters[index..]
+                        .iter()
+                        .take(4)
+                        .collect::<String>()
+                        .to_ascii_uppercase();
+                    let boundary_before = characters
+                        .get(index.wrapping_sub(1))
+                        .is_none_or(|previous| !previous.is_alphanumeric() && *previous != '_');
+                    let boundary_after = characters
+                        .get(index + 4)
+                        .is_none_or(|next| !next.is_alphanumeric() && *next != '_');
+                    if word == "FROM" && boundary_before && boundary_after {
+                        output.push(',');
+                        // Keep the surrounding spacing natural.
+                        index += 4;
+                        continue;
+                    }
+                }
+                output.push(current);
+                index += 1;
+            }
+            continue;
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
 fn normalize_json_path_quotes(sql: &str) -> String {
     let characters = sql.chars().collect::<Vec<_>>();
     let mut output = String::with_capacity(sql.len() + 8);

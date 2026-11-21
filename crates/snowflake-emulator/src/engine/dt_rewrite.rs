@@ -36,8 +36,10 @@ use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 use crate::model::types::TimestampTypeMapping;
 
-/// How many session arguments every rewritten `sf_dt_*` call carries.
-const SESSION_ARGS: usize = 3;
+/// How many session arguments every rewritten `sf_dt_*` call carries: the
+/// session zone, the two week parameters, the three input formats, and the
+/// two-digit-year century start.
+const SESSION_ARGS: usize = 7;
 
 #[derive(Debug, Clone)]
 pub struct DtContext {
@@ -45,6 +47,7 @@ pub struct DtContext {
     pub timestamp_type_mapping: TimestampTypeMapping,
     pub week_start: u8,
     pub week_of_year_policy: u8,
+    pub date_time: super::dt_format::DateTimeSettings,
 }
 
 impl DtContext {
@@ -55,6 +58,7 @@ impl DtContext {
             timestamp_type_mapping: session.timestamp_type_mapping,
             week_start: session.week_start,
             week_of_year_policy: session.week_of_year_policy,
+            date_time: session.date_time.clone(),
         }
     }
 
@@ -64,6 +68,12 @@ impl DtContext {
             string_literal(self.session_timezone.name()),
             Expr::Value(Value::Number(self.week_start.to_string(), false).into()),
             Expr::Value(Value::Number(self.week_of_year_policy.to_string(), false).into()),
+            string_literal(&self.date_time.date_input),
+            string_literal(&self.date_time.time_input),
+            string_literal(&self.date_time.timestamp_input),
+            Expr::Value(
+                Value::Number(self.date_time.two_digit_century_start.to_string(), false).into(),
+            ),
         ]
     }
 }
@@ -190,6 +200,12 @@ fn extract_call(
 fn cast_call(inner: &Expr, data_type: &SqlDataType, context: &DtContext) -> Option<Expr> {
     let function = match data_type {
         SqlDataType::TimestampNtz(_) => DtFunction::ToTimestampNtz,
+        // `DATETIME` is documented as a synonym of TIMESTAMP_NTZ.
+        SqlDataType::Datetime(_) => DtFunction::ToTimestampNtz,
+        // `TIME`/`TIME(p)` has no DataFusion equivalent either.
+        SqlDataType::Time(_, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => {
+            DtFunction::ToTime
+        }
         SqlDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("TIMESTAMP_LTZ") => {
             DtFunction::ToTimestampLtz
         }
@@ -213,24 +229,6 @@ fn rewrite_function(
     let Some(args) = plain_args(function) else {
         return Ok(None);
     };
-    // A conversion format is a separate axis from the function itself; validate
-    // it before dispatching so the error names the offending format.
-    if matches!(
-        name.as_str(),
-        "TO_DATE"
-            | "DATE"
-            | "TRY_TO_DATE"
-            | "TO_TIME"
-            | "TRY_TO_TIME"
-            | "TO_TIMESTAMP"
-            | "TRY_TO_TIMESTAMP"
-            | "TO_TIMESTAMP_NTZ"
-            | "TRY_TO_TIMESTAMP_NTZ"
-            | "TO_TIMESTAMP_LTZ"
-            | "TRY_TO_TIMESTAMP_LTZ"
-    ) {
-        check_format(args.get(1))?;
-    }
     // A part that Snowflake knows but this function does not take is an error,
     // not a silently unrewritten call: `DATEADD(dayofweek, …)` would otherwise
     // surface as "Invalid function 'dateadd'".
@@ -520,25 +518,35 @@ fn time_slice(args: &[Expr], context: &DtContext) -> Option<Expr> {
 }
 
 fn to_date(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let mut call = vec![args.first()?.clone()];
+    let mut call = vec![
+        args.first()?.clone(),
+        args.get(1).cloned().unwrap_or_else(null_value),
+    ];
     call.extend(context.session_args());
     Some(function_expr(function, call))
 }
 
 fn to_time(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let mut call = vec![args.first()?.clone()];
+    let mut call = vec![
+        args.first()?.clone(),
+        args.get(1).cloned().unwrap_or_else(null_value),
+    ];
     call.extend(context.session_args());
     Some(function_expr(function, call))
 }
 
+fn null_value() -> Expr {
+    Expr::Value(Value::Null.into())
+}
+
 fn to_timestamp(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let mut call = vec![args.first()?.clone()];
-    // `TO_TIMESTAMP_TZ(x, 'America/Los_Angeles')` is a time zone, not a format.
-    if (function == DtFunction::ToTimestampTz || function == DtFunction::TryToTimestampTz)
-        && let Some(zone) = args.get(1)
-    {
-        call.push(zone.clone());
-    }
+    // The second argument of a `TIMESTAMP_TZ` conversion is either a time zone
+    // or a format; the UDF decides at run time (an IANA name parses as a zone,
+    // anything else is treated as a format).
+    let mut call = vec![
+        args.first()?.clone(),
+        args.get(1).cloned().unwrap_or_else(null_value),
+    ];
     call.extend(context.session_args());
     Some(function_expr(function, call))
 }
@@ -591,36 +599,6 @@ fn convert_timezone(args: &[Expr], context: &DtContext) -> Option<Expr> {
     let mut call = vec![args[1].clone(), args[0].clone()];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::TzConvertInstant, call))
-}
-
-/// Format strings are a separate axis (`DATE_INPUT_FORMAT` and friends); only
-/// the default `AUTO` is understood, so anything else is refused rather than
-/// silently ignored.
-fn check_format(expr: Option<&Expr>) -> Result<(), EmulatorError> {
-    let Some(expr) = expr else {
-        return Ok(());
-    };
-    let Some(text) = string_value(expr) else {
-        return Err(EmulatorError::Unsupported(
-            "conversion format arguments must be string literals".to_string(),
-        ));
-    };
-    if text.trim().eq_ignore_ascii_case("auto") {
-        return Ok(());
-    }
-    Err(EmulatorError::Unsupported(format!(
-        "conversion format '{text}' is not supported; only AUTO (the default) is"
-    )))
-}
-
-fn string_value(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Value(value) => match &value.value {
-            Value::SingleQuotedString(text) => Some(text.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// `TIMESTAMP_TZ` results carry their offset in a hidden column (the same
@@ -732,16 +710,30 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
     // string keeps the offset it was written with, and `TO_TIMESTAMP_TZ` has
     // already converted the value by the time the instant exists.
     let (source, zone) = match name.as_str() {
-        // `CONVERT_TIMEZONE(target_tz, value)` → the target zone.
+        // `CONVERT_TIMEZONE(target_tz, value)` → the target zone, which the
+        // offset UDF validates (its second argument is always a zone).
         "sf_dt_tz_convert" => (
             args.first()?.clone(),
             (payload >= 2).then(|| args.get(1)).flatten().cloned(),
         ),
-        // `TO_TIMESTAMP_TZ(value[, zone])` → the optional zone.
-        "sf_dt_to_timestamp_tz" | "sf_dt_try_to_timestamp_tz" => (
-            args.first()?.clone(),
-            (payload >= 2).then(|| args.get(1)).flatten().cloned(),
-        ),
+        // `TO_TIMESTAMP_TZ(value[, zone | format])`: a literal that is not a
+        // zone is a format, so the offset is read from the value with that
+        // format instead of the AUTO parser.
+        "sf_dt_to_timestamp_tz" | "sf_dt_try_to_timestamp_tz" => {
+            let second = (payload >= 2).then(|| args.get(1)).flatten().cloned();
+            let zone = second.clone().and_then(zone_literal);
+            let format = if zone.is_some() { None } else { second };
+            let mut offset_args = vec![
+                args.first()?.clone(),
+                zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
+            ];
+            offset_args.push(format.unwrap_or_else(|| Expr::Value(Value::Null.into())));
+            offset_args.extend(args.iter().skip(payload).cloned());
+            return Some((
+                Expr::Function(function.clone()),
+                function_expr(DtFunction::TzOffset, offset_args),
+            ));
+        }
         // `TIMESTAMP_TZ_FROM_PARTS(y, m, d, h, mi, s[, ns][, zone])` has no
         // single source value: the instant it computes is the source, and the
         // last argument is the zone in the 8-argument form, or is either the
@@ -751,7 +743,9 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
             Expr::Function(function.clone()),
             match payload {
                 8 => args.get(7).cloned(),
-                7 => args.get(6).cloned(),
+                // The 7th argument is either the nanoseconds or the zone; a
+                // literal is checked here so a number never reads as a zone.
+                7 => args.get(6).cloned().and_then(zone_literal),
                 _ => None,
             },
         ),
@@ -760,6 +754,7 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
     let mut offset_args = vec![
         source,
         zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
+        Expr::Value(Value::Null.into()),
     ];
     // The session arguments the instant call already carries ride along.
     offset_args.extend(args.iter().skip(payload).cloned());
@@ -767,6 +762,23 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
         Expr::Function(function.clone()),
         function_expr(DtFunction::TzOffset, offset_args),
     ))
+}
+
+/// Pass through a zone argument that can be one.
+///
+/// A string literal is checked against the zone database here, because the
+/// same position can hold a format (`TO_TIMESTAMP_TZ(x, '<format>')`); a
+/// non-literal is left for the UDF to resolve.
+fn zone_literal(expr: Expr) -> Option<Expr> {
+    let text = match &expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => text.clone(),
+            Value::Null => return None,
+            _ => return Some(expr),
+        },
+        _ => return Some(expr),
+    };
+    text.trim().parse::<chrono_tz::Tz>().ok().map(|_| expr)
 }
 
 fn strip_alias(expr: &Expr) -> &Expr {
@@ -841,6 +853,7 @@ mod tests {
             timestamp_type_mapping: TimestampTypeMapping::Ntz,
             week_start: 0,
             week_of_year_policy: 0,
+            date_time: super::super::dt_format::DateTimeSettings::default(),
         }
     }
 

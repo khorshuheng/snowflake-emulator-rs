@@ -253,6 +253,12 @@ date/time form is `TRUNC(date_or_time, part)` — an *argument-reversed*
 
 ### 2.5 Conversion
 
+The `format` argument is implemented for every conversion (see
+[§3.5](#35-format-parameters) for the supported tokens). Precedence is:
+explicit argument → the session input-format parameter → `AUTO`, and a format
+argument wins over the integer-string epoch rule (a digit string parsed with
+`'YYYYMMDD'` is a date, not an epoch value).
+
 **`TO_DATE(x[, format])` / `DATE(x[, format])`** → DATE [docs]:
 
 - string: parsed (default `DATE_INPUT_FORMAT = AUTO`);
@@ -485,13 +491,44 @@ TZ [code] (`types.rs:306-312`).
 
 `WEEK_START` (0–7) and `WEEK_OF_YEAR_POLICY` (0–1) on `Session`
 (`engine/session.rs`), applied through `apply_session_parameter` /
-`reset_session_parameter` (`engine/mod.rs:317-357`), and threaded into
-`dt_semantics` through a `WeekPolicy` the rewriter passes down — the same shape
-`tz_rewrite` uses for `session_timezone` (`tz_rewrite.rs:20-45`).
+`reset_session_parameter` (`engine/mod.rs`), and threaded into `dt_semantics`
+through a `WeekPolicy` the rewriter passes down — the same shape
+`tz_rewrite` uses for `session_timezone`.
 
-Formats (`DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`,
-`TIMESTAMP_{,LTZ_,NTZ_,TZ_}OUTPUT_FORMAT`) are **not** implemented: the wire
-already carries typed values and the drivers format them. Documented as a gap.
+`TWO_DIGIT_CENTURY_START` (1900–2100, default 1970) is stored with them and
+threaded to the format parser.
+
+### 3.5 Format parameters
+
+`engine/dt_format.rs` holds one token model used in both directions:
+
+| Direction | Entry point | Parameters |
+|---|---|---|
+| input | `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP*` | explicit `format` argument, else `DATE_INPUT_FORMAT` / `TIME_INPUT_FORMAT` / `TIMESTAMP_INPUT_FORMAT` (default `AUTO`) |
+| output | JSON result rendering | `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`, `TIMESTAMP_OUTPUT_FORMAT`, and the `TIMESTAMP_{LTZ,NTZ,TZ}_OUTPUT_FORMAT` overrides |
+
+Supported elements: `YYYY`, `RRRR`, `YYY`, `YY`, `Y`, `MM`, `MON`, `MONTH`,
+`DD`, `DDD`, `DY`, `DAY`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `FF[n]` (bare `FF`
+uses the column's declared precision), `AM`/`PM`/`A.M.`/`P.M.`, `TZH`, `TZM`,
+`TZHTZM`, `TZH:TZM`, and double-quoted literal text. An unknown element is an
+error, not a silent pass-through. The documented defaults are exactly the
+parameters page's: `YYYY-MM-DD`, `HH24:MI:SS`, `YYYY-MM-DD HH24:MI:SS.FF3`
+for NTZ and `YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` for LTZ/TZ (the type-specific
+parameters are unset by default and fall back to the generic one).
+
+Consequences worth knowing:
+
+- **The rendering applies to the JSON API.** `snowflake-connector-python` v5
+  fetches typed Arrow values, so it never sees these strings — the fractional
+  seconds of a `TIME` reach the driver even though the default display format
+  has no `FF` element. That matches Snowflake, where the client formats typed
+  values with the session parameters it cached at login.
+- The documented `TIME_OUTPUT_FORMAT` default (`HH24:MI:SS`) has **no**
+  fractional seconds, so a `TIME` renders as `08:50:48`; the docs' own
+  `TIME_FROM_PARTS` examples set `HH24:MI:SS.FF9` first for exactly this
+  reason.
+- Token-less format strings (`'NOPE'`) are rejected when a parameter is set,
+  and a format that only matches literally is refused at parse time.
 
 ---
 
@@ -595,6 +632,25 @@ live emulator.
 
 ---
 
+## 7b. Second phase: `DATE_PART(part FROM x)`, `DATETIME`, formats
+
+Three fidelity gaps from the first cut are closed:
+
+| Item | Before | After |
+|---|---|---|
+| `DATE_PART(<part> FROM <expr>)` | `sqlparser` rejected it (`Expected: ), found: FROM`) | a SQL-text normaliser rewrites it to `DATE_PART(<part>, <expr>)` before parsing; quoted strings and comments are preserved |
+| `CAST(x AS DATETIME)` / `'…'::DATETIME` | planner error (`Unsupported SQL type DATETIME`) | mapped to `TIMESTAMP_NTZ`, as the docs' synonym rule says |
+| `CAST(x AS TIME(p))` | planner error | mapped to `TO_TIME` |
+| conversion `format` arguments | refused by design | implemented, with the session input-format parameters |
+| output formats | not applied; timestamps hardcoded to 3 fractional digits | `DATE/TIME/TIMESTAMP*_OUTPUT_FORMAT` applied to JSON rendering, `FF` without a digit count following the column's precision |
+
+A cast whose second argument is ambiguous is resolved in one place: for
+`TO_TIMESTAMP_TZ(<string>, <second>)`, a second argument that parses as an IANA
+zone is a zone, otherwise it is a format; when it is neither, the error names
+both possibilities. The hidden offset column takes the same resolution (the
+format is passed to the offset UDF, which is the only way to find the offset in
+a custom layout).
+
 ## 8. Defects found in review, and what changed
 
 A correctness/performance review of the first cut of this layer found thirteen
@@ -631,9 +687,11 @@ Two ordering constraints fell out of the fixes and are worth keeping in mind:
 
 Known remaining gaps (deliberate, each with the reason):
 
-- **Conversion format strings** (`TO_DATE(x, 'YYYY-MM-DD')` and friends) are
-  refused with a clear error rather than silently ignored: the format model is
-  a separate axis, and only `AUTO` (the documented default) is implemented.
+- **Timestamp precision on a cast** — `CAST(x AS TIMESTAMP_NTZ(3))` keeps
+  microsecond storage and the *rendering* truncates to the format's digits.
+  The docs do not say whether a cast to a lower precision rounds or truncates
+  [open]; truncation is what the format model does, and the value is never
+  rounded up.
 - **TZ columns in functions outside the timezone layer's set** (`ADD_MONTHS`,
   `LAST_DAY`, `MONTHNAME`, …) see the value as a UTC instant, so they render in
   the session zone rather than the value's own offset. The offset lives in a

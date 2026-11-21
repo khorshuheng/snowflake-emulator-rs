@@ -48,8 +48,9 @@ Implemented:
   the `*_FROM_PARTS` constructors, `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP[_LTZ|_NTZ|_TZ]`
   with their `TRY_` variants, `CONVERT_TIMEZONE`, and the `CURRENT_*`/`SYSDATE`
   clock functions — all with Snowflake's documented return types, part aliases,
-  ISO-like week semantics, and `WEEK_START`/`WEEK_OF_YEAR_POLICY` session
-  parameters
+  ISO-like week semantics, and the `WEEK_START`, `WEEK_OF_YEAR_POLICY`,
+  `TWO_DIGIT_CENTURY_START`, `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` session
+  parameters (output formats apply to the JSON API; drivers fetch typed values)
 - `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` casts (`'…'::TIMESTAMP_NTZ`,
   `CAST(… AS TIMESTAMP_LTZ)`), which `sqlparser` cannot hand to DataFusion
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
@@ -77,10 +78,9 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured and date/time
   families (for example `IFF` or `QUALIFY`)
-- Conversion format strings (`TO_DATE(x, 'YYYY-MM-DD')`); only the documented
-  `AUTO` input formats are parsed. `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`
-  and the `TIMESTAMP_*_OUTPUT_FORMAT` parameters are not applied either — the
-  wire carries typed values
+- The full Snowflake format model (`YYYY`/`MON`/`FF[n]`/`TZHTZM`/quoted
+  literals are supported; `TZD` zone abbreviations and locale-dependent forms
+  are not)
 - `INTERVAL` data types and interval constants; `DATE ± integer` works, and
   `DATEADD` covers the arithmetic that intervals would express
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing

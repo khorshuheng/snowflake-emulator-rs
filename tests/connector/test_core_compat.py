@@ -867,10 +867,15 @@ def test_sql_api_time_binary_and_timezone_rendering(emulator_port):
     with urllib.request.urlopen(request) as response:
         payload = json.load(response)
     row = payload["data"][0]
-    assert row[0] == "10:20:30.123456"
+    # `TIME_OUTPUT_FORMAT` defaults to `HH24:MI:SS` (Snowflake's own default),
+    # so the fractional part is not rendered; the value still round-trips
+    # through the connector (see `test_time_output_format_adds_fraction`).
+    assert row[0] == "10:20:30"
     assert row[1] == "0A0B"
     assert row[2] == "2024-01-01 10:00:00.000 +0100"
-    assert row[3] == "2024-01-01 01:00:00.000"
+    # LTZ renders through TIMESTAMP_OUTPUT_FORMAT, whose default ends in
+    # `TZHTZM`; the value is the session zone (America/Los_Angeles) wallclock.
+    assert row[3] == "2024-01-01 01:00:00.000 -0800"
 
 
 def test_time_and_binary_bind_paths(emulator_port):

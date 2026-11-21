@@ -136,6 +136,8 @@ pub struct QueryResult {
     pub number_of_binds: usize,
     pub tz_offsets: HashMap<usize, ArrayRef>,
     pub timezone: Option<String>,
+    /// The session's date/time format parameters, applied when formatting.
+    pub date_time: Option<crate::engine::dt_format::DateTimeSettings>,
 }
 
 impl QueryResult {
@@ -155,6 +157,7 @@ impl QueryResult {
             number_of_binds: 0,
             tz_offsets: HashMap::new(),
             timezone: None,
+            date_time: None,
         }
     }
 
