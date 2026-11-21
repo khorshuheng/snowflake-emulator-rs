@@ -26,7 +26,9 @@ Implemented:
 - `ALTER TABLE`: `ADD [IF NOT EXISTS]`/`DROP [IF EXISTS]`/`RENAME COLUMN`,
   `ALTER COLUMN` (type, `NOT NULL`, default, comment), `RENAME TO`,
   `SWAP WITH`, add/drop/rename constraints, `SET`/`UNSET` table properties,
-  `CLUSTER BY` / `DROP CLUSTERING KEY`, and `ALTER TABLE IF EXISTS`
+  `CLUSTER BY` / `DROP CLUSTERING KEY`, and `ALTER TABLE IF EXISTS`; added
+  `DEFAULT`/`AUTOINCREMENT` columns populate existing rows and inline
+  constraints on the new column are kept
 - `CREATE OR ALTER TABLE` reconciles to the declared target state: columns are
   added, dropped, retyped, and constraints/clustering/properties updated
 - `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
@@ -94,6 +96,8 @@ Not implemented yet:
   `ALTER CONSTRAINT ... RELY`; `SWAP WITH` only between permanent tables in the
   same schema
 - `CREATE OR ALTER SCHEMA`/`DATABASE`/`VIEW`
+- Time Travel history across a table rebuild (`ALTER` that changes the schema),
+  and isolation between a rebuild and concurrent DML
 - `SHOW STAGES IN SCHEMA`/`IN DATABASE` filters (the stage list is the session
   schema's)
 - Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
@@ -657,25 +661,45 @@ Constraints follow Snowflake's split for standard tables: `NOT NULL` and
 internal copy an `ALTER TABLE` rebuild performs), while `PRIMARY KEY`, `UNIQUE`
 and `FOREIGN KEY` are recorded and reported by `DESCRIBE TABLE` but not
 enforced. A `CHECK` evaluates to `FALSE` and raises `CHECK constraint '…' is
-violated.`; `NULL` passes, as it does in Snowflake. `ALTER TABLE ... ADD
-CONSTRAINT ... CHECK` first validates the rows already present, and a failed
-validation leaves the table untouched.
+violated.`; `NULL` passes, as it does in Snowflake. A `CHECK` expression is
+rewritten through the engine's function and identifier passes before it is
+stored for enforcement, so `LEFT`/`SUBSTR`/`RLIKE`, quoted mixed-case columns,
+and numeric casts behave exactly as they do in a `SELECT`. An expression that
+cannot be planned, or is not boolean, is rejected by `CREATE TABLE` /
+`ALTER TABLE ... ADD CONSTRAINT` instead of leaving a table that rejects every
+write; adding a constraint validates the rows already present.
 
 Delta has no column-mapping mode here, so the schema changes that cannot be
-expressed as metadata — `DROP COLUMN`, `RENAME COLUMN`, a data type change, and
-`SET`/`DROP NOT NULL` — rebuild the table: the new definition is created under a
-temporary name, the rows are copied through a projection, and the old table is
-replaced only if the copy succeeds. `ADD COLUMN`, defaults, comments,
+expressed as metadata — `DROP COLUMN`, `RENAME COLUMN`, a data type change,
+and `SET`/`DROP NOT NULL` — rebuild the table: the new definition is staged next
+to it, the rows are copied through a projection, and the old table is replaced
+only if the copy succeeds. `ADD COLUMN` is metadata-only for a nullable column
+with no default; a column added with a `DEFAULT`, with `AUTOINCREMENT`, or with
+`NOT NULL` is populated for the rows already present (the default, the next
+sequence values, or a clean failure for `NOT NULL` without a default). Inline
+constraints on an added column are kept, and the default of a column added with
+one cannot be dropped later (`alter-table-column`). Comments, other
 constraints, clustering, and table properties are metadata-only.
 `CREATE OR ALTER TABLE` uses the same machinery to reach the declared target
 state.
 
+`ALTER COLUMN ... SET DATA TYPE` follows Snowflake's rule: the target type must
+be `NUMBER` or a text type, and a text column can only widen. A column in a
+clustering key cannot be renamed; dropping it removes it from `CLUSTER BY`.
+
 `CREATE TABLE ... CLONE` copies the source definition (columns, constraints,
 clustering key, comment, retention) and its data, and `CLONE ... AT|BEFORE`
-resolves the clause through the same Time Travel mapping as a query.
-`CREATE SCHEMA ... CLONE` and `CREATE DATABASE ... CLONE` copy the child tables,
-views, and stages. `CREATE TABLE ... LIKE` copies columns, constraints, and the
-clustering key, but no data.
+resolves the clause through the same Time Travel mapping as a query. Cloning an
+object onto itself, or from a schema/database that does not exist, is rejected
+before anything is removed. `CREATE SCHEMA ... CLONE` and
+`CREATE DATABASE ... CLONE` copy the child tables, views, and stages.
+`CREATE TABLE ... LIKE` copies columns, constraints, and the clustering key, but
+no data.
+
+Two limitations of the rebuild approach: it rewrites the table's data, so Time
+Travel history from before the `ALTER` is not available afterwards, and it is
+not isolated from concurrent DML — a write committed by another session between
+the copy and the swap is lost.
 
 ## Correlated `LATERAL`
 

@@ -599,6 +599,9 @@ pub struct DeclaredColumn {
     pub nullable: bool,
     /// Rendered `DEFAULT` expression, applied when the column is omitted.
     pub default_sql: Option<String>,
+    /// `true` when the default came with `ALTER TABLE ... ADD COLUMN`; Snowflake
+    /// then refuses to drop it (`alter-table-column`, DROP DEFAULT notes).
+    pub default_locked: bool,
     pub identity: Option<ColumnIdentity>,
     pub comment: Option<String>,
     pub collation: Option<String>,
@@ -619,6 +622,7 @@ impl Default for DeclaredColumn {
             snowflake_type: SnowflakeType::Integer,
             nullable: true,
             default_sql: None,
+            default_locked: false,
             identity: None,
             comment: None,
             collation: None,

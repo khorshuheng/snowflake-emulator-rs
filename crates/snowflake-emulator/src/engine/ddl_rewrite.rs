@@ -422,11 +422,11 @@ fn blank_add_column_if_not_exists(statement: &str) -> Option<(String, Vec<String
                 index = skip_block_comment(bytes, index)?;
             }
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let (word, end) = read_word(bytes, index)?;
+                let (word, end) = read_word(statement, index)?;
                 if word.eq_ignore_ascii_case("IF") {
                     let mut cursor = end;
                     skip_whitespace(bytes, &mut cursor);
-                    let Some((not_word, after_not)) = read_word(bytes, cursor) else {
+                    let Some((not_word, after_not)) = read_word(statement, cursor) else {
                         index = end;
                         continue;
                     };
@@ -436,7 +436,7 @@ fn blank_add_column_if_not_exists(statement: &str) -> Option<(String, Vec<String
                     }
                     cursor = after_not;
                     skip_whitespace(bytes, &mut cursor);
-                    let Some((exists_word, after_exists)) = read_word(bytes, cursor) else {
+                    let Some((exists_word, after_exists)) = read_word(statement, cursor) else {
                         index = end;
                         continue;
                     };
@@ -446,7 +446,7 @@ fn blank_add_column_if_not_exists(statement: &str) -> Option<(String, Vec<String
                     }
                     let mut column = after_exists;
                     skip_whitespace(bytes, &mut column);
-                    let Some((name, after_name)) = read_identifier(bytes, column) else {
+                    let Some((name, after_name)) = read_identifier(statement, column) else {
                         index = end;
                         continue;
                     };
@@ -479,18 +479,22 @@ fn starts_with_alter_table(statement: &str) -> bool {
     words.len() == 2 && words[0] == "ALTER" && words[1] == "TABLE"
 }
 
-fn read_word(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if !bytes
-        .get(start)
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-    {
+fn read_word(text: &str, start: usize) -> Option<(String, usize)> {
+    let rest = text.get(start..)?;
+    let mut characters = rest.char_indices();
+    let (_, first) = characters.next()?;
+    if !(first.is_alphabetic() || first == '_') {
         return None;
     }
-    let mut end = start + 1;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        end += 1;
+    let mut end = start + first.len_utf8();
+    for (offset, character) in characters {
+        if character.is_alphanumeric() || character == '_' || character == '$' {
+            end = start + offset + character.len_utf8();
+        } else {
+            break;
+        }
     }
-    Some((String::from_utf8_lossy(&bytes[start..end]).to_string(), end))
+    Some((text[start..end].to_string(), end))
 }
 
 /// Iterate whitespace, `--` and `/* */` comments.
@@ -515,26 +519,16 @@ fn skip_whitespace(bytes: &[u8], index: &mut usize) {
 }
 
 /// Read a bare or double-quoted identifier. Returns its storage key.
-fn read_identifier(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+fn read_identifier(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) == Some(&b'"') {
+        let end = skip_quoted(bytes, start, b'"')?;
+        let inner = text.get(start + 1..end.saturating_sub(1))?;
+        return Some((inner.replace("\"\"", "\"").to_lowercase(), end));
+    }
     match bytes.get(start) {
-        Some(b'"') => {
-            let end = skip_quoted(bytes, start, b'"')?;
-            let inner = &bytes[start + 1..end - 1];
-            let mut text = String::new();
-            let mut index = 0usize;
-            while index < inner.len() {
-                if inner[index] == b'"' && inner.get(index + 1) == Some(&b'"') {
-                    text.push('"');
-                    index += 2;
-                } else {
-                    text.push(inner[index] as char);
-                    index += 1;
-                }
-            }
-            Some((text.to_lowercase(), end))
-        }
         Some(byte) if byte.is_ascii_alphabetic() || *byte == b'_' => {
-            let (word, end) = read_word(bytes, start)?;
+            let (word, end) = read_word(text, start)?;
             Some((word.to_lowercase(), end))
         }
         _ => None,
@@ -602,17 +596,11 @@ fn tokenize_alter(statement: &str) -> Vec<AlterToken> {
             }
             b'\'' => {
                 let end = skip_quoted(bytes, index, b'\'').unwrap_or(bytes.len());
-                let mut text = String::new();
-                let mut cursor = index + 1;
-                while cursor + 1 < end {
-                    if bytes[cursor] == b'\'' && bytes.get(cursor + 1) == Some(&b'\'') {
-                        text.push('\'');
-                        cursor += 2;
-                    } else {
-                        text.push(bytes[cursor] as char);
-                        cursor += 1;
-                    }
-                }
+                let inner_end = end.saturating_sub(1).max(index + 1);
+                let text = statement
+                    .get(index + 1..inner_end)
+                    .unwrap_or_default()
+                    .replace("''", "'");
                 tokens.push(AlterToken::Literal(text));
                 index = end;
             }
@@ -647,7 +635,7 @@ fn tokenize_alter(statement: &str) -> Vec<AlterToken> {
                 tokens.push(AlterToken::Number(statement[start..index].to_string()));
             }
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let (word, end) = read_word(bytes, index).unwrap_or_default();
+                let (word, end) = read_word(statement, index).unwrap_or_default();
                 tokens.push(AlterToken::Word(word));
                 index = end;
             }

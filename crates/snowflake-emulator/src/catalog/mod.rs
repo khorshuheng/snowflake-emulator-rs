@@ -173,6 +173,7 @@ impl From<&DeclaredColumn> for SidecarColumn {
             display: column.display.clone(),
             nullable: column.nullable,
             default_sql: column.default_sql.clone(),
+            default_locked: column.default_locked,
             identity: column.identity.as_ref().map(|identity| SidecarIdentity {
                 start: identity.start,
                 step: identity.step,
@@ -197,6 +198,7 @@ impl SidecarColumn {
             display: self.display,
             nullable: self.nullable,
             default_sql: self.default_sql,
+            default_locked: self.default_locked,
             identity: self.identity.map(|identity| ColumnIdentity {
                 start: identity.start,
                 step: identity.step,
@@ -236,6 +238,8 @@ struct SidecarColumn {
     nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_sql: Option<String>,
+    #[serde(default)]
+    default_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<SidecarIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,9 +350,15 @@ pub struct ConstraintDefinition {
     /// Storage keys of the constrained columns, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<String>,
-    /// `CHECK` expression, rendered as SQL.
+    /// `CHECK` expression, rendered as SQL exactly as the user wrote it (used
+    /// by `DESCRIBE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
+    /// The same `CHECK` expression after the engine's function/identifier
+    /// rewrites, used on the write path. `None` for constraints recorded before
+    /// this field existed (the expression is then used as-is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_sql: Option<String>,
     /// `FOREIGN KEY` target, rendered as `TABLE(COL, ...)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<String>,
@@ -364,6 +374,7 @@ impl ConstraintDefinition {
             kind: ConstraintKind::Check,
             columns,
             expression: Some(expression),
+            enforced_sql: None,
             references: None,
             rely: false,
         }
@@ -440,6 +451,7 @@ impl TableProperties {
                 kind: ConstraintKind::PrimaryKey,
                 columns: primary_key,
                 expression: None,
+                enforced_sql: None,
                 references: None,
                 rely: false,
             });
@@ -451,6 +463,7 @@ impl TableProperties {
                     kind: ConstraintKind::Unique,
                     columns: vec![column.name.clone()],
                     expression: None,
+                    enforced_sql: None,
                     references: None,
                     rely: false,
                 });
@@ -461,6 +474,7 @@ impl TableProperties {
                     kind: ConstraintKind::ForeignKey,
                     columns: vec![column.name.clone()],
                     expression: None,
+                    enforced_sql: None,
                     references: Some(references.clone()),
                     rely: false,
                 });
@@ -885,6 +899,10 @@ impl CatalogStore {
                             continue;
                         }
                         let table = table_entry.file_name().to_string_lossy().to_string();
+                        if table.starts_with('.') {
+                            // A clone staging directory left behind by a crash.
+                            continue;
+                        }
                         if table_entry.path().join("_delta_log").is_dir() {
                             pending.push((
                                 database.clone(),
@@ -979,15 +997,6 @@ impl CatalogStore {
             properties.constraints = TableProperties::derived_constraints(&columns);
         }
         Some((columns, properties))
-    }
-
-    fn write_sidecar(
-        &self,
-        path: &Path,
-        columns: &[DeclaredColumn],
-        properties: &TableProperties,
-    ) -> Result<(), EmulatorError> {
-        write_schema_sidecar(path, columns, properties)
     }
 
     /// Rewrite the stored Snowflake column types, used after `ALTER TABLE`.
@@ -1377,6 +1386,10 @@ impl CatalogStore {
     /// hidden `TIMESTAMP_TZ` offset columns intact. When `version` is given the
     /// copy is restored to that Delta version, which is how
     /// `CLONE ... AT|BEFORE (...)` reads Time Travel history.
+    ///
+    /// The copy is staged next to the target and swapped in only after it opens
+    /// successfully, so `OR REPLACE` never destroys the existing table (or the
+    /// source, when it is the same object) before the replacement exists.
     #[allow(clippy::too_many_arguments)]
     pub async fn clone_table(
         &self,
@@ -1394,10 +1407,18 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
+        let path = self.table_path(database, schema, table);
+        if same_path(source, &path) {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot clone table '{}' onto itself.",
+                properties.display(table)
+            )));
+        }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
-        if let Some(existing) = schema_provider.table(&key).await? {
-            if !is_emulator_table(&existing) {
+        let existing = schema_provider.table(&key).await?;
+        if let Some(existing) = &existing {
+            if !is_emulator_table(existing) {
                 return Err(EmulatorError::Sql(format!(
                     "Object '{}' already exists as VIEW.",
                     properties.display(table)
@@ -1408,22 +1429,49 @@ impl CatalogStore {
                     "{database}.{schema}.{table}"
                 )));
             }
+        }
+        let staging =
+            path.with_file_name(format!(".sfemu_clone_{}", uuid::Uuid::new_v4().simple()));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+        if let Err(error) = self
+            .prepare_clone(source, &staging, version, &mut columns, &properties)
+            .await
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if existing.is_some() {
             schema_provider.deregister_table(&key)?;
         }
-        let path = self.table_path(database, schema, table);
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        copy_dir(source, &path)?;
+        if let Err(error) = std::fs::rename(&staging, &path) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        let provider = SnowflakeTable::new(path, columns, properties).await?;
+        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        Ok(())
+    }
+
+    async fn prepare_clone(
+        &self,
+        source: &Path,
+        staging: &Path,
+        version: Option<u64>,
+        columns: &mut Vec<DeclaredColumn>,
+        properties: &TableProperties,
+    ) -> Result<(), EmulatorError> {
+        copy_dir(source, staging)?;
         if let Some(version) = version {
-            let source_table = load_table_for_alter(&path).await?;
-            source_table
-                .restore()
-                .with_version_to_restore(version)
-                .await?;
+            let staged = load_table_for_alter(staging).await?;
+            staged.restore().with_version_to_restore(version).await?;
             // A column added after the requested version does not exist in the
             // restored table; drop it from the clone's declaration.
-            let restored = load_table(&path).await?;
+            let restored = load_table(staging).await?;
             let restored_schema = restored
                 .table_provider()
                 .build()
@@ -1437,9 +1485,10 @@ impl CatalogStore {
                     .all(|field| restored_schema.field_with_name(field.name()).is_ok())
             });
         }
-        self.write_sidecar(&path, &columns, &properties)?;
-        let provider = SnowflakeTable::new(path, columns, properties).await?;
-        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
+        write_schema_sidecar(staging, columns, properties)?;
+        // Open the staged copy so a broken restore fails before the target is
+        // touched.
+        SnowflakeTable::new(staging.to_path_buf(), columns.clone(), properties.clone()).await?;
         Ok(())
     }
 
@@ -1459,6 +1508,23 @@ impl CatalogStore {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
+        }
+        if normalize(source_database) == normalize(target_database)
+            && normalize(source_schema) == normalize(target_schema)
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot clone schema '{source_database}.{source_schema}' onto itself."
+            )));
+        }
+        if !self
+            .schema_names(source_database)
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(source_schema))
+        {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{source_database}.{source_schema}"
+            )));
         }
         let exists = self
             .schema_names(target_database)
@@ -1492,8 +1558,9 @@ impl CatalogStore {
                 continue;
             };
             let columns = table.columns().to_vec();
-            let mut properties = table.properties().clone();
-            properties.display_name = Some(crate::model::types::snowflake_name(&name));
+            // The source display name (including a quoted spelling) is copied
+            // with the definition.
+            let properties = table.properties().clone();
             let source_path = self.table_path(source_database, source_schema, &name);
             self.clone_table(
                 target_database,
@@ -1538,6 +1605,19 @@ impl CatalogStore {
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
         validate_path_identifier("database", target)?;
+        if normalize(source) == normalize(target) {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot clone database '{source}' onto itself."
+            )));
+        }
+        if !self
+            .database_names()
+            .await
+            .iter()
+            .any(|candidate| candidate == &normalize(source))
+        {
+            return Err(EmulatorError::ObjectNotFound(source.to_string()));
+        }
         let exists = self
             .database_names()
             .await
@@ -2270,6 +2350,18 @@ fn truncate_for_message(value: &str) -> String {
     }
     let prefix: String = value.chars().take(LIMIT).collect();
     format!("{prefix}…")
+}
+
+/// Do two paths name the same location? Used to reject cloning an object onto
+/// itself before anything is removed.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 pub(crate) fn copy_dir(source: &Path, target: &Path) -> Result<(), EmulatorError> {
