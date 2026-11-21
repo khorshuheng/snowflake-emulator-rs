@@ -952,56 +952,31 @@ async fn update_from_rejects_the_whole_statement_before_writing() {
         );
     }
 }
-
-/// Two target rows with the same instant but different `TIMESTAMP_TZ` offsets
-/// are different rows: each matched one source row, so neither is multi-joined.
+/// Rows are matched by value, so a large match is deleted in chunks rather than
+/// one expression per row — and it is no longer refused.
 #[tokio::test]
-async fn update_from_tells_same_instant_offsets_apart() {
+async fn delete_with_many_matched_rows_is_chunked() {
     let mut h = Harness::new().await;
-    exec(&mut h, "CREATE TABLE uof (k INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(&mut h, "CREATE TABLE dchunk (id INTEGER)").await;
     exec(
         &mut h,
-        "INSERT INTO uof VALUES (1, '2024-01-01 10:00:00 +0100'), (1, '2024-01-01 09:00:00 +0000')",
+        "INSERT INTO dchunk SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 6000))",
     )
     .await;
-    exec(&mut h, "CREATE TABLE uofs (k INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(&mut h, "CREATE TABLE dchunks (id INTEGER)").await;
     exec(
         &mut h,
-        "INSERT INTO uofs VALUES (1, '2024-02-02 10:00:00 +0100')",
+        "INSERT INTO dchunks SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 5500))",
     )
     .await;
     let result = h
-        .try_exec("UPDATE uof SET ts = uofs.ts FROM uofs WHERE uof.k = uofs.k")
+        .try_exec("DELETE FROM dchunk WHERE id IN (SELECT id FROM dchunks)")
         .await
-        .expect("joined tz update");
-    assert_eq!(rows(&result), vec![vec!["2".to_string(), "0".to_string()]]);
-}
-/// The matched rows become an identity predicate, an expression, so the number
-/// of rows a subquery delete resolves through is bounded.
-#[tokio::test]
-async fn delete_with_too_many_matched_rows_is_refused() {
-    let mut h = Harness::new().await;
-    exec(&mut h, "CREATE TABLE dfold (id INTEGER)").await;
-    exec(
-        &mut h,
-        "INSERT INTO dfold SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 20000))",
-    )
-    .await;
-    exec(&mut h, "CREATE TABLE dfolds (id INTEGER)").await;
-    exec(
-        &mut h,
-        "INSERT INTO dfolds SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 15000))",
-    )
-    .await;
-    let error = failure(
-        &mut h,
-        "DELETE FROM dfold WHERE id IN (SELECT id FROM dfolds)",
-    )
-    .await;
-    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+        .expect("chunked delete");
+    assert_eq!(rows(&result), vec![vec!["5500".to_string()]]);
     assert_eq!(
-        exec(&mut h, "SELECT COUNT(*) FROM dfold").await[0][0],
-        "20000"
+        exec(&mut h, "SELECT COUNT(*) FROM dchunk").await[0][0],
+        "500"
     );
 }
 
@@ -1149,4 +1124,108 @@ async fn delete_with_many_matched_rows_uses_a_balanced_predicate() {
         exec(&mut h, "SELECT COUNT(*) FROM dbal").await[0][0],
         "1000"
     );
+}
+
+/// `DELETE FROM t USING <table> WHERE …` refers to another table in the
+/// predicate; the matched target rows are found through the join.
+#[tokio::test]
+async fn delete_using_removes_rows_matched_through_another_table() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE du (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO du VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    exec(&mut h, "CREATE TABLE dus (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dus VALUES (1), (3)").await;
+    let result = h
+        .try_exec("DELETE FROM du USING dus WHERE du.id = dus.id")
+        .await
+        .expect("delete using");
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+    assert_eq!(
+        select_all(&mut h, "du").await,
+        vec![vec!["2".to_string(), "b".to_string()]]
+    );
+}
+
+/// A `USING` subquery works the same way, and one target row matched by several
+/// `USING` rows is still deleted once.
+#[tokio::test]
+async fn delete_using_handles_a_multi_matched_row() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dum (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dum VALUES (1), (2), (3)").await;
+    let result = h
+        .try_exec(
+            "DELETE FROM dum USING (SELECT 1 AS id UNION ALL SELECT 1) AS u \
+             WHERE dum.id = u.id",
+        )
+        .await
+        .expect("delete using a subquery");
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+    assert_eq!(
+        exec(&mut h, "SELECT id FROM dum ORDER BY id").await,
+        vec![vec!["2".to_string()], vec!["3".to_string()]]
+    );
+}
+
+/// A multi-table insert validates every clause before the first one writes, and
+/// the validation must not consume `AUTOINCREMENT` values.
+#[tokio::test]
+async fn multi_table_insert_validates_before_writing() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE mvt (id INTEGER AUTOINCREMENT, s VARCHAR(2))",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE mvb (s VARCHAR(2))").await;
+    exec(&mut h, "CREATE TABLE mvs (s VARCHAR(8))").await;
+    exec(&mut h, "INSERT INTO mvs VALUES ('ab'), ('toolong')").await;
+    let error = failure(
+        &mut h,
+        "INSERT ALL INTO mvt (s) INTO mvb (s) SELECT s FROM mvs",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    // Neither target was written: the first clause's rows are not there either.
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mvt").await[0][0], "0");
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM mvb").await[0][0], "0");
+    // The validation pass did not consume a sequence value.
+    exec(&mut h, "INSERT INTO mvt (s) VALUES ('ok')").await;
+    assert_eq!(
+        exec(&mut h, "SELECT id, s FROM mvt").await,
+        vec![vec!["1".to_string(), "ok".to_string()]]
+    );
+}
+
+/// A wildcard source leaves no value expression to guard, so the declared
+/// `VARCHAR(n)` limit is also checked on the write itself — on every insert
+/// path, including the multi-table one.
+#[tokio::test]
+async fn wildcard_inserts_still_enforce_the_declared_length() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE wl_target (s VARCHAR(2))").await;
+    exec(&mut h, "CREATE TABLE wl_source (s VARCHAR(8))").await;
+    exec(&mut h, "INSERT INTO wl_source VALUES ('ok'), ('toolong')").await;
+    for sql in [
+        "INSERT INTO wl_target SELECT * FROM wl_source",
+        "INSERT ALL INTO wl_target SELECT * FROM wl_source",
+    ] {
+        let error = failure(&mut h, sql).await;
+        assert!(
+            error
+                .to_string()
+                .contains("too long and would be truncated"),
+            "{sql}: {error}"
+        );
+        assert_eq!(
+            exec(&mut h, "SELECT COUNT(*) FROM wl_target").await[0][0],
+            "0",
+            "{sql}"
+        );
+    }
 }

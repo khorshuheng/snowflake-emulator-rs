@@ -13,7 +13,7 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 
 | Rule | Where it is enforced |
 |---|---|
-| `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); CTAS and other writes are caught in `catalog::write_batches` |
+| `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); a wildcard source leaves no expression to guard, so the provider checks the projected columns on the write itself (`TextLengthCheckExec`); CTAS and other writes are caught in `catalog::write_batches` |
 | `NOT NULL` | `INSERT` via `NotNullCheckExec`; `UPDATE` via the Delta table's own not-null constraint (the error text is Delta's, not Snowflake's `100072`); `UPDATE … FROM` checks the computed row before the first write |
 | `NUMBER(p,s)` precision/scale | Arrow casts inside the write path |
 | text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | every value written to a `BINARY` column goes through `sf_binary_from_hex`, which decodes text and passes binary through: `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES`/`INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM` |
@@ -58,13 +58,12 @@ budget as a backstop. The target alias is replaced by the table name because
 DataFusion cannot resolve an alias in a `DELETE`.
 
 **Ordering.** The two halves are separate Delta commits, so the rewrite runs the
-insertion *first* whenever the rows to delete can be pinned by value (every
-matched row's visible columns plus its hidden `TIMESTAMP_TZ` offsets, up to
-`MAX_IDENTITY_ROWS`). A rejected insertion — a value rule, a cast, an unknown
-column — then changes nothing, instead of leaving the deletion committed. The
-deletion that follows is a single values-based commit. Above the pinning limit
-the pair falls back to Snowflake's written order (delete, then insert), and only
-then can a failing insertion strand the deletion.
+insertion *first*, with the rows to delete pinned by value (every matched row's
+visible columns plus its hidden `TIMESTAMP_TZ` offsets, in chunks). A rejected
+insertion — a value rule, a cast, an unknown column — then changes nothing,
+instead of leaving the deletion committed. The deletion that follows applies the
+pinned rows; a writer failure part-way through the chunks leaves the remaining
+rows in place rather than removing the wrong ones.
 
 ### Multi-table `INSERT`
 
@@ -85,11 +84,16 @@ the `TRUNCATE` statements `OVERWRITE` emits are not part of the total. The page
 does not document the shape Snowflake returns for a multi-table insert, so the
 single `number of rows inserted` column is kept.
 
-**Not atomic across targets.** Each `INTO` clause is its own `INSERT` against its
-own table, so a value error in a later clause leaves the earlier clauses
-committed; there is no transaction that spans several tables. The source query is
-the same for every clause, so a source that does not resolve fails before the
-first clause writes anything.
+**Validated before the first write.** A multi-table insert commits one target at
+a time, so every clause's values are evaluated (with `AUTOINCREMENT` reservation
+disabled) before the first clause writes: a value that a rule rejects — the
+declared length, hex text, JSON canonicalisation, a cast — leaves every target
+untouched. Only a writer/IO failure between the per-target commits can still
+leave a partial result; that needs a transaction spanning several Delta tables.
+
+An `INTO` clause with no value list projects the source columns explicitly rather
+than with `*`, so the per-value rules still see every column; a wildcard source
+is caught by the write-time length check (see the value rules table).
 
 ## `UPDATE … FROM`
 
@@ -146,7 +150,7 @@ Not supported: repeating the target table in `FROM` *without* an alias (the two
 references become indistinguishable in the generated query, so the statement is
 refused; `FROM target AS alias` works), and a `JOIN` inside the target clause.
 
-## `DELETE` predicates
+## `DELETE` predicates and `USING`
 
 DataFusion calls the table provider with the filters it could push into the
 scan, and a predicate it cannot push leaves the provider with **no filter at
@@ -163,11 +167,15 @@ by evaluating the predicate itself:
 * matching every row becomes a predicate-free `DELETE FROM t`;
 * a selective predicate without a subquery is executed as written — a case in
   which the planner provably keeps a filter;
-* a selective predicate *with* a subquery is reduced to an identity predicate
-  over the rows it matched (every visible column plus the hidden
-  `TIMESTAMP_TZ` offsets, up to `MAX_IDENTITY_ROWS`), so `EXISTS`, `IN` and
-  scalar-subquery predicates never reach the planner's join rewrite. Above the
-  limit the statement is refused rather than risk the dropped filter.
+* a selective predicate *with* a subquery is reduced to identity predicates over
+  the rows it matched (every visible column plus the hidden `TIMESTAMP_TZ`
+  offsets), so `EXISTS`, `IN` and scalar-subquery predicates never reach the
+  planner's join rewrite. The rows are matched by value, so a large set is
+  applied in chunks of `IDENTITY_CHUNK` — one commit per chunk;
+* `DELETE FROM t USING <table or query>[, …] WHERE …` is the joined form: the
+  matched target rows are found through the join and deleted the same way. A
+  `USING` relation that repeats the target's name needs an alias, because the
+  identity columns are qualified with the target reference.
 
 ## Statements in one request
 
@@ -180,8 +188,8 @@ statement count the client sent, not against the number a rewrite produced.
 
 ## Still missing
 
-A conditional overwrite whose deletion matches more than `MAX_IDENTITY_ROWS`
-rows, and a multi-table insert that fails on its second or later clause: both
-fall back to committing one part at a time. A statement-level transaction would
-remove the first (the rewrite already pins what it can) and would need a
-transaction that spans several Delta tables for the second.
+A multi-table insert that fails on its second or later clause can still leave the
+earlier clauses committed: the values of every clause are evaluated before the
+first one writes, so a rejected value changes nothing, but a writer/IO failure
+between the per-target commits is not rolled back. That needs a transaction
+spanning several Delta tables, which the storage layer does not offer.

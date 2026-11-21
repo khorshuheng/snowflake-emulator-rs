@@ -301,6 +301,17 @@ impl Engine {
                 results.push(insert);
                 continue;
             }
+            // A multi-table insert commits one target at a time, so every
+            // clause's values are evaluated before the first one writes: a value
+            // a rule rejects then leaves every target untouched. The shared
+            // source is evaluated once per clause for this.
+            if kind == Some(dml_rewrite::SplitKind::MultiTableInsert) && !request.describe_only {
+                for statement in &statements[start..end] {
+                    if let Statement::Insert(insert) = statement {
+                        Box::pin(self.validate_insert(session, insert, &request)).await?;
+                    }
+                }
+            }
             for (offset, statement) in statements[start..end].iter_mut().enumerate() {
                 let or_alter = or_alter_flags.get(start + offset).copied().unwrap_or(false);
                 let result = Box::pin(self.run_statement(
@@ -470,7 +481,7 @@ impl Engine {
         // The insert runs before the delete for the pinned case, and the delete
         // first otherwise; only one of them borrows the session at a time.
         match snapshot {
-            Some(dml_rewrite::DeletePlan::Nothing) => {
+            dml_rewrite::DeletePlan::Nothing => {
                 let inserted = Box::pin(self.run_statement(
                     session,
                     insert_statement,
@@ -483,7 +494,7 @@ impl Engine {
                     QueryResult::dml(Uuid::new_v4().to_string(), StatementKind::Delete, vec![0]);
                 Ok(Some((deleted, inserted)))
             }
-            Some(dml_rewrite::DeletePlan::ByIdentity(filter)) => {
+            dml_rewrite::DeletePlan::ByIdentity(filters) => {
                 let inserted = Box::pin(self.run_statement(
                     session,
                     insert_statement,
@@ -492,7 +503,7 @@ impl Engine {
                     false,
                 ))
                 .await?;
-                let deleted = self.delete_by_identity(session, delete, filter).await?;
+                let deleted = self.delete_by_identity(session, delete, &filters).await?;
                 let deleted = QueryResult::dml(
                     Uuid::new_v4().to_string(),
                     StatementKind::Delete,
@@ -527,7 +538,7 @@ impl Engine {
         &self,
         session: &mut Session,
         delete: &datafusion::sql::sqlparser::ast::Delete,
-        filter: datafusion::logical_expr::Expr,
+        filters: &[datafusion::logical_expr::Expr],
     ) -> Result<u64, EmulatorError> {
         // `plan_delete` only takes this path for a single plain-table target.
         let tables = match &delete.from {
@@ -550,19 +561,24 @@ impl Engine {
                 "{database}.{schema}.{table}"
             )));
         };
+        // The matched rows are applied in chunks; each chunk is one commit.
         let state = session.context.state();
-        let plan = provider.delete_from(&state, vec![filter]).await?;
-        let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
-        Ok(batches
-            .first()
-            .and_then(|batch| batch.column_by_name("count"))
-            .and_then(|column| {
-                column
-                    .as_any()
-                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-            })
-            .and_then(|values| values.iter().flatten().next())
-            .unwrap_or(0))
+        let mut deleted = 0u64;
+        for filter in filters {
+            let plan = provider.delete_from(&state, vec![filter.clone()]).await?;
+            let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+            deleted += batches
+                .first()
+                .and_then(|batch| batch.column_by_name("count"))
+                .and_then(|column| {
+                    column
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+                })
+                .and_then(|values| values.iter().flatten().next())
+                .unwrap_or(0);
+        }
+        Ok(deleted)
     }
 
     async fn execute_statement(
@@ -723,46 +739,8 @@ impl Engine {
                         ))
                         .await
                     }
-                    dml_rewrite::DeletePlan::ByIdentity(filter) => {
-                        // `plan_delete` only takes this branch for a single
-                        // plain-table target.
-                        let tables = match &delete.from {
-                            datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(tables)
-                            | datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(tables) => {
-                                tables
-                            }
-                        };
-                        let Some(datafusion::sql::sqlparser::ast::TableFactor::Table {
-                            name, ..
-                        }) = tables.first().map(|table| &table.relation)
-                        else {
-                            return Err(EmulatorError::Unsupported(
-                                "DELETE requires a plain target table".to_string(),
-                            ));
-                        };
-                        let (database, schema, table) = resolve_table_name(name, session)?;
-                        let Some(provider) = self
-                            .lookup_table_provider(session, &database, &schema, &table)
-                            .await
-                        else {
-                            return Err(EmulatorError::ObjectNotFound(format!(
-                                "{database}.{schema}.{table}"
-                            )));
-                        };
-                        let state = session.context.state();
-                        let plan = provider.delete_from(&state, vec![filter]).await?;
-                        let batches =
-                            datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
-                        let deleted = batches
-                            .first()
-                            .and_then(|batch| batch.column_by_name("count"))
-                            .and_then(|column| {
-                                column
-                                    .as_any()
-                                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-                            })
-                            .and_then(|values| values.iter().flatten().next())
-                            .unwrap_or(0);
+                    dml_rewrite::DeletePlan::ByIdentity(filters) => {
+                        let deleted = self.delete_by_identity(session, &delete, &filters).await?;
                         Ok(QueryResult::dml(
                             Uuid::new_v4().to_string(),
                             StatementKind::Delete,
@@ -2267,28 +2245,11 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut insert = insert.clone();
-        let defaults_applied = self
-            .apply_insert_defaults(session, &mut insert, request)
+        let prepared = self
+            .prepare_insert(session, &mut insert, request, true)
             .await?;
-        let source_is_values = matches!(
-            insert.source.as_ref().map(|source| source.body.as_ref()),
-            Some(SetExpr::Values(_))
-        );
-        let tz_rewritten =
-            insert_rewrite::rewrite_insert_tz(self, session, &mut insert, request.bindings).await?;
-        let binary_rewritten =
-            insert_rewrite::rewrite_insert_binary(self, session, &mut insert, request.bindings)
-                .await?;
-        let variant_rewritten =
-            insert_rewrite::rewrite_insert_variant(self, session, &mut insert, request.bindings)
-                .await?;
-        let length_guarded = self.guard_insert_text_lengths(session, &mut insert).await?;
-        let rewritten = defaults_applied
-            || tz_rewritten
-            || binary_rewritten
-            || variant_rewritten
-            || length_guarded;
-        let bindings_inlined = tz_rewritten && source_is_values;
+        let rewritten = prepared.rewritten;
+        let bindings_inlined = prepared.bindings_inlined;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
         if rewritten {
@@ -2311,6 +2272,65 @@ impl Engine {
         }
     }
 
+    /// Apply the value rewrites an `INSERT` needs before it is planned.
+    ///
+    /// `reserve` controls whether an `AUTOINCREMENT`/`IDENTITY` column takes
+    /// sequence values: a validation pass must not consume them.
+    async fn prepare_insert(
+        &self,
+        session: &mut Session,
+        insert: &mut datafusion::sql::sqlparser::ast::Insert,
+        request: &ExecuteRequest<'_>,
+        reserve: bool,
+    ) -> Result<PreparedInsert, EmulatorError> {
+        let defaults_applied = self
+            .apply_insert_defaults(session, insert, request, reserve)
+            .await?;
+        let source_is_values = matches!(
+            insert.source.as_ref().map(|source| source.body.as_ref()),
+            Some(SetExpr::Values(_))
+        );
+        let tz_rewritten =
+            insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        let binary_rewritten =
+            insert_rewrite::rewrite_insert_binary(self, session, insert, request.bindings).await?;
+        let variant_rewritten =
+            insert_rewrite::rewrite_insert_variant(self, session, insert, request.bindings).await?;
+        let length_guarded = self.guard_insert_text_lengths(session, insert).await?;
+        Ok(PreparedInsert {
+            rewritten: defaults_applied
+                || tz_rewritten
+                || binary_rewritten
+                || variant_rewritten
+                || length_guarded,
+            bindings_inlined: tz_rewritten && source_is_values,
+        })
+    }
+
+    /// Evaluate an `INSERT`'s source without writing, so a value a rule rejects
+    /// fails before any target table is touched.
+    ///
+    /// Used by the multi-table insert, whose clauses commit one target at a time:
+    /// validating them all first is the closest the emulator gets to the atomic
+    /// statement Snowflake runs. It costs one extra evaluation of the shared
+    /// source per clause.
+    async fn validate_insert(
+        &self,
+        session: &mut Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<(), EmulatorError> {
+        let mut prepared = insert.clone();
+        self.prepare_insert(session, &mut prepared, request, false)
+            .await?;
+        let Some(source) = prepared.source.as_deref() else {
+            return Ok(());
+        };
+        let sql = format!("SELECT * FROM ({source}) AS __sf_validate");
+        let (_, _, _) = self.execute_query_data(session, &sql, request).await?;
+        Ok(())
+    }
+
     /// Fill columns omitted by `INSERT` with their declared `DEFAULT`.
     ///
     /// Snowflake applies a column default when the column is missing from the
@@ -2320,6 +2340,7 @@ impl Engine {
         session: &mut Session,
         insert: &mut datafusion::sql::sqlparser::ast::Insert,
         request: &ExecuteRequest<'_>,
+        reserve: bool,
     ) -> Result<bool, EmulatorError> {
         use datafusion::sql::sqlparser::ast::{ObjectNamePart, TableObject};
 
@@ -2531,28 +2552,36 @@ impl Engine {
             let Some(identity) = &column.identity else {
                 continue;
             };
+            // A validation pass starts at the declared origin instead of
+            // consuming sequence values it will never insert.
             if omitted_here {
-                let base = self
-                    .reserve_identity_block(
+                let first = if reserve {
+                    self.reserve_identity_block(
                         session, request, &database, &schema, &table, column, identity, fill_count,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    identity.start
+                };
                 fills.push((
                     column.name.clone(),
                     Fill::Sequence {
-                        first: base,
+                        first,
                         step: identity.step,
                     },
                 ));
             }
             if marked_here {
                 let markers = marker_occurrences(&markers, &target_names, &column.name);
-                let base = self
-                    .reserve_identity_block(
+                let first = if reserve {
+                    self.reserve_identity_block(
                         session, request, &database, &schema, &table, column, identity, markers,
                     )
-                    .await?;
-                marker_sequences.push((column.name.clone(), base, identity.step));
+                    .await?
+                } else {
+                    identity.start
+                };
+                marker_sequences.push((column.name.clone(), first, identity.step));
             }
         }
         if fills.is_empty() && marker_sequences.is_empty() && !has_marker {
@@ -4745,6 +4774,14 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
         identity.order = false;
     }
     Ok(identity)
+}
+
+/// What [`Engine::prepare_insert`] changed, so the caller knows whether the
+/// rewritten statement has to replace the original and whether the bindings were
+/// inlined into it.
+struct PreparedInsert {
+    rewritten: bool,
+    bindings_inlined: bool,
 }
 
 fn sequence_literal(value: i64) -> SqlExpr {

@@ -474,6 +474,11 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
     let mut named_source = source.clone();
     alias_source_projections(&mut named_source);
     let source_sql = named_source.to_string();
+    // An `INTO` clause that lists no values takes the source columns in order.
+    // They are named explicitly rather than with `*`, because the value rules
+    // that run later (the declared length, hex text, JSON canonicalisation) are
+    // matched by projection position.
+    let source_names = source_projection_names(&named_source);
 
     let mut statements = Vec::new();
     if overwrite {
@@ -515,7 +520,10 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
                     .map(|value| positional_alias(value, &named_source))
                     .collect::<Vec<_>>()
                     .join(", "),
-                None => "*".to_string(),
+                None => match &source_names {
+                    Some(names) => names.join(", "),
+                    None => "*".to_string(),
+                },
             };
             let where_clause = match &filter {
                 Some(filter) => format!(" WHERE {filter}"),
@@ -575,6 +583,28 @@ fn alias_source_projections(query: &mut Query) {
             alias: Ident::with_quote('"', alias),
         };
     }
+}
+
+/// The derived table's column names, when every projection is named.
+///
+/// `None` for a wildcard, whose columns are only known to the planner.
+fn source_projection_names(query: &Query) -> Option<Vec<String>> {
+    let SetExpr::Select(select) = &*query.body else {
+        return None;
+    };
+    select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => {
+                Some(Ident::with_quote(alias.quote_style.unwrap_or('"'), &alias.value).to_string())
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                Some(Ident::with_quote('"', expr.to_string()).to_string())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Resolve Snowflake's positional source alias, `$1` … `$n`.
@@ -833,14 +863,15 @@ pub enum DeletePlan {
     Everything,
     /// A selective predicate the planner keeps as a filter.
     Filtered,
-    /// A selective subquery predicate, reduced to an identity predicate over the
-    /// matched rows.
-    ByIdentity(datafusion::logical_expr::Expr),
+    /// A selective subquery (or joined) predicate, reduced to identity
+    /// predicates over the matched rows, one balanced expression per chunk.
+    ByIdentity(Vec<datafusion::logical_expr::Expr>),
 }
 
-/// How many rows a `DELETE` may reduce to an identity predicate. The predicate
-/// is an expression, so it cannot grow with the table.
-const MAX_IDENTITY_ROWS: usize = 10_000;
+/// How many rows one identity expression covers. The rows are matched by value,
+/// and an expression over the whole set would be both huge and deep, so the
+/// deletion is applied in chunks.
+const IDENTITY_CHUNK: usize = 5_000;
 
 /// Decide how a `DELETE` reaches the storage layer.
 pub async fn plan_delete(
@@ -864,13 +895,8 @@ pub async fn plan_snapshot_delete(
     session: &mut crate::engine::session::Session,
     request: &crate::engine::ExecuteRequest<'_>,
     delete: &Delete,
-) -> Result<Option<DeletePlan>, EmulatorError> {
-    match plan_delete_mode(engine, session, request, delete, true).await? {
-        DeletePlan::Nothing => Ok(Some(DeletePlan::Nothing)),
-        DeletePlan::ByIdentity(filter) => Ok(Some(DeletePlan::ByIdentity(filter))),
-        // Reached only when the matched rows could not be pinned.
-        DeletePlan::Everything | DeletePlan::Filtered => Ok(None),
-    }
+) -> Result<DeletePlan, EmulatorError> {
+    plan_delete_mode(engine, session, request, delete, true).await
 }
 
 async fn plan_delete_mode(
@@ -883,14 +909,46 @@ async fn plan_delete_mode(
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
     };
-    // A joined target or a `USING` relation is not a shape this rewrite covers;
-    // the planner does not support it either.
+    // A joined target is not a Snowflake shape; `USING` is the way to refer to
+    // other tables (see below).
     if tables.len() != 1 || !tables[0].joins.is_empty() {
         return Err(EmulatorError::Unsupported(
             "DELETE with more than one target table is not supported".to_string(),
         ));
     }
-    let table = tables[0].relation.to_string();
+    let target = &tables[0].relation;
+    let target_reference = match target {
+        TableFactor::Table { name, alias, .. } => alias
+            .as_ref()
+            .map(|alias| alias.name.value.clone())
+            .unwrap_or_else(|| object_name_last(name)),
+        TableFactor::Derived {
+            alias: Some(alias), ..
+        } => alias.name.value.clone(),
+        _ => String::new(),
+    };
+    let mut from_sql = tables[0].to_string();
+    // `DELETE FROM t USING <additional_table_or_query>[, …]`: the predicate may
+    // refer to the `USING` relations, so the matched rows are found through the
+    // join. Repeating the target name would make it ambiguous.
+    if let Some(using) = delete.using.as_ref().filter(|using| !using.is_empty()) {
+        for relation in using {
+            let mut relations = Vec::new();
+            collect_relations(relation, &mut relations);
+            if relations
+                .iter()
+                .any(|relation| relation.eq_ignore_ascii_case(&target_reference))
+            {
+                return Err(EmulatorError::Unsupported(
+                    "DELETE … USING that repeats the target table needs an alias".to_string(),
+                ));
+            }
+            from_sql.push_str(", ");
+            from_sql.push_str(&relation.to_string());
+        }
+    }
+    let is_using = from_sql != tables[0].to_string();
+    let target_sql = target.to_string();
     let Some(selection) = &delete.selection else {
         return Ok(DeletePlan::Everything);
     };
@@ -898,17 +956,36 @@ async fn plan_delete_mode(
         engine,
         session,
         request,
-        &format!("SELECT COUNT(*) FROM {table}"),
+        &format!("SELECT COUNT(*) FROM {target_sql}"),
     )
     .await?;
     if total == 0 {
         return Ok(DeletePlan::Nothing);
     }
+    if is_using {
+        // The join multiplies rows, so a count cannot say whether every target
+        // row matched; the rows themselves decide.
+        let chunks = identity_chunks(
+            engine,
+            session,
+            request,
+            delete,
+            &from_sql,
+            &target_reference,
+            false,
+        )
+        .await?;
+        return Ok(if chunks.is_empty() {
+            DeletePlan::Nothing
+        } else {
+            DeletePlan::ByIdentity(chunks)
+        });
+    }
     let matched = count_rows(
         engine,
         session,
         request,
-        &format!("SELECT COUNT(*) FROM {table} WHERE ({selection})"),
+        &format!("SELECT COUNT(*) FROM {target_sql} WHERE ({selection})"),
     )
     .await?;
     if matched == 0 {
@@ -920,26 +997,65 @@ async fn plan_delete_mode(
         }
         // Every row goes, but the rows the caller is about to insert must
         // survive, so they are pinned by value.
-        return Ok(
-            match identity_filter(engine, session, request, delete, &table, true).await? {
-                Some(filter) => DeletePlan::ByIdentity(filter),
-                None => DeletePlan::Everything,
-            },
-        );
+        return Ok(DeletePlan::ByIdentity(
+            identity_chunks(
+                engine,
+                session,
+                request,
+                delete,
+                &from_sql,
+                &target_reference,
+                true,
+            )
+            .await?,
+        ));
     }
     if snapshot || contains_subquery(selection) {
-        return match identity_filter(engine, session, request, delete, &table, false).await? {
-            Some(filter) => Ok(DeletePlan::ByIdentity(filter)),
-            // A snapshot can fall back to the written order; the plain path may
-            // not, because the planner would drop the predicate.
-            None if snapshot => Ok(DeletePlan::Filtered),
-            None => Err(EmulatorError::Unsupported(format!(
-                "DELETE matched more than {MAX_IDENTITY_ROWS} rows through a subquery; it \
-                 cannot be reduced to a storage predicate"
-            ))),
-        };
+        return Ok(DeletePlan::ByIdentity(
+            identity_chunks(
+                engine,
+                session,
+                request,
+                delete,
+                &from_sql,
+                &target_reference,
+                false,
+            )
+            .await?,
+        ));
     }
     Ok(DeletePlan::Filtered)
+}
+
+/// Relation references of a `FROM` entry, so a self-reference is detected.
+fn collect_relations(
+    from: &datafusion::sql::sqlparser::ast::TableWithJoins,
+    out: &mut Vec<String>,
+) {
+    let mut factors = vec![&from.relation];
+    factors.extend(from.joins.iter().map(|join| &join.relation));
+    for factor in factors {
+        match factor {
+            TableFactor::Table { name, alias, .. } => out.push(
+                alias
+                    .as_ref()
+                    .map(|alias| alias.name.value.clone())
+                    .unwrap_or_else(|| object_name_last(name)),
+            ),
+            TableFactor::Derived {
+                alias: Some(alias), ..
+            } => out.push(alias.name.value.clone()),
+            _ => {}
+        }
+    }
+}
+
+fn object_name_last(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
+        .next_back()
+        .unwrap_or_default()
 }
 
 /// The `OR` of the matched rows, each `AND` of its identity columns.
@@ -947,18 +1063,19 @@ async fn plan_delete_mode(
 /// Every visible column takes part, plus the hidden `TIMESTAMP_TZ` offsets, so a
 /// row is selected exactly rather than through a predicate the planner might
 /// rewrite.
-async fn identity_filter(
+async fn identity_chunks(
     engine: &crate::engine::Engine,
     session: &mut crate::engine::session::Session,
     request: &crate::engine::ExecuteRequest<'_>,
     delete: &Delete,
-    table: &str,
+    from_sql: &str,
+    target_reference: &str,
     everything: bool,
-) -> Result<Option<datafusion::logical_expr::Expr>, EmulatorError> {
+) -> Result<Vec<datafusion::logical_expr::Expr>, EmulatorError> {
     use datafusion::logical_expr::{Expr as Logical, col, lit};
 
     let Some(selection) = &delete.selection else {
-        return Ok(Some(lit(true)));
+        return Ok(Vec::new());
     };
     let declared = declared_columns(engine, session, delete).await?;
     let mut identity = declared
@@ -980,15 +1097,20 @@ async fn identity_filter(
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let quoted = crate::model::ident::quote(column);
+            // Qualified, because a `USING` relation may share a column name.
+            let qualified = format!(
+                "{}.{}",
+                crate::model::ident::quote(target_reference),
+                crate::model::ident::quote(column)
+            );
             if crate::model::types::is_hidden_column(column) {
                 // The result layer strips a column whose name looks hidden.
                 format!(
-                    "{quoted} AS {}",
+                    "{qualified} AS {}",
                     crate::model::ident::quote(&format!("del_ident_{index}"))
                 )
             } else {
-                quoted.to_string()
+                qualified
             }
         })
         .collect::<Vec<_>>()
@@ -998,16 +1120,11 @@ async fn identity_filter(
     } else {
         format!("({selection})")
     };
-    let sql = format!("SELECT {projection} FROM {table} WHERE {predicate}");
+    let sql = format!("SELECT {projection} FROM {from_sql} WHERE {predicate}");
     let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
-    let mut rows = 0usize;
     let mut predicates = Vec::new();
     for batch in &batches {
         for row in 0..batch.num_rows() {
-            rows += 1;
-            if rows > MAX_IDENTITY_ROWS {
-                return Ok(None);
-            }
             let mut matches = vec![lit(true)];
             for (index, column) in identity.iter().enumerate() {
                 let value =
@@ -1027,7 +1144,10 @@ async fn identity_filter(
             );
         }
     }
-    Ok(Some(or_all(predicates)))
+    Ok(predicates
+        .chunks(IDENTITY_CHUNK)
+        .map(|chunk| or_all(chunk.to_vec()))
+        .collect())
 }
 
 /// The declared columns of the `DELETE` target.

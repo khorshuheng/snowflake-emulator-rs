@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{RecordBatch, UInt64Array};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -556,6 +556,27 @@ impl TableProvider for SnowflakeTable {
         } else {
             Arc::new(NotNullCheckExec::new(projected, required))
         };
+        // The value rewrites guard a `VARCHAR(n)` column on the expression they
+        // can see; a wildcard source (`INSERT … SELECT *`) leaves the columns to
+        // the planner, so the limit is also enforced on the write itself.
+        let limits = self
+            .mappings
+            .iter()
+            .zip(self.columns.iter())
+            .filter_map(|(mapping, column)| match column.snowflake_type {
+                crate::model::types::SnowflakeType::Text {
+                    length: Some(length),
+                } if length < crate::model::types::DEFAULT_VARCHAR_LENGTH => {
+                    Some((mapping.storage_name.clone(), length))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let projected: Arc<dyn ExecutionPlan> = if limits.is_empty() {
+            projected
+        } else {
+            Arc::new(TextLengthCheckExec::new(projected, limits))
+        };
         provider.insert_into(state, projected, insert_op).await
     }
 
@@ -640,6 +661,114 @@ fn delta_session() -> Arc<dyn Session> {
     Arc::new(deltalake::delta_datafusion::create_session_state_with_spill_config(None, None))
 }
 
+/// Rejects a batch that carries a value longer than its declared `VARCHAR(n)`.
+///
+/// A wildcard source reaches the provider without any per-value expression to
+/// guard, so the limit has to be checked here as well; the error is the same
+/// `100078` the expression guard raises.
+struct TextLengthCheckExec {
+    input: Arc<dyn ExecutionPlan>,
+    /// `(column, declared length)` pairs.
+    limits: Vec<(String, u64)>,
+    properties: Arc<PlanProperties>,
+}
+
+impl TextLengthCheckExec {
+    fn new(input: Arc<dyn ExecutionPlan>, limits: Vec<(String, u64)>) -> Self {
+        let schema = input.schema();
+        let properties = PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            input.properties().partitioning.clone(),
+            EmissionType::Incremental,
+            input.properties().boundedness,
+        );
+        Self {
+            input,
+            limits,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl ExecutionPlan for TextLengthCheckExec {
+    fn name(&self) -> &str {
+        "TextLengthCheckExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn PhysicalExpr>,
+        ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let input = children.pop().ok_or_else(|| {
+            DataFusionError::Internal("TextLengthCheckExec needs one child".into())
+        })?;
+        Ok(Arc::new(TextLengthCheckExec::new(
+            input,
+            self.limits.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let limits = self.limits.clone();
+        let stream = self.input.execute(partition, context)?;
+        let schema = stream.schema();
+        use futures::StreamExt;
+        let checked = stream.map(move |batch| {
+            let batch = batch?;
+            for (name, limit) in &limits {
+                let Some(column) = batch.column_by_name(name) else {
+                    continue;
+                };
+                for text in text_values(column) {
+                    if text.chars().count() as u64 > *limit {
+                        let shown = text.chars().take(32).collect::<String>();
+                        return Err(crate::error::EmulatorError::too_long_datafusion(&shown));
+                    }
+                }
+            }
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, checked)))
+    }
+}
+
+/// A string column's values, ignoring NULLs. A non-string column yields nothing.
+fn text_values(column: &ArrayRef) -> Vec<String> {
+    use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
+    let any = column.as_any();
+    if let Some(values) = any.downcast_ref::<StringArray>() {
+        return values.iter().flatten().map(str::to_string).collect();
+    }
+    if let Some(values) = any.downcast_ref::<StringViewArray>() {
+        return values.iter().flatten().map(str::to_string).collect();
+    }
+    if let Some(values) = any.downcast_ref::<LargeStringArray>() {
+        return values.iter().flatten().map(str::to_string).collect();
+    }
+    Vec::new()
+}
+
 /// Rejects batches that carry `NULL` in a `NOT NULL` column.
 ///
 /// DataFusion and the Delta writer both accept `NULL`s for Arrow fields that are
@@ -664,6 +793,18 @@ impl NotNullCheckExec {
             required,
             properties: Arc::new(properties),
         }
+    }
+}
+
+impl fmt::Debug for TextLengthCheckExec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TextLengthCheckExec")
+    }
+}
+
+impl DisplayAs for TextLengthCheckExec {
+    fn fmt_as(&self, _type: DisplayFormatType, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "TextLengthCheckExec: {:?}", self.limits)
     }
 }
 
