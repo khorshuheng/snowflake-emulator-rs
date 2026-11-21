@@ -80,10 +80,8 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
   `IFF`)
-- Time Travel (`AT`/`BEFORE`), `CHANGES` (change tracking), `RESAMPLE`,
-  `MATCH_RECOGNIZE`, `SEMANTIC_VIEW`, `TABLE(RESULT_SCAN(...))`, and correlated
-  `LATERAL` subqueries. These report an error instead of being ignored; an
-  `AT`/`BEFORE` clause used to be dropped silently and return the current rows
+- `RESAMPLE`, `MATCH_RECOGNIZE`, `SEMANTIC_VIEW`, and correlated `LATERAL`
+  subqueries. These report an error instead of being ignored
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -515,6 +513,39 @@ nothing is materialized. This matches Snowflake's documented
   (and only that session). A temporary table that shadows a permanent one is
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
+
+## Time Travel and change tracking
+
+Tables are Delta tables, so every write leaves a version behind and the history is
+already on disk. `AT` / `BEFORE` read one of those versions
+(<https://docs.snowflake.com/en/sql-reference/constructs/at-before>):
+
+```sql
+SELECT * FROM orders AT(TIMESTAMP => '2024-05-01 09:00:00'::TIMESTAMP_TZ);
+SELECT * FROM orders BEFORE(STATEMENT => '0190f8…');
+SELECT * FROM orders AT(OFFSET => -3600);          -- seconds relative to now
+```
+
+- `TIMESTAMP` picks the newest version committed at or before that instant;
+  `OFFSET` is a number of seconds relative to now; `STATEMENT` resolves to the
+  commit made by that statement of the current session (`BEFORE(STATEMENT)`
+  steps one version back). Timestamps use the session timezone for literals
+  without one.
+- The result has the schema the table had *then*: a column added afterwards is
+  not selected, as in Snowflake.
+- The retention window is the table's `DATA_RETENTION_TIME_IN_DAYS` (one day for
+  permanent tables, zero for transient and temporary ones). Expired versions
+  fail with "Time Travel data has expired", and the emulator purges data files
+  outside the window after each write.
+- `CHANGES(...) AT(...) [END(...)]` returns the rows that differ between two
+  versions with `_METADATA$ACTION`, `_METADATA$ISUPDATE` and
+  `_METADATA$ROW_ID`. Tables have no enforced primary keys, so — as Snowflake
+  documents for a table without one — an update appears as a `DELETE` plus an
+  `INSERT` with `_METADATA$ISUPDATE = FALSE`.
+- `TABLE(RESULT_SCAN('<statement id>'))` and
+  `TABLE(RESULT_SCAN(LAST_QUERY_ID()))` re-read one of the last ten results of
+  the session. Both the statement history and those results live in memory, so
+  they do not survive a restart.
 
 ## Query syntax
 

@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex};
 
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
@@ -42,6 +43,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
+use crate::engine::time_travel;
 use crate::error::EmulatorError;
 use crate::model::ident;
 use crate::model::types::HIDDEN_PREFIX;
@@ -54,15 +56,52 @@ pub struct Relation {
     pub columns: Vec<String>,
 }
 
-/// `WITH` bindings visible to the query being rewritten.
+/// `WITH` bindings visible to the query being rewritten, plus the temporary
+/// tables the rewrite registered (Time Travel versions, `RESULT_SCAN` payloads).
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     ctes: HashMap<String, Vec<String>>,
+    registered: Arc<Mutex<Vec<String>>>,
 }
 
 impl Scope {
     fn cte(&self, name: &str) -> Option<&Vec<String>> {
         self.ctes.get(&name.to_lowercase())
+    }
+
+    fn register(&self, name: String) {
+        self.registered
+            .lock()
+            .expect("registration lock")
+            .push(name);
+    }
+
+    fn take_registered(&self) -> Vec<String> {
+        std::mem::take(&mut *self.registered.lock().expect("registration lock"))
+    }
+}
+
+/// Deregisters the temporary tables a rewrite registered, even when the query
+/// fails half-way through.
+pub struct TempTables {
+    context: datafusion::execution::context::SessionContext,
+    names: Vec<String>,
+}
+
+impl TempTables {
+    pub fn new(
+        context: datafusion::execution::context::SessionContext,
+        names: Vec<String>,
+    ) -> Self {
+        Self { context, names }
+    }
+}
+
+impl Drop for TempTables {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let _ = self.context.deregister_table(name.as_str());
+        }
     }
 }
 
@@ -208,19 +247,24 @@ fn starts_with_word(characters: &[char], word: &str) -> bool {
 pub async fn rewrite_statement(
     session: &Session,
     statement: &mut Statement,
-) -> Result<(), EmulatorError> {
-    match statement {
-        Statement::Query(query) => rewrite_query(session, query, &Scope::default()).await,
+) -> Result<Vec<String>, EmulatorError> {
+    let scope = Scope::default();
+    let outcome = match statement {
+        Statement::Query(query) => rewrite_query(session, query, &scope).await,
         Statement::Insert(insert) => match insert.source.as_mut() {
-            Some(source) => rewrite_query(session, source, &Scope::default()).await,
+            Some(source) => rewrite_query(session, source, &scope).await,
             None => Ok(()),
         },
         Statement::CreateTable(create) => match create.query.as_mut() {
-            Some(query) => rewrite_query(session, query, &Scope::default()).await,
+            Some(query) => rewrite_query(session, query, &scope).await,
             None => Ok(()),
         },
         _ => Ok(()),
-    }
+    };
+    // A failed rewrite may still have registered tables; they are handed back so
+    // the caller's guard can remove them.
+    let registered = scope.take_registered();
+    outcome.map(|()| registered)
 }
 
 fn rewrite_query<'a>(
@@ -429,29 +473,16 @@ fn rewrite_factor<'a>(
     Box::pin(async move {
         match factor {
             _ if table_sample(factor).is_some() => rewrite_sample(session, factor, scope).await,
-            TableFactor::Table { name, version, .. } => {
-                // Time Travel and change tracking are not implemented; saying so
-                // is required, because ignoring the clause would return the
-                // current rows instead of a historical version.
-                match version.take() {
-                    Some(TableVersion::Changes { .. }) => {
-                        return Err(EmulatorError::Unsupported(
-                            "CHANGES (change tracking) is not implemented by this emulator"
-                                .to_string(),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(EmulatorError::Unsupported(
-                            "Time Travel (AT / BEFORE) is not implemented by this emulator"
-                                .to_string(),
-                        ));
-                    }
-                    None => {}
-                }
+            TableFactor::Table { .. } if has_version(factor) => {
+                rewrite_time_travel(session, factor, scope).await
+            }
+            TableFactor::Table { name, .. } => {
                 *name = resolve_identifier_function(name)?;
                 Ok(())
             }
-            TableFactor::TableFunction { .. } => rewrite_table_function(factor),
+            TableFactor::TableFunction { .. } => {
+                rewrite_table_function(session, factor, scope).await
+            }
             TableFactor::Pivot { .. } => rewrite_pivot(session, factor, scope).await,
             TableFactor::Unpivot { .. } => rewrite_unpivot(session, factor, scope).await,
             TableFactor::MatchRecognize { .. } => Err(EmulatorError::Unsupported(
@@ -524,7 +555,19 @@ fn resolve_identifier_function(name: &ObjectName) -> Result<ObjectName, Emulator
 
 /// `TABLE(GENERATOR(ROWCOUNT => n))` becomes a recursive-CTE row source with a
 /// hidden zero-based row counter that `SEQ4()` / `SEQ8()` read.
-fn rewrite_table_function(factor: &mut TableFactor) -> Result<(), EmulatorError> {
+fn rewrite_table_function<'a>(
+    session: &'a Session,
+    factor: &'a mut TableFactor,
+    scope: &'a Scope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EmulatorError>> + Send + 'a>> {
+    Box::pin(async move { rewrite_table_function_inner(session, factor, scope).await })
+}
+
+async fn rewrite_table_function_inner(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
     let TableFactor::TableFunction { expr, alias } = factor else {
         return Ok(());
     };
@@ -532,9 +575,54 @@ fn rewrite_table_function(factor: &mut TableFactor) -> Result<(), EmulatorError>
         return Ok(());
     };
     if object_name_last(&function.name).eq_ignore_ascii_case("result_scan") {
-        return Err(EmulatorError::Unsupported(
-            "TABLE(RESULT_SCAN(...)) is not implemented by this emulator".to_string(),
-        ));
+        let handle = result_scan_handle(function)?;
+        let result = session_recent(session, &handle)?;
+        let schema = result
+            .batches
+            .first()
+            .map(|batch| batch.schema())
+            .unwrap_or_else(|| {
+                Arc::new(datafusion::arrow::datatypes::Schema::new(
+                    result
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            datafusion::arrow::datatypes::Field::new(
+                                column.name.to_lowercase(),
+                                column.arrow_type.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ))
+            });
+        let table = datafusion::datasource::MemTable::try_new(
+            schema,
+            if result.batches.is_empty() {
+                vec![Vec::new()]
+            } else {
+                vec![result.batches.clone()]
+            },
+        )
+        .map_err(|error| EmulatorError::Sql(error.to_string()))?;
+        let name = format!("__sf_hidden_result_scan_{}", uuid::Uuid::new_v4().simple());
+        session
+            .context
+            .register_table(name.as_str(), Arc::new(table))?;
+        scope.register(name.clone());
+        *factor = TableFactor::Table {
+            name: ObjectName::from(vec![Ident::new(name)]),
+            alias: alias.clone(),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        };
+        return Ok(());
     }
     if !object_name_last(&function.name).eq_ignore_ascii_case("generator") {
         return Ok(());
@@ -681,7 +769,52 @@ fn rewrite_table_function(factor: &mut TableFactor) -> Result<(), EmulatorError>
     Ok(())
 }
 
+/// `RESULT_SCAN(LAST_QUERY_ID())` or `RESULT_SCAN('<id>')`.
+fn result_scan_handle(function: &Function) -> Result<String, EmulatorError> {
+    let FunctionArguments::List(list) = &function.args else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN requires a statement id".to_string(),
+        ));
+    };
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))) = list.args.first() else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN requires a statement id".to_string(),
+        ));
+    };
+    if let Some(text) = expression_text(argument) {
+        return Ok(text);
+    }
+    if let Expr::Function(inner) = argument
+        && object_name_last(&inner.name).eq_ignore_ascii_case("LAST_QUERY_ID")
+    {
+        return Ok("__last_query_id__".to_string());
+    }
+    Err(EmulatorError::Sql(
+        "RESULT_SCAN requires LAST_QUERY_ID() or a statement id string".to_string(),
+    ))
+}
+
 /// `SEQ4()` / `SEQ8()` read the generator's row counter.
+fn session_recent(
+    session: &Session,
+    handle: &str,
+) -> Result<crate::model::result::QueryResult, EmulatorError> {
+    let resolved = if handle == "__last_query_id__" {
+        session.last_result().map(|result| result.handle.clone())
+    } else {
+        Some(handle.to_string())
+    };
+    let Some(resolved) = resolved else {
+        return Err(EmulatorError::Sql(
+            "RESULT_SCAN: no previous statement in this session".to_string(),
+        ));
+    };
+    session
+        .recent_result(&resolved)
+        .cloned()
+        .ok_or_else(|| EmulatorError::Sql(format!("Statement {resolved} not found")))
+}
+
 fn rewrite_generator_sequence(select: &mut Select) {
     let has_generator = select.from.iter().any(|element| {
         factor_is_generator(&element.relation)
@@ -896,6 +1029,133 @@ fn asof_ordering(condition: &Expr) -> Result<(bool, Expr), EmulatorError> {
         }
     };
     Ok((direction, right.as_ref().clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Time Travel: AT / BEFORE / CHANGES
+// ---------------------------------------------------------------------------
+
+fn has_version(factor: &TableFactor) -> bool {
+    matches!(
+        factor,
+        TableFactor::Table {
+            version: Some(_),
+            ..
+        }
+    )
+}
+
+/// Replace a `FROM t AT(...)` / `BEFORE(...)` / `CHANGES(...)` reference with a
+/// temporary view of the Delta version(s) the clause selects.
+///
+/// The version is pinned on the `SnowflakeTable` provider itself, so the column
+/// mapping (hidden `TIMESTAMP_TZ` offsets, time columns, variants) still applies;
+/// the only difference from a normal read is the Delta version.
+async fn rewrite_time_travel(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::Table {
+        name,
+        alias,
+        version,
+        ..
+    } = factor
+    else {
+        return Ok(());
+    };
+    let version = version.take().expect("has_version checked");
+    let name = name.clone();
+    let alias = alias
+        .as_ref()
+        .map(|alias| alias.name.value.clone())
+        .unwrap_or_else(|| object_name_last(&name));
+    let parts = object_name_parts(&name);
+    let (database, schema, table) = match parts.as_slice() {
+        [table] => (
+            session.database.clone(),
+            session.schema.clone(),
+            table.clone(),
+        ),
+        [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+        [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+        _ => return Err(EmulatorError::InvalidIdentifier(name.to_string())),
+    };
+    let provider = session.table_provider(&database, &schema, &table).await?;
+    let Some(snowflake) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Err(EmulatorError::Unsupported(
+            "Time Travel is only supported for Delta-backed tables".to_string(),
+        ));
+    };
+    let snowflake = snowflake.clone();
+
+    let (temporary, provider) = match &version {
+        TableVersion::Function(expression) => {
+            let clause = time_travel::parse_clause(expression)?;
+            let resolved = time_travel::resolve_version(session, &snowflake, &clause).await?;
+            let versioned = snowflake.at_version(Some(resolved)).await?;
+            (
+                format!("__sf_hidden_time_travel_{resolved}"),
+                Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
+            )
+        }
+        TableVersion::VersionAsOf(expression) => {
+            let resolved = match &expression {
+                Expr::Value(value) => match &value.value {
+                    Value::Number(text, _) => text.parse::<u64>().map_err(|_| {
+                        EmulatorError::Sql(format!("invalid table version '{text}'"))
+                    })?,
+                    _ => return Err(EmulatorError::Sql("invalid table version".to_string())),
+                },
+                _ => return Err(EmulatorError::Sql("invalid table version".to_string())),
+            };
+            time_travel::check_retention(&snowflake, resolved).await?;
+            let versioned = snowflake.at_version(Some(resolved)).await?;
+            (
+                format!("__sf_hidden_time_travel_{resolved}"),
+                Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
+            )
+        }
+        TableVersion::Changes { at, end, .. } => {
+            let provider =
+                super::time_travel::changes_view(session, &snowflake, at, end.as_ref()).await?;
+            ("__sf_hidden_changes".to_string(), provider)
+        }
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "{other} is not supported by this emulator"
+            )));
+        }
+    };
+
+    // One temporary table per (query, table): the name is unique per statement.
+    let temporary = format!("{temporary}_{}", uuid::Uuid::new_v4().simple());
+    session
+        .context
+        .register_table(temporary.as_str(), provider)?;
+    scope.register(temporary.clone());
+
+    *factor = TableFactor::Table {
+        name: ObjectName::from(vec![Ident::new(temporary)]),
+        alias: Some(TableAlias {
+            explicit: false,
+            name: Ident::new(alias),
+            columns: Vec::new(),
+            at: None,
+        }),
+        args: None,
+        with_hints: Vec::new(),
+        version: None,
+        with_ordinality: false,
+        partitions: Vec::new(),
+        json_path: None,
+        sample: None,
+        index_hints: Vec::new(),
+    };
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

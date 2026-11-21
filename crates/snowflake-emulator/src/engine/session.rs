@@ -25,6 +25,9 @@ pub struct Session {
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
+    /// Recent query results of this session, newest last. `RESULT_SCAN` and
+    /// `AT/BEFORE(STATEMENT => …)` read them.
+    recent: std::collections::VecDeque<crate::model::result::QueryResult>,
     catalog: Arc<CatalogStore>,
     temp: Arc<TempStore>,
 }
@@ -67,9 +70,36 @@ impl Session {
             default_timezone: timezone,
             default_timestamp_type_mapping: timestamp_type_mapping,
             context,
+            recent: std::collections::VecDeque::new(),
             catalog,
             temp,
         })
+    }
+
+    /// Remember a result so `RESULT_SCAN` and statement Time Travel can find it.
+    pub fn remember(&mut self, result: &crate::model::result::QueryResult) {
+        const KEEP: usize = 10;
+        if self
+            .recent
+            .iter()
+            .any(|existing| existing.handle == result.handle)
+        {
+            return;
+        }
+        self.recent.push_back(result.clone());
+        while self.recent.len() > KEEP {
+            self.recent.pop_front();
+        }
+    }
+
+    /// A recent result of this session by statement id.
+    pub fn recent_result(&self, handle: &str) -> Option<&crate::model::result::QueryResult> {
+        self.recent.iter().find(|result| result.handle == handle)
+    }
+
+    /// The most recent result, for `RESULT_SCAN(LAST_QUERY_ID())`.
+    pub fn last_result(&self) -> Option<&crate::model::result::QueryResult> {
+        self.recent.back()
     }
 
     /// Session-scoped temporary tables.

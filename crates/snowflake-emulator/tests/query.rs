@@ -587,23 +587,6 @@ async fn unimplemented_query_clauses_report_an_error() {
 
     for (sql, expected) in [
         (
-            "SELECT * FROM employee_table AT(TIMESTAMP => '2024-01-01'::TIMESTAMP_NTZ)",
-            "Time Travel",
-        ),
-        (
-            "SELECT * FROM employee_table BEFORE(STATEMENT => '00000000-0000-0000-0000-000000000000')",
-            "Time Travel",
-        ),
-        (
-            "SELECT * FROM employee_table CHANGES(INFORMATION => DEFAULT) \
-             AT(TIMESTAMP => '2024-01-01'::TIMESTAMP_NTZ)",
-            "CHANGES",
-        ),
-        (
-            "SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))",
-            "RESULT_SCAN",
-        ),
-        (
             "SELECT * FROM employee_table MATCH_RECOGNIZE (ORDER BY employee_id \
              MEASURES FIRST(employee_id) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE)",
             "MATCH_RECOGNIZE",
@@ -671,4 +654,226 @@ async fn incompatible_set_operation_types_are_rejected() {
         .await;
     assert_eq!(column_names(&result), vec!["X", "Y"]);
     assert_eq!(rows(&result).len(), 2);
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Statements commit on a millisecond clock, so versions need a gap to be
+/// distinguishable.
+async fn tick() {
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+}
+
+#[tokio::test]
+async fn time_travel_reads_previous_versions() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tt (id INTEGER, v VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO tt VALUES (1, 'a')").await;
+    tick().await;
+    let after_insert = now_rfc3339();
+
+    harness.exec("UPDATE tt SET v = 'b' WHERE id = 1").await;
+    tick().await;
+    let after_update = now_rfc3339();
+
+    harness.exec("DELETE FROM tt WHERE id = 1").await;
+    tick().await;
+
+    let at_insert = harness
+        .exec(&format!(
+            "SELECT * FROM tt AT(TIMESTAMP => '{after_insert}'::TIMESTAMP_TZ)"
+        ))
+        .await;
+    assert_eq!(rows(&at_insert), vec![vec!["1", "a"]]);
+
+    let at_update = harness
+        .exec(&format!(
+            "SELECT * FROM tt AT(TIMESTAMP => '{after_update}'::TIMESTAMP_TZ)"
+        ))
+        .await;
+    assert_eq!(rows(&at_update), vec![vec!["1", "b"]]);
+
+    let before_update = harness
+        .exec(&format!(
+            "SELECT * FROM tt BEFORE(TIMESTAMP => '{after_update}'::TIMESTAMP_TZ)"
+        ))
+        .await;
+    assert_eq!(rows(&before_update), vec![vec!["1", "a"]]);
+
+    // Existing rows are untouched by Time Travel.
+    let current = harness.exec("SELECT COUNT(*) FROM tt").await;
+    assert_eq!(rows(&current), vec![vec!["0"]]);
+
+    // A column added later is absent from the historical schema.
+    harness
+        .exec("ALTER TABLE tt ADD COLUMN extra INTEGER")
+        .await;
+    let historical = harness
+        .exec(&format!(
+            "SELECT * FROM tt AT(TIMESTAMP => '{after_update}'::TIMESTAMP_TZ)"
+        ))
+        .await;
+    assert_eq!(column_names(&historical), vec!["ID", "V"]);
+}
+
+#[tokio::test]
+async fn time_travel_offset_counts_seconds_back() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ofs (id INTEGER, v VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO ofs VALUES (1, 'a')").await;
+    // "One second ago" must land after the insert and before the update.
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    harness.exec("UPDATE ofs SET v = 'b' WHERE id = 1").await;
+    tick().await;
+
+    let past = harness.exec("SELECT * FROM ofs AT(OFFSET => -1)").await;
+    assert_eq!(rows(&past), vec![vec!["1", "a"]]);
+
+    let now = harness.exec("SELECT * FROM ofs AT(OFFSET => 0)").await;
+    assert_eq!(rows(&now), vec![vec!["1", "b"]]);
+}
+
+#[tokio::test]
+async fn time_travel_by_statement_id() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE st (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO st VALUES (1)").await;
+    tick().await;
+    let update = harness.exec("INSERT INTO st VALUES (2)").await;
+    tick().await;
+
+    let after = harness
+        .exec(&format!(
+            "SELECT COUNT(*) FROM st AT(STATEMENT => '{}')",
+            update.handle
+        ))
+        .await;
+    assert_eq!(rows(&after), vec![vec!["2"]]);
+
+    let before = harness
+        .exec(&format!(
+            "SELECT COUNT(*) FROM st BEFORE(STATEMENT => '{}')",
+            update.handle
+        ))
+        .await;
+    assert_eq!(rows(&before), vec![vec!["1"]]);
+
+    let error = harness
+        .try_exec("SELECT * FROM st AT(STATEMENT => 'missing')")
+        .await
+        .expect_err("an unknown statement id must be rejected");
+    assert!(error.to_string().contains("not found"), "{error}");
+}
+
+#[tokio::test]
+async fn changes_reports_row_level_cdc() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE cdc (id INTEGER, v VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO cdc VALUES (1, 'a')").await;
+    tick().await;
+    let start = now_rfc3339();
+    harness.exec("UPDATE cdc SET v = 'b' WHERE id = 1").await;
+    tick().await;
+    let end = now_rfc3339();
+
+    let result = harness
+        .exec(&format!(
+            "SELECT * FROM cdc CHANGES(INFORMATION => DEFAULT) \
+             AT(TIMESTAMP => '{start}'::TIMESTAMP_TZ) END(TIMESTAMP => '{end}'::TIMESTAMP_TZ)"
+        ))
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "ID",
+            "V",
+            "_METADATA$ACTION",
+            "_METADATA$ISUPDATE",
+            "_METADATA$ROW_ID"
+        ]
+    );
+    let rows = rows(&result);
+    assert_eq!(rows.len(), 2, "one delete and one insert: {rows:?}");
+    assert!(rows.iter().any(|row| row[2] == "DELETE" && row[1] == "a"));
+    assert!(rows.iter().any(|row| row[2] == "INSERT" && row[1] == "b"));
+    assert!(rows.iter().all(|row| row[3] == "false"));
+}
+
+#[tokio::test]
+async fn result_scan_reads_a_previous_result() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE rs (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO rs VALUES (1), (2)").await;
+
+    let first = harness.exec("SELECT id FROM rs ORDER BY id").await;
+    let handle = first.handle.clone();
+
+    let scanned = harness
+        .exec(&format!("SELECT * FROM TABLE(RESULT_SCAN('{handle}'))"))
+        .await;
+    assert_eq!(rows(&scanned), vec![vec!["1"], vec!["2"]]);
+
+    let last = harness
+        .exec("SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))")
+        .await;
+    assert_eq!(rows(&last), vec![vec!["1"], vec!["2"]]);
+
+    let error = harness
+        .try_exec("SELECT * FROM TABLE(RESULT_SCAN('missing'))")
+        .await
+        .expect_err("an unknown statement id must be rejected");
+    assert!(error.to_string().contains("not found"), "{error}");
+}
+
+#[tokio::test]
+async fn temporary_tables_have_no_time_travel() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TEMPORARY TABLE tmp (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO tmp VALUES (1)").await;
+    tick().await;
+
+    let error = harness
+        .try_exec(&format!(
+            "SELECT * FROM tmp AT(TIMESTAMP => '{}'::TIMESTAMP_TZ)",
+            now_rfc3339()
+        ))
+        .await
+        .expect_err("temporary tables have a 0-day retention window");
+    assert!(error.to_string().contains("retention"), "{error}");
+}
+
+#[tokio::test]
+async fn time_travel_before_the_first_version_is_an_error() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE early (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO early VALUES (1)").await;
+    tick().await;
+
+    // Delta would resolve this to the first version; Snowflake fails it.
+    let error = harness
+        .try_exec("SELECT * FROM early AT(TIMESTAMP => '2000-01-01 00:00:00'::TIMESTAMP_TZ)")
+        .await
+        .expect_err("a timestamp before the table existed must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("Time Travel data is not available"),
+        "{error}"
+    );
 }

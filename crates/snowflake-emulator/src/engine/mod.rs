@@ -12,6 +12,7 @@ mod stage;
 mod stage_file_format;
 mod stage_reader;
 mod stage_scan;
+mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -220,7 +221,69 @@ impl Engine {
         }
         let mut last = last.expect("at least one statement was parsed");
         last.timezone = Some(session.timezone.clone());
+        session.remember(&last);
+        if !request.describe_only {
+            self.vacuum_expired(session, &statements).await;
+        }
         Ok(last)
+    }
+
+    /// Expire Time Travel history for the tables a statement wrote to.
+    ///
+    /// Snowflake purges data older than `DATA_RETENTION_TIME_IN_DAYS` in the
+    /// background; the emulator does it after a write so the retention window is
+    /// observable. Failures are logged rather than turned into statement errors:
+    /// the write itself already committed.
+    async fn vacuum_expired(&self, session: &Session, statements: &[Statement]) {
+        let mut relations = Vec::new();
+        for statement in statements {
+            let writes = match statement {
+                Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Truncate(_)
+                | Statement::Merge { .. }
+                | Statement::AlterTable(_) => true,
+                Statement::CopyIntoSnowflake { .. } => true,
+                Statement::CreateTable(create) => create.query.is_some(),
+                _ => false,
+            };
+            if !writes {
+                continue;
+            }
+            let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+                relations.push(name.clone());
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        }
+        for name in relations {
+            let parts = name
+                .0
+                .iter()
+                .filter_map(|part| part.as_ident())
+                .map(|ident| ident.value.to_lowercase())
+                .collect::<Vec<_>>();
+            let (database, schema, table) = match parts.as_slice() {
+                [table] => (
+                    session.database.clone(),
+                    session.schema.clone(),
+                    table.clone(),
+                ),
+                [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+                [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+                _ => continue,
+            };
+            let Ok(provider) = session.table_provider(&database, &schema, &table).await else {
+                continue;
+            };
+            let Some(snowflake) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            if let Err(error) = snowflake.vacuum().await {
+                tracing::debug!("vacuum of {table} skipped: {error}");
+            }
+        }
     }
 
     async fn execute_statement(
@@ -1838,7 +1901,10 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
-        select_rewrite::rewrite_statement(session, &mut statement).await?;
+        let registered = select_rewrite::rewrite_statement(session, &mut statement).await?;
+        // Time Travel and RESULT_SCAN reads register temporary tables; they live
+        // exactly as long as this statement.
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         self.rewrite_flatten_statement(session, &mut statement)
             .await;
         self.rewrite_tz_projection(session, &mut statement).await?;
