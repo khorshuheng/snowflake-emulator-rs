@@ -22,13 +22,15 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, ExactNumberInfo, Expr,
-    FunctionArg, FunctionArgExpr, FunctionArguments, JsonPath, JsonPathElem, Query, Statement,
-    Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, DuplicateTreatment,
+    ExactNumberInfo, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    JsonPath, JsonPathElem, Query, Statement, Subscript, UnaryOperator, Value, VisitMut,
+    VisitorMut,
 };
 
 use crate::engine::query_names::{apply_projection_names, projection_names};
 use crate::engine::{array_udf, json_udf};
+use crate::error::EmulatorError;
 
 /// Names of semi-structured columns visible to the statement being rewritten.
 /// Only used to recognise bare column references; every other form is detected
@@ -69,6 +71,8 @@ struct JsonVisitor<'a> {
     /// Original text of each unnamed projection, so a rewritten expression keeps
     /// the column name Snowflake would have shown instead of the UDF's.
     projections: Vec<Vec<Option<String>>>,
+    /// The first statement-level error, which stops the rewrite.
+    error: Option<EmulatorError>,
 }
 
 impl VisitorMut for JsonVisitor<'_> {
@@ -89,6 +93,13 @@ impl VisitorMut for JsonVisitor<'_> {
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        if let Some(error) = distinct_order_error(expr) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
         if let Some(rewritten) = rewrite_expr(expr, self.context) {
             *expr = rewritten;
         }
@@ -97,12 +108,79 @@ impl VisitorMut for JsonVisitor<'_> {
 }
 
 /// Rewrite every semi-structured access in `statement` in place.
-pub fn rewrite_statement(statement: &mut Statement, context: &JsonContext) {
+///
+/// Fails on the query shapes Snowflake rejects up front, so the caller can report
+/// them instead of running a query that returns a different answer.
+pub fn rewrite_statement(
+    statement: &mut Statement,
+    context: &JsonContext,
+) -> Result<(), EmulatorError> {
     let mut visitor = JsonVisitor {
         context,
         projections: Vec::new(),
+        error: None,
     };
     let _ = statement.visit(&mut visitor);
+    match visitor.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)` — with `y` different from
+/// `x` — is a compile error in Snowflake: "[y] is not a valid order by
+/// expression". Accepting it would quietly return an array whose deduplication
+/// and ordering disagree, so it is rejected here, before planning.
+///
+/// [docs: `functions/array_agg#usage-notes`]
+fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let name = function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())?
+        .value
+        .to_ascii_lowercase();
+    if name != "array_agg" {
+        return None;
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.duplicate_treatment != Some(DuplicateTreatment::Distinct) {
+        return None;
+    }
+    // Both spellings reach the planner: `WITHIN GROUP (ORDER BY …)` and the
+    // inline `ARRAY_AGG(DISTINCT x ORDER BY …)`.
+    let order_by = if function.within_group.is_empty() {
+        list.clauses.iter().find_map(|clause| match clause {
+            FunctionArgumentClause::OrderBy(order_by) => Some(order_by),
+            _ => None,
+        })
+    } else {
+        Some(&function.within_group)
+    }?;
+    let arguments: Vec<String> = list
+        .args
+        .iter()
+        .filter_map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.to_string()),
+            _ => None,
+        })
+        .collect();
+    for ordering in order_by {
+        let rendered = ordering.expr.to_string();
+        if !arguments.contains(&rendered) {
+            return Some(EmulatorError::Sql(format!(
+                "ARRAY_AGG with DISTINCT: [{rendered}] is not a valid order by expression; \
+                 the ordering must name the aggregated argument"
+            )));
+        }
+    }
+    None
 }
 
 fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
@@ -732,8 +810,21 @@ mod tests {
         rewrite_statement(
             &mut statement,
             &JsonContext::with_columns(columns.iter().copied()),
-        );
+        )
+        .expect("rewrite");
         statement.to_string()
+    }
+
+    fn rewrite_error(sql: &str, columns: &[&str]) -> Option<String> {
+        let mut statement = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .expect("parse")
+            .remove(0);
+        rewrite_statement(
+            &mut statement,
+            &JsonContext::with_columns(columns.iter().copied()),
+        )
+        .err()
+        .map(|error| error.to_string())
     }
 
     #[test]
@@ -790,6 +881,37 @@ mod tests {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
             "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn distinct_within_group_must_order_the_aggregated_argument() {
+        // Accepted: the ordered expression is the aggregated argument.
+        for sql in [
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT t.x) WITHIN GROUP (ORDER BY t.x) FROM t",
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY g) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT x) FROM t",
+        ] {
+            // Accepted queries are left alone: these projections are already
+            // expressions the rewrite does not change, so no alias is added.
+            assert_eq!(rewrite(sql, &[]), sql, "{sql}");
+        }
+        // Rejected: Snowflake calls this out as an invalid order by expression.
+        let error = rewrite_error(
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY g) FROM t",
+            &[],
+        )
+        .expect("must be rejected");
+        assert!(
+            error.contains("[g] is not a valid order by expression"),
+            "{error}"
+        );
+        let error = rewrite_error("SELECT ARRAY_AGG(DISTINCT x ORDER BY g) FROM t", &[])
+            .expect("inline ORDER BY must be rejected too");
+        assert!(
+            error.contains("[g] is not a valid order by expression"),
+            "{error}"
         );
     }
 

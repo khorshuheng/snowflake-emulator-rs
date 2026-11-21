@@ -1524,9 +1524,13 @@ impl Engine {
         flatten_rewrite::rewrite_statement(statement, &tables);
     }
 
-    async fn apply_json_rewrite(&self, session: &Session, statement: &mut Statement) {
+    async fn apply_json_rewrite(
+        &self,
+        session: &Session,
+        statement: &mut Statement,
+    ) -> Result<(), EmulatorError> {
         let context = self.json_context(session, statement).await;
-        json_rewrite::rewrite_statement(statement, &context);
+        json_rewrite::rewrite_statement(statement, &context)
     }
 
     async fn declared_column(
@@ -1591,7 +1595,7 @@ impl Engine {
         let mut statement = statement.clone();
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
-        self.apply_json_rewrite(session, &mut statement).await;
+        self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
@@ -2162,7 +2166,7 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.apply_json_rewrite(session, &mut statement).await;
+        self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
@@ -2339,7 +2343,7 @@ impl Engine {
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
             let context = self.json_context(session, statement).await;
-            json_rewrite::rewrite_statement(statement, &context);
+            json_rewrite::rewrite_statement(statement, &context)?;
             str_rewrite::rewrite_statement(statement);
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);

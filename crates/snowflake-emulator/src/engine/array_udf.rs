@@ -745,10 +745,7 @@ impl JsonBag {
     fn take_one(&mut self, value: &Value) -> bool {
         // Emptied entries stay in `entries` so the bucket indices remain valid,
         // so a match with no copies left is not a hit.
-        match self
-            .find(value)
-            .filter(|index| self.entries[*index].1 > 0)
-        {
+        match self.find(value).filter(|index| self.entries[*index].1 > 0) {
             Some(index) => {
                 self.entries[index].1 -= 1;
                 true
@@ -759,7 +756,10 @@ impl JsonBag {
 
     fn insert(&mut self, value: Value, count: u64) {
         let key = json_key(&value);
-        self.buckets.entry(key).or_default().push(self.entries.len());
+        self.buckets
+            .entry(key)
+            .or_default()
+            .push(self.entries.len());
         self.entries.push((value, count));
     }
 
@@ -1261,9 +1261,7 @@ impl ArrayAccumulator {
             ArrayAggregate::ArrayAgg | ArrayAggregate::ArrayUniqueAgg => {
                 Value::Array(self.pairs.iter().map(|(_, value)| value.clone()).collect())
             }
-            ArrayAggregate::ArrayUnionAgg => {
-                Value::Array(self.counts.repeated_values())
-            }
+            ArrayAggregate::ArrayUnionAgg => Value::Array(self.counts.repeated_values()),
             ArrayAggregate::ArraySum => Value::Array(
                 self.sums
                     .iter()
@@ -1721,7 +1719,11 @@ mod tests {
             ("[true,true]", "[true]"),
         ] {
             assert_eq!(
-                one(ArrayFunction::ArrayDistinct, vec![text(vec![Some(sql_array)])]).as_deref(),
+                one(
+                    ArrayFunction::ArrayDistinct,
+                    vec![text(vec![Some(sql_array)])]
+                )
+                .as_deref(),
                 Some(expected),
                 "ARRAY_DISTINCT({sql_array})"
             );
@@ -1739,10 +1741,7 @@ mod tests {
         assert_eq!(
             one(
                 ArrayFunction::ArrayExcept,
-                vec![
-                    text(vec![Some("[1,1.0,2]")]),
-                    text(vec![Some("[1.00]")]),
-                ]
+                vec![text(vec![Some("[1,1.0,2]")]), text(vec![Some("[1.00]")]),]
             )
             .as_deref(),
             Some("[1.0,2]")
@@ -1750,10 +1749,7 @@ mod tests {
         assert_eq!(
             one(
                 ArrayFunction::ArrayIntersection,
-                vec![
-                    text(vec![Some("[[1],[2]]")]),
-                    text(vec![Some("[[1.0]]")]),
-                ]
+                vec![text(vec![Some("[[1],[2]]")]), text(vec![Some("[[1.0]]")]),]
             )
             .as_deref(),
             Some("[[1]]")

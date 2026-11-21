@@ -697,10 +697,7 @@ async fn ctas_applies_the_same_rewrites_as_select() {
         .await;
     assert_eq!(
         h.rows("SELECT value FROM ctas_flat ORDER BY value").await,
-        vec![
-            vec!["\"a\"".to_string()],
-            vec!["\"b\"".to_string()]
-        ]
+        vec![vec!["\"a\"".to_string()], vec!["\"b\"".to_string()]]
     );
 
     // Aggregates introduced on this branch work through the same path.
@@ -709,4 +706,32 @@ async fn ctas_applies_the_same_rewrites_as_select() {
     )
     .await;
     assert_eq!(h.value("SELECT a FROM ctas_agg").await, "[1,2]");
+}
+
+/// Snowflake rejects `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)`: the
+/// ordering must name the aggregated argument. Silently accepting it used to
+/// deduplicate by value while ordering by another column.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_within_group_on_another_column_is_rejected() {
+    let mut h = Harness::new().await;
+    let error = h
+        .error("SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY g) FROM (SELECT 1 x, 2 g)")
+        .await;
+    assert!(
+        error.contains("[g] is not a valid order by expression"),
+        "{error}"
+    );
+    // The documented form, and ordering without DISTINCT, still work.
+    assert_eq!(
+        h.value(
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
+        )
+        .await,
+        "[1,2]"
+    );
+    assert_eq!(
+        h.value("SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY g DESC) FROM (SELECT 'a' x, 1 g UNION ALL SELECT 'b', 2)")
+            .await,
+        "[\"b\",\"a\"]"
+    );
 }
