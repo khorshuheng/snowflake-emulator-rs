@@ -6,10 +6,6 @@
 //! surface tractable: there is exactly one implementation of each rule, it is
 //! pure, and it is unit-tested on its own. See `docs/number-functions.md` §3.
 
-// The rule table is shared by the `num_udf` layer, which lands in the next
-// increment; until then some entries are only exercised by the unit tests.
-#![allow(dead_code)]
-
 use crate::model::types::{MAX_PRECISION, MAX_SCALE};
 
 /// A Snowflake arithmetic operator whose result type is derived from its
@@ -77,12 +73,6 @@ fn cap(leading: i64, scale: i64) -> PrecisionScale {
 /// `ROUND(135.135, 50)` is a no-op, so the scale stays 3.
 pub(crate) fn scale_arg_output(arg: i64, input_scale: u8) -> u8 {
     arg.clamp(0, i64::from(input_scale)) as u8
-}
-
-/// Output precision for `ROUND`: the input precision (DataFusion already does
-/// this, and the 2023 docs state it).
-pub(crate) fn round_output_precision(input_precision: u8) -> u8 {
-    input_precision
 }
 
 /// Output precision for `CEIL`/`FLOOR`/`TRUNC`: one digit more than the input,
@@ -281,7 +271,6 @@ mod tests {
     fn ceil_floor_trunc_carry_one_digit() {
         assert_eq!(carry_output_precision(3), 4);
         assert_eq!(carry_output_precision(38), 38);
-        assert_eq!(round_output_precision(6), 6);
     }
 
     #[test]
