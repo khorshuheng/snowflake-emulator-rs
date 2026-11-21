@@ -11,6 +11,12 @@ pub const DEFAULT_TEMPORAL_PRECISION: u8 = 9;
 pub const MAX_VARCHAR_LENGTH: u64 = 134_217_728;
 pub const MAX_BINARY_LENGTH: u64 = 67_108_864;
 pub const HIDDEN_OFFSET_PREFIX: &str = "__sf_offset_";
+/// DECFLOAT is deliberately excluded: Snowflake's exact 38-significant-digit
+/// decimal-float type needs its own storage, ordering and arithmetic, and a
+/// half implementation would silently return wrong numbers. See
+/// `docs/number-functions.md` §13 (decision D7).
+pub const DECFLOAT_UNSUPPORTED: &str =
+    "DECFLOAT is not supported by the emulator (a deliberate exclusion; see docs/number-functions.md)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimestampTypeMapping {
@@ -226,6 +232,7 @@ impl SnowflakeType {
             "ARRAY" => Ok(Self::Array),
             "GEOGRAPHY" => Ok(Self::Geography),
             "GEOMETRY" => Ok(Self::Geometry),
+            "DECFLOAT" => Err(EmulatorError::Unsupported(DECFLOAT_UNSUPPORTED.to_string())),
             other => Err(EmulatorError::Unsupported(format!(
                 "Snowflake type {other} is not supported by the emulator"
             ))),

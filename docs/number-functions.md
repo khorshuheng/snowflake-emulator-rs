@@ -814,7 +814,7 @@ should be confirmed before phase 1 coding starts.
 | D4 | **Integer literals become `DECIMAL(digits, 0)`**, i.e. `NUMBER(digit count, 0)` as Snowflake types them, not `NUMBER(38,0)`; exponent literals are normalised positionally first. | Fixes `/`, `ABS(min)`, `FACTORIAL`, `1e10`, the `SELECT 1` metadata and 39-digit literals in one change. Requires an explicit exemption list for contexts that need an integer (`LIMIT`, `OFFSET`, interval amounts, `scale_expr` positions, `WIDTH_BUCKET` arg 4). |
 | D5 | **Aliases are one implementation.** `TRUNCATE`→`TRUNC`, `POW`↔`POWER`, `MOD`↔`%`, `SIGN` implements the same rule as `signum`. | Behaviour can never drift between alias pairs. |
 | D6 | **`TRUNC` dispatches on argument type**, numeric form only when argument 2 is absent or numeric; a string literal in second position is the temporal form. | Prevents the numeric rewrite from swallowing `TRUNC(date,'MONTH')`. |
-| D7 | **DECFLOAT is either excluded or implemented as a Utf8-backed exact type**, never approximated with `Float64`. | Half-support (a DECFLOAT name that returns FLOAT) is worse than an explicit exclusion. |
+| D7 | **DECFLOAT is either excluded or implemented as a Utf8-backed exact type**, never approximated with `Float64`. **Exercised: excluded**, with one explicit error message at every point it is offered (`CREATE TABLE`, `::DECFLOAT`, `TO_DECFLOAT`/`TRY_TO_DECFLOAT`). | Half-support (a DECFLOAT name that returns FLOAT) is worse than an explicit exclusion. The full type needs its own storage, ordering and 38-digit arithmetic, which is a separate workstream. |
 
 ---
 
@@ -883,9 +883,21 @@ scale_arg)` type (see §4.3).
 
 ### Phase 7 — DECFLOAT (2 d+ or an explicit exclusion)
 
-New `SnowflakeType::DecFloat`, Utf8-backed storage, `bigdecimal`-style exact
-arithmetic, `DECFLOAT '…'` literals, `TO_DECFLOAT`/`TRY_TO_DECFLOAT`, the
-"DECFLOAT wins" coercion rule, and the documented exclusions.
+**Taken as an explicit exclusion** (D7). `CREATE TABLE … DECFLOAT[(p)]`,
+`expr::DECFLOAT`, `CAST(… AS DECFLOAT)` and `TO_DECFLOAT`/`TRY_TO_DECFLOAT`
+all raise one message: "DECFLOAT is not supported by the emulator (a
+deliberate exclusion; see docs/number-functions.md)". Nothing is approximated
+with `Float64`, and no query silently returns a wrong number.
+
+The literal form `DECFLOAT '1e1000'` cannot be intercepted: sqlparser does not
+know the type keyword, so it parses as an identifier aliased to the string and
+fails as an unknown column.
+
+If it is ever implemented, the shape is: `SnowflakeType::DecFloat { precision }`,
+an order-preserving text encoding (or a struct), exact 38-significant-digit
+arithmetic with half-up rounding, `TO_DECFLOAT`/`TRY_TO_DECFLOAT`, the
+"DECFLOAT wins" coercion rule, and the documented platform exclusions
+(Iceberg/hybrid tables, clustering keys, Snowpark, non-SQL UDF bodies).
 
 ### Phase 8 — NaN and FLOAT edge cases (½ d)
 
@@ -1052,7 +1064,11 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    syntax example, they never state the comparison result). Proposal:
    canonicalise NaN to positive on every numeric output, and normalise `-0.0` to
    `0.0` on FLOAT ingest and output. Both need a test that fails before the fix.
-7. **DECFLOAT: implement or exclude?** See §9 phase 7 and D7.
+7. **DECFLOAT — DECIDED: excluded.** See §9 phase 7 and D7. `DECFLOAT` as a
+   type, a cast target, or through `TO_DECFLOAT` raises one explicit message;
+   the `DECFLOAT '…'` literal form cannot be intercepted (parser limitation) and
+   fails as an unknown column. Revisit only if a user needs it: it is a
+   storage/ordering/arithmetic subsystem, not a rewrite.
 8. **`NORMAL`/`UNIFORM` determinism — RESOLVED.** The docs state that the
    optional third argument is a seed that "allows random sequences to be
    repeated", and that `NORMAL(0,1,1234)` / `UNIFORM(1,10,1234)` reproduce their
@@ -1245,13 +1261,13 @@ Phase 6b [probe]:
   `IS_DECIMAL`, `IS_DOUBLE`/`IS_REAL`), `UNIFORM`/`NORMAL` reproduce
   determinism per seed but not Snowflake's own sequence, and `BITAND`-style
   functions are 64-bit (values outside `i64` raise `100046`).
-- **Phase 7 (DECFLOAT)** is untouched: it is a new type, not a rewrite. Per D7
-  the only acceptable shapes are an explicit exclusion or a Utf8-backed exact
-  type with its own 38-significant-digit arithmetic; a type that parses and
-  compares but cannot do arithmetic would be the half-support D7 rejects. That
-  is a subsystem (storage, `DECFLOAT '…'` literals, `TO_DECFLOAT`/
-  `TRY_TO_DECFLOAT`, the "DECFLOAT wins" coercion rule, arithmetic), sized in
-  §9 at 2 d+, and is the remaining item in the plan.
+- **Phase 7 (DECFLOAT) is closed as an exclusion** (D7), with one explicit
+  message at every entry point. The full type remains a separate workstream
+  (§9 phase 7 sketches the shape).
+- **Phase 5's `AVG` half** is the only remaining *implementation* item in the
+  plan: declare `NUMBER(38, s + 6)` **and** rescale the batch to that scale
+  (a post-execution cast over the returned batch), because metadata and the
+  string the driver parses must agree.
 
 ---
 

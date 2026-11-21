@@ -113,6 +113,14 @@ impl VisitorMut for NumVisitor {
                 let right = arithmetic_operand((**right).clone());
                 *expr = num_udf::binary_expr(function, left, right);
             }
+            Expr::TypedString(typed) => {
+                // `DECFLOAT '1e1000'`
+                if let DataType::Custom(name, _) = &typed.data_type
+                    && name.to_string().eq_ignore_ascii_case("DECFLOAT")
+                {
+                    return ControlFlow::Break(decfloat_unsupported());
+                }
+            }
             Expr::Value(value) => {
                 let Value::Number(text, _) = &mut value.value else {
                     return ControlFlow::Continue(());
@@ -157,6 +165,9 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     let name = if name == "TRUNCATE" { "TRUNC".to_string() } else { name };
     if name == "ROUND" || name == "TRUNC" {
         return rewrite_rounding(function, &name);
+    }
+    if name == "TO_DECFLOAT" || name == "TRY_TO_DECFLOAT" || name == "DECFLOAT" {
+        return Err(decfloat_unsupported());
     }
     if let Some(bit) = num_udf::NumBit::from_sql_name(&name) {
         let Some(args) = function_arguments(function) else {
@@ -335,6 +346,10 @@ fn constant_integer(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
 
 fn integer_literal(value: i64) -> Expr {
     Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+fn decfloat_unsupported() -> EmulatorError {
+    EmulatorError::Unsupported(crate::model::types::DECFLOAT_UNSUPPORTED.to_string())
 }
 
 /// `CEIL`/`FLOOR` carry their scale argument in a dedicated AST node.
@@ -525,6 +540,11 @@ fn wrap_integer_literal(expr: Expr) -> Expr {
 /// `Decimal256`, which this emulator reports as a *text* column, and the scale
 /// argument could wrap when converted.
 fn normalize_numeric_type(data_type: &mut DataType) -> Result<(), EmulatorError> {
+    if let DataType::Custom(name, _) = data_type
+        && name.to_string().eq_ignore_ascii_case("DECFLOAT")
+    {
+        return Err(decfloat_unsupported());
+    }
     let Some((precision, scale)) = numeric_cast_spec(data_type)? else {
         return Ok(());
     };
@@ -883,6 +903,27 @@ mod tests {
             rewrite("SELECT TO_NUMBER(s, p) FROM t"),
             "SELECT TO_NUMBER(s, p) FROM t"
         );
+    }
+
+    #[test]
+    fn decfloat_is_rejected_everywhere_it_is_offered() {
+        // The `DECFLOAT '1e1000'` literal form cannot be intercepted: sqlparser
+        // does not know the type keyword and parses it as an identifier aliased
+        // to the string, which then fails as an unknown column.
+        for sql in [
+            "SELECT 1::DECFLOAT",
+            "SELECT CAST(1 AS DECFLOAT(38))",
+            "SELECT TO_DECFLOAT('1')",
+            "SELECT TRY_TO_DECFLOAT('1')",
+        ] {
+            // `CREATE TABLE t (x DECFLOAT)` is rejected later, by
+            // `SnowflakeType::from_sql`, with the same message.
+            let error = try_rewrite(sql).expect_err("decfloat");
+            assert!(
+                error.to_string().contains("DECFLOAT is not supported"),
+                "{sql} -> {error}"
+            );
+        }
     }
 
     #[test]
