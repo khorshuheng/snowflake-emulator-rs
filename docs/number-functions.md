@@ -1053,8 +1053,12 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    - `AVG(NUMBER(p,s))` → `NUMBER(38, s + 6)` — **landed**, with the batch
      rescaled to the declared scale (`AVG(INT)` → `2.000000`, `AVG(NUMBER(10,5))`
      → `4.43333333300`).
+   - `AVG` over an **expression** (`AVG(d + 0)`) is now declared too: the
+     argument's type comes from the planner (`ExprSchemable::get_type`), so it
+     is `NUMBER(38, s+6)` and the batch is rescaled to match.
    - `MEDIAN` remains unverified: the docs example prints `MEDIAN(DECIMAL(10,2))`
-     as `20.00000` (five decimals), which does not follow from either rule.
+     as `20.00000` (five decimals), which does not follow from either rule, so it
+     keeps the argument's own type (the values are exact).
 6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
    below `-inf`, violating R5; `-0.0 = 0.0` is FALSE under `totalOrder` while
    IEEE/Snowflake treat the two as equal (the docs only show `-0.0::FLOAT` as a
@@ -1095,7 +1099,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), numeric `TRUNC`/`TRUNCATE`, and the temporal overload `TRUNC(date, 'MONTH')` → `DATE_TRUNC('MONTH', date)`.
 | `engine/num_udf.rs` | `sf_num_to_number` / `sf_num_try_to_number`: the `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` family and its `TRY_` forms, plus `AS_NUMBER`. Snowflake's 38/0 defaults, precision/scale from constant arguments, an optional encoded format mask as a fourth argument, half-up rounding when the scale shrinks, exponent notation, whitespace after a sign, VARIANT text (quoted strings, `true`/`false`, JSON `null` → NULL), FLOAT/BOOL/INTEGER inputs; `100039 (22003)` out of range, `100038 (22018)` unparseable or not matching the mask, NULL for the `TRY_` forms.
 | `engine/num_format.rs` (new) | The numeric subset of Snowflake's SQL format models, for `TO_NUMBER`: `9`, `0`, `.`, `,`, `$`, `S`, `MI`, the `FM` modifier and `TM9`, parsed in Snowflake's default *lax* mode — group separators are optional but, where present, their digit counts must match the mask right-aligned (a separator in the fraction never matches); spaces are padding; `MI` matches `+`; a `0` element requires a digit; the currency symbol must precede the digits. Unsupported elements — `X`, `EE…`, `RN`, `%`, `D`/`G`, `B`, `FX`, quoted literals — and malformed masks (a sign element between digits, a trailing separator, `TM9` combined with digit positions, `$` after the digits) are rejected at rewrite time with one explicit message, so no mask is silently misread. `clean_input` borrows the input when it needs no cleaning. 9 unit tests.
-| `engine/num_rewrite.rs` | name dispatch for that family; a mask is validated and encoded at rewrite time (an empty string is dropped, an unsupported element errors), and non-constant precision/scale is left unrewritten.
+| `engine/num_rewrite.rs` | name dispatch for that family; a mask is validated and encoded at rewrite time (an empty string is dropped, an unsupported element errors), and non-constant precision/scale is left unrewritten. Also labels every projection this pass rewrites with the SQL text the user wrote, so `cursor.description` reports `TO_NUMBER('1', '99.9')` rather than the internal `sf_num_to_number(…)` call.
 | `engine/num_udf.rs` | `sf_num_bitand/bitor/bitxor/bitnot/bitshiftleft/bitshiftright/bin` (64-bit, negative shift reverses direction); `sf_num_is_integer/is_decimal/is_double` on VARIANT text; `sf_num_normal/uniform` seeded by `gen` (deterministic per seed and row, splitmix64; `UNIFORM` returns an integer when both bounds are integers).
 | `engine/mod.rs` | aggregate result typing: `declared_from_plan` now resolves a projection column back to the aggregate output (`SUM(d) AS total` included) and declares `SUM(NUMBER(p,s))` as `NUMBER(38,s)` — Snowflake's type, where DataFusion reports the widened precision. `AVG` is not declared yet: its scale is `s + 6`, so metadata and value must move together (§13).
 | `engine/session.rs` | registers the six `sf_num_*` UDF sets.
@@ -1264,8 +1268,7 @@ deviation — there are no silent gaps:
 | Item | State | Why it is not done |
 |---|---|---|
 | `TO_NUMBER` format models outside the numeric subset | supported: `9`, `0`, `.`, `,`, `$`, `S`, `MI`, `FM`, `TM9`, with group positions, currency position and the `0`-digit rule enforced; everything else (`X`, `EE…`, `RN`, `%`, `D`/`G`, `B`, `FX`, quoted literals) rejected explicitly | the remaining elements are output-oriented or locale/hexadecimal forms; a wrong guess would silently misparse |
-| output column names for rewritten functions | internal call name, e.g. `sf_num_to_number(…, 'g\|0\|0\|')` | cosmetic; fixing it needs the pre-rewrite expression text at the declaration layer, which affects every rewritten function |
-| `AVG(expr)` and `MEDIAN` metadata | DataFusion's type | the argument's declared type is not resolvable in `declared_from_plan`; `MEDIAN`'s docs output (`20.00000` for `NUMBER(10,2)`) follows no rule I could derive |
+| `MEDIAN` result type | DataFusion's (the argument's own type) | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`; the values are exact, so a guessed metadata rule would be worse than the input's own type |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
 | `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |
 | full `DECFLOAT` | excluded (D7), one explicit message | storage/ordering/arithmetic subsystem (§9 sketches the shape) |

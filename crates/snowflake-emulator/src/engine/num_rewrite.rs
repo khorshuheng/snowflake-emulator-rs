@@ -20,8 +20,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Statement,
-    UnaryOperator, Value, VisitMut, VisitorMut,
+    BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
+    SelectItem, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -33,16 +33,61 @@ use crate::error::EmulatorError;
 /// Fails when a numeric literal cannot be represented as `NUMBER(38,37)`, which
 /// is the one case Snowflake rejects with `100046 (22003)`.
 pub(crate) fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
-    match statement.visit(&mut NumVisitor) {
+    let mut visitor = NumVisitor::default();
+    match statement.visit(&mut visitor) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
 }
 
-struct NumVisitor;
+#[derive(Default)]
+struct NumVisitor {
+    /// Original projection text per `Select` nesting level. A rewritten unnamed
+    /// projection is re-labelled with what the user wrote, so `cursor.description`
+    /// reports `TO_NUMBER('1', '99.9')` rather than `sf_num_to_number(…)`.
+    projections: Vec<Vec<Option<String>>>,
+}
 
 impl VisitorMut for NumVisitor {
     type Break = EmulatorError;
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        self.projections.push(
+            select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => Some(expr.to_string()),
+                    _ => None,
+                })
+                .collect(),
+        );
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        let Some(originals) = self.projections.pop() else {
+            return ControlFlow::Continue(());
+        };
+        for (item, original) in select.projection.iter_mut().zip(originals) {
+            let Some(original) = original else {
+                continue;
+            };
+            let SelectItem::UnnamedExpr(expression) = item else {
+                continue;
+            };
+            // Only label expressions this pass actually rewrote.
+            if expression.to_string() == original {
+                continue;
+            }
+            let expression = std::mem::replace(expression, Expr::Value(Value::Null.into()));
+            *item = SelectItem::ExprWithAlias {
+                expr: expression,
+                alias: Ident::with_quote('"', original),
+            };
+        }
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         if let Expr::Function(_) = expr {
@@ -645,8 +690,34 @@ mod tests {
         Ok(statement.to_string())
     }
 
+    /// Rewrite and drop the projection labels this pass adds, so expression
+    /// assertions stay about the expression. `try_rewrite` keeps them.
     fn rewrite(sql: &str) -> String {
-        try_rewrite(sql).expect("rewrite")
+        let mut statement = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .expect("parse")
+            .remove(0);
+        rewrite_statement(&mut statement).expect("rewrite");
+        strip_projection_labels(&mut statement);
+        statement.to_string()
+    }
+
+    struct StripLabels;
+
+    impl VisitorMut for StripLabels {
+        type Break = ();
+
+        fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            for item in select.projection.iter_mut() {
+                if let SelectItem::ExprWithAlias { expr, .. } = item {
+                    *item = SelectItem::UnnamedExpr(expr.clone());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn strip_projection_labels(statement: &mut Statement) {
+        let _ = statement.visit(&mut StripLabels);
     }
 
     fn projection_data_type(sql: &str) -> DataType {
@@ -660,12 +731,15 @@ mod tests {
         let datafusion::sql::sqlparser::ast::SetExpr::Select(select) = *query.body else {
             panic!("expected a select");
         };
-        let item = select.projection.first().expect("projection");
-        let datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(Expr::Cast {
-            data_type, ..
-        }) = item
-        else {
-            panic!("expected an unaliased cast, got {item:?}");
+        // The rewrite labels a rewritten projection with the SQL text it came
+        // from; the label lives on the `SelectItem`, not on the expression.
+        let expression = match select.projection.first().expect("projection") {
+            SelectItem::UnnamedExpr(expr) => expr,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            other => panic!("expected an expression projection, got {other:?}"),
+        };
+        let Expr::Cast { data_type, .. } = expression else {
+            panic!("expected a cast, got {expression:?}");
         };
         data_type.clone()
     }
@@ -941,6 +1015,42 @@ mod tests {
                 "{sql} -> {error}"
             );
         }
+    }
+
+    #[test]
+    fn rewritten_projections_keep_the_sql_text_as_their_name() {
+        // Snowflake names an unaliased column after the expression text; the
+        // internal `sf_num_*` call must not show up in `cursor.description`.
+        assert_eq!(
+            try_rewrite("SELECT TO_NUMBER('1', '99.9')").expect("rewrite"),
+            "SELECT sf_num_to_number('1', 38, 0, '|0|0|') AS \"TO_NUMBER('1', '99.9')\""
+        );
+        assert_eq!(
+            try_rewrite("SELECT 1e3").expect("rewrite"),
+            "SELECT 1000 AS \"1e3\""
+        );
+        // The label is the parser's rendering of the expression (operators get
+        // spaces), which is the closest stable text available at rewrite time.
+        assert_eq!(
+            try_rewrite("SELECT 1/2").expect("rewrite"),
+            "SELECT sf_num_div(CAST(1 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0))) AS \"1 / 2\""
+        );
+        // A user alias is preserved untouched.
+        assert_eq!(
+            try_rewrite("SELECT 1e3 AS x").expect("rewrite"),
+            "SELECT 1000 AS x"
+        );
+        // Expressions this pass does not touch keep their name.
+        assert_eq!(
+            try_rewrite("SELECT 1").expect("rewrite"),
+            "SELECT 1"
+        );
+        // Nested selects are labelled as well.
+        assert_eq!(
+            try_rewrite("SELECT * FROM (SELECT 1/2) t").expect("rewrite"),
+            "SELECT * FROM (SELECT sf_num_div(CAST(1 AS NUMERIC(1,0)), \
+             CAST(2 AS NUMERIC(1,0))) AS \"1 / 2\") t"
+        );
     }
 
     #[test]

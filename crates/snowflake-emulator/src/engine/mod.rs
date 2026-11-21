@@ -22,7 +22,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
-use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
+use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
     CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
@@ -1099,17 +1099,20 @@ impl Engine {
                 if !is_sum && !is_avg {
                     return None;
                 }
-                let LogicalExpr::Column(column) = function.params.args.first()? else {
-                    return None;
+                let argument = function.params.args.first()?;
+                let data_type = match argument {
+                    LogicalExpr::Column(column) => aggregate
+                        .input
+                        .schema()
+                        .qualified_field_from_column(column)
+                        .ok()?
+                        .1
+                        .data_type()
+                        .clone(),
+                    // `AVG(a + b)` and friends: ask the planner for the
+                    // argument's type instead of giving up.
+                    other => other.get_type(aggregate.input.schema()).ok()?,
                 };
-                let data_type = aggregate
-                    .input
-                    .schema()
-                    .qualified_field_from_column(column)
-                    .ok()?
-                    .1
-                    .data_type()
-                    .clone();
                 let snowflake_type = match data_type {
                     // `SUM` keeps the argument's scale; `AVG` adds six digits
                     // (docs example tables: AVG(INT) prints six decimals,
