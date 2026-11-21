@@ -886,6 +886,18 @@ not the suite):
 | R4 | medium | `*_DECODE_STRING` replaced invalid UTF-8 with U+FFFD, silently corrupting the value. | Raises (and returns NULL for `TRY_*`); `*_DECODE_BINARY` is unaffected. The old unit test had enshrined the lossy behaviour. |
 | R5 | high | `REPEAT` delegated to DataFusion, which only bounds at `i32::MAX` — `REPEAT('x', 20000000)` returned 20 MB, past Snowflake's 16 MiB VARCHAR limit. | `sf_str_repeat` enforces the cap before allocating; negative counts return `''`. |
 
+### What landed — phase 7 (structural follow-ups)
+
+| File | Change |
+|---|---|
+| `engine/str_regexp.rs` | New (466 lines): the regex family's implementation — five public functions, the bounded pattern cache, streaming match enumeration, `occurrence`/`group_num` extraction and replacement expansion. `str_udf` dispatches to it in one line per function. |
+| `engine/str_split.rs` | New (145 lines): `SPLIT`/`STRTOK_TO_ARRAY` (shared, one `tokenize` flag), `SPLIT_PART`, `STRTOK`, `ARRAY_TO_STRING`. |
+| `engine/str_udf.rs` | 2 373 → 1 853 lines; keeps the enum, arity/return-type tables, dispatch, the column helpers and the remaining families. |
+| `error.rs` | `is_too_long` is now provably text-independent on the typed path, tested with an error whose `Display` does **not** contain Snowflake's phrase; the fallback is documented as specific to `deltalake`'s `DeltaTableError::Generic(String)`. |
+
+The tests did not move with the code: they drive the public `sf_str_*`
+dispatch, so they cover the split without being duplicated.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -946,7 +958,12 @@ not the suite):
 25. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as
     metadata and enforced on `INSERT`, but a cast returns the full value. The
     docs are ambiguous about CAST, so this needs a live probe before changing.
-26. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+26. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
+    so a typed error cannot survive `INSERT … SELECT`; the 100078 mapping there
+    falls back to Snowflake's own message, pinned by a wire test. Fixing it
+    properly means owning the write execution instead of delegating to the Delta
+    provider.
+27. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 

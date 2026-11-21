@@ -36,14 +36,19 @@ pub enum EmulatorError {
 }
 
 /// Snowflake's message for a value that overflows its declared `VARCHAR(n)`.
-const TOO_LONG: &str = "is too long and would be truncated";
+pub const TOO_LONG_MESSAGE: &str = "is too long and would be truncated";
 
 /// Was this error produced by the length guard?
 ///
-/// The guard is a UDF, so its error arrives as a `DataFusionError::External`
-/// holding [`EmulatorError::TextTooLong`]; walking the `source()` chain recovers
-/// the typed variant. `deltalake` stringifies some errors on the write path, and
-/// only that case falls back to matching Snowflake's own message.
+/// Preferred path: the guard returns `DataFusionError::External(TextTooLong)`,
+/// so the typed variant is found by walking the `source()` chain.
+///
+/// Fallback path: `deltalake` builds `DeltaTableError::Generic(String)` when its
+/// writer fails, which keeps only the rendered message, so a type cannot survive
+/// `INSERT … SELECT`. Only that path uses the text comparison, and
+/// `tests/connector/test_string_functions.py::test_varchar_overflow_reports_snowflake_error_code`
+/// pins the resulting code — if deltalake changes how it wraps errors, that test
+/// fails instead of the code silently degrading.
 fn is_too_long(error: &DataFusionError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -55,7 +60,7 @@ fn is_too_long(error: &DataFusionError) -> bool {
         }
         source = current.source();
     }
-    error.to_string().contains(TOO_LONG)
+    error.to_string().contains(TOO_LONG_MESSAGE)
 }
 
 impl From<DataFusionError> for EmulatorError {
@@ -111,5 +116,61 @@ impl EmulatorError {
 impl From<deltalake::DeltaTableError> for EmulatorError {
     fn from(error: deltalake::DeltaTableError) -> Self {
         Self::Sql(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The typed path must work with a message that does *not* contain
+    /// Snowflake's phrase, otherwise it would be indistinguishable from the
+    /// text fallback and would prove nothing.
+    #[test]
+    fn the_length_error_is_recognised_by_type() {
+        #[derive(Debug)]
+        struct Opaque;
+        impl std::fmt::Display for Opaque {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("value rejected")
+            }
+        }
+        impl std::error::Error for Opaque {}
+
+        let error = EmulatorError::from(DataFusionError::External(Box::new(Opaque)));
+        assert_eq!(
+            error.code(),
+            "100132",
+            "an unrelated error keeps the default"
+        );
+        assert!(!TOO_LONG_MESSAGE.to_string().contains("value rejected"));
+
+        let typed = EmulatorError::from(EmulatorError::too_long_datafusion("abcd"));
+        assert_eq!(typed.code(), "100078");
+        assert_eq!(typed.sql_state(), "22001");
+        assert!(typed.to_string().contains(TOO_LONG_MESSAGE));
+    }
+
+    #[test]
+    fn a_third_party_wrapper_that_keeps_the_source_is_walked() {
+        let inner = EmulatorError::too_long_datafusion("abcd");
+        let wrapped = DataFusionError::Context("during write".to_string(), Box::new(inner));
+        let error = EmulatorError::from(wrapped);
+        assert_eq!(error.code(), "100078", "{error}");
+    }
+
+    /// The fallback exists only for wrappers that flatten the error to a string
+    /// (deltalake does this on the `INSERT … SELECT` write path).
+    #[test]
+    fn a_stringified_error_still_reports_the_snowflake_code() {
+        let flattened = format!(
+            "Generic DeltaTable error: {}",
+            EmulatorError::TextTooLong {
+                value: "abcd".to_string()
+            }
+        );
+        let error = EmulatorError::from(DataFusionError::Execution(flattened));
+        assert_eq!(error.code(), "100078");
+        assert_eq!(error.sql_state(), "22001");
     }
 }
