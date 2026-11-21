@@ -843,7 +843,7 @@ was implemented.
 | `engine/str_rewrite.rs` | `EQUAL_NULL` → `IS NOT DISTINCT FROM`, `IFF`/`NVL2`/`DECODE` → `CASE` (`DECODE` compares with `IS NOT DISTINCT FROM` so NULL matches NULL), `IFNULL` → `COALESCE`, `TO_CHAR`/`TO_VARCHAR`/`TO_BINARY`/`TRY_TO_BINARY` dispatch. |
 | `catalog/mod.rs`, `engine/mod.rs`, `error.rs` | `VARCHAR(n)` is enforced on write with Snowflake's error 100078 (`String '…' is too long and would be truncated`, SQLSTATE 22001). `INSERT` bypasses `catalog::write_batches` (DataFusion writes through the Delta provider), so the limit is also guarded on the insert value expressions; CTAS and other writes are caught in `write_batches`. |
 
-`varianCHAR` is enforced by **character** count, never truncating, and only for an
+`VARCHAR(n)` is enforced by **character** count, never truncating, and only for an
 explicit length below the 16 MB default — `VARCHAR` without a length is not
 scanned on every write.
 
