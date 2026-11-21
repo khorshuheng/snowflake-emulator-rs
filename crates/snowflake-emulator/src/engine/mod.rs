@@ -45,6 +45,7 @@ mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
+mod update_from;
 mod window_rewrite;
 
 use std::any::Any;
@@ -743,6 +744,10 @@ impl Engine {
                 session.set_timestamp_type_mapping(mapping)?;
                 Ok(true)
             }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                session.set_error_on_nondeterministic_update(value)?;
+                Ok(true)
+            }
             "WEEK_START" => {
                 session.set_week_start(value)?;
                 Ok(true)
@@ -779,6 +784,9 @@ impl Engine {
             }
             "TIMESTAMP_TYPE_MAPPING" => {
                 session.set_timestamp_type_mapping(session.default_timestamp_type_mapping)?;
+            }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                session.set_error_on_nondeterministic_update("FALSE")?;
             }
             "WEEK_START" => {
                 session.set_week_start("0")?;
@@ -2581,6 +2589,11 @@ impl Engine {
         update: &datafusion::sql::sqlparser::ast::Update,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        // DataFusion has no `UPDATE … FROM`; the rows are computed and applied
+        // one at a time, which is the only write path that can join.
+        if update.from.is_some() {
+            return Box::pin(self.execute_update_from(session, update, request)).await;
+        }
         let mut update = update.clone();
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
@@ -2607,6 +2620,64 @@ impl Engine {
             self.execute_query(session, &statement, StatementKind::Update, request)
                 .await
         }
+    }
+
+    /// Execute the documented `UPDATE … FROM` form one matched row at a time.
+    async fn execute_update_from(
+        &self,
+        session: &mut Session,
+        update: &datafusion::sql::sqlparser::ast::Update,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let (updates, multi_joined) =
+            update_from::rows_to_update(self, session, request, update).await?;
+        if session.error_on_nondeterministic_update && multi_joined > 0 {
+            let offending = updates
+                .iter()
+                .find(|row| row.matches > 1)
+                .map(|row| row.values.as_slice())
+                .unwrap_or_default();
+            return Err(update_from::duplicate_row_error(offending));
+        }
+        let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } =
+            &update.table.relation
+        else {
+            return Err(EmulatorError::Unsupported(
+                "UPDATE … FROM requires a plain target table".to_string(),
+            ));
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}.{table}"
+            )));
+        };
+        let mut updated = 0u64;
+        for row in updates {
+            let state = session.context.state();
+            let plan = provider
+                .update(&state, row.assignments, vec![row.filter])
+                .await?;
+            let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+            updated += batches
+                .first()
+                .and_then(|batch| batch.column_by_name("count"))
+                .and_then(|column| {
+                    column
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+                })
+                .and_then(|values| values.iter().flatten().next())
+                .unwrap_or(0);
+        }
+        Ok(QueryResult::dml(
+            Uuid::new_v4().to_string(),
+            StatementKind::Update,
+            vec![updated, multi_joined],
+        ))
     }
 
     /// Wrap `UPDATE ... SET` values that target a `VARCHAR(n)` column in a length

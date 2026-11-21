@@ -482,3 +482,227 @@ async fn delete_with_unfoldable_subquery_is_refused() {
         vec![vec!["1".to_string()], vec!["2".to_string()]]
     );
 }
+
+// ---------------------------------------------------------------------------
+// `UPDATE … FROM`
+// ---------------------------------------------------------------------------
+
+/// The UPDATE page's two-table example: only matching rows change, and the
+/// result counts the rows that were updated.
+#[tokio::test]
+async fn update_from_joins_the_source() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE ufe (id INTEGER, name VARCHAR, salary NUMBER(10,2))",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ufe VALUES (1, 'Alice', 50000), (2, 'Bob', 60000), (3, 'Carol', 70000)",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE ufb (id INTEGER, amount NUMBER(10,2))").await;
+    exec(&mut h, "INSERT INTO ufb VALUES (1, 5000), (2, 1000)").await;
+    let result = h
+        .try_exec(
+            "UPDATE ufe SET salary = ufe.salary + ufb.amount FROM ufb \
+             WHERE ufe.id = ufb.id",
+        )
+        .await
+        .expect("update from");
+    assert_eq!(rows(&result), vec![vec!["2".to_string(), "0".to_string()]]);
+    assert_eq!(
+        select_all(&mut h, "ufe").await,
+        vec![
+            vec!["1".to_string(), "Alice".to_string(), "55000.00".to_string()],
+            vec!["2".to_string(), "Bob".to_string(), "61000.00".to_string()],
+            vec!["3".to_string(), "Carol".to_string(), "70000.00".to_string()],
+        ]
+    );
+}
+
+/// The target alias is the spelling the predicate uses.
+#[tokio::test]
+async fn update_from_honours_a_target_alias() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ufa (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO ufa VALUES (1, 'a'), (2, 'b')").await;
+    exec(&mut h, "CREATE TABLE ufas (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO ufas VALUES (1, 'A')").await;
+    exec(
+        &mut h,
+        "UPDATE ufa AS x SET v = ufas.v FROM ufas WHERE x.id = ufas.id",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "ufa").await,
+        vec![
+            vec!["1".to_string(), "A".to_string()],
+            vec!["2".to_string(), "b".to_string()],
+        ]
+    );
+}
+
+/// A target row whose column is `NULL` still has to be matched; the row filter
+/// compares every visible column of the current row.
+#[tokio::test]
+async fn update_from_matches_rows_with_nulls() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ufn (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO ufn VALUES (1, NULL), (2, 'x')").await;
+    exec(&mut h, "CREATE TABLE ufns (id INTEGER, v VARCHAR)").await;
+    exec(&mut h, "INSERT INTO ufns VALUES (1, 'fixed'), (2, 'y')").await;
+    exec(
+        &mut h,
+        "UPDATE ufn SET v = ufns.v FROM ufns WHERE ufn.id = ufns.id",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "ufn").await,
+        vec![
+            vec!["1".to_string(), "fixed".to_string()],
+            vec!["2".to_string(), "y".to_string()],
+        ]
+    );
+}
+
+/// Every type the assignment can produce: the literal is taken from the join's
+/// own result set, so no value has to be rendered to SQL text.
+#[tokio::test]
+async fn update_from_assigns_dates_times_binaries_and_variants() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE uft (id INTEGER, d DATE, ts TIMESTAMP_NTZ, tz TIMESTAMP_TZ, \
+         b BINARY, j VARIANT, t TIME, s VARCHAR(4))",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO uft VALUES (1, '2024-01-01', '2024-01-01 10:00:00', \
+         '2024-01-01 10:00:00 +0100', '4142', '{\"a\":1}', '10:00:00', 'old')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "CREATE TABLE ufts (id INTEGER, d DATE, ts TIMESTAMP_NTZ, tz TIMESTAMP_TZ, \
+         b BINARY, j VARIANT, t TIME, s VARCHAR(4))",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ufts VALUES (1, '2025-02-02', '2025-02-02 11:00:00', \
+         '2025-02-02 11:00:00 +0300', '4344', '{\"b\":2}', '11:00:00', 'new')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "UPDATE uft SET d = ufts.d, ts = ufts.ts, tz = ufts.tz, b = ufts.b, \
+         j = ufts.j, t = ufts.t, s = ufts.s FROM ufts WHERE uft.id = ufts.id",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT * FROM uft").await,
+        vec![vec![
+            "1".to_string(),
+            "2025-02-02".to_string(),
+            "2025-02-02T11:00:00".to_string(),
+            "2025-02-02T08:00:00Z".to_string(),
+            "4344".to_string(),
+            "{\"b\":2}".to_string(),
+            "11:00:00".to_string(),
+            "new".to_string(),
+        ]]
+    );
+}
+
+/// A target row that joins several source rows is "multi-joined": one of the
+/// joined rows is used, the count reports it, and
+/// `ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE` refuses the statement instead.
+#[tokio::test]
+async fn update_from_reports_multi_joined_rows() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ufm (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO ufm VALUES (0, 10)").await;
+    exec(&mut h, "CREATE TABLE ufms (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO ufms VALUES (0, 11), (0, 12), (0, 13)").await;
+    let result = h
+        .try_exec("UPDATE ufm SET v = ufms.v FROM ufms WHERE ufm.k = ufms.k")
+        .await
+        .expect("multi-joined update");
+    assert_eq!(rows(&result), vec![vec!["1".to_string(), "1".to_string()]]);
+    let value = exec(&mut h, "SELECT v FROM ufm").await;
+    assert!(
+        matches!(value[0][0].as_str(), "11" | "12" | "13"),
+        "{value:?}"
+    );
+
+    exec(
+        &mut h,
+        "ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE",
+    )
+    .await;
+    let error = failure(
+        &mut h,
+        "UPDATE ufm SET v = ufms.v FROM ufms WHERE ufm.k = ufms.k",
+    )
+    .await;
+    assert!(error.to_string().contains("Duplicate DML row"), "{error}");
+    // The refused statement must not have touched the table.
+    assert_eq!(
+        exec(&mut h, "SELECT v FROM ufm").await,
+        vec![value[0].clone()]
+    );
+}
+
+/// The UPDATE page's documented way to make the join deterministic: aggregate
+/// the source first, so each target row matches once.
+#[tokio::test]
+async fn update_from_accepts_an_aggregated_source() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ufd (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO ufd VALUES (0, 10)").await;
+    exec(&mut h, "CREATE TABLE ufds (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO ufds VALUES (0, 11), (0, 12)").await;
+    let result = h
+        .try_exec(
+            "UPDATE ufd SET v = b.v FROM (SELECT k, MIN(v) v FROM ufds GROUP BY k) b \
+             WHERE ufd.k = b.k",
+        )
+        .await
+        .expect("aggregated source");
+    assert_eq!(rows(&result), vec![vec!["1".to_string(), "0".to_string()]]);
+    assert_eq!(
+        exec(&mut h, "SELECT v FROM ufd").await,
+        vec![vec!["11".to_string()]]
+    );
+}
+
+/// Repeating the target table in `FROM` is a self-join. An alias keeps the two
+/// references apart (`FROM ufself s`), so the update works; without one the
+/// generated query cannot tell them apart and the statement is refused.
+#[tokio::test]
+async fn update_from_self_join_needs_an_alias() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ufself (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO ufself VALUES (1, 1), (2, 2)").await;
+    exec(
+        &mut h,
+        "UPDATE ufself SET v = s.v + 10 FROM ufself s WHERE ufself.k = s.k",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "ufself").await,
+        vec![
+            vec!["1".to_string(), "11".to_string()],
+            vec!["2".to_string(), "12".to_string()],
+        ]
+    );
+    let error = failure(
+        &mut h,
+        "UPDATE ufself SET v = s.v FROM ufself s, ufself WHERE 1 = 1",
+    )
+    .await;
+    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+}

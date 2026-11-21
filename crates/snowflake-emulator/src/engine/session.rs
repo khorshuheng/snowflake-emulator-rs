@@ -46,6 +46,9 @@ pub struct Session {
     pub week_of_year_policy: u8,
     /// `DATE_OUTPUT_FORMAT`, `*_INPUT_FORMAT`, `TWO_DIGIT_CENTURY_START`, …
     pub date_time: DateTimeSettings,
+    /// `ERROR_ON_NONDETERMINISTIC_UPDATE`: an `UPDATE … FROM` that matches more
+    /// than one source row raises an error instead of updating one of them.
+    pub error_on_nondeterministic_update: bool,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -98,6 +101,7 @@ impl Session {
             week_start: 0,
             week_of_year_policy: 0,
             date_time: DateTimeSettings::default(),
+            error_on_nondeterministic_update: false,
             database,
             schema,
             warehouse,
@@ -221,6 +225,25 @@ impl Session {
 
     /// `WEEK_START`: `0`–`7`, where `0` keeps Snowflake's legacy Monday-first
     /// semantics and `1`–`7` name the first day (Monday–Sunday).
+    /// `ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = <boolean>`.
+    pub fn set_error_on_nondeterministic_update(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        let value = value.trim();
+        let flag = if value.eq_ignore_ascii_case("true") || value == "1" {
+            true
+        } else if value.eq_ignore_ascii_case("false") || value == "0" {
+            false
+        } else {
+            return Err(crate::error::EmulatorError::Sql(format!(
+                "Invalid ERROR_ON_NONDETERMINISTIC_UPDATE '{value}'; expected TRUE or FALSE"
+            )));
+        };
+        self.error_on_nondeterministic_update = flag;
+        Ok(())
+    }
+
     pub fn set_week_start(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
         let start = value.trim().parse::<u8>().map_err(|_| {
             crate::error::EmulatorError::Sql(format!(

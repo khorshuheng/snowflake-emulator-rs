@@ -89,18 +89,41 @@ remaining subquery (`EXISTS`, `NOT IN` over several columns, scalar
 comparisons) with an `Unsupported` error rather than truncating the table. This
 is a deliberate regression from "silently wrong" to "explicitly unsupported".
 
+## `UPDATE … FROM`
+
+DataFusion rejects the statement outright, and the Delta `update` builder
+evaluates each assignment as an expression over the target row alone: a join or
+a correlated subquery is not available to it. `engine/update_from.rs` therefore
+computes the join as a query
+
+```sql
+SELECT <all target columns>, <assignment expressions>
+FROM <target> [AS alias], <FROM clause>
+WHERE <predicate>
+```
+
+and then applies **one Delta update per distinct matched row**, filtered by an
+equality (or `IS NULL`) on every visible column of the current row. That keeps:
+
+* the documented multi-joined behaviour — a row that matches several source rows
+  is updated with one of them;
+* `number of multi-joined rows updated` (target rows with more than one match);
+* `ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE`, which reports `Duplicate DML row
+  [ … ]` instead of updating;
+* columns the statement does not assign, including a `TIMESTAMP_TZ` value's own
+  offset, because only assigned columns are written.
+
+Cost: one commit per updated row, so a statement that updates *n* rows makes *n*
+Delta commits. The alternative — rewriting the whole table — would make
+`CHANGES` report every row and lose the hidden `TIMESTAMP_TZ` offsets.
+
+Not supported: repeating the target table in `FROM` *without* an alias (the two
+references become indistinguishable in the generated query, so the statement is
+refused; `FROM target AS alias` works), and a `JOIN` inside the target clause.
+
 ## Still missing
 
-`UPDATE … FROM <additional_tables>` is rejected by DataFusion before the
-emulator sees it, and the Delta `update` builder evaluates each assignment as an
-expression over the target row only — a correlated subquery or a join is not
-available to it. Implementing the documented semantics needs a write path that
-can join:
-
-* per-row Delta updates (correct values and `CHANGES` history, one commit per
-  row), or
-* a full-table rewrite (fast, but `CHANGES` reports every row and the hidden
-  `TIMESTAMP_TZ` offsets have to be carried through by hand).
-
-`ERROR_ON_NONDETERMINISTIC_UPDATE` and the `number of multi-joined rows updated`
-count depend on that statement, which is why the count is always `0` today.
+`DELETE … WHERE EXISTS (…)` and scalar-subquery predicates: only
+`IN (SELECT …)` can be folded into a pushable predicate today, so the others are
+refused rather than applied. Fold them the same way, or give the table provider
+a delete path that accepts a join, and this restriction goes away.
