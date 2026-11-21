@@ -163,24 +163,49 @@ fn distinct_order_error(expr: &Expr) -> Option<EmulatorError> {
     } else {
         Some(&function.within_group)
     }?;
-    let arguments: Vec<String> = list
+    let arguments: Vec<&Expr> = list
         .args
         .iter()
         .filter_map(|argument| match argument {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.to_string()),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
             _ => None,
         })
         .collect();
     for ordering in order_by {
-        let rendered = ordering.expr.to_string();
-        if !arguments.contains(&rendered) {
-            return Some(EmulatorError::Sql(format!(
-                "ARRAY_AGG with DISTINCT: [{rendered}] is not a valid order by expression; \
-                 the ordering must name the aggregated argument"
-            )));
+        if arguments
+            .iter()
+            .any(|argument| same_expression(argument, &ordering.expr))
+        {
+            continue;
         }
+        let rendered = ordering.expr.to_string();
+        return Some(EmulatorError::Sql(format!(
+            "ARRAY_AGG with DISTINCT: [{rendered}] is not a valid order by expression; \
+             the ordering must name the aggregated argument"
+        )));
     }
     None
+}
+
+/// `true` when both expressions name the same thing.
+///
+/// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x)` is legal — the qualifier
+/// does not change which column it is — while `a.x` and `b.x` are different
+/// columns, so the comparison accepts an unqualified name against a qualified
+/// one with the same final identifier and nothing weaker than that.
+fn same_expression(argument: &Expr, ordering: &Expr) -> bool {
+    if argument.to_string() == ordering.to_string() {
+        return true;
+    }
+    // Only one side may be qualified: `x` and `t.x` name the same column, while
+    // `a.x` and `b.x` name two different ones.
+    match (argument, ordering) {
+        (Expr::Identifier(argument), Expr::CompoundIdentifier(parts))
+        | (Expr::CompoundIdentifier(parts), Expr::Identifier(argument)) => parts
+            .last()
+            .is_some_and(|part| part.value == argument.value),
+        _ => false,
+    }
 }
 
 fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
@@ -218,7 +243,6 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 let wrap = match elements {
                     array_udf::ElementArgs::All => true,
                     array_udf::ElementArgs::Positions(positions) => positions.contains(&position),
-                    array_udf::ElementArgs::AlternatingValues => position % 2 == 1,
                 };
                 if !wrap {
                     continue;
@@ -897,6 +921,21 @@ mod tests {
             // expressions the rewrite does not change, so no alias is added.
             assert_eq!(rewrite(sql, &[]), sql, "{sql}");
         }
+        // A qualifier does not change which column is named.
+        for sql in [
+            "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x) FROM t",
+            "SELECT ARRAY_AGG(DISTINCT t.x) WITHIN GROUP (ORDER BY x) FROM t",
+        ] {
+            assert_eq!(rewrite(sql, &[]), sql, "{sql}");
+        }
+        // Two different qualifiers are two different columns.
+        assert!(
+            rewrite_error(
+                "SELECT ARRAY_AGG(DISTINCT a.x) WITHIN GROUP (ORDER BY b.x) FROM t a, t b",
+                &[]
+            )
+            .is_some()
+        );
         // Rejected: Snowflake calls this out as an invalid order by expression.
         let error = rewrite_error(
             "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY g) FROM t",

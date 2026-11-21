@@ -2844,6 +2844,15 @@ fn strip_hidden_columns(
     Ok((vec![visible_batch], offsets))
 }
 
+/// Re-attach the hidden `TIMESTAMP_TZ` offset columns that
+/// [`strip_hidden_columns`] removed, in *storage* order.
+///
+/// Each offset goes directly after the column it belongs to, because
+/// [`DeclaredColumn::storage_fields`] lays a table out that way and
+/// [`cast_batches_to_schema`] maps the batch onto that schema **positionally**.
+/// Appending the offsets at the end instead put the offset of the first
+/// `TIMESTAMP_TZ` column into the next column's slot, so
+/// `CREATE TABLE g AS SELECT ts, v FROM src` stored the offset minutes as `v`.
 fn attach_tz_offsets(
     batches: Vec<RecordBatch>,
     columns: &[ResultColumn],
@@ -2854,14 +2863,21 @@ fn attach_tz_offsets(
     }
     let mut output = Vec::with_capacity(batches.len());
     for batch in batches {
-        let schema = batch.schema();
-        let mut fields = schema
+        // `batch` is the visible projection, positionally matching `columns`.
+        // Anything else (a batch that still carries hidden columns) keeps the
+        // old append-at-the-end behaviour rather than being silently reordered.
+        let positional = batch.num_columns() == columns.len();
+        let mut fields = batch
+            .schema()
             .fields()
             .iter()
             .map(|field| field.as_ref().clone())
             .collect::<Vec<_>>();
         let mut arrays = batch.columns().to_vec();
-        for (index, offset) in offsets {
+        let mut ordered = offsets.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(index, _)| **index);
+        let mut shift = 0usize;
+        for (index, offset) in ordered {
             let Some(column) = columns.get(*index) else {
                 continue;
             };
@@ -2869,8 +2885,18 @@ fn attach_tz_offsets(
             if batch.column_by_name(&name).is_some() {
                 continue;
             }
-            fields.push(Field::new(name, offset.data_type().clone(), true));
-            arrays.push(offset.clone());
+            let field = Field::new(name, offset.data_type().clone(), true);
+            if positional {
+                // Directly after its column; `shift` accounts for the offsets
+                // already inserted to the left.
+                let at = index + 1 + shift;
+                fields.insert(at, field);
+                arrays.insert(at, offset.clone());
+                shift += 1;
+            } else {
+                fields.push(field);
+                arrays.push(offset.clone());
+            }
         }
         output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
     }

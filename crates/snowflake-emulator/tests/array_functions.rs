@@ -771,3 +771,112 @@ async fn object_keys_are_read_as_values() {
         assert_eq!(h.value(sql).await, expected, "{sql}");
     }
 }
+
+/// A VARCHAR key that happens to spell JSON is still a key. Keys are wrapped by
+/// the rewrite like values, so `'null'` arrives as the JSON string `"null"`
+/// rather than as a JSON null (which would drop the pair).
+#[tokio::test(flavor = "multi_thread")]
+async fn object_keys_that_look_like_json_stay_keys() {
+    let mut h = Harness::new().await;
+    for (sql, expected) in [
+        ("SELECT OBJECT_CONSTRUCT('null', 1)", "{\"null\":1}"),
+        ("SELECT OBJECT_CONSTRUCT('true', 1)", "{\"true\":1}"),
+        ("SELECT OBJECT_CONSTRUCT('5', 1)", "{\"5\":1}"),
+        // The value side keeps the same spelling as a string.
+        ("SELECT OBJECT_CONSTRUCT('k', 'null')", "{\"k\":\"null\"}"),
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'null', 2)",
+            "{\"a\":1,\"null\":2}",
+        ),
+        (
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'true', 2)",
+            "{\"a\":1,\"true\":2}",
+        ),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+}
+
+/// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x)` names the aggregated
+/// argument, so it must not be rejected just because one side is qualified.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_within_group_accepts_a_qualified_argument() {
+    let mut h = Harness::new().await;
+    h.rows("CREATE TABLE qg (x NUMBER)").await;
+    h.rows("INSERT INTO qg VALUES (1), (1), (2)").await;
+    for sql in [
+        "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY qg.x) FROM qg",
+        "SELECT ARRAY_AGG(DISTINCT qg.x) WITHIN GROUP (ORDER BY x) FROM qg",
+        "SELECT ARRAY_AGG(DISTINCT qg.x) WITHIN GROUP (ORDER BY qg.x) FROM qg",
+    ] {
+        assert_eq!(h.value(sql).await, "[1,2]", "{sql}");
+    }
+}
+
+/// A `TIMESTAMP_TZ` column followed by another column used to lose that column
+/// through CTAS: the hidden offset was appended at the end of the batch while the
+/// storage schema maps positionally, so the next column's slot received the
+/// offset minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctas_keeps_columns_after_a_timestamp_tz() {
+    let mut h = Harness::new().await;
+    h.rows("CREATE TABLE tz_src (v VARIANT, ts TIMESTAMP_TZ, n NUMBER)")
+        .await;
+    h.rows("INSERT INTO tz_src VALUES ('{\"tags\":[\"a\"]}', '2024-01-02 03:04:05 +02:00', 7)")
+        .await;
+
+    // TIMESTAMP_TZ first, then two other columns.
+    h.rows("CREATE TABLE tz_a AS SELECT ts, n, v FROM tz_src")
+        .await;
+    let (columns, rows) = h.try_run("SELECT ts, n, v FROM tz_a").await.unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|(_, wire)| wire.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            "timestamp_tz".to_string(),
+            "fixed".to_string(),
+            "variant".to_string()
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "2024-01-02T01:04:05Z".to_string(),
+            "7".to_string(),
+            "{\"tags\":[\"a\"]}".to_string(),
+        ]]
+    );
+    // The original offset still round-trips through the created table.
+    assert_eq!(
+        h.value("SELECT TO_VARCHAR(ts) FROM tz_a").await,
+        "2024-01-02 03:04:05.000 +0200"
+    );
+
+    // Two TIMESTAMP_TZ columns, each followed by another column.
+    h.rows("CREATE TABLE tz_b AS SELECT ts AS t1, n AS mid, ts AS t2, v AS tail FROM tz_src")
+        .await;
+    let (_, rows) = h
+        .try_run("SELECT t1, mid, t2, tail FROM tz_b")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], "7");
+    assert_eq!(rows[0][3], "{\"tags\":[\"a\"]}");
+    assert_eq!(
+        h.value("SELECT TO_VARCHAR(t2) FROM tz_b").await,
+        "2024-01-02 03:04:05.000 +0200"
+    );
+
+    // A TIMESTAMP_TZ as the last column keeps working.
+    h.rows("CREATE TABLE tz_c AS SELECT n, ts FROM tz_src")
+        .await;
+    assert_eq!(
+        h.rows("SELECT n, TO_VARCHAR(ts) FROM tz_c").await,
+        vec![vec![
+            "7".to_string(),
+            "2024-01-02 03:04:05.000 +0200".to_string()
+        ]]
+    );
+}

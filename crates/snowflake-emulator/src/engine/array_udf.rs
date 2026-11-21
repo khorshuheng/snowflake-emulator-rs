@@ -976,9 +976,6 @@ pub enum ElementArgs {
     All,
     /// Zero-based positions, in no particular order.
     Positions(&'static [usize]),
-    /// The values of a `(key, value, …)` list: every second argument, starting
-    /// at index 1. Keys are VARCHAR and are left alone.
-    AlternatingValues,
 }
 
 pub fn element_args(name: &str) -> Option<ElementArgs> {
@@ -995,10 +992,13 @@ pub fn element_args(name: &str) -> Option<ElementArgs> {
         "array_insert" => ElementArgs::Positions(&[2]),
         // ARRAY_REPEAT(<element>, <count>)
         "array_repeat" => ElementArgs::Positions(&[0]),
-        // OBJECT_CONSTRUCT(<key>, <value>, …) and its _KEEP_NULL variant.
-        "object_construct" | "object_construct_keep_null" => ElementArgs::AlternatingValues,
+        // OBJECT_CONSTRUCT(<key>, <value>, …) and its _KEEP_NULL variant: both
+        // halves of the pair are values. A key has to be wrapped as well,
+        // otherwise a VARCHAR key that spells JSON (`'null'`) is read as that
+        // JSON value instead of as the key.
+        "object_construct" | "object_construct_keep_null" => ElementArgs::All,
         // OBJECT_INSERT(<object>, <key>, <value>[, <updateFlag>])
-        "object_insert" => ElementArgs::Positions(&[2]),
+        "object_insert" => ElementArgs::Positions(&[1, 2]),
         _ => return None,
     })
 }
