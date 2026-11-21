@@ -992,3 +992,21 @@ def test_format_template_renders_dates(connection):
         one(connection, "SELECT FORMAT_STRING_TEMPLATE('{}', TO_DATE('2024-01-02'))")
         == "2024-01-02"
     )
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # A NUMERIC/DECIMAL argument with no fractional part is a valid position.
+        ("SELECT SUBSTR('abcdef', TO_NUMBER('2'), 3)", "bcd"),
+        ("SELECT LEFT('abcdef', TO_NUMBER('2'))", "ab"),
+    ],
+)
+def test_decimal_position_arguments(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_fractional_position_is_rejected(connection):
+    with pytest.raises(Exception) as fractional:
+        one(connection, "SELECT SUBSTR('abcdef', 2.5, 3)")
+    assert "integer" in str(fractional.value)

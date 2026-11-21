@@ -1032,6 +1032,56 @@ pub(crate) fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     }
     let values = match array.data_type() {
         DataType::Null => vec![None; array.len()],
+        // A decimal with no fractional part is a valid position, and Snowflake
+        // accepts one (`SUBSTR(s, TO_NUMBER('2'))`). A fractional argument is
+        // rejected rather than truncated.
+        DataType::Decimal128(_, scale) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+                .ok_or_else(|| type_error(array))?;
+            let scale = *scale;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let raw = values.value(row);
+                    if scale > 0 && raw % 10_i128.pow(scale as u32) != 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "position argument must be an integer, got {}.{:0width$}",
+                            raw / 10_i128.pow(scale as u32),
+                            (raw % 10_i128.pow(scale as u32)).abs(),
+                            width = scale as usize
+                        )));
+                    }
+                    let scaled = raw / 10_i128.pow(scale.max(0) as u32);
+                    i64::try_from(scaled).map(Some).map_err(|_| {
+                        DataFusionError::Execution("position argument is out of range".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        DataType::Float64 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                .ok_or_else(|| type_error(array))?;
+            (0..values.len())
+                .map(|row| {
+                    if values.is_null(row) {
+                        return Ok(None);
+                    }
+                    let value = values.value(row);
+                    if value.fract() != 0.0 || !value.is_finite() {
+                        return Err(DataFusionError::Execution(format!(
+                            "position argument must be an integer, got {value}"
+                        )));
+                    }
+                    Ok(Some(value as i64))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
         DataType::Int64 => collect!(datafusion::arrow::array::Int64Array),
         DataType::Int32 => collect!(datafusion::arrow::array::Int32Array),
         DataType::Int16 => collect!(datafusion::arrow::array::Int16Array),
@@ -1893,6 +1943,46 @@ mod tests {
             run(
                 StrFunction::Repeat,
                 vec![strings(vec![Some("x")]), ints(vec![Some(20_000_000)])],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn decimal_arguments_are_positions_when_they_are_whole() {
+        // `TO_NUMBER('2')` is DECIMAL(38,0); `2.0` is a double.
+        let decimal = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![Some(2_i128)])
+                .with_precision_and_scale(38, 0)
+                .expect("valid decimal"),
+        ) as Arc<dyn Array>;
+        let out = run(
+            StrFunction::Left,
+            vec![strings(vec![Some("abcdef")]), decimal],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("ab".to_string())]);
+
+        let double = Arc::new(datafusion::arrow::array::Float64Array::from(vec![Some(
+            2.0,
+        )])) as Arc<dyn Array>;
+        let out = run(
+            StrFunction::Left,
+            vec![strings(vec![Some("abcdef")]), double],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("ab".to_string())]);
+
+        // A fractional position is rejected, not truncated.
+        let fractional = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![Some(25_i128)])
+                .with_precision_and_scale(38, 1)
+                .expect("valid decimal"),
+        ) as Arc<dyn Array>;
+        assert!(
+            run(
+                StrFunction::Left,
+                vec![strings(vec![Some("abcdef")]), fractional],
             )
             .is_err()
         );

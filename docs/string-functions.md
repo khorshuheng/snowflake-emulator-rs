@@ -926,7 +926,8 @@ Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
    `SUBSTR`, `LEFT`, `RIGHT`, `INSERT`, `LENGTH`, `TRIM`.
-2. `NUMBER`/`DECIMAL` arguments are rejected (`SUBSTR(s, CAST(1 AS NUMBER))`).
+2. ~~`NUMBER`/`DECIMAL` arguments are rejected~~ — fixed: a whole-number decimal
+   is a valid position, a fractional one is an error (not truncated).
 3. Computed text columns still report `charLength: 0` (§7); only table columns
    carry a declared length.
 4. `ASCII` of a non-ASCII character returns the code point; the docs only state
@@ -995,7 +996,10 @@ Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
 29. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
     AM/PM TZH`-free tokens plus literal separators; unsupported alphabetic tokens
     error by name.
-30. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+30. Collation is *accepted* only for the binary/case-sensitive specs.
+31. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
+    remain unimplemented and are rejected with a clear error; they are a
+    subsystem of their own and nothing else in the surface depends on them. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 
