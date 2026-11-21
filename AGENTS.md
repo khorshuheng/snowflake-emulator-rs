@@ -19,7 +19,8 @@ about a millisecond. This is where SQL behaviour belongs:
 - Anything table-driven: a new expected value is one line in a `&[(&str, &str)]`
   table (`tests/functions.rs`, `tests/scenarios.rs`).
 
-Measured: the whole Rust suite is ~450 tests in ~2 s, one test excluded
+Measured: the whole Rust suite is 686 tests, ~3.4 s under `cargo-nextest` (`make test`)
+and 5.3 s under plain `cargo test --all-targets`, one test excluded
 (`time_travel_offset_counts_seconds_back` deliberately waits a second because
 `OFFSET` is expressed in whole seconds).
 

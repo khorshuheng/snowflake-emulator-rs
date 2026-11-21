@@ -16,6 +16,12 @@ PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (
 # suite stays green at a quarter of it. Only the *test* threads are affected — the
 # server's own runtime is untouched.
 RUST_MIN_STACK ?= 33554432
+# `cargo test` runs one test binary after another, and a binary's wall time is its
+# own slowest test, so twelve targets pay twelve maxima. cargo-nextest schedules
+# individual tests across the binaries instead: 686 tests in 3.4 s against 5.3 s
+# here. `make test` uses it; `cargo test --all-targets` remains the plain-runner
+# reference and has no doctests to lose (there are none).
+NEXTEST ?= cargo nextest
 # `uv run --frozen` uses the locked environment from pyproject.toml/uv.lock;
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
 # The module form avoids a stale console-script shebang in a copied venv.
@@ -24,7 +30,8 @@ PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
 help:
 	@echo "build            build the binary"
 	@echo "check            cargo check all targets"
-	@echo "test             run Rust tests (RUST_MIN_STACK, see the note above)"
+	@echo "test             run Rust tests (cargo-nextest, RUST_MIN_STACK)"
+	@echo "setup-nextest    install cargo-nextest (pacman -S cargo-nextest is quicker)"
 	@echo "setup-python     create the connector test environment with uv"
 	@echo "test-python      run the connector suite (pytest-xdist, PYTEST_WORKERS=half the cores)"
 	@echo "run              run the server"
@@ -38,10 +45,13 @@ check:
 	cargo check --all-targets --locked
 
 test:
-	RUST_MIN_STACK=$(RUST_MIN_STACK) cargo test --all-targets --locked
+	RUST_MIN_STACK=$(RUST_MIN_STACK) $(NEXTEST) run --locked
 
 setup-python:
 	$(UV) sync
+
+setup-nextest:
+	cargo install cargo-nextest --locked
 
 test-python:
 	$(PYTEST) tests/connector -q -n $(PYTEST_WORKERS)
