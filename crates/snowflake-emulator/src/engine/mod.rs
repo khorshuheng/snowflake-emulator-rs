@@ -1102,17 +1102,14 @@ impl Engine {
         json_rewrite::JsonContext::with_columns(columns)
     }
 
-    /// Rewrite `FLATTEN` table functions into nested `UNNEST` derived tables.
+    /// Rewrite row-generating table functions (`FLATTEN`, `SPLIT_TO_TABLE`,
+    /// `STRTOK_SPLIT_TO_TABLE`) into nested `UNNEST` derived tables.
     ///
     /// This covers every statement kind, including `INSERT ... SELECT` sources
-    /// and nested subqueries. Statements that do not mention `FLATTEN` skip the
-    /// catalog lookups entirely.
-    async fn rewrite_flatten_statement(&self, session: &Session, statement: &mut Statement) {
-        if !statement
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("flatten")
-        {
+    /// and nested subqueries. Statements that mention none of those functions
+    /// skip the catalog lookups entirely.
+    async fn rewrite_row_sources(&self, session: &Session, statement: &mut Statement) {
+        if !flatten_rewrite::mentions_row_source(&statement.to_string()) {
             return;
         }
         let mut tables = flatten_rewrite::TableColumns::default();
@@ -1216,8 +1213,7 @@ impl Engine {
         }
         let mut statement = statement.clone();
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.rewrite_flatten_statement(session, &mut statement)
-            .await;
+        self.rewrite_row_sources(session, &mut statement).await;
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) =
@@ -1672,8 +1668,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
-        self.rewrite_flatten_statement(session, &mut statement)
-            .await;
+        self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
@@ -2347,7 +2342,7 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
                 return None;
             };
             for element in &select.from {
-                if flatten_rewrite::is_flatten_factor(&element.relation) {
+                if flatten_rewrite::is_row_source_factor(&element.relation) {
                     continue;
                 }
                 return Some((alias, row_source_identity(&element.relation)?.1));

@@ -396,3 +396,52 @@ def test_split_family_metadata(connection):
     described = {column.name: column for column in cursor.description}
     assert described["PARTS"].type_code == ARRAY_TYPE_CODE
     assert described["FIRST"].type_code == TEXT_TYPE_CODE
+
+
+def test_split_to_table_columns(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT * FROM TABLE(SPLIT_TO_TABLE('a,b,c', ','))")
+    assert cursor.fetchall() == [(1, 1, "a"), (1, 2, "b"), (1, 3, "c")]
+    assert [column.name for column in cursor.description] == ["SEQ", "INDEX", "VALUE"]
+
+
+def test_split_to_table_keeps_empty_tokens(connection):
+    """`SPLIT_TO_TABLE` keeps the empty part that `SPLIT` produces."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT index, value FROM TABLE(SPLIT_TO_TABLE('a,,c', ','))")
+    assert cursor.fetchall() == [(1, "a"), (2, ""), (3, "c")]
+
+
+def test_strtok_split_to_table_drops_empty_tokens(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT value FROM TABLE(STRTOK_SPLIT_TO_TABLE('a@b.c', '@.'))")
+    assert [row[0] for row in cursor.fetchall()] == ["a", "b", "c"]
+    # An empty subject produces no rows at all, unlike SPLIT_TO_TABLE.
+    cursor.execute("SELECT * FROM TABLE(STRTOK_SPLIT_TO_TABLE('', '@.'))")
+    assert cursor.fetchall() == []
+
+
+def test_split_to_table_lateral_join(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_split_src (id INT, s VARCHAR)")
+    try:
+        cursor.execute("INSERT INTO str_split_src VALUES (1, 'a,b'), (2, 'c,d,e')")
+        cursor.execute(
+            "SELECT id, value FROM str_split_src, LATERAL SPLIT_TO_TABLE(s, ',') x "
+            "ORDER BY id, index"
+        )
+        assert cursor.fetchall() == [
+            (1, "a"),
+            (1, "b"),
+            (2, "c"),
+            (2, "d"),
+            (2, "e"),
+        ]
+        # A predicate on the unnested rows keeps the row count honest.
+        cursor.execute(
+            "SELECT COUNT(*) FROM str_split_src, LATERAL SPLIT_TO_TABLE(s, ',') x "
+            "WHERE x.index > 1"
+        )
+        assert cursor.fetchone()[0] == 3
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_split_src")

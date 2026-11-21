@@ -801,6 +801,25 @@ Two defects were found by these tests before they shipped: an expanded
 row-source rewrite (the `FLATTEN` machinery in `engine/flatten_rewrite.rs`), not
 a scalar function, and land as phase 3b.
 
+### What landed — phase 3b (split table functions)
+
+`flatten_rewrite.rs` is now a general **row-source** rewriter: a `RowSourceKind`
+describes a row-generating table function (names, output columns, and a
+`RowShape` that says how its struct fields map to those columns), and the
+rewriter instantiates one derived `UNNEST` level per factor.
+
+`SPLIT_TO_TABLE` and `STRTOK_SPLIT_TO_TABLE` are `RowShape::Split`: they unnest
+the ARRAY that `SPLIT` / `STRTOK_TO_ARRAY` already produce, so there is still one
+`UNNEST` generator (`sf_flatten_list`) and one accessor family in the engine. Two
+field adjustments make the shape correct: `INDEX` is the 0-based unnest index + 1,
+and `VALUE` is `sf_json_text(...)` so the token text comes back rather than its
+JSON encoding.
+
+The whole statement gate (`mentions_row_source`) was previously the literal
+`flatten`, so `SPLIT_TO_TABLE` never reached the rewriter; it now matches any
+registered row source. Bare `value`/`index`/`seq` resolve to the row source when
+it is the only one and the base relation has no column of that name.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -832,6 +851,10 @@ a scalar function, and land as phase 3b.
 13. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
     cannot see JSON `undefined` elements (the documented `ARRAY_CONSTRUCT(NULL)`
     deviation).
+14. `SPLIT_TO_TABLE.SEQ` is constant `1`: Snowflake reports the *input record's*
+    sequence, which the per-row unnest cannot see. `INDEX` is correct.
+15. `SPLIT_TO_TABLE` requires its delimiter like Snowflake does; the rewriter
+    leaves a call without one to the planner to reject.
 
 ---
 
