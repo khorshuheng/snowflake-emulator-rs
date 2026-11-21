@@ -35,7 +35,10 @@ impl Harness {
     async fn with_dir(dir: TempDir) -> Self {
         let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
         catalog.ensure_database("emulator_db").await.unwrap();
-        catalog.ensure_schema("emulator_db", "public").await.unwrap();
+        catalog
+            .ensure_schema("emulator_db", "public")
+            .await
+            .unwrap();
         catalog.install_information_schema().await.unwrap();
         let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
         let session = Session::new(
@@ -364,14 +367,14 @@ async fn copy_into_honours_into_columns_and_files() {
 }
 
 #[tokio::test]
-async fn copy_into_reports_missing_and_skips_with_on_error() {
+async fn copy_into_reports_missing_and_applies_on_error_policies() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE numbers (n NUMBER(38,0))").await;
     harness.exec("CREATE STAGE numbers_stage").await;
     let stage_dir = harness.stage_dir("numbers_stage");
     std::fs::create_dir_all(&stage_dir).unwrap();
     write_csv(&stage_dir.join("good.csv"), "1\n2\n");
-    write_csv(&stage_dir.join("bad.csv"), "not-a-number\n");
+    write_csv(&stage_dir.join("bad.csv"), "not-a-number\n7\n");
 
     let error = harness
         .try_exec("COPY INTO numbers FROM @numbers_stage FILES=('missing.csv')")
@@ -382,27 +385,58 @@ async fn copy_into_reports_missing_and_skips_with_on_error() {
         "unexpected error: {error}"
     );
 
+    // CONTINUE (the Snowflake default) keeps the good rows of a bad file.
     let copy = harness
         .exec("COPY INTO numbers FROM @numbers_stage ON_ERROR='CONTINUE'")
         .await;
     let copied = rows(&copy);
-    assert_eq!(copied.len(), 2);
     let failed = copied
         .iter()
         .find(|row| row[0] == "NUMBERS_STAGE/bad.csv")
         .expect("bad file row");
-    assert_eq!(failed[1], "LOAD_FAILED");
+    assert_eq!(failed[1], "PARTIALLY_LOADED");
+    assert_eq!(failed[2], "2");
+    assert_eq!(failed[3], "1");
+    assert_eq!(failed[5], "1");
+    assert!(
+        failed[6].contains("cannot convert staged value"),
+        "{failed:?}"
+    );
     let loaded = copied
         .iter()
         .find(|row| row[0] == "NUMBERS_STAGE/good.csv")
         .expect("good file row");
     assert_eq!(loaded[1], "LOADED");
+    // The default matches CONTINUE.
+    assert_eq!(loaded[4], "-1");
+    let counted = harness.exec("SELECT n FROM numbers ORDER BY n").await;
+    assert_eq!(
+        rows(&counted),
+        vec![
+            vec!["1".to_string()],
+            vec!["2".to_string()],
+            vec!["7".to_string()]
+        ]
+    );
+
+    // SKIP_FILE drops the whole file instead of loading its good rows.
+    harness.exec("TRUNCATE TABLE numbers").await;
+    let copy = harness
+        .exec("COPY INTO numbers FROM @numbers_stage ON_ERROR='SKIP_FILE'")
+        .await;
+    let copied = rows(&copy);
+    let skipped = copied
+        .iter()
+        .find(|row| row[0] == "NUMBERS_STAGE/bad.csv")
+        .expect("bad file row");
+    assert_eq!(skipped[1], "LOAD_FAILED");
+    assert_eq!(skipped[3], "0");
     let counted = harness.exec("SELECT COUNT(*) AS c FROM numbers").await;
     assert_eq!(rows(&counted), vec![vec!["2".to_string()]]);
 
-    // Without ON_ERROR=CONTINUE the whole statement aborts.
+    // ABORT_STATEMENT fails the statement.
     let error = harness
-        .try_exec("COPY INTO numbers FROM @numbers_stage")
+        .try_exec("COPY INTO numbers FROM @numbers_stage ON_ERROR='ABORT_STATEMENT'")
         .await
         .unwrap_err();
     assert!(
@@ -594,16 +628,115 @@ async fn table_stages_and_user_stages_live_outside_the_catalog() {
 }
 
 #[tokio::test]
-async fn select_from_stage_is_reported_as_unsupported() {
+async fn select_from_stage_reads_csv_files() {
     let mut harness = Harness::new().await;
-    harness.exec("CREATE STAGE query_stage").await;
-    let error = harness
-        .try_exec("SELECT * FROM @query_stage")
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("SELECT from stage"),
-        "unexpected error: {error}"
+    harness
+        .exec("CREATE STAGE query_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("query_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(
+        &stage_dir.join("people.csv"),
+        "id,name,amount\n1,alpha,12.50\n2,beta,3.25\n",
+    );
+
+    let select = harness.exec("SELECT * FROM @query_stage").await;
+    assert_eq!(column_names(&select), vec!["ID", "NAME", "AMOUNT"]);
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string(), "12.50".to_string()],
+            vec!["2".to_string(), "beta".to_string(), "3.25".to_string()],
+        ]
+    );
+
+    // `$n` addresses file columns by position, even with a header.
+    let positional = harness
+        .exec("SELECT $1 AS id, $2 AS name FROM @query_stage/people.csv ORDER BY $1")
+        .await;
+    assert_eq!(
+        rows(&positional),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+
+    // A single file can be read with its own format, and metadata columns are
+    // only added when they are asked for.
+    write_csv(&stage_dir.join("raw.csv"), "h1|h2|h3\nx|y|z\n");
+    let piped = harness
+        .exec("SELECT $2 FROM @query_stage/raw.csv (FILE_FORMAT => (TYPE=CSV, FIELD_DELIMITER='|', SKIP_HEADER=1))")
+        .await;
+    assert_eq!(rows(&piped), vec![vec!["y".to_string()]]);
+
+    let metadata = harness
+        .exec("SELECT metadata$filename AS f, metadata$file_row_number AS n FROM @query_stage/people.csv")
+        .await;
+    assert_eq!(
+        rows(&metadata),
+        vec![
+            vec!["people.csv".to_string(), "1".to_string()],
+            vec!["people.csv".to_string(), "2".to_string()],
+        ]
+    );
+
+    // Space separated inline options are accepted like in Snowflake.
+    let spaced = harness
+        .exec("SELECT * FROM @query_stage/people.csv (FILE_FORMAT => (TYPE=CSV SKIP_HEADER=1)) LIMIT 1")
+        .await;
+    assert_eq!(rows(&spaced).len(), 1);
+}
+
+#[tokio::test]
+async fn select_from_stage_reads_json_and_parquet_files() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE STAGE json_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness.stage_dir("json_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("records.json"),
+        "{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":2}\n",
+    )
+    .unwrap();
+
+    let json = harness
+        .exec("SELECT $1:name AS name, $1:n::INT AS n FROM @json_stage ORDER BY n")
+        .await;
+    assert_eq!(
+        rows(&json),
+        vec![
+            vec!["\"alpha\"".to_string(), "1".to_string()],
+            vec!["\"beta\"".to_string(), "2".to_string()],
+        ]
+    );
+
+    // Parquet keeps its own schema, so the columns are addressable by name.
+    harness
+        .exec("CREATE STAGE parquet_stage FILE_FORMAT=(TYPE=PARQUET)")
+        .await;
+    let parquet_dir = harness.stage_dir("parquet_stage");
+    std::fs::create_dir_all(&parquet_dir).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("value", DataType::Int64, true),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["seven"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    write_parquet(&parquet_dir.join("metrics.parquet"), &schema, &batch);
+
+    let parquet = harness.exec("SELECT name, value FROM @parquet_stage").await;
+    assert_eq!(
+        rows(&parquet),
+        vec![vec!["seven".to_string(), "7".to_string()]]
     );
 }
 
@@ -634,4 +767,385 @@ async fn timestamp_tz_copy_uses_the_session_timezone() {
         .exec("SELECT TIMEZONE_HOUR(at) AS hours FROM events")
         .await;
     assert_eq!(rows(&offset), vec![vec!["0".to_string()]]);
+}
+
+#[tokio::test]
+async fn copy_into_from_query_applies_transformations() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE orders (id NUMBER(38,0), who VARCHAR(20), total NUMBER(38,0))")
+        .await;
+    harness
+        .exec("CREATE STAGE orders_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("orders_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(
+        &stage_dir.join("orders.csv"),
+        "id,who,total\n1,alpha,10\n2,beta,20\n3,gamma,30\n",
+    );
+
+    // File columns are addressable as `$n` and can be transformed.
+    let copy = harness
+        .exec(
+            "COPY INTO orders FROM (SELECT $1::INT, UPPER($2), $3::INT * 2 \
+             FROM @orders_stage WHERE $3::INT > 10)",
+        )
+        .await;
+    assert_eq!(column_names(&copy)[0], "FILE");
+    let copied = rows(&copy);
+    assert_eq!(copied[0][1], "LOADED");
+    assert_eq!(copied[0][3], "2");
+
+    let select = harness
+        .exec("SELECT id, who, total FROM orders ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["2".to_string(), "BETA".to_string(), "40".to_string()],
+            vec!["3".to_string(), "GAMMA".to_string(), "60".to_string()],
+        ]
+    );
+
+    // A target column list reorders the projection.
+    harness.exec("TRUNCATE TABLE orders").await;
+    harness
+        .exec("COPY INTO orders (who, id) FROM (SELECT $2, $1 FROM @orders_stage) FILES=('orders.csv')")
+        .await;
+    let reordered = harness
+        .exec("SELECT id, who, total FROM orders ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&reordered)[0],
+        vec!["1".to_string(), "alpha".to_string(), String::new()]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_location_unloads_csv_and_parquet() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE exports (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness
+        .exec("INSERT INTO exports VALUES (1, 'alpha'), (2, 'beta')")
+        .await;
+    harness.exec("CREATE STAGE out_stage").await;
+
+    let unload = harness
+        .exec("COPY INTO @out_stage/csv FROM exports FILE_FORMAT=(TYPE=CSV) HEADER=TRUE")
+        .await;
+    assert_eq!(
+        column_names(&unload),
+        vec!["FILE", "SIZE", "ROW_COUNT", "ROW_PARSED"]
+    );
+    let unloaded = rows(&unload);
+    assert_eq!(unloaded.len(), 1);
+    assert!(
+        unloaded[0][0].starts_with("OUT_STAGE/csv/data_0_0_0.csv"),
+        "{unloaded:?}"
+    );
+    assert_eq!(unloaded[0][2], "2");
+    let file = harness
+        .stage_dir("out_stage")
+        .join("csv")
+        .join("data_0_0_0.csv.gz");
+    assert!(file.is_file(), "{file:?}");
+    // CSV unloads are gzipped by default; read it back through the stage.
+    harness.exec("CREATE STAGE back_stage").await;
+    let loaded = harness
+        .exec("COPY INTO exports FROM @out_stage/csv FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    assert_eq!(rows(&loaded)[0][3], "2");
+    assert_eq!(rows(&loaded)[0][1], "LOADED");
+    let counted = harness.exec("SELECT COUNT(*) AS c FROM exports").await;
+    assert_eq!(rows(&counted), vec![vec!["4".to_string()]]);
+
+    // Parquet unload writes a queryable file, and `SELECT ... FROM @stage`
+    // reads it back directly.
+    let unload = harness
+        .exec("COPY INTO @out_stage/pq FROM (SELECT id, name FROM exports) FILE_FORMAT=(TYPE=PARQUET)")
+        .await;
+    let unloaded = rows(&unload);
+    assert!(
+        unloaded[0][0].starts_with("OUT_STAGE/pq/data_0_0_0.parquet"),
+        "{unloaded:?}"
+    );
+    assert_eq!(unloaded[0][2], "4");
+    let read_back = harness
+        .exec("SELECT COUNT(*) AS c FROM @out_stage/pq (FILE_FORMAT => (TYPE=PARQUET))")
+        .await;
+    assert_eq!(rows(&read_back), vec![vec!["4".to_string()]]);
+
+    // Existing files are not replaced unless OVERWRITE is requested.
+    let error = harness
+        .try_exec("COPY INTO @out_stage/csv FROM exports FILE_FORMAT=(TYPE=CSV)")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    harness
+        .exec("COPY INTO @out_stage/csv FROM exports FILE_FORMAT=(TYPE=CSV) OVERWRITE=TRUE")
+        .await;
+}
+
+#[tokio::test]
+async fn file_format_options_shape_csv_loading() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE shaped (id NUMBER(38,0), name VARCHAR(20), day DATE, \
+             at TIMESTAMP_NTZ(9), bin BINARY(4))",
+        )
+        .await;
+    harness.exec("CREATE STAGE shaped_stage").await;
+    let stage_dir = harness.stage_dir("shaped_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    // NULL_IF strings, padding, quoted delimiters, blank lines and explicit
+    // date/timestamp/default binary formats.
+    write_csv(
+        &stage_dir.join("shaped.csv"),
+        "1,\" padded \",31/12/2024,2024-12-31 23:59:58,DEADBEEF\n\
+         \n\
+         2,NA,01/02/2024,2024-02-01 00:00:00,00FF00FF\n",
+    );
+
+    let copy = harness
+        .exec(
+            "COPY INTO shaped FROM @shaped_stage FILE_FORMAT=(TYPE=CSV \
+             TRIM_SPACE=TRUE NULL_IF=('NA') SKIP_BLANK_LINES=TRUE \
+             DATE_FORMAT='DD/MM/YYYY' TIMESTAMP_FORMAT='YYYY-MM-DD HH24:MI:SS')",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let select = harness
+        .exec("SELECT id, name, CAST(day AS VARCHAR) AS day, CAST(at AS VARCHAR) AS at FROM shaped ORDER BY id")
+        .await;
+    let selected = rows(&select);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0][1], "padded");
+    assert_eq!(selected[0][2], "2024-12-31");
+    assert_eq!(selected[1][1], String::new(), "NULL_IF should load NULL");
+}
+
+#[tokio::test]
+async fn gzipped_and_custom_delimited_files_round_trip() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE piped (a VARCHAR(10), b VARCHAR(10))")
+        .await;
+    harness
+        .exec("CREATE STAGE piped_stage FILE_FORMAT=(TYPE=CSV FIELD_DELIMITER='|')")
+        .await;
+    let stage_dir = harness.stage_dir("piped_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let compressed = {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"one|1\ntwo|2\n").unwrap();
+        encoder.finish().unwrap()
+    };
+    std::fs::write(stage_dir.join("rows.csv.gz"), compressed).unwrap();
+
+    let copy = harness
+        .exec("COPY INTO piped FROM @piped_stage /***/ COMPRESSION=GZIP")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let counted = harness.exec("SELECT COUNT(*) AS c FROM piped").await;
+    assert_eq!(rows(&counted), vec![vec!["2".to_string()]]);
+    let select = harness.exec("SELECT a, b FROM piped ORDER BY a").await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["one".to_string(), "1".to_string()],
+            vec!["two".to_string(), "2".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_variant_columns_from_json_stage() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE documents (doc VARIANT, source VARCHAR(40))")
+        .await;
+    harness
+        .exec("CREATE STAGE documents_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness.stage_dir("documents_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("docs.json"),
+        "{\"id\":1,\"tags\":[\"a\",\"b\"]}\n{\"id\":2,\"nested\":{\"ok\":true}}\n",
+    )
+    .unwrap();
+
+    let copy = harness
+        .exec("COPY INTO documents (doc) FROM @documents_stage")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let selected = harness
+        .exec("SELECT doc:id::INT AS id, TYPEOF(doc) AS kind FROM documents ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&selected),
+        vec![
+            vec!["1".to_string(), "OBJECT".to_string()],
+            vec!["2".to_string(), "OBJECT".to_string()],
+        ]
+    );
+
+    // A transformation is enough to fill both columns.
+    harness.exec("TRUNCATE TABLE documents").await;
+    let copy = harness
+        .exec(
+            "COPY INTO documents FROM (SELECT $1, 'json' FROM @documents_stage) \
+             ON_ERROR='CONTINUE'",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let counted = harness.exec("SELECT COUNT(*) AS c FROM documents").await;
+    assert_eq!(rows(&counted), vec![vec!["2".to_string()]]);
+}
+
+#[tokio::test]
+async fn insert_and_ctas_can_read_stages() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE joined (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE source_stage").await;
+    harness
+        .exec("CREATE TABLE lookup (name VARCHAR(20), tier NUMBER(38,0))")
+        .await;
+    harness
+        .exec("INSERT INTO lookup VALUES ('alpha', 1), ('beta', 2)")
+        .await;
+    let stage_dir = harness.stage_dir("source_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("ids.csv"), "1,alpha\n2,beta\n3,gamma\n");
+
+    // A stage relation joins against real tables.
+    harness
+        .exec(
+            "INSERT INTO joined SELECT $1::INT, lookup.name FROM @source_stage \
+             JOIN lookup ON $2 = lookup.name",
+        )
+        .await;
+    let select = harness
+        .exec("SELECT id, name FROM joined ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+
+    harness
+        .exec("CREATE TABLE staged_copy AS SELECT $2 AS name, $1 AS id FROM @source_stage")
+        .await;
+    let ctas = harness
+        .exec("SELECT id, name FROM staged_copy ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&ctas),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+            vec!["3".to_string(), "gamma".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn describe_stage_reports_file_format_options() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE STAGE described FILE_FORMAT=(TYPE=CSV SKIP_HEADER=2 \
+             FIELD_DELIMITER='|' FIELD_OPTIONALLY_ENCLOSED_BY='None' TRIM_SPACE=TRUE \
+             NULL_IF=('NULL', 'NA') DATE_FORMAT='DD/MM/YYYY' RECORD_DELIMITER='\\r\\n')",
+        )
+        .await;
+
+    let described = harness.exec("DESC STAGE described").await;
+    let properties = rows(&described);
+    let value_of = |name: &str| {
+        properties
+            .iter()
+            .find(|row| row[1] == name)
+            .map(|row| row[3].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value_of("TYPE"), "CSV");
+    assert_eq!(value_of("SKIP_HEADER"), "2");
+    assert_eq!(value_of("FIELD_DELIMITER"), "|");
+    assert_eq!(value_of("FIELD_OPTIONALLY_ENCLOSED_BY"), "None");
+    assert_eq!(value_of("TRIM_SPACE"), "TRUE");
+    assert_eq!(value_of("NULL_IF"), "NULL,NA");
+    assert_eq!(value_of("DATE_FORMAT"), "DD/MM/YYYY");
+    assert_eq!(value_of("RECORD_DELIMITER"), "\r\n");
+}
+
+#[tokio::test]
+async fn stage_relations_do_not_leak_between_statements() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE STAGE leak_stage").await;
+    let stage_dir = harness.stage_dir("leak_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("one.csv"), "1\n");
+
+    let first = harness.exec("SELECT $1 AS n FROM @leak_stage").await;
+    assert_eq!(rows(&first), vec![vec!["1".to_string()]]);
+
+    // A failing statement still removes the temporary stage table.
+    let error = harness
+        .try_exec("SELECT missing_column FROM @leak_stage")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missing_column"), "{error}");
+
+    // The synthetic table is gone ...
+    let leaked = harness.try_exec("SELECT * FROM __sfemu_stage_0").await;
+    assert!(leaked.is_err(), "stage table should not survive");
+    // ... and the stage still resolves for the next statement.
+    let again = harness.exec("SELECT $1 AS n FROM @leak_stage").await;
+    assert_eq!(rows(&again), vec![vec!["1".to_string()]]);
+
+    // A stage inside a multi-statement request is registered per statement.
+    let multi = harness
+        .exec("CREATE TABLE t1 (a INT); SELECT $1 AS n FROM @leak_stage")
+        .await;
+    assert_eq!(rows(&multi), vec![vec!["1".to_string()]]);
+}
+
+#[tokio::test]
+async fn stage_files_share_the_first_files_columns() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE STAGE multi_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("multi_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("a.csv"), "id,name\n1,alpha\n");
+    write_csv(&stage_dir.join("b.csv"), "id,name\n2,beta\n");
+
+    let select = harness
+        .exec("SELECT id, name FROM @multi_stage ORDER BY id")
+        .await;
+    assert_eq!(column_names(&select), vec!["ID", "NAME"]);
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
 }

@@ -1,0 +1,617 @@
+//! Stage relations: `SELECT ... FROM @stage`, `COPY INTO ... FROM (SELECT ...)`.
+//!
+//! A stage reference is not a table DataFusion knows about, so every statement is
+//! pre-processed before it is planned: each `@stage[/path]` in a `FROM` clause is
+//! resolved, its files are loaded, and the reference is replaced by a temporary
+//! in-memory table (`__sfemu_stage_N`). `$1`-style column references and
+//! `METADATA$*` pseudo columns are rewritten to point at that table.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::Session as DataFusionSession;
+use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::Expr as DfExpr;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::sql::sqlparser::ast::{
+    Expr, Ident, ObjectName, Statement, TableFactor, Value, VisitMut, VisitorMut,
+};
+
+use crate::catalog::{CatalogStore, ResolvedStage, StageFileFormat, StageFileType};
+use crate::engine::session::Session;
+use crate::engine::stage::stage_files;
+use crate::engine::stage_file_format;
+use crate::engine::stage_reader;
+use crate::error::EmulatorError;
+
+/// Pseudo column holding `METADATA$FILENAME`.
+pub(crate) const METADATA_FILENAME: &str = "__sfemu_metadata_filename";
+/// Pseudo column holding `METADATA$FILE_ROW_NUMBER`.
+pub(crate) const METADATA_ROW_NUMBER: &str = "__sfemu_metadata_file_row_number";
+
+/// Stage files loaded into memory, ready to be registered.
+pub(crate) struct LoadedStage {
+    pub columns: Vec<String>,
+    pub variant_columns: Vec<String>,
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+}
+
+impl std::fmt::Debug for LoadedStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoadedStage")
+            .field("columns", &self.columns)
+            .field(
+                "rows",
+                &self
+                    .batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+            )
+            .finish()
+    }
+}
+
+/// A stage table registered in the session context.
+///
+/// Wrapping `MemTable` keeps the semi-structured column list available so that
+/// `v:field` access on `$1` can be rewritten (DataFusion has no VARIANT type).
+pub(crate) struct StageTableProvider {
+    inner: MemTable,
+    variant_columns: Vec<String>,
+}
+
+impl std::fmt::Debug for StageTableProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StageTableProvider")
+            .field("variant_columns", &self.variant_columns)
+            .finish()
+    }
+}
+
+impl StageTableProvider {
+    pub(crate) fn variant_columns(&self) -> &[String] {
+        &self.variant_columns
+    }
+}
+
+#[async_trait]
+impl TableProvider for StageTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn DataFusionSession,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        self.inner.scan(state, projection, filters, limit).await
+    }
+}
+
+/// Stage tables registered for one statement, removed after it finishes.
+#[derive(Debug, Default)]
+pub(crate) struct StageTables {
+    names: Vec<String>,
+}
+
+impl StageTables {
+    pub(crate) fn cleanup(self, session: &Session) {
+        for name in self.names {
+            let _ = session.context.deregister_table(name.as_str());
+        }
+    }
+}
+
+/// Which `METADATA$*` columns the statement asks for.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MetadataRequest {
+    filename: bool,
+    row_number: bool,
+}
+
+/// Resolve, load, and register every stage referenced by `statement`, then
+/// rewrite the references to the registered table names.
+pub(crate) async fn attach(
+    catalog: &Arc<CatalogStore>,
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<StageTables, EmulatorError> {
+    if !statement.to_string().contains('@') {
+        return Ok(StageTables::default());
+    }
+    let references = collect_references(statement);
+    if references.is_empty() {
+        return Ok(StageTables::default());
+    }
+    let lowered = statement.to_string().to_ascii_lowercase();
+    let metadata = MetadataRequest {
+        filename: lowered.contains("metadata$filename"),
+        row_number: lowered.contains("metadata$file_row_number"),
+    };
+
+    let mut tables = StageTables::default();
+    let mut registered: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    for (index, (reference, options)) in references.into_iter().enumerate() {
+        let outcome = register_reference(
+            catalog,
+            session,
+            &reference,
+            options.as_ref(),
+            metadata,
+            index,
+            &mut tables,
+        )
+        .await;
+        match outcome {
+            Ok((name, columns)) => {
+                registered.insert(reference, (name, columns));
+            }
+            Err(error) => {
+                tables.cleanup(session);
+                return Err(error);
+            }
+        }
+    }
+
+    rewrite_statement(statement, &registered, metadata);
+    Ok(tables)
+}
+
+async fn register_reference(
+    catalog: &Arc<CatalogStore>,
+    session: &Session,
+    reference: &str,
+    options: Option<&Expr>,
+    metadata: MetadataRequest,
+    index: usize,
+    tables: &mut StageTables,
+) -> Result<(String, Vec<String>), EmulatorError> {
+    let stage = catalog
+        .resolve_stage(&session.database, &session.schema, &session.user, reference)
+        .await?;
+    let format = match options {
+        Some(expression) => {
+            stage_file_format::apply_paren_option_expression(&stage.file_format, expression)?
+        }
+        None => stage.file_format.clone(),
+    };
+    let files = stage_files(&stage, &format)?;
+    if files.is_empty() {
+        return Err(EmulatorError::Sql(format!(
+            "No files found matching the stage path '{reference}'"
+        )));
+    }
+    let loaded = load_stage(session, &format, &files, metadata, &stage).await?;
+    let name = format!("__sfemu_stage_{index}");
+    let memory = MemTable::try_new(Arc::clone(&loaded.schema), vec![loaded.batches])?;
+    let provider = Arc::new(StageTableProvider {
+        inner: memory,
+        variant_columns: loaded.variant_columns.clone(),
+    });
+    session.context.register_table(name.as_str(), provider)?;
+    tables.names.push(name.clone());
+    Ok((name, loaded.columns))
+}
+
+fn collect_references(statement: &Statement) -> Vec<(String, Option<Expr>)> {
+    struct Collector {
+        found: Vec<(String, Option<Expr>)>,
+    }
+
+    impl VisitorMut for Collector {
+        type Break = ();
+
+        fn post_visit_table_factor(
+            &mut self,
+            table_factor: &mut TableFactor,
+        ) -> ControlFlow<Self::Break> {
+            if let TableFactor::Table { name, args, .. } = table_factor {
+                let text = object_name_text(name);
+                if text.starts_with('@') && !self.found.iter().any(|(seen, _)| *seen == text) {
+                    let options =
+                        args.as_ref()
+                            .and_then(|args| args.args.first())
+                            .and_then(|argument| match argument {
+                                datafusion::sql::sqlparser::ast::FunctionArg::Named {
+                                    arg:
+                                        datafusion::sql::sqlparser::ast::FunctionArgExpr::Expr(
+                                            expression,
+                                        ),
+                                    ..
+                                } => Some(expression.clone()),
+                                _ => None,
+                            });
+                    self.found.push((text, options));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut collector = Collector { found: Vec::new() };
+    let mut statement = statement.clone();
+    let _ = statement.visit(&mut collector);
+    collector.found
+}
+
+/// Replace stage references, `$n` column references, and metal data columns.
+fn rewrite_statement(
+    statement: &mut Statement,
+    registered: &HashMap<String, (String, Vec<String>)>,
+    metadata: MetadataRequest,
+) {
+    struct Rewriter<'a> {
+        registered: &'a HashMap<String, (String, Vec<String>)>,
+        metadata: MetadataRequest,
+        /// Columns of the first stage, used for `$n` references.
+        columns: Option<Vec<String>>,
+        error: Option<EmulatorError>,
+    }
+
+    impl Rewriter<'_> {
+        fn column_ident(&mut self, position: usize) -> Option<Ident> {
+            let columns = self.columns.as_ref()?;
+            match columns.get(position.saturating_sub(1)) {
+                Some(name) => Some(Ident::with_quote('"', name.clone())),
+                None => {
+                    self.error = Some(EmulatorError::Sql(format!(
+                        "column ${position} does not exist in the stage"
+                    )));
+                    None
+                }
+            }
+        }
+    }
+
+    impl VisitorMut for Rewriter<'_> {
+        type Break = ();
+
+        fn post_visit_table_factor(
+            &mut self,
+            table_factor: &mut TableFactor,
+        ) -> ControlFlow<Self::Break> {
+            if let TableFactor::Table { name, args, .. } = table_factor {
+                let text = object_name_text(name);
+                if let Some((table, _)) = self.registered.get(&text) {
+                    *name = ObjectName(vec![
+                        datafusion::sql::sqlparser::ast::ObjectNamePart::Identifier(Ident::new(
+                            table.clone(),
+                        )),
+                    ]);
+                    *args = None;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+            match expression {
+                Expr::Value(value) => {
+                    if let Value::Placeholder(name) = &value.value
+                        && let Some(position) = placeholder_position(name)
+                        && let Some(ident) = self.column_ident(position)
+                    {
+                        *expression = Expr::Identifier(ident);
+                    }
+                }
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(last) = parts.last_mut()
+                        && let Some(position) = placeholder_position(&last.value)
+                    {
+                        let replacement = self.column_ident(position);
+                        if let Some(ident) = replacement {
+                            *last = ident;
+                        }
+                    }
+                }
+                Expr::Identifier(ident) => {
+                    if is_metadata_column(&ident.value, "metadata$filename")
+                        && self.metadata.filename
+                    {
+                        *ident = Ident::with_quote('"', METADATA_FILENAME);
+                    } else if is_metadata_column(&ident.value, "metadata$file_row_number")
+                        && self.metadata.row_number
+                    {
+                        *ident = Ident::with_quote('"', METADATA_ROW_NUMBER);
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let columns = registered
+        .values()
+        .next()
+        .map(|(_, columns)| columns.clone());
+    let mut rewriter = Rewriter {
+        registered,
+        metadata,
+        columns,
+        error: None,
+    };
+    let _ = statement.visit(&mut rewriter);
+}
+
+fn placeholder_position(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix('$')?;
+    if rest.is_empty() || !rest.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok().filter(|position| *position > 0)
+}
+
+fn is_metadata_column(name: &str, expected: &str) -> bool {
+    name.eq_ignore_ascii_case(expected)
+}
+
+/// Load every file of a stage into batches.
+pub(crate) async fn load_stage(
+    session: &Session,
+    format: &StageFileFormat,
+    files: &[(String, PathBuf)],
+    metadata: MetadataRequest,
+    stage: &ResolvedStage,
+) -> Result<LoadedStage, EmulatorError> {
+    let mut columns: Option<Vec<String>> = None;
+    let mut variant_columns: Vec<String> = Vec::new();
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    for (relative, path) in files {
+        // Every file is projected onto the first file's column names, so a
+        // stage whose files have different CSV headers still has one schema.
+        let names = columns.clone();
+        let file_batches = match format.file_type {
+            StageFileType::Parquet => load_parquet_file(session, path, relative, metadata).await?,
+            StageFileType::Csv | StageFileType::Json => {
+                load_text_file(path, format, relative, metadata, names.as_deref())?
+            }
+        };
+        if file_batches.batches.is_empty() {
+            continue;
+        }
+        match &columns {
+            None => {
+                columns = Some(file_batches.columns.clone());
+                variant_columns = file_batches.variant_columns.clone();
+            }
+            Some(existing) => {
+                if existing.len() != file_batches.columns.len() {
+                    return Err(EmulatorError::Sql(format!(
+                        "stage file '{}' has {} column(s) but '{}' has {}",
+                        relative,
+                        file_batches.columns.len(),
+                        stage.reference.display_name(),
+                        existing.len()
+                    )));
+                }
+            }
+        }
+        batches.extend(file_batches.batches);
+    }
+    let Some(columns) = columns else {
+        return Err(EmulatorError::Sql(format!(
+            "No rows found in stage '{}'",
+            stage.reference.display_name()
+        )));
+    };
+    let Some(batch) = batches.first() else {
+        return Err(EmulatorError::Sql(format!(
+            "No rows found in stage '{}'",
+            stage.reference.display_name()
+        )));
+    };
+    Ok(LoadedStage {
+        columns,
+        variant_columns,
+        schema: batch.schema(),
+        batches,
+    })
+}
+
+struct FileBatches {
+    columns: Vec<String>,
+    variant_columns: Vec<String>,
+    batches: Vec<RecordBatch>,
+}
+
+fn load_text_file(
+    path: &std::path::Path,
+    format: &StageFileFormat,
+    relative: &str,
+    metadata: MetadataRequest,
+    names: Option<&[String]>,
+) -> Result<FileBatches, EmulatorError> {
+    let file = stage_reader::load_file(path, format)?;
+    let columns = match names {
+        Some(names) => names.to_vec(),
+        None => match &file.header {
+            Some(header) if !header.is_empty() => header.clone(),
+            _ => {
+                let width = file.rows.first().map(Vec::len).unwrap_or(0);
+                if width == 0 {
+                    return Ok(FileBatches {
+                        columns: Vec::new(),
+                        variant_columns: Vec::new(),
+                        batches: Vec::new(),
+                    });
+                }
+                (1..=width).map(|index| format!("${index}")).collect()
+            }
+        },
+    };
+    let mut batch = stage_reader::text_batch(&columns, &file.rows)?;
+    batch = append_metadata(&batch, relative, 0, metadata)?;
+    let variant_columns = match format.file_type {
+        StageFileType::Json => vec!["$1".to_string()],
+        _ => Vec::new(),
+    };
+    Ok(FileBatches {
+        columns,
+        variant_columns,
+        batches: vec![batch],
+    })
+}
+
+async fn load_parquet_file(
+    session: &Session,
+    path: &std::path::Path,
+    relative: &str,
+    metadata: MetadataRequest,
+) -> Result<FileBatches, EmulatorError> {
+    let batches = stage_reader::parquet_batches(&session.context, path).await?;
+    let columns = batches
+        .first()
+        .map(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut output = Vec::with_capacity(batches.len());
+    let mut row_offset = 0i64;
+    for batch in &batches {
+        output.push(append_metadata(batch, relative, row_offset, metadata)?);
+        row_offset += batch.num_rows() as i64;
+    }
+    Ok(FileBatches {
+        columns,
+        variant_columns: Vec::new(),
+        batches: output,
+    })
+}
+
+fn append_metadata(
+    batch: &RecordBatch,
+    file: &str,
+    row_offset: i64,
+    metadata: MetadataRequest,
+) -> Result<RecordBatch, EmulatorError> {
+    if !metadata.filename && !metadata.row_number {
+        return Ok(batch.clone());
+    }
+    let mut fields = batch.schema().fields().to_vec();
+    let mut arrays: Vec<ArrayRef> = batch.columns().to_vec();
+    if metadata.filename {
+        let names = vec![Some(file.to_string()); batch.num_rows()];
+        let name = std::sync::Arc::new(StringArray::from(names));
+        fields.push(Arc::new(Field::new(
+            METADATA_FILENAME,
+            DataType::Utf8,
+            false,
+        )));
+        arrays.push(name as ArrayRef);
+    }
+    if metadata.row_number {
+        let numbers = (1..=batch.num_rows() as i64)
+            .map(|row| row + row_offset)
+            .collect::<Vec<i64>>();
+        let numbers = Arc::new(Int64Array::from(numbers));
+        fields.push(Arc::new(Field::new(
+            METADATA_ROW_NUMBER,
+            DataType::Int64,
+            false,
+        )));
+        arrays.push(numbers as ArrayRef);
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+}
+
+fn object_name_text(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident().map(|identifier| identifier.value.clone()))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Columns of a registered stage table that hold semi-structured values.
+pub(crate) fn variant_columns(provider: &dyn TableProvider) -> Option<Vec<String>> {
+    let provider = provider as &dyn Any;
+    provider
+        .downcast_ref::<StageTableProvider>()
+        .map(|provider| provider.variant_columns().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    fn parse(sql: &str) -> Statement {
+        Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn collects_stage_references_with_options() {
+        let statement = parse("SELECT $1 FROM @s/or/2024 (FILE_FORMAT => (TYPE=JSON)) AS t");
+        let references = collect_references(&statement);
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].0, "@s/or/2024");
+        assert!(references[0].1.is_some());
+    }
+
+    #[test]
+    fn ignores_non_stage_relations() {
+        let statement = parse("SELECT 1 FROM t1 JOIN t2 ON t1.a = t2.a");
+        assert!(collect_references(&statement).is_empty());
+    }
+
+    #[test]
+    fn rewrites_dollar_columns_and_metadata() {
+        let mut statement = parse("SELECT t.$1, metadata$filename FROM @s AS t WHERE $2 > 1");
+        let mut registered = HashMap::new();
+        registered.insert(
+            "@s".to_string(),
+            (
+                "__sfemu_stage_0".to_string(),
+                vec!["col_a".to_string(), "col_b".to_string()],
+            ),
+        );
+        rewrite_statement(
+            &mut statement,
+            &registered,
+            MetadataRequest {
+                filename: true,
+                row_number: false,
+            },
+        );
+        let text = statement.to_string();
+        assert!(text.contains("__sfemu_stage_0"), "{text}");
+        assert!(text.contains("\"col_a\""), "{text}");
+        assert!(text.contains("\"col_b\""), "{text}");
+        assert!(text.contains(METADATA_FILENAME), "{text}");
+        assert!(!text.contains("$1"), "{text}");
+    }
+
+    #[test]
+    fn keeps_placeholders_without_a_stage() {
+        let mut statement = parse("SELECT * FROM t WHERE a = $1");
+        rewrite_statement(&mut statement, &HashMap::new(), MetadataRequest::default());
+        assert!(statement.to_string().contains("$1"));
+    }
+}

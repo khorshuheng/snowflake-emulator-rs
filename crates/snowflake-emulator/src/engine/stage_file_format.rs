@@ -1,0 +1,579 @@
+//! Parsing of Snowflake file-format options into [`StageFileFormat`].
+//!
+//! The same option set appears on `CREATE STAGE`, on `COPY INTO ... FILE_FORMAT`,
+//! and inline on a stage reference in a query (`FROM @stage (FILE_FORMAT =>
+//! (TYPE=CSV))`), so every entry point funnels through [`apply_option_pairs`].
+
+use datafusion::sql::sqlparser::ast::helpers::key_value_options::{
+    KeyValueOptionKind, KeyValueOptions,
+};
+
+use crate::catalog::{StageFileFormat, StageFileType};
+use crate::engine::sql_value_string;
+use crate::error::EmulatorError;
+
+/// Apply `sqlparser`'s `FILE_FORMAT (...)` options on top of `base`.
+pub(crate) fn apply_options(
+    base: &StageFileFormat,
+    options: &KeyValueOptions,
+) -> Result<StageFileFormat, EmulatorError> {
+    let pairs = option_pairs(options)?;
+    apply_option_pairs(base, &pairs)
+}
+
+/// Flatten `FILE_FORMAT (...)` into `(NAME, value)` pairs, keeping repeated
+/// options (`NULL_IF`) intact.
+pub(crate) fn option_pairs(
+    options: &KeyValueOptions,
+) -> Result<Vec<(String, String)>, EmulatorError> {
+    let mut pairs = Vec::with_capacity(options.options.len());
+    for option in &options.options {
+        let name = option.option_name.to_uppercase();
+        match &option.option_value {
+            KeyValueOptionKind::Single(value) => {
+                pairs.push((name, sql_value_string(&value.value)));
+            }
+            KeyValueOptionKind::Multi(values) => {
+                for value in values {
+                    pairs.push((name.clone(), sql_value_string(&value.value)));
+                }
+            }
+            KeyValueOptionKind::KeyValueOptions(nested) => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "nested file format option {name}: {nested}"
+                )));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Convert the positional `(TYPE=CSV, SKIP_HEADER=1)` argument of a stage
+/// reference such as `FROM @stage (FILE_FORMAT => (...))`.
+pub(crate) fn apply_paren_option_expression(
+    base: &StageFileFormat,
+    expression: &datafusion::sql::sqlparser::ast::Expr,
+) -> Result<StageFileFormat, EmulatorError> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr};
+
+    // sqlparser parses `(A=1, B=2)` as a tuple and `(A=1)` as a nested
+    // comparison, so both shapes have to be unwrapped.
+    let items: Vec<&Expr> = match expression {
+        Expr::Tuple(items) => items.iter().collect(),
+        Expr::Nested(inner) => vec![inner.as_ref()],
+        Expr::BinaryOp { .. } => vec![expression],
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "stage FILE_FORMAT argument {other}; inline the file format options"
+            )));
+        }
+    };
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = item
+        else {
+            return Err(EmulatorError::Sql(format!(
+                "stage FILE_FORMAT argument {item} must be NAME=value"
+            )));
+        };
+        let name = match left.as_ref() {
+            Expr::Identifier(name) => name,
+            Expr::CompoundIdentifier(parts) if !parts.is_empty() => parts.last().unwrap(),
+            _ => {
+                return Err(EmulatorError::Sql(format!(
+                    "stage FILE_FORMAT argument {item} must be NAME=value"
+                )));
+            }
+        };
+        pairs.push((name.value.to_uppercase(), sql_value_text(right)?));
+    }
+    apply_option_pairs(base, &pairs)
+}
+
+fn sql_value_text(
+    expression: &datafusion::sql::sqlparser::ast::Expr,
+) -> Result<String, EmulatorError> {
+    use datafusion::sql::sqlparser::ast::{Expr, Value};
+
+    match expression {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text)
+            | Value::DoubleQuotedString(text)
+            | Value::EscapedStringLiteral(text)
+            | Value::SingleQuotedRawStringLiteral(text)
+            | Value::DoubleQuotedRawStringLiteral(text) => Ok(text.clone()),
+            Value::Number(text, _) => Ok(text.clone()),
+            Value::Boolean(flag) => Ok(flag.to_string()),
+            Value::Null => Ok("NULL".to_string()),
+            other => Err(EmulatorError::Unsupported(format!(
+                "stage file format value {other}"
+            ))),
+        },
+        Expr::Identifier(identifier) => Ok(identifier.value.clone()),
+        Expr::Nested(inner) => sql_value_text(inner),
+        other => Err(EmulatorError::Unsupported(format!(
+            "stage file format value {other}"
+        ))),
+    }
+}
+
+/// Apply `(NAME, value)` option pairs, where values are the raw SQL literal
+/// text (already unquoted).
+pub(crate) fn apply_option_pairs(
+    base: &StageFileFormat,
+    pairs: &[(String, String)],
+) -> Result<StageFileFormat, EmulatorError> {
+    let mut format = base.clone();
+    for (name, raw) in pairs {
+        let name = name.trim().to_uppercase();
+        let value = unescape_option_value(raw);
+        match name.as_str() {
+            "TYPE" | "FORMAT_TYPE" => format.file_type = parse_file_type(&value)?,
+            "SKIP_HEADER" => {
+                format.skip_header = value.trim().parse().map_err(|_| {
+                    EmulatorError::Sql(format!("invalid SKIP_HEADER value '{value}'"))
+                })?;
+            }
+            "FIELD_DELIMITER" => format.field_delimiter = Some(value),
+            "RECORD_DELIMITER" => format.record_delimiter = Some(value),
+            "FIELD_OPTIONALLY_ENCLOSED_BY" => format.field_optionally_enclosed_by = Some(value),
+            "ESCAPE" => format.escape = Some(value),
+            "ESCAPE_UNENCLOSED_FIELD" => format.escape_unenclosed_field = Some(value),
+            "NULL_IF" => format.null_if.push(value),
+            "COMPRESSION" => format.compression = Some(value),
+            "TRIM_SPACE" => format.trim_space = parse_bool(&name, &value)?,
+            "EMPTY_FIELD_AS_NULL" => format.empty_field_as_null = parse_bool(&name, &value)?,
+            "SKIP_BLANK_LINES" => format.skip_blank_lines = parse_bool(&name, &value)?,
+            "ERROR_ON_COLUMN_COUNT_MISMATCH" => {
+                format.error_on_column_count_mismatch = parse_bool(&name, &value)?;
+            }
+            "BINARY_FORMAT" => format.binary_format = Some(value.to_uppercase()),
+            "DATE_FORMAT" => format.date_format = Some(value),
+            "TIME_FORMAT" => format.time_format = Some(value),
+            "TIMESTAMP_FORMAT" => format.timestamp_format = Some(value),
+            "ENCODING" => format.encoding = Some(value.to_uppercase()),
+            "FILE_EXTENSION" => format.file_extension = Some(value),
+            "MULTI_LINE" => format.multi_line = parse_bool(&name, &value)?,
+            "STRIP_OUTER_ARRAY" => format.strip_outer_array = parse_bool(&name, &value)?,
+            "STRIP_NULL_VALUES" => format.strip_null_values = parse_bool(&name, &value)?,
+            "REPLACE_INVALID_CHARACTERS" => {
+                format.replace_invalid_characters = parse_bool(&name, &value)?;
+            }
+            "VALIDATE_UTF8" => format.validate_utf8 = parse_bool(&name, &value)?,
+            other => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "file format option {other}"
+                )));
+            }
+        }
+    }
+    Ok(format)
+}
+
+fn parse_file_type(value: &str) -> Result<StageFileType, EmulatorError> {
+    StageFileType::parse(value).ok_or_else(|| {
+        EmulatorError::Unsupported(format!(
+            "stage file format TYPE={}",
+            value.trim().to_uppercase()
+        ))
+    })
+}
+
+fn parse_bool(name: &str, value: &str) -> Result<bool, EmulatorError> {
+    match value.trim().to_uppercase().as_str() {
+        "TRUE" | "T" | "YES" | "Y" | "1" => Ok(true),
+        "FALSE" | "F" | "NO" | "N" | "0" => Ok(false),
+        other => Err(EmulatorError::Sql(format!(
+            "invalid {name} value '{other}'"
+        ))),
+    }
+}
+
+/// Snowflake string options accept C-style escapes (`'\t'`, `'\\'`).
+pub(crate) fn unescape_option_value(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let characters: Vec<char> = raw.chars().collect();
+    let mut output = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character != '\\' || index + 1 >= characters.len() {
+            output.push(character);
+            index += 1;
+            continue;
+        }
+        let next = characters[index + 1];
+        index += 2;
+        match next {
+            'n' => output.push('\n'),
+            't' => output.push('\t'),
+            'r' => output.push('\r'),
+            '0' => output.push('\0'),
+            '\\' => output.push('\\'),
+            '\'' => output.push('\''),
+            '"' => output.push('"'),
+            'x' => {
+                let hex: String = characters[index..(index + 2).min(characters.len())]
+                    .iter()
+                    .collect();
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    output.push(byte as char);
+                    index += 2;
+                } else {
+                    output.push('x');
+                }
+            }
+            other => {
+                output.push('\\');
+                output.push(other);
+            }
+        }
+    }
+    output
+}
+
+/// Insert the commas Snowflake makes optional in inline stage options.
+///
+/// `FROM @stage (FILE_FORMAT => (TYPE=CSV SKIP_HEADER=1))` is valid Snowflake,
+/// but sqlparser reads the parenthesised options as an expression tuple and
+/// requires them comma separated. Options already separated by commas are left
+/// untouched, and every other part of the statement is copied verbatim.
+pub(crate) fn normalize_inline_options(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        if starts_with_word(&characters, index, "FILE_FORMAT") {
+            let mut cursor = index + "FILE_FORMAT".len();
+            cursor = skip_space(&characters, cursor);
+            let arrow = characters.get(cursor) == Some(&'=');
+            if arrow {
+                cursor += 1;
+                if characters.get(cursor) == Some(&'>') {
+                    cursor += 1;
+                }
+                cursor = skip_space(&characters, cursor);
+                if characters.get(cursor) == Some(&'(')
+                    && let Some(close) = matching_paren(&characters, cursor)
+                {
+                    let region: String = characters[cursor + 1..close].iter().collect();
+                    let normalized = join_option_pairs(&region);
+                    let head: String = characters[index..cursor + 1].iter().collect();
+                    output.push_str(&head);
+                    output.push_str(&normalized);
+                    output.push(')');
+                    index = close + 1;
+                    continue;
+                }
+            }
+        }
+        output.push(characters[index]);
+        index += 1;
+    }
+    output
+}
+
+fn starts_with_word(characters: &[char], index: usize, word: &str) -> bool {
+    if index + word.len() > characters.len() {
+        return false;
+    }
+    if index > 0 && (characters[index - 1].is_alphanumeric() || characters[index - 1] == '_') {
+        return false;
+    }
+    characters[index..index + word.len()]
+        .iter()
+        .collect::<String>()
+        .eq_ignore_ascii_case(word)
+}
+
+fn skip_space(characters: &[char], mut index: usize) -> usize {
+    while characters
+        .get(index)
+        .is_some_and(|character| character.is_whitespace())
+    {
+        index += 1;
+    }
+    index
+}
+
+fn matching_paren(characters: &[char], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut single = false;
+    let mut double = false;
+    let mut index = start;
+    while index < characters.len() {
+        let character = characters[index];
+        if single {
+            if character == '\'' {
+                if characters.get(index + 1) == Some(&'\'') {
+                    index += 2;
+                    continue;
+                }
+                single = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double {
+            if character == '"' {
+                double = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => single = true,
+            '"' => double = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Rewrite `A=1 B=2` as `A=1, B=2` when the options are space separated.
+fn join_option_pairs(region: &str) -> String {
+    let characters: Vec<char> = region.chars().collect();
+    let mut starts = Vec::new();
+    let mut depth = 0usize;
+    let mut single = false;
+    let mut double = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if single {
+            if character == '\'' {
+                if characters.get(index + 1) == Some(&'\'') {
+                    index += 2;
+                    continue;
+                }
+                single = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double {
+            if character == '"' {
+                double = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => single = true,
+            '"' => double = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return region.trim().to_string(),
+            _ => {}
+        }
+        if depth == 0 && (character.is_alphabetic() || character == '_') {
+            let start = index;
+            while characters
+                .get(index)
+                .is_some_and(|character| character.is_alphanumeric() || *character == '_')
+            {
+                index += 1;
+            }
+            let after_word = skip_space(&characters, index);
+            if characters.get(after_word) == Some(&'=') {
+                starts.push(start);
+            }
+            continue;
+        }
+        index += 1;
+    }
+    if starts.len() < 2 {
+        return region.trim().to_string();
+    }
+    starts.push(characters.len());
+    let mut pairs = Vec::with_capacity(starts.len() - 1);
+    for window in starts.windows(2) {
+        let text: String = characters[window[0]..window[1]].iter().collect();
+        let text = text.trim().trim_end_matches(',').trim().to_string();
+        if !text.is_empty() {
+            pairs.push(text);
+        }
+    }
+    pairs.join(", ")
+}
+
+/// Translate a Snowflake date/time picture (`YYYY-MM-DD HH24:MI:SS.FF3`) into a
+/// `chrono` format string.
+pub(crate) fn snowflake_picture_to_chrono(picture: &str) -> Result<String, EmulatorError> {
+    let characters: Vec<char> = picture.chars().collect();
+    let mut output = String::with_capacity(picture.len() + 8);
+    let mut index = 0;
+    while index < characters.len() {
+        let remaining = &characters[index..];
+        let upper = |count: usize| -> String {
+            remaining
+                .iter()
+                .take(count)
+                .collect::<String>()
+                .to_uppercase()
+        };
+        if remaining.len() >= 4 && upper(4) == "YYYY" {
+            output.push_str("%Y");
+            index += 4;
+        } else if remaining.len() >= 2 && upper(2) == "YY" {
+            output.push_str("%y");
+            index += 2;
+        } else if remaining.len() >= 4 && upper(4) == "HH24" {
+            output.push_str("%H");
+            index += 4;
+        } else if remaining.len() >= 4 && upper(4) == "HH12" {
+            output.push_str("%I");
+            index += 4;
+        } else if remaining.len() >= 3 && upper(3) == "MON" {
+            output.push_str("%b");
+            index += 3;
+        } else if remaining.len() >= 4 && upper(4) == "MONTH" {
+            output.push_str("%B");
+            index += 4;
+        } else if remaining.len() >= 2 && upper(2) == "MM" {
+            output.push_str("%m");
+            index += 2;
+        } else if remaining.len() >= 2 && upper(2) == "DD" {
+            output.push_str("%d");
+            index += 2;
+        } else if remaining.len() >= 2 && upper(2) == "HH" {
+            output.push_str("%H");
+            index += 2;
+        } else if remaining.len() >= 2 && upper(2) == "MI" {
+            output.push_str("%M");
+            index += 2;
+        } else if remaining.len() >= 2 && upper(2) == "SS" {
+            output.push_str("%S");
+            index += 2;
+        } else if remaining.len() >= 4 && upper(4) == "FFTS" {
+            output.push_str("%.f");
+            index += 4;
+        } else if remaining.len() >= 3 && upper(2) == "FF" && remaining[2].is_ascii_digit() {
+            let digits = remaining[2].to_digit(10).unwrap_or(9).clamp(1, 9);
+            output.push_str(&format!("%.{digits}f"));
+            index += 3;
+        } else if remaining.len() >= 2 && upper(2) == "FF" {
+            output.push_str("%.f");
+            index += 2;
+        } else if remaining.len() >= 4 && upper(4) == "TZHT" {
+            output.push_str("%:z");
+            index += 4;
+        } else if remaining.len() >= 3 && upper(3) == "TZH" {
+            output.push_str("%:z");
+            index += 3;
+        } else if remaining.len() >= 2 && (upper(2) == "AM" || upper(2) == "PM") {
+            output.push_str("%p");
+            index += 2;
+        } else if remaining.len() >= 3 && upper(3) == "DY" {
+            output.push_str("%a");
+            index += 3;
+        } else if remaining.len() >= 4 && upper(4) == "DAY" {
+            output.push_str("%A");
+            index += 4;
+        } else if remaining.len() >= 3 && upper(3) == "DDD" {
+            output.push_str("%j");
+            index += 3;
+        } else if remaining.len() >= 2 && upper(2) == "Q" {
+            return Err(EmulatorError::Unsupported(
+                "date format element Q".to_string(),
+            ));
+        } else if remaining.len() >= 3 && remaining[0] == '.' && upper(3).starts_with(".FF") {
+            // `chrono`'s `%.Nf` already emits the decimal point.
+            index += 1;
+        } else {
+            let character = characters[index];
+            if character == '%' {
+                output.push_str("%%");
+            } else {
+                output.push(character);
+            }
+            index += 1;
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescapes_c_style_option_values() {
+        assert_eq!(unescape_option_value("\\t"), "\t");
+        assert_eq!(unescape_option_value("\\\\N"), "\\N");
+        assert_eq!(unescape_option_value("|"), "|");
+    }
+
+    #[test]
+    fn translates_snowflake_pictures() {
+        assert_eq!(
+            snowflake_picture_to_chrono("YYYY-MM-DD").unwrap(),
+            "%Y-%m-%d"
+        );
+        assert_eq!(
+            snowflake_picture_to_chrono("YYYY-MM-DD HH24:MI:SS.FF3").unwrap(),
+            "%Y-%m-%d %H:%M:%S%.3f"
+        );
+        assert_eq!(
+            snowflake_picture_to_chrono("MM/DD/YYYY HH12:MI AM").unwrap(),
+            "%m/%d/%Y %I:%M %p"
+        );
+        assert_eq!(
+            snowflake_picture_to_chrono("DD/MM/YYYY").unwrap(),
+            "%d/%m/%Y"
+        );
+    }
+
+    #[test]
+    fn applies_common_options() {
+        let format = apply_option_pairs(
+            &StageFileFormat::default(),
+            &[
+                ("TYPE".to_string(), "CSV".to_string()),
+                ("SKIP_HEADER".to_string(), "2".to_string()),
+                ("NULL_IF".to_string(), "".to_string()),
+                ("NULL_IF".to_string(), "NA".to_string()),
+                ("TRIM_SPACE".to_string(), "TRUE".to_string()),
+                (
+                    "FIELD_OPTIONALLY_ENCLOSED_BY".to_string(),
+                    "NONE".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(format.skip_header, 2);
+        assert_eq!(format.null_if, vec!["".to_string(), "NA".to_string()]);
+        assert!(format.trim_space);
+        assert_eq!(format.enclosure(), None);
+        assert!(format.has_header());
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_types() {
+        let unknown = apply_option_pairs(
+            &StageFileFormat::default(),
+            &[("RECORD_FORMAT".to_string(), "x".to_string())],
+        );
+        assert!(unknown.unwrap_err().to_string().contains("RECORD_FORMAT"));
+
+        let unsupported = apply_option_pairs(
+            &StageFileFormat::default(),
+            &[("TYPE".to_string(), "AVRO".to_string())],
+        );
+        assert!(unsupported.unwrap_err().to_string().contains("AVRO"));
+    }
+}

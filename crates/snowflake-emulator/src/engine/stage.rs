@@ -1,46 +1,26 @@
-//! Stage commands: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`,
-//! `REMOVE` and `COPY INTO <table> FROM @stage`.
+//! Stage commands: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and
+//! `REMOVE`.
 //!
 //! Files are transferred by `snowflake-connector-python` itself: `PUT`/`GET`
 //! answer with `stageInfo.locationType = "LOCAL_FS"` and a directory under the
 //! emulator's storage root, which the driver reads and writes directly. The
-//! server side therefore only has to resolve names, expand globs, and load
-//! staged files back for `COPY INTO`.
+//! server side therefore only has to resolve names, expand globs, and hand the
+//! files to `COPY INTO` (see [`super::copy_into`]) and stage queries.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use chrono::{DateTime, Offset as _, TimeZone as _, Utc};
-use chrono_tz::Tz;
-use datafusion::arrow::array::{
-    Array, ArrayRef, Int32Array, RecordBatch, TimestampMicrosecondArray, UInt64Array,
-};
-use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use datafusion::datasource::MemTable;
-use datafusion::datasource::file_format::csv::CsvFormat;
-use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
-use datafusion::datasource::file_format::parquet::ParquetFormat;
-use datafusion::datasource::listing::{
-    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-};
-use datafusion::sql::sqlparser::ast::helpers::key_value_options::{
-    KeyValueOptionKind, KeyValueOptions,
-};
-use datafusion::sql::sqlparser::ast::{CopyIntoSnowflakeKind, ObjectName, Statement};
+use chrono::{DateTime, Utc};
+use datafusion::sql::sqlparser::ast::{ObjectName, Statement};
 use uuid::Uuid;
 
-use crate::catalog::{
-    ResolvedStage, SnowflakeTable, StageDefinition, StageFileFormat, StageFileType,
-};
+use crate::catalog::{ResolvedStage, StageDefinition, StageFileFormat};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
-use crate::model::types::{HIDDEN_OFFSET_PREFIX, SnowflakeType};
 
 use super::session::Session;
-use super::{Engine, resolve_table_name, sql_value_string, string_result};
+use super::stage_file_format::apply_options;
+use super::{Engine, string_result};
 
 /// `PUT`/`GET`/`DESCRIBE STAGE` are not part of the bundled sqlparser grammar,
 /// so they are recognised from the statement text before parsing.
@@ -137,7 +117,7 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
     }
 }
 
-fn strip_leading_comments(sql: &str) -> &str {
+pub(crate) fn strip_leading_comments(sql: &str) -> &str {
     let mut rest = sql.trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("--") {
@@ -255,7 +235,7 @@ impl Engine {
                 &format!("Stage area {stage_name} already exists."),
             ));
         }
-        let file_format = stage_file_format(file_format)?;
+        let file_format = apply_options(&StageFileFormat::default(), file_format)?;
         let definition = StageDefinition {
             name: stage_name.clone(),
             url: stage_params.url.clone(),
@@ -406,8 +386,113 @@ impl Engine {
                 "FIELD_DELIMITER".to_string(),
                 "String".to_string(),
                 delimiter.clone(),
-                String::new(),
+                ",".to_string(),
             ]);
+        }
+        fn push_option(
+            rows: &mut Vec<Vec<String>>,
+            name: &str,
+            value: &str,
+            kind: &str,
+            default: &str,
+        ) {
+            rows.push(vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                name.to_string(),
+                kind.to_string(),
+                value.to_string(),
+                default.to_string(),
+            ]);
+        }
+        if let Some(delimiter) = &file_format.record_delimiter {
+            push_option(&mut rows, "RECORD_DELIMITER", delimiter, "String", "\\n");
+        }
+        if let Some(character) = &file_format.field_optionally_enclosed_by {
+            push_option(
+                &mut rows,
+                "FIELD_OPTIONALLY_ENCLOSED_BY",
+                character,
+                "String",
+                "\"",
+            );
+        }
+        if let Some(character) = &file_format.escape {
+            push_option(&mut rows, "ESCAPE", character, "String", "NONE");
+        }
+        if let Some(character) = &file_format.escape_unenclosed_field {
+            push_option(
+                &mut rows,
+                "ESCAPE_UNENCLOSED_FIELD",
+                character,
+                "String",
+                "\\",
+            );
+        }
+        if !file_format.null_if.is_empty() {
+            push_option(
+                &mut rows,
+                "NULL_IF",
+                &file_format.null_if.join(","),
+                "List",
+                "[\\N]",
+            );
+        }
+        if file_format.trim_space {
+            push_option(&mut rows, "TRIM_SPACE", "TRUE", "Boolean", "FALSE");
+        }
+        if !file_format.empty_field_as_null {
+            push_option(&mut rows, "EMPTY_FIELD_AS_NULL", "FALSE", "Boolean", "TRUE");
+        }
+        if file_format.skip_blank_lines {
+            push_option(&mut rows, "SKIP_BLANK_LINES", "TRUE", "Boolean", "FALSE");
+        }
+        if !file_format.error_on_column_count_mismatch {
+            push_option(
+                &mut rows,
+                "ERROR_ON_COLUMN_COUNT_MISMATCH",
+                "FALSE",
+                "Boolean",
+                "TRUE",
+            );
+        }
+        if let Some(value) = &file_format.binary_format {
+            push_option(&mut rows, "BINARY_FORMAT", value, "String", "HEX");
+        }
+        if let Some(value) = &file_format.date_format {
+            push_option(&mut rows, "DATE_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.time_format {
+            push_option(&mut rows, "TIME_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.timestamp_format {
+            push_option(&mut rows, "TIMESTAMP_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.encoding {
+            push_option(&mut rows, "ENCODING", value, "String", "UTF8");
+        }
+        if let Some(value) = &file_format.file_extension {
+            push_option(&mut rows, "FILE_EXTENSION", value, "String", "");
+        }
+        if file_format.multi_line {
+            push_option(&mut rows, "MULTI_LINE", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.strip_outer_array {
+            push_option(&mut rows, "STRIP_OUTER_ARRAY", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.strip_null_values {
+            push_option(&mut rows, "STRIP_NULL_VALUES", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.replace_invalid_characters {
+            push_option(
+                &mut rows,
+                "REPLACE_INVALID_CHARACTERS",
+                "TRUE",
+                "Boolean",
+                "FALSE",
+            );
+        }
+        if !file_format.validate_utf8 {
+            push_option(&mut rows, "VALIDATE_UTF8", "FALSE", "Boolean", "TRUE");
         }
         if let Some(compression) = &file_format.compression {
             rows.push(vec![
@@ -578,287 +663,7 @@ impl Engine {
             rows,
         ))
     }
-
-    /// `COPY INTO <table> FROM @stage[/path]`
-    pub(crate) async fn copy_into(
-        &self,
-        session: &mut Session,
-        statement: &Statement,
-    ) -> Result<QueryResult, EmulatorError> {
-        let Statement::CopyIntoSnowflake {
-            kind,
-            into,
-            into_columns,
-            from_obj,
-            from_query,
-            from_transformations,
-            files,
-            pattern,
-            file_format,
-            copy_options,
-            ..
-        } = statement
-        else {
-            return Err(EmulatorError::Unsupported("expected COPY INTO".to_string()));
-        };
-        if !matches!(kind, CopyIntoSnowflakeKind::Table) {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO <location> (unload) is not implemented".to_string(),
-            ));
-        }
-        if from_query.is_some() {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO ... FROM (SELECT ...) is not implemented".to_string(),
-            ));
-        }
-        if from_transformations.is_some() {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO ... FROM (SELECT $1, ...) transformations are not implemented"
-                    .to_string(),
-            ));
-        }
-        let from = from_obj
-            .as_ref()
-            .ok_or_else(|| EmulatorError::Sql("COPY INTO requires a stage source".to_string()))?;
-        let stage_text = object_name_text(from);
-        let stage = self
-            .catalog
-            .resolve_stage(
-                &session.database,
-                &session.schema,
-                &session.user,
-                &stage_text,
-            )
-            .await?;
-        let format = copy_file_format(&stage.file_format, file_format)?;
-        if format.file_type == StageFileType::Json {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO from JSON stages is not implemented".to_string(),
-            ));
-        }
-        let (database, schema, table) = resolve_table_name(into, session)?;
-        let provider = self
-            .catalog
-            .table_provider(&database, &schema, &table)
-            .await?;
-        let files = copy_source_files(&stage, &format, files, pattern.as_ref())?;
-        if files.is_empty() {
-            return Err(EmulatorError::Sql(format!(
-                "No files found matching the stage location '{}'",
-                stage.reference.display_name()
-            )));
-        }
-        let Some(snowflake_table) =
-            (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
-        else {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO a non-Delta table".to_string(),
-            ));
-        };
-        let declared = snowflake_table.columns().to_vec();
-        let planner_schema = provider.schema();
-        let on_error = copy_on_error(copy_options)?;
-        let timezone = session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
-
-        let mut loaded = Vec::new();
-        let mut failed = Vec::new();
-        let mut target_batches = Vec::new();
-        for (relative, path) in &files {
-            let outcome = self
-                .staged_batches(session, path, &format)
-                .await
-                .and_then(|batches| {
-                    let mut projected = Vec::with_capacity(batches.len());
-                    for batch in &batches {
-                        projected.push(project_to_target(
-                            batch,
-                            &planner_schema,
-                            &declared,
-                            into_columns.as_deref(),
-                            format.file_type,
-                            timezone,
-                        )?);
-                    }
-                    Ok(projected)
-                });
-            match outcome {
-                Ok(batches) => {
-                    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-                    target_batches.extend(batches);
-                    loaded.push((
-                        format!("{}/{}", stage.reference.display_name(), relative),
-                        rows,
-                    ));
-                }
-                Err(error) if on_error.skips_files() => {
-                    failed.push((
-                        format!("{}/{}", stage.reference.display_name(), relative),
-                        error.to_string(),
-                    ));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        if !target_batches.is_empty() {
-            self.insert_staged_batches(
-                session,
-                &database,
-                &schema,
-                &table,
-                &planner_schema,
-                target_batches,
-            )
-            .await?;
-        }
-
-        let mut rows = Vec::with_capacity(loaded.len() + failed.len());
-        for (file, rows_parsed) in &loaded {
-            rows.push(vec![
-                file.clone(),
-                "LOADED".to_string(),
-                rows_parsed.to_string(),
-                rows_parsed.to_string(),
-                "-1".to_string(),
-                "0".to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ]);
-        }
-        for (file, error) in &failed {
-            rows.push(vec![
-                file.clone(),
-                "LOAD_FAILED".to_string(),
-                "0".to_string(),
-                "0".to_string(),
-                "-1".to_string(),
-                "1".to_string(),
-                error.clone(),
-                String::new(),
-                String::new(),
-            ]);
-        }
-        Ok(string_result(
-            StatementKind::CopyInto,
-            &[
-                "file",
-                "status",
-                "rows_parsed",
-                "rows_loaded",
-                "error_limit",
-                "errors_seen",
-                "first_error",
-                "first_error_line",
-                "first_error_column_name",
-            ],
-            rows,
-        ))
-    }
-
-    async fn insert_staged_batches(
-        &self,
-        session: &mut Session,
-        database: &str,
-        schema: &str,
-        table: &str,
-        planner_schema: &SchemaRef,
-        batches: Vec<RecordBatch>,
-    ) -> Result<usize, EmulatorError> {
-        let tmp = format!("__sfemu_copy_{}", Uuid::new_v4().simple());
-        let memory = MemTable::try_new(Arc::clone(planner_schema), vec![batches])?;
-        session
-            .context
-            .register_table(tmp.as_str(), Arc::new(memory))?;
-        let sql = format!(
-            "INSERT INTO {}.{}.{} SELECT * FROM {}",
-            crate::catalog::normalize(database),
-            crate::catalog::normalize(schema),
-            crate::catalog::normalize(table),
-            tmp
-        );
-        let result = match session.context.sql(&sql).await {
-            Ok(frame) => frame.collect().await,
-            Err(error) => Err(error),
-        };
-        let _ = session.context.deregister_table(tmp.as_str());
-        let batches = result?;
-        Ok(batches
-            .iter()
-            .filter_map(|batch| batch.column_by_name("count"))
-            .filter_map(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .filter_map(|values| values.iter().flatten().next())
-            .map(|count| count as usize)
-            .sum())
-    }
-
-    async fn staged_batches(
-        &self,
-        session: &Session,
-        path: &Path,
-        format: &StageFileFormat,
-    ) -> Result<Vec<RecordBatch>, EmulatorError> {
-        if !path.is_file() {
-            return Err(EmulatorError::Sql(format!(
-                "Staged file '{path:?}' does not exist"
-            )));
-        }
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let extension = if name.ends_with(".csv.gz") {
-            "csv.gz"
-        } else if name.ends_with(".csv.zst") {
-            "csv.zst"
-        } else if name.ends_with(".csv.bz2") {
-            "csv.bz2"
-        } else if name.ends_with(".csv.br") {
-            "csv.br"
-        } else if name.ends_with(".json.gz") {
-            "json.gz"
-        } else {
-            name.rsplit('.').next().unwrap_or("csv")
-        };
-        let listing_options = match format.file_type {
-            StageFileType::Parquet => ListingOptions::new(Arc::new(ParquetFormat::default()))
-                .with_file_extension(extension),
-            StageFileType::Csv => {
-                if format.skip_header > 1 {
-                    return Err(EmulatorError::Unsupported(
-                        "COPY INTO with SKIP_HEADER greater than 1 is not implemented".to_string(),
-                    ));
-                }
-                let mut csv = CsvFormat::default()
-                    .with_has_header(format.has_header())
-                    .with_delimiter(format.delimiter());
-                if extension.ends_with(".gz") {
-                    csv = csv.with_file_compression_type(FileCompressionType::GZIP);
-                } else if extension.ends_with(".zst") {
-                    csv = csv.with_file_compression_type(FileCompressionType::ZSTD);
-                } else if extension.ends_with(".bz2") {
-                    csv = csv.with_file_compression_type(FileCompressionType::BZIP2);
-                }
-                ListingOptions::new(Arc::new(csv)).with_file_extension(extension)
-            }
-            StageFileType::Json => {
-                return Err(EmulatorError::Unsupported(
-                    "COPY INTO from JSON stages is not implemented".to_string(),
-                ));
-            }
-        };
-        let url = ListingTableUrl::parse(path.to_string_lossy().as_ref())?;
-        let state = session.context.state();
-        let config = ListingTableConfig::new(url)
-            .with_listing_options(listing_options)
-            .infer_schema(&state)
-            .await?;
-        let table = ListingTable::try_new(config)?;
-        let frame = session.context.read_table(Arc::new(table))?;
-        Ok(frame.collect().await?)
-    }
-
-    async fn resolve_stage(
+    pub(crate) async fn resolve_stage(
         &self,
         session: &Session,
         target: &str,
@@ -909,94 +714,6 @@ fn split_stage_object_name(
     }
 }
 
-fn stage_file_format(options: &KeyValueOptions) -> Result<StageFileFormat, EmulatorError> {
-    let mut format = StageFileFormat::default();
-    format.file_type = option_value(options, "TYPE")
-        .map(|value| {
-            StageFileType::parse(&value).ok_or_else(|| {
-                EmulatorError::Unsupported(format!("stage file format TYPE={value}"))
-            })
-        })
-        .transpose()?
-        .unwrap_or(StageFileType::Csv);
-    if let Some(value) = option_value(options, "SKIP_HEADER") {
-        format.skip_header = value
-            .parse()
-            .map_err(|_| EmulatorError::Sql(format!("invalid SKIP_HEADER value '{value}'")))?;
-    }
-    format.field_delimiter = option_value(options, "FIELD_DELIMITER");
-    format.compression = option_value(options, "COMPRESSION");
-    Ok(format)
-}
-
-fn copy_file_format(
-    stage_format: &StageFileFormat,
-    options: &KeyValueOptions,
-) -> Result<StageFileFormat, EmulatorError> {
-    if options.options.is_empty() {
-        return Ok(stage_format.clone());
-    }
-    let mut format = stage_format.clone();
-    if let Some(value) = option_value(options, "TYPE") {
-        format.file_type = StageFileType::parse(&value)
-            .ok_or_else(|| EmulatorError::Unsupported(format!("stage file format TYPE={value}")))?;
-    }
-    if let Some(value) = option_value(options, "SKIP_HEADER") {
-        format.skip_header = value
-            .parse()
-            .map_err(|_| EmulatorError::Sql(format!("invalid SKIP_HEADER value '{value}'")))?;
-    }
-    if let Some(value) = option_value(options, "FIELD_DELIMITER") {
-        format.field_delimiter = Some(value);
-    }
-    if let Some(value) = option_value(options, "COMPRESSION") {
-        format.compression = Some(value);
-    }
-    Ok(format)
-}
-
-fn option_value(options: &KeyValueOptions, name: &str) -> Option<String> {
-    options
-        .options
-        .iter()
-        .find(|option| option.option_name.eq_ignore_ascii_case(name))
-        .and_then(|option| match &option.option_value {
-            KeyValueOptionKind::Single(value) => Some(sql_value_string(&value.value)),
-            KeyValueOptionKind::Multi(values) => {
-                values.first().map(|value| sql_value_string(&value.value))
-            }
-            _ => None,
-        })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnError {
-    AbortStatement,
-    SkipFile,
-    SkipFileWithCount,
-}
-
-impl OnError {
-    /// `CONTINUE` and the percentage `SKIP_FILE_*` variants both keep the
-    /// statement alive; the emulator skips whole files rather than counting
-    /// rejected rows.
-    fn skips_files(self) -> bool {
-        !matches!(self, Self::AbortStatement)
-    }
-}
-
-fn copy_on_error(options: &KeyValueOptions) -> Result<OnError, EmulatorError> {
-    let Some(value) = option_value(options, "ON_ERROR") else {
-        return Ok(OnError::AbortStatement);
-    };
-    match value.to_uppercase().as_str() {
-        "ABORT_STATEMENT" => Ok(OnError::AbortStatement),
-        "CONTINUE" | "SKIP_FILE" => Ok(OnError::SkipFile),
-        "SKIP_FILE_10%" | "SKIP_FILE_10" => Ok(OnError::SkipFileWithCount),
-        other => Err(EmulatorError::Unsupported(format!("ON_ERROR={other}"))),
-    }
-}
-
 /// Expand `file://` globs the way `PUT` expects: absolute paths, sorted.
 fn expand_local_files(source: &str) -> Result<Vec<PathBuf>, EmulatorError> {
     let pattern = crate::catalog::file_url_path(source).ok_or_else(|| {
@@ -1030,7 +747,7 @@ fn expand_local_files(source: &str) -> Result<Vec<PathBuf>, EmulatorError> {
 }
 
 /// Files under a stage directory, relative to it, sorted by name.
-fn staged_file_names(
+pub(crate) fn staged_file_names(
     directory: &Path,
     pattern: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
@@ -1108,6 +825,37 @@ fn file_metadata(path: &Path) -> (u64, String) {
     (size, modified)
 }
 
+/// Files of a resolved stage that match its file format.
+pub(crate) fn stage_files(
+    stage: &ResolvedStage,
+    format: &StageFileFormat,
+) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
+    let entries = staged_file_names(&stage.directory, None)?;
+    let extension = format
+        .file_extension
+        .as_deref()
+        .map(|value| value.trim().to_lowercase());
+    let matched = entries
+        .iter()
+        .filter(|(name, _)| match &extension {
+            Some(extension) => name.to_lowercase().ends_with(&format!(".{extension}")),
+            None => format.file_type.matches_file(name),
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if matched.is_empty() && stage.directory.is_file() {
+        // `FROM @stage/file.csv` names one file directly, whatever its
+        // extension says.
+        let name = stage
+            .directory
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Ok(vec![(name, stage.directory.clone())]);
+    }
+    Ok(matched)
+}
+
 fn format_created_on(created_on: Option<i64>) -> String {
     let Some(millis) = created_on else {
         return String::new();
@@ -1117,291 +865,8 @@ fn format_created_on(created_on: Option<i64>) -> String {
         .unwrap_or_default()
 }
 
-/// Staged files matched by `COPY INTO`: `FILES = (...)` or the directory.
-fn copy_source_files(
-    stage: &ResolvedStage,
-    format: &StageFileFormat,
-    files: &Option<Vec<String>>,
-    pattern: Option<&String>,
-) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
-    if let Some(names) = files {
-        let mut files = Vec::with_capacity(names.len());
-        for name in names {
-            let relative = name.trim_matches('\'').trim_start_matches('/');
-            let path = stage.directory.join(relative);
-            if !path.is_file() {
-                return Err(EmulatorError::Sql(format!(
-                    "Staged file '{relative}' does not exist in stage '{}'",
-                    stage.reference.display_name()
-                )));
-            }
-            files.push((relative.to_string(), path));
-        }
-        return Ok(files);
-    }
-    let entries = staged_file_names(&stage.directory, pattern.map(String::as_str))?;
-    Ok(entries
-        .into_iter()
-        .filter(|(name, _)| format.file_type.matches_file(name))
-        .collect())
-}
-
-/// `SELECT ... FROM @stage` parses as a table named `@stage`, which DataFusion
-/// cannot resolve; report it as an explicit gap instead.
-pub(crate) fn query_reads_stage(statement: &Statement) -> Option<String> {
-    let Statement::Query(query) = statement else {
-        return None;
-    };
-    let datafusion::sql::sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
-        return None;
-    };
-    for table in &select.from {
-        if let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &table.relation {
-            let text = object_name_text(name);
-            if text.starts_with('@') {
-                return Some(text);
-            }
-        }
-    }
-    None
-}
-
-/// Build a batch matching the target table's planner schema.
-fn project_to_target(
-    batch: &RecordBatch,
-    planner_schema: &SchemaRef,
-    declared: &[crate::model::types::DeclaredColumn],
-    into_columns: Option<&[datafusion::sql::sqlparser::ast::Ident]>,
-    file_type: StageFileType,
-    timezone: Tz,
-) -> Result<RecordBatch, EmulatorError> {
-    let schema = batch.schema();
-    let source_fields = schema
-        .fields()
-        .iter()
-        .map(|field| field.as_ref().clone())
-        .collect::<Vec<Field>>();
-    let sources = column_sources(declared, into_columns, &source_fields, file_type)?;
-    let mut arrays = Vec::with_capacity(planner_schema.fields().len());
-    let mut fields = Vec::with_capacity(planner_schema.fields().len());
-    let mut offsets: HashMap<String, ArrayRef> = HashMap::new();
-    for field in planner_schema.fields() {
-        if let Some(column) = field.name().strip_prefix(HIDDEN_OFFSET_PREFIX) {
-            let values = offsets.get(column).cloned().ok_or_else(|| {
-                EmulatorError::Sql(format!(
-                    "cannot derive the time zone offset for column '{column}'"
-                ))
-            })?;
-            arrays.push(values);
-            fields.push(field.as_ref().clone());
-            continue;
-        }
-        let index = declared
-            .iter()
-            .position(|declared| declared.name == *field.name())
-            .ok_or_else(|| {
-                EmulatorError::Sql(format!("unknown target column '{}'", field.name()))
-            })?;
-        let source = sources[index].ok_or_else(|| {
-            EmulatorError::Sql(format!(
-                "column '{}' is missing from the staged file",
-                field.name()
-            ))
-        })?;
-        let array = batch.column(source).clone();
-        let (array, offset) = convert_column(&array, &declared[index], timezone)?;
-        if let Some(offset) = offset {
-            offsets.insert(declared[index].name.clone(), offset);
-        }
-        arrays.push(array);
-        fields.push(field.as_ref().clone());
-    }
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
-}
-
-/// Map each declared column to a column index in the staged file.
-fn column_sources(
-    declared: &[crate::model::types::DeclaredColumn],
-    into_columns: Option<&[datafusion::sql::sqlparser::ast::Ident]>,
-    source_fields: &[Field],
-    file_type: StageFileType,
-) -> Result<Vec<Option<usize>>, EmulatorError> {
-    let targets: Vec<&crate::model::types::DeclaredColumn> = match into_columns {
-        Some(columns) => {
-            let mut selected = Vec::with_capacity(columns.len());
-            for column in columns {
-                let name = column.value.to_lowercase();
-                let found = declared
-                    .iter()
-                    .find(|declared| declared.name == name)
-                    .ok_or_else(|| {
-                        EmulatorError::ObjectNotFound(format!("column '{}'", column.value))
-                    })?;
-                selected.push(found);
-            }
-            selected
-        }
-        None => declared.iter().collect(),
-    };
-    let by_name = file_type == StageFileType::Parquet;
-    if by_name {
-        let mut sources = vec![None; declared.len()];
-        for (target_index, target) in targets.iter().enumerate() {
-            let position = source_fields
-                .iter()
-                .position(|field| field.name().eq_ignore_ascii_case(&target.name));
-            if let Some(position) = position {
-                let declared_index = declared
-                    .iter()
-                    .position(|declared| declared.name == target.name)
-                    .unwrap_or(target_index);
-                sources[declared_index] = Some(position);
-            }
-        }
-        Ok(sources)
-    } else {
-        if source_fields.len() < targets.len() {
-            return Err(EmulatorError::Sql(format!(
-                "staged file has {} column(s) but the target needs {}",
-                source_fields.len(),
-                targets.len()
-            )));
-        }
-        let mut sources = vec![None; declared.len()];
-        for (position, target) in targets.iter().enumerate() {
-            let declared_index = declared
-                .iter()
-                .position(|declared| declared.name == target.name)
-                .unwrap_or(position);
-            sources[declared_index] = Some(position);
-        }
-        Ok(sources)
-    }
-}
-
-/// Cast one staged column to its target Arrow type, producing the hidden
-/// `TIMESTAMP_TZ` offset column as a side effect.
-fn convert_column(
-    array: &ArrayRef,
-    column: &crate::model::types::DeclaredColumn,
-    timezone: Tz,
-) -> Result<(ArrayRef, Option<ArrayRef>), EmulatorError> {
-    let target = column.snowflake_type.arrow_type();
-    match &column.snowflake_type {
-        SnowflakeType::TimestampTz { .. } => {
-            let (instant, offset) = timestamp_with_offset(array, timezone)?;
-            Ok((
-                cast_or_error(&instant, &target, &column.name)?,
-                Some(offset),
-            ))
-        }
-        SnowflakeType::TimestampLtz { .. } => {
-            let (instant, _) = timestamp_with_offset(array, timezone)?;
-            Ok((cast_or_error(&instant, &target, &column.name)?, None))
-        }
-        _ => Ok((cast_or_error(array, &target, &column.name)?, None)),
-    }
-}
-
-fn strict_cast(
-    array: &ArrayRef,
-    target: &DataType,
-) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
-    let options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    cast_with_options(array, target, &options)
-}
-
-fn cast_or_error(
-    array: &ArrayRef,
-    target: &DataType,
-    column: &str,
-) -> Result<ArrayRef, EmulatorError> {
-    if array.data_type() == target {
-        return Ok(array.clone());
-    }
-    strict_cast(array, target).map_err(|error| {
-        EmulatorError::Sql(format!(
-            "cannot convert staged value in column '{column}' to {}: {error}",
-            target
-        ))
-    })
-}
-
-/// Interpret a staged timestamp in the session time zone and return the UTC
-/// instant plus the offset minutes to store in the hidden column.
-fn timestamp_with_offset(
-    array: &ArrayRef,
-    timezone: Tz,
-) -> Result<(ArrayRef, ArrayRef), EmulatorError> {
-    let has_zone = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
-    let naive = strict_cast(array, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let values = naive
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .ok_or_else(|| {
-            EmulatorError::Sql(format!(
-                "expected a timestamp value, found {}",
-                array.data_type()
-            ))
-        })?;
-    let mut instants = Vec::with_capacity(values.len());
-    let mut offsets = Vec::with_capacity(values.len());
-    for index in 0..values.len() {
-        if values.is_null(index) {
-            instants.push(None);
-            offsets.push(None);
-            continue;
-        }
-        let value = values.value(index);
-        if has_zone {
-            let offset = offset_at_instant(value, timezone);
-            instants.push(Some(value));
-            offsets.push(Some(offset));
-        } else {
-            let offset = offset_for_local(value, timezone);
-            instants.push(Some(value - i64::from(offset) * 60_000_000));
-            offsets.push(Some(offset));
-        }
-    }
-    let instants = TimestampMicrosecondArray::from(instants).with_timezone("UTC");
-    Ok((
-        Arc::new(instants) as ArrayRef,
-        Arc::new(Int32Array::from(offsets)) as ArrayRef,
-    ))
-}
-
-fn offset_at_instant(micros: i64, timezone: Tz) -> i32 {
-    let Some(instant) = Utc.timestamp_micros(micros).earliest() else {
-        return 0;
-    };
-    instant
-        .with_timezone(&timezone)
-        .offset()
-        .fix()
-        .local_minus_utc()
-        / 60
-}
-
-fn offset_for_local(micros: i64, timezone: Tz) -> i32 {
-    let Some(instant) = Utc.timestamp_micros(micros).earliest() else {
-        return 0;
-    };
-    let naive = instant.naive_utc();
-    timezone
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| timezone.from_local_datetime(&naive).latest())
-        .map(|local| local.offset().fix().local_minus_utc() / 60)
-        .unwrap_or_else(|| offset_at_instant(micros, timezone))
-}
-
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::StringArray;
-
     use super::*;
 
     #[test]
@@ -1448,62 +913,5 @@ mod tests {
                 "PATTERN=a b".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn maps_csv_columns_by_position() {
-        let declared = vec![
-            crate::model::types::DeclaredColumn {
-                name: "a".to_string(),
-                snowflake_type: SnowflakeType::Integer,
-                ..Default::default()
-            },
-            crate::model::types::DeclaredColumn {
-                name: "b".to_string(),
-                snowflake_type: SnowflakeType::Text { length: None },
-                ..Default::default()
-            },
-        ];
-        let fields = vec![
-            Field::new("column_1", DataType::Utf8, true),
-            Field::new("column_2", DataType::Utf8, true),
-        ];
-        let mapping = column_sources(&declared, None, &fields, StageFileType::Csv).unwrap();
-        assert_eq!(mapping, vec![Some(0), Some(1)]);
-    }
-
-    #[test]
-    fn converts_strings_to_target_types() {
-        let array: ArrayRef = Arc::new(StringArray::from(vec![Some("42"), None]));
-        let column = crate::model::types::DeclaredColumn {
-            name: "a".to_string(),
-            snowflake_type: SnowflakeType::Integer,
-            ..Default::default()
-        };
-        let (converted, _) = convert_column(&array, &column, chrono_tz::UTC).unwrap();
-        assert_eq!(converted.data_type(), &DataType::Decimal128(38, 0));
-    }
-
-    #[test]
-    fn naive_timestamps_use_the_session_offset() {
-        let array: ArrayRef = Arc::new(StringArray::from(vec!["2024-01-01 10:00:00"]));
-        let column = crate::model::types::DeclaredColumn {
-            name: "ts".to_string(),
-            snowflake_type: SnowflakeType::TimestampTz { precision: 6 },
-            ..Default::default()
-        };
-        let timezone = "America/Los_Angeles".parse::<Tz>().unwrap();
-        let (instant, offset) = convert_column(&array, &column, timezone).unwrap();
-        let offset = offset.unwrap();
-        let offsets = offset.as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(offsets.value(0), -480);
-        let instants =
-            strict_cast(&instant, &DataType::Timestamp(TimeUnit::Microsecond, None)).unwrap();
-        let instants = instants
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .unwrap();
-        // 10:00 America/Los_Angeles (UTC-8) is 18:00 UTC.
-        assert_eq!(instants.value(0), 1_704_132_000_000_000);
     }
 }

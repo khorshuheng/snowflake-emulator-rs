@@ -74,6 +74,50 @@ pub struct StageFileFormat {
     pub field_delimiter: Option<String>,
     #[serde(default)]
     pub compression: Option<String>,
+    #[serde(default)]
+    pub record_delimiter: Option<String>,
+    #[serde(default)]
+    pub field_optionally_enclosed_by: Option<String>,
+    #[serde(default)]
+    pub escape: Option<String>,
+    #[serde(default)]
+    pub escape_unenclosed_field: Option<String>,
+    #[serde(default)]
+    pub null_if: Vec<String>,
+    #[serde(default)]
+    pub trim_space: bool,
+    #[serde(default = "default_true")]
+    pub empty_field_as_null: bool,
+    #[serde(default)]
+    pub skip_blank_lines: bool,
+    #[serde(default = "default_true")]
+    pub error_on_column_count_mismatch: bool,
+    #[serde(default)]
+    pub binary_format: Option<String>,
+    #[serde(default)]
+    pub date_format: Option<String>,
+    #[serde(default)]
+    pub time_format: Option<String>,
+    #[serde(default)]
+    pub timestamp_format: Option<String>,
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub file_extension: Option<String>,
+    #[serde(default)]
+    pub multi_line: bool,
+    #[serde(default)]
+    pub strip_outer_array: bool,
+    #[serde(default)]
+    pub strip_null_values: bool,
+    #[serde(default)]
+    pub replace_invalid_characters: bool,
+    #[serde(default = "default_true")]
+    pub validate_utf8: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StageFileFormat {
@@ -83,21 +127,93 @@ impl Default for StageFileFormat {
             skip_header: 0,
             field_delimiter: None,
             compression: None,
+            record_delimiter: None,
+            field_optionally_enclosed_by: None,
+            escape: None,
+            escape_unenclosed_field: None,
+            null_if: Vec::new(),
+            trim_space: false,
+            empty_field_as_null: true,
+            skip_blank_lines: false,
+            error_on_column_count_mismatch: true,
+            binary_format: None,
+            date_format: None,
+            time_format: None,
+            timestamp_format: None,
+            encoding: None,
+            file_extension: None,
+            multi_line: false,
+            strip_outer_array: false,
+            strip_null_values: false,
+            replace_invalid_characters: false,
+            validate_utf8: true,
         }
     }
 }
 
 impl StageFileFormat {
     pub fn has_header(&self) -> bool {
-        self.skip_header == 1
+        self.skip_header >= 1
     }
 
-    pub fn delimiter(&self) -> u8 {
+    pub fn delimiter(&self) -> char {
         self.field_delimiter
             .as_deref()
-            .and_then(|value| value.as_bytes().first().copied())
-            .unwrap_or(b',')
+            .filter(|value| !is_none_option(value))
+            .and_then(|value| value.chars().next())
+            .unwrap_or(',')
     }
+
+    /// Default `\n`; `CRLF` and single characters are supported.
+    pub fn record_delimiter(&self) -> String {
+        self.record_delimiter
+            .clone()
+            .filter(|value| !is_none_option(value))
+            .unwrap_or_else(|| "\n".to_string())
+    }
+
+    /// `FIELD_OPTIONALLY_ENCLOSED_BY`; `NONE` disables quoting entirely.
+    pub fn enclosure(&self) -> Option<char> {
+        match self.field_optionally_enclosed_by.as_deref() {
+            None => Some('"'),
+            Some(value) if is_none_option(value) => None,
+            Some(value) => value.chars().next(),
+        }
+    }
+
+    /// `ESCAPE`; when unset, enclosed quotes are escaped by doubling them.
+    pub fn escape(&self) -> Option<char> {
+        match self.escape.as_deref() {
+            None => None,
+            Some(value) if is_none_option(value) => None,
+            Some(value) => value.chars().next(),
+        }
+    }
+
+    pub fn escape_unenclosed(&self) -> Option<char> {
+        match self.escape_unenclosed_field.as_deref() {
+            None => Some('\\'),
+            Some(value) if is_none_option(value) => None,
+            Some(value) => value.chars().next(),
+        }
+    }
+
+    /// Strings that represent `NULL`; defaults to Snowflake's `\N`.
+    pub fn null_sequences(&self) -> Vec<String> {
+        if self.null_if.is_empty() {
+            vec!["\\N".to_string()]
+        } else {
+            self.null_if.clone()
+        }
+    }
+
+    pub fn binary_format(&self) -> &str {
+        self.binary_format.as_deref().unwrap_or("HEX")
+    }
+}
+
+fn is_none_option(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("none")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

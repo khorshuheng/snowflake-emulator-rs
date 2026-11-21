@@ -42,9 +42,12 @@ Implemented:
   semi-structured, geospatial, and vector-compatible columns
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
-- Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, `REMOVE`, and
-  `COPY INTO <table> FROM @stage` for named (`@stage`), user (`@~`), and table
-  (`@%table`) stages with CSV and Parquet files
+- Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
+  for named (`@stage`), user (`@~`), and table (`@%table`) stages
+- Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
+  `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
+  (SELECT ...)` transformations, and `COPY INTO <location>` unloads, for CSV,
+  JSON and Parquet files
 - `SHOW COLUMNS` (whole session schema, `IN TABLE`/`IN SCHEMA`/`IN DATABASE`/
   `IN ACCOUNT`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`) with the Snowflake
   `data_type` JSON payload and a BOOLEAN `null?` column
@@ -53,6 +56,12 @@ Not implemented yet:
 
 - `MERGE`
 - `SHOW` metadata beyond tables/databases/schemas/columns/stages
+- Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
+  'format_name'`), and `COPY INTO ... PARTITION_BY`
+- `PUT`/`GET` against remote clients: file transfer uses `locationType:
+  LOCAL_FS`, so the emulator and the client must share a filesystem
+- `PUT`/`GET` through the SQL API (`/api/v2/statements` rejects them, as Snowflake
+  does)
 - Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`). `AUTOINCREMENT` values are
   tracked in memory per table column (seeded once from the column maximum), so
   they survive deletes but not a restart
@@ -180,6 +189,9 @@ cur.execute("CREATE STAGE my_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
 cur.execute("PUT file:///tmp/data/*.csv @my_stage")
 cur.execute("LIST @my_stage")
 cur.execute("COPY INTO my_table FROM @my_stage")
+cur.execute("SELECT $1, $2 FROM @my_stage/data.csv")
+cur.execute("COPY INTO my_table FROM (SELECT $1::INT, UPPER($2) FROM @my_stage)")
+cur.execute("COPY INTO @export FROM (SELECT * FROM my_table) FILE_FORMAT=(TYPE=PARQUET)")
 cur.execute("GET @my_stage file:///tmp/downloaded/")
 cur.execute("REMOVE @my_stage")
 ```
@@ -190,13 +202,44 @@ Behaviour worth knowing:
   `TRUE`, so files are uploaded as `.csv.gz`) and `OVERWRITE`/`PARALLEL`.
 - Stage paths are supported everywhere (`@stage/sub/dir`), and stage names may be
   schema- or database-qualified (`@db.schema.stage`).
-- `COPY INTO` supports `FILES = (...)`, `PATTERN = '...'`, `ON_ERROR
-  = 'ABORT_STATEMENT' | 'CONTINUE'`, and `FILE_FORMAT` overrides. CSV columns are
+- `COPY INTO` supports `FILES = (...)`, `PATTERN = '...'`, `FILE_FORMAT`
+  overrides, and the full `ON_ERROR` set: `CONTINUE` (the default), `SKIP_FILE`,
+  `SKIP_FILE_<n>`, `SKIP_FILE_<n>%`, and `ABORT_STATEMENT`. CSV columns are
   matched to table columns by position, Parquet columns by name; `COPY INTO t
   (a, b)` selects and reorders target columns.
 - Staged values are cast strictly: a value that does not fit the target type
-  fails the statement (or the file, under `ON_ERROR='CONTINUE'`) instead of
-  becoming `NULL`.
+  rejects that row (`CONTINUE`), the whole file (`SKIP_FILE*`), or the statement
+  (`ABORT_STATEMENT`) instead of becoming `NULL`. A partially loaded file reports
+  `PARTIALLY_LOADED` with `rows_parsed`/`rows_loaded`/`errors_seen`.
+- `FILE_FORMAT` understands `TYPE`, `SKIP_HEADER`, `FIELD_DELIMITER`,
+  `RECORD_DELIMITER`, `FIELD_OPTIONALLY_ENCLOSED_BY`, `ESCAPE`,
+  `ESCAPE_UNENCLOSED_FIELD`, `NULL_IF`, `EMPTY_FIELD_AS_NULL`, `TRIM_SPACE`,
+  `SKIP_BLANK_LINES`, `ERROR_ON_COLUMN_COUNT_MISMATCH`, `COMPRESSION`
+  (`AUTO`/`GZIP`/`BZ2`/`ZSTD`/`BROTLI`/`DEFLATE`/`RAW_DEFLATE`/`NONE`),
+  `BINARY_FORMAT` (`HEX`/`BASE64`/`UTF8`), `DATE_FORMAT`, `TIME_FORMAT`,
+  `TIMESTAMP_FORMAT`, `ENCODING`, `FILE_EXTENSION`, and the JSON options
+  `MULTI_LINE`, `STRIP_OUTER_ARRAY`, `STRIP_NULL_VALUES`. Snowflake date pictures
+  (`YYYY-MM-DD`, `DD/MM/YYYY`, `HH24:MI:SS`, `FF3`, ...) are translated to the
+  equivalent `chrono` format.
+- Staged files are relations: `SELECT ... FROM @stage[/path]` reads the stage's
+  files with the stage's file format (or an inline
+  `(FILE_FORMAT => (TYPE=CSV, SKIP_HEADER=1))` override, comma- or space
+  separated). CSV and JSON columns are `TEXT`/`VARIANT` and can be addressed by
+  position (`$1`, `$2`), by header name, or by Parquet column name.
+  `METADATA$FILENAME` (the file path relative to the stage) and
+  `METADATA$FILE_ROW_NUMBER` are available per row, and are only loaded when the
+  statement mentions them. `$n` refers to the first stage in the statement when
+  several are joined, and every file of a stage is read with the first file's
+  column names.
+- `COPY INTO <table> FROM (SELECT ...)` loads a query over a stage, so
+  `$1::INT`, `UPPER($2)`, `WHERE`, and joins all work; the result is projected
+  onto the target columns by position or by an explicit column list.
+- `COPY INTO @stage[/path] FROM <table> | (SELECT ...)` unloads rows to the stage
+  as `.csv.gz` (default), `PARQUET`, or JSON, honouring `HEADER` (default
+  `TRUE`), `SINGLE`, `MAX_FILE_SIZE` (CSV/JSON, split on batch boundaries),
+  `OVERWRITE`, and `COMPRESSION`. It reports `file`/`size`/`row_count`/`row_parsed`.
+  A single-column JSON unload writes the raw value per line; a wider source is
+  written as one JSON object per row with `TEXT` values.
 - `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` columns interpret staged timestamps in the
   session `TIMEZONE`, and `TIMESTAMP_TZ` also stores the resulting offset.
 - `LIST`/`REMOVE`/`COPY INTO` report the staged path (`STAGE/file.csv`), and

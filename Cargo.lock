@@ -3960,13 +3960,17 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "brotli",
  "bytes",
+ "bzip2",
  "chrono",
  "chrono-tz",
  "config",
+ "csv",
  "datafusion",
  "deltalake",
  "dotenv",
+ "flate2",
  "futures",
  "glob",
  "hex",
@@ -3982,6 +3986,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zstd 0.13.5",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 pub mod bindings;
+mod copy_into;
 mod ddl_rewrite;
 mod flatten_rewrite;
 mod insert_rewrite;
@@ -6,6 +7,9 @@ mod json_rewrite;
 mod json_udf;
 pub mod session;
 mod stage;
+mod stage_file_format;
+mod stage_reader;
+mod stage_scan;
 mod tz_rewrite;
 mod tz_udf;
 
@@ -92,9 +96,53 @@ impl Engine {
             }
             return self.execute_text_stage_command(session, command).await;
         }
+        // `COPY INTO ... FROM (SELECT ...)` cannot go through sqlparser: the
+        // parenthesised source is only understood as a stage column list, so the
+        // subquery is extracted from the statement text first.
+        if let Some(copy) = copy_into::parse_copy_from_query(request.sql)? {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::CopyInto,
+                ));
+            }
+            check_multi_statement_count(1, request.multi_statement_count)?;
+            if let Some(timezone) = &request.timezone {
+                let escaped = timezone.replace('\'', "''");
+                let _ = session
+                    .context
+                    .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
+                    .await;
+            }
+            let mut query = copy.query.clone();
+            let stage_tables = stage_scan::attach(&self.catalog, session, &mut query).await?;
+            let outcome = self
+                .copy_into_from_query(
+                    session,
+                    copy_into::CopyFromQuery {
+                        statement: copy.statement,
+                        query,
+                    },
+                    &request,
+                )
+                .await;
+            stage_tables.cleanup(session);
+            if request.timezone.is_some() {
+                let escaped = session.timezone.replace('\'', "''");
+                let _ = session
+                    .context
+                    .sql(&format!("SET datafusion.execution.time_zone = '{escaped}'"))
+                    .await;
+            }
+            let mut result = outcome?;
+            result.timezone = Some(session.timezone.clone());
+            return Ok(result);
+        }
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
-        let statements = match Parser::parse_sql(&dialect, &normalized) {
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(
+            &stage_file_format::normalize_inline_options(request.sql),
+        ));
+        let mut statements = match Parser::parse_sql(&dialect, &normalized) {
             Ok(statements) => statements,
             Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
                 // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
@@ -125,7 +173,7 @@ impl Engine {
         let or_alter =
             ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
         let mut last = None;
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, statement) in statements.iter_mut().enumerate() {
             let or_alter = or_alter.get(index).copied().unwrap_or(false);
             if or_alter
                 && !request.describe_only
@@ -137,7 +185,12 @@ impl Engine {
                 );
                 continue;
             }
-            last = Some(self.execute_statement(session, statement, &request).await?);
+            // `@stage` references become temporary tables that must disappear
+            // again once the statement is done.
+            let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
+            let outcome = self.execute_statement(session, statement, &request).await;
+            stage_tables.cleanup(session);
+            last = Some(outcome?);
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -1108,6 +1161,15 @@ impl Engine {
         });
         let mut columns = Vec::new();
         for name in relations {
+            // Stage tables are registered in the session context rather than the
+            // catalog, and their `$1` column is semi-structured for JSON files.
+            let relation = object_name_parts(&name).join(".");
+            if let Ok(provider) = session.context.table_provider(relation).await
+                && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
+            {
+                columns.extend(variant);
+                continue;
+            }
             let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
                 continue;
             };
@@ -1701,11 +1763,6 @@ impl Engine {
         kind: StatementKind,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        if let Some(target) = stage::query_reads_stage(statement) {
-            return Err(EmulatorError::Unsupported(format!(
-                "SELECT from stage '{target}' is not implemented; use COPY INTO or GET"
-            )));
-        }
         let mut statement = statement.clone();
         self.rewrite_flatten_statement(session, &mut statement)
             .await;
