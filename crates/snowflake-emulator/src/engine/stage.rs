@@ -1,0 +1,933 @@
+//! Stage commands: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and
+//! `REMOVE`.
+//!
+//! Files are transferred by `snowflake-connector-python` itself: `PUT`/`GET`
+//! answer with `stageInfo.locationType = "LOCAL_FS"` and a directory under the
+//! emulator's storage root, which the driver reads and writes directly. The
+//! server side therefore only has to resolve names, expand globs, and hand the
+//! files to `COPY INTO` (see [`super::copy_into`]) and stage queries.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use datafusion::sql::sqlparser::ast::{ObjectName, Statement};
+use uuid::Uuid;
+
+use crate::catalog::{ResolvedStage, StageDefinition, StageFileFormat};
+use crate::error::EmulatorError;
+use crate::model::result::{QueryResult, StatementKind};
+
+use super::session::Session;
+use super::stage_file_format::apply_options;
+use super::{Engine, string_result};
+
+/// `PUT`/`GET`/`DESCRIBE STAGE` are not part of the bundled sqlparser grammar,
+/// so they are recognised from the statement text before parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TextStageCommand {
+    Put(FileTransferText),
+    Get(FileTransferText),
+    DescribeStage { target: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileTransferText {
+    pub source: String,
+    pub target: String,
+    pub options: HashMap<String, String>,
+}
+
+impl FileTransferText {
+    fn option(&self, name: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn bool_option(&self, name: &str) -> Option<bool> {
+        self.option(name).map(|value| {
+            matches!(
+                value.to_uppercase().as_str(),
+                "TRUE" | "T" | "YES" | "Y" | "1"
+            )
+        })
+    }
+}
+
+pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, EmulatorError> {
+    let stripped = strip_leading_comments(sql).trim();
+    if stripped.is_empty() {
+        return Ok(None);
+    }
+    let tokens = tokenize(stripped)?;
+    let Some(head) = tokens.first() else {
+        return Ok(None);
+    };
+    let head = head.to_uppercase();
+    match head.as_str() {
+        "PUT" | "GET" => {
+            if tokens.iter().skip(1).any(|token| token == ";") {
+                return Err(EmulatorError::Unsupported(format!(
+                    "{head} must be the only statement in a request"
+                )));
+            }
+            if tokens.len() < 3 {
+                return Err(EmulatorError::Sql(format!(
+                    "{head} requires a source and a destination"
+                )));
+            }
+            let source = tokens[1].clone();
+            let target = tokens[2].clone();
+            let mut options = HashMap::new();
+            for token in &tokens[3..] {
+                if let Some((key, value)) = token.split_once('=') {
+                    options.insert(key.trim().to_uppercase(), value.trim().to_string());
+                }
+            }
+            let command = FileTransferText {
+                source,
+                target,
+                options,
+            };
+            Ok(Some(if head == "PUT" {
+                TextStageCommand::Put(command)
+            } else {
+                TextStageCommand::Get(command)
+            }))
+        }
+        "DESC" | "DESCRIBE" => {
+            let Some(second) = tokens.get(1) else {
+                return Ok(None);
+            };
+            if !second.eq_ignore_ascii_case("STAGE") {
+                return Ok(None);
+            }
+            let Some(target) = tokens.get(2) else {
+                return Err(EmulatorError::Sql(
+                    "DESC STAGE requires a stage name".to_string(),
+                ));
+            };
+            Ok(Some(TextStageCommand::DescribeStage {
+                target: target.clone(),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn strip_leading_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            match after.find('\n') {
+                Some(index) => rest = after[index + 1..].trim_start(),
+                None => return "",
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(index) => rest = after[index + 2..].trim_start(),
+                None => return "",
+            }
+            continue;
+        }
+        return rest;
+    }
+}
+
+fn tokenize(sql: &str) -> Result<Vec<String>, EmulatorError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in sql.chars() {
+        match quote {
+            Some(active) => {
+                if character == active {
+                    quote = None;
+                } else if character == ';' && active == '\0' {
+                    tokens.push(current.clone());
+                } else {
+                    current.push(character);
+                }
+            }
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                ';' => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                    tokens.push(";".to_string());
+                }
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(EmulatorError::Sql(
+            "unterminated quoted string in stage command".to_string(),
+        ));
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+impl Engine {
+    pub(crate) async fn execute_text_stage_command(
+        &self,
+        session: &mut Session,
+        command: TextStageCommand,
+    ) -> Result<QueryResult, EmulatorError> {
+        match command {
+            TextStageCommand::Put(command) => self.put_files(session, command).await,
+            TextStageCommand::Get(command) => self.get_files(session, command).await,
+            TextStageCommand::DescribeStage { target } => {
+                self.describe_stage(session, &target).await
+            }
+        }
+    }
+
+    pub(crate) async fn create_stage(
+        &self,
+        session: &Session,
+        statement: &Statement,
+    ) -> Result<QueryResult, EmulatorError> {
+        let Statement::CreateStage {
+            or_replace,
+            temporary,
+            if_not_exists,
+            name,
+            stage_params,
+            file_format,
+            comment,
+            ..
+        } = statement
+        else {
+            return Err(EmulatorError::Unsupported(
+                "expected CREATE STAGE".to_string(),
+            ));
+        };
+        if *temporary {
+            return Err(EmulatorError::Unsupported(
+                "temporary stages are not implemented".to_string(),
+            ));
+        }
+        let parts = object_name_text(name);
+        let (database, schema, stage_name) = split_stage_object_name(&parts, session)?;
+        if *if_not_exists
+            && self
+                .catalog
+                .stage_definition(&database, &schema, &stage_name)
+                .await
+                .is_some()
+        {
+            return Ok(status_result(
+                StatementKind::CreateStage,
+                &format!("Stage area {stage_name} already exists."),
+            ));
+        }
+        let file_format = apply_options(&StageFileFormat::default(), file_format)?;
+        let definition = StageDefinition {
+            name: stage_name.clone(),
+            url: stage_params.url.clone(),
+            file_format,
+            comment: comment.clone(),
+            created_on: Some(Utc::now().timestamp_millis()),
+        };
+        self.catalog
+            .create_stage(&database, &schema, definition, *or_replace)
+            .await?;
+        Ok(status_result(
+            StatementKind::CreateStage,
+            &format!("Stage area {stage_name} successfully created."),
+        ))
+    }
+
+    pub(crate) async fn drop_stage(
+        &self,
+        session: &Session,
+        names: &[ObjectName],
+        if_exists: bool,
+    ) -> Result<QueryResult, EmulatorError> {
+        let mut dropped = 0usize;
+        for name in names {
+            let parts = object_name_text(name);
+            let (database, schema, stage_name) = split_stage_object_name(&parts, session)?;
+            let removed = self
+                .catalog
+                .drop_stage(&database, &schema, &stage_name)
+                .await?;
+            if removed {
+                dropped += 1;
+            } else if !if_exists {
+                return Err(EmulatorError::ObjectNotFound(format!(
+                    "{database}.{schema}.{stage_name}"
+                )));
+            }
+        }
+        let message = if dropped == 0 {
+            "Statement executed successfully.".to_string()
+        } else {
+            "Stage area successfully dropped.".to_string()
+        };
+        Ok(status_result(StatementKind::DropStage, &message))
+    }
+
+    pub(crate) async fn show_stages(
+        &self,
+        session: &Session,
+    ) -> Result<QueryResult, EmulatorError> {
+        let names = self
+            .catalog
+            .stage_names(&session.database, &session.schema)
+            .await;
+        let mut rows = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(definition) = self
+                .catalog
+                .stage_definition(&session.database, &session.schema, &name)
+                .await
+            else {
+                continue;
+            };
+            rows.push(vec![
+                format_created_on(definition.created_on),
+                name.clone(),
+                session.database.clone(),
+                session.schema.clone(),
+                definition.url.clone().unwrap_or_default(),
+                "Internal Named".to_string(),
+                "EMULATOR_USER".to_string(),
+                definition.comment.clone().unwrap_or_default(),
+                "IN".to_string(),
+                String::new(),
+                "AES".to_string(),
+                String::new(),
+                String::new(),
+            ]);
+        }
+        Ok(string_result(
+            StatementKind::Show,
+            &[
+                "created_on",
+                "name",
+                "database_name",
+                "schema_name",
+                "url",
+                "type",
+                "owner",
+                "comment",
+                "direction",
+                "credentials",
+                "encryption",
+                "region",
+                "storage_integration",
+            ],
+            rows,
+        ))
+    }
+
+    pub(crate) async fn describe_stage(
+        &self,
+        session: &Session,
+        target: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let target = target.trim();
+        let target = if target.starts_with('@') {
+            target.to_string()
+        } else {
+            format!("@{target}")
+        };
+        let reference =
+            crate::catalog::parse_stage_reference(&target, &session.database, &session.schema)?;
+        let (file_format, url) = if reference.is_user() || reference.is_table() {
+            (StageFileFormat::default(), String::new())
+        } else {
+            let definition = self
+                .catalog
+                .stage_definition(&reference.database, &reference.schema, &reference.name)
+                .await
+                .ok_or_else(|| {
+                    EmulatorError::ObjectNotFound(format!(
+                        "{}.{}.{}",
+                        reference.database, reference.schema, reference.name
+                    ))
+                })?;
+            (definition.file_format, definition.url.unwrap_or_default())
+        };
+        let mut rows = vec![
+            vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                "TYPE".to_string(),
+                "String".to_string(),
+                file_format.file_type.as_str().to_string(),
+                "CSV".to_string(),
+            ],
+            vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                "SKIP_HEADER".to_string(),
+                "Integer".to_string(),
+                file_format.skip_header.to_string(),
+                "0".to_string(),
+            ],
+        ];
+        if let Some(delimiter) = &file_format.field_delimiter {
+            rows.push(vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                "FIELD_DELIMITER".to_string(),
+                "String".to_string(),
+                delimiter.clone(),
+                ",".to_string(),
+            ]);
+        }
+        fn push_option(
+            rows: &mut Vec<Vec<String>>,
+            name: &str,
+            value: &str,
+            kind: &str,
+            default: &str,
+        ) {
+            rows.push(vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                name.to_string(),
+                kind.to_string(),
+                value.to_string(),
+                default.to_string(),
+            ]);
+        }
+        if let Some(delimiter) = &file_format.record_delimiter {
+            push_option(&mut rows, "RECORD_DELIMITER", delimiter, "String", "\\n");
+        }
+        if let Some(character) = &file_format.field_optionally_enclosed_by {
+            push_option(
+                &mut rows,
+                "FIELD_OPTIONALLY_ENCLOSED_BY",
+                character,
+                "String",
+                "\"",
+            );
+        }
+        if let Some(character) = &file_format.escape {
+            push_option(&mut rows, "ESCAPE", character, "String", "NONE");
+        }
+        if let Some(character) = &file_format.escape_unenclosed_field {
+            push_option(
+                &mut rows,
+                "ESCAPE_UNENCLOSED_FIELD",
+                character,
+                "String",
+                "\\",
+            );
+        }
+        if !file_format.null_if.is_empty() {
+            push_option(
+                &mut rows,
+                "NULL_IF",
+                &file_format.null_if.join(","),
+                "List",
+                "[\\N]",
+            );
+        }
+        if file_format.trim_space {
+            push_option(&mut rows, "TRIM_SPACE", "TRUE", "Boolean", "FALSE");
+        }
+        if !file_format.empty_field_as_null {
+            push_option(&mut rows, "EMPTY_FIELD_AS_NULL", "FALSE", "Boolean", "TRUE");
+        }
+        if file_format.skip_blank_lines {
+            push_option(&mut rows, "SKIP_BLANK_LINES", "TRUE", "Boolean", "FALSE");
+        }
+        if !file_format.error_on_column_count_mismatch {
+            push_option(
+                &mut rows,
+                "ERROR_ON_COLUMN_COUNT_MISMATCH",
+                "FALSE",
+                "Boolean",
+                "TRUE",
+            );
+        }
+        if let Some(value) = &file_format.binary_format {
+            push_option(&mut rows, "BINARY_FORMAT", value, "String", "HEX");
+        }
+        if let Some(value) = &file_format.date_format {
+            push_option(&mut rows, "DATE_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.time_format {
+            push_option(&mut rows, "TIME_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.timestamp_format {
+            push_option(&mut rows, "TIMESTAMP_FORMAT", value, "String", "AUTO");
+        }
+        if let Some(value) = &file_format.encoding {
+            push_option(&mut rows, "ENCODING", value, "String", "UTF8");
+        }
+        if let Some(value) = &file_format.file_extension {
+            push_option(&mut rows, "FILE_EXTENSION", value, "String", "");
+        }
+        if file_format.multi_line {
+            push_option(&mut rows, "MULTI_LINE", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.strip_outer_array {
+            push_option(&mut rows, "STRIP_OUTER_ARRAY", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.strip_null_values {
+            push_option(&mut rows, "STRIP_NULL_VALUES", "TRUE", "Boolean", "FALSE");
+        }
+        if file_format.replace_invalid_characters {
+            push_option(
+                &mut rows,
+                "REPLACE_INVALID_CHARACTERS",
+                "TRUE",
+                "Boolean",
+                "FALSE",
+            );
+        }
+        if !file_format.validate_utf8 {
+            push_option(&mut rows, "VALIDATE_UTF8", "FALSE", "Boolean", "TRUE");
+        }
+        if let Some(compression) = &file_format.compression {
+            rows.push(vec![
+                "STAGE_FILE_FORMAT".to_string(),
+                "COMPRESSION".to_string(),
+                "String".to_string(),
+                compression.clone(),
+                "AUTO".to_string(),
+            ]);
+        }
+        rows.push(vec![
+            "STAGE_LOCATION".to_string(),
+            "URL".to_string(),
+            "String".to_string(),
+            url,
+            String::new(),
+        ]);
+        rows.push(vec![
+            "STAGE".to_string(),
+            "NAME".to_string(),
+            "String".to_string(),
+            reference.display_name(),
+            String::new(),
+        ]);
+        Ok(string_result(
+            StatementKind::Describe,
+            &[
+                "parent_property",
+                "property",
+                "property_type",
+                "property_value",
+                "property_default",
+            ],
+            rows,
+        ))
+    }
+
+    /// `PUT <files> @stage[/path]`
+    async fn put_files(
+        &self,
+        session: &mut Session,
+        command: FileTransferText,
+    ) -> Result<QueryResult, EmulatorError> {
+        let stage = self.resolve_stage(session, &command.target).await?;
+        let local_sources = expand_local_files(&command.source)?;
+        std::fs::create_dir_all(&stage.directory)?;
+        let auto_compress = command.bool_option("AUTO_COMPRESS").unwrap_or(true);
+        let overwrite = command.bool_option("OVERWRITE").unwrap_or(false);
+        let parallel = command
+            .option("PARALLEL")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(4);
+        let sources = local_sources
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        let payload = serde_json::json!({
+            "command": "UPLOAD",
+            "src_locations": sources,
+            "stageInfo": {
+                "locationType": "LOCAL_FS",
+                "location": stage.directory.to_string_lossy(),
+                "creds": {},
+            },
+            "autoCompress": auto_compress,
+            "sourceCompression": "AUTO_DETECT",
+            "overwrite": overwrite,
+            "parallel": parallel,
+        });
+        Ok(
+            QueryResult::empty(Uuid::new_v4().to_string(), StatementKind::PutStage)
+                .with_extra(payload),
+        )
+    }
+
+    /// `GET @stage[/path] <local directory>`
+    async fn get_files(
+        &self,
+        session: &mut Session,
+        command: FileTransferText,
+    ) -> Result<QueryResult, EmulatorError> {
+        let stage = self.resolve_stage(session, &command.source).await?;
+        let target = command.target.trim();
+        let local_dir = crate::catalog::file_url_path(target).ok_or_else(|| {
+            EmulatorError::Unsupported(format!(
+                "GET destination '{target}' must be a local file:// path"
+            ))
+        })?;
+        std::fs::create_dir_all(&local_dir)?;
+        // `snowflake-connector-python` joins `stageInfo.location` with each of
+        // these names, so they are relative to the stage directory.
+        let sources = staged_file_names(&stage.directory, None)?
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .collect::<Vec<_>>();
+        if sources.is_empty() {
+            return Err(EmulatorError::Sql(format!(
+                "No files found for stage path '{}'",
+                command.source
+            )));
+        }
+        let payload = serde_json::json!({
+            "command": "DOWNLOAD",
+            "src_locations": sources,
+            "localLocation": local_dir.to_string_lossy(),
+            "stageInfo": {
+                "locationType": "LOCAL_FS",
+                "location": stage.directory.to_string_lossy(),
+                "creds": {},
+            },
+        });
+        Ok(
+            QueryResult::empty(Uuid::new_v4().to_string(), StatementKind::GetStage)
+                .with_extra(payload),
+        )
+    }
+
+    pub(crate) async fn list_stage(
+        &self,
+        session: &mut Session,
+        stage: &ObjectName,
+        pattern: Option<&String>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let target = object_name_text(stage);
+        let resolved = self.resolve_stage(session, &target).await?;
+        let entries = staged_file_names(&resolved.directory, pattern.map(String::as_str))?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for (relative, path) in entries {
+            let (size, modified) = file_metadata(&path);
+            rows.push(vec![
+                staged_display_name(&resolved, &relative),
+                size.to_string(),
+                String::new(),
+                modified,
+            ]);
+        }
+        Ok(string_result(
+            StatementKind::ListStage,
+            &["name", "size", "md5", "last_modified"],
+            rows,
+        ))
+    }
+
+    pub(crate) async fn remove_stage_files(
+        &self,
+        session: &mut Session,
+        stage: &ObjectName,
+        pattern: Option<&String>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let target = object_name_text(stage);
+        let resolved = self.resolve_stage(session, &target).await?;
+        let entries = staged_file_names(&resolved.directory, pattern.map(String::as_str))?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for (relative, path) in entries {
+            let (size, modified) = file_metadata(&path);
+            std::fs::remove_file(&path)?;
+            rows.push(vec![
+                staged_display_name(&resolved, &relative),
+                size.to_string(),
+                String::new(),
+                modified,
+                "removed".to_string(),
+            ]);
+        }
+        Ok(string_result(
+            StatementKind::RemoveStage,
+            &["name", "size", "md5", "last_modified", "result"],
+            rows,
+        ))
+    }
+    pub(crate) async fn resolve_stage(
+        &self,
+        session: &Session,
+        target: &str,
+    ) -> Result<ResolvedStage, EmulatorError> {
+        self.catalog
+            .resolve_stage(&session.database, &session.schema, &session.user, target)
+            .await
+    }
+}
+
+fn status_result(kind: StatementKind, message: &str) -> QueryResult {
+    QueryResult::status(Uuid::new_v4().to_string(), kind, message)
+}
+
+fn object_name_text(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident().map(|identifier| identifier.value.clone()))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn split_stage_object_name(
+    text: &str,
+    session: &Session,
+) -> Result<(String, String, String), EmulatorError> {
+    let parts = text
+        .split('.')
+        .map(|part| part.trim().trim_matches('"').to_string())
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [name] => Ok((
+            session.database.clone(),
+            session.schema.clone(),
+            name.to_uppercase(),
+        )),
+        [schema, name] => Ok((
+            session.database.clone(),
+            schema.to_uppercase(),
+            name.to_uppercase(),
+        )),
+        [database, schema, name] => Ok((
+            database.to_uppercase(),
+            schema.to_uppercase(),
+            name.to_uppercase(),
+        )),
+        _ => Err(EmulatorError::InvalidIdentifier(text.to_string())),
+    }
+}
+
+/// Expand `file://` globs the way `PUT` expects: absolute paths, sorted.
+fn expand_local_files(source: &str) -> Result<Vec<PathBuf>, EmulatorError> {
+    let pattern = crate::catalog::file_url_path(source).ok_or_else(|| {
+        EmulatorError::Unsupported(format!(
+            "PUT source '{source}' must be a local file:// path"
+        ))
+    })?;
+    let pattern = pattern.to_string_lossy().to_string();
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: false,
+        require_literal_leading_dot: false,
+    };
+    let mut files = Vec::new();
+    let entries = glob::glob_with(&pattern, options).map_err(|error| {
+        EmulatorError::Sql(format!("invalid PUT source pattern '{source}': {error}"))
+    })?;
+    for entry in entries {
+        let path = entry.map_err(|error| {
+            EmulatorError::Sql(format!("cannot expand PUT source '{source}': {error}"))
+        })?;
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(EmulatorError::Sql(format!("File doesn't exist: {pattern}")));
+    }
+    Ok(files)
+}
+
+/// Files under a stage directory, relative to it, sorted by name.
+pub(crate) fn staged_file_names(
+    directory: &Path,
+    pattern: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
+    // A stage path may name a single file (`LIST @stage/file.csv`).
+    if !directory.is_dir() && !directory.is_file() {
+        return Ok(Vec::new());
+    }
+    if directory.is_file() {
+        return Ok(vec![(
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            directory.to_path_buf(),
+        )]);
+    }
+    let matcher = pattern
+        .map(|pattern| {
+            regex::Regex::new(pattern).map_err(|error| {
+                EmulatorError::Sql(format!("invalid PATTERN '{pattern}': {error}"))
+            })
+        })
+        .transpose()?;
+    let mut entries = Vec::new();
+    collect_stage_files(directory, directory, matcher.as_ref(), &mut entries)?;
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(entries)
+}
+
+fn collect_stage_files(
+    root: &Path,
+    directory: &Path,
+    matcher: Option<&regex::Regex>,
+    entries: &mut Vec<(String, PathBuf)>,
+) -> Result<(), EmulatorError> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_stage_files(root, &path, matcher, entries)?;
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        if relative
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            // Catalog sidecars (`*.sfemu_*.json`) are not stage files.
+            continue;
+        }
+        let name = relative.to_string_lossy().replace('\\', "/");
+        if matcher.is_some_and(|matcher| !matcher.is_match(&name)) {
+            continue;
+        }
+        entries.push((name, path));
+    }
+    Ok(())
+}
+
+fn file_metadata(path: &Path) -> (u64, String) {
+    let metadata = std::fs::metadata(path).ok();
+    let size = metadata
+        .as_ref()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let modified = metadata
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .map(|seconds| {
+            DateTime::from_timestamp(seconds, 0)
+                .map(|instant| instant.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    (size, modified)
+}
+
+/// `STAGE/file.csv` display name for a file of a resolved stage.
+///
+/// A reference that already names the file (`@stage/file.csv`) must not repeat
+/// it.
+pub(crate) fn staged_display_name(stage: &ResolvedStage, relative: &str) -> String {
+    let base = stage.reference.display_name();
+    if stage.reference.path == relative.trim_start_matches('/')
+        || base.ends_with(&format!("/{relative}"))
+    {
+        base
+    } else {
+        format!("{base}/{relative}")
+    }
+}
+
+/// Files of a resolved stage that match its file format.
+pub(crate) fn stage_files(
+    stage: &ResolvedStage,
+    format: &StageFileFormat,
+) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
+    let entries = staged_file_names(&stage.directory, None)?;
+    let extension = format
+        .file_extension
+        .as_deref()
+        .map(|value| value.trim().to_lowercase());
+    let matched = entries
+        .iter()
+        .filter(|(name, _)| match &extension {
+            Some(extension) => name.to_lowercase().ends_with(&format!(".{extension}")),
+            None => format.file_type.matches_file(name),
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if matched.is_empty() && stage.directory.is_file() {
+        // `FROM @stage/file.csv` names one file directly, whatever its
+        // extension says.
+        let name = stage
+            .directory
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Ok(vec![(name, stage.directory.clone())]);
+    }
+    Ok(matched)
+}
+
+fn format_created_on(created_on: Option<i64>) -> String {
+    let Some(millis) = created_on else {
+        return String::new();
+    };
+    DateTime::from_timestamp_millis(millis)
+        .map(|instant| instant.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_put_and_get_text() {
+        let put = parse_text_command("PUT file:///tmp/*.csv @stage/sub AUTO_COMPRESS=FALSE")
+            .unwrap()
+            .unwrap();
+        match put {
+            TextStageCommand::Put(command) => {
+                assert_eq!(command.source, "file:///tmp/*.csv");
+                assert_eq!(command.target, "@stage/sub");
+                assert_eq!(command.bool_option("AUTO_COMPRESS"), Some(false));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let get = parse_text_command("/* c */ get @stage/sub file:///tmp/out")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(get, TextStageCommand::Get(_)));
+
+        let describe = parse_text_command("DESC STAGE my_stage").unwrap().unwrap();
+        assert!(matches!(describe, TextStageCommand::DescribeStage { .. }));
+
+        assert!(parse_text_command("SELECT 1").unwrap().is_none());
+        assert!(
+            parse_text_command("PUT file:///tmp/a.csv @s; SELECT 1")
+                .unwrap_err()
+                .to_string()
+                .contains("only statement")
+        );
+    }
+
+    #[test]
+    fn tokenizes_quoted_arguments() {
+        let tokens = tokenize("PUT file:///tmp/a b.csv @s PATTERN='a b'").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                "PUT".to_string(),
+                "file:///tmp/a".to_string(),
+                "b.csv".to_string(),
+                "@s".to_string(),
+                "PATTERN=a b".to_string(),
+            ]
+        );
+    }
+}

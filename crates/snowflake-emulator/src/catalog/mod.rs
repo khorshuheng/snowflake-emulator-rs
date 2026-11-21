@@ -18,10 +18,15 @@ use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
 mod information_schema;
+mod stage;
 mod table;
 mod temp;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
+pub use stage::{
+    ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
+    TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
+};
 pub use table::SnowflakeTable;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
 
@@ -263,6 +268,8 @@ pub struct CatalogStore {
     root: Arc<PathBuf>,
     catalogs: Arc<dyn CatalogProviderList>,
     databases: Arc<RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>>,
+    /// `"<db>.<schema>"` -> normalized stage name -> definition.
+    stages: Arc<RwLock<HashMap<String, HashMap<String, StageDefinition>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
     /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
@@ -283,12 +290,14 @@ impl CatalogStore {
             root: Arc::new(root),
             catalogs,
             databases: Arc::new(RwLock::new(HashMap::new())),
+            stages: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
         };
         store.load_existing().await?;
+        store.load_stages().await?;
         Ok(store)
     }
 
@@ -889,6 +898,15 @@ impl CatalogStore {
         }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
+        if self
+            .stage_definition(database, schema, table)
+            .await
+            .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Cannot create table '{database}.{schema}.{table}' because a stage with the same name already exists."
+            )));
+        }
         if let Some(existing) = schema_provider.table(&key).await? {
             if !is_emulator_table(&existing) {
                 // Snowflake keeps tables and views in one namespace and refuses to
@@ -988,6 +1006,7 @@ impl CatalogStore {
                 .write()
                 .await
                 .remove(&(key, normalize(schema)));
+            self.forget_schema_stages(database, schema).await;
             let path = self.database_path(database).join(normalize(schema));
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -1005,6 +1024,7 @@ impl CatalogStore {
                 .write()
                 .await
                 .retain(|(database, _)| database != &key);
+            self.forget_database_stages(database).await;
             let path = self.root.join(&key);
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
