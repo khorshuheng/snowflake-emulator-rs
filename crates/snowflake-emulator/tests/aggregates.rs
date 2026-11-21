@@ -571,3 +571,248 @@ async fn bitmap_payloads_cover_dense_ranges() {
     ];
     check(&mut harness, cases).await;
 }
+
+/// Eight distinct values, plus a column of NULLs; `h2` has two columns so the
+/// multi-argument and `*` forms are observable.
+async fn sketch_harness() -> Harness {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE h (v INTEGER, nv INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO h SELECT SEQ4(), NULL FROM TABLE(GENERATOR(ROWCOUNT => 8))")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE h2 (a INTEGER, b INTEGER)")
+        .await;
+    harness.exec("INSERT INTO h2 VALUES (1, 1), (1, 2)").await;
+    harness
+}
+
+#[tokio::test]
+async fn hll_family_estimates_cardinality() {
+    // `functions/hll` returns INTEGER; `functions/hll_accumulate` returns the
+    // state; `functions/hll_export`'s example asserts
+    // `HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(x)))) = HLL(x)`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT HLL(v) FROM h", "8"),
+        ("SELECT HLL(v, v) FROM h", "8"),
+        ("SELECT HLL(*) FROM h", "8"),
+        ("SELECT HLL(v) FROM h WHERE 1 = 0", "0"),
+        ("SELECT HLL(nv) FROM h", "0"),
+        ("SELECT HLL_ESTIMATE(HLL_ACCUMULATE(v)) FROM h", "8"),
+        (
+            "SELECT HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(v)))) FROM h",
+            "8",
+        ),
+        // `APPROX_COUNT_DISTINCT` is the documented alias of HLL.
+        ("SELECT APPROX_COUNT_DISTINCT(v) FROM h", "8"),
+        ("SELECT TYPEOF(HLL_EXPORT(HLL_ACCUMULATE(v))) FROM h", "OBJECT"),
+        // The exported state round-trips into the binary form.
+        (
+            "SELECT HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(v)))) = HLL(v) FROM h",
+            "true",
+        ),
+    ];
+    check(&mut sketch_harness().await, cases).await;
+}
+
+#[tokio::test]
+async fn hll_accumulate_states_combine_from_several_rows() {
+    // `functions/hll_combine`'s example: accumulate per partition, combine, then
+    // estimate.
+    let mut harness = sketch_harness().await;
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT HLL_ESTIMATE(HLL_COMBINE(s)) FROM (\
+               SELECT HLL_ACCUMULATE(v) s FROM h WHERE v < 4 \
+               UNION ALL SELECT HLL_ACCUMULATE(v) FROM h WHERE v >= 4)",
+            "8",
+        ),
+        (
+            "SELECT HLL_COMBINE(s) IS NOT NULL FROM (\
+               SELECT HLL_ACCUMULATE(v) s FROM h WHERE v < 4)",
+            "true",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn datasketches_hll_returns_a_double() {
+    // `functions/datasketches_hll`: "The function returns a value of type DOUBLE.
+    // If the input is empty, the output is 0.0"; the estimate functions are
+    // documented as a different type from `HLL_ESTIMATE`'s INTEGER.
+    let mut harness = sketch_harness().await;
+    let result = harness.exec("SELECT DATASKETCHES_HLL(v) FROM h").await;
+    assert_eq!(result.columns[0].wire_type, "real");
+    assert_eq!(rows(&result)[0][0], "8.0");
+    let cases: &[(&str, &str)] = &[
+        ("SELECT DATASKETCHES_HLL(v, 12) FROM h", "8.0"),
+        ("SELECT DATASKETCHES_HLL(v) FROM h WHERE 1 = 0", "0.0"),
+        (
+            "SELECT DATASKETCHES_HLL_ESTIMATE(DATASKETCHES_HLL_ACCUMULATE(v)) FROM h",
+            "8.0",
+        ),
+        (
+            "SELECT DATASKETCHES_HLL_ESTIMATE(DATASKETCHES_HLL_COMBINE(s)) FROM (\
+               SELECT DATASKETCHES_HLL_ACCUMULATE(v) s FROM h WHERE v < 4 \
+               UNION ALL SELECT DATASKETCHES_HLL_ACCUMULATE(v) FROM h WHERE v >= 4)",
+            "8.0",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn minhash_state_has_the_documented_shape() {
+    // `functions/minhash` prints `{"state": [...], "type": "minhash", "version": 1}`
+    // with `k` entries.
+    let mut harness = sketch_harness().await;
+    let result = harness
+        .exec("SELECT MINHASH(5, v):type, MINHASH(5, v):version, ARRAY_SIZE(MINHASH(5, v):state) FROM h")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["\"minhash\"", "1", "5"]]);
+    let cases: &[(&str, &str)] = &[
+        // `MINHASH(k, *)` hashes every column.
+        ("SELECT MINHASH(3, *):type FROM h2", "\"minhash\""),
+        (
+            "SELECT MINHASH_COMBINE(m):type FROM (\
+               SELECT MINHASH(10, v) m FROM h WHERE v < 4 \
+               UNION ALL SELECT MINHASH(10, v) FROM h WHERE v >= 4)",
+            "\"minhash\"",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn approximate_similarity_is_the_jaccard_index() {
+    // `functions/approximate_similarity`: "1.0 indicates that the sets are
+    // identical, and 0.0 indicates that the sets have no overlap"; the 0..7 data
+    // split into {0..4} and {4..7} shares one value out of eight.
+    let mut harness = sketch_harness().await;
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT APPROXIMATE_SIMILARITY(m) FROM (\
+               SELECT MINHASH(100, v) m FROM h WHERE v <= 4 \
+               UNION ALL SELECT MINHASH(100, v) FROM h WHERE v >= 4)",
+            "0.125",
+        ),
+        (
+            "SELECT APPROXIMATE_SIMILARITY(m) FROM (\
+               SELECT MINHASH(10, v) m FROM h WHERE v < 4 \
+               UNION ALL SELECT MINHASH(10, v) FROM h WHERE v < 4)",
+            "1.0",
+        ),
+        (
+            "SELECT APPROXIMATE_JACCARD_INDEX(m) FROM (\
+               SELECT MINHASH(10, v) m FROM h WHERE v < 4 \
+               UNION ALL SELECT MINHASH(10, v) m FROM h WHERE v >= 4)",
+            "0.0",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn approx_top_k_returns_value_count_pairs() {
+    // `functions/approx_top_k`: an ARRAY of `[value, count]` pairs, `k` defaulting
+    // to 1, and the estimate/combine pair operating on the kept state.
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE k (v INTEGER)").await;
+    harness
+        .exec("INSERT INTO k VALUES (1), (1), (1), (2), (2), (3), (NULL)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT APPROX_TOP_K(v)::VARCHAR FROM k", "[[1,3]]"),
+        ("SELECT APPROX_TOP_K(v, 2)::VARCHAR FROM k", "[[1,3],[2,2]]"),
+        ("SELECT APPROX_TOP_K(v, 3, 5)::VARCHAR FROM k", "[[1,3],[2,2],[3,1]]"),
+        (
+            "SELECT APPROX_TOP_K_ESTIMATE(APPROX_TOP_K_ACCUMULATE(v, 5), 2)::VARCHAR FROM k",
+            "[[1,3],[2,2]]",
+        ),
+        (
+            "SELECT APPROX_TOP_K_ESTIMATE(APPROX_TOP_K_COMBINE(s), 1)::VARCHAR FROM (\
+               SELECT APPROX_TOP_K_ACCUMULATE(v, 5) s FROM k WHERE v = 1 \
+               UNION ALL SELECT APPROX_TOP_K_ACCUMULATE(v, 5) FROM k WHERE v = 2)",
+            "[[1,3]]",
+        ),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn approx_percentile_returns_a_double() {
+    // `functions/approx_percentile`: "The output is returned as a DOUBLE value",
+    // with the percentile a constant in `[0.0, 1.0)`.
+    let mut harness = sketch_harness().await;
+    let result = harness.exec("SELECT APPROX_PERCENTILE(v, 0.5) FROM h").await;
+    assert_eq!(result.columns[0].wire_type, "real");
+    let cases: &[(&str, &str)] = &[
+        ("SELECT APPROX_PERCENTILE(v, 0.5) FROM h", "3.5"),
+        ("SELECT APPROX_PERCENTILE(v, 0) FROM h", "0.0"),
+        (
+            "SELECT APPROX_PERCENTILE_ESTIMATE(APPROX_PERCENTILE_ACCUMULATE(v), 0.5) FROM h",
+            "3.5",
+        ),
+        (
+            "SELECT APPROX_PERCENTILE_ESTIMATE(APPROX_PERCENTILE_COMBINE(s), 0.5) FROM (\
+               SELECT APPROX_PERCENTILE_ACCUMULATE(v) s FROM h WHERE v < 4 \
+               UNION ALL SELECT APPROX_PERCENTILE_ACCUMULATE(v) FROM h WHERE v >= 4)",
+            "3.5",
+        ),
+        ("SELECT APPROX_PERCENTILE(v, 0.5) FROM h WHERE 1 = 0", ""),
+    ];
+    check(&mut harness, cases).await;
+    check_errors(
+        &mut harness,
+        &[(
+            "SELECT APPROX_PERCENTILE(v, 1.5) FROM h",
+            "Invalid percentile value",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hash_agg_accepts_every_documented_type() {
+    // `functions/hash_agg`: "The expression can be a general expression of any
+    // Snowflake data type, except GEOGRAPHY and GEOMETRY"; "HASH_AGG never
+    // returns NULL, even if no input is provided. Empty input hashes to 0"; and
+    // "the order of rows in an input table or query result does not influence
+    // the result", while "changing the order of input columns does change it".
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE hg (i INTEGER, s VARCHAR, b BOOLEAN, dt DATE, d DECIMAL(10,2))")
+        .await;
+    harness
+        .exec("INSERT INTO hg VALUES (1, 'a', TRUE, '2024-01-01', 1.50), (2, 'b', FALSE, '2024-01-02', 2.50)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        ("SELECT HASH_AGG(i) FROM hg WHERE 1 = 0", "0"),
+        // Never NULL.
+        ("SELECT HASH_AGG(i) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(s) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(b) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(dt) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(d) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(*) IS NOT NULL FROM hg", "true"),
+        ("SELECT HASH_AGG(i, s) IS NOT NULL FROM hg", "true"),
+        // "changing the order of input columns does change the result".
+        ("SELECT HASH_AGG(i, s) = HASH_AGG(s, i) FROM hg", "false"),
+    ];
+    check(&mut harness, cases).await;
+}
+
+#[tokio::test]
+async fn hash_agg_is_order_insensitive() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE a (v INTEGER)").await;
+    harness.exec("CREATE OR REPLACE TABLE b (v INTEGER)").await;
+    harness.exec("INSERT INTO a VALUES (1), (2), (3)").await;
+    harness.exec("INSERT INTO b VALUES (3), (1), (2)").await;
+    let left = harness.exec("SELECT HASH_AGG(v) FROM a").await;
+    let right = harness.exec("SELECT HASH_AGG(v) FROM b").await;
+    assert_eq!(rows(&left), rows(&right));
+}

@@ -160,12 +160,12 @@ fn state_value(text: &str) -> ScalarValue {
     ScalarValue::Utf8(Some(text.to_string()))
 }
 
-fn json_text(value: &Value) -> String {
+pub(crate) fn json_text(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
 }
 
 /// Evaluate an argument expression that the docs require to be a constant.
-fn constant_scalar(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
+pub(crate) fn constant_scalar(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
     let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
     match expr.evaluate(&batch).ok()? {
         ColumnarValue::Scalar(value) => Some(value),
@@ -714,7 +714,7 @@ impl Accumulator for ExtremesByAccumulator {
 }
 
 /// A `ScalarValue` as the JSON value an ARRAY result carries.
-fn scalar_json(value: &ScalarValue) -> Value {
+pub(crate) fn scalar_json(value: &ScalarValue) -> Value {
     match value {
         ScalarValue::Boolean(Some(value)) => Value::Bool(*value),
         ScalarValue::Decimal128(Some(value), _, scale) => decimal_json(*value, *scale),
@@ -952,7 +952,7 @@ impl Accumulator for QuantileDiscAccumulator {
 
 /// The inverse of [`scalar_json`] for the state round trip. Values keep their
 /// JSON scalar shape; the aggregate's own output type fixes the final type.
-fn json_scalar(value: &Value) -> ScalarValue {
+pub(crate) fn json_scalar(value: &Value) -> ScalarValue {
     match value {
         Value::Null => ScalarValue::Null,
         Value::Bool(value) => ScalarValue::Boolean(Some(*value)),

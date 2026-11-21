@@ -1,5 +1,7 @@
 mod agg_rewrite;
+mod agg_sketch;
 mod agg_udf;
+mod agg_wildcard;
 mod array_udf;
 mod bitmap;
 pub mod bindings;
@@ -1546,6 +1548,9 @@ impl Engine {
                 ) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
+                if let Some(snowflake_type) = agg_sketch::aggregate_type(function.func.name()) {
+                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
+                }
                 // `OBJECT_AGG` is the semi-structured aggregate.
                 if let Some(snowflake_type) = json_udf::function_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
@@ -1628,6 +1633,10 @@ impl Engine {
                         &function.fun
                     && let Some(snowflake_type) = array_udf::aggregate_type(udaf.name())
                         .or_else(|| json_udf::function_type(udaf.name()))
+                        .or_else(|| {
+                            agg_udf::aggregate_type(udaf.name(), function.params.args.len())
+                        })
+                        .or_else(|| agg_sketch::aggregate_type(udaf.name()))
                 {
                     return Some(DeclaredColumn::new(udaf.name(), snowflake_type));
                 }
@@ -1695,7 +1704,8 @@ impl Engine {
                     }
                     return Some(inherited);
                 }
-                json_udf::function_type(name)
+                agg_sketch::aggregate_type(name)
+                    .or_else(|| json_udf::function_type(name))
                     .or_else(|| array_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| dt_udf::function_type(name))
@@ -1712,6 +1722,7 @@ impl Engine {
                     return None;
                 };
                 array_udf::aggregate_type(function.name())
+                    .or_else(|| agg_sketch::aggregate_type(function.name()))
                     .map(|snowflake_type| DeclaredColumn::new(function.name(), snowflake_type))
             }
             _ => None,

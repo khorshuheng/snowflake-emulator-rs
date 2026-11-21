@@ -900,12 +900,51 @@ fn hash_tag(value: Option<&str>) -> Vec<u8> {
     }
 }
 
+/// One cell of a `HASH_AGG` argument as type-tagged bytes.
+///
+/// `functions/hash_agg` allows "a general expression of any Snowflake data type,
+/// except GEOGRAPHY and GEOMETRY", and "any two rows that compare as equal and
+/// have compatible types are guaranteed to hash to the same value". The tag makes
+/// `HASH_AGG(1)` differ from `HASH_AGG('1')`; a NULL participates through the
+/// null tag rather than being skipped.
+fn hash_cell(array: &ArrayRef, row: usize) -> Vec<u8> {
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        return vec![b'n'];
+    }
+    let text = datafusion::arrow::util::display::array_value_to_string(array, row)
+        .unwrap_or_else(|_| String::new());
+    let mut bytes = Vec::with_capacity(text.len() + 24);
+    // The tag names the argument's type family, so the comparison rule above
+    // holds across the arrow types that a compatible Snowflake type maps to.
+    bytes.extend_from_slice(match array.data_type() {
+        DataType::Boolean => b"b".as_slice(),
+        DataType::Decimal128(..) | DataType::Decimal256(..) => b"d".as_slice(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => b"i".as_slice(),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => b"f".as_slice(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => b"s".as_slice(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => b"x".as_slice(),
+        _ => b"o".as_slice(),
+    });
+    bytes.push(b':');
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
 /// `HASH_AGG`: the group's hash, order-insensitive and never NULL.
 ///
 /// Implemented as a DataFusion aggregate UDF rather than a rewrite because the
 /// state has to accumulate across rows. An empty group yields `0`, which is what
-/// `functions/hash_agg` documents; NULL values participate through their type
-/// tag instead of being skipped.
+/// `functions/hash_agg` documents. Every argument column participates ("an
+/// aggregated hash value over all columns for all records"), and `DISTINCT`
+/// hashes the distinct rows, which the accumulator removes itself because
+/// DataFusion leaves `is_distinct` to the aggregate.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct HashAgg {
     signature: Arc<datafusion::logical_expr::Signature>,
@@ -942,11 +981,13 @@ impl datafusion::logical_expr::AggregateUDFImpl for HashAgg {
 
     fn accumulator(
         &self,
-        _args: datafusion::logical_expr::function::AccumulatorArgs,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
     ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
         Ok(Box::new(HashAccumulator {
             sum: 0,
             saw_row: false,
+            distinct: args.is_distinct,
+            seen: std::collections::HashSet::new(),
         }))
     }
 }
@@ -955,6 +996,9 @@ impl datafusion::logical_expr::AggregateUDFImpl for HashAgg {
 struct HashAccumulator {
     sum: u64,
     saw_row: bool,
+    distinct: bool,
+    /// `HASH_AGG(DISTINCT …)`: the row identities already hashed.
+    seen: std::collections::HashSet<Vec<u8>>,
 }
 
 impl datafusion::logical_expr::Accumulator for HashAccumulator {
@@ -963,11 +1007,15 @@ impl datafusion::logical_expr::Accumulator for HashAccumulator {
             return Ok(());
         }
         let rows = values[0].len();
-        let column = text_column(&values[0])?;
         for row in 0..rows {
-            self.sum = self
-                .sum
-                .wrapping_add(fnv1a(FNV_OFFSET, &hash_tag(column.value(row))));
+            let mut identity = Vec::new();
+            for column in values {
+                identity.extend_from_slice(&hash_cell(column, row));
+            }
+            if self.distinct && !self.seen.insert(identity.clone()) {
+                continue;
+            }
+            self.sum = self.sum.wrapping_add(fnv1a(FNV_OFFSET, &identity));
             self.saw_row = true;
         }
         Ok(())

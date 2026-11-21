@@ -105,6 +105,11 @@ const DISTINCT_FORBIDDEN: &[&str] = &[
 /// ORDER BY clause within the OVER clause." (one bullet on each of these pages)
 const OVER_ORDER_FORBIDDEN: &[&str] = &[
     "ANY_VALUE",
+    "APPROX_COUNT_DISTINCT",
+    "APPROX_PERCENTILE",
+    "APPROX_TOP_K",
+    "DATASKETCHES_HLL",
+    "HLL",
     "BITAND_AGG",
     "BITOR_AGG",
     "BITXOR_AGG",
@@ -162,8 +167,107 @@ fn internal_for(name: &str) -> Option<&'static str> {
         "BITAND_AGG" => "sf_agg_bit_and",
         "BITOR_AGG" => "sf_agg_bit_or",
         "BITXOR_AGG" => "sf_agg_bit_xor",
+        // Cardinality estimation.
+        "HLL" => "sf_agg_hll",
+        "APPROX_COUNT_DISTINCT" => "sf_agg_hll",
+        "HLL_ACCUMULATE" => "sf_agg_hll_accumulate",
+        "HLL_COMBINE" => "sf_agg_hll_combine",
+        "HLL_ESTIMATE" => "sf_agg_hll_estimate",
+        "HLL_EXPORT" => "sf_agg_hll_export",
+        "HLL_IMPORT" => "sf_agg_hll_import",
+        "DATASKETCHES_HLL" => "sf_agg_dsk_hll",
+        "DATASKETCHES_HLL_ACCUMULATE" => "sf_agg_dsk_hll_accumulate",
+        "DATASKETCHES_HLL_COMBINE" => "sf_agg_dsk_hll_combine",
+        "DATASKETCHES_HLL_ESTIMATE" => "sf_agg_dsk_hll_estimate",
+        // Similarity estimation.
+        "MINHASH" => "sf_agg_minhash",
+        "MINHASH_COMBINE" => "sf_agg_minhash_combine",
+        "APPROXIMATE_SIMILARITY" | "APPROXIMATE_JACCARD_INDEX" => {
+            "sf_agg_approximate_similarity"
+        }
+        // Frequency and percentile estimation.
+        "APPROX_TOP_K" => "sf_agg_approx_top_k",
+        "APPROX_TOP_K_ACCUMULATE" => "sf_agg_approx_top_k_accumulate",
+        "APPROX_TOP_K_COMBINE" => "sf_agg_approx_top_k_combine",
+        "APPROX_TOP_K_ESTIMATE" => "sf_agg_approx_top_k_estimate",
+        "APPROX_PERCENTILE" => "sf_agg_approx_percentile",
+        "APPROX_PERCENTILE_ACCUMULATE" => "sf_agg_approx_percentile_accumulate",
+        "APPROX_PERCENTILE_COMBINE" => "sf_agg_approx_percentile_combine",
+        "APPROX_PERCENTILE_ESTIMATE" => "sf_agg_approx_percentile_estimate",
         _ => return None,
     })
+}
+
+/// State readers whose argument may itself be an aggregate: the pages nest them
+/// (`HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(…))))` on
+/// `functions/hll_export`), which the planner rejects for an aggregate, so the
+/// nested form uses the scalar reader instead.
+fn scalar_reader_for(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "HLL_ESTIMATE" => "sf_hll_estimate",
+        "HLL_EXPORT" => "sf_hll_export",
+        "HLL_IMPORT" => "sf_hll_import",
+        "DATASKETCHES_HLL_ESTIMATE" => "sf_dsk_hll_estimate",
+        "APPROX_TOP_K_ESTIMATE" => "sf_approx_top_k_estimate",
+        "APPROX_PERCENTILE_ESTIMATE" => "sf_approx_percentile_estimate",
+        _ => return None,
+    })
+}
+
+/// Does this expression contain an aggregate call? The aggregate spellings are
+/// the internal `sf_agg_*` names (this pass rewrites children first) plus the
+/// built-ins the pages name.
+fn contains_aggregate(expr: &Expr) -> bool {
+    use datafusion::sql::sqlparser::ast::visit_expressions;
+    let mut found = false;
+    let _ = visit_expressions(expr, |expr| {
+        if let Expr::Function(function) = expr {
+            let name = object_name_last(function).to_ascii_lowercase();
+            if name.starts_with("sf_agg_")
+                || matches!(
+                    name.as_str(),
+                    "count"
+                        | "sum"
+                        | "avg"
+                        | "min"
+                        | "max"
+                        | "median"
+                        | "stddev"
+                        | "stddev_pop"
+                        | "stddev_samp"
+                        | "var_pop"
+                        | "var_samp"
+                        | "variance"
+                        | "corr"
+                        | "covar_pop"
+                        | "covar_samp"
+                        | "array_agg"
+                        | "object_agg"
+                        | "string_agg"
+                        | "hash_agg"
+                        | "bool_and"
+                        | "bool_or"
+                        | "bit_and"
+                        | "bit_or"
+                        | "bit_xor"
+                        | "grouping"
+                        | "approx_distinct"
+                        | "approx_median"
+                        | "approx_percentile_cont"
+                        | "first_value"
+                        | "last_value"
+                )
+            {
+                found = true;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    found
 }
 
 /// The arguments of the aggregates that "implicitly cast the input to floating
@@ -212,6 +316,12 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
         )));
     }
     let mut rewritten = function.clone();
+    if let Some(reader) = scalar_reader_for(&upper)
+        && first_argument_contains_aggregate(function)
+    {
+        rewritten.name = ObjectName::from(vec![Ident::new(reader)]);
+        return Ok(Some(Expr::Function(rewritten)));
+    }
     if let Some(internal) = internal_for(&upper) {
         rewritten.name = ObjectName::from(vec![Ident::new(internal)]);
         return Ok(Some(Expr::Function(rewritten)));
@@ -264,6 +374,16 @@ fn wrap_numeric_arguments(function: &mut Function, positions: &[usize]) -> bool 
         changed = true;
     }
     changed
+}
+
+fn first_argument_contains_aggregate(function: &Function) -> bool {
+    let FunctionArguments::List(list) = &function.args else {
+        return false;
+    };
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = list.args.first() else {
+        return false;
+    };
+    contains_aggregate(expr)
 }
 
 fn over_has_order_by(function: &Function) -> bool {

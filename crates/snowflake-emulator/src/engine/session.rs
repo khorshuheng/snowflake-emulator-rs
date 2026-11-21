@@ -371,6 +371,12 @@ fn build_context(
     register_constant(&context, "current_user", user);
     register_constant(&context, "current_role", role);
     register_constant(&context, "current_warehouse", warehouse);
+    for udf in crate::engine::agg_sketch::udfs() {
+        context.register_udf(udf);
+    }
+    for udaf in crate::engine::agg_sketch::udafs() {
+        context.register_udaf(udaf);
+    }
     for udf in crate::engine::bitmap::udfs() {
         context.register_udf(udf);
     }
