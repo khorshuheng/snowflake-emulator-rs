@@ -24,6 +24,7 @@ use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
+use crate::catalog::SnowflakeTable;
 use crate::error::EmulatorError;
 
 /// Which statement produced the rewritten list, so the caller knows how to fold
@@ -791,72 +792,108 @@ fn inline_relation_in_query(
     Ok(())
 }
 
-/// Reject a `DELETE` whose predicate would be turned into a join by DataFusion.
+/// `OR` of many predicates, built as a balanced tree.
 ///
-/// The table provider's `delete_from` only receives the filters DataFusion could
-/// push down; a subquery predicate becomes a join above the scan, so the
-/// provider is handed *no* filter and deletes every row. Folding an
-/// `IN (SELECT …)` into a literal list keeps that predicate pushable; anything
-/// else is refused rather than silently truncating the table.
-pub async fn guard_delete_predicate(
-    engine: &crate::engine::Engine,
-    session: &mut crate::engine::session::Session,
-    request: &crate::engine::ExecuteRequest<'_>,
-    delete: &mut Delete,
-) -> Result<(), EmulatorError> {
-    let Some(selection) = delete.selection.as_mut() else {
-        return Ok(());
-    };
-    fold_in_subqueries(engine, session, request, selection).await?;
-    if contains_subquery(selection) {
-        return Err(EmulatorError::Unsupported(
-            "DELETE with a subquery in WHERE is not supported yet; the filter cannot be \
-             pushed to the storage layer, so it would remove every row"
-                .to_string(),
-        ));
+/// A left-deep chain of a few hundred row predicates overflows the stack while
+/// the expression is cloned, planned and displayed, so the depth has to stay
+/// logarithmic.
+pub(crate) fn or_all(
+    mut exprs: Vec<datafusion::logical_expr::Expr>,
+) -> datafusion::logical_expr::Expr {
+    if exprs.is_empty() {
+        return datafusion::logical_expr::lit(false);
     }
-    Ok(())
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(left) = iter.next() {
+            match iter.next() {
+                Some(right) => next.push(datafusion::logical_expr::Expr::or(left, right)),
+                None => next.push(left),
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop().expect("at least one expression")
 }
 
 /// What a `DELETE` predicate amounts to.
 ///
 /// DataFusion calls the table provider's `delete_from` with the filters it could
-/// push into the scan. A predicate it can fold to a boolean constant leaves *no*
-/// filter, and the provider then deletes every row — `DELETE … WHERE 1 = 0`
-/// removed the whole table before this check existed. The match count is
-/// therefore evaluated here, and the statement is reduced to one of three cases
-/// the provider cannot get wrong.
-pub enum DeleteKind {
+/// push into the scan. A predicate it cannot push leaves the provider with *no*
+/// filter, and the provider then deletes every row: a subquery predicate is
+/// planned as a join, and a predicate the simplifier folds to a boolean becomes
+/// no filter at all (`DELETE … WHERE 1 = 0` removed the whole table). The
+/// predicate is therefore evaluated here first, and a subquery predicate is
+/// reduced to the rows it matched rather than handed to the planner.
+pub enum DeletePlan {
     /// The predicate matches no row.
     Nothing,
     /// The predicate matches every row.
     Everything,
-    /// A selective predicate that reaches the provider as a filter.
+    /// A selective predicate the planner keeps as a filter.
     Filtered,
+    /// A selective subquery predicate, reduced to an identity predicate over the
+    /// matched rows.
+    ByIdentity(datafusion::logical_expr::Expr),
 }
 
-/// Classify a `DELETE` by evaluating its predicate.
-pub async fn classify_delete(
+/// How many rows a `DELETE` may reduce to an identity predicate. The predicate
+/// is an expression, so it cannot grow with the table.
+const MAX_IDENTITY_ROWS: usize = 10_000;
+
+/// Decide how a `DELETE` reaches the storage layer.
+pub async fn plan_delete(
     engine: &crate::engine::Engine,
     session: &mut crate::engine::session::Session,
     request: &crate::engine::ExecuteRequest<'_>,
     delete: &Delete,
-) -> Result<DeleteKind, EmulatorError> {
+) -> Result<DeletePlan, EmulatorError> {
+    plan_delete_mode(engine, session, request, delete, false).await
+}
+
+/// Like [`plan_delete`], but pin the rows to delete *now*.
+///
+/// The conditional-overwrite rewrite inserts before it deletes, so that a
+/// rejected insertion changes nothing. The deletion then has to address the rows
+/// that existed before the insertion, which is only sound as a snapshot. `None`
+/// means the matched set is too large to pin, and the caller has to delete
+/// first.
+pub async fn plan_snapshot_delete(
+    engine: &crate::engine::Engine,
+    session: &mut crate::engine::session::Session,
+    request: &crate::engine::ExecuteRequest<'_>,
+    delete: &Delete,
+) -> Result<Option<DeletePlan>, EmulatorError> {
+    match plan_delete_mode(engine, session, request, delete, true).await? {
+        DeletePlan::Nothing => Ok(Some(DeletePlan::Nothing)),
+        DeletePlan::ByIdentity(filter) => Ok(Some(DeletePlan::ByIdentity(filter))),
+        // Reached only when the matched rows could not be pinned.
+        DeletePlan::Everything | DeletePlan::Filtered => Ok(None),
+    }
+}
+
+async fn plan_delete_mode(
+    engine: &crate::engine::Engine,
+    session: &mut crate::engine::session::Session,
+    request: &crate::engine::ExecuteRequest<'_>,
+    delete: &Delete,
+    snapshot: bool,
+) -> Result<DeletePlan, EmulatorError> {
     let tables = match &delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
     };
-    let Some(table) = tables.first() else {
-        return Ok(DeleteKind::Filtered);
-    };
-    let Some(selection) = &delete.selection else {
-        return Ok(DeleteKind::Everything);
-    };
-    // A joined target cannot be counted through its own `FROM` clause; leave it
-    // to the planner, which rejects the shape.
-    if !table.joins.is_empty() || tables.len() != 1 {
-        return Ok(DeleteKind::Filtered);
+    // A joined target or a `USING` relation is not a shape this rewrite covers;
+    // the planner does not support it either.
+    if tables.len() != 1 || !tables[0].joins.is_empty() {
+        return Err(EmulatorError::Unsupported(
+            "DELETE with more than one target table is not supported".to_string(),
+        ));
     }
-    let table = table.relation.to_string();
+    let table = tables[0].relation.to_string();
+    let Some(selection) = &delete.selection else {
+        return Ok(DeletePlan::Everything);
+    };
     let total = count_rows(
         engine,
         session,
@@ -865,7 +902,7 @@ pub async fn classify_delete(
     )
     .await?;
     if total == 0 {
-        return Ok(DeleteKind::Nothing);
+        return Ok(DeletePlan::Nothing);
     }
     let matched = count_rows(
         engine,
@@ -874,13 +911,155 @@ pub async fn classify_delete(
         &format!("SELECT COUNT(*) FROM {table} WHERE ({selection})"),
     )
     .await?;
-    Ok(if matched == 0 {
-        DeleteKind::Nothing
-    } else if matched >= total {
-        DeleteKind::Everything
+    if matched == 0 {
+        return Ok(DeletePlan::Nothing);
+    }
+    if matched >= total {
+        if !snapshot {
+            return Ok(DeletePlan::Everything);
+        }
+        // Every row goes, but the rows the caller is about to insert must
+        // survive, so they are pinned by value.
+        return Ok(
+            match identity_filter(engine, session, request, delete, &table, true).await? {
+                Some(filter) => DeletePlan::ByIdentity(filter),
+                None => DeletePlan::Everything,
+            },
+        );
+    }
+    if snapshot || contains_subquery(selection) {
+        return match identity_filter(engine, session, request, delete, &table, false).await? {
+            Some(filter) => Ok(DeletePlan::ByIdentity(filter)),
+            // A snapshot can fall back to the written order; the plain path may
+            // not, because the planner would drop the predicate.
+            None if snapshot => Ok(DeletePlan::Filtered),
+            None => Err(EmulatorError::Unsupported(format!(
+                "DELETE matched more than {MAX_IDENTITY_ROWS} rows through a subquery; it \
+                 cannot be reduced to a storage predicate"
+            ))),
+        };
+    }
+    Ok(DeletePlan::Filtered)
+}
+
+/// The `OR` of the matched rows, each `AND` of its identity columns.
+///
+/// Every visible column takes part, plus the hidden `TIMESTAMP_TZ` offsets, so a
+/// row is selected exactly rather than through a predicate the planner might
+/// rewrite.
+async fn identity_filter(
+    engine: &crate::engine::Engine,
+    session: &mut crate::engine::session::Session,
+    request: &crate::engine::ExecuteRequest<'_>,
+    delete: &Delete,
+    table: &str,
+    everything: bool,
+) -> Result<Option<datafusion::logical_expr::Expr>, EmulatorError> {
+    use datafusion::logical_expr::{Expr as Logical, col, lit};
+
+    let Some(selection) = &delete.selection else {
+        return Ok(Some(lit(true)));
+    };
+    let declared = declared_columns(engine, session, delete).await?;
+    let mut identity = declared
+        .iter()
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    identity.extend(
+        declared
+            .iter()
+            .filter(|column| {
+                matches!(
+                    column.snowflake_type,
+                    crate::model::types::SnowflakeType::TimestampTz { .. }
+                )
+            })
+            .map(|column| column.hidden_offset_name()),
+    );
+    let projection = identity
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let quoted = crate::model::ident::quote(column);
+            if crate::model::types::is_hidden_column(column) {
+                // The result layer strips a column whose name looks hidden.
+                format!(
+                    "{quoted} AS {}",
+                    crate::model::ident::quote(&format!("del_ident_{index}"))
+                )
+            } else {
+                quoted.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let predicate = if everything {
+        "TRUE".to_string()
     } else {
-        DeleteKind::Filtered
-    })
+        format!("({selection})")
+    };
+    let sql = format!("SELECT {projection} FROM {table} WHERE {predicate}");
+    let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+    let mut rows = 0usize;
+    let mut predicates = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            rows += 1;
+            if rows > MAX_IDENTITY_ROWS {
+                return Ok(None);
+            }
+            let mut matches = vec![lit(true)];
+            for (index, column) in identity.iter().enumerate() {
+                let value =
+                    datafusion::common::ScalarValue::try_from_array(batch.column(index), row)
+                        .unwrap_or(datafusion::common::ScalarValue::Null);
+                matches.push(if value.is_null() {
+                    col(column.as_str()).is_null()
+                } else {
+                    col(column.as_str()).eq(Logical::Literal(value, None))
+                });
+            }
+            predicates.push(
+                matches
+                    .into_iter()
+                    .reduce(Logical::and)
+                    .expect("a base term"),
+            );
+        }
+    }
+    Ok(Some(or_all(predicates)))
+}
+
+/// The declared columns of the `DELETE` target.
+async fn declared_columns(
+    engine: &crate::engine::Engine,
+    session: &crate::engine::session::Session,
+    delete: &Delete,
+) -> Result<Vec<crate::model::types::DeclaredColumn>, EmulatorError> {
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    let Some(table) = tables.first() else {
+        return Ok(Vec::new());
+    };
+    let TableFactor::Table { name, .. } = &table.relation else {
+        return Ok(Vec::new());
+    };
+    let (database, schema, name) = crate::engine::resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &name)
+        .await
+    else {
+        return Err(EmulatorError::ObjectNotFound(format!(
+            "{database}.{schema}.{name}"
+        )));
+    };
+    Ok(
+        match (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>() {
+            Some(table) => table.columns().to_vec(),
+            None => Vec::new(),
+        },
+    )
 }
 
 async fn count_rows(
@@ -901,138 +1080,6 @@ async fn count_rows(
                 .map(|values| values.value(0))
         })
         .unwrap_or(0))
-}
-
-/// Evaluate every `x IN (SELECT …)` and inline the values, so the predicate can
-/// be pushed into the table provider.
-async fn fold_in_subqueries(
-    engine: &crate::engine::Engine,
-    session: &mut crate::engine::session::Session,
-    request: &crate::engine::ExecuteRequest<'_>,
-    expr: &mut Expr,
-) -> Result<(), EmulatorError> {
-    use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut};
-    /// Whole-condition placeholder, so an empty subquery can become `FALSE`
-    /// rather than a comparison inside an empty list (which does not parse).
-    struct Placeholder {
-        marker: String,
-        left: String,
-        subquery: Query,
-        negated: bool,
-    }
-    struct Collector {
-        found: bool,
-        placeholders: Vec<Placeholder>,
-    }
-    impl VisitorMut for Collector {
-        type Break = ();
-        fn pre_visit_expr(&mut self, expr: &mut Expr) -> std::ops::ControlFlow<()> {
-            if let Expr::InSubquery {
-                expr: left,
-                subquery,
-                negated,
-            } = expr
-            {
-                self.found = true;
-                let marker = format!("__sf_inline_{}", self.placeholders.len());
-                self.placeholders.push(Placeholder {
-                    marker: marker.clone(),
-                    left: left.to_string(),
-                    subquery: (**subquery).clone(),
-                    negated: *negated,
-                });
-                *expr = Expr::Value(Value::Placeholder(marker).into());
-            }
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    let mut collector = Collector {
-        found: false,
-        placeholders: Vec::new(),
-    };
-    let _ = expr.visit(&mut collector);
-    if !collector.found {
-        return Ok(());
-    }
-    let mut text = expr.to_string();
-    for placeholder in collector.placeholders {
-        let sql = format!("SELECT * FROM ({}) AS __sf_inline", placeholder.subquery);
-        let (columns, batches, _) = engine.execute_query_data(session, &sql, request).await?;
-        if columns.len() != 1 {
-            return Err(EmulatorError::Unsupported(
-                "IN (SELECT …) with more than one column cannot be evaluated".to_string(),
-            ));
-        }
-        let mut values = Vec::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                values.push(literal_of(batch.column(0), row));
-            }
-            if values.len() > MAX_FOLDED_VALUES {
-                return Err(EmulatorError::Unsupported(format!(
-                    "IN (SELECT …) returned more than {MAX_FOLDED_VALUES} rows, which cannot be                      folded into a pushable predicate"
-                )));
-            }
-        }
-        // `x IN (<empty>)` is false and `x NOT IN (<empty>)` is true; neither can
-        // be spelled as an empty list, so the whole condition becomes a literal.
-        let replacement = if values.is_empty() {
-            if placeholder.negated {
-                "(TRUE)".to_string()
-            } else {
-                "(FALSE)".to_string()
-            }
-        } else {
-            format!(
-                "({} {}IN ({}))",
-                placeholder.left,
-                if placeholder.negated { "NOT " } else { "" },
-                values.join(", ")
-            )
-        };
-        text = text.replace(&placeholder.marker, &replacement);
-    }
-    *expr = Parser::new(&SnowflakeDialect {})
-        .try_with_sql(&text)
-        .map_err(EmulatorError::Parser)?
-        .parse_expr()
-        .map_err(EmulatorError::Parser)?;
-    Ok(())
-}
-
-/// How many values an `IN (SELECT …)` fold may produce. The folded list is a
-/// SQL text that is re-parsed, so it cannot grow with the table.
-const MAX_FOLDED_VALUES: usize = 10_000;
-
-/// A SQL literal for one cell of a result set.
-fn literal_of(array: &datafusion::arrow::array::ArrayRef, row: usize) -> String {
-    use datafusion::arrow::array::Array;
-    use datafusion::arrow::datatypes::DataType;
-    if array.is_null(row) {
-        return "NULL".to_string();
-    }
-    let text =
-        datafusion::arrow::util::display::array_value_to_string(array, row).unwrap_or_default();
-    match array.data_type() {
-        DataType::Boolean => text,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float16
-        | DataType::Float32
-        | DataType::Float64
-        | DataType::Decimal128(_, _)
-        | DataType::Decimal256(_, _) => text,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            format!("TO_BINARY('{text}')")
-        }
-        _ => format!("'{}'", text.replace('\'', "''")),
-    }
 }
 
 fn contains_subquery(expr: &Expr) -> bool {

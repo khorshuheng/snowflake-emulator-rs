@@ -230,14 +230,14 @@ impl Engine {
         let mut or_alter_flags: Vec<bool> = Vec::new();
         // One entry per request statement: the range of generated statements and
         // whether they came from a multi-table insert.
-        let mut piece_ranges: Vec<(usize, usize, bool)> = Vec::new();
+        let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
         for piece in &pieces {
             let start = statements.len();
             if let Some(split) = dml_rewrite::split(piece)? {
-                let multi = split.kind == dml_rewrite::SplitKind::MultiTableInsert;
+                let kind = Some(split.kind);
                 statements.extend(split.statements);
                 or_alter_flags.resize(statements.len(), false);
-                piece_ranges.push((start, statements.len(), multi));
+                piece_ranges.push((start, statements.len(), kind));
                 continue;
             }
             let parsed = match Parser::parse_sql(&dialect, piece) {
@@ -256,7 +256,7 @@ impl Engine {
                 or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
                 statements.push(statement);
             }
-            piece_ranges.push((start, statements.len(), false));
+            piece_ranges.push((start, statements.len(), None));
         }
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
         // cast targets, exponent literals, temporal cast targets, the numeric
@@ -285,28 +285,34 @@ impl Engine {
         }
 
         let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
-        for (index, statement) in statements.iter_mut().enumerate() {
-            let or_alter = or_alter_flags.get(index).copied().unwrap_or(false);
-            if or_alter
+        for (start, end, kind) in piece_ranges.iter().copied() {
+            if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
                 && !request.describe_only
-                && let Statement::CreateTable(create) = statement
+                && let Some((delete, insert)) = self
+                    .run_conditional_overwrite(
+                        session,
+                        &mut statements[start..end],
+                        &request,
+                        &transient_schemas,
+                    )
+                    .await?
             {
-                results.push(
-                    self.create_or_alter_table(session, create, &request)
-                        .await?,
-                );
+                results.push(delete);
+                results.push(insert);
                 continue;
             }
-            // `@stage` references become temporary tables that must disappear
-            // again once the statement is done.
-            let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
-            // Boxed: the statement planner's future is large in debug builds and
-            // the chain already holds the parsed statement set.
-            let outcome =
-                Box::pin(self.execute_statement(session, statement, &request, &transient_schemas))
-                    .await;
-            stage_tables.cleanup(session);
-            results.push(outcome?);
+            for (offset, statement) in statements[start..end].iter_mut().enumerate() {
+                let or_alter = or_alter_flags.get(start + offset).copied().unwrap_or(false);
+                let result = Box::pin(self.run_statement(
+                    session,
+                    statement,
+                    &request,
+                    &transient_schemas,
+                    or_alter,
+                ))
+                .await?;
+                results.push(result);
+            }
         }
         if request.timezone.is_some() {
             let escaped = session.timezone.replace('\'', "''");
@@ -322,7 +328,7 @@ impl Engine {
         let multi_total = piece_ranges
             .last()
             .copied()
-            .filter(|(_, _, multi)| *multi)
+            .filter(|(_, _, kind)| *kind == Some(dml_rewrite::SplitKind::MultiTableInsert))
             .map(|(start, end, _)| {
                 statements[start..end]
                     .iter()
@@ -409,6 +415,154 @@ impl Engine {
                 tracing::debug!("statistics refresh of {table} skipped: {error}");
             }
         }
+    }
+
+    /// Execute one statement of a request: the `OR ALTER` recovery, `@stage`
+    /// tables, and the statement itself.
+    async fn run_statement(
+        &self,
+        session: &mut Session,
+        statement: &mut Statement,
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+        or_alter: bool,
+    ) -> Result<QueryResult, EmulatorError> {
+        if or_alter
+            && !request.describe_only
+            && let Statement::CreateTable(create) = statement
+        {
+            return self.create_or_alter_table(session, create, request).await;
+        }
+        // `@stage` references become temporary tables that must disappear again
+        // once the statement is done.
+        let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
+        // Boxed: the statement planner's future is large in debug builds and the
+        // chain already holds the parsed statement set.
+        let outcome =
+            Box::pin(self.execute_statement(session, statement, request, transient_schemas)).await;
+        stage_tables.cleanup(session);
+        outcome
+    }
+
+    /// Run the `DELETE`/`INSERT` pair of a conditional overwrite.
+    ///
+    /// The insertion goes first when the rows to delete can be pinned by value:
+    /// a rejected insertion (the common failure — a value rule, a cast, an
+    /// unknown column) then changes nothing, instead of leaving the deletion
+    /// committed. When the matched set is too large to pin, the pair runs in
+    /// Snowflake's written order and the deletion cannot be taken back.
+    ///
+    /// Returns `None` when the statements are not the pair this handles.
+    async fn run_conditional_overwrite(
+        &self,
+        session: &mut Session,
+        statements: &mut [Statement],
+        request: &ExecuteRequest<'_>,
+        transient_schemas: &std::collections::HashSet<String>,
+    ) -> Result<Option<(QueryResult, QueryResult)>, EmulatorError> {
+        let [delete_statement, insert_statement] = statements else {
+            return Ok(None);
+        };
+        let Statement::Delete(delete) = &*delete_statement else {
+            return Ok(None);
+        };
+        let snapshot = dml_rewrite::plan_snapshot_delete(self, session, request, delete).await?;
+        // The insert runs before the delete for the pinned case, and the delete
+        // first otherwise; only one of them borrows the session at a time.
+        match snapshot {
+            Some(dml_rewrite::DeletePlan::Nothing) => {
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                ))
+                .await?;
+                let deleted =
+                    QueryResult::dml(Uuid::new_v4().to_string(), StatementKind::Delete, vec![0]);
+                Ok(Some((deleted, inserted)))
+            }
+            Some(dml_rewrite::DeletePlan::ByIdentity(filter)) => {
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                ))
+                .await?;
+                let deleted = self.delete_by_identity(session, delete, filter).await?;
+                let deleted = QueryResult::dml(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Delete,
+                    vec![deleted],
+                );
+                Ok(Some((deleted, inserted)))
+            }
+            _ => {
+                let deleted = Box::pin(self.run_statement(
+                    session,
+                    delete_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                ))
+                .await?;
+                let inserted = Box::pin(self.run_statement(
+                    session,
+                    insert_statement,
+                    request,
+                    transient_schemas,
+                    false,
+                ))
+                .await?;
+                Ok(Some((deleted, inserted)))
+            }
+        }
+    }
+
+    /// Delete the rows selected by an identity predicate, returning how many.
+    async fn delete_by_identity(
+        &self,
+        session: &mut Session,
+        delete: &datafusion::sql::sqlparser::ast::Delete,
+        filter: datafusion::logical_expr::Expr,
+    ) -> Result<u64, EmulatorError> {
+        // `plan_delete` only takes this path for a single plain-table target.
+        let tables = match &delete.from {
+            datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(tables)
+            | datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+        };
+        let Some(datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. }) =
+            tables.first().map(|table| &table.relation)
+        else {
+            return Err(EmulatorError::Unsupported(
+                "DELETE requires a plain target table".to_string(),
+            ));
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Some(provider) = self
+            .lookup_table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}.{table}"
+            )));
+        };
+        let state = session.context.state();
+        let plan = provider.delete_from(&state, vec![filter]).await?;
+        let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+        Ok(batches
+            .first()
+            .and_then(|batch| batch.column_by_name("count"))
+            .and_then(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            })
+            .and_then(|values| values.iter().flatten().next())
+            .unwrap_or(0))
     }
 
     async fn execute_statement(
@@ -536,24 +690,21 @@ impl Engine {
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(delete) => {
-                // DataFusion plans a subquery predicate as a join and drops a
-                // predicate it can fold to a constant; both hand the provider no
-                // filter at all, which deletes every row. The guard folds the
-                // subqueries it can, refuses the rest, and decides what the
-                // predicate means before anything is written.
+                // DataFusion hands the table provider only the filters it could
+                // push into the scan; a subquery predicate or a predicate it
+                // folds to a constant leaves *no* filter, which deletes every
+                // row. The statement is therefore reduced to a shape that cannot
+                // be misread before anything is written.
                 let mut delete = delete.clone();
-                dml_rewrite::guard_delete_predicate(self, session, request, &mut delete).await?;
-                match dml_rewrite::classify_delete(self, session, request, &delete).await? {
-                    dml_rewrite::DeleteKind::Nothing => Ok(QueryResult::dml(
+                match dml_rewrite::plan_delete(self, session, request, &delete).await? {
+                    dml_rewrite::DeletePlan::Nothing => Ok(QueryResult::dml(
                         Uuid::new_v4().to_string(),
                         StatementKind::Delete,
                         vec![0],
                     )),
-                    dml_rewrite::DeleteKind::Everything => {
+                    dml_rewrite::DeletePlan::Everything => {
                         // The predicate is true for every row, so the delete does
-                        // not need one; a constant predicate would be folded away
-                        // and the provider would receive no filter at all.
-                        let mut delete = delete.clone();
+                        // not need one.
                         delete.selection = None;
                         Box::pin(self.execute_query(
                             session,
@@ -563,7 +714,7 @@ impl Engine {
                         ))
                         .await
                     }
-                    dml_rewrite::DeleteKind::Filtered => {
+                    dml_rewrite::DeletePlan::Filtered => {
                         Box::pin(self.execute_query(
                             session,
                             &Statement::Delete(delete),
@@ -571,6 +722,52 @@ impl Engine {
                             request,
                         ))
                         .await
+                    }
+                    dml_rewrite::DeletePlan::ByIdentity(filter) => {
+                        // `plan_delete` only takes this branch for a single
+                        // plain-table target.
+                        let tables = match &delete.from {
+                            datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(tables)
+                            | datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(tables) => {
+                                tables
+                            }
+                        };
+                        let Some(datafusion::sql::sqlparser::ast::TableFactor::Table {
+                            name, ..
+                        }) = tables.first().map(|table| &table.relation)
+                        else {
+                            return Err(EmulatorError::Unsupported(
+                                "DELETE requires a plain target table".to_string(),
+                            ));
+                        };
+                        let (database, schema, table) = resolve_table_name(name, session)?;
+                        let Some(provider) = self
+                            .lookup_table_provider(session, &database, &schema, &table)
+                            .await
+                        else {
+                            return Err(EmulatorError::ObjectNotFound(format!(
+                                "{database}.{schema}.{table}"
+                            )));
+                        };
+                        let state = session.context.state();
+                        let plan = provider.delete_from(&state, vec![filter]).await?;
+                        let batches =
+                            datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+                        let deleted = batches
+                            .first()
+                            .and_then(|batch| batch.column_by_name("count"))
+                            .and_then(|column| {
+                                column
+                                    .as_any()
+                                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+                            })
+                            .and_then(|values| values.iter().flatten().next())
+                            .unwrap_or(0);
+                        Ok(QueryResult::dml(
+                            Uuid::new_v4().to_string(),
+                            StatementKind::Delete,
+                            vec![deleted],
+                        ))
                     }
                 }
             }
@@ -2684,13 +2881,13 @@ impl Engine {
         update: &datafusion::sql::sqlparser::ast::Update,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        let (updates, multi_joined) =
+        let (targets, rows, multi_joined) =
             update_from::rows_to_update(self, session, request, update).await?;
         if session.error_on_nondeterministic_update && multi_joined > 0 {
-            let offending = updates
+            let offending = rows
                 .iter()
                 .find(|row| row.matches > 1)
-                .map(|row| row.values.as_slice())
+                .map(|row| row.values_text.as_slice())
                 .unwrap_or_default();
             return Err(update_from::duplicate_row_error(offending));
         }
@@ -2710,26 +2907,59 @@ impl Engine {
                 "{database}.{schema}.{table}"
             )));
         };
-        // The session state does not change between the row updates, so it is
-        // built once instead of once per row.
-        let state = session.context.state();
-        let mut updated = 0u64;
-        for row in updates {
-            let plan = provider
-                .update(&state, row.assignments, vec![row.filter])
-                .await?;
-            let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
-            updated += batches
-                .first()
-                .and_then(|batch| batch.column_by_name("count"))
-                .and_then(|column| {
-                    column
-                        .as_any()
-                        .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-                })
-                .and_then(|values| values.iter().flatten().next())
-                .unwrap_or(0);
+        if rows.is_empty() {
+            return Ok(QueryResult::dml(
+                Uuid::new_v4().to_string(),
+                StatementKind::Update,
+                vec![0, multi_joined],
+            ));
         }
+        // One update for the whole statement: the filter selects every matched
+        // row and each assignment is a `CASE` that picks that row's value. A
+        // single Delta commit keeps the statement atomic, and the row-by-row
+        // alternative would commit once per row.
+        let filter = dml_rewrite::or_all(rows.iter().map(|row| row.filter.clone()).collect());
+        let assignments = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let branches = rows
+                    .iter()
+                    .filter_map(|row| {
+                        row.values.get(index).cloned().map(|value| {
+                            (
+                                Box::new(row.filter.clone()),
+                                Box::new(datafusion::logical_expr::Expr::Literal(value, None)),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let expression =
+                    datafusion::logical_expr::Expr::Case(datafusion::logical_expr::expr::Case {
+                        expr: None,
+                        when_then_expr: branches,
+                        // The filter already restricts the update to the matched
+                        // rows, so the fallback is never used.
+                        else_expr: Some(Box::new(datafusion::logical_expr::col(
+                            target.name.as_str(),
+                        ))),
+                    });
+                (target.name.clone(), expression)
+            })
+            .collect::<Vec<_>>();
+        let state = session.context.state();
+        let plan = provider.update(&state, assignments, vec![filter]).await?;
+        let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+        let updated = batches
+            .first()
+            .and_then(|batch| batch.column_by_name("count"))
+            .and_then(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            })
+            .and_then(|values| values.iter().flatten().next())
+            .unwrap_or(0);
         Ok(QueryResult::dml(
             Uuid::new_v4().to_string(),
             StatementKind::Update,

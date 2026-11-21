@@ -42,22 +42,23 @@ use crate::engine::{Engine, ExecuteRequest, resolve_table_name};
 use crate::error::EmulatorError;
 use crate::model::types::{HIDDEN_OFFSET_PREFIX, is_hidden_column};
 
-/// The update to apply to one target row.
-pub struct RowUpdate {
-    /// Equality on every visible column of the current row.
+/// One matched target row: how to find it, and the value each assigned column
+/// takes for it.
+pub struct RowMatch {
+    /// Equality on every identity column of the current row.
     pub filter: LogicalExpr,
-    /// One literal per column the statement assigns.
-    pub assignments: Vec<(String, LogicalExpr)>,
+    /// One value per entry of the target list `rows_to_update` returned.
+    pub values: Vec<ScalarValue>,
     /// How many joined rows matched this target row.
     pub matches: u64,
     /// The current row, for the duplicate-DML error.
-    pub values: Vec<String>,
+    pub values_text: Vec<String>,
 }
 
 /// One `SET` target, with everything needed to cast and validate its value.
-struct Target {
+pub struct Target {
     /// Column name the write addresses (a visible column or a hidden one).
-    name: String,
+    pub name: String,
     /// Arrow type the storage expects.
     storage_type: DataType,
     /// Declared `NOT NULL`.
@@ -79,7 +80,7 @@ pub async fn rows_to_update(
     session: &mut Session,
     request: &ExecuteRequest<'_>,
     update: &Update,
-) -> Result<(Vec<RowUpdate>, u64), EmulatorError> {
+) -> Result<(Vec<Target>, Vec<RowMatch>, u64), EmulatorError> {
     let TableFactor::Table { name, alias, .. } = &update.table.relation else {
         return Err(EmulatorError::Unsupported(
             "UPDATE … FROM requires a plain target table".to_string(),
@@ -278,12 +279,25 @@ pub async fn rows_to_update(
     // Arrow row encoding, which is typed: a display string would merge distinct
     // values that print the same (`NULL` and the text `<null>`, for example).
     let groups = group_rows(&batches, identity_columns.len(), columns.len())?;
+    // How many physical target rows share each identity. Identical rows cannot
+    // be told apart by their values, so a joined group of `matches` pairs covers
+    // `matches / copies` source rows per target row.
+    let multiplicity = identity_multiplicity(
+        engine,
+        session,
+        request,
+        &target_from,
+        &identity_columns,
+        &target_reference,
+    )
+    .await?;
 
     let mut updates = Vec::with_capacity(groups.len());
     let mut multi_joined = 0u64;
-    for (group, key) in groups {
-        if group.matches > 1 {
-            multi_joined += 1;
+    for (group, key, key_bytes) in groups {
+        let copies = multiplicity.get(&key_bytes).copied().unwrap_or(1).max(1) as u64;
+        if group.matches / copies > 1 {
+            multi_joined += copies;
         }
         let mut filter = lit(true);
         // A `NULL` current value needs `IS NULL`; equality covers the rest.
@@ -295,7 +309,7 @@ pub async fn rows_to_update(
             };
             filter = filter.and(matches);
         }
-        let mut assignments = Vec::with_capacity(targets.len());
+        let mut values = Vec::with_capacity(targets.len());
         for (index, target) in targets.iter().enumerate() {
             let value = group
                 .assigned
@@ -308,33 +322,81 @@ pub async fn rows_to_update(
                     target.name
                 )));
             }
-            // Casting here reports a bad value before the first write instead of
-            // halfway through the row-by-row commits.
+            // Casting here reports a bad value before the write instead of
+            // failing the CASE expression half-way through the statement.
             let value = value.cast_to(&target.storage_type).map_err(|error| {
                 EmulatorError::Sql(format!(
                     "cannot assign the computed value to column '{}': {error}",
                     target.name
                 ))
             })?;
-            assignments.push((target.name.clone(), LogicalExpr::Literal(value, None)));
+            values.push(value);
         }
-        updates.push(RowUpdate {
+        updates.push(RowMatch {
             filter,
-            assignments,
+            values,
             matches: group.matches,
-            values: key,
+            values_text: key,
         });
     }
-    Ok((updates, multi_joined))
+    Ok((targets, updates, multi_joined))
+}
+
+/// How many physical target rows there are for each identity value.
+///
+/// Two target rows whose stored values are all equal cannot be told apart in the
+/// join, so the number of source rows per *target* row is the joined matches
+/// divided by this multiplicity.
+async fn identity_multiplicity(
+    engine: &Engine,
+    session: &mut Session,
+    request: &ExecuteRequest<'_>,
+    target_from: &str,
+    identity_columns: &[String],
+    target_reference: &str,
+) -> Result<HashMap<Vec<u8>, i64>, EmulatorError> {
+    let key = identity_columns
+        .iter()
+        .map(|column| {
+            format!(
+                "{}.{}",
+                crate::model::ident::quote(target_reference),
+                crate::model::ident::quote(column)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {key}, COUNT(*) AS sf_copies FROM {target_from} GROUP BY {key}");
+    let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+    // `group_rows` needs a key plus one extra column; the extra column is the
+    // count, which lands in `Group::assigned`.
+    let groups = group_rows(&batches, identity_columns.len(), 0)?;
+    let mut counts = HashMap::with_capacity(groups.len());
+    for (group, _, key) in groups {
+        let copies = group
+            .assigned
+            .first()
+            .and_then(|value| match value {
+                ScalarValue::Int64(Some(copies)) => Some(*copies),
+                _ => None,
+            })
+            .unwrap_or(1);
+        counts.insert(key, copies);
+    }
+    Ok(counts)
 }
 
 /// Group the joined rows by the target row they matched, returning the first
 /// joined row of every group plus the row's display values for error messages.
+/// One grouped target row: its values, the display values for messages, and the
+/// encoded identity it was grouped by.
+type GroupedRow = (Group, Vec<String>, Vec<u8>);
+
 fn group_rows(
     batches: &[datafusion::arrow::array::RecordBatch],
     key_count: usize,
     visible_count: usize,
-) -> Result<Vec<(Group, Vec<String>)>, EmulatorError> {
+) -> Result<Vec<GroupedRow>, EmulatorError> {
     let Some(schema) = batches.first().map(|batch| batch.schema()) else {
         return Ok(Vec::new());
     };
@@ -382,7 +444,7 @@ fn group_rows(
             let values = (0..visible_count)
                 .map(|index| display(merged.column(index), group.first))
                 .collect();
-            (group, values)
+            (group, values, key.as_ref().to_vec())
         })
         .collect())
 }

@@ -463,23 +463,48 @@ async fn delete_in_subquery_removes_only_matching_rows() {
         vec![vec!["3".to_string(), "c".to_string()]]
     );
 }
-
-/// A predicate whose subquery cannot be folded is refused instead of applied as
-/// "delete everything".
+/// A correlated `EXISTS` is planned as a join and used to leave the provider
+/// with no filter at all; the matched rows are now selected by their values.
 #[tokio::test]
-async fn delete_with_unfoldable_subquery_is_refused() {
+async fn delete_with_an_exists_subquery_removes_matching_rows() {
     let mut h = Harness::new().await;
-    exec(&mut h, "CREATE TABLE delr (id INTEGER)").await;
-    exec(&mut h, "INSERT INTO delr VALUES (1), (2)").await;
-    let error = failure(
+    exec(&mut h, "CREATE TABLE delr (id INTEGER, v VARCHAR)").await;
+    exec(
         &mut h,
-        "DELETE FROM delr WHERE EXISTS (SELECT 1 FROM delr d WHERE d.id = delr.id)",
+        "INSERT INTO delr VALUES (1, 'a'), (2, 'b'), (3, 'c')",
     )
     .await;
-    assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
+    let result = h
+        .try_exec(
+            "DELETE FROM delr WHERE EXISTS \
+             (SELECT 1 FROM (SELECT 2 AS id) AS keep WHERE keep.id = delr.id)",
+        )
+        .await
+        .expect("delete with EXISTS");
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
     assert_eq!(
         select_all(&mut h, "delr").await,
-        vec![vec!["1".to_string()], vec!["2".to_string()]]
+        vec![
+            vec!["1".to_string(), "a".to_string()],
+            vec!["3".to_string(), "c".to_string()],
+        ]
+    );
+}
+
+/// A scalar-subquery comparison is the other shape the planner cannot push.
+#[tokio::test]
+async fn delete_with_a_scalar_subquery_removes_matching_rows() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dels (id INTEGER)").await;
+    exec(&mut h, "INSERT INTO dels VALUES (1), (5), (9)").await;
+    let result = h
+        .try_exec("DELETE FROM dels WHERE id < (SELECT MAX(v) FROM (SELECT 5 AS v) AS s)")
+        .await
+        .expect("delete with a scalar subquery");
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+    assert_eq!(
+        exec(&mut h, "SELECT id FROM dels ORDER BY id").await,
+        vec![vec!["5".to_string()], vec!["9".to_string()]]
     );
 }
 
@@ -951,25 +976,177 @@ async fn update_from_tells_same_instant_offsets_apart() {
         .expect("joined tz update");
     assert_eq!(rows(&result), vec![vec!["2".to_string(), "0".to_string()]]);
 }
-
-/// The folded `IN` list is SQL text that is re-parsed, so it is bounded.
+/// The matched rows become an identity predicate, an expression, so the number
+/// of rows a subquery delete resolves through is bounded.
 #[tokio::test]
-async fn delete_with_too_many_in_values_is_refused() {
+async fn delete_with_too_many_matched_rows_is_refused() {
     let mut h = Harness::new().await;
     exec(&mut h, "CREATE TABLE dfold (id INTEGER)").await;
     exec(
         &mut h,
-        "INSERT INTO dfold SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 10001))",
+        "INSERT INTO dfold SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 20000))",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE dfolds (id INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO dfolds SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 15000))",
     )
     .await;
     let error = failure(
         &mut h,
-        "DELETE FROM dfold WHERE id IN (SELECT id FROM dfold)",
+        "DELETE FROM dfold WHERE id IN (SELECT id FROM dfolds)",
     )
     .await;
     assert!(matches!(error, EmulatorError::Unsupported(_)), "{error}");
     assert_eq!(
         exec(&mut h, "SELECT COUNT(*) FROM dfold").await[0][0],
-        "10001"
+        "20000"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Remaining review items
+// ---------------------------------------------------------------------------
+
+/// Writing a text *column* to a `BINARY` column decodes it as hex, exactly as a
+/// literal is decoded, and a value that is already binary is passed through.
+#[tokio::test]
+async fn text_columns_are_decoded_when_written_to_binary() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE bcast (id INTEGER, src VARCHAR(8))").await;
+    exec(&mut h, "INSERT INTO bcast VALUES (1, '4142')").await;
+    exec(&mut h, "CREATE TABLE bdst (id INTEGER, b BINARY)").await;
+    exec(&mut h, "INSERT INTO bdst SELECT id, src FROM bcast").await;
+    assert_eq!(exec(&mut h, "SELECT LENGTH(b) FROM bdst").await[0][0], "2");
+    // A binary column copied into a binary column is not decoded twice.
+    exec(&mut h, "INSERT INTO bdst SELECT id + 10, b FROM bdst").await;
+    assert_eq!(
+        exec(&mut h, "SELECT LENGTH(b) FROM bdst ORDER BY id").await,
+        vec![vec!["2".to_string()], vec!["2".to_string()]]
+    );
+    // The UPDATE path decodes the same way.
+    exec(
+        &mut h,
+        "UPDATE bdst SET b = bcast.src FROM bcast WHERE bdst.id = bcast.id",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT LENGTH(b) FROM bdst ORDER BY id").await,
+        vec![vec!["2".to_string()], vec!["2".to_string()]]
+    );
+}
+
+/// Identical target rows cannot be told apart by their values, so the row count
+/// of a repeated value decides how many source rows each physical row matched.
+#[tokio::test]
+async fn update_from_counts_identical_rows_separately() {
+    let mut h = Harness::new().await;
+    // Two identical rows, one joined row each: neither is multi-joined.
+    exec(&mut h, "CREATE TABLE dup1 (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO dup1 VALUES (1, 10), (1, 10)").await;
+    exec(&mut h, "CREATE TABLE dup1s (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO dup1s VALUES (1, 11)").await;
+    let result = h
+        .try_exec("UPDATE dup1 SET v = dup1s.v FROM dup1s WHERE dup1.k = dup1s.k")
+        .await
+        .expect("identical rows, one match");
+    assert_eq!(rows(&result), vec![vec!["2".to_string(), "0".to_string()]]);
+    // Two identical rows, two joined rows each: both are multi-joined.
+    exec(&mut h, "CREATE TABLE dup2 (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO dup2 VALUES (1, 10), (1, 10)").await;
+    exec(&mut h, "CREATE TABLE dup2s (k INTEGER, v INTEGER)").await;
+    exec(&mut h, "INSERT INTO dup2s VALUES (1, 11), (1, 12)").await;
+    let result = h
+        .try_exec("UPDATE dup2 SET v = dup2s.v FROM dup2s WHERE dup2.k = dup2s.k")
+        .await
+        .expect("identical rows, two matches");
+    assert_eq!(rows(&result), vec![vec!["2".to_string(), "2".to_string()]]);
+}
+
+/// The conditional overwrite inserts before it deletes, so a rejected insertion
+/// leaves the rows that would have been removed in place.
+#[tokio::test]
+async fn conditional_overwrite_keeps_rows_when_the_insert_is_rejected() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE coe (id INTEGER, s VARCHAR(2))").await;
+    exec(&mut h, "INSERT INTO coe VALUES (1, 'ab'), (2, 'cd')").await;
+    let error = failure(
+        &mut h,
+        "INSERT OVERWRITE INTO coe DELETING WHERE (id = 1) VALUES (9, 'toolong')",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    assert_eq!(
+        select_all(&mut h, "coe").await,
+        vec![
+            vec!["1".to_string(), "ab".to_string()],
+            vec!["2".to_string(), "cd".to_string()],
+        ]
+    );
+}
+
+/// `UPDATE … FROM` is one Delta commit, not one per row: every matched row is
+/// updated by a single `CASE` assignment, so a rejected row cannot strand the
+/// others.
+#[tokio::test]
+async fn update_from_applies_every_row_in_one_update() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ouc (id INTEGER, v INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO ouc SELECT SEQ4(), 0 FROM TABLE(GENERATOR(ROWCOUNT => 500))",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE oucs (id INTEGER, v INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO oucs SELECT SEQ4(), SEQ4() + 1000 FROM TABLE(GENERATOR(ROWCOUNT => 500))",
+    )
+    .await;
+    let result = h
+        .try_exec("UPDATE ouc SET v = oucs.v FROM oucs WHERE ouc.id = oucs.id")
+        .await
+        .expect("bulk joined update");
+    assert_eq!(
+        rows(&result),
+        vec![vec!["500".to_string(), "0".to_string()]]
+    );
+    assert_eq!(
+        exec(&mut h, "SELECT COUNT(*) FROM ouc WHERE v >= 1000").await[0][0],
+        "500"
+    );
+}
+
+/// A subquery delete that matches many rows is still one balanced predicate, so
+/// the expression depth stays logarithmic instead of overflowing the stack.
+#[tokio::test]
+async fn delete_with_many_matched_rows_uses_a_balanced_predicate() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dbal (id INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO dbal SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 2000))",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE dbals (id INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO dbals SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 1000))",
+    )
+    .await;
+    let result = h
+        .try_exec("DELETE FROM dbal WHERE id IN (SELECT id FROM dbals)")
+        .await
+        .expect("thousand-row delete");
+    assert_eq!(rows(&result), vec![vec!["1000".to_string()]]);
+    assert_eq!(
+        exec(&mut h, "SELECT COUNT(*) FROM dbal").await[0][0],
+        "1000"
     );
 }

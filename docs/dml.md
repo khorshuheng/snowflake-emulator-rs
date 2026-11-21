@@ -16,7 +16,7 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 | `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); CTAS and other writes are caught in `catalog::write_batches` |
 | `NOT NULL` | `INSERT` via `NotNullCheckExec`; `UPDATE` via the Delta table's own not-null constraint (the error text is Delta's, not Snowflake's `100072`); `UPDATE … FROM` checks the computed row before the first write |
 | `NUMBER(p,s)` precision/scale | Arrow casts inside the write path |
-| text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES` and `INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM`. A *string literal* (or a text bind) is decoded; a `VARCHAR` **column** copied into a `BINARY` column is not, on either path — the implicit `VARCHAR → BINARY` cast the writer performs does not decode yet |
+| text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | every value written to a `BINARY` column goes through `sf_binary_from_hex`, which decodes text and passes binary through: `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES`/`INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM` |
 | `VARCHAR` → `VARIANT`/`OBJECT`/`ARRAY` is parse-or-error and stored canonical | `rewrite_insert_variant` / `rewrite_update_variant` |
 | omitted columns take their `DEFAULT`; `AUTOINCREMENT`/`IDENTITY` columns take the next sequence value | `apply_insert_defaults` |
 | `DEFAULT` may stand in for a single value | `apply_insert_defaults` (see below) |
@@ -57,9 +57,14 @@ and inlining it would expand the query into itself), and the inlining has a
 budget as a backstop. The target alias is replaced by the table name because
 DataFusion cannot resolve an alias in a `DELETE`.
 
-**Not atomic.** Snowflake commits the deletion and the insertion together; the
-emulator runs two statements, so a failing insertion leaves the deletion
-committed. The emulator has no statement-level transaction to borrow.
+**Ordering.** The two halves are separate Delta commits, so the rewrite runs the
+insertion *first* whenever the rows to delete can be pinned by value (every
+matched row's visible columns plus its hidden `TIMESTAMP_TZ` offsets, up to
+`MAX_IDENTITY_ROWS`). A rejected insertion — a value rule, a cast, an unknown
+column — then changes nothing, instead of leaving the deletion committed. The
+deletion that follows is a single values-based commit. Above the pinning limit
+the pair falls back to Snowflake's written order (delete, then insert), and only
+then can a failing insertion strand the deletion.
 
 ### Multi-table `INSERT`
 
@@ -80,8 +85,11 @@ the `TRUNCATE` statements `OVERWRITE` emits are not part of the total. The page
 does not document the shape Snowflake returns for a multi-table insert, so the
 single `number of rows inserted` column is kept.
 
-**Not atomic**, for the same reason as conditional overwrite: each `INTO` clause
-is its own statement.
+**Not atomic across targets.** Each `INTO` clause is its own `INSERT` against its
+own table, so a value error in a later clause leaves the earlier clauses
+committed; there is no transaction that spans several tables. The source query is
+the same for every clause, so a source that does not resolve fails before the
+first clause writes anything.
 
 ## `UPDATE … FROM`
 
@@ -96,8 +104,9 @@ FROM <target> [AS alias], <FROM clause>
 WHERE <predicate>
 ```
 
-and then applies **one Delta update per distinct matched row**, filtered on the
-target row's own values. That keeps:
+and then applies **one Delta update for the whole statement**: the filter selects
+every matched row and each assignment is a `CASE` that picks that row's value, so
+the statement is a single Delta commit. That keeps:
 
 * the documented multi-joined behaviour — a row that matches several source rows
   is updated with one of them;
@@ -111,8 +120,10 @@ The identity of a target row is every visible column **plus its hidden
 `TIMESTAMP_TZ` offsets**, so two rows that share an instant but display a
 different offset are distinct. The offsets are read under `dml_ident_*` names
 because the result layer strips anything that looks hidden. Two rows that are
-identical in *every* stored column cannot be told apart and count as one
-multi-joined row.
+identical in *every* stored column still cannot be told apart in the join, so the
+number of source rows per target row is the joined matches divided by how many
+times that identity occurs in the table — a duplicated row is therefore counted
+once per copy in `number of multi-joined rows updated`, as Snowflake does.
 
 The value rules above apply here too: `rewrite_update_tz`,
 `rewrite_update_binary`, `rewrite_update_variant` and
@@ -127,9 +138,9 @@ assignment is checked, **before the first write**, so a statement that would be
 rejected leaves the table untouched. The residual window is a writer/IO failure
 between the per-row commits, which the emulator has no transaction to roll back.
 
-Cost: one commit per updated row, so a statement that updates *n* rows makes *n*
-Delta commits. The alternative — rewriting the whole table — would make
-`CHANGES` report every row and lose the hidden `TIMESTAMP_TZ` offsets.
+The single commit also means the statement is atomic: a value that fails its
+cast or a `NOT NULL` column is rejected before anything is written, and a writer
+failure rolls the whole update back.
 
 Not supported: repeating the target table in `FROM` *without* an alias (the two
 references become indistinguishable in the generated query, so the statement is
@@ -145,15 +156,18 @@ all** — which deletes every row. Two shapes do that:
 * a predicate the simplifier folds to a boolean constant (`WHERE 1 = 0`,
   `WHERE id > 5 AND FALSE`, and an empty `IN` list, which folds to `FALSE`).
 
-`engine/dml_rewrite.rs` therefore decides what a `DELETE` means before it runs:
+`engine/dml_rewrite.rs` therefore decides what a `DELETE` means before it runs,
+by evaluating the predicate itself:
 
-1. `x IN (SELECT …)` is folded into a literal list (bounded by
-   `MAX_FOLDED_VALUES`; a larger set is refused). Anything that still contains a
-   subquery is refused with an `Unsupported` error.
-2. The predicate is evaluated: matching no row becomes "delete nothing",
-   matching every row becomes a predicate-free `DELETE FROM t`, and only the
-   selective case is executed with its predicate — a case in which the planner
-   provably keeps a filter.
+* matching no row becomes "delete nothing";
+* matching every row becomes a predicate-free `DELETE FROM t`;
+* a selective predicate without a subquery is executed as written — a case in
+  which the planner provably keeps a filter;
+* a selective predicate *with* a subquery is reduced to an identity predicate
+  over the rows it matched (every visible column plus the hidden
+  `TIMESTAMP_TZ` offsets, up to `MAX_IDENTITY_ROWS`), so `EXISTS`, `IN` and
+  scalar-subquery predicates never reach the planner's join rewrite. Above the
+  limit the statement is refused rather than risk the dropped filter.
 
 ## Statements in one request
 
@@ -166,7 +180,8 @@ statement count the client sent, not against the number a rewrite produced.
 
 ## Still missing
 
-`DELETE … WHERE EXISTS (…)` and scalar-subquery predicates: only
-`IN (SELECT …)` can be folded into a pushable predicate today, so the others are
-refused rather than applied. Fold them the same way, or give the table provider
-a delete path that accepts a join, and this restriction goes away.
+A conditional overwrite whose deletion matches more than `MAX_IDENTITY_ROWS`
+rows, and a multi-table insert that fails on its second or later clause: both
+fall back to committing one part at a time. A statement-level transaction would
+remove the first (the rewrite already pins what it can) and would need a
+transaction that spans several Delta tables for the second.
