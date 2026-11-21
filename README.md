@@ -1017,6 +1017,17 @@ rewrites follow the documentation under `sql-reference/constructs`:
   so `SELECT *` over such a source — and therefore every view over an expression
   — failed with "No field named upper". A bare column reference keeps the column's
   own name.
+- Output column names: an explicit alias wins, and a projection a rewrite changed
+  keeps the text the user wrote (`COUNT_IF(v > 0)`, `LISTAGG(v, ',')`,
+  `MIN(v) OVER ()`). **Known gap:** a *top-level* expression that no rewrite
+  touches reaches the planner without an alias, so its column is named after
+  DataFusion's own expression instead of the SQL — `SELECT v + 1` reports
+  `t.v + Int64(1)`, `SELECT CAST(v AS INTEGER)` reports `T.V`,
+  `SELECT PARSE_JSON('{}')` reports `parse_json(Utf8("{}"))`, where Snowflake
+  reports the expression text. The values and types are unaffected, an explicit
+  alias pins the name, and the same expression inside a view, CTE or derived
+  table is named correctly. `engine/query_names.rs` records the rule and the gap;
+  closing it renames every such column, so it is left as a deliberate change.
 - `QUALIFY` filters after the window functions and before `DISTINCT` and
   `ORDER BY`, and may name a select-list alias. The same module settles the two
   points DataFusion gets wrong: it rejects a query whose only window function is
