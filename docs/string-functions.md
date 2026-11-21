@@ -777,6 +777,19 @@ Before this phase, the engine decoded escapes **twice** — once from the user's
 SQL, once after rendering the AST back to text — so `'a\\b'` became `a` + U+0008
 (the `b` eaten by `\b`) and `LENGTH('a\\b')` returned 2 instead of 3.
 
+### What landed — phase 2 (regex, LIKE, position)
+
+| File | Change |
+|---|---|
+| `engine/str_semantics.rs` | R3/R4: `RegexOptions` + `parse_regex_parameters` (rejects `g`), `compile_regex`, `anchor_pattern`, `like_match`, `position_of`, `char_to_byte`/`byte_to_char`. |
+| `engine/str_udf.rs` | `POSITION`/`CHARINDEX`, `RLIKE`/`REGEXP_LIKE`/`REGEXP`, `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR`, `REGEXP_SUBSTR_ALL`, `REGEXP_REPLACE`, `LIKE`, `ILIKE`. Compiled patterns are cached per invocation (bounded), matches are streamed rather than collected, and replacement/array results are size-capped. |
+| `engine/str_rewrite.rs` | `Expr::Like`/`ILike`/`RLike`/`Position` nodes rewritten (they never arrive as function calls), `LIKE ANY`/`LIKE ALL` expanded to `OR`/`AND` chains inside `Expr::Nested`, `CHARINDEX` folded into `POSITION`. |
+
+Two defects were found by these tests before they shipped: an expanded
+`LIKE ANY` chain rendered without parentheses (so `a LIKE ANY (…) AND b` became
+`A OR B AND b`, a different result), and the optional-argument paths treated an
+*omitted* argument as NULL.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -795,6 +808,13 @@ SQL, once after rendering the AST back to text — so `'a\\b'` became `a` + U+00
 8. A malformed unicode escape (`\u` with fewer than four hex digits) consumes
    the hex digits it finds instead of raising; a surrogate code point falls back
    to the literal letter.
+9. Regex patterns are POSIX-ERE-compatible in practice (the `regex` crate), but
+   patterns Snowflake rejects (non-greedy quantifiers) are accepted rather than
+   refused.
+10. `LIKE ANY (subquery)` is left unrewritten — the planner rejects it rather
+    than this layer expanding a subquery into an `OR` chain.
+11. `REGEXP_INSTR`/`REGEXP_SUBSTR` evaluate `position` as "start searching here",
+    so `^` still anchors to the beginning of the subject unless `m` is set.
 
 ---
 

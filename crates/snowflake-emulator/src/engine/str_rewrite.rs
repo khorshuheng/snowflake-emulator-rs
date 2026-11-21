@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, Ident, Query, SelectItem, SetExpr,
-    Statement, Value, VisitMut, VisitorMut,
+    Statement, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
 use super::str_udf::{StrFunction, function_expr};
@@ -147,6 +147,53 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
             }
             Some(function_expr(StrFunction::Substr.name(), args))
         }
+        // `a LIKE b [ESCAPE c]` is an AST node, never a function call.
+        Expr::Like {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => predicate_expr(
+            StrFunction::Like,
+            *negated,
+            *any,
+            expr,
+            pattern,
+            escape_char,
+        ),
+        Expr::ILike {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => predicate_expr(
+            StrFunction::ILike,
+            *negated,
+            *any,
+            expr,
+            pattern,
+            escape_char,
+        ),
+        Expr::RLike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => {
+            let call = function_expr(
+                StrFunction::Rlike.name(),
+                vec![(**expr).clone(), (**pattern).clone()],
+            );
+            Some(negate(*negated, call))
+        }
+        // `POSITION(needle IN haystack)`: note the AST stores the needle in
+        // `expr` and the haystack in `in`.
+        Expr::Position { expr, r#in } => Some(function_expr(
+            StrFunction::Position.name(),
+            vec![(**expr).clone(), (**r#in).clone()],
+        )),
         Expr::Function(function) => {
             let name = function.name.to_string().to_ascii_uppercase();
             let target = match name.as_str() {
@@ -160,6 +207,15 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "UNICODE" => StrFunction::Unicode,
                 "CHR" | "CHAR" => StrFunction::Chr,
                 "SPACE" => StrFunction::Space,
+                // CHARINDEX is documented as an alias of POSITION, with the
+                // same argument order.
+                "POSITION" | "CHARINDEX" => StrFunction::Position,
+                "RLIKE" | "REGEXP_LIKE" | "REGEXP" => StrFunction::Rlike,
+                "REGEXP_COUNT" => StrFunction::RegexpCount,
+                "REGEXP_INSTR" => StrFunction::RegexpInstr,
+                "REGEXP_SUBSTR" => StrFunction::RegexpSubstr,
+                "REGEXP_SUBSTR_ALL" | "REGEXP_EXTRACT_ALL" => StrFunction::RegexpSubstrAll,
+                "REGEXP_REPLACE" => StrFunction::RegexpReplace,
                 _ => return None,
             };
             let args = plain_args(function)?;
@@ -190,6 +246,120 @@ fn plain_args(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Ve
             _ => None,
         })
         .collect()
+}
+
+/// Build the call for a `LIKE`/`ILIKE` node, expanding `LIKE ANY (…)`.
+///
+/// `functions/like_any`: the `ANY` form matches if any pattern matches, and
+/// accepts either a list or a single-row subquery. A subquery cannot be
+/// expanded into an `OR` at rewrite time, so it is left to the planner to
+/// reject rather than silently dropping the predicate.
+fn predicate_expr(
+    function: StrFunction,
+    negated: bool,
+    any: bool,
+    expr: &Expr,
+    pattern: &Expr,
+    escape_char: &Option<ValueWithSpan>,
+) -> Option<Expr> {
+    let escape = escape_char
+        .as_ref()
+        .map(|escape| Expr::Value(escape.clone()));
+    // `LIKE ALL (…)` parses as `pattern = ALL(…)`, `LIKE ANY (…)` as
+    // `pattern = Tuple(…)` with `any = true`; both expand to a boolean chain.
+    let all = like_all_patterns(pattern);
+    if any || all.is_some() {
+        let is_all = all.is_some();
+        let patterns = match (all, pattern) {
+            (Some(patterns), _) => patterns,
+            (None, Expr::Tuple(patterns)) => patterns.clone(),
+            // The subquery form cannot be expanded here; let the planner reject
+            // it rather than silently dropping the predicate.
+            (None, _) => return None,
+        };
+        let mut calls = patterns.into_iter().map(|pattern| {
+            let mut args = vec![expr.clone(), pattern];
+            if let Some(escape) = &escape {
+                args.push(escape.clone());
+            }
+            function_expr(function.name(), args)
+        });
+        let first = calls.next()?;
+        let operator = if is_all {
+            BinaryOperator::And
+        } else {
+            BinaryOperator::Or
+        };
+        // `Expr::Nested` renders as `(…)`, and it has to: the chain is
+        // substituted into whatever position the original predicate occupied,
+        // and rendering to text without parentheses would change precedence
+        // (`a LIKE ANY (…) AND b` must stay `(p1 OR p2) AND b`).
+        let chain = Expr::Nested(Box::new(calls.fold(first, |left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: operator.clone(),
+            right: Box::new(right),
+        })));
+        return Some(negate(negated, chain));
+    }
+    let mut args = vec![expr.clone(), pattern.clone()];
+    if let Some(escape) = escape {
+        args.push(escape);
+    }
+    Some(negate(negated, function_expr(function.name(), args)))
+}
+
+/// The patterns of a `LIKE ALL (…)` / `ILIKE ALL (…)` call, which sqlparser
+/// parses as an ordinary function named `ALL` whose arguments are the patterns.
+/// `LIKE ANY (…)`, by contrast, arrives as a `Tuple` with `any = true`.
+fn like_all_patterns(pattern: &Expr) -> Option<Vec<Expr>> {
+    let Expr::Function(function) = pattern else {
+        return None;
+    };
+    if !function.name.to_string().eq_ignore_ascii_case("ALL") {
+        return None;
+    }
+    let datafusion::sql::sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    list.args
+        .iter()
+        .map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Tuple(items))) => Some(items.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|tuples| tuples.into_iter().flatten().collect())
+        .or_else(|| {
+            list.args
+                .iter()
+                .map(|argument| match argument {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+}
+
+/// `NOT <expr>` when `negated`, otherwise the expression unchanged.
+fn negate(negated: bool, expr: Expr) -> Expr {
+    if !negated {
+        return expr;
+    }
+    // `Display` prints `NOT <expr>` without parentheses, so a composite operand
+    // has to carry its own to keep `NOT (a OR b)` from rendering as
+    // `NOT a OR b`.
+    let expr = match expr {
+        Expr::Nested(_) => expr,
+        composite @ Expr::BinaryOp { .. } => Expr::Nested(Box::new(composite)),
+        other => other,
+    };
+    Expr::UnaryOp {
+        op: datafusion::sql::sqlparser::ast::UnaryOperator::Not,
+        expr: Box::new(expr),
+    }
 }
 
 fn int_literal(value: i64) -> Expr {
@@ -343,5 +513,81 @@ mod tests {
         // `INSERT` here is the DDL keyword path, not the function; and `*` must
         // never be flattened into an argument list.
         assert_eq!(rewrite("SELECT COUNT(*) FROM t"), "SELECT COUNT(*) FROM t");
+    }
+
+    #[test]
+    fn like_and_ilike_become_function_calls() {
+        assert_eq!(
+            rewrite("SELECT a LIKE 'x%' FROM t"),
+            "SELECT sf_str_like(a, 'x%') AS \"a LIKE 'x%'\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a NOT ILIKE 'x' ESCAPE '!' FROM t"),
+            "SELECT NOT sf_str_ilike(a, 'x', '!') AS \"a NOT ILIKE 'x' ESCAPE '!'\" FROM t"
+        );
+    }
+
+    #[test]
+    fn like_any_and_like_all_expand_to_boolean_chains() {
+        assert_eq!(
+            rewrite("SELECT a LIKE ANY ('x%','y%') FROM t"),
+            "SELECT (sf_str_like(a, 'x%') OR sf_str_like(a, 'y%')) AS \"a LIKE ANY ('x%', 'y%')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a LIKE ALL ('x%','y%') FROM t"),
+            "SELECT (sf_str_like(a, 'x%') AND sf_str_like(a, 'y%')) AS \"a LIKE ALL('x%', 'y%')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a NOT LIKE ANY ('x%','y%') FROM t"),
+            "SELECT NOT (sf_str_like(a, 'x%') OR sf_str_like(a, 'y%')) AS \"a NOT LIKE ANY ('x%', 'y%')\" FROM t"
+        );
+    }
+
+    #[test]
+    fn an_expanded_chain_keeps_its_precedence() {
+        // `AND` binds tighter than the `OR` a LIKE ANY expands to, so without
+        // parentheses the rendered SQL would mean something else.
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE a LIKE ANY ('x%','y%') AND b = 1"),
+            "SELECT 1 FROM t WHERE (sf_str_like(a, 'x%') OR sf_str_like(a, 'y%')) AND b = 1"
+        );
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE NOT (a LIKE ALL ('x%','y%') OR b = 1)"),
+            "SELECT 1 FROM t WHERE NOT ((sf_str_like(a, 'x%') AND sf_str_like(a, 'y%')) OR b = 1)"
+        );
+    }
+
+    #[test]
+    fn rlike_and_regexp_share_one_implementation() {
+        assert_eq!(
+            rewrite("SELECT a RLIKE 'b', a NOT REGEXP 'c' FROM t"),
+            "SELECT sf_str_rlike(a, 'b') AS \"a RLIKE 'b'\", NOT sf_str_rlike(a, 'c') AS \"a NOT REGEXP 'c'\" FROM t"
+        );
+    }
+
+    #[test]
+    fn position_forms_normalise_to_one_argument_order() {
+        // `POSITION(x IN y)` puts the needle in `expr` and the haystack in `in`.
+        assert_eq!(
+            rewrite("SELECT POSITION('b' IN a) FROM t"),
+            "SELECT sf_str_position('b', a) AS \"POSITION('b' IN a)\" FROM t"
+        );
+        // CHARINDEX is an alias with the same order.
+        assert_eq!(
+            rewrite("SELECT CHARINDEX('b', a), POSITION('b', a, 2) FROM t"),
+            "SELECT sf_str_position('b', a) AS \"CHARINDEX('b', a)\", sf_str_position('b', a, 2) AS \"POSITION('b', a, 2)\" FROM t"
+        );
+    }
+
+    #[test]
+    fn regexp_functions_are_renamed_with_their_arity_intact() {
+        assert_eq!(
+            rewrite("SELECT REGEXP_REPLACE(a, 'x', 'y', 1, 0, 'i') FROM t"),
+            "SELECT sf_str_regexp_replace(a, 'x', 'y', 1, 0, 'i') AS \"REGEXP_REPLACE(a, 'x', 'y', 1, 0, 'i')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT REGEXP_EXTRACT_ALL(a, 'x') FROM t"),
+            "SELECT sf_str_regexp_substr_all(a, 'x') AS \"REGEXP_EXTRACT_ALL(a, 'x')\" FROM t"
+        );
     }
 }

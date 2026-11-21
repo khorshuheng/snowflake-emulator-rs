@@ -9,9 +9,12 @@
 //! Rules live in [`super::str_semantics`], not here — a UDF that re-derives an
 //! index is a bug even if its index is right today.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, ArrayRef, Int64Array, StringArray, StringViewArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, StringArray, StringViewArray,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
@@ -41,6 +44,15 @@ pub enum StrFunction {
     Unicode,
     Chr,
     Space,
+    Position,
+    Rlike,
+    Like,
+    ILike,
+    RegexpCount,
+    RegexpInstr,
+    RegexpSubstr,
+    RegexpSubstrAll,
+    RegexpReplace,
 }
 
 impl StrFunction {
@@ -56,6 +68,15 @@ impl StrFunction {
             Self::Unicode => "sf_str_unicode",
             Self::Chr => "sf_str_chr",
             Self::Space => "sf_str_space",
+            Self::Position => "sf_str_position",
+            Self::Rlike => "sf_str_rlike",
+            Self::Like => "sf_str_like",
+            Self::ILike => "sf_str_ilike",
+            Self::RegexpCount => "sf_str_regexp_count",
+            Self::RegexpInstr => "sf_str_regexp_instr",
+            Self::RegexpSubstr => "sf_str_regexp_substr",
+            Self::RegexpSubstrAll => "sf_str_regexp_substr_all",
+            Self::RegexpReplace => "sf_str_regexp_replace",
         }
     }
 
@@ -71,6 +92,15 @@ impl StrFunction {
             "sf_str_unicode" => Self::Unicode,
             "sf_str_chr" => Self::Chr,
             "sf_str_space" => Self::Space,
+            "sf_str_position" => Self::Position,
+            "sf_str_rlike" => Self::Rlike,
+            "sf_str_like" => Self::Like,
+            "sf_str_ilike" => Self::ILike,
+            "sf_str_regexp_count" => Self::RegexpCount,
+            "sf_str_regexp_instr" => Self::RegexpInstr,
+            "sf_str_regexp_substr" => Self::RegexpSubstr,
+            "sf_str_regexp_substr_all" => Self::RegexpSubstrAll,
+            "sf_str_regexp_replace" => Self::RegexpReplace,
             _ => return None,
         })
     }
@@ -84,6 +114,17 @@ impl StrFunction {
             Self::Initcap => (1, Some(2)),
             Self::Concat => (1, None),
             Self::Ascii | Self::Unicode | Self::Chr | Self::Space => (1, Some(1)),
+            Self::Position => (2, Some(3)),
+            // subject, pattern[, parameters] / [, escape]
+            Self::Rlike | Self::Like | Self::ILike => (2, Some(3)),
+            // subject, pattern[, position[, parameters]]
+            Self::RegexpCount => (2, Some(4)),
+            // subject, pattern[, position[, occurrence[, option[, parameters[, group_num]]]]]
+            Self::RegexpInstr => (2, Some(7)),
+            // subject, pattern[, position[, occurrence[, parameters[, group_num]]]]
+            Self::RegexpSubstr | Self::RegexpSubstrAll => (2, Some(6)),
+            // subject, pattern[, replacement[, position[, occurrence[, parameters]]]]
+            Self::RegexpReplace => (2, Some(6)),
         }
     }
 }
@@ -105,7 +146,11 @@ impl ScalarUDFImpl for StrUdf {
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match self.function {
             // SPACE returns blanks, not a number: it only *takes* an integer.
-            StrFunction::Ascii | StrFunction::Unicode => DataType::Int64,
+            StrFunction::Ascii | StrFunction::Unicode | StrFunction::Position => DataType::Int64,
+            StrFunction::RegexpCount | StrFunction::RegexpInstr => DataType::Int64,
+            StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => DataType::Boolean,
+            // ARRAY is stored as canonical JSON text everywhere in this emulator.
+            StrFunction::RegexpSubstrAll => DataType::Utf8,
             _ => DataType::Utf8,
         })
     }
@@ -283,6 +328,263 @@ impl ScalarUDFImpl for StrUdf {
                 }
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
+            StrFunction::Position => {
+                let needles = text_column(&arrays[0])?;
+                let haystacks = text_column(&arrays[1])?;
+                let starts = opt_int_column(&arrays, 2)?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    // An omitted `start` is 1; a NULL one makes the row NULL.
+                    let start = optional_value(&starts, row).unwrap_or(Some(1));
+                    output.push(match (needles.value(row), haystacks.value(row), start) {
+                        (Some(needle), Some(haystack), Some(start)) => Some(
+                            str_semantics::position_of(haystack, needle, start)
+                                .map_err(DataFusionError::Execution)?,
+                        ),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+            StrFunction::Like | StrFunction::ILike => {
+                let values = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let escapes = opt_text_column(&arrays, 2)?;
+                let ignore_case = self.function == StrFunction::ILike;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let escape = match optional_value(&escapes, row) {
+                        Some(None) => {
+                            output.push(None);
+                            continue;
+                        }
+                        Some(Some(escape)) => parse_escape(escape)?,
+                        None => None,
+                    };
+                    output.push(match (values.value(row), patterns.value(row)) {
+                        (Some(value), Some(pattern)) => Some(str_semantics::like_match(
+                            value,
+                            pattern,
+                            escape,
+                            ignore_case,
+                        )),
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
+            }
+            StrFunction::Rlike => {
+                let subjects = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let parameters = opt_text_column(&arrays, 2)?;
+                let mut cache = RegexCache::default();
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let options = match regex_options(&parameters, row)? {
+                        Some(options) => options,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                    };
+                    output.push(match (subjects.value(row), patterns.value(row)) {
+                        (Some(subject), Some(pattern)) => {
+                            // RLIKE/REGEXP_LIKE/REGEXP anchor both ends.
+                            let pattern = str_semantics::anchor_pattern(pattern);
+                            let regex = cache.get(&pattern, options)?;
+                            Some(regex.is_match(subject))
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(output))))
+            }
+            StrFunction::RegexpCount => {
+                let subjects = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let positions = opt_int_column(&arrays, 2)?;
+                let parameters = opt_text_column(&arrays, 3)?;
+                let mut cache = RegexCache::default();
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let options = match regex_options(&parameters, row)? {
+                        Some(options) => options,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                    };
+                    output.push(match (subjects.value(row), patterns.value(row)) {
+                        (Some(subject), Some(pattern)) => {
+                            let regex = cache.get(pattern, options)?;
+                            let position = optional_value(&positions, row)
+                                .unwrap_or(Some(1))
+                                .unwrap_or(1);
+                            Some(count_matches(regex, subject, position))
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+            StrFunction::RegexpInstr => {
+                let subjects = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let positions = opt_int_column(&arrays, 2)?;
+                let occurrences = opt_int_column(&arrays, 3)?;
+                let options_arg = opt_int_column(&arrays, 4)?;
+                let parameters = opt_text_column(&arrays, 5)?;
+                let groups = opt_int_column(&arrays, 6)?;
+                let mut cache = RegexCache::default();
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let flags = match regex_options(&parameters, row)? {
+                        Some(flags) => flags,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                    };
+                    output.push(match (subjects.value(row), patterns.value(row)) {
+                        (Some(subject), Some(pattern)) => {
+                            let regex = cache.get(pattern, flags)?;
+                            let position = optional_value(&positions, row)
+                                .unwrap_or(Some(1))
+                                .unwrap_or(1);
+                            let occurrence = optional_value(&occurrences, row)
+                                .unwrap_or(Some(1))
+                                .unwrap_or(1);
+                            let after = optional_value(&options_arg, row)
+                                .unwrap_or(Some(0))
+                                .unwrap_or(0)
+                                == 1;
+                            let group = optional_value(&groups, row).unwrap_or(None);
+                            let span =
+                                nth_match(regex, subject, position, occurrence, group, flags);
+                            // Both options report a 1-based character offset:
+                            // the first character of the match, or the first
+                            // character after it (`functions/regexp_instr`).
+                            Some(span.map_or(0, |(begin, end)| {
+                                let byte = if after { end } else { begin };
+                                str_semantics::byte_to_char(subject, byte) + 1
+                            }))
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+            }
+            StrFunction::RegexpSubstr | StrFunction::RegexpSubstrAll => {
+                let subjects = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let positions = opt_int_column(&arrays, 2)?;
+                let occurrences = opt_int_column(&arrays, 3)?;
+                let parameters = opt_text_column(&arrays, 4)?;
+                let groups = opt_int_column(&arrays, 5)?;
+                let mut cache = RegexCache::default();
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let flags = match regex_options(&parameters, row)? {
+                        Some(flags) => flags,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                    };
+                    output.push(match (subjects.value(row), patterns.value(row)) {
+                        (Some(subject), Some(pattern)) => {
+                            let regex = cache.get(pattern, flags)?;
+                            let position = optional_value(&positions, row)
+                                .unwrap_or(Some(1))
+                                .unwrap_or(1);
+                            let occurrence = optional_value(&occurrences, row)
+                                .unwrap_or(Some(1))
+                                .unwrap_or(1);
+                            let group = optional_value(&groups, row).unwrap_or(None);
+                            if self.function == StrFunction::RegexpSubstr {
+                                nth_match(regex, subject, position, occurrence, group, flags)
+                                    .map(|(begin, end)| subject[begin..end].to_string())
+                            } else {
+                                // SUBSTR_ALL returns every match from `occurrence`
+                                // onward as an ARRAY (canonical JSON here).
+                                let mut values = Vec::new();
+                                let skip = (occurrence.max(1) - 1) as usize;
+                                let mut seen = 0usize;
+                                for_each_capture(regex, subject, position, |captures| {
+                                    if seen < skip {
+                                        seen += 1;
+                                        return true;
+                                    }
+                                    if let Some((begin, end)) =
+                                        extraction_span(captures, group, flags)
+                                    {
+                                        values.push(serde_json::Value::String(
+                                            subject[begin..end].to_string(),
+                                        ));
+                                    }
+                                    true
+                                });
+                                if values.len() > MAX_REGEXP_MATCHES {
+                                    return Err(DataFusionError::Execution(format!(
+                                        "REGEXP_SUBSTR_ALL produced more than {MAX_REGEXP_MATCHES} matches"
+                                    )));
+                                }
+                                Some(crate::model::json::canonical(&serde_json::Value::Array(
+                                    values,
+                                )))
+                            }
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
+            StrFunction::RegexpReplace => {
+                let subjects = text_column(&arrays[0])?;
+                let patterns = text_column(&arrays[1])?;
+                let replacements = opt_text_column(&arrays, 2)?;
+                let positions = opt_int_column(&arrays, 3)?;
+                let occurrences = opt_int_column(&arrays, 4)?;
+                let parameters = opt_text_column(&arrays, 5)?;
+                let mut cache = RegexCache::default();
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let flags = match regex_options(&parameters, row)? {
+                        Some(flags) => flags,
+                        None => {
+                            output.push(None);
+                            continue;
+                        }
+                    };
+                    let replacement = optional_value(&replacements, row).unwrap_or(Some(""));
+                    output.push(
+                        match (subjects.value(row), patterns.value(row), replacement) {
+                            (Some(subject), Some(pattern), Some(replacement)) => {
+                                let regex = cache.get(pattern, flags)?;
+                                let position = optional_value(&positions, row)
+                                    .unwrap_or(Some(1))
+                                    .unwrap_or(1);
+                                // `occurrence` defaults to 0, which means *all*.
+                                let occurrence = optional_value(&occurrences, row)
+                                    .unwrap_or(Some(0))
+                                    .unwrap_or(0);
+                                Some(
+                                    replace_matches(
+                                        regex,
+                                        subject,
+                                        replacement,
+                                        position,
+                                        occurrence,
+                                    )
+                                    .map_err(DataFusionError::Execution)?,
+                                )
+                            }
+                            _ => None,
+                        },
+                    );
+                }
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+            }
             StrFunction::Space => {
                 let counts = int_column(&arrays[0])?;
                 let mut output = Vec::with_capacity(length);
@@ -309,6 +611,285 @@ impl ScalarUDFImpl for StrUdf {
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
         }
+    }
+}
+
+/// Cache of compiled patterns for one UDF invocation: a scan can evaluate the
+/// same pattern on every row, and POSIX compilation is the expensive part.
+#[derive(Default)]
+struct RegexCache {
+    cache: HashMap<(String, str_semantics::RegexOptions), regex::Regex>,
+}
+
+/// Bound on the number of matches `REGEXP_SUBSTR_ALL` will materialise.
+const MAX_REGEXP_MATCHES: usize = 1_000_000;
+
+/// A scan over a *pattern column* can present as many distinct patterns as
+/// rows, so the cache is capped; hitting the cap drops it rather than growing.
+const REGEX_CACHE_LIMIT: usize = 64;
+
+impl RegexCache {
+    fn get(
+        &mut self,
+        pattern: &str,
+        options: str_semantics::RegexOptions,
+    ) -> Result<&regex::Regex> {
+        let key = (pattern.to_string(), options);
+        if !self.cache.contains_key(&key) {
+            if self.cache.len() >= REGEX_CACHE_LIMIT {
+                self.cache.clear();
+            }
+            let compiled = str_semantics::compile_regex(pattern, options)
+                .map_err(DataFusionError::Execution)?;
+            self.cache.insert(key.clone(), compiled);
+        }
+        Ok(self.cache.get(&key).expect("just inserted"))
+    }
+}
+
+/// `regex_parameters` for one row: `None` when the argument is NULL.
+fn regex_options(
+    parameters: &Option<TextColumn<'_>>,
+    row: usize,
+) -> Result<Option<str_semantics::RegexOptions>> {
+    match optional_value(parameters, row) {
+        Some(None) => Ok(None),
+        Some(Some(text)) => str_semantics::parse_regex_parameters(text)
+            .map(Some)
+            .map_err(DataFusionError::Execution),
+        None => Ok(Some(str_semantics::RegexOptions::default())),
+    }
+}
+
+/// The `ESCAPE` character of a `LIKE`, which must be exactly one character.
+fn parse_escape(text: &str) -> Result<Option<char>> {
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (None, _) => Ok(None),
+        (Some(character), None) => Ok(Some(character)),
+        _ => Err(DataFusionError::Execution(format!(
+            "LIKE escape must be a single character, got '{text}'"
+        ))),
+    }
+}
+
+/// Walk every match of `regex` at or after 1-based `position`, calling `visit`
+/// with each capture set. Returns `false` from `visit` to stop early.
+///
+/// Iterating instead of collecting matters: `REGEXP_COUNT('aaaa…', 'a')` over a
+/// large subject would otherwise allocate one `Captures` per character.
+fn for_each_capture<'t>(
+    regex: &regex::Regex,
+    subject: &'t str,
+    position: i64,
+    mut visit: impl FnMut(&regex::Captures<'t>) -> bool,
+) {
+    let Some(start) = str_semantics::char_to_byte(subject, position) else {
+        return;
+    };
+    let mut at = start;
+    while at <= subject.len() {
+        let Some(captures) = regex.captures_at(subject, at) else {
+            return;
+        };
+        let Some(whole) = captures.get(0) else {
+            return;
+        };
+        // A zero-width match would loop forever; step one character.
+        let next = if whole.end() == whole.start() {
+            match subject[whole.end()..].chars().next() {
+                Some(character) => whole.end() + character.len_utf8(),
+                None => {
+                    visit(&captures);
+                    return;
+                }
+            }
+        } else {
+            whole.end()
+        };
+        if !visit(&captures) {
+            return;
+        }
+        at = next;
+    }
+}
+
+fn count_matches(regex: &regex::Regex, subject: &str, position: i64) -> i64 {
+    let mut count = 0i64;
+    for_each_capture(regex, subject, position, |_| {
+        count += 1;
+        true
+    });
+    count
+}
+
+/// Byte span of the part of a match the caller asked for: an explicit
+/// `group_num`, else the first group when `e` is set, else the whole match.
+///
+/// `functions/regexp_substr`: "If `e` is specified but a `group_num` is not also
+/// specified, then `group_num` defaults to 1. If there is no sub-expression in
+/// the pattern, REGEXP_SUBSTR behaves as if `e` was not set."
+fn extraction_span(
+    captures: &regex::Captures<'_>,
+    group: Option<i64>,
+    options: str_semantics::RegexOptions,
+) -> Option<(usize, usize)> {
+    if let Some(group) = group.filter(|group| *group >= 1) {
+        return captures
+            .get(group as usize)
+            .map(|matched| (matched.start(), matched.end()));
+    }
+    if options.extract
+        && let Some(first) = captures.get(1)
+    {
+        return Some((first.start(), first.end()));
+    }
+    captures.get(0).map(|whole| (whole.start(), whole.end()))
+}
+
+/// Byte span of the `occurrence`-th match (1-based) at or after `position`.
+fn nth_match(
+    regex: &regex::Regex,
+    subject: &str,
+    position: i64,
+    occurrence: i64,
+    group: Option<i64>,
+    options: str_semantics::RegexOptions,
+) -> Option<(usize, usize)> {
+    if occurrence < 1 {
+        return None;
+    }
+    let wanted = (occurrence - 1) as usize;
+    let mut span = None;
+    let mut seen = 0usize;
+    for_each_capture(regex, subject, position, |captures| {
+        if seen == wanted {
+            span = extraction_span(captures, group, options);
+            return false;
+        }
+        seen += 1;
+        true
+    });
+    span
+}
+
+/// Translate Snowflake replacement back-references (`\\1`, `\1`) into the
+/// form the regex crate expands, and neutralise a literal `$`.
+fn expand_replacement(replacement: &str) -> String {
+    let characters: Vec<char> = replacement.chars().collect();
+    let mut output = String::with_capacity(replacement.len());
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '$' => {
+                output.push_str("$$");
+                index += 1;
+            }
+            '\\' => match characters.get(index + 1) {
+                Some(next) if next.is_ascii_digit() => {
+                    output.push_str("${");
+                    output.push(*next);
+                    output.push('}');
+                    index += 2;
+                }
+                Some(next) => {
+                    // Includes `\\`: the escaped character stands alone.
+                    output.push(*next);
+                    index += 2;
+                }
+                None => {
+                    index += 1;
+                }
+            },
+            character => {
+                output.push(character);
+                index += 1;
+            }
+        }
+    }
+    output
+}
+
+/// `REGEXP_REPLACE`: `occurrence = 0` replaces every match (`functions/regexp_replace`),
+/// any other value replaces exactly that occurrence, counting from `position`.
+fn replace_matches(
+    regex: &regex::Regex,
+    subject: &str,
+    replacement: &str,
+    position: i64,
+    occurrence: i64,
+) -> Result<String, String> {
+    let expanded = expand_replacement(replacement);
+    let start = str_semantics::char_to_byte(subject, position).unwrap_or(subject.len());
+    let mut output = String::with_capacity(subject.len() + replacement.len());
+    output.push_str(&subject[..start]);
+    let mut last = start;
+    let mut index = 0i64;
+    for_each_capture(regex, subject, position, |captures| {
+        let Some(whole) = captures.get(0) else {
+            return false;
+        };
+        let replace = occurrence == 0 || index + 1 == occurrence;
+        if replace {
+            output.push_str(&subject[last..whole.start()]);
+            captures.expand(&expanded, &mut output);
+            last = whole.end();
+            if output.len() as u64 > MAX_TEXT_BYTES {
+                return false;
+            }
+        }
+        index += 1;
+        // With a fixed occurrence, nothing after it can match.
+        occurrence == 0 || index < occurrence
+    });
+    if output.len() as u64 > MAX_TEXT_BYTES {
+        return Err(format!(
+            "REGEXP_REPLACE result exceeds the {MAX_TEXT_BYTES}-byte limit"
+        ));
+    }
+    output.push_str(&subject[last..]);
+    Ok(output)
+}
+
+/// Per-row view of an optional argument column.
+trait OptionalColumn {
+    type Value;
+    fn at(&self, row: usize) -> Option<Self::Value>;
+}
+
+impl OptionalColumn for IntColumn {
+    type Value = i64;
+
+    fn at(&self, row: usize) -> Option<i64> {
+        self.value(row)
+    }
+}
+
+impl<'a> OptionalColumn for TextColumn<'a> {
+    type Value = &'a str;
+
+    fn at(&self, row: usize) -> Option<&'a str> {
+        self.value(row)
+    }
+}
+
+/// `Some(value)` when the argument was supplied (value may be NULL), `None` when
+/// the call omitted it.
+fn optional_value<T: OptionalColumn>(column: &Option<T>, row: usize) -> Option<Option<T::Value>> {
+    column.as_ref().map(|column| column.at(row))
+}
+
+fn opt_int_column(arrays: &[ArrayRef], index: usize) -> Result<Option<IntColumn>> {
+    match arrays.get(index) {
+        Some(array) => Ok(Some(int_column(array)?)),
+        None => Ok(None),
+    }
+}
+
+fn opt_text_column<'a>(arrays: &'a [ArrayRef], index: usize) -> Result<Option<TextColumn<'a>>> {
+    match arrays.get(index) {
+        Some(array) => Ok(Some(text_column(array)?)),
+        None => Ok(None),
     }
 }
 
@@ -351,8 +932,8 @@ enum TextColumn<'a> {
     Null,
 }
 
-impl TextColumn<'_> {
-    fn value(&self, row: usize) -> Option<&str> {
+impl<'a> TextColumn<'a> {
+    fn value(&self, row: usize) -> Option<&'a str> {
         match self {
             Self::Utf8(array) => (!array.is_null(row)).then(|| array.value(row)),
             Self::Large(array) => (!array.is_null(row)).then(|| array.value(row)),
@@ -479,6 +1060,15 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::Unicode,
         StrFunction::Chr,
         StrFunction::Space,
+        StrFunction::Position,
+        StrFunction::Rlike,
+        StrFunction::Like,
+        StrFunction::ILike,
+        StrFunction::RegexpCount,
+        StrFunction::RegexpInstr,
+        StrFunction::RegexpSubstr,
+        StrFunction::RegexpSubstrAll,
+        StrFunction::RegexpReplace,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
@@ -492,7 +1082,13 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         // Only the code-point functions return a number. SPACE takes a number
         // and returns blanks; declaring it FIXED while returning Utf8 makes the
         // wire metadata lie about the payload (see `service/encoding.rs`).
-        StrFunction::Ascii | StrFunction::Unicode => Some(SnowflakeType::Integer),
+        StrFunction::Ascii
+        | StrFunction::Unicode
+        | StrFunction::Position
+        | StrFunction::RegexpCount
+        | StrFunction::RegexpInstr => Some(SnowflakeType::Integer),
+        StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => Some(SnowflakeType::Boolean),
+        StrFunction::RegexpSubstrAll => Some(SnowflakeType::Array),
         _ => Some(SnowflakeType::Text { length: None }),
     }
 }
@@ -754,5 +1350,288 @@ mod tests {
     fn arity_is_validated() {
         assert!(run(StrFunction::Left, vec![strings(vec![Some("a")])]).is_err());
         assert!(run(StrFunction::Concat, vec![]).is_err());
+    }
+
+    fn booleans(value: ColumnarValue) -> Vec<Option<bool>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("expected Boolean");
+        (0..array.len())
+            .map(|row| (!array.is_null(row)).then(|| array.value(row)))
+            .collect()
+    }
+
+    fn strings_of(values: &[&str]) -> Arc<dyn Array> {
+        Arc::new(StringArray::from(
+            values.iter().map(|value| Some(*value)).collect::<Vec<_>>(),
+        ))
+    }
+
+    fn optional_strings(values: Vec<Option<&str>>) -> Arc<dyn Array> {
+        Arc::new(StringArray::from(values))
+    }
+
+    #[test]
+    fn rlike_anchors_both_ends() {
+        let out = run(
+            StrFunction::Rlike,
+            vec![
+                strings_of(&["ABC", "xABCx", "abc"]),
+                strings_of(&["ABC", "ABC", "ABC"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true), Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn rlike_honours_the_parameters_argument() {
+        let out = run(
+            StrFunction::Rlike,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["ABC"]),
+                optional_strings(vec![Some("i")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true)]);
+        // `g` is not a Snowflake parameter.
+        assert!(
+            run(
+                StrFunction::Rlike,
+                vec![
+                    strings_of(&["abc"]),
+                    strings_of(&["b"]),
+                    optional_strings(vec![Some("g")])
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn regexp_count_starts_at_position() {
+        let out = run(
+            StrFunction::RegexpCount,
+            vec![
+                strings_of(&["aXbXc", "aXbXc"]),
+                strings_of(&["X", "X"]),
+                ints(vec![Some(1), Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn regexp_instr_occurrence_and_option() {
+        // occurrence selects the match, option 1 reports the offset after it.
+        let out = run(
+            StrFunction::RegexpInstr,
+            vec![
+                strings_of(&["aXbXc", "aXbXc", "aXbXc"]),
+                strings_of(&["X", "X", "X"]),
+                ints(vec![Some(1), Some(1), Some(1)]),
+                ints(vec![Some(1), Some(2), Some(1)]),
+                ints(vec![Some(0), Some(0), Some(1)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(2), Some(4), Some(3)]);
+    }
+
+    #[test]
+    fn regexp_instr_returns_zero_when_nothing_matches() {
+        let out = run(
+            StrFunction::RegexpInstr,
+            vec![strings_of(&["abc"]), strings_of(&["z"])],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![Some(0)]);
+    }
+
+    #[test]
+    fn regexp_substr_occurrence_and_group() {
+        // Occurrence 2 without a `parameters` argument.
+        let second = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["a1b22c"]),
+                strings_of(&["[0-9]+"]),
+                ints(vec![Some(1)]),
+                ints(vec![Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(second), vec![Some("22".to_string())]);
+
+        // `e` with `group_num` extracts that group.
+        let grouped = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["(a)(b)"]),
+                ints(vec![Some(1)]),
+                ints(vec![Some(1)]),
+                optional_strings(vec![Some("ce")]),
+                ints(vec![Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(grouped), vec![Some("b".to_string())]);
+
+        // `e` alone defaults to group 1; a NULL parameter list is NULL.
+        let extracted = run(
+            StrFunction::RegexpSubstr,
+            vec![
+                strings_of(&["abc", "abc"]),
+                strings_of(&["(a)(b)", "(a)(b)"]),
+                ints(vec![Some(1), Some(1)]),
+                ints(vec![Some(1), Some(1)]),
+                optional_strings(vec![Some("e"), None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(extracted), vec![Some("a".to_string()), None]);
+    }
+
+    #[test]
+    fn regexp_substr_is_null_when_nothing_matches() {
+        let out = run(
+            StrFunction::RegexpSubstr,
+            vec![strings_of(&["abc"]), strings_of(&["z"])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![None]);
+    }
+
+    #[test]
+    fn regexp_substr_all_returns_a_json_array() {
+        let out = run(
+            StrFunction::RegexpSubstrAll,
+            vec![strings_of(&["a1b22c"]), strings_of(&["[0-9]+"])],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("[\"1\",\"22\"]".to_string())]);
+    }
+
+    #[test]
+    fn regexp_replace_defaults_to_every_occurrence() {
+        let out = run(
+            StrFunction::RegexpReplace,
+            vec![
+                strings_of(&["aaa", "aaa"]),
+                strings_of(&["a", "a"]),
+                strings_of(&["b", "b"]),
+                ints(vec![Some(1), Some(1)]),
+                // occurrence omitted (all) vs occurrence 2.
+                ints(vec![None, Some(2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("bbb".to_string()), Some("aba".to_string())]
+        );
+    }
+
+    #[test]
+    fn regexp_replace_expands_snowflake_back_references() {
+        let out = run(
+            StrFunction::RegexpReplace,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["(b)"]),
+                strings_of(&["[\\1]"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("a[b]c".to_string())]);
+    }
+
+    #[test]
+    fn like_uses_snowflake_escape_rules() {
+        // No ESCAPE: a backslash is not special, `%` stays a wildcard.
+        let plain = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["a%c", "a\\%c"]),
+                strings_of(&["a\\%c", "a\\%c"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(plain), vec![Some(false), Some(true)]);
+        // With ESCAPE, `!%` is a literal percent.
+        let escaped = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["a%c", "abc"]),
+                strings_of(&["a!%c", "a!%c"]),
+                optional_strings(vec![Some("!"), Some("!")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(escaped), vec![Some(true), Some(false)]);
+        // A NULL escape makes the row NULL.
+        let null_escape = run(
+            StrFunction::Like,
+            vec![
+                strings_of(&["abc"]),
+                strings_of(&["a%"]),
+                optional_strings(vec![None]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(booleans(null_escape), vec![None]);
+    }
+
+    #[test]
+    fn ilike_is_case_insensitive() {
+        let out = run(
+            StrFunction::ILike,
+            vec![strings_of(&["ABC"]), strings_of(&["abc"])],
+        )
+        .unwrap();
+        assert_eq!(booleans(out), vec![Some(true)]);
+    }
+
+    #[test]
+    fn position_defaults_to_the_start_and_returns_zero() {
+        // Without a `start` argument the search begins at 1.
+        let absent = run(
+            StrFunction::Position,
+            vec![
+                strings_of(&["b", "z", "", "é"]),
+                strings_of(&["abc", "abc", "abc", "héllo"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(absent), vec![Some(2), Some(0), Some(1), Some(2)]);
+        // A supplied `start` is honoured; past the end there is no match.
+        let supplied = run(
+            StrFunction::Position,
+            vec![
+                strings_of(&["b", "b"]),
+                strings_of(&["abc", "abc"]),
+                ints(vec![Some(3), Some(1)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(numbers(supplied), vec![Some(0), Some(2)]);
+    }
+
+    #[test]
+    fn position_with_a_null_argument_is_null() {
+        let out = run(
+            StrFunction::Position,
+            vec![strings_of(&["b"]), strings_of(&["abc"]), ints(vec![None])],
+        )
+        .unwrap();
+        assert_eq!(numbers(out), vec![None]);
     }
 }

@@ -5,9 +5,12 @@ and is deliberately *different* from what DataFusion's built-ins do, so these
 tests fail if the string layer is missing or if a `sf_str_*` call is bypassed.
 """
 
+import json
+
 import pytest
 
 TEXT_TYPE_CODE = 2
+ARRAY_TYPE_CODE = 10
 
 
 def one(connection, sql):
@@ -196,3 +199,120 @@ def test_nul_character_is_preserved(connection):
     cursor = connection.cursor()
     cursor.execute("SELECT LENGTH('a\\0b') AS l")
     assert cursor.fetchone()[0] == 3
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/rlike: the pattern is anchored at both ends.
+        ("SELECT RLIKE('ABC', 'ABC')", True),
+        ("SELECT RLIKE('xABCx', 'ABC')", False),
+        # ... and `parameters` selects case sensitivity.
+        ("SELECT REGEXP_LIKE('abc', 'ABC')", False),
+        ("SELECT REGEXP_LIKE('abc', 'ABC', 'i')", True),
+        ("SELECT 'xABCx' REGEXP 'ABC'", False),
+        ("SELECT 'ABC' NOT REGEXP 'ABC'", False),
+    ],
+)
+def test_rlike_semantics(connection, sql, expected):
+    assert one(connection, sql) is expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT REGEXP_COUNT('aXbXc', 'X')", 2),
+        ("SELECT REGEXP_COUNT('aXbXc', 'X', 2)", 2),
+        # option 0 = first character of the match, 1 = first character after it.
+        ("SELECT REGEXP_INSTR('aXbXc', 'X')", 2),
+        ("SELECT REGEXP_INSTR('aXbXc', 'X', 1, 2)", 4),
+        ("SELECT REGEXP_INSTR('aXbXc', 'X', 1, 1, 1)", 3),
+        ("SELECT REGEXP_INSTR('abc', 'z')", 0),
+    ],
+)
+def test_regexp_count_and_instr(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT REGEXP_SUBSTR('a1b22c', '[0-9]+')", "1"),
+        ("SELECT REGEXP_SUBSTR('a1b22c', '[0-9]+', 1, 2)", "22"),
+        # `e` extracts group 1; an explicit group_num implies it.
+        ("SELECT REGEXP_SUBSTR('abc', '(a)(b)', 1, 1, 'e')", "a"),
+        ("SELECT REGEXP_SUBSTR('abc', '(a)(b)', 1, 1, 'ce', 2)", "b"),
+        ("SELECT REGEXP_SUBSTR('abc', 'z')", None),
+    ],
+)
+def test_regexp_substr(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_regexp_substr_all_returns_an_array(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT REGEXP_SUBSTR_ALL('a1b22c', '[0-9]+') AS matches")
+    value = cursor.fetchone()[0]
+    assert json.loads(value) == ["1", "22"]
+    # ARRAY columns report the array wire type, like other semi-structured values.
+    assert cursor.description[0].type_code == ARRAY_TYPE_CODE
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # occurrence defaults to 0, which replaces *every* match.
+        ("SELECT REGEXP_REPLACE('aaa', 'a', 'b')", "bbb"),
+        ("SELECT REGEXP_REPLACE('aaa', 'a', 'b', 1, 2)", "aba"),
+        ("SELECT REGEXP_REPLACE('abc', '(b)', '[\\\\1]')", "a[b]c"),
+        ("SELECT REGEXP_REPLACE('abc', 'z', 'y')", "abc"),
+    ],
+)
+def test_regexp_replace(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT 'abc' LIKE 'a%'", True),
+        ("SELECT 'abc' LIKE 'a_c'", True),
+        ("SELECT 'ac' LIKE 'a_c'", False),
+        ("SELECT 'ABC' ILIKE 'abc'", True),
+        ("SELECT 'abc' NOT LIKE 'x%'", True),
+        # There is no default escape character: the backslash is literal.
+        ("SELECT 'a%c' LIKE 'a\\\\%c'", False),
+        # An explicit ESCAPE makes the wildcard literal.
+        ("SELECT 'a%c' LIKE 'a!%c' ESCAPE '!'", True),
+        # `%` matches a newline.
+        ("SELECT 'a\\nb' LIKE '%b'", True),
+        # ANY needs one pattern to match, ALL needs every pattern to match.
+        ("SELECT 'abc' LIKE ANY ('x%', 'a%')", True),
+        ("SELECT 'abc' LIKE ALL ('a%', '%c')", True),
+        ("SELECT 'abc' LIKE ALL ('a%', 'x%')", False),
+        # Precedence: the expansion must stay parenthesised.
+        ("SELECT 1 WHERE 'abc' LIKE ANY ('a%', 'x%') AND 1 = 1", 1),
+    ],
+)
+def test_like_family(connection, sql, expected):
+    value = one(connection, sql)
+    if isinstance(expected, bool):
+        assert value is expected
+    else:
+        assert value == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT POSITION('b', 'abc')", 2),
+        ("SELECT POSITION('b' IN 'abc')", 2),
+        ("SELECT CHARINDEX('b', 'abc')", 2),
+        # Not found is 0, not NULL; an empty needle is found immediately.
+        ("SELECT POSITION('z', 'abc')", 0),
+        ("SELECT CHARINDEX('', 'abc')", 1),
+        ("SELECT POSITION('b', 'abc', 3)", 0),
+    ],
+)
+def test_position_family(connection, sql, expected):
+    assert one(connection, sql) == expected

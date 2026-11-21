@@ -20,6 +20,7 @@ deltalake = { version = "1.1", features = ["datafusion", "nanosecond-timestamps"
 dotenv = "0.15"
 futures = "0.3"
 hex = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"
