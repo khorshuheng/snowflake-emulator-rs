@@ -747,7 +747,11 @@ Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 ```bash
 make setup-python    # uv sync: creates .venv from the lock (~2 MB, it hardlinks the cache)
 make test-python     # uv run --frozen python -m pytest tests/connector -n auto
+uv run pytest        # the same, for anything that types `pytest` directly
 ```
+
+`pyproject.toml` sets `addopts = "-n auto"`, so a plain `python -m pytest` from the
+repository root is parallel too; `-n 0` runs serially when debugging a failure.
 
 Run `make setup-python` in each checkout or worktree — do not copy a `.venv` between
 them: the console scripts embed the interpreter path and the hardlinks turn into

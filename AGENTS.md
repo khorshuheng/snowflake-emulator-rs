@@ -40,7 +40,10 @@ for what the Rust tests structurally cannot see:
 - Arrow result retrieval (`fetch_arrow_all`).
 
 Measured: ~235 tests, ~18 s serially and ~3.7 s under `pytest-xdist` (one emulator
-per worker; `make setup-python` then `make test-python`). Do not add a pure
+per worker). `pyproject.toml` sets `addopts = "-n auto"`, so a bare
+`python -m pytest` from the repository root is parallel too — no flag to remember;
+`-n 0` is the serial opt-out. `make setup-python` once per checkout creates the
+environment. Do not add a pure
 `SELECT … == value` case here — it belongs in Rust, and `tests/functions.rs` shows
 the shape.
 
