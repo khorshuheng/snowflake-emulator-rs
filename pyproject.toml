@@ -1,0 +1,20 @@
+[project]
+name = "snowflake-emulator-tests"
+version = "0"
+description = "Python test environment for the Snowflake emulator (connector compatibility suite)"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "pytest>=9.2",
+  "pytest-xdist>=3.8",
+  "snowflake-connector-python==5.2.0",
+  "pyarrow>=26.0.1",
+  "pandas>=3.1.1",
+]
+
+# The repository is a Rust workspace; this project exists only to pin the
+# environment the connector tests run in.
+[tool.uv]
+package = false

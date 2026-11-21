@@ -39,9 +39,17 @@ for what the Rust tests structurally cannot see:
 - File transfer through the driver: `PUT`/`GET`/`LIST`/`REMOVE`.
 - Arrow result retrieval (`fetch_arrow_all`).
 
-Measured: ~235 tests in ~32 s, dominated by a login per test (~40 ms each).
-Do not add a pure `SELECT … == value` case here — it belongs in Rust, and
-`tests/functions.rs` shows the shape.
+Measured: ~235 tests, ~18 s serially and ~3.7 s under `pytest-xdist` (one emulator
+per worker; `make setup-python` then `make test-python`). Do not add a pure
+`SELECT … == value` case here — it belongs in Rust, and `tests/functions.rs` shows
+the shape.
+
+The Python environment is managed by uv: `pyproject.toml` (dev group) and the
+committed `uv.lock` pin it. Add a dependency with `uv add --dev <package>` and
+commit the lock file, rather than installing into the venv by hand. Each worktree
+gets its own `.venv` via `make setup-python` — that is cheap (uv hardlinks its
+cache, ~2 MB) and never copy one, because copied console scripts keep the old
+interpreter path.
 
 Neither suite uses a Snowflake client crate on the Rust side, deliberately: a
 crate would test its own assumptions about the real service, not our emulator.

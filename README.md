@@ -741,19 +741,27 @@ Rust-side (engine in-process, ~450 tests in ~2 s):
 cargo test --all-targets
 ```
 
-Connector compatibility (requires `snowflake-connector-python` and `pytest`):
+Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
+`pyproject.toml` declares the dev group and `uv.lock` pins it.
 
 ```bash
-# using the sibling Python emulator's environment
-PYTHON=../snowflake-emulator/.venv/bin/python make test-python
+make setup-python    # uv sync: creates .venv from the lock (~2 MB, it hardlinks the cache)
+make test-python     # uv run --frozen python -m pytest tests/connector -n auto
 ```
+
+Run `make setup-python` in each checkout or worktree — do not copy a `.venv` between
+them: the console scripts embed the interpreter path and the hardlinks turn into
+real copies, which is how a stale `pytest` shebang happens. To put the environment
+somewhere else (CI, a shared cache), set `UV_PROJECT_ENVIRONMENT`; uv honours it for
+both `sync` and `run`.
 
 The suite starts the compiled binary on a free port with a temporary storage
 directory, then exercises what only a real driver can see: login and session
 parameters, `cursor.description` wire types, Arrow results, bind-parameter shapes,
-error mapping, and multi-session temporary tables. `make test-python` uses
-`pytest-xdist` (one emulator per worker) when it is installed and runs serially
-otherwise.
+error mapping, and multi-session temporary tables. `pytest-xdist` runs one worker
+(and therefore one emulator) per core, which takes the suite from ~18 s serially to
+~3.7 s; `make test-python PYTEST_WORKERS=8` pins the count, and
+`make test-python PYTHON=/path/to/python` runs against another interpreter.
 
 `AGENTS.md` records which behaviour belongs in which suite; the short version is
 that SQL semantics go in Rust and the client side of the wire goes in Python.
