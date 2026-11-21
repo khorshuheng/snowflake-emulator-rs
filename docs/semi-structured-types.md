@@ -218,6 +218,13 @@ SELECT src['salesperson']['name']  FROM car_sales;
 | `ARRAY_SIZE(arr)` | → `INTEGER` | Largest index + 1 (undefined slots counted); NULL → NULL; non-array VARIANT → NULL. |
 | `TYPEOF(e)` | → `VARCHAR` | Native type name (§7). |
 | `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. The value argument is wrapped like the constructors' values. |
+| `OBJECT_DELETE(obj, k [, k …])` | → `OBJECT` | Removes the given keys; a key that is absent is ignored. Only the separate-argument form is accepted — the docs define the `ARRAY`-of-keys form for `OBJECT_PICK` alone. |
+| `OBJECT_PICK(obj, k [, k …])` / `OBJECT_PICK(obj, arr)` | → `OBJECT` | Keeps the given keys, as separate arguments or as one `ARRAY`; absent keys are ignored [docs: `functions/object_pick`]. |
+| `OBJECT_AGG(k, v)` | → `OBJECT` | One object per group; a SQL-NULL key **or** value ignores the tuple; a duplicate key raises `Duplicate field key '…'`; an empty group gives `{}` (see the decision in §14). Both halves of the pair are wrapped like the constructors' values. |
+| `CHECK_JSON(expr)` | → `VARCHAR` | NULL for a valid document and for SQL NULL, otherwise the parser's message. A VARIANT that holds a *string* is checked by content, which is what the docs' example table shows [docs: `functions/check_json`]. |
+| `GET_IGNORE_CASE(obj, field_name)` | → `VARIANT` | Case-insensitive `GET` on an object; an empty `field_name` raises. |
+| `AS_BOOLEAN` / `AS_INTEGER` / `AS_DOUBLE` / `AS_REAL` | strict cast | The VARIANT must already hold that type — an INTEGER is *not* a DOUBLE (`IS_*` widens, `AS_*` does not) — so a mismatch returns NULL rather than an error [docs: `functions/as`]. `AS_INTEGER` is `NUMBER(38,0)` and raises past 38 digits, because a JSON integer can hold all of them. |
+| `AS_OBJECT` / `AS_ARRAY` / `AS_VARCHAR` | strict cast | Only a value of the matching type converts: `AS_VARCHAR` accepts the VARCHAR type alone (a JSON null, number or container yields NULL), and a VARCHAR argument stays a string, so `AS_OBJECT('{"a":1}')` is NULL. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
 
 ### Array functions (`engine/array_udf.rs`)
@@ -698,6 +705,31 @@ All phases are implemented, including Phase 6 (`FLATTEN`).
   `BOTH` (default) both.
 - `OUTER => TRUE` yields exactly one all-NULL row when the target expands to
   nothing (empty object/array or a scalar), and SQL NULL input yields no rows.
+
+### Fidelity pass over the remaining documented surface
+
+Added after the array layer landed, so the documented function list is complete
+except the families listed under *Remaining deviations*:
+
+| Function family | Notes |
+|---|---|
+| `CHECK_JSON`, `GET_IGNORE_CASE`, `OBJECT_DELETE`, `OBJECT_PICK`, `OBJECT_AGG` | new UDFs; `OBJECT_AGG` is an `AggregateUDF` and also works as a window function |
+| `AS_BOOLEAN`, `AS_INTEGER`, `AS_DOUBLE`/`AS_REAL` | strict type match; `AS_INTEGER` returns `NUMBER(38,0)` |
+| `AS_OBJECT`/`AS_ARRAY`/`AS_VARCHAR` | now read their argument as a *value* (`to_variant`-wrapped), so a VARCHAR argument stays a string and a JSON null is not a VARCHAR |
+| `PARSE_JSON(expr, 'd')` | last value of a duplicated key wins; `'s'` stays the default and an unknown parameter raises |
+| `GET_PATH` `:` separator | `parse_path` treats `:` like `.`; `is_bare_key` therefore quotes a key that contains one, so `v:"a:b"` stays a literal key |
+| `OBJECT_CONSTRUCT()` / `OBJECT_CONSTRUCT_KEEP_NULL()` | zero arguments give `{}` (a `Nullary` signature, like `ARRAY_CONSTRUCT()`) |
+| Return types | `GET`/`GET_PATH`/`GET_IGNORE_CASE` → `VARIANT`, `TO_ARRAY` → `ARRAY`, `TO_OBJECT`/`OBJECT_DELETE`/`OBJECT_PICK`/`OBJECT_AGG` → `OBJECT`, including through a window function |
+| `IS_DECIMAL`/`IS_DOUBLE` | widen towards the general numeric type, matching the docs' example table row for row |
+
+Two cases the docs leave open, decided here and pinned by tests:
+
+- `OBJECT_AGG` over a group with no rows returns `{}`, the choice `ARRAY_AGG`
+  makes here for `[]`; `GROUP BY` over no rows returns no rows.
+- `CHECK_JSON` reports the JSON parser's message (`EOF while parsing …`) rather
+  than Snowflake's wording (`misplaced }, pos 32`); the documented *shape* — NULL
+  when valid, a message when not — is preserved. An empty string counts as “no
+  document” (`NULL`), consistent with `PARSE_JSON`.
 
 ### Remaining deviations
 

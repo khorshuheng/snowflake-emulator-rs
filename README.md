@@ -501,11 +501,29 @@ as JSON, so `v:a = 'x'` matches a JSON string, `v:a = <varchar column>` works th
 same way, and `v:a = '1'` does **not** match the JSON number `1`. `IN`, `NOT IN`,
 `LIKE` and `ILIKE` are supported on variant expressions.
 
-Functions: `PARSE_JSON`, `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`,
+Functions: `PARSE_JSON` (with the optional `'s'`/`'d'` duplicate-key
+parameter), `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`, `CHECK_JSON`,
 `OBJECT_CONSTRUCT`, `OBJECT_CONSTRUCT_KEEP_NULL`, `OBJECT_KEYS`, `TYPEOF`,
 `IS_OBJECT`, `IS_ARRAY`, `IS_NULL_VALUE`, `STRIP_NULL_VALUE`, `OBJECT_INSERT`,
-`GET`, `GET_PATH`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `TO_ARRAY`,
-`TO_OBJECT`.
+`OBJECT_DELETE`, `OBJECT_PICK`, `OBJECT_AGG`, `GET`, `GET_PATH`,
+`GET_IGNORE_CASE`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `AS_BOOLEAN`,
+`AS_INTEGER`, `AS_DOUBLE`/`AS_REAL`, `TO_ARRAY`, `TO_OBJECT`.
+
+`GET_PATH` accepts `:` wherever `.` is allowed (`'vehicle[0]:make'`), and a
+quoted key that contains one stays literal (`v:"a:b"`). `ARRAY_CONSTRUCT()` and
+`OBJECT_CONSTRUCT()` take no arguments and return `[]` / `{}`.
+
+`OBJECT_INSERT`/`OBJECT_DELETE`/`OBJECT_PICK`/`OBJECT_AGG` split the documented
+work: `OBJECT_PICK` also accepts one `ARRAY` of keys, `OBJECT_DELETE` takes the
+keys as arguments only, and `OBJECT_AGG` ignores a NULL key or value, raises
+`Duplicate field key '…'` on a repeated key, and returns `{}` for a group with no
+rows (the choice `ARRAY_AGG` makes here for `[]`).
+
+The `IS_*` predicates widen towards the more general numeric type — an INTEGER
+is also a DECIMAL and a DOUBLE — while `AS_*` is strict: an INTEGER is not a
+DOUBLE, `AS_VARCHAR` accepts the VARCHAR type alone, and a type mismatch returns
+NULL rather than an error. `AS_INTEGER` is `NUMBER(38,0)`, so a 30-digit JSON
+integer survives it and anything past 38 digits raises.
 
 Array functions are complete apart from `BITMAP_TO_ARRAY` (which needs
 Snowflake's bitmap binary format) and the structured types:
@@ -587,6 +605,15 @@ Known limitations:
 - DataFusion requires unique projection expression names, so the same expression
   cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
   equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.
+- Not implemented: the higher-order functions (`FILTER`, `TRANSFORM`, `REDUCE`,
+  which also need lambda syntax), the typed-VARIANT predicates and casts
+  (`IS_DATE`, `IS_TIME`, `IS_TIMESTAMP_*`, `AS_DATE`, `AS_TIME`,
+  `AS_TIMESTAMP_*`, `AS_BINARY` — a DATE/TIME/TIMESTAMP stored in a VARIANT has
+  no JSON form, and `TYPEOF` has the same limitation), and
+  `OBJECT_CONSTRUCT(*)`/`(* ILIKE …)`/`(* EXCLUDE …)`.
+- `CHECK_JSON` reports the JSON parser's message rather than Snowflake's wording;
+  `PARSE_JSON` rejects the `undefined`/trailing-comma arrays that appear in some
+  doc examples (`[1, ,77]`), because a sparse array has no JSON form.
 
 `TIMESTAMP_TZ` storage and behavior:
 
