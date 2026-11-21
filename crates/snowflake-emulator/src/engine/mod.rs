@@ -1,4 +1,5 @@
 pub mod bindings;
+mod cast_rewrite;
 mod ddl_rewrite;
 mod flatten_rewrite;
 mod insert_rewrite;
@@ -1791,6 +1792,7 @@ impl Engine {
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await;
         str_rewrite::rewrite_statement(&mut statement);
+        cast_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
@@ -1959,6 +1961,7 @@ impl Engine {
         };
         for statement in &mut statements {
             str_rewrite::rewrite_statement(statement);
+            cast_rewrite::rewrite_statement(statement);
         }
         Ok(str_lex::escape_literals(
             &statements

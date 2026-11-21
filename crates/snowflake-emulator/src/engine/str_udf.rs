@@ -859,10 +859,9 @@ impl ScalarUDFImpl for StrUdf {
                     if let Some(limit) = limits.value(row) {
                         let limit = limit.max(0) as usize;
                         if value.chars().count() > limit {
-                            return Err(DataFusionError::Execution(format!(
-                                "String '{}' is too long and would be truncated",
-                                truncate_for_message(value)
-                            )));
+                            return Err(crate::error::EmulatorError::too_long_datafusion(
+                                &truncate_for_message(value),
+                            ));
                         }
                     }
                     output.push(Some(value.to_string()));

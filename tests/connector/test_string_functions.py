@@ -760,3 +760,46 @@ def test_collation_is_honoured_only_for_binary_specs(connection):
     with pytest.raises(Exception) as unsupported:
         one(connection, "SELECT 'ABC' COLLATE 'en-ci'")
     assert "not supported" in str(unsupported.value)
+
+
+def test_varchar_overflow_reports_snowflake_error_code(connection):
+    """The guard runs inside a UDF; the wire code must still be Snowflake's."""
+    import snowflake.connector
+
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_len_code (a VARCHAR(2))")
+    try:
+        for sql in [
+            "INSERT INTO str_len_code VALUES ('abcd')",
+            "INSERT INTO str_len_code SELECT 'abcdef'",
+        ]:
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as failure:
+                cursor.execute(sql)
+            assert failure.value.errno == 100078, failure.value
+            assert failure.value.sqlstate == "22001", failure.value
+            assert "too long and would be truncated" in str(failure.value)
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_len_code")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # NUMBER(p,s) is not a type the planner knows; it maps to DECIMAL(p,s).
+        ("SELECT CAST(123.456 AS NUMBER(6,2))", 123.46),
+        ("SELECT CAST('123.456' AS NUMBER(6,2))", 123.46),
+        ("SELECT TO_NUMBER('1.5', 6, 2)", 1.5),
+        # Bare NUMBER is NUMBER(38, 0), which rounds.
+        ("SELECT CAST(2.5 AS NUMBER(38))", 3),
+        ("SELECT CAST(1 AS BYTEINT)", 1),
+    ],
+)
+def test_number_casts(connection, sql, expected):
+    value = one(connection, sql)
+    assert float(value) == expected
+
+
+def test_to_char_of_a_cast_decimal(connection):
+    """A decimal produced by CAST goes through TO_CHAR with its scale intact."""
+    assert one(connection, "SELECT TO_CHAR(CAST(123.45 AS NUMBER(5,2)))") == "123.45"
+    assert one(connection, "SELECT TO_CHAR(TO_NUMBER('1.5', 6, 2))") == "1.50"

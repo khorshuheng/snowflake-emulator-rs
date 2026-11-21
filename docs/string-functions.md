@@ -862,6 +862,17 @@ NULL**. `COLLATE` is honoured only where the emulator already matches Snowflake
 (`utf8`, `en-cs`, `binary`); a spec that would change comparison results
 (`en-ci`, any UTF-8 collation) raises instead of silently comparing byte-wise.
 
+### What landed — phase 5c (error typing and cast targets)
+
+| File | Change |
+|---|---|
+| `error.rs` | `TextTooLong` is now recovered **by type**: the guard returns `DataFusionError::External(EmulatorError::TextTooLong)`, and `EmulatorError::code`/`sql_state` walk the `source()` chain for the variant. The message match is kept only as a fallback for `deltalake`, which stringifies some write-path errors. |
+| `engine/cast_rewrite.rs` | New: casts whose target is a `DataType::Custom` — `NUMBER`/`NUMBER(p[,s])`, `BYTEINT`, `VARCHAR2(n)`, `NVARCHAR2(n)` — and `TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` become planable types. `NUMBER` maps to `DECIMAL(38,0)`, `NUMBER(p)` to `DECIMAL(p,0)`. Names the parser already knows (`STRING`, `INT`, `DOUBLE`, `NUMERIC`, `DATETIME`, …) are left alone. |
+
+So `TO_CHAR(CAST(123.45 AS NUMBER(5,2)))` — the case that motivated the phase —
+now returns `123.45`, and `INSERT` into a `VARCHAR(n)` reports
+`100078 (22001)` on both the `VALUES` and `INSERT … SELECT` paths.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -911,12 +922,15 @@ NULL**. `COLLATE` is honoured only where the emulator already matches Snowflake
 21. `TO_CHAR` supports numeric values only *without* a format model; a numeric
     format string (`'999,990.00'`) is rejected with a clear error rather than
     silently ignored. `TO_CHAR` of a `VARIANT` is handled by `json_rewrite`
-    (`sf_json_text`), not here.
+    (`sf_json_text`), not here. `CAST(x AS NUMBER(p,s))` is supported through
+    `cast_rewrite`, so a cast decimal formats with its scale intact.
 22. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; the
     `ON OVERFLOW` clause is not modelled.
 23. `HASH_AGG` is self-consistent (see deviation 17) and reports `0` for an empty
     group.
-24. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+24. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
+    Snowflake's own precision/scale *limits* are not enforced beyond `DECIMAL`'s.
+25. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 
