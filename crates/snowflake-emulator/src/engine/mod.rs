@@ -1,6 +1,7 @@
 pub mod bindings;
 mod insert_rewrite;
 pub mod session;
+mod stage;
 mod tz_rewrite;
 mod tz_udf;
 
@@ -36,6 +37,18 @@ use self::bindings::{
 };
 use self::session::Session;
 
+/// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
+///
+/// The SQL API does not implement file transfer, so the REST handlers use this
+/// to reject those statements before execution.
+pub fn file_transfer_statement(sql: &str) -> Result<Option<&'static str>, EmulatorError> {
+    Ok(match stage::parse_text_command(sql)? {
+        Some(stage::TextStageCommand::Put(_)) => Some("PUT"),
+        Some(stage::TextStageCommand::Get(_)) => Some("GET"),
+        _ => None,
+    })
+}
+
 #[derive(Clone)]
 pub struct Engine {
     catalog: Arc<CatalogStore>,
@@ -63,6 +76,15 @@ impl Engine {
         session: &mut Session,
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        if let Some(command) = stage::parse_text_command(request.sql)? {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Unknown,
+                ));
+            }
+            return self.execute_text_stage_command(session, command).await;
+        }
         let dialect = SnowflakeDialect {};
         let normalized = normalize_timestamp_tz_literals(request.sql);
         let statements = Parser::parse_sql(&dialect, &normalized)?;
@@ -131,14 +153,31 @@ impl Engine {
                     .await
             }
             Statement::CreateTable(create) => self.create_table(session, create, request).await,
+            Statement::CreateStage { .. } => self.create_stage(session, statement).await,
+            Statement::List(staging) => {
+                self.list_stage(session, &staging.stage, staging.pattern.as_ref())
+                    .await
+            }
+            Statement::Remove(staging) => {
+                self.remove_stage_files(session, &staging.stage, staging.pattern.as_ref())
+                    .await
+            }
+            Statement::CopyIntoSnowflake { .. } => self.copy_into(session, statement).await,
             Statement::Drop {
                 object_type,
                 if_exists,
                 names,
                 ..
             } => {
-                self.drop_objects(session, object_type, *if_exists, names)
-                    .await
+                if matches!(
+                    object_type,
+                    datafusion::sql::sqlparser::ast::ObjectType::Stage
+                ) {
+                    self.drop_stage(session, names, *if_exists).await
+                } else {
+                    self.drop_objects(session, object_type, *if_exists, names)
+                        .await
+                }
             }
             Statement::AlterTable(alter) => {
                 self.alter_table(session, &alter.name, &alter.operations)
@@ -170,6 +209,13 @@ impl Engine {
                 ))
             }
             Statement::ShowTables { .. } => self.show_tables(session).await,
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("STAGES")) =>
+            {
+                self.show_stages(session).await
+            }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
             Statement::ExplainTable { table_name, .. } => {
@@ -920,6 +966,11 @@ impl Engine {
         kind: StatementKind,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        if let Some(target) = stage::query_reads_stage(statement) {
+            return Err(EmulatorError::Unsupported(format!(
+                "SELECT from stage '{target}' is not implemented; use COPY INTO or GET"
+            )));
+        }
         let mut statement = statement.clone();
         self.rewrite_tz_projection(session, &mut statement).await?;
         tracing::debug!("rewritten query: {statement}");

@@ -11,6 +11,8 @@ pub enum EmulatorError {
     ObjectNotFound(String),
     #[error("Table '{0}' already exists.")]
     TableExists(String),
+    #[error("Stage '{0}' already exists.")]
+    StageExists(String),
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
     #[error("Invalid identifier: {0}")]
@@ -38,6 +40,7 @@ impl EmulatorError {
         match self {
             Self::ObjectNotFound(_) => "42S02",
             Self::TableExists(_) => "42S01",
+            Self::StageExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
@@ -50,6 +53,7 @@ impl EmulatorError {
         match self {
             Self::ObjectNotFound(_) => "002003",
             Self::TableExists(_) => "002002",
+            Self::StageExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
