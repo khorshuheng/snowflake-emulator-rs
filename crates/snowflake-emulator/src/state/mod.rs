@@ -33,11 +33,14 @@ impl AppState {
         let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
         let idle_timeout = (config.sessions.idle_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(config.sessions.idle_timeout_secs));
+        let max_lifetime = (config.sessions.max_lifetime_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.sessions.max_lifetime_secs));
         let sessions = Arc::new(SessionManager::new(
             Arc::clone(&catalog),
             config.snowflake.clone(),
             config.sessions.max_sessions,
             idle_timeout,
+            max_lifetime,
         ));
         sessions.spawn_reaper();
         let statements = Arc::new(StatementStore::new(config.statements.max_cached_statements));

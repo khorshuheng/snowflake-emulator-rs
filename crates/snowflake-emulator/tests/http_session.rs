@@ -97,6 +97,75 @@ async fn login_checks_configured_credentials() {
     let master = value["data"]["masterToken"].as_str().unwrap();
     assert!(!token.is_empty());
     assert_ne!(token, master);
+
+    // A configured credential check cannot be bypassed by omitting the token.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/queries/v1/query-request",
+        None,
+        json!({"sqlText": "SELECT 1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], false);
+    assert_eq!(value["code"], "390100");
+
+    // The SQL API is also closed when credentials are configured, even without
+    // a separate api_token.
+    let (status, _) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "SELECT 1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A login-issued session token is accepted as SQL API authentication.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        Some(snowflake_token(token)),
+        json!({"statement": "SELECT 1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let handle = value["statementHandle"].as_str().unwrap();
+
+    let (status, _) = call(
+        &server.app,
+        Method::GET,
+        &format!("/api/v2/statements/{handle}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &server.app,
+        Method::GET,
+        &format!("/api/v2/statements/{handle}"),
+        Some(snowflake_token(token)),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // ISSUE cannot mint a session without the login credentials.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/session/token",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], false);
+    assert_eq!(value["code"], "390100");
 }
 
 #[tokio::test]
@@ -120,6 +189,36 @@ async fn session_tokens_gate_queries_and_renewal() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], true, "{value}");
+
+    // Results are bound to the creating session.
+    let (_, value) = call(
+        &server.app,
+        Method::POST,
+        "/queries/v1/query-request",
+        Some(snowflake_token(&token)),
+        json!({"sqlText": "SELECT * FROM kept"}),
+    )
+    .await;
+    let handle = value["data"]["queryId"].as_str().unwrap().to_string();
+    let (_, value) = call(
+        &server.app,
+        Method::GET,
+        &format!("/queries/{handle}/result"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(value["success"], false);
+    assert_eq!(value["code"], "390100");
+    let (_, value) = call(
+        &server.app,
+        Method::GET,
+        &format!("/queries/{handle}/result"),
+        Some(snowflake_token(&token)),
+        Value::Null,
+    )
+    .await;
     assert_eq!(value["success"], true, "{value}");
 
     let (_, value) = call(
@@ -164,6 +263,16 @@ async fn session_tokens_gate_queries_and_renewal() {
         "/queries/v1/query-request",
         Some(snowflake_token(&renewed)),
         json!({"sqlText": "SELECT * FROM kept"}),
+    )
+    .await;
+    assert_eq!(value["success"], true, "{value}");
+
+    let (_, value) = call(
+        &server.app,
+        Method::GET,
+        &format!("/queries/{handle}/result"),
+        Some(snowflake_token(&renewed)),
+        Value::Null,
     )
     .await;
     assert_eq!(value["success"], true, "{value}");

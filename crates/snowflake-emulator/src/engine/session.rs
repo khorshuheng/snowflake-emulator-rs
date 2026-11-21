@@ -8,6 +8,7 @@ use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionConfig;
 use uuid::Uuid;
 
+use crate::catalog::validate_path_identifier;
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
 use crate::model::types::TimestampTypeMapping;
@@ -43,6 +44,8 @@ impl Session {
     ) -> Result<Self, crate::error::EmulatorError> {
         let database = defaults.default_database.to_uppercase();
         let schema = defaults.default_schema.to_uppercase();
+        validate_path_identifier("database", &database)?;
+        validate_path_identifier("schema", &schema)?;
         let warehouse = defaults.default_warehouse.clone();
         let role = defaults.default_role.clone();
         let timezone = defaults.default_timezone.clone();
@@ -52,7 +55,7 @@ impl Session {
         // by a client-supplied token, so a token can never escape `.sf_temp`.
         let identity = Uuid::new_v4();
         let master_token = Uuid::new_v4().to_string();
-        let session_id = (identity.as_u128() % 9_000_000_000_000_000_000) as u64;
+        let session_id = (identity.as_u128() % 9_007_199_254_740_991) as u64;
         let temp = Arc::new(TempStore::new(
             catalog.root().join(TEMP_ROOT).join(identity.to_string()),
         ));
@@ -137,11 +140,13 @@ impl Session {
     }
 
     pub fn use_database(&mut self, database: &str) -> Result<(), crate::error::EmulatorError> {
+        validate_path_identifier("database", database)?;
         self.database = database.to_uppercase();
         self.rebuild_context()
     }
 
     pub fn use_schema(&mut self, schema: &str) -> Result<(), crate::error::EmulatorError> {
+        validate_path_identifier("schema", schema)?;
         self.schema = schema.to_uppercase();
         self.rebuild_context()
     }

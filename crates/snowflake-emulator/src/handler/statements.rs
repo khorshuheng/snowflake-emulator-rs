@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::dto::statements::{ErrorResponse, StatementRequest, StatementResponse};
 use crate::engine::ExecuteRequest;
-use crate::handler::api_token_valid;
+use crate::handler::sql_api_authorized;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, Default)]
@@ -28,7 +28,7 @@ pub async fn submit_statement(
     headers: HeaderMap,
     Json(body): Json<StatementRequest>,
 ) -> Response {
-    if !api_token_valid(&state.config, &headers) {
+    if !sql_api_authorized(&state, &headers).await {
         return unauthorized();
     }
     if let Ok(Some(name)) = crate::engine::file_transfer_statement(&body.statement) {
@@ -79,7 +79,7 @@ pub async fn submit_statement(
     match outcome {
         Ok(result) => {
             session.last_query_id = Some(result.handle.clone());
-            state.statements.put(result.clone());
+            state.statements.put(result.clone(), None);
             if query.async_.unwrap_or(false) {
                 let value = json!({
                     "statementHandle": result.handle,
@@ -106,7 +106,7 @@ pub async fn get_statement(
     Query(query): Query<PartitionQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !api_token_valid(&state.config, &headers) {
+    if !sql_api_authorized(&state, &headers).await {
         return unauthorized();
     }
     let Some(result) = state.statements.get(&handle) else {
@@ -145,7 +145,7 @@ pub async fn cancel_statement(
     Path(handle): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !api_token_valid(&state.config, &headers) {
+    if !sql_api_authorized(&state, &headers).await {
         return unauthorized();
     }
     Json(json!({"success": true, "message": format!("Statement {handle} is already complete.")}))

@@ -488,6 +488,7 @@ impl Engine {
         match use_statement {
             Use::Database(name) => {
                 let database = object_name_last(name);
+                crate::catalog::validate_path_identifier("database", &database)?;
                 // Snowflake refuses to switch to a database that does not exist.
                 self.require_namespace_database(&database).await?;
                 session.use_database(&database)?;
@@ -496,10 +497,13 @@ impl Engine {
                 let parts = object_name_parts(name);
                 match parts.as_slice() {
                     [schema] => {
+                        crate::catalog::validate_path_identifier("schema", schema)?;
                         self.require_namespace(&session.database, schema).await?;
                         session.use_schema(schema)?;
                     }
                     [database, schema] => {
+                        crate::catalog::validate_path_identifier("database", database)?;
+                        crate::catalog::validate_path_identifier("schema", schema)?;
                         self.require_namespace(database, schema).await?;
                         session.use_database(database)?;
                         session.use_schema(schema)?;
@@ -536,6 +540,7 @@ impl Engine {
         transient: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let database = object_name_last(name);
+        crate::catalog::validate_path_identifier("database", &database)?;
         let exists = self
             .catalog
             .database_names()
@@ -1019,6 +1024,7 @@ impl Engine {
                 }
                 ObjectType::Database => {
                     let database = object_name_last(name);
+                    crate::catalog::validate_path_identifier("database", &database)?;
                     session.temp().drop_database(&database)?;
                     let removed = self.catalog.drop_database(&database).await?;
                     if !removed && !if_exists {
@@ -3704,16 +3710,18 @@ fn resolve_table_name(
     session: &Session,
 ) -> Result<(String, String, String), EmulatorError> {
     let parts = object_name_parts(name);
-    match parts.as_slice() {
-        [table] => Ok((
+    let resolved = match parts.as_slice() {
+        [table] => (
             session.database.clone(),
             session.schema.clone(),
             table.clone(),
-        )),
-        [schema, table] => Ok((session.database.clone(), schema.clone(), table.clone())),
-        [database, schema, table] => Ok((database.clone(), schema.clone(), table.clone())),
-        _ => Err(EmulatorError::InvalidIdentifier(name.to_string())),
-    }
+        ),
+        [schema, table] => (session.database.clone(), schema.clone(), table.clone()),
+        [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+        _ => return Err(EmulatorError::InvalidIdentifier(name.to_string())),
+    };
+    crate::catalog::CatalogStore::validate_table_path(&resolved.0, &resolved.1, &resolved.2)?;
+    Ok(resolved)
 }
 
 fn resolve_schema_name(
@@ -3721,11 +3729,14 @@ fn resolve_schema_name(
     session: &Session,
 ) -> Result<(String, String), EmulatorError> {
     let parts = object_name_parts(name);
-    match parts.as_slice() {
-        [schema] => Ok((session.database.clone(), schema.clone())),
-        [database, schema] => Ok((database.clone(), schema.clone())),
-        _ => Err(EmulatorError::InvalidIdentifier(name.to_string())),
-    }
+    let resolved = match parts.as_slice() {
+        [schema] => (session.database.clone(), schema.clone()),
+        [database, schema] => (database.clone(), schema.clone()),
+        _ => return Err(EmulatorError::InvalidIdentifier(name.to_string())),
+    };
+    crate::catalog::validate_path_identifier("database", &resolved.0)?;
+    crate::catalog::validate_path_identifier("schema", &resolved.1)?;
+    Ok(resolved)
 }
 
 fn object_name_parts(name: &ObjectName) -> Vec<String> {

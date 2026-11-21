@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use async_trait::async_trait;
@@ -33,6 +34,9 @@ pub const TEMP_ROOT: &str = ".sf_temp";
 pub struct TempStore {
     root: PathBuf,
     databases: RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>,
+    /// Number of requests currently using this namespace. Namespace drops skip
+    /// active sessions instead of deleting files under a running scan.
+    active: Arc<AtomicUsize>,
 }
 
 impl TempStore {
@@ -40,7 +44,18 @@ impl TempStore {
         Self {
             root,
             databases: RwLock::new(HashMap::new()),
+            active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Shared with the session's lease counter, so a namespace drop can tell
+    /// whether a statement is in flight.
+    pub fn active(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
     }
 
     pub fn database(&self, name: &str) -> Option<Arc<MemoryCatalogProvider>> {
@@ -63,6 +78,7 @@ impl TempStore {
         properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
+        super::CatalogStore::validate_table_path(database, schema, table)?;
         if columns.is_empty() {
             return Err(EmulatorError::Unsupported(format!(
                 "no columns were defined for temporary table {table}"
@@ -134,6 +150,7 @@ impl TempStore {
         properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
+        super::CatalogStore::validate_table_path(database, schema, table)?;
         let schema_provider = self.ensure_schema(database, schema)?;
         let key = normalize(table);
         if let Some(existing) = schema_provider.table(&key).await? {
@@ -169,6 +186,7 @@ impl TempStore {
         table: &str,
         provider: Arc<dyn TableProvider>,
     ) -> Result<(), EmulatorError> {
+        super::CatalogStore::validate_table_path(database, schema, table)?;
         let schema_provider = self.ensure_schema(database, schema)?;
         let key = normalize(table);
         if schema_provider.table_exist(&key) {
@@ -184,6 +202,7 @@ impl TempStore {
         schema: &str,
         table: &str,
     ) -> Result<bool, EmulatorError> {
+        super::CatalogStore::validate_table_path(database, schema, table)?;
         let Some(catalog) = self.database(database) else {
             return Ok(false);
         };
@@ -229,6 +248,8 @@ impl TempStore {
 
     /// Remove the temporary tables of one schema, used by `DROP SCHEMA`.
     pub fn drop_schema(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
+        super::validate_path_identifier("database", database)?;
+        super::validate_path_identifier("schema", schema)?;
         let database_key = normalize(database);
         let schema_key = normalize(schema);
         if let Some(catalog) = self.database(&database_key) {
@@ -243,6 +264,7 @@ impl TempStore {
 
     /// Remove the temporary tables of one database, used by `DROP DATABASE`.
     pub fn drop_database(&self, database: &str) -> Result<(), EmulatorError> {
+        super::validate_path_identifier("database", database)?;
         let database_key = normalize(database);
         if let Ok(mut databases) = self.databases.write() {
             databases.remove(&database_key);
@@ -387,7 +409,11 @@ impl CatalogProvider for TempCatalog {
         }
         match (self.base.schema(name), self.temp.schema(name)) {
             (Some(base), Some(temp)) => Some(Arc::new(TempSchema { base, temp })),
-            (base, _) => base,
+            // The temporary namespace may outlive the shared database/schema
+            // (for example a namespace drop skipped because the session was
+            // active). Keep the temporary schema visible in that case.
+            (_, Some(temp)) => Some(temp),
+            (base, None) => base,
         }
     }
 

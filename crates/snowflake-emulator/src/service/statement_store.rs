@@ -11,7 +11,15 @@ pub struct StatementStore {
 #[derive(Default)]
 struct StoreState {
     order: VecDeque<String>,
-    entries: HashMap<String, QueryResult>,
+    entries: HashMap<String, StoredStatement>,
+}
+
+#[derive(Clone)]
+struct StoredStatement {
+    result: QueryResult,
+    /// Stable master token of the session that created the result. `None` for
+    /// the SQL API (which uses its own token) or a tokenless dev request.
+    owner: Option<String>,
 }
 
 impl StatementStore {
@@ -22,10 +30,14 @@ impl StatementStore {
         }
     }
 
-    pub fn put(&self, result: QueryResult) {
+    pub fn put(&self, result: QueryResult, owner: Option<String>) {
         let handle = result.handle.clone();
         let mut state = self.state.lock().expect("statement store lock");
-        if state.entries.insert(handle.clone(), result).is_none() {
+        if state
+            .entries
+            .insert(handle.clone(), StoredStatement { result, owner })
+            .is_none()
+        {
             state.order.push_back(handle);
         }
         while self.max > 0 && state.entries.len() > self.max {
@@ -43,6 +55,17 @@ impl StatementStore {
             .expect("statement store lock")
             .entries
             .get(handle)
-            .cloned()
+            .map(|entry| entry.result.clone())
+    }
+
+    /// `None` when the handle is unknown, `Some(None)` for a result with no
+    /// owning session.
+    pub fn owner(&self, handle: &str) -> Option<Option<String>> {
+        self.state
+            .lock()
+            .expect("statement store lock")
+            .entries
+            .get(handle)
+            .map(|entry| entry.owner.clone())
     }
 }

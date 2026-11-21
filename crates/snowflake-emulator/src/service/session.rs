@@ -20,14 +20,20 @@ struct Entry {
     session: Arc<Mutex<Session>>,
     in_use: Arc<AtomicUsize>,
     master_token: String,
+    created_at: Instant,
 }
 
 impl Entry {
-    fn new(session: Arc<Mutex<Session>>, master_token: String) -> Self {
+    fn new(
+        session: Arc<Mutex<Session>>,
+        master_token: String,
+        in_use: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             session,
-            in_use: Arc::new(AtomicUsize::new(0)),
+            in_use,
             master_token,
+            created_at: Instant::now(),
         }
     }
 }
@@ -67,6 +73,7 @@ pub struct SessionManager {
     defaults: SnowflakeConfig,
     max_sessions: usize,
     idle_timeout: Option<Duration>,
+    max_lifetime: Option<Duration>,
     /// Session token -> entry.
     sessions: RwLock<HashMap<String, Entry>>,
     /// Master token -> entry. Stable across session-token renewal.
@@ -79,12 +86,14 @@ impl SessionManager {
         defaults: SnowflakeConfig,
         max_sessions: usize,
         idle_timeout: Option<Duration>,
+        max_lifetime: Option<Duration>,
     ) -> Self {
         Self {
             catalog,
             defaults,
             max_sessions,
             idle_timeout,
+            max_lifetime,
             sessions: RwLock::new(HashMap::new()),
             masters: RwLock::new(HashMap::new()),
         }
@@ -98,8 +107,11 @@ impl SessionManager {
             Arc::clone(&self.catalog),
             &self.defaults,
         )?));
-        let master_token = session.lock().await.master_token.clone();
-        let entry = Entry::new(Arc::clone(&session), master_token.clone());
+        let (master_token, in_use) = {
+            let session = session.lock().await;
+            (session.master_token.clone(), session.temp().active())
+        };
+        let entry = Entry::new(Arc::clone(&session), master_token.clone(), in_use);
         {
             let mut sessions = self.sessions.write().await;
             sessions.insert(token.clone(), entry.clone());
@@ -120,41 +132,54 @@ impl SessionManager {
     /// lease.
     pub async fn ephemeral(&self) -> Result<SessionLease, EmulatorError> {
         let token = Uuid::new_v4().to_string();
-        let session = Arc::new(Mutex::new(Session::new(
-            token,
-            Arc::clone(&self.catalog),
-            &self.defaults,
-        )?));
-        // Start at one so the release guard has something to decrement.
-        let in_use = Arc::new(AtomicUsize::new(1));
-        let guard = Arc::clone(&session).lock_owned().await;
-        Ok(SessionLease {
-            guard,
-            _release: InUseGuard(in_use),
-        })
+        let session = Session::new(token, Arc::clone(&self.catalog), &self.defaults)?;
+        let active = session.temp().active();
+        active.fetch_add(1, Ordering::AcqRel);
+        let session = Arc::new(Mutex::new(session));
+        // Create the guard before the await so cancellation cannot leak the
+        // counter.
+        let release = InUseGuard(active);
+        Ok(self.lease(session, release).await)
     }
 
     /// Resolve a session token. Unknown tokens are rejected, never recreated.
     pub async fn acquire(&self, token: &str) -> Result<SessionLease, EmulatorError> {
-        let (session, in_use) = {
+        let (session, release, expired) = {
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(token)
                 .cloned()
                 .ok_or(EmulatorError::SessionExpired)?;
-            // Reserve the entry while the map is locked, so eviction can never
-            // observe it as idle between the lookup and the mutex acquisition.
+            let expired = self.expired(&entry);
+            // Reserve the entry while the map is locked and create the release
+            // guard before any await, so a dropped request cannot leak the
+            // in-use counter.
             entry.in_use.fetch_add(1, Ordering::AcqRel);
-            (Arc::clone(&entry.session), Arc::clone(&entry.in_use))
+            (
+                Arc::clone(&entry.session),
+                InUseGuard(Arc::clone(&entry.in_use)),
+                expired,
+            )
         };
-        Ok(self.lease(session, in_use).await)
+        if expired {
+            return Err(EmulatorError::SessionExpired);
+        }
+        Ok(self.lease(session, release).await)
     }
 
-    async fn lease(&self, session: Arc<Mutex<Session>>, in_use: Arc<AtomicUsize>) -> SessionLease {
+    fn expired(&self, entry: &Entry) -> bool {
+        self.max_lifetime
+            .is_some_and(|lifetime| entry.created_at.elapsed() >= lifetime)
+    }
+
+    /// Lease an entry whose in-use counter has already been incremented. The
+    /// release guard is created by the caller *before* any await, so a dropped
+    /// request cannot leak the counter while waiting for the session mutex.
+    async fn lease(&self, session: Arc<Mutex<Session>>, release: InUseGuard) -> SessionLease {
         let guard = session.lock_owned().await;
         let mut lease = SessionLease {
             guard,
-            _release: InUseGuard(in_use),
+            _release: release,
         };
         lease.touch();
         lease
@@ -167,29 +192,34 @@ impl SessionManager {
         &self,
         presented: &str,
         old_session_token: Option<&str>,
-    ) -> Result<Entry, EmulatorError> {
+    ) -> Result<(Entry, InUseGuard), EmulatorError> {
         {
             let masters = self.masters.read().await;
             if let Some(entry) = masters.get(presented) {
-                entry.in_use.fetch_add(1, Ordering::AcqRel);
-                return Ok(entry.clone());
+                return self.reserve_entry(entry);
             }
         }
         {
             let sessions = self.sessions.read().await;
             if let Some(entry) = sessions.get(presented) {
-                entry.in_use.fetch_add(1, Ordering::AcqRel);
-                return Ok(entry.clone());
+                return self.reserve_entry(entry);
             }
         }
         if let Some(old) = old_session_token {
             let sessions = self.sessions.read().await;
             if let Some(entry) = sessions.get(old) {
-                entry.in_use.fetch_add(1, Ordering::AcqRel);
-                return Ok(entry.clone());
+                return self.reserve_entry(entry);
             }
         }
         Err(EmulatorError::SessionExpired)
+    }
+
+    fn reserve_entry(&self, entry: &Entry) -> Result<(Entry, InUseGuard), EmulatorError> {
+        if self.expired(entry) {
+            return Err(EmulatorError::SessionExpired);
+        }
+        entry.in_use.fetch_add(1, Ordering::AcqRel);
+        Ok((entry.clone(), InUseGuard(Arc::clone(&entry.in_use))))
     }
 
     /// Renew a session token without touching session state or temporary
@@ -200,10 +230,8 @@ impl SessionManager {
         presented: &str,
         old_session_token: Option<&str>,
     ) -> Result<(String, SessionLease), EmulatorError> {
-        let entry = self.reserve(presented, old_session_token).await?;
-        let lease = self
-            .lease(Arc::clone(&entry.session), Arc::clone(&entry.in_use))
-            .await;
+        let (entry, release) = self.reserve(presented, old_session_token).await?;
+        let lease = self.lease(Arc::clone(&entry.session), release).await;
         self.rotate(entry, lease).await
     }
 
@@ -256,12 +284,12 @@ impl SessionManager {
         }
     }
 
-    /// Drop sessions that have been idle for longer than the configured
-    /// timeout. Called by the background reaper.
+    /// Drop sessions that have been idle too long or outlived the absolute
+    /// lifetime. Called by the background reaper.
     pub async fn reap_idle(&self) {
-        let Some(idle) = self.idle_timeout else {
+        if self.idle_timeout.is_none() && self.max_lifetime.is_none() {
             return;
-        };
+        }
         let victims = {
             let mut sessions = self.sessions.write().await;
             let mut masters = self.masters.write().await;
@@ -273,7 +301,10 @@ impl SessionManager {
                 let Ok(guard) = entry.session.try_lock() else {
                     return true;
                 };
-                if guard.last_used.elapsed() < idle {
+                let idle = self
+                    .idle_timeout
+                    .is_some_and(|idle| guard.last_used.elapsed() >= idle);
+                if !self.expired(entry) && !idle {
                     return true;
                 }
                 drop(guard);
@@ -289,14 +320,20 @@ impl SessionManager {
         }
     }
 
-    /// Spawn the idle-session reaper. The tick is capped at one minute so short
-    /// test timeouts still fire promptly.
+    /// Spawn the session reaper. The tick is capped at one minute so short test
+    /// timeouts still fire promptly.
     pub fn spawn_reaper(self: &Arc<Self>) {
-        let Some(idle) = self.idle_timeout else {
+        let interval = match (self.idle_timeout, self.max_lifetime) {
+            (Some(idle), Some(lifetime)) => Some(idle.min(lifetime)),
+            (Some(idle), None) => Some(idle),
+            (None, Some(lifetime)) => Some(lifetime),
+            (None, None) => None,
+        };
+        let Some(interval) = interval else {
             return;
         };
         let manager = Arc::clone(self);
-        let tick = idle
+        let tick = interval
             .min(Duration::from_secs(60))
             .max(Duration::from_secs(1));
         tokio::spawn(async move {

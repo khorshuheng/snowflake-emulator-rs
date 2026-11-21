@@ -31,6 +31,8 @@ pub enum EmulatorError {
     NoNamespace,
     #[error("Session token is invalid or expired.")]
     SessionExpired,
+    #[error("Authentication required.")]
+    AuthenticationRequired,
     #[error(transparent)]
     DataFusion(DataFusionError),
     #[error(transparent)]
@@ -104,6 +106,7 @@ impl EmulatorError {
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
             Self::SessionExpired => "08001",
+            Self::AuthenticationRequired => "28000",
             _ => "42000",
         }
     }
@@ -126,6 +129,7 @@ impl EmulatorError {
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             Self::SessionExpired => "390112",
+            Self::AuthenticationRequired => "390100",
             _ => "100132",
         }
     }

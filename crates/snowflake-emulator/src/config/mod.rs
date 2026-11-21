@@ -26,6 +26,8 @@ max_cached_statements = 500
 max_sessions = 1000
 # Idle sessions are reaped after this many seconds. 0 disables expiry.
 idle_timeout_secs = 14400
+# Absolute session lifetime; renewal cannot extend it. 0 disables the cap.
+max_lifetime_secs = 86400
 
 [auth]
 # Leave both empty to accept any credentials (local development default).
@@ -114,10 +116,16 @@ pub struct SessionsConfig {
     pub max_sessions: usize,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    #[serde(default = "default_max_lifetime_secs")]
+    pub max_lifetime_secs: u64,
 }
 
 fn default_idle_timeout_secs() -> u64 {
     14_400
+}
+
+fn default_max_lifetime_secs() -> u64 {
+    86_400
 }
 
 impl Default for SessionsConfig {
@@ -125,6 +133,7 @@ impl Default for SessionsConfig {
         Self {
             max_sessions: 1000,
             idle_timeout_secs: 14_400,
+            max_lifetime_secs: 86_400,
         }
     }
 }
@@ -141,6 +150,21 @@ pub struct AuthConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_token: Option<String>,
+}
+
+/// Constant-time comparison for secrets. Length differences are still
+/// observable, but no byte position leaks through an early return.
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 impl AuthConfig {
@@ -163,7 +187,8 @@ impl AuthConfig {
         }
         let expected_user = self.username.as_deref().unwrap_or_default();
         let expected_password = self.password.as_deref().unwrap_or_default();
-        login_name == expected_user && password.unwrap_or_default() == expected_password
+        login_name == expected_user
+            && constant_time_eq(password.unwrap_or_default(), expected_password)
     }
 
     pub fn api_token(&self) -> Option<&str> {
@@ -270,6 +295,14 @@ mod tests {
         assert!(!auth.accepts("alice", Some("wrong")));
         assert!(!auth.accepts("bob", Some("s3cret")));
         assert!(!auth.accepts("alice", None));
+    }
+
+    #[test]
+    fn constant_time_comparison_is_exact() {
+        assert!(super::constant_time_eq("s3cret", "s3cret"));
+        assert!(!super::constant_time_eq("s3cret", "s3cres"));
+        assert!(!super::constant_time_eq("s3cret", "s3cret "));
+        assert!(!super::constant_time_eq("", "x"));
     }
 
     #[test]

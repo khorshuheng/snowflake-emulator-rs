@@ -21,7 +21,11 @@ struct Harness {
     manager: Arc<SessionManager>,
 }
 
-async fn harness(max_sessions: usize, idle_timeout: Option<Duration>) -> Harness {
+async fn harness(
+    max_sessions: usize,
+    idle_timeout: Option<Duration>,
+    max_lifetime: Option<Duration>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
     catalog.ensure_database("emulator_db").await.unwrap();
@@ -35,6 +39,7 @@ async fn harness(max_sessions: usize, idle_timeout: Option<Duration>) -> Harness
         SnowflakeConfig::default(),
         max_sessions,
         idle_timeout,
+        max_lifetime,
     ));
     Harness {
         _dir: dir,
@@ -74,7 +79,7 @@ impl Harness {
 
 #[tokio::test]
 async fn unknown_session_token_is_rejected() {
-    let harness = harness(0, None).await;
+    let harness = harness(0, None, None).await;
     let error = match harness.manager.acquire("not-a-real-token").await {
         Ok(_) => panic!("unknown token must not create a session"),
         Err(error) => error,
@@ -86,7 +91,7 @@ async fn unknown_session_token_is_rejected() {
 
 #[tokio::test]
 async fn close_drops_the_temp_tables_of_that_session() {
-    let harness = harness(0, None).await;
+    let harness = harness(0, None, None).await;
     let mut session = harness.manager.create().await.unwrap();
     let token = session.token.clone();
     harness
@@ -107,7 +112,7 @@ async fn close_drops_the_temp_tables_of_that_session() {
 
 #[tokio::test]
 async fn renew_rotates_the_token_and_keeps_temporary_tables() {
-    let harness = harness(0, None).await;
+    let harness = harness(0, None, None).await;
     let mut session = harness.manager.create().await.unwrap();
     let old_token = session.token.clone();
     let master_token = session.master_token.clone();
@@ -149,7 +154,7 @@ async fn renew_rotates_the_token_and_keeps_temporary_tables() {
 
 #[tokio::test]
 async fn idle_sessions_are_reaped_with_their_temp_tables() {
-    let harness = harness(0, Some(Duration::from_millis(20))).await;
+    let harness = harness(0, Some(Duration::from_millis(20)), None).await;
     let token = {
         let mut session = harness.manager.create().await.unwrap();
         let token = session.token.clone();
@@ -170,7 +175,7 @@ async fn idle_sessions_are_reaped_with_their_temp_tables() {
 
 #[tokio::test]
 async fn capacity_eviction_rejects_the_evicted_token() {
-    let harness = harness(1, None).await;
+    let harness = harness(1, None, None).await;
     let mut first = harness.manager.create().await.unwrap();
     let first_token = first.token.clone();
     harness
@@ -191,7 +196,7 @@ async fn capacity_eviction_rejects_the_evicted_token() {
 
 #[tokio::test]
 async fn ephemeral_sessions_do_not_share_temporary_tables() {
-    let harness = harness(0, None).await;
+    let harness = harness(0, None, None).await;
     let mut first = harness.manager.ephemeral().await.unwrap();
     harness
         .exec(&mut first, "CREATE TEMPORARY TABLE private (a INT)")
@@ -213,9 +218,73 @@ async fn ephemeral_sessions_do_not_share_temporary_tables() {
 }
 
 #[tokio::test]
-async fn dropping_a_database_drops_other_sessions_temp_tables() {
-    let harness = harness(0, None).await;
+async fn quoted_identifiers_cannot_escape_the_storage_root() {
+    let harness = harness(0, None, None).await;
+    let mut session = harness.manager.create().await.unwrap();
+    for sql in [
+        "CREATE OR REPLACE TABLE \"../../../escape_perm\" (a INT)",
+        "CREATE TEMPORARY TABLE \"../../../../escape_temp\" (a INT)",
+        "CREATE DATABASE \"../escape_db\"",
+    ] {
+        let error = harness.exec(&mut session, sql).await.unwrap_err();
+        assert!(
+            matches!(error, EmulatorError::InvalidIdentifier(_)),
+            "{sql}: {error}"
+        );
+    }
+    // The temp root must exist before a traversal drop can resolve; make one
+    // in the same multi-statement so the old bug would have deleted the victim.
+    let error = harness
+        .exec(
+            &mut session,
+            "CREATE TEMPORARY TABLE seed (a INT); DROP DATABASE \"../../victim\"",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, EmulatorError::InvalidIdentifier(_)),
+        "{error}"
+    );
+
+    let storage = harness.catalog.root();
+    let parent = storage.parent().unwrap();
+    assert!(!parent.join("escape_perm").exists());
+    assert!(!storage.join("escape_temp").exists());
+    assert!(!storage.join("escape_db").exists());
+    assert!(!storage.join("victim").exists());
+}
+
+#[tokio::test]
+async fn absolute_lifetime_expires_even_after_renewal() {
+    let harness = harness(0, None, Some(Duration::from_millis(30))).await;
+    let mut session = harness.manager.create().await.unwrap();
+    let master_token = session.master_token.clone();
+    let token = session.token.clone();
+    harness
+        .exec(&mut session, "CREATE TEMPORARY TABLE cap (a INT)")
+        .await
+        .unwrap();
+    drop(session);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Renewal cannot extend the absolute lifetime.
+    assert!(
+        harness
+            .manager
+            .renew(&master_token, Some(&token))
+            .await
+            .is_err()
+    );
+    assert!(harness.manager.acquire(&token).await.is_err());
+    harness.manager.reap_idle().await;
+    assert!(harness.temp_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_a_database_drops_other_idle_sessions_temp_tables() {
+    let harness = harness(0, None, None).await;
     let mut owner = harness.manager.create().await.unwrap();
+    let owner_token = owner.token.clone();
     let mut other = harness.manager.create().await.unwrap();
     harness
         .exec(&mut owner, "CREATE DATABASE drop_db")
@@ -228,10 +297,13 @@ async fn dropping_a_database_drops_other_sessions_temp_tables() {
         )
         .await
         .unwrap();
+    // The owner is idle (no lease) when the other session drops the database.
+    drop(owner);
     harness
         .exec(&mut other, "DROP DATABASE drop_db")
         .await
         .unwrap();
+    let mut owner = harness.manager.acquire(&owner_token).await.unwrap();
     let error = harness
         .exec(&mut owner, "SELECT * FROM drop_db.PUBLIC.t")
         .await
@@ -241,4 +313,41 @@ async fn dropping_a_database_drops_other_sessions_temp_tables() {
             || error.to_string().contains("drop_db.public.t"),
         "unexpected error: {error}"
     );
+}
+
+#[tokio::test]
+async fn dropping_a_database_does_not_delete_an_active_sessions_temp_tables() {
+    let harness = harness(0, None, None).await;
+    let mut owner = harness.manager.create().await.unwrap();
+    let owner_token = owner.token.clone();
+    harness
+        .exec(&mut owner, "CREATE DATABASE drop_db")
+        .await
+        .unwrap();
+    harness
+        .exec(
+            &mut owner,
+            "CREATE TEMPORARY TABLE drop_db.PUBLIC.t (a INT)",
+        )
+        .await
+        .unwrap();
+    harness
+        .exec(&mut owner, "INSERT INTO drop_db.PUBLIC.t VALUES (1)")
+        .await
+        .unwrap();
+    let mut other = harness.manager.create().await.unwrap();
+    // The owner still holds its lease, so the cascade must skip it rather than
+    // unlink files under an in-flight session.
+    harness
+        .exec(&mut other, "DROP DATABASE drop_db")
+        .await
+        .unwrap();
+    let result = harness
+        .exec(&mut owner, "SELECT a FROM drop_db.PUBLIC.t")
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 1);
+    drop(owner);
+    assert!(harness.manager.close(&owner_token).await);
+    assert!(harness.temp_dirs().is_empty());
 }

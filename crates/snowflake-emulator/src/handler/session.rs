@@ -4,6 +4,7 @@ use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::catalog::validate_path_identifier;
 use crate::dto::session::{login_response, token_response};
 use crate::handler::extract_token;
 use crate::state::AppState;
@@ -43,6 +44,23 @@ pub struct TokenRequestBody {
     pub request_type: Option<String>,
 }
 
+fn validity(config: &crate::config::SessionsConfig) -> (u64, u64) {
+    // A zero timeout disables expiry; report a conservative one-year validity
+    // rather than advertising an already-expired token.
+    const DISABLED_VALIDITY: u64 = 365 * 24 * 3600;
+    let session = if config.idle_timeout_secs == 0 {
+        DISABLED_VALIDITY
+    } else {
+        config.idle_timeout_secs
+    };
+    let master = if config.max_lifetime_secs == 0 {
+        DISABLED_VALIDITY
+    } else {
+        config.max_lifetime_secs
+    };
+    (session, master)
+}
+
 fn login_failure() -> Json<Value> {
     Json(json!({
         "success": false,
@@ -77,6 +95,11 @@ pub async fn login(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "EMULATOR_USER".to_string());
+    // The login name becomes the `@~` user-stage directory, so it must be a
+    // safe path component.
+    if validate_path_identifier("user", &login_name).is_err() {
+        return login_failure();
+    }
     let password = login_data.and_then(|data| {
         data.get("PASSWORD")
             .or_else(|| data.get("password"))
@@ -156,7 +179,10 @@ pub async fn issue_token(State(state): State<AppState>) -> Json<Value> {
         return login_failure();
     }
     match state.sessions.create().await {
-        Ok(session) => Json(token_response(&session)),
+        Ok(session) => {
+            let (session_validity, master_validity) = validity(&state.config.sessions);
+            Json(token_response(&session, session_validity, master_validity))
+        }
         Err(error) => Json(json!({"success": false, "message": error.to_string()})),
     }
 }
@@ -182,7 +208,10 @@ pub async fn token_request(
             .renew(&presented, body.old_session_token.as_deref())
             .await
         {
-            Ok((_, session)) => Json(token_response(&session)),
+            Ok((_, session)) => {
+                let (session_validity, master_validity) = validity(&state.config.sessions);
+                Json(token_response(&session, session_validity, master_validity))
+            }
             Err(_) => Json(json!({
                 "success": false,
                 "message": "Session token is invalid or expired.",
@@ -200,7 +229,10 @@ pub async fn token_request(
             return login_failure();
         }
         match state.sessions.create().await {
-            Ok(session) => Json(token_response(&session)),
+            Ok(session) => {
+                let (session_validity, master_validity) = validity(&state.config.sessions);
+                Json(token_response(&session, session_validity, master_validity))
+            }
             Err(error) => Json(json!({"success": false, "message": error.to_string()})),
         }
     }

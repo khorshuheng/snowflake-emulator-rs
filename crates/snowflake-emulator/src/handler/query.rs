@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::dto::query::{error_response, query_response};
 use crate::engine::ExecuteRequest;
-use crate::handler::extract_token;
+use crate::error::EmulatorError;
+use crate::handler::{extract_token, result_authorized};
 use crate::service::encoding::wire_rowset;
 use crate::state::AppState;
 
@@ -23,6 +24,9 @@ pub async fn query_request(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let token = extract_token(&headers);
+    if token.is_none() && state.config.auth.requires_credentials() {
+        return Json(error_response(&EmulatorError::AuthenticationRequired));
+    }
     let ephemeral = token.is_none();
     let session = match token {
         Some(token) => state.sessions.acquire(&token).await,
@@ -55,7 +59,12 @@ pub async fn query_request(
     match outcome {
         Ok(result) => {
             session.last_query_id = Some(result.handle.clone());
-            state.statements.put(result.clone());
+            let owner = if ephemeral {
+                None
+            } else {
+                Some(session.master_token.clone())
+            };
+            state.statements.put(result.clone(), owner);
             Json(
                 query_response(
                     &result,
@@ -72,18 +81,37 @@ pub async fn query_request(
     }
 }
 
-pub async fn abort_request(Json(_body): Json<Value>) -> Json<Value> {
+pub async fn abort_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_body): Json<Value>,
+) -> Json<Value> {
+    if state.config.auth.requires_credentials() {
+        let authorized = match extract_token(&headers) {
+            Some(token) => state.sessions.acquire(&token).await.is_ok(),
+            None => false,
+        };
+        if !authorized {
+            return Json(error_response(&EmulatorError::AuthenticationRequired));
+        }
+    }
     Json(json!({"success": true, "data": {}}))
 }
 
 pub async fn monitoring_query(
     State(state): State<AppState>,
     Path(query_id): Path<String>,
+    headers: HeaderMap,
 ) -> Json<Value> {
-    let known = state.statements.get(&query_id).is_some();
+    let Some(owner) = state.statements.owner(&query_id) else {
+        return Json(json!({"data": {"queries": Vec::<Value>::new()}, "success": true}));
+    };
+    if !result_authorized(&state, &headers, owner.as_deref()).await {
+        return Json(error_response(&EmulatorError::AuthenticationRequired));
+    }
     Json(json!({
         "data": {
-            "queries": if known { vec![json!({"status": "SUCCESS"})] } else { Vec::<Value>::new() }
+            "queries": vec![json!({"status": "SUCCESS"})]
         },
         "success": true
     }))
@@ -92,7 +120,16 @@ pub async fn monitoring_query(
 pub async fn get_query_result(
     State(state): State<AppState>,
     Path(query_id): Path<String>,
+    headers: HeaderMap,
 ) -> Json<Value> {
+    let Some(owner) = state.statements.owner(&query_id) else {
+        return Json(
+            json!({"success": false, "message": format!("Query not found: {query_id}"), "data": {}}),
+        );
+    };
+    if !result_authorized(&state, &headers, owner.as_deref()).await {
+        return Json(error_response(&EmulatorError::AuthenticationRequired));
+    }
     let Some(result) = state.statements.get(&query_id) else {
         return Json(
             json!({"success": false, "message": format!("Query not found: {query_id}"), "data": {}}),

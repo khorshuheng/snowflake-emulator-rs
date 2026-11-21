@@ -331,6 +331,12 @@ impl CatalogStore {
     /// Drop the temporary tables of every live session in a database.
     fn drop_temp_database(&self, database: &str) {
         for store in self.live_temp_stores() {
+            if store.is_active() {
+                // The owning session has a statement in flight; deleting its
+                // files now would race the scan. It is cleaned up when the
+                // session ends.
+                continue;
+            }
             let _ = store.drop_database(database);
         }
     }
@@ -338,6 +344,10 @@ impl CatalogStore {
     /// Drop the temporary tables of every live session in a schema.
     fn drop_temp_schema(&self, database: &str, schema: &str) {
         for store in self.live_temp_stores() {
+            if store.is_active() {
+                // See `drop_temp_database`.
+                continue;
+            }
             let _ = store.drop_schema(database, schema);
         }
     }
@@ -574,6 +584,7 @@ impl CatalogStore {
         &self,
         database: &str,
     ) -> Result<Arc<MemoryCatalogProvider>, EmulatorError> {
+        validate_path_identifier("database", database)?;
         let key = normalize(database);
         if let Some(existing) = self.databases.read().await.get(&key) {
             return Ok(Arc::clone(existing));
@@ -731,6 +742,8 @@ impl CatalogStore {
         database: &str,
         schema: &str,
     ) -> Result<Arc<dyn SchemaProvider>, EmulatorError> {
+        validate_path_identifier("database", database)?;
+        validate_path_identifier("schema", schema)?;
         let catalog = self.ensure_database(database).await?;
         let schema_key = normalize(schema);
         if let Some(existing) = catalog.schema(&schema_key) {
@@ -1021,6 +1034,8 @@ impl CatalogStore {
     }
 
     pub async fn drop_schema(&self, database: &str, schema: &str) -> Result<bool, EmulatorError> {
+        validate_path_identifier("database", database)?;
+        validate_path_identifier("schema", schema)?;
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -1052,6 +1067,7 @@ impl CatalogStore {
     }
 
     pub async fn drop_database(&self, database: &str) -> Result<bool, EmulatorError> {
+        validate_path_identifier("database", database)?;
         self.drop_temp_database(database);
         let key = normalize(database);
         let removed = self.databases.write().await.remove(&key).is_some();
@@ -1076,6 +1092,15 @@ impl CatalogStore {
         self.database_path(database)
             .join(normalize(schema))
             .join(normalize(table))
+    }
+
+    /// Validate a table identifier triple before building a path from it.
+    pub fn validate_table_path(
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<(), EmulatorError> {
+        validate_table_identifier(database, schema, table)
     }
 
     fn database_path(&self, database: &str) -> PathBuf {
@@ -1122,6 +1147,34 @@ pub fn information_schema_provider(
 
 pub fn normalize(identifier: &str) -> String {
     identifier.trim().to_lowercase()
+}
+
+/// Identifiers become filesystem path components (`<database>/<schema>/<table>`,
+/// stage directories, user stage roots). Reject anything that could escape its
+/// component instead of letting `Path::join` interpret it.
+pub fn validate_path_identifier(kind: &str, identifier: &str) -> Result<(), EmulatorError> {
+    let invalid = identifier.is_empty()
+        || identifier == "."
+        || identifier == ".."
+        || identifier.contains('/')
+        || identifier.contains('\\')
+        || identifier.contains('\0');
+    if invalid {
+        return Err(EmulatorError::InvalidIdentifier(format!(
+            "{kind} '{identifier}' cannot be used as a path component"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_table_identifier(
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<(), EmulatorError> {
+    validate_path_identifier("database", database)?;
+    validate_path_identifier("schema", schema)?;
+    validate_path_identifier("table", table)
 }
 
 fn file_url(path: &Path) -> Result<Url, EmulatorError> {

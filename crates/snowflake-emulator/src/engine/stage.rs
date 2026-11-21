@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use datafusion::sql::sqlparser::ast::{ObjectName, Statement};
 use uuid::Uuid;
 
-use crate::catalog::{ResolvedStage, StageDefinition, StageFileFormat};
+use crate::catalog::{ResolvedStage, StageDefinition, StageFileFormat, validate_path_identifier};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 
@@ -758,24 +758,28 @@ fn split_stage_object_name(
         .split('.')
         .map(|part| part.trim().trim_matches('"').to_string())
         .collect::<Vec<_>>();
-    match parts.as_slice() {
-        [name] => Ok((
+    let resolved = match parts.as_slice() {
+        [name] => (
             session.database.clone(),
             session.schema.clone(),
             name.to_uppercase(),
-        )),
-        [schema, name] => Ok((
+        ),
+        [schema, name] => (
             session.database.clone(),
             schema.to_uppercase(),
             name.to_uppercase(),
-        )),
-        [database, schema, name] => Ok((
+        ),
+        [database, schema, name] => (
             database.to_uppercase(),
             schema.to_uppercase(),
             name.to_uppercase(),
-        )),
-        _ => Err(EmulatorError::InvalidIdentifier(text.to_string())),
-    }
+        ),
+        _ => return Err(EmulatorError::InvalidIdentifier(text.to_string())),
+    };
+    validate_path_identifier("database", &resolved.0)?;
+    validate_path_identifier("schema", &resolved.1)?;
+    validate_path_identifier("stage", &resolved.2)?;
+    Ok(resolved)
 }
 
 /// Expand `file://` globs the way `PUT` expects: absolute paths, sorted.

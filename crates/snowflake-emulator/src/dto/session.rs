@@ -28,7 +28,11 @@ pub fn login_response(session: &Session) -> Value {
 }
 
 /// Response for `POST /session/token-request` (ISSUE or RENEW).
-pub fn token_response(session: &Session) -> Value {
+pub fn token_response(
+    session: &Session,
+    session_validity_secs: u64,
+    master_validity_secs: u64,
+) -> Value {
     json!({
         "success": true,
         "token": session.token,
@@ -37,8 +41,8 @@ pub fn token_response(session: &Session) -> Value {
             "sessionToken": session.token,
             "masterToken": session.master_token,
             "sessionId": session.session_id,
-            "validityInSeconds": 3600,
-            "masterValidityInSeconds": 14400,
+            "validityInSeconds": session_validity_secs,
+            "masterValidityInSeconds": master_validity_secs,
         }
     })
 }

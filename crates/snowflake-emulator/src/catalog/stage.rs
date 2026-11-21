@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EmulatorError;
 
-use super::{CatalogStore, normalize};
+use super::{CatalogStore, normalize, validate_path_identifier};
 
 /// Sidecar marking a directory as the home of a named stage.
 pub const STAGE_SIDECAR: &str = ".sfemu_stage.json";
@@ -514,6 +514,7 @@ impl CatalogStore {
         definition: StageDefinition,
         or_replace: bool,
     ) -> Result<StageDefinition, EmulatorError> {
+        validate_path_identifier("stage", &definition.name)?;
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -549,6 +550,9 @@ impl CatalogStore {
         schema: &str,
         name: &str,
     ) -> Result<bool, EmulatorError> {
+        validate_path_identifier("database", database)?;
+        validate_path_identifier("schema", schema)?;
+        validate_path_identifier("stage", name)?;
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -585,6 +589,15 @@ impl CatalogStore {
         reference: &str,
     ) -> Result<ResolvedStage, EmulatorError> {
         let reference = parse_stage_reference(reference, database, schema)?;
+        validate_path_identifier("database", &reference.database)?;
+        validate_path_identifier("schema", &reference.schema)?;
+        if reference.is_user() {
+            validate_path_identifier("user", user)?;
+        } else if reference.is_table() {
+            validate_path_identifier("table", reference.table_name())?;
+        } else {
+            validate_path_identifier("stage", &reference.name)?;
+        }
         let (directory, file_format) = if reference.is_user() {
             (self.user_stage_dir(user), StageFileFormat::default())
         } else if reference.is_table() {
