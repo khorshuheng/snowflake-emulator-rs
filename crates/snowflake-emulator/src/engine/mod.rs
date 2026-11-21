@@ -1999,6 +1999,11 @@ impl Engine {
         handle: String,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
+        // A set operation whose branches disagree on a column type is rejected
+        // by Snowflake; DataFusion instead keeps the first branch's schema, which
+        // would put (for example) text values into a numeric column and produce a
+        // result set no client can decode.
+        validate_set_operations(frame.logical_plan())?;
         let frame = match params {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
@@ -2008,7 +2013,11 @@ impl Engine {
         } else {
             self.result_columns(session, &frame).await
         };
+        let plan_schema = frame.logical_plan().schema().clone();
         let batches = frame.collect().await?;
+        if !kind.is_dml() {
+            validate_batch_schemas(&batches, &plan_schema)?;
+        }
         if kind.is_dml() {
             let count = batches
                 .first()
@@ -2360,6 +2369,107 @@ struct SqlOutput {
     columns: Vec<ResultColumn>,
     batches: Vec<RecordBatch>,
     tz_offsets: HashMap<usize, ArrayRef>,
+}
+
+/// Reject a result whose data does not match the plan's schema.
+///
+/// A set operation with incompatible column types plans against the first
+/// branch's schema, but can still yield Arrow arrays of the other branch's type.
+/// Encoding those values would put text into a numeric column, so the mismatch is
+/// reported instead (Snowflake rejects the statement at compile time).
+fn validate_batch_schemas(
+    batches: &[RecordBatch],
+    schema: &datafusion::common::DFSchema,
+) -> Result<(), EmulatorError> {
+    let fields = schema.fields();
+    for batch in batches {
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let Some(expected) = fields.get(index) else {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column {} is not part of the query's schema",
+                    index + 1
+                )));
+            };
+            if field.data_type() != expected.data_type() {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column '{}' has incompatible types {} and {}; set operation branches \
+                     must select compatible types",
+                    expected.name(),
+                    expected.data_type(),
+                    field.data_type()
+                )));
+            }
+        }
+        if batch.num_columns() != fields.len() {
+            return Err(EmulatorError::Sql(format!(
+                "Result row has {} columns but the query declares {}",
+                batch.num_columns(),
+                fields.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reject a `UNION` / `INTERSECT` / `EXCEPT` whose branches produced different
+/// column types, as Snowflake does at compile time.
+fn validate_set_operations(plan: &LogicalPlan) -> Result<(), EmulatorError> {
+    if let LogicalPlan::Union(union) = plan {
+        let schema = union.schema.clone();
+        for input in &union.inputs {
+            for (index, field) in input.schema().fields().iter().enumerate() {
+                let Some(expected) = schema.fields().get(index) else {
+                    continue;
+                };
+                if field.data_type() != expected.data_type()
+                    && !compatible_types(field.data_type(), expected.data_type())
+                {
+                    return Err(EmulatorError::Sql(format!(
+                        "Set operation column {} has incompatible types {} and {}",
+                        index + 1,
+                        expected.data_type(),
+                        field.data_type()
+                    )));
+                }
+            }
+        }
+    }
+    for input in plan.inputs() {
+        validate_set_operations(input)?;
+    }
+    Ok(())
+}
+
+/// Types DataFusion (and Snowflake) may combine in a set operation without an
+/// explicit cast: numeric with numeric, text with text, and `NULL` with anything.
+fn compatible_types(left: &DataType, right: &DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType::*;
+    fn class(data_type: &DataType) -> u8 {
+        match data_type {
+            Null => 0,
+            Int8
+            | Int16
+            | Int32
+            | Int64
+            | UInt8
+            | UInt16
+            | UInt32
+            | UInt64
+            | Float16
+            | Float32
+            | Float64
+            | Decimal128(_, _)
+            | Decimal256(_, _) => 1,
+            Utf8 | LargeUtf8 | Utf8View => 2,
+            Boolean => 3,
+            Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) => 4,
+            Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => 5,
+            _ => 6,
+        }
+    }
+    let left = class(left);
+    let right = class(right);
+    left == 0 || right == 0 || left == right
 }
 
 fn strip_hidden_columns(

@@ -639,3 +639,36 @@ async fn join_lateral_flatten_is_a_row_source() {
         .await;
     assert_eq!(rows(&result), vec![vec!["1", "\"a\""], vec!["1", "\"b\""]]);
 }
+
+#[tokio::test]
+async fn incompatible_set_operation_types_are_rejected() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE mixed (i INTEGER, s VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO mixed VALUES (1, 'a')").await;
+
+    for sql in [
+        "SELECT i FROM mixed UNION SELECT s FROM mixed",
+        "SELECT i FROM mixed UNION BY NAME SELECT s AS i FROM mixed",
+        "SELECT i FROM mixed UNION ALL BY NAME SELECT s AS i FROM mixed",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("incompatible column types must be rejected");
+        assert!(
+            error.to_string().contains("incompatible types"),
+            "{sql}: unexpected error {error}"
+        );
+    }
+
+    // Compatible types still work, as does null-filling unmatched names.
+    let result = harness.exec("SELECT i FROM mixed UNION SELECT 2").await;
+    assert_eq!(rows(&result).len(), 2);
+    let result = harness
+        .exec("SELECT i AS x FROM mixed UNION BY NAME SELECT s AS y FROM mixed")
+        .await;
+    assert_eq!(column_names(&result), vec!["X", "Y"]);
+    assert_eq!(rows(&result).len(), 2);
+}
