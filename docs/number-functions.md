@@ -1,0 +1,968 @@
+# Number functions: the full Snowflake numeric surface
+
+Research + implementation plan for making this emulator answer Snowflake's
+numeric functions, numeric literals and numeric operators correctly.
+
+Sources and evidence markers used throughout:
+
+- **[code]** — verified by reading this repository (file:line given), at
+  `main` @ `a28f529`.
+- **[df]** — verified by reading the vendored DataFusion 55.2.0 /
+  arrow 59.3.2 sources (`~/.cargo/registry/src/*/datafusion-functions-55.2.0/src`
+  and `arrow-array-59.3.2/src`).
+- **[docs]** — verified on `docs.snowflake.com` (page named; every page cited
+  was fetched with `.pi/skills/snowflake-docs/scripts/sf-doc` and read, not
+  recalled).
+- **[probe]** — observed by running this repository's
+  `target/debug/snowflake-emulator` and querying it over the wire protocol with
+  `snowflake-connector-python`; the exact SQL and result is quoted.
+- **[inferred]** — read off doc examples/implications, not a stated rule.
+- **[open]** — not settled by the docs; needs a decision or a live probe.
+
+Scope. The whole `functions-numeric` category is in scope (**35 rows / 37
+callable names**), plus everything the category silently depends on: the
+arithmetic-operator precision/scale model (`operators-arithmetic`), numeric
+literal typing (`data-types-numeric` §Numeric constants), FLOAT special values
+(`'NaN'`/`'inf'`) and the `DECFLOAT` type. Neighbouring surfaces that a numeric
+layer must own are listed in §2.3 but planned separately (§9 phases 6–7):
+`TO_NUMBER`/`TO_DECIMAL`/`TO_DECFLOAT`, `IS_INTEGER`/`IS_DECIMAL`/`IS_NUMERIC`,
+aggregate result typing, `NORMAL`/`UNIFORM`, and the bitwise expression
+functions.
+
+The headline finding, and the reason this document leads with the literal and
+operator layer rather than a function list:
+
+| implementation strategy | names | share |
+|---|---|---|
+| maps straight onto a DataFusion built-in | 27 | 73% |
+| **maps onto a built-in but with different semantics** | 3 | 8% |
+| needs a custom UDF | 6 | 16% |
+| needs an AST rewrite / planner work-around | 1 (`TRUNCATE`) + 4 arity forms | — |
+| **out-of-scope name** | 0 | 0% |
+
+73% of the *names* are already wired. That number is misleading in the same way
+it is misleading for strings: the built-ins sit on top of an arithmetic layer
+whose typing, scale propagation and overflow behaviour are DataFusion's, not
+Snowflake's, and every one of those 27 names inherits the difference. Section 4
+is therefore longer than section 5.
+
+The emulator is pre-release with no deployed data, so — exactly as with
+`semi-structured-types.md` and the sibling `docs/string-functions.md` plan
+(branch `feat/string-functions`) — Snowflake fidelity is the only criterion. No
+compatibility constraint applies to choosing names, error behaviour, or which
+built-ins get overridden.
+
+---
+
+## 1. Where the emulator stands today
+
+### 1.1 Existing pieces [code]
+
+| Piece | Location |
+|---|---|
+| Session config, incl. `parse_float_as_decimal = true` | `engine/session.rs:146-159` (`:154`) |
+| UDF registration (only two modules today: `tz_udf`, `json_udf`) | `engine/session.rs:175-180` |
+| `SnowflakeType::Integer` → `Decimal128(38,0)`; `Number{p,s}` → `Decimal128(p,s)` | `model/types.rs:290-297` |
+| DDL-side SQL type parsing (handles `NUMBER(p,s)` from the parser's `Custom` node) | `model/types.rs:63`, `:148`, `:468` |
+| `ResultColumn::from_arrow` — Arrow type → wire type, precision, scale | `model/types.rs:693-745` |
+| `ResultColumn::from_declared_named` — declared type → wire type | `model/types.rs:761-800`, `precision_scale` at `:412` |
+| `Engine::result_columns` — the only place metadata is decided | `engine/mod.rs:1011-1040` |
+| `declared_expression` — consults `json_udf::function_type` only | `engine/mod.rs:1089-1111` |
+| AST visitors already wired (JSON, FLATTEN, TZ) | `engine/mod.rs:1198-1302`, `:1720` |
+| Name-keyed AST function dispatch (closest analogue for numeric rewrites) | `engine/tz_rewrite.rs:377-461` |
+| Temporal `DATE_TRUNC` implementation | `engine/tz_rewrite.rs:399-415`, `engine/tz_udf.rs:43` |
+| Late, unquoted SQL-text rewrite pass (**do not extend**) | `engine/mod.rs:3335` |
+| End-to-end pytest over the real wire protocol | `tests/connector/conftest.py:76-140` |
+
+### 1.2 Behavioural baseline today [probe]
+
+A case-insensitive grep of the crate for `DIV0 ROUND TRUNC CEIL FLOOR MOD SIGN
+WIDTH_BUCKET FACTORIAL` finds **no numeric layer**: the only hit outside
+`DATE_TRUNC` is the unrelated `"TRUNCATE on a non-Delta table"` message
+(`engine/mod.rs:198`). Every numeric call is whatever DataFusion's builtin registry
+resolves the name to, and every numeric *operator* is DataFusion's decimal
+kernel.
+
+| Operation | Current outcome | Snowflake |
+|---|---|---|
+| `SELECT 1/2` | `0` (integer division; `NUMBER(38,0)`) | `0.500000` |
+| `SELECT 7/2` | `3` | `3.500000` |
+| `SELECT 1/0` | error `100132 / 42000` "Arrow error: Divide by zero error" | error `100051 / 22012` "Division by zero" |
+| `SELECT 10.1/2.1` | `4.80952` (`NUMBER(8,5)`) | `4.8095238` (`NUMBER(?,7)`) |
+| `SELECT 10.001/0.001` | `10001.0000000` (s7) | `10001.000000000` (s9) |
+| `SELECT 0.1/0.0000000000001` | s5 | s7 |
+| `SELECT 0.1*0.0000000000001` | `1E-14` (s14) | `0.0000000000000` (s13) |
+| `SELECT 3.14::DECIMAL(10,2) * 2` | `6.28` (`NUMBER(31,2)`) | `NUMBER(38,2)` |
+| `SELECT ROUND(135.135)` | `135`, p6 | scale 0, precision "large enough" |
+| `SELECT ROUND(33.33, -1)` | `30`, s0 | `30`, s0 — **same** |
+| `SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')` | **arity error** (round takes 2) | `2` |
+| `SELECT ROUND(EXPR => 2.5, SCALE => 0)` | "does not support named arguments" | `3` |
+| `SELECT TRUNC(-9.6)` | `-9.0` (`NUMBER(2,1)`) | `-9` (`NUMBER(2,0)`) |
+| `SELECT TRUNC(135.135, -2)` | `100.000` (s3) | `100` (s0) |
+| `SELECT TRUNC('2024-01-15'::DATE, 'MONTH')` | **signature mismatch** | works (temporal overload) |
+| `SELECT TRUNCATE(3.14, 1)` | "Invalid function 'truncate'" | `3.1` |
+| `SELECT CEIL(135.135, 1)` | "CEIL with scale is not supported" | `135.2` |
+| `SELECT FLOOR(135.135, -2)` | coercion failure | `100` |
+| `SELECT MOD(3,2)` | "Invalid function 'mod'" | `1`; `5 % 2` → `1` — **operator works** |
+| `SELECT -3 % 2` | `-1` | `-1` — **same** |
+| `SELECT 4.5 % 1.2` | `0.9` (s1) | `0.9` — **same** |
+| `SELECT SIGN(5)` | "Invalid function 'sign'" (`signum` exists, returns Float64) | `1` |
+| `SELECT SQUARE(3.15)` | "Invalid function 'square'" | `9.9225` (FLOAT) |
+| `SELECT DIV0(1,0)` / `DIV0NULL(1,NULL)` | "Invalid function" | `0.000000` |
+| `SELECT WIDTH_BUCKET(290000, 200000, 600000, 4)` | "Invalid function" | `2` |
+| `SELECT FACTORIAL(20)` | `2432902008176640000` | same |
+| `SELECT FACTORIAL(21)` | **i64 overflow error** | `51090942171709440000` |
+| `SELECT LOG(2,8)` | `3.0` | `3` — **same** |
+| `SELECT LOG(10)` | `1.0` | **error** — `LOG` requires two arguments |
+| `SELECT LOG(1,10)` | `inf` | **error** ("base is 1 or ≤ 0") |
+| `SELECT LOG(-2,10)` | `nan` | **error** (base ≤ 0) |
+| `SELECT SQRT(-1)` | error "cannot take square root of a negative number" | error (docs: "non-negative") |
+| `SELECT LN(0)` / `LN(-1)` | `-inf` / `nan` | undocumented **[open]** |
+| `SELECT ACOS(2)` / `ASIN(2)` / `ATANH(1)` / `COT(0)` | `nan`/`nan`/`inf`/`inf` | undocumented **[open]** |
+| `SELECT CBRT(-10)`, `EXP(1)`, `POW(2,3)`, `SQRT(2)`, `PI()`, all 17 trig | correct values, wire type `real` | FLOAT — **same** |
+| `SELECT ABS(-2)` | `2` (`NUMBER(38,0)`) | `NUMBER(38,0)` — **same** |
+| `SELECT ABS(-9223372036854775808)` | **i64 overflow error** | `9223372036854775808` (`NUMBER(38,0)`) |
+| `SELECT 1e3` | **`1`** (`Decimal128(1000,1,-3)`) | `1000` |
+| `SELECT 1.5e3` / `1E2` | `15` / `1` | `1500` / `100` |
+| `SELECT 1e308` | planner error "Decimal scale -308 exceeds the minimum supported scale: -128" | `1e308` (FLOAT) |
+| `SELECT 1::NUMBER(3,2)` / `CAST(1 AS NUMBER(3,2))` | "Unsupported SQL type NUMBER(3, 2)" | `1.00` |
+| `SELECT 999999999999999999999999999999999999999` (39 digits) | `Decimal256`, wire type **`text`** | error, "Number out of representable range" |
+| `SELECT 'NaN'::FLOAT = 'NaN'::FLOAT` | `TRUE` | `TRUE` — **correct value** (§4.8) |
+| `SELECT 'NaN'::FLOAT > 1.0::FLOAT` / `ACOS(2) > 1.0::FLOAT` | `TRUE` | `TRUE` — **correct value** (§4.8) |
+| `SELECT LN(-1) > 1.0::FLOAT` | **`FALSE`** (`LN(-1)` is a *negative* NaN) | `TRUE` — every NaN is greatest |
+| `SELECT CAST('abc' AS FLOAT)` | `100132` "Optimizer rule 'simplify_expressions' failed" | conversion error |
+| `SELECT SUM(a)` on `NUMBER(10,2)` | `NUMBER(20,2)` | `NUMBER(38,2)` |
+| `SELECT AVG(b)` on `NUMBER(38,0)` | `2.5000` (s4) | `2.500000` (6 dp) **[inferred]** |
+
+### 1.3 Structural findings that constrain the design [code]
+
+1. **Integer literals are `Int64`; table columns are `Decimal128(38,0)`.**
+   `SnowflakeType::Integer` maps to `Decimal128(38,0)`
+   (`model/types.rs:290`), but an untyped numeric literal from the parser is
+   `Value::Number` and the planner types it `Int64`. Every integer *expression*
+   is therefore limited to ±2^63 and `/` is integer division. This single
+   mismatch explains `SELECT 1/2`, `SELECT 7/2` and
+   `ABS(-9223372036854775808)` at once; two neighbouring failures
+   (`FACTORIAL(21)`, `1e308`) come from the same literal/typing layer and are
+   fixed in the same phase. It is the highest-value fix in the whole plan and
+   also the most invasive (§9 phase 1).
+2. **`CEIL`/`FLOOR` with a scale never reach the function registry.**
+   `CEIL(x, 1)` parses to `SQLExpr::Ceil { field: Scale(_) }`, and the SQL
+   planner rejects it before function resolution
+   (`datafusion-sql-55.2.0/src/expr/mod.rs:598-620`). Registering a UDF named
+   `ceil` cannot fix this: the failure is upstream. A rewrite is required.
+3. **Named function arguments are rejected.** `ROUND(EXPR => …, SCALE => …)`
+   fails in `sql_function_to_expr` ("does not support named arguments"), which
+   is why the documented 3-argument and named forms of `ROUND` are unreachable.
+   Rewrite to positional before planning.
+4. **`NUMBER(p,s)` in a *cast* is rejected by DataFusion's planner.** The
+   Snowflake dialect yields `DataType::Custom` for `NUMBER`, and
+   `convert_data_type_to_field` only maps `Decimal`/`Numeric`/`Dec`
+   (`datafusion-sql-55.2.0/src/planner.rs:787-800`). `SnowflakeType::from_custom`
+   (`model/types.rs:148`) handles it for DDL, which is why
+   `CREATE TABLE t (x NUMBER(3,2))` works and `x::NUMBER(3,2)` does not. Until
+   this is rewritten, numeric tests cannot even name a typed operand.
+5. **`TRUNC` is overloaded and the numeric form must not swallow the temporal
+   one.** `DATE_TRUNC(part, ts)` is implemented (`tz_rewrite.rs:399-415`), but
+   `TRUNC(date)` / `TRUNC(date, 'MONTH')` is not, and today it fails with a
+   DataFusion signature error. The documented numeric form has one required and
+   one optional argument; the temporal form has two required arguments, so
+   arity alone is ambiguous at two arguments — the rewrite must dispatch on
+   argument type (or on whether argument 2 is a string literal).
+6. **`register_udf` overwrites, so shadowing is possible but useless here.**
+   `datafusion-55.2.0/src/execution/context/mod.rs:1634` discards the previous
+   registration. Shadowing `round`/`trunc` would still not reach the
+   `Ceil`/`Floor`/named-argument paths (findings 2 and 3), so the shadowing
+   option buys inconsistency, not coverage. Same conclusion as the string plan.
+7. **`rewrite_session_functions` is a trap.** `engine/mod.rs:3335` is a raw,
+   non-quote-aware substring replace. Any numeric rewrite added there inherits
+   that bug. Use the AST layer.
+8. **Result metadata has no numeric arm.** `declared_expression`
+   (`engine/mod.rs:1089-1111`) consults `json_udf::function_type` and nothing
+   else, so every numeric expression falls back to
+   `ResultColumn::from_arrow`, which trusts Arrow's precision/scale
+   (`model/types.rs:693-745`). See §7.
+9. **`parse_float_as_decimal = true`** (`engine/session.rs:154`) is right for
+   `1.0` (Snowflake: `NUMBER(2,1)`) and wrong for `1e3`, which becomes
+   `Decimal128(precision 1, scale -3)` — a type Arrow cannot represent, hence
+   the wrong value and the `1e308` planner error. See §4.4.
+10. **No decimal range enforcement exists.** `validate_text_length`
+    (`model/types.rs:446`) and `validate_binary_length` (`:457`) exist;
+    `parse_number_type` (`:468`) validates only the *declaration*. Nothing
+    rejects a value that overflows `NUMBER(p,s)` on insert or cast.
+
+---
+
+## 2. The surface
+
+### 2.1 `functions-numeric` [docs]
+
+Counted from the category page's six sub-tables.
+
+| Subcategory | rows | names | notes |
+|---|---|---|---|
+| Arithmetic | 2 | 2 | `DIV0`, `DIV0NULL` |
+| Rounding and Truncation | 7 | **8** | `TRUNCATE` and `TRUNC` are one row, two names |
+| Exponent and Root | 6 | **7** | `POW` and `POWER` are one row, two names |
+| Logarithmic | 2 | 2 | `LN`, `LOG` |
+| Trigonometric | 17 | 17 | |
+| Other | 1 | 1 | `WIDTH_BUCKET` |
+| **total** | **35** | **37** | |
+
+Alias collapses: `TRUNCATE`→`TRUNC` ("The TRUNCATE and TRUNC functions are
+synonymous") and `POW`→`POWER`. Neither alias has a page of its own
+[docs: `functions/trunc`, `functions/pow`].
+
+### 2.2 Dependencies the category does not list
+
+These are not rows in the numeric index, yet most of the 37 names are undefined
+without them:
+
+| Dependency | Why it is in scope | Page |
+|---|---|---|
+| Arithmetic operators `+ - * / %` and their precision/scale rules | every function's input type comes from here | `operators-arithmetic` |
+| Integer/decimal/exponent literal typing | `1/2`, `FACTORIAL(21)`, `1e308` | `data-types-numeric#label-numeric-constants` |
+| `NUMBER(p,s)` — 38/37 caps, overflow | `ROUND`/`TRUNC`/`CEIL`/`FLOOR` return types | `data-types-numeric#label-data-type-number` |
+| FLOAT `'NaN'`/`'inf'`/`'-inf'` and their comparison semantics | `ROUND`/`SIGN`/`COT`/`LN` edge cases | `data-types-numeric#label-data-type-float-special-values` |
+| `DECFLOAT` | every "Returns" section now branches on it | `data-types-numeric#label-data-type-decfloat` |
+| Division-by-zero error identity (`100051`, `22012`) | `DIV0`/`DIV0NULL` exist only because `/` raises | `functions/div0` |
+
+### 2.3 Neighbouring surfaces (planned, not in the 37)
+
+`TO_NUMBER`/`TO_DECIMAL`/`TO_NUMERIC` and their `TRY_` forms,
+`TO_DECFLOAT`/`TRY_TO_DECFLOAT`, `AS_NUMBER`, `IS_INTEGER`/`IS_DECIMAL`/
+`IS_NUMERIC`, numeric `TO_CHAR` format models, `NORMAL`/`UNIFORM`/`RANDOM`,
+`BITAND`/`BITOR`/`BITXOR`/`BITNOT`/`BITSHIFTLEFT`/`BITSHIFTRIGHT`/`BIN`,
+numeric aggregate result typing (`SUM`, `AVG`, `MEDIAN`, `STDDEV`, …), and the
+`& | ^ ~ << >>` operators. Today `TO_NUMBER`, `IS_INTEGER`, `NORMAL`, `UNIFORM`,
+`BIN`, `~`, `<<` and `>>` are all absent (`Invalid function` / `Unsupported SQL
+unary operator BitwiseNot` / parser error) [probe].
+
+---
+
+## 3. The five mechanical rules
+
+Snowflake's numeric divergences from Postgres/DataFusion are not 37 independent
+quirks; they are five rules applied consistently. Implementing them once in a
+shared module is what makes 37 names tractable [docs].
+
+**R1 — every integer literal is `NUMBER(38,0)`, and `/` never truncates.**
+Integer constants have precision 38 (signed 38-digit range), and division is
+always exact-decimal division: `SELECT 1/2` is `0.500000`, not `0`
+[docs: `data-types-numeric` ("INT … always defaults to NUMBER(38,0)"),
+`functions/div0` examples]. `%` and `MOD` truncate the *quotient* toward zero,
+so the sign of the result follows the dividend [docs: `functions/mod`].
+
+**R2 — result precision/scale come from the operator table, capped at 38.**
+Given `L = precision − scale` (leading digits) for each input
+[docs: `operators-arithmetic` §Scale and precision]:
+
+| operation | output leading digits | output scale |
+|---|---|---|
+| `a * b` | `L1 + L2` | `min(S1+S2, max(S1, S2, 12))` |
+| `a / b` | `L1 + S2` | `max(S1, min(S1+6, 12))` |
+| `a ± b` | `max(L1, L2) + 1` | `max(S1, S2)` |
+| `a % b`, n-ary | `max(L1, L2, …)` | `max(S1, S2, …)` |
+
+`P = L + S`, capped at 38. Division rounds (does not truncate) when the result
+exceeds the output scale. These are *maximum* digits: the actual value may need
+fewer.
+
+**R3 — division by zero is an error, not NULL and not a special value.**
+`1/0` raises `100051 (22012) Division by zero`; `DIV0(a,b)` returns `0` instead,
+and `DIV0NULL(a,b)` returns `0` for a zero **or NULL** divisor
+[docs: `functions/div0`, `functions/div0null`]. Note the returned zero carries
+the division result type: `DIV0(1,0)` is `0.000000`, not integer `0`.
+
+**R4 — scale arguments are signed and bounded.**
+The optional `scale_expr` is the number of digits **after** the decimal point;
+a negative value adjusts digits to the left (`scale = −2` ⇒ multiple of 100); a
+scale larger than the input scale has no effect; `TRUNC` clamps a scale outside
+`[−38, 38]` to ±38 [docs: `functions/round`, `functions/ceil`,
+`functions/floor`, `functions/trunc` §Usage notes]. For an input expression
+with a negative scale the output scale is 0.
+
+**R5 — special values are ordered, not IEEE.** `'NaN'` is equal to itself and
+greater than every non-NaN FLOAT, including `inf`, whatever the NaN's sign;
+`'inf'`/`'-inf'` are ordinary extremes [docs: `data-types-numeric` §Special
+values]. `SQRT` of a negative number errors; `LOG` errors for `base ≤ 0`,
+`base = 1` or `expr ≤ 0` [docs: `functions/log` §Usage notes]. Other domain
+errors are undocumented (§12). Arrow's `totalOrder` gets the positive-NaN case
+right and the negative-NaN case wrong (§4.8).
+
+---
+
+## 4. Semantics that bite
+
+Everything below was verified on at least two of: the Snowflake page, the
+DataFusion/arrow source, and a live emulator probe.
+
+### 4.1 Arithmetic and scale
+
+The operator table in R2 is the single most consequential rule in this document,
+because it decides the **type** of every numeric expression, and the type is on
+the wire. DataFusion uses SQL-standard wide rules, which differ in both
+directions:
+
+| expression | emulator (probe) | Snowflake (R2) |
+|---|---|---|
+| `10.1 / 2.1` | `4.80952`, s5 | `4.8095238`, s7 |
+| `10.001 / 0.001` | s7 | s9 |
+| `0.1 / 0.0000000000001` | s5 | s7 |
+| `1::DECIMAL(10,0) / 3::DECIMAL(10,0)` | `0.3333`, s4 | `0.333333`, s6 |
+| `NUMBER(10,2) / NUMBER(38,0)` | s6 | s8 |
+| `0.1 * 0.0000000000001` | s14 | s13 |
+| `10.001 * 0.001` | p9 | p8 |
+| `3.14::DECIMAL(10,2) * 2` | p31 | p38 |
+| `NUMBER(10,2) * NUMBER(38,0)` | p38, s2 | p38, s2 — **same** |
+| `1.5 + 2.25` | p4, s2 | p4, s2 — **same** |
+| `12.5 % 0.5` | p1, s1 | p2, s1 |
+| `1e3` | `1` (broken literal) | `1000` |
+
+Two consequences:
+
+- **Values are wrong** wherever the output scale is too small. `10.1/2.1`
+  loses two significant digits relative to Snowflake; a client that formats to
+  Snowflake's scale prints different numbers.
+- **Metadata is wrong** even where the value is right, because
+  `ResultColumn::from_arrow` reports Arrow's `(p, s)`.
+
+The fix is not a cast on the result: division must be performed at Snowflake's
+scale, or the extra digits do not exist to be cast. That is why §6 routes
+`+ - * / %` through `sf_num_*` UDFs instead of post-processing.
+
+### 4.2 Division by zero
+
+Three separate behaviours, all currently collapsed into one Arrow error:
+
+1. `/` and `%` must raise Snowflake's `100051 (22012) Division by zero`
+   [docs: `functions/div0`]. The emulator raises `100132 (42000) "Arrow error:
+   Divide by zero error"`, which any client distinguishing the two will
+   mis-handle.
+2. `DIV0(a, 0)` returns `0`, typed as the quotient would have been
+   (`0.000000` for `1/0`).
+3. `DIV0NULL(a, 0)` and `DIV0NULL(a, NULL)` both return `0`; `DIV0(a, NULL)`
+   returns NULL like `/`.
+
+`DIV0`/`DIV0NULL` cannot be expressed as `IFF(b = 0, 0, a/b)` naively, because
+that would raise while evaluating the false branch under DataFusion's strict
+evaluation. They belong in the UDF, where the divisor can be inspected first.
+
+### 4.3 Rounding and truncation
+
+`ROUND`, `CEIL`, `FLOOR` and `TRUNC` share the negative-scale rule (R4) and
+differ only in direction; `ROUND` additionally has a third argument:
+
+| function | arity | missing form | rounding mode |
+|---|---|---|---|
+| `ROUND` | 1, 2, **3** | 3-arg and all named forms | `HALF_AWAY_FROM_ZERO` (default) / `HALF_TO_EVEN` |
+| `CEIL` | 1, **2** | 2-arg blocked by the planner | up (toward +∞) |
+| `FLOOR` | 1, **2** | 2-arg blocked by the planner | down (toward −∞) |
+| `TRUNC`/`TRUNCATE` | 1, 2 | `TRUNCATE` missing; `TRUNC(date, part)` missing | toward zero |
+
+Verified details:
+
+- **Half-away-from-zero is already right** for floats and decimals:
+  `ROUND(2.5)` → `3`, `ROUND(-2.5)` → `-3` [probe]. `HALF_TO_EVEN` is not
+  reachable at all (arity).
+- **`ROUND`/`CEIL`/`FLOOR` output scale follows the *scale argument*,
+  clamped at 0**, not the input scale: `ROUND(135.135, 1)` → scale 1,
+  `ROUND(135.135)` → scale 0, `ROUND(33.33, -1)` → scale 0 [docs example table;
+  probe agrees]. What the emulator gets wrong for these three is the
+  **precision**: it carries the input precision through, so
+  `ROUND(135.135)` reports `NUMBER(6,0)` where the docs promise a precision
+  "large enough to encompass any possible result".
+- **`TRUNC` must *not* preserve the input scale when the requested scale is
+  lower.** `TRUNC(-9.6)` → `-9` (s0), `TRUNC(135.135, -2)` → `100` (s0)
+  [docs]. The emulator returns `-9.0` and `100.000` — same value, wrong type.
+- **A scale larger than the input scale is a no-op**: `ROUND(135.135, 50)` →
+  `135.135` [docs: `functions/round` example table].
+- **`ROUND` may move the number out of range**: docs say "an error is returned"
+  when rounding overflows the type, e.g. `ROUND(99, -1)` → `100` in
+  `NUMBER(2,0)`.
+- **`TRUNC` is overloaded** (§1.3 finding 5); the temporal form takes
+  `(date, part)` and is currently unimplemented.
+
+### 4.4 Literals
+
+Three literal classes: decimals are already right, integers are right in type
+and wrong in range, exponent literals are broken.
+
+| literal | emulator | Snowflake | verdict |
+|---|---|---|---|
+| `1` | `Int64`, value 1, reported `NUMBER(38,0)` | `NUMBER(38,0)` | metadata OK, **range wrong** (±2^63) |
+| `9223372036854775807` | `Int64` | `NUMBER(38,0)` | same |
+| `99999999999999999999` (20 digits) | `Decimal128(20,0)`, value OK | `NUMBER(38,0)` **[inferred]** | precision wrong |
+| `999…9` (39 digits) | `Decimal256`, wire `text` | error (out of range) | **wrong** |
+| `1.0` | `Decimal128(2,1)` | `NUMBER(2,1)` | **same** |
+| `0.0000000000001` | `Decimal128(13,13)` | `NUMBER(13,13)` | **same** |
+| `1e3` | `Decimal128(prec 1, scale −3)`, value **1** | `1000` | **value wrong** |
+| `1.5e3` / `1E2` | `15` / `1` | `1500` / `100` | **value wrong** |
+| `1.35e-10` | `Decimal128(12,12)` = `1.35E-10` | same value | same value, type **[open]** |
+| `1e308` | planner error (scale −308 < −128) | FLOAT `1e308` | **error** |
+
+The docs define the grammar for all of these —
+`[+-][digits][.digits][e[+-]digits]` — but **do not state the resulting type
+for a literal with an exponent** [docs: `data-types-numeric#label-numeric-constants`].
+What is unambiguous is that `1e3` must evaluate to `1000`; the current
+`Decimal128(1000, prec 1, scale −3)` is not a representable Arrow decimal, and
+its value is garbage. §12 records the decision to take.
+
+### 4.5 Precision/scale metadata
+
+`cursor.description` exposes `precision`, `scale` and `type_code`, and Snowflake
+clients branch on them (Arrow/pandas, `NUMBER` vs `FLOAT` formatting,
+`DESCRIBE`). Today the values come from `ResultColumn::from_arrow`
+(`model/types.rs:693-745`), i.e. from whatever Arrow type DataFusion produced:
+
+| query | emulator | Snowflake |
+|---|---|---|
+| `SELECT 1` | p38 s0 | p38 s0 — **same** |
+| `SELECT 999…9` (20 digits) | p20 | p38 |
+| `SELECT 1.0` | p2 s1 | p2 s1 — **same** |
+| `SUM(a)` on `NUMBER(10,2)` | `NUMBER(20,2)` | `NUMBER(38,2)` (SUM of NUMBER is NUMBER(38,S)) |
+| `AVG(b)` on `NUMBER(38,0)` | s4 | s6 **[inferred]** |
+| `ROUND(x, 1)` on `NUMBER(10,2)` | p10 s1 | "precision large enough" **[open]** |
+| `SIGN(5)` (once implemented) | n/a | number **[open]** |
+| `SQUARE(3.15)` | n/a | FLOAT |
+
+The aggregate rows are the ones a client is most likely to assert on, and the
+docs for `SUM`/`AVG` do not state numeric result types at all
+[docs: `functions/sum`, `functions/avg`] — see §12.
+
+### 4.6 Overflow and range
+
+Snowflake raises an error when a value leaves the representable range of its
+type; it never truncates and never silently widens:
+
+- `NUMBER(p,s)` on write: precision caps the digits (error on overflow).
+- `ROUND`/`CEIL`/`FLOOR` "If rounding … brings the number outside of the range
+  of values of the data type, then an error is returned" [docs:
+  `functions/round`, `functions/ceil`, `functions/floor`].
+- A 39-digit literal is out of range (max is 38) — the emulator widens to
+  `Decimal256` and then reports it as **text** on the wire.
+- `FACTORIAL` accepts `0 … 33` [docs: `functions/factorial`]; `33!` ≈ 8.68e36
+  fits `NUMBER(38,0)`, but DataFusion's `factorial` is `Int64`-backed and
+  overflows at 21.
+
+Error identity matters here as much as the error itself: a client that catches
+Snowflake's numeric-range error code will not catch DataFusion's
+`Decimal overflow` string.
+
+### 4.7 Logarithms and roots
+
+`LOG` and `SQRT` are the only two of the six with documented domain behaviour,
+and the emulator violates `LOG`'s:
+
+| call | emulator | Snowflake |
+|---|---|---|
+| `LOG(2, 8)` | `3.0` | `3` — **same** |
+| `LOG(10)` | `1.0` (log10) | **error**: two arguments required |
+| `LOG(1, 10)` | `inf` | **error**: base 1 |
+| `LOG(0, 10)` | `-0.0` | **error**: base ≤ 0 |
+| `LOG(-2, 10)` | `nan` | **error**: base ≤ 0 |
+| `LOG(2, 0)` | `-inf` | **error**: expr ≤ 0 |
+| `SQRT(-1)` | error (already) | error — **same** |
+| `CBRT(-10)`, `EXP(1)`, `POW(2,3)`, `POW(2,0.5)` | correct | FLOAT — **same** |
+
+`LN(0)`→`-inf`, `LN(-1)`→`nan`, `ACOS(2)`→`nan`, `ASIN(2)`→`nan`,
+`ATANH(1)`→`inf`, `TANH(1000)`→`1.0`, `COT(0)`→`inf` are all **undocumented**
+on their pages, so the current NaN/±inf answers are acceptable until a decision
+is recorded (§12).
+
+### 4.8 FLOAT special values and NaN ordering
+
+Close, but not correct. Arrow's comparison kernels are documented to use the
+IEEE 754 `totalOrder` predicate for floats —
+`arrow-ord-59.3.2/src/cmp.rs:66-119` (`eq`, `neq`, `lt`, `gt`), implemented on
+`f32::total_cmp`/`f64::total_cmp` — so `NaN = NaN` is TRUE and a *positive*
+NaN is greater than every non-NaN value, including `inf`. Probes confirm
+`'NaN'::FLOAT = 'NaN'::FLOAT` → TRUE, `'NaN'::FLOAT > 1.0::FLOAT` → TRUE, and
+`ACOS(2) > 1.0::FLOAT` → TRUE. `ORDER BY` uses the same total order, so a
+positive NaN sorts last.
+
+Three caveats, one of them a live bug:
+
+- **Negative NaN breaks the rule.** `total_cmp` places `-NaN` *below* `-inf`,
+  and Snowflake treats every NaN as greater than everything. `LN(-1)` already
+  produces a negative NaN [probe]: `LN(-1) > 1.0::FLOAT` → **FALSE** and
+  `LN(-1) < 1.0::FLOAT` → **TRUE**, while `LN(-1) = 'NaN'::FLOAT` → **FALSE**.
+  `ACOS(2)` produces a positive NaN and behaves correctly. Fix: canonicalise
+  NaN on output of every numeric UDF (`if value.is_nan() { f64::NAN }`), or
+  make the comparison path NaN-aware. See §9 phase 8.
+- **Signed zero is a contract mismatch.** The same doc comment says totalOrder
+  "treats positive and negative zeros as different", i.e. `-0.0 = 0.0` is
+  FALSE, while IEEE/Snowflake treat them as equal. Observed:
+  `'-0.0'::FLOAT = '0.0'::FLOAT` → TRUE, which suggests the cast is simplified
+  away before the kernel runs — the answer is right for a reason we do not
+  control. Pin it with a test once the cast path is fixed (phase 1).
+- **String→FLOAT conversion is broken for non-numeric input.** `CAST('abc' AS
+  FLOAT)` and `CAST('NaN' AS FLOAT) = 1.0` both fail with
+  `Optimizer rule 'simplify_expressions' failed` rather than a conversion error
+  [probe]. `'NaN'`, `'inf'`, `'-inf'` and `'1e308'` do cast correctly, so the
+  bug is on the error path only — but it is the path tests will hit.
+
+### 4.9 DECFLOAT
+
+`DECFLOAT` is Snowflake's exact decimal-float type and it now appears in most
+"Returns" sections of this category [docs: `data-types-numeric#label-data-type-decfloat`]:
+
+| property | value |
+|---|---|
+| precision | up to 38 significant digits, `DECFLOAT(38)` by default |
+| exponent | −16383 … 16384, dynamic (variable) scale |
+| special values | **none** — no `NaN`, `inf`, `-inf` |
+| rounding | half-up when a result exceeds 38 digits |
+| coercion | DECFLOAT wins when mixed with NUMBER or FLOAT |
+| literals | `DECFLOAT '…'`; `TO_DECFLOAT(expr [, 'format'])`, `TRY_TO_DECFLOAT` |
+| storage | a legal column type (`DESCRIBE` reports `DECFLOAT(38)`) |
+| exclusions | Iceberg/hybrid tables, clustering keys, Snowpark, non-SQL UDF bodies, differential privacy |
+
+The emulator has no such type: `SnowflakeType` is
+`{Integer, Number, Float, …}` (`model/types.rs:43-60`), and `Float` is
+`Float64`. Consequences:
+
+- A `Returns` rule of the form "DECFLOAT in ⇒ DECFLOAT out" cannot be
+  expressed.
+- Arrow's widest decimal, `Decimal256`, is 76 digits with an `i8` scale
+  (−128 … 127), so the *exponent range* cannot be represented as an Arrow
+  decimal at all. The cheapest faithful representation is a normalized string
+  plus `bigdecimal`-style arithmetic (not currently a dependency —
+  `crates/snowflake-emulator/Cargo.toml` has no arbitrary-precision decimal),
+  mirroring the existing Utf8-backed `Variant`/`Geography` approach.
+- `TO_DECFLOAT` must reject `'NaN'`/`'inf'`/`'-inf'` explicitly.
+
+This is the one part of the numeric surface that is a *new type*, not a
+function. It is planned last (§9 phase 7) and can be excluded explicitly the way
+`SEARCH` was excluded from the string plan — but the exclusion must be
+documented, because the docs now reference DECFLOAT in the `Returns` section of
+`ABS`-adjacent functions.
+
+---
+
+## 5. Implementation strategy per function
+
+`ok` = maps cleanly onto a DataFusion builtin. `differs` = builtin exists but
+semantics differ. `udf` = custom scalar UDF. `rewrite` = AST rewrite needed
+because the planner blocks the call shape.
+
+### 5.1 Arithmetic (2)
+
+| Function | Strategy | Note |
+|---|---|---|
+| `DIV0` | `udf` | returns 0 for a 0 divisor, typed as the quotient; NULL divisor ⇒ NULL |
+| `DIV0NULL` | `udf` | 0 for a 0 **or NULL** divisor |
+
+### 5.2 Rounding and truncation (7 rows / 8 names)
+
+| Function | Strategy | Note |
+|---|---|---|
+| `ABS` | `ok` | the `−2^63` overflow is a *literal-typing* bug (phase 1), not an `ABS` bug |
+| `CEIL` | `ok`(1-arg) + `rewrite`(2-arg) | `Ceil{Scale(n)}` never reaches the registry |
+| `FLOOR` | `ok`(1-arg) + `rewrite`(2-arg) | same |
+| `MOD` | `udf` | alias of `%`; must not duplicate the sign rule |
+| `ROUND` | `differs`(1–2 arg) + `rewrite`(3-arg/named) | output scale and precision rules (R2/R4); `HALF_TO_EVEN` |
+| `SIGN` | `udf` | `signum` exists but is a different name and returns `Float64` |
+| `TRUNCATE` / `TRUNC` | `differs` + `rewrite` | alias; output scale; temporal overload must be dispatched by type |
+
+### 5.3 Exponent and root (6 rows / 7 names)
+
+| Function | Strategy | Note |
+|---|---|---|
+| `CBRT` | `ok` | FLOAT out |
+| `EXP` | `ok` | FLOAT out |
+| `FACTORIAL` | `differs` | widen to `Decimal128(38,0)`; 0…33; negative ⇒ error |
+| `POW`, `POWER` | `ok` | FLOAT out |
+| `SQRT` | `ok` | negative ⇒ error (already) |
+| `SQUARE` | `udf` | `x*x` would produce the wrong type — docs say FLOAT |
+
+### 5.4 Logarithmic (2)
+
+| Function | Strategy | Note |
+|---|---|---|
+| `LN` | `ok` | domain undocumented **[open]** |
+| `LOG` | `differs` | 2 required args only; domain errors for base ≤0/=1 and expr ≤0 |
+
+### 5.5 Trigonometric (17)
+
+All 17 map onto DataFusion builtins with the right value and the right FLOAT
+return type: `ACOS ACOSH ASIN ASINH ATAN ATAN2 ATANH COS COSH COT DEGREES PI
+RADIANS SIN SINH TAN TANH`. The only open question is out-of-domain input
+(§12). `DEGREES`/`RADIANS` are `differs` in the narrow sense that Snowflake
+documents "the data type must be FLOAT" while the built-ins coerce NUMBER —
+which is what users actually write, and what Snowflake does in practice
+[inferred].
+
+### 5.6 Other (1)
+
+| Function | Strategy | Note |
+|---|---|---|
+| `WIDTH_BUCKET` | `udf` | 4 args; integer result; documented range limits: `abs(value) ≤ 2^53−1`, `max ≠ min`, `abs(max−min) < 2^53`, `num_buckets ≥ 1`; `0` below range, `n+1` at/above |
+
+### 5.7 Operator and literal layer (not function rows)
+
+| Surface | Strategy | Note |
+|---|---|---|
+| `+ − * / %` | `rewrite` → `sf_num_*` | R2; division by zero; division rounding |
+| Integer literals | `rewrite` (or a literal pass) | R1; ±2^63 removal |
+| Exponent literals | literal pass | `1e3` currently evaluates to `1` |
+| `NUMBER(p,s)` cast | `rewrite` | `DataType::Custom` → `DataType::Numeric` |
+| `'NaN'`/`'inf'` ordering | `differs` | Arrow `totalOrder` gets `NaN = NaN` and `+NaN` right; `LN(-1)` yields a *negative* NaN that sorts below `-inf`. Canonicalise NaN at the UDF boundary |
+| `DECFLOAT` | new type (§4.9) | excluded or deferred |
+
+---
+
+## 6. Architecture
+
+### 6.1 Layer map
+
+```
+SQL text
+  │  engine/num_lit.rs        ← integer literal → DECIMAL(38,0); exponent literal → typed
+  │                             (same quote-aware pre-parse style as
+  │                              normalize_timestamp_tz_literals, engine/mod.rs:2512)
+  ▼
+sqlparser AST
+  │  engine/num_rewrite.rs    ← VisitorMut, uppercase-name dispatch
+  │     BinaryOp + - * / %    → sf_num_{add,sub,mul,div,mod}
+  │     Ceil/Floor{Scale(n)}  → sf_num_{ceil,floor}(x, n)
+  │     ROUND(_,_,mode)/named → sf_num_round(x, s, mode)
+  │     TRUNC(date, part)     → sf_tz_date_trunc (existing, tz_rewrite.rs:403)
+  │     MOD/TRUNCATE/SIGN/DIV0/DIV0NULL/WIDTH_BUCKET/SQUARE arity normalisation
+  │     DataType::Custom(NUMBER, [p,s]) → DataType::Numeric(PrecisionAndScale(p,s))
+  │     FACTORIAL → sf_num_factorial (wide)
+  ▼
+session context
+  │  engine/num_udf.rs        ← NumFunction enum + NumUdf: ScalarUDFImpl
+  │                             udfs() registered in engine/session.rs:175-180
+  │                             function_type(name, args) → SnowflakeType
+  │  engine/num_semantics.rs  ← R1–R5 as pure functions, unit-tested alone:
+  │                             binary_result(op, p1,s1, p2,s2) → (p,s)
+  │                             scale_arg resolution, rounding modes,
+  │                             bucket computation, domain checks, overflow
+  ▼
+DataFusion builtins (abs, ceil, floor, round, trunc, sqrt, exp, ln, log,
+                     factorial, cbrt, power, the 17 trig functions, pi)
+  ▼
+Engine::result_columns → ResultColumn → service/encoding.rs (type_code, precision, scale)
+```
+
+`engine/num_semantics.rs` is what makes 37 names tractable: the operator table,
+the scale rules, the rounding modes and the domain checks are pure functions
+with their own tests, and each UDF is then a thin wrapper. This mirrors the role
+`str_semantics.rs` plays in the string plan.
+
+### 6.2 Naming: `sf_num_*`, never shadowing builtins
+
+The same trade-off as the string layer:
+
+| Option | Consequence |
+|---|---|
+| Register UDFs named `round`, `ceil`, `trunc`, `abs`, `sign` | `register_udf` silently replaces (`datafusion-55.2.0/src/execution/context/mod.rs:1634`), changing every query in the session; and it still cannot reach `Ceil{Scale}`, named arguments or the `%` operator, so the override is partial and therefore inconsistent. |
+| Register `sf_num_*` and rewrite call sites | One rewriter arm per affected name; no global side effects; operator forms covered; `EXPLAIN` output stays unambiguous. |
+
+**Take the second**, for the same reason as the string plan: the cases that
+motivate the override cannot all be reached through the registry anyway.
+
+Rule: a name is a **UDF** if Snowflake's call shape is expressible as
+`name(args…)`; it is a **rewrite** if the planner blocks the shape (CEIL/FLOOR
+scale, ROUND 3-arg, named arguments), the surface is an operator (`+ − * / %`),
+the surface is a literal, or the call is overloaded by argument type (`TRUNC`).
+Anything already correct is left alone.
+
+### 6.3 Where not to hook
+
+- **Not** in `rewrite_session_functions` (`engine/mod.rs:3335`) — quote-unaware,
+  operates on `statement.to_string()`, duplicated across call sites.
+- **Not** by shadowing the builtin name (§6.2).
+- **Not** by casting results in `result_columns` — metadata can be fixed there,
+  but a scale that was never computed cannot be recovered by a cast (§4.1).
+
+### 6.4 Wiring the visitor
+
+There are five places a statement/expression can enter, and a numeric rewrite
+must be applied to all of them or the same SQL behaves differently depending on
+context (the string plan's pitfall P-5):
+
+| Entry | Location |
+|---|---|
+| `SELECT` execution | `engine/mod.rs:1266-1302` (where `tz_rewrite::rewrite_select` runs) |
+| `INSERT … VALUES` / `INSERT … SELECT` | `engine/mod.rs:1720` + `engine/insert_rewrite.rs` |
+| `UPDATE … SET` | `engine/mod.rs:1635-1691` |
+| `CREATE TABLE … AS SELECT` | the CTAS path that reuses the select rewrite |
+| binds / prepared statements | `engine/bindings.rs` (values, not AST) |
+
+---
+
+## 7. Result metadata
+
+Three gaps, all visible in `cursor.description` (and one in DML).
+
+**Metadata.** `declared_expression` (`engine/mod.rs:1089-1111`) knows only
+`json_udf::function_type`, so numeric expressions fall through to
+`ResultColumn::from_arrow` (`model/types.rs:693-745`). Fix: add
+`num_udf::function_type(name, arg_types) -> Option<SnowflakeType>` next to the
+existing call, in the same shape the string plan proposes for `str_udf`. That
+one hook fixes `SQUARE`/`SIGN`/`DIV0`/`WIDTH_BUCKET`/`FACTORIAL` at once.
+
+**Operator and aggregate types.** UDF metadata does not help an operator:
+`a / b` and `SUM(a)` produce no `ScalarFunction` node. These need a
+`declare_result(p1, s1, p2, s2, op)` pass over `LogicalExpr::BinaryExpr`
+(and `AggregateFunction` for `SUM`/`AVG`/`MEDIAN`) in `declared_expression`, or
+a `DataType`-carrying rewrite whose `return_type` reports the computed `(p,s)`.
+The former is less invasive; the latter guarantees the physical value is
+computed at the right scale.
+
+**Range enforcement.** Nothing rejects an out-of-range `NUMBER(p,s)` value
+today (§1.3 finding 10). Enforcement belongs where `NUMBER(p,s)` columns are
+already written — the insert rewriter and the cast path — alongside the existing
+`Text`/`BINARY` length checks (`model/types.rs:446-466`), not in the UDFs.
+
+---
+
+## 8. Locked decisions
+
+D1–D2 follow from the repo's pre-release stance (same reasoning as
+`semi-structured-types.md` §8). D3–D7 are the choices this plan depends on and
+should be confirmed before phase 1 coding starts.
+
+| # | Decision | Consequence |
+|---|---|---|
+| D1 | **Snowflake parity is the only criterion.** | Justifies replacing integer division, DataFusion's decimal scale rules and its `%`/sign behaviour even though nothing depends on them. |
+| D2 | **Built-ins are never shadowed.** Every Snowflake-specific implementation is `sf_num_*`, reached through an AST rewrite. | Costs one rewriter arm per name; buys coverage of `Ceil{Scale}`, named args and operators, and no session-wide silent change. |
+| D3 | **`num_semantics` is a separate module** holding R1–R5 with its own unit tests; UDFs contain no scale arithmetic. | The operator table exists exactly once. |
+| D4 | **Integer literals become `DECIMAL(38,0)`.** | Fixes `/`, `ABS(min)`, `FACTORIAL`, and 39-digit literals in one change. Requires an explicit exemption list for contexts that need an integer (`LIMIT`, `OFFSET`, interval amounts, `scale_expr` positions, `WIDTH_BUCKET` arg 4). |
+| D5 | **Aliases are one implementation.** `TRUNCATE`→`TRUNC`, `POW`↔`POWER`, `MOD`↔`%`, `SIGN` implements the same rule as `signum`. | Behaviour can never drift between alias pairs. |
+| D6 | **`TRUNC` dispatches on argument type**, numeric form only when argument 2 is absent or numeric; a string literal in second position is the temporal form. | Prevents the numeric rewrite from swallowing `TRUNC(date,'MONTH')`. |
+| D7 | **DECFLOAT is either excluded or implemented as a Utf8-backed exact type**, never approximated with `Float64`. | Half-support (a DECFLOAT name that returns FLOAT) is worse than an explicit exclusion. |
+
+---
+
+## 9. Implementation plan
+
+Ordered risk-first: the items whose failure silently corrupts other tests come
+before the items that are merely absent.
+
+### Phase 0 — Scaffolding (½ d)
+
+`engine/num_semantics.rs` (R1–R5 + unit tests), `engine/num_udf.rs`
+(`NumFunction`, `NumUdf`, `udfs()`, `function_type()`, `function_expr()`),
+`engine/num_rewrite.rs` (empty visitor wired into all five entry points of
+§6.4), registration in `engine/session.rs:175-180`, and the alias table from D5.
+
+Exit: `SELECT sf_num_identity(1)` works end to end and `num_semantics` has a
+test per rule.
+
+### Phase 1 — Literals and casts (1–2 d, gates everything)
+
+D4 (integer literals → `DECIMAL(38,0)` with the exemption list), exponent
+literals (`1e3` must be `1000`), `NUMBER(p,s)` cast rewrite (§1.3 finding 4),
+and the 39-digit-literal range error. Without this phase no numeric test can be
+written with a realistic operand.
+
+Exit: `SELECT 1/2` → `0.5`; `SELECT 1e3` → `1000`; `SELECT 1::NUMBER(3,2)` →
+`1.00`; `SELECT 1e308` → FLOAT.
+
+### Phase 2 — Arithmetic operators (2–3 d)
+
+`sf_num_{add,sub,mul,div,mod}` with the R2 table, division rounding, the
+`100051 (22012)` error identity, `%`/`MOD` sign rule, and overflow errors
+(`Number out of representable range`).
+
+Exit: every row of §4.1 that shows a divergence is green, including the
+`(p,s)` pairs; `SELECT 1/0` raises the right code.
+
+### Phase 3 — Missing functions (1 d)
+
+`MOD`, `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, wide `FACTORIAL`,
+and the `TRUNCATE`→`TRUNC` alias. No cross-cutting semantics left by this
+point, so this is the most testable phase per hour.
+
+### Phase 4 — Scale-aware rounding (1–1.5 d)
+
+`Ceil{Scale}`/`Floor{Scale}` rewrite, `ROUND` 2/3-arg + named-argument
+normalisation + `HALF_TO_EVEN`, `TRUNC` output-scale rules + temporal dispatch,
+`ROUND`/`CEIL`/`FLOOR` output `(p,s)`.
+
+### Phase 5 — Metadata and range (1 d)
+
+`num_udf::function_type`, the operator/aggregate `declare_result` pass, and
+`NUMBER(p,s)` overflow enforcement on insert/cast.
+
+### Phase 6 — Conversions, predicates, data generation, bitwise (2 d)
+
+`TO_NUMBER`/`TO_DECIMAL`/`TRY_TO_*`/`AS_NUMBER`, `IS_INTEGER`/`IS_DECIMAL`/
+`IS_NUMERIC`, `NORMAL`/`UNIFORM` (with a determinism decision),
+`BITAND`/`BITOR`/`BITXOR`/`BITNOT`/`BITSHIFTLEFT`/`BITSHIFTRIGHT`/`BIN`,
+`~`, `<<`, `>>`.
+
+### Phase 7 — DECFLOAT (2 d+ or an explicit exclusion)
+
+New `SnowflakeType::DecFloat`, Utf8-backed storage, `bigdecimal`-style exact
+arithmetic, `DECFLOAT '…'` literals, `TO_DECFLOAT`/`TRY_TO_DECFLOAT`, the
+"DECFLOAT wins" coercion rule, and the documented exclusions.
+
+### Phase 8 — NaN and FLOAT edge cases (½ d)
+
+Canonicalise NaN on every numeric UDF's output (so `LN(-1) > 1.0` is TRUE like
+Snowflake), decide signed-zero handling, fix the `CAST('abc' AS FLOAT)` error
+path (§4.8), and pin `'NaN' = 'NaN'`, `'NaN' > 'inf'`, `LN(-1) > 1.0` with
+tests so the dependence on Arrow's `totalOrder` is explicit.
+
+---
+
+## 10. Test matrix
+
+There is currently no numeric-function test anywhere: `tests/connector/` holds
+`test_core_compat.py`, `test_create_table.py`, `test_semistructured.py`,
+`test_table_kinds.py`, and the numeric assertions in `test_core_compat.py` are
+about *storage* (`NUMBER(38,0)` round-trip, `DESCRIBE`) not about functions or
+scale [code].
+
+Three layers, because they catch different defects:
+
+| Layer | Location | Covers | Rationale |
+|---|---|---|---|
+| Unit | `#[cfg(test)]` in `engine/num_semantics.rs` | the R2 operator table, scale clamping, rounding modes, bucket maths, domain checks | These are pure functions; testing them once removes 37× repetition |
+| Unit | `#[cfg(test)]` in `engine/num_rewrite.rs` | AST shape: `+ − * / %` → UDF, `Ceil{Scale}` → call, `NUMBER(p,s)` → `Numeric`, `TRUNC` dispatch | Follows the existing `json_rewrite`/`tz_rewrite` inline-test precedent |
+| End-to-end | `tests/connector/test_number_functions.py` (new) | `cursor.fetchall()` **and** `cursor.description` (`type_code`, `precision`, `scale`) | The wire is where `Int64`-vs-`NUMBER(38,0)`, scale and `type_code` regressions actually show |
+
+Table-driven rows, one per documented behaviour:
+
+```
+(sql, expected value, wire type_code, precision, scale, note)
+SELECT 1/2,                      0.500000,  fixed, 38, 6,  R1 integer division
+SELECT 7/2*2,                    7.000000,  fixed, 38, 6,  R1 associativity
+SELECT 1/0,                      ERROR 100051/22012,      R3
+SELECT DIV0(1,0),                0.000000, fixed, 38, 6,  R3 typed zero
+SELECT DIV0NULL(1,NULL),         0.000000, fixed, 38, 6,  R3 NULL divisor
+SELECT 10.1/2.1,                 4.8095238, fixed, 10, 7,  R2 division scale
+SELECT 10.001/0.001,             10001.000000000, fixed, 14, 9, R2
+SELECT 0.1*0.0000000000001,      0.0000000000000, fixed, 13, 13, R2 multiplication
+SELECT 12.5 % 0.5,               0.0,       fixed,  2,  1,  R2 n-ary rule
+SELECT 1e3,                      1000,      fixed, 38,  0,  literal typing [open]
+SELECT 1e308,                    1e308,     real,   -,  0,  literal typing
+SELECT 1::NUMBER(3,2),           1.00,      fixed,  3,  2,  NUMBER cast
+SELECT TRUNC(-9.6),              -9,        fixed,  ?,  0,  R4 output scale
+SELECT TRUNC(135.135,-2),        100,       fixed,  ?,  0,  R4 negative scale
+SELECT TRUNCATE(3.14,1),         3.1,       fixed,  4,  1,  alias (docs state NUMBER(4,1))
+SELECT ROUND(2.5,0,'HALF_TO_EVEN'), 2,      fixed,  ?,  0,  rounding mode
+SELECT ROUND(EXPR=>-2.5, SCALE=>0), -3,     fixed,  ?,  0,  named args
+SELECT CEIL(135.135,1),          135.2,     fixed,  ?,  1,  Ceil{Scale} rewrite
+SELECT FLOOR(135.135,-2),        100,       fixed,  ?,  0,  Floor{Scale} rewrite
+SELECT SIGN(-1.35e-10),          -1,        fixed,  ?,  0,  SIGN
+SELECT SQUARE(3.15),             9.9225,    real,   -,  0,  FLOAT out
+SELECT FACTORIAL(33),            8683317618811886495518194401280000000, fixed, 38, 0, wide
+SELECT FACTORIAL(34),            ERROR,                   range
+SELECT MOD(-3,2),                -1,        fixed, 38,  0,  sign follows dividend
+SELECT WIDTH_BUCKET(290000,200000,600000,4), 2, fixed, 38, 0, buckets
+SELECT LOG(10),                  ERROR,                   arity
+SELECT LOG(1,10),                ERROR,                   base = 1
+SELECT 1 = 1.0,                  TRUE,      boolean,      numeric coercion
+SELECT 1 = 1.5,                  FALSE,     boolean,      numeric coercion
+SELECT 'NaN'::FLOAT = 'NaN'::FLOAT, TRUE,   boolean,      R5
+SELECT 'NaN'::FLOAT > 'inf'::FLOAT, TRUE,   boolean,      R5
+SELECT LN(-1) > 1.0::FLOAT,      TRUE,      boolean,      R5 (negative NaN)
+SELECT SUM(a) FROM t(a NUMBER(10,2)), <sum>, fixed, 38, 2, aggregate typing [inferred]
+```
+
+Each new test must fail before its phase lands; assertions on *current* wrong
+behaviour are forbidden. A failure should name the rule it violates (the `note`
+column doubles as the test id).
+
+---
+
+## 11. Correctness pitfalls
+
+| # | Pitfall | Why it bites | Mitigation |
+|---|---|---|---|
+| P-1 | Wiring `TRUNC`/`ROUND` to the builtin "because the value is right" | Scale and `type_code` are wrong in `cursor.description`; clients that format to the declared scale print different numbers | §4.1, §4.3; assert `(p,s)`, not just the value |
+| P-2 | Casting `a/b` to the right scale after the fact | Division produced at DataFusion's scale already lost the digits | Compute at Snowflake's scale inside `sf_num_div` |
+| P-3 | Shadowing `round`/`ceil` with a UDF | Changes every query in the session and still misses `Ceil{Scale}` and named args | D2 |
+| P-4 | Adding the rewrite to `rewrite_session_functions` | Quote-unaware substring replace, already corrupts literals | §6.3 |
+| P-5 | Wiring only `SELECT` | `INSERT … SELECT` and `UPDATE … SET` behave differently from `SELECT` | §6.4: five entry points |
+| P-6 | Converting *every* integer literal to DECIMAL | `LIMIT 10`, `OFFSET`, interval amounts, `SUBSTR(s,1,2)`, `ROUND(x,1)` scale arguments stop coercing | D4's exemption list, with a test per context |
+| P-7 | Numeric `TRUNC` swallowing `TRUNC(date,'MONTH')` | Temporal truncation silently becomes numeric and errors, or worse, coerces | D6; dispatch on argument 2's type |
+| P-8 | Treating `MOD` and `%` as two implementations | The sign rule and the `(p,s)` rule drift apart | D5 |
+| P-9 | `DIV0` implemented as `IFF(b=0,0,a/b)` | The false branch still divides by zero under strict evaluation | Implement in the UDF |
+| P-10 | Returning `0` (integer) from `DIV0` where the quotient is decimal | Wire type is `fixed` but scale 0; Snowflake returns `0.000000` | R3 test with exactly six decimals |
+| P-11 | Leaving `FACTORIAL` on `Int64` | Silent overflow at 21 while Snowflake accepts 33 | Widen to `Decimal128(38,0)` |
+| P-12 | Assuming Arrow's `totalOrder` makes R5 work | It gets `NaN = NaN` and positive NaN right but sorts `-NaN` below `-inf`, so `LN(-1) > 1.0` is FALSE today | §4.8; canonicalise NaN; test `LN(-1)` |
+| P-13 | Half-implementing DECFLOAT as `Float64` | Wrong exactness, and `TO_DECFLOAT` accepts `NaN` | D7 |
+| P-14 | Trusting `Decimal256` for large literals | 39-digit literal silently becomes a `text` column | Phase 1 range error |
+| P-15 | Fixing metadata without fixing values | `precision`/`scale` claim digits the value does not have | P-2 |
+
+---
+
+## 12. Remaining open questions
+
+1. **Type of an exponent literal.** `data-types-numeric` gives the grammar only.
+   Decide whether `1e3` is `NUMBER(38,0)` or `FLOAT`, and whether `1.234E2` is
+   `NUMBER(4,1)`. Proposal: parse as decimal when the exponent keeps the scale
+   in `[0,37]`, otherwise FLOAT — which makes `1e308` FLOAT and `1e3` NUMBER.
+2. **`ROUND`/`CEIL`/`FLOOR`/`TRUNC` output precision.** Docs say only "a
+   precision large enough to encompass any possible result", and their own
+   `TRUNCATE(3.14, 1)` → `NUMBER(4, 1)` example does not follow from `L + S`.
+   Proposal: `L + max(new_scale, 0) + 1` (the carry digit), verified against a
+   real Snowflake account before locking.
+3. **`SIGN` return type.** The page has no `Returns` section. Proposal:
+   `NUMBER(38,0)`.
+4. **Out-of-domain trig and `LN`.** `ACOS(2)`, `ASIN(2)`, `ATANH(1)`, `COT(0)`,
+   `LN(0)`, `LN(-1)` are undocumented. Proposal: keep NaN/±inf (they are
+   representable FLOAT values and Snowflake supports both), document the choice.
+5. **`SUM`/`AVG`/`MEDIAN` result types.** The aggregate pages do not state
+   numeric result types. Proposal: `SUM(NUMBER(p,s))` → `NUMBER(38,s)`,
+   `AVG` → scale `max(s, 6)`, both probed against real Snowflake before
+   asserting.
+6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
+   below `-inf`, violating R5; `-0.0 = 0.0` is FALSE under `totalOrder` while
+   Snowflake treats the two as equal. Proposal: canonicalise NaN to positive on
+   every numeric output, and normalise `-0.0` to `0.0` on FLOAT ingest and
+   output. Both need a test that fails before the fix.
+7. **DECFLOAT: implement or exclude?** See §9 phase 7 and D7.
+8. **`NORMAL`/`UNIFORM` determinism.** `UNIFORM(min, max, gen)` takes a
+   generator seed; decide whether to reproduce Snowflake's generator or accept
+   any valid value per seed (the string plan made the same call for `RANDSTR`).
+
+---
+
+## 13. Implementation status
+
+Nothing has landed. This document is the plan: `engine/num_*` does not exist,
+and every numeric call in the emulator is still DataFusion's builtin on top of
+DataFusion's decimal kernels.
+
+When phases land, this section should follow the `semi-structured-types.md` §14
+shape: a `What landed` file table, `Verified behaviour` bullets, and an explicit
+`Remaining deviations` list.
+
+---
+
+## Appendix A — source pointers
+
+- Snowflake docs, all read during this research (starting point
+  `sql-reference/functions-numeric`, plus the per-function pages for all 37
+  names): `functions-numeric`, `data-types-numeric` (§Numeric constants,
+  §Special values, §DECFLOAT), `operators-arithmetic`
+  (§Scale and precision in arithmetic operations), `functions/abs`, `ceil`,
+  `floor`, `mod`, `round`, `sign`, `trunc`, `cbrt`, `exp`, `factorial`, `pow`,
+  `sqrt`, `square`, `ln`, `log`, `acos`, `asin`, `atan`, `atan2`, `atanh`,
+  `cos`, `cosh`, `cot`, `degrees`, `pi`, `radians`, `sin`, `sinh`, `tan`,
+  `tanh`, `div0`, `div0null`, `width_bucket`, `to_decfloat`,
+  `try_to_decfloat`, `sum`, `avg`.
+- DataFusion 55.2.0 / arrow 59.3.2:
+  `datafusion-functions-55.2.0/src/math/{mod,abs,ceil,floor,round,trunc,log,
+  power,factorial,decimal,signum}.rs`,
+  `datafusion-sql-55.2.0/src/planner.rs:787-800` (type conversion),
+  `datafusion-sql-55.2.0/src/expr/mod.rs:598-620` (`Ceil`/`Floor` scale),
+  `datafusion-55.2.0/src/execution/context/mod.rs:1634` (`register_udf`
+  overwrite), `arrow-ord-59.3.2/src/cmp.rs:66-119` (float comparisons use
+  IEEE `totalOrder`).
+- This repo: `engine/session.rs` (config + registration),
+  `engine/mod.rs:1011` (`result_columns`), `:1089` (`declared_expression`),
+  `:1198-1302` and `:1720` (rewrite call sites), `:3335`
+  (`rewrite_session_functions`), `engine/tz_rewrite.rs:377-461` (name dispatch
+  template) and `:399-415` (`DATE_TRUNC`), `engine/json_udf.rs:128`/`:1306`
+  (`function_type`/`udfs`), `engine/tz_udf.rs:563`/`:600`, `model/types.rs:290`
+  (`arrow_type`), `:412` (`precision_scale`), `:446-490` (validation),
+  `:693` (`from_arrow`), `tests/connector/conftest.py`.
