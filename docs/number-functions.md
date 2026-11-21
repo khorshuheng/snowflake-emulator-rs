@@ -13,6 +13,10 @@ Sources and evidence markers used throughout:
 - **[docs]** — verified on `docs.snowflake.com` (page named; every page cited
   was fetched with `.pi/skills/snowflake-docs/scripts/sf-doc` and read, not
   recalled).
+- **[docs-archive]** — verified on a `web.archive.org` snapshot of the same
+  page, dated in the citation. Snowflake has quietly *removed* statements from
+  its docs (`LN`'s domain error, the exact `ROUND`/`CEIL`/`FLOOR`/`TRUNC`
+  return types), so the archived page is the only place the rule still exists.
 - **[typedoc]** — a type quoted from a doc example that prints
   `SYSTEM$TYPEOF(...)`. The docs almost never state a function's return type in
   prose; the `SYSTEM$TYPEOF` examples (`sql-reference/functions/system_typeof`,
@@ -40,8 +44,8 @@ operator layer rather than a function list:
 
 | implementation strategy | names | share |
 |---|---|---|
-| maps straight onto a DataFusion built-in | 27 | 73% |
-| **maps onto a built-in but with different semantics** | 3 | 8% |
+| maps straight onto a DataFusion built-in | 26 | 70% |
+| **maps onto a built-in but with different semantics** | 4 | 11% |
 | needs a custom UDF | 6 | 16% |
 | needs an AST rewrite / planner work-around | 1 (`TRUNCATE`) + 4 arity forms | — |
 | **out-of-scope name** | 0 | 0% |
@@ -123,7 +127,7 @@ kernel.
 | `SELECT LOG(1,10)` | `inf` | **error** ("base is 1 or ≤ 0") |
 | `SELECT LOG(-2,10)` | `nan` | **error** (base ≤ 0) |
 | `SELECT SQRT(-1)` | error "cannot take square root of a negative number" | error (docs: "non-negative") |
-| `SELECT LN(0)` / `LN(-1)` | `-inf` / `nan` | undocumented **[open]** |
+| `SELECT LN(0)` / `LN(-1)` | `-inf` / `nan` | **error** [docs-archive: `functions/ln`, 2020] |
 | `SELECT ACOS(2)` / `ASIN(2)` / `ATANH(1)` / `COT(0)` | `nan`/`nan`/`inf`/`inf` | undocumented **[open]** |
 | `SELECT CBRT(-10)`, `EXP(1)`, `POW(2,3)`, `SQRT(2)`, `PI()`, all 17 trig | correct values, wire type `real` | FLOAT — **same** |
 | `SELECT ABS(-2)` | `2` (`NUMBER(38,0)`) | same type as input ⇒ `NUMBER(1,0)` **[inferred]** |
@@ -289,13 +293,14 @@ and `DIV0NULL(a,b)` returns `0` for a zero **or NULL** divisor
 [docs: `functions/div0`, `functions/div0null`]. Note the returned zero carries
 the division result type: `DIV0(1,0)` is `0.000000`, not integer `0`.
 
-**R4 — scale arguments are signed and bounded.**
-The optional `scale_expr` is the number of digits **after** the decimal point;
-a negative value adjusts digits to the left (`scale = −2` ⇒ multiple of 100); a
-scale larger than the input scale has no effect; `TRUNC` clamps a scale outside
-`[−38, 38]` to ±38 [docs: `functions/round`, `functions/ceil`,
-`functions/floor`, `functions/trunc` §Usage notes]. For an input expression
-with a negative scale the output scale is 0.
+**R4 — scale arguments are signed, bounded and relative to the scale.**
+The optional `scale_expr` is the number of digits **after** the decimal point
+and must evaluate to an integer in `[−38, +38]` [docs-archive:
+`functions/round`, `ceil`, 2023; the current pages only say `TRUNC` clamps out-of-range
+scales]. A negative value adjusts digits to the left (`scale = −2` ⇒ multiple of
+100); a scale larger than the input scale has no effect; for an input expression
+with a negative scale the output scale is 0 [docs: `functions/round`,
+`functions/ceil`, `functions/floor`, `functions/trunc` §Usage notes].
 
 **R5 — special values are ordered, not IEEE.** `'NaN'` is equal to itself and
 greater than every non-NaN FLOAT, including `inf`, whatever the NaN's sign;
@@ -380,16 +385,36 @@ Verified details:
 - **Half-away-from-zero is already right** for floats and decimals:
   `ROUND(2.5)` → `3`, `ROUND(-2.5)` → `-3` [probe]. `HALF_TO_EVEN` is not
   reachable at all (arity).
-- **`ROUND`/`CEIL`/`FLOOR` output scale follows the *scale argument*,
-  clamped at 0**, not the input scale: `ROUND(135.135, 1)` → scale 1,
-  `ROUND(135.135)` → scale 0, `ROUND(33.33, -1)` → scale 0 [docs example table;
-  probe agrees]. What the emulator gets wrong for these three is the
-  **precision**: it carries the input precision through, so
-  `ROUND(135.135)` reports `NUMBER(6,0)` where the docs promise a precision
-  "large enough to encompass any possible result".
+- **Output scale is the scale argument, clamped to `[0, input scale]`**, and 0
+  when the input scale is negative: `ROUND(135.135, 1)` → scale 1,
+  `ROUND(135.135)` → 0, `ROUND(33.33, -1)` → 0, and `ROUND(135.135, 50)` → 3
+  (no effect) [docs example table; probe agrees for `ROUND`].
+- **Output precision is the *input* precision for `ROUND` and *input precision +
+  1* for `CEIL`/`FLOOR`/`TRUNC`** — the extra digit absorbs the carry (`9.9` →
+  `10`). The archived pages state exact types where the current ones only say
+  "large enough":
+
+  | call (2023 docs) | returned type |
+  |---|---|
+  | `ROUND(3.14::NUMBER(4,1), 1)` | `NUMBER(4,1)` = input |
+  | `ROUND(3.14::NUMBER(4,0), 0)` | `NUMBER(4,0)` = input |
+  | `CEIL(3.14, 1)` | `NUMBER(4,1)` = input p3 + 1 |
+  | `CEIL(3.14, 0)` | `NUMBER(4,0)` |
+  | `CEIL(33.33, -1)` | `NUMBER(5,0)` = input p4 + 1 |
+  | `FLOOR(…)`, `TRUNCATE(…)` | identical to `CEIL` |
+
+  [docs-archive: `functions/round`, `ceil`, `floor`, `trunc`, 2023]
+
+  Consequences for the emulator: **`ROUND`'s 1–2-arg metadata is already
+  right** (DataFusion carries the input precision and reduces the scale; probe:
+  `ROUND(135.135)` → `NUMBER(6,0)`, which is `NUMBER(input precision, 0)`);
+  **`CEIL`/`FLOOR`/`TRUNC` are wrong on both counts** (probe: `CEIL(-1.9)` →
+  `NUMBER(2,1)`, `TRUNC(-9.6)` → `NUMBER(2,1)`; Snowflake returns scale 0 and
+  precision + 1).
 - **`TRUNC` must *not* preserve the input scale when the requested scale is
-  lower.** `TRUNC(-9.6)` → `-9` (s0), `TRUNC(135.135, -2)` → `100` (s0)
-  [docs]. The emulator returns `-9.0` and `100.000` — same value, wrong type.
+  lower**, and it needs the same `+1` precision: `TRUNC(-9.6)` → `-9` as
+  `NUMBER(3,0)`, `TRUNC(135.135, -2)` → `100` as `NUMBER(7,0)`. The emulator
+  returns `-9.0` and `100.000` — same value, wrong type.
 - **A scale larger than the input scale is a no-op**: `ROUND(135.135, 50)` →
   `135.135` [docs: `functions/round` example table].
 - **`ROUND` may move the number out of range**: docs say "an error is returned"
@@ -451,7 +476,8 @@ clients branch on them (Arrow/pandas, `NUMBER` vs `FLOAT` formatting,
 | `SELECT 1.0` | p2 s1 | p2 s1 — **same** |
 | `SUM(a)` on `NUMBER(10,2)` | `NUMBER(20,2)` | `NUMBER(38,2)` (SUM of NUMBER is NUMBER(38,S)) |
 | `AVG(b)` on `NUMBER(38,0)` | s4 | s6 **[inferred]** |
-| `ROUND(x, 1)` on `NUMBER(10,2)` | p10 s1 | "precision large enough" **[open]** |
+| `ROUND(x, 1)` on `NUMBER(10,2)` | p10 s1 | `NUMBER(10,1)` — **matches** (input precision carried) [docs-archive] |
+| `CEIL`/`FLOOR`/`TRUNC(x, 1)` on `NUMBER(10,2)` | p10 s1 | `NUMBER(11,1)` — precision + 1 [docs-archive] |
 | `SIGN(5)` (once implemented) | n/a | number **[open]** |
 | `SQUARE(3.15)` | n/a | FLOAT |
 
@@ -508,9 +534,14 @@ and the emulator violates `LOG`'s:
 | `CBRT(-10)`, `EXP(1)`, `POW(2,3)`, `POW(2,0.5)` | correct | FLOAT — **same** |
 
 `LN(0)`→`-inf`, `LN(-1)`→`nan`, `ACOS(2)`→`nan`, `ASIN(2)`→`nan`,
-`ATANH(1)`→`inf`, `TANH(1000)`→`1.0`, `COT(0)`→`inf` are all **undocumented**
-on their pages, so the current NaN/±inf answers are acceptable until a decision
-is recorded (§12).
+`ATANH(1)`→`inf`, `TANH(1000)`→`1.0`, `COT(0)`→`inf`: of these, **`LN`'s is
+actually documented** — an archived snapshot of the `ln` page says "If the input
+expression is less than or equal to 0, an error is returned" and "Always returns
+a floating point number, even if the input expression is of type integer"
+[docs-archive: `functions/ln`, 2020; the current page dropped both sentences].
+So `LN(0)` and `LN(-1)` are **wrong today**. The remaining ones are undocumented:
+the old `acos` page constrains the argument to `[-1.0, +1.0]` but never states
+what happens outside it [docs-archive: `functions/acos`, 2020].
 
 ### 4.8 FLOAT special values and NaN ordering
 
@@ -529,9 +560,10 @@ Three caveats, one of them a live bug:
   and Snowflake treats every NaN as greater than everything. `LN(-1)` already
   produces a negative NaN [probe]: `LN(-1) > 1.0::FLOAT` → **FALSE** and
   `LN(-1) < 1.0::FLOAT` → **TRUE**, while `LN(-1) = 'NaN'::FLOAT` → **FALSE**.
-  `ACOS(2)` produces a positive NaN and behaves correctly. Fix: canonicalise
-  NaN on output of every numeric UDF (`if value.is_nan() { f64::NAN }`), or
-  make the comparison path NaN-aware. See §9 phase 8.
+  `ACOS(2)` produces a positive NaN and behaves correctly. Two fixes, both
+  needed: `LN` must raise for `expr ≤ 0` (§4.7, which removes today's source of
+  `-NaN`), and every numeric UDF should canonicalise NaN on output so no other
+  path can reintroduce a negative one. See §9 phase 8.
 - **Signed zero is a contract mismatch.** The same doc comment says totalOrder
   "treats positive and negative zeros as different", i.e. `-0.0 = 0.0` is
   FALSE, while IEEE/Snowflake treat them as equal. Observed:
@@ -600,12 +632,12 @@ because the planner blocks the call shape.
 | Function | Strategy | Note |
 |---|---|---|
 | `ABS` | `ok` | the `−2^63` overflow is a *literal-typing* bug (phase 1), not an `ABS` bug |
-| `CEIL` | `ok`(1-arg) + `rewrite`(2-arg) | `Ceil{Scale(n)}` never reaches the registry |
+| `CEIL` | `ok`(1-arg) + `rewrite`(2-arg) | `Ceil{Scale(n)}` never reaches the registry; the 1-arg result also needs a cast because the output is `(p+1, 0)` not `(p, s)` |
 | `FLOOR` | `ok`(1-arg) + `rewrite`(2-arg) | same |
 | `MOD` | `udf` | alias of `%`; must not duplicate the sign rule |
-| `ROUND` | `differs`(1–2 arg) + `rewrite`(3-arg/named) | output scale and precision rules (R2/R4); `HALF_TO_EVEN` |
+| `ROUND` | `differs`(3-arg only) + `rewrite`(3-arg/named) | 1–2-arg `(p,s)` already right; 3rd rounding-mode argument and named forms missing |
 | `SIGN` | `udf` | `signum` exists but is a different name and returns `Float64` |
-| `TRUNCATE` / `TRUNC` | `differs` + `rewrite` | alias; output scale; temporal overload must be dispatched by type |
+| `TRUNCATE` / `TRUNC` | `differs` + `rewrite` | alias; output `(p+1, s_arg)`; temporal overload must be dispatched by type |
 
 ### 5.3 Exponent and root (6 rows / 7 names)
 
@@ -622,18 +654,19 @@ because the planner blocks the call shape.
 
 | Function | Strategy | Note |
 |---|---|---|
-| `LN` | `ok` | domain undocumented **[open]** |
+| `LN` | `differs` | must error when `expr ≤ 0` [docs-archive: `functions/ln`, 2020]; always returns FLOAT |
 | `LOG` | `differs` | 2 required args only; domain errors for base ≤0/=1 and expr ≤0 |
 
 ### 5.5 Trigonometric (17)
 
 All 17 map onto DataFusion builtins with the right value and the right FLOAT
 return type: `ACOS ACOSH ASIN ASINH ATAN ATAN2 ATANH COS COSH COT DEGREES PI
-RADIANS SIN SINH TAN TANH`. The only open question is out-of-domain input
-(§12). `DEGREES`/`RADIANS` are `differs` in the narrow sense that Snowflake
-documents "the data type must be FLOAT" while the built-ins coerce NUMBER —
-which is what users actually write, and what Snowflake does in practice
-[inferred].
+RADIANS SIN SINH TAN TANH`. The only open question is out-of-domain input:
+the old `acos` page constrains the argument to `[-1.0, +1.0]` but no page states
+what happens outside it (§12). `DEGREES`/`RADIANS` are `differs` in the narrow
+sense that Snowflake documents "the data type must be FLOAT" while the
+built-ins coerce NUMBER — which is what users actually write, and what
+Snowflake does in practice [inferred].
 
 ### 5.6 Other (1)
 
@@ -817,17 +850,20 @@ Exit: `SELECT 1` → `NUMBER(1,0)`; `SELECT 1/2` → `0.5` (`NUMBER(7,6)`);
 Exit: every row of §4.1 that shows a divergence is green, including the
 `(p,s)` pairs; `SELECT 1/0` raises the right code.
 
-### Phase 3 — Missing functions (1 d)
+### Phase 3 — Missing and differing functions (1–1.5 d)
 
 `MOD`, `SIGN`, `SQUARE`, `DIV0`, `DIV0NULL`, `WIDTH_BUCKET`, wide `FACTORIAL`,
-and the `TRUNCATE`→`TRUNC` alias. No cross-cutting semantics left by this
-point, so this is the most testable phase per hour.
+the `TRUNCATE`→`TRUNC` alias, and the domain checks that differ from the
+builtins: `LOG` (2 required args; error for base ≤0/=1 and expr ≤0) and `LN`
+(error for expr ≤0). No cross-cutting semantics left by this point, so this is
+the most testable phase per hour.
 
 ### Phase 4 — Scale-aware rounding (1–1.5 d)
 
-`Ceil{Scale}`/`Floor{Scale}` rewrite, `ROUND` 2/3-arg + named-argument
-normalisation + `HALF_TO_EVEN`, `TRUNC` output-scale rules + temporal dispatch,
-`ROUND`/`CEIL`/`FLOOR` output `(p,s)`.
+`Ceil{Scale}`/`Floor{Scale}` rewrite, `ROUND` 3-arg + named-argument
+normalisation + `HALF_TO_EVEN`, `TRUNC` temporal dispatch, and the result cast
+that gives `CEIL`/`FLOOR`/`TRUNC` their Snowflake `(input precision + 1,
+scale_arg)` type (see §4.3).
 
 ### Phase 5 — Metadata and range (1 d)
 
@@ -849,9 +885,10 @@ arithmetic, `DECFLOAT '…'` literals, `TO_DECFLOAT`/`TRY_TO_DECFLOAT`, the
 
 ### Phase 8 — NaN and FLOAT edge cases (½ d)
 
-Canonicalise NaN on every numeric UDF's output (so `LN(-1) > 1.0` is TRUE like
-Snowflake), decide signed-zero handling, fix the `CAST('abc' AS FLOAT)` error
-path (§4.8), and pin `'NaN' = 'NaN'`, `'NaN' > 'inf'`, `LN(-1) > 1.0` with
+Canonicalise NaN on every numeric UDF's output (a defence: once `LN(-1)` errors
+per §4.7 no documented path yields a negative NaN, but an undocumented one
+might), decide signed-zero handling, fix the `CAST('abc' AS FLOAT)` error path
+(§4.8), and pin `'NaN' = 'NaN'`, `'NaN' > 'inf'` and `LN(-1)`-is-an-error with
 tests so the dependence on Arrow's `totalOrder` is explicit.
 
 ---
@@ -890,13 +927,15 @@ SELECT 1e3,                      1000,      fixed,  4,  0,  R1 exponent literal
 SELECT 1e10,                     10000000000, fixed, 11, 0, R1 exponent literal (docs)
 SELECT 1e308,                    TBD by §12,               literal typing [open]
 SELECT 1::NUMBER(3,2),           1.00,      fixed,  3,  2,  NUMBER cast
-SELECT TRUNC(-9.6),              -9,        fixed,  ?,  0,  R4 output scale
-SELECT TRUNC(135.135,-2),        100,       fixed,  ?,  0,  R4 negative scale
+SELECT TRUNC(-9.6),              -9,        fixed,  3,  0,  R4 output scale (+1 precision)
+SELECT TRUNC(135.135,-2),        100,       fixed,  7,  0,  R4 negative scale
 SELECT TRUNCATE(3.14,1),         3.1,       fixed,  4,  1,  alias (docs state NUMBER(4,1))
-SELECT ROUND(2.5,0,'HALF_TO_EVEN'), 2,      fixed,  ?,  0,  rounding mode
-SELECT ROUND(EXPR=>-2.5, SCALE=>0), -3,     fixed,  ?,  0,  named args
-SELECT CEIL(135.135,1),          135.2,     fixed,  ?,  1,  Ceil{Scale} rewrite
-SELECT FLOOR(135.135,-2),        100,       fixed,  ?,  0,  Floor{Scale} rewrite
+SELECT ROUND(2.5,0,'HALF_TO_EVEN'), 2,      fixed,  2,  0,  rounding mode
+SELECT ROUND(EXPR=>-2.5, SCALE=>0), -3,     fixed,  2,  0,  named args
+SELECT CEIL(135.135,1),          135.2,     fixed,  7,  1,  Ceil{Scale} rewrite
+SELECT FLOOR(135.135,-2),        100,       fixed,  7,  0,  Floor{Scale} rewrite
+SELECT LN(0),                    ERROR,                   LN domain
+SELECT LN(-1),                   ERROR,                   LN domain
 SELECT SIGN(-1.35e-10),          -1,        fixed,  ?,  0,  SIGN
 SELECT SQUARE(3.15),             9.9225,    real,   -,  0,  FLOAT out
 SELECT FACTORIAL(33),            8683317618811886495518194401280000000, fixed, 38, 0, wide
@@ -909,7 +948,6 @@ SELECT 1 = 1.0,                  TRUE,      boolean,      numeric coercion
 SELECT 1 = 1.5,                  FALSE,     boolean,      numeric coercion
 SELECT 'NaN'::FLOAT = 'NaN'::FLOAT, TRUE,   boolean,      R5
 SELECT 'NaN'::FLOAT > 'inf'::FLOAT, TRUE,   boolean,      R5
-SELECT LN(-1) > 1.0::FLOAT,      TRUE,      boolean,      R5 (negative NaN)
 SELECT SUM(a) FROM t(a NUMBER(10,2)), <sum>, fixed, 38, 2, aggregate typing [inferred]
 ```
 
@@ -943,11 +981,10 @@ column doubles as the test id).
 
 ## 12. Remaining open questions
 
-Status after the docs pass: Q1 is settled (exponent literals are positional
-`NUMBER`, not FLOAT), Q8 is settled (seeded generators are reproducible), and
-the type questions that remain (Q2–Q5, Q9) are **not stated anywhere in the
-docs** — they need a live Snowflake and `SYSTEM$TYPEOF`, which is a five-minute
-probe per question:
+Status after the doc passes (current pages + `web.archive.org` snapshots from
+2020 to 2025): **Q1, Q2, the `LN` half of Q4 and Q8 are answered from
+documentation**; Q3 and Q5 are not stated in any snapshot in that range and
+need one `SYSTEM$TYPEOF` probe each:
 
 ```sql
 SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
@@ -965,24 +1002,35 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    [docs: `data-types-numeric`]. Options: round into `NUMBER(38,37)`, widen to
    FLOAT, or raise 100046. Needs a probe. (The earlier "1e308 is FLOAT" reading
    was wrong in kind: it is a positional NUMBER that no longer fits.)
-2. **`ROUND`/`CEIL`/`FLOOR`/`TRUNC` output precision.** Docs say only "a
-   precision large enough to encompass any possible result", and their own
-   `TRUNCATE(3.14, 1)` → `NUMBER(4, 1)` example does not follow from `L + S`.
-   Proposal: `L + max(new_scale, 0) + 1` (the carry digit), verified against a
-   real Snowflake account before locking.
-3. **`SIGN` return type.** The page has no `Returns` section, and no
-   `SYSTEM$TYPEOF(SIGN(...))` example exists anywhere in the docs. Proposal:
-   same type as the input, i.e. `NUMBER(p,s)` in, `NUMBER(p,s)` out; probe
-   before locking.
-4. **Out-of-domain trig and `LN`.** `ACOS(2)`, `ASIN(2)`, `ATANH(1)`, `COT(0)`,
-   `LN(0)`, `LN(-1)` are undocumented. Proposal: keep NaN/±inf (they are
-   representable FLOAT values and Snowflake supports both), document the choice.
-5. **`SUM`/`AVG`/`MEDIAN` result types.** The aggregate pages do not state
-   numeric result types; `SUM` only says "summed into an equivalent or larger
-   data type" and `MEDIAN` only "FLOAT or DECIMAL … depending upon the input"
-   [docs: `functions/sum`, `functions/median`]. Proposal:
-   `SUM(NUMBER(p,s))` → `NUMBER(38,s)`, `AVG` → scale `max(s, 6)`, both probed
-   before asserting.
+2. **`ROUND`/`CEIL`/`FLOOR`/`TRUNC` output precision — ANSWERED from an archived
+   page, with one caveat.** The 2023 snapshots give exact types: `ROUND`
+   returns the *input* precision; `CEIL`/`FLOOR`/`TRUNCATE` return *input
+   precision + 1*; in all cases the scale is the scale argument clamped to
+   `[0, input scale]` (full table in §4.3) [docs-archive: `functions/round`,
+   `ceil`, `floor`, `trunc`, 2023]. The current pages replaced those examples
+   with "precision large enough to encompass any possible result", which is
+   vaguer but not contradictory. Take the archived rule as the target; one
+   `SYSTEM$TYPEOF` probe (`ROUND(1.2345, 2)`, `CEIL(1.2345, 2)`) would confirm
+   it has not drifted since 2023.
+3. **`SIGN` return type — genuinely undocumented.** The page has no `Returns`
+   section in the 2020, 2023 or 2025 snapshots, and no `SYSTEM$TYPEOF(SIGN(...))`
+   example exists anywhere in the docs [docs-archive: `functions/sign`, 2020,
+   2023]. Proposal: same type as the input (`NUMBER(p,s)` in, `NUMBER(p,s)`
+   out), which is the only rule consistent with the "-1 / 1 / 0" description;
+   confirm with a probe before locking.
+4. **`LN` domain — ANSWERED; out-of-domain trig still open.** An archived `ln`
+   page states "If the input expression is less than or equal to 0, an error is
+   returned", so `LN(0)` and `LN(-1)` must **error**, not return `-inf`/`nan`
+   [docs-archive: `functions/ln`, 2020]. For `ACOS(2)`, `ASIN(2)`, `ATANH(1)`,
+   `COT(0)` no page (current or archived) states the behaviour; `acos` only
+   constrains the argument to `[-1.0, +1.0]` [docs-archive: `functions/acos`,
+   2020]. Proposal for those: keep NaN/±inf, document the choice.
+5. **`SUM`/`AVG`/`MEDIAN` result types — never documented.** Neither the 2020,
+   2023 nor the current pages state a numeric result type; `SUM` only says
+   "summed into an equivalent or larger data type" and `MEDIAN` only "FLOAT or
+   DECIMAL … depending upon the input" [docs: `functions/sum`, `functions/median`;
+   `docs-archive`: 2020 snapshots, same text]. Proposal: `SUM(NUMBER(p,s))` →
+   `NUMBER(38,s)`, `AVG` → scale `max(s, 6)`, both probed before asserting.
 6. **NaN sign and signed zero.** `LN(-1)` produces a negative NaN that sorts
    below `-inf`, violating R5; `-0.0 = 0.0` is FALSE under `totalOrder` while
    IEEE/Snowflake treat the two as equal (the docs only show `-0.0::FLOAT` as a
@@ -1029,7 +1077,16 @@ shape: a `What landed` file table, `Verified behaviour` bullets, and an explicit
   `SYSTEM$TYPEOF(IFNULL(12.3, 0))` example: literal types), `data-types-user-defined`
   (the `age = NUMBER(3,0)` addition example: `a+b` → `NUMBER(4,0)`, which
   confirms R2), `constructs/values` (error `100039`),
-  `release-notes/bcr-bundles/2026_07/bcr-2383` (error `100046`).
+  `release-notes/bcr-bundles/2026_07/bcr-2383` (error `100046`),
+  `functions/normal`, `functions/uniform`, `functions/random`.
+- `web.archive.org` snapshots (fetched through the CDX API
+  `web.archive.org/cdx/search/cdx?url=…`), used where Snowflake has since
+  removed a rule: `functions/round` 2023-03-29, `functions/ceil` 2023-03-29,
+  `functions/floor` 2023-03-29, `functions/trunc` 2023-03-29 (exact return
+  types); `functions/ln.html` 2020-09-23 (domain error, always-FLOAT);
+  `functions/sign.html` 2020-09-25 and `functions/sign` 2023-03-29 (absence of a
+  `Returns` section); `functions/acos.html` 2020-09-18 (argument range);
+  `functions/avg.html`, `functions/sum.html` 2020 (absence of result types).
 - DataFusion 55.2.0 / arrow 59.3.2:
   `datafusion-functions-55.2.0/src/math/{mod,abs,ceil,floor,round,trunc,log,
   power,factorial,decimal,signum}.rs`,
