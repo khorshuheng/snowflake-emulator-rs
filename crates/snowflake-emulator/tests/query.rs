@@ -585,17 +585,10 @@ async fn unimplemented_query_clauses_report_an_error() {
     let mut harness = Harness::new().await;
     harness.setup_employee().await;
 
-    for (sql, expected) in [
-        (
-            "SELECT * FROM employee_table MATCH_RECOGNIZE (ORDER BY employee_id \
-             MEASURES FIRST(employee_id) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE)",
-            "MATCH_RECOGNIZE",
-        ),
-        (
-            "SELECT * FROM SEMANTIC_VIEW(model METRICS m DIMENSIONS d)",
-            "SEMANTIC_VIEW",
-        ),
-    ] {
+    for (sql, expected) in [(
+        "SELECT * FROM SEMANTIC_VIEW(model METRICS m DIMENSIONS d)",
+        "SEMANTIC_VIEW",
+    )] {
         let error = harness
             .try_exec(sql)
             .await
@@ -876,4 +869,128 @@ async fn time_travel_before_the_first_version_is_an_error() {
             .contains("Time Travel data is not available"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn match_recognize_finds_patterns() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE stock (sym VARCHAR, ts INTEGER, price INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO stock VALUES \
+             ('ACME', 1, 100), ('ACME', 2, 90), ('ACME', 3, 80), ('ACME', 4, 95), \
+             ('ACME', 5, 100), ('ACME', 6, 85), ('ACME', 7, 75), ('ACME', 8, 90)",
+        )
+        .await;
+
+    // ONE ROW PER MATCH returns the partition columns and the measures only.
+    let result = harness
+        .exec(
+            "SELECT * FROM stock MATCH_RECOGNIZE (\
+               PARTITION BY sym ORDER BY ts \
+               MEASURES FIRST(price) AS first_price, LAST(price) AS last_price, \
+                        MATCH_NUMBER() AS n \
+               ONE ROW PER MATCH PATTERN (DOWN+ UP+) \
+               DEFINE DOWN AS price < 90, UP AS price >= 90)",
+        )
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["SYM", "FIRST_PRICE", "LAST_PRICE", "N"]
+    );
+    // `UP+` is greedy, so the first match also swallows the 100 that follows.
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["ACME", "80", "100", "1"],
+            vec!["ACME", "85", "90", "2"],
+        ]
+    );
+
+    // ALL ROWS PER MATCH returns every row of the match plus the measures.
+    let result = harness
+        .exec(
+            "SELECT * FROM stock MATCH_RECOGNIZE (\
+               PARTITION BY sym ORDER BY ts \
+               MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS n \
+               ALL ROWS PER MATCH PATTERN (DOWN UP) \
+               DEFINE DOWN AS price < 90, UP AS price >= 90) \
+             ORDER BY ts",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["SYM", "TS", "PRICE", "C", "N"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["ACME", "3", "80", "DOWN", "1"],
+            vec!["ACME", "4", "95", "UP", "1"],
+            vec!["ACME", "7", "75", "DOWN", "2"],
+            vec!["ACME", "8", "90", "UP", "2"],
+        ]
+    );
+
+    // Aggregates in MEASURES are computed over the rows of each match.
+    let result = harness
+        .exec(
+            "SELECT * FROM stock MATCH_RECOGNIZE (\
+               PARTITION BY sym ORDER BY ts \
+               MEASURES COUNT(*) AS n, SUM(price) AS total, MIN(price) AS lo, MAX(price) AS hi \
+               ONE ROW PER MATCH PATTERN (A{2}) DEFINE A AS price > 0)",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["ACME", "2", "190", "90", "100"],
+            vec!["ACME", "2", "175", "80", "95"],
+            vec!["ACME", "2", "185", "85", "100"],
+            vec!["ACME", "2", "165", "75", "90"],
+        ]
+    );
+
+    // A pattern that never matches still has its column layout.
+    let result = harness
+        .exec(
+            "SELECT * FROM stock MATCH_RECOGNIZE (\
+               PARTITION BY sym ORDER BY ts MEASURES FIRST(price) AS p \
+               PATTERN (A B) DEFINE A AS price < 0, B AS price > 0)",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["SYM", "P"]);
+    assert!(rows(&result).is_empty());
+}
+
+#[tokio::test]
+async fn match_recognize_rejects_unsupported_patterns() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE mr (n INTEGER)").await;
+    harness.exec("INSERT INTO mr VALUES (1)").await;
+
+    for (sql, expected) in [
+        (
+            "SELECT * FROM mr MATCH_RECOGNIZE (ORDER BY n PATTERN (PERMUTE(A, B)) \
+             DEFINE A AS n = 1, B AS n = 1)",
+            "PERMUTE",
+        ),
+        (
+            "SELECT * FROM mr MATCH_RECOGNIZE (ORDER BY n PATTERN (^ A) DEFINE A AS n = 1)",
+            "boundary symbol",
+        ),
+        (
+            "SELECT * FROM mr MATCH_RECOGNIZE (ORDER BY n MEASURES count(*) AS c \
+             ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A) DEFINE A AS n = 1)",
+            "WITH UNMATCHED ROWS",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the pattern must be rejected instead of guessed");
+        assert!(
+            error.to_string().contains(expected),
+            "{sql}: unexpected error {error}"
+        );
+    }
 }

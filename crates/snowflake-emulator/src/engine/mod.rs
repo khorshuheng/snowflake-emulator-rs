@@ -5,6 +5,7 @@ mod flatten_rewrite;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
+mod match_recognize;
 mod sample_udf;
 mod select_rewrite;
 pub mod session;

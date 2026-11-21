@@ -80,8 +80,8 @@ Not implemented yet:
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured family (for example
   `IFF`)
-- `RESAMPLE`, `MATCH_RECOGNIZE`, `SEMANTIC_VIEW`, and correlated `LATERAL`
-  subqueries. These report an error instead of being ignored
+- `RESAMPLE`, `SEMANTIC_VIEW`, and correlated `LATERAL` subqueries. These
+  report an error instead of being ignored
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -513,6 +513,32 @@ nothing is materialized. This matches Snowflake's documented
   (and only that session). A temporary table that shadows a permanent one is
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
+
+## Row pattern recognition
+
+`MATCH_RECOGNIZE` is a backtracking regular-expression match over rows, which SQL
+cannot express, so the emulator runs it itself (`engine/match_recognize.rs`) and
+exposes the result:
+
+- `PARTITION BY` and `ORDER BY` split and order the input.
+- `PATTERN` supports symbols, concatenation, alternation, grouping and the greedy
+  quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}` and `{n,m}`; matching backtracks
+  like a regular-expression engine, as the documentation describes.
+- `DEFINE` predicates assign symbols to rows; a symbol that appears only in the
+  pattern matches every row.
+- `MEASURES` supports `FIRST`, `LAST`, the aggregates `SUM`/`AVG`/`MIN`/`MAX`/
+  `COUNT`, `MATCH_NUMBER()` and `CLASSIFIER()`. A bare expression is taken from the
+  match's last row (the current row in `ALL ROWS PER MATCH`).
+- `ONE ROW PER MATCH` (default) returns the partition columns and the measures;
+  `ALL ROWS PER MATCH` returns the input columns and the measures.
+- `AFTER MATCH SKIP` supports `PAST LAST ROW` (default), `TO NEXT ROW`, and
+  `TO [FIRST|LAST] <symbol>`.
+
+Not supported, and reported as errors rather than guessed: `PERMUTE`, exclusion
+`{- ... -}`, the `^`/`$` boundary symbols, reluctant quantifiers, `PREV`/`NEXT`
+navigation in `DEFINE`, `OMIT EMPTY MATCHES` and `WITH UNMATCHED ROWS`.
+`LAG`/`LEAD` inside `DEFINE` are rejected by DataFusion's window expression
+implementation.
 
 ## Time Travel and change tracking
 

@@ -535,9 +535,9 @@ fn rewrite_factor<'a>(
             }
             TableFactor::Pivot { .. } => rewrite_pivot(session, factor, scope).await,
             TableFactor::Unpivot { .. } => rewrite_unpivot(session, factor, scope).await,
-            TableFactor::MatchRecognize { .. } => Err(EmulatorError::Unsupported(
-                "MATCH_RECOGNIZE is not implemented by this emulator".to_string(),
-            )),
+            TableFactor::MatchRecognize { .. } => {
+                rewrite_match_recognize(session, factor, scope).await
+            }
             TableFactor::SemanticView { .. } => Err(EmulatorError::Unsupported(
                 "SEMANTIC_VIEW requires a semantic model, which this emulator does not \
                  implement"
@@ -1079,6 +1079,72 @@ fn asof_ordering(condition: &Expr) -> Result<(bool, Expr), EmulatorError> {
         }
     };
     Ok((direction, right.as_ref().clone()))
+}
+
+// ---------------------------------------------------------------------------
+// MATCH_RECOGNIZE
+// ---------------------------------------------------------------------------
+
+/// Materialise `MATCH_RECOGNIZE` and expose its result as a temporary table.
+///
+/// The operator is a backtracking row-pattern match, which SQL cannot express, so
+/// it runs in [`crate::engine::match_recognize`] over the input rows and the
+/// result is registered like a Time Travel view.
+async fn rewrite_match_recognize(
+    session: &Session,
+    factor: &mut TableFactor,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let TableFactor::MatchRecognize {
+        table,
+        partition_by,
+        order_by,
+        measures,
+        rows_per_match,
+        after_match_skip,
+        pattern,
+        symbols,
+        alias,
+    } = factor
+    else {
+        return Ok(());
+    };
+    let spec = crate::engine::match_recognize::compile(
+        partition_by,
+        order_by,
+        measures,
+        rows_per_match.as_ref(),
+        after_match_skip.as_ref(),
+        pattern,
+        symbols,
+    )?;
+    let mut inner = table.as_ref().clone();
+    let alias = alias.clone();
+    // The destructured borrows of `factor` end here, so it can be replaced below.
+    rewrite_factor(session, &mut inner, scope).await?;
+    let table = crate::engine::match_recognize::materialize(session, &inner, &spec).await?;
+    let name = format!(
+        "__sf_hidden_match_recognize_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    session.context.register_table(
+        name.as_str(),
+        table as Arc<dyn datafusion::datasource::TableProvider>,
+    )?;
+    scope.register(name.clone());
+    *factor = TableFactor::Table {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        alias,
+        args: None,
+        with_hints: Vec::new(),
+        version: None,
+        with_ordinality: false,
+        partitions: Vec::new(),
+        json_path: None,
+        sample: None,
+        index_hints: Vec::new(),
+    };
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
