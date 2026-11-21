@@ -34,6 +34,8 @@ impl Harness {
 
     async fn with_dir(dir: TempDir) -> Self {
         let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
+        catalog.ensure_database("emulator_db").await.unwrap();
+        catalog.ensure_schema("emulator_db", "public").await.unwrap();
         catalog.install_information_schema().await.unwrap();
         let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
         let session = Session::new(

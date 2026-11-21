@@ -328,6 +328,173 @@ fn binary_hex_expr(expr: Expr) -> Expr {
     crate::engine::tz_udf::function_expr("sf_binary_from_hex", vec![expr])
 }
 
+/// Canonicalise values written into semi-structured columns.
+///
+/// Storage holds compact canonical JSON text, so every inserted value is routed
+/// through a JSON function: `VARIANT` accepts any document, `OBJECT` and
+/// `ARRAY` additionally enforce the container shape. Invalid JSON raises an
+/// error instead of being stored verbatim.
+pub async fn rewrite_insert_variant(
+    engine: &Engine,
+    session: &Session,
+    insert: &mut Insert,
+    _bindings: Option<&JsonValue>,
+) -> Result<bool, EmulatorError> {
+    let TableObject::TableName(table_name) = &insert.table else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(table_name, session)?;
+    let Some(provider) = engine
+        .catalog
+        .lookup_table_provider(&database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let declared = provider_table.columns();
+    let target_names = if insert.columns.is_empty() {
+        declared
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(object_name_last)
+            .collect::<Vec<_>>()
+    };
+    let shapes = target_names
+        .iter()
+        .map(|name| {
+            declared
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| column.snowflake_type.clone())
+        })
+        .collect::<Vec<_>>();
+    if !shapes
+        .iter()
+        .any(|shape| shape.as_ref().is_some_and(is_semi_structured))
+    {
+        return Ok(false);
+    }
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    match source.body.as_mut() {
+        SetExpr::Values(values) => {
+            for row in &mut values.rows {
+                for (value, shape) in row.content.iter_mut().zip(shapes.iter()) {
+                    if let Some(shape) = shape
+                        && is_semi_structured(shape)
+                    {
+                        *value = variant_shape_expr(value.clone(), shape);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        body => {
+            rewrite_variant_source(body, &shapes);
+            Ok(true)
+        }
+    }
+}
+
+/// Canonicalise `UPDATE` assignments that target semi-structured columns.
+pub async fn rewrite_update_variant(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .catalog
+        .lookup_table_provider(&database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let columns = provider_table.columns().to_vec();
+    let mut rewritten = false;
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = object_name_last(target);
+        let Some(column) = columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(&target))
+        else {
+            continue;
+        };
+        if is_semi_structured(&column.snowflake_type) {
+            assignment.value = variant_shape_expr(assignment.value.clone(), &column.snowflake_type);
+            rewritten = true;
+        }
+    }
+    Ok(rewritten)
+}
+
+fn rewrite_variant_source(body: &mut SetExpr, shapes: &[Option<SnowflakeType>]) {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            rewrite_variant_source(left, shapes);
+            rewrite_variant_source(right, shapes);
+        }
+        SetExpr::Select(select) => {
+            for (index, shape) in shapes.iter().enumerate() {
+                let Some(shape) = shape else { continue };
+                if !is_semi_structured(shape) {
+                    continue;
+                }
+                let Some(item) = select.projection.get_mut(index) else {
+                    continue;
+                };
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) => expr,
+                    SelectItem::ExprWithAlias { expr, .. } => expr,
+                    _ => continue,
+                };
+                *expr = variant_shape_expr(expr.clone(), shape);
+            }
+        }
+        SetExpr::Query(query) => rewrite_variant_source(&mut query.body, shapes),
+        _ => {}
+    }
+}
+
+fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
+    matches!(
+        snowflake_type,
+        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+    )
+}
+
+fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
+    let name = match snowflake_type {
+        SnowflakeType::Object => "sf_json_object",
+        SnowflakeType::Array => "sf_json_array",
+        _ => "sf_json_canon",
+    };
+    crate::engine::tz_udf::function_expr(name, vec![expr])
+}
+
 pub async fn rewrite_update_tz(
     engine: &Engine,
     session: &Session,

@@ -1456,10 +1456,12 @@ mod tests {
             crate::model::types::DeclaredColumn {
                 name: "a".to_string(),
                 snowflake_type: SnowflakeType::Integer,
+                ..Default::default()
             },
             crate::model::types::DeclaredColumn {
                 name: "b".to_string(),
                 snowflake_type: SnowflakeType::Text { length: None },
+                ..Default::default()
             },
         ];
         let fields = vec![
@@ -1476,6 +1478,7 @@ mod tests {
         let column = crate::model::types::DeclaredColumn {
             name: "a".to_string(),
             snowflake_type: SnowflakeType::Integer,
+            ..Default::default()
         };
         let (converted, _) = convert_column(&array, &column, chrono_tz::UTC).unwrap();
         assert_eq!(converted.data_type(), &DataType::Decimal128(38, 0));
@@ -1487,6 +1490,7 @@ mod tests {
         let column = crate::model::types::DeclaredColumn {
             name: "ts".to_string(),
             snowflake_type: SnowflakeType::TimestampTz { precision: 6 },
+            ..Default::default()
         };
         let timezone = "America/Los_Angeles".parse::<Tz>().unwrap();
         let (instant, offset) = convert_column(&array, &column, timezone).unwrap();

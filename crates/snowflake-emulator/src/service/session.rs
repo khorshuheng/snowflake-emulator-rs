@@ -81,7 +81,15 @@ impl SessionManager {
     }
 
     pub async fn close(&self, token: &str) -> bool {
-        self.sessions.write().await.remove(token).is_some()
+        let removed = self.sessions.write().await.remove(token);
+        match removed {
+            Some(session) => {
+                // Temporary tables do not outlive the session that created them.
+                session.lock().await.drop_temp_tables();
+                true
+            }
+            None => false,
+        }
     }
 
     async fn evict_locked(&self, sessions: &mut HashMap<String, Arc<Mutex<Session>>>) {
@@ -106,7 +114,9 @@ impl SessionManager {
             let Some(token) = oldest else {
                 break;
             };
-            sessions.remove(&token);
+            if let Some(session) = sessions.remove(&token) {
+                session.lock().await.drop_temp_tables();
+            }
         }
     }
 }

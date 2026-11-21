@@ -1,5 +1,9 @@
 pub mod bindings;
+mod ddl_rewrite;
+mod flatten_rewrite;
 mod insert_rewrite;
+mod json_rewrite;
+mod json_udf;
 pub mod session;
 mod stage;
 mod tz_rewrite;
@@ -14,9 +18,12 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
+use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
-    AlterTableOperation, ColumnDef, Expr as SqlExpr, ObjectName, ObjectType, SchemaName, Set,
-    SetExpr, Statement, TableFactor, Use, Value as SqlValue,
+    AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
+    CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
+    IdentityPropertyOrder, ObjectName, ObjectType, SchemaName, Set, SetExpr, SqlOption, Statement,
+    TableConstraint, TableFactor, Use, Value as SqlValue,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -24,12 +31,12 @@ use datafusion::sql::sqlparser::parser::Parser;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::catalog::{CatalogStore, SnowflakeTable};
+use crate::catalog::{CatalogStore, SnowflakeTable, TableKind, TableProperties};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
-    DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType, TimestampTypeMapping,
-    snowflake_name,
+    ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType,
+    TimestampTypeMapping, snowflake_name,
 };
 
 use self::bindings::{
@@ -86,8 +93,17 @@ impl Engine {
             return self.execute_text_stage_command(session, command).await;
         }
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_timestamp_tz_literals(request.sql);
-        let statements = Parser::parse_sql(&dialect, &normalized)?;
+        let normalized = normalize_json_path_quotes(&normalize_timestamp_tz_literals(request.sql));
+        let statements = match Parser::parse_sql(&dialect, &normalized) {
+            Ok(statements) => statements,
+            Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&normalized) {
+                // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
+                // rewrite adds a placeholder type so the statement can be parsed.
+                Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
+                    .map_err(|_| EmulatorError::Parser(original))?,
+                None => return Err(EmulatorError::Parser(original)),
+            },
+        };
         if statements.is_empty() {
             return Ok(QueryResult::empty(
                 Uuid::new_v4().to_string(),
@@ -104,8 +120,23 @@ impl Engine {
                 .await;
         }
 
+        // sqlparser drops `OR ALTER` for `CREATE TABLE`, so it is recovered from
+        // the statement text.
+        let or_alter =
+            ddl_rewrite::create_or_alter_flags(&normalized, statements.len()).unwrap_or_default();
         let mut last = None;
-        for statement in &statements {
+        for (index, statement) in statements.iter().enumerate() {
+            let or_alter = or_alter.get(index).copied().unwrap_or(false);
+            if or_alter
+                && !request.describe_only
+                && let Statement::CreateTable(create) = statement
+            {
+                last = Some(
+                    self.create_or_alter_table(session, create, &request)
+                        .await?,
+                );
+                continue;
+            }
             last = Some(self.execute_statement(session, statement, &request).await?);
         }
         if request.timezone.is_some() {
@@ -218,6 +249,9 @@ impl Engine {
             }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
+            Statement::ShowColumns { show_options, .. } => {
+                self.show_columns(session, show_options).await
+            }
             Statement::ExplainTable { table_name, .. } => {
                 self.describe_table(session, table_name).await
             }
@@ -369,22 +403,19 @@ impl Engine {
         match use_statement {
             Use::Database(name) => {
                 let database = object_name_last(name);
-                let _ = self.catalog.ensure_database(&database).await?;
+                // Snowflake refuses to switch to a database that does not exist.
+                self.require_namespace_database(&database).await?;
                 session.use_database(&database)?;
             }
             Use::Schema(name) => {
                 let parts = object_name_parts(name);
                 match parts.as_slice() {
                     [schema] => {
-                        let _ = self
-                            .catalog
-                            .ensure_schema(&session.database, schema)
-                            .await?;
+                        self.require_namespace(&session.database, schema).await?;
                         session.use_schema(schema)?;
                     }
                     [database, schema] => {
-                        let _ = self.catalog.ensure_database(database).await?;
-                        let _ = self.catalog.ensure_schema(database, schema).await?;
+                        self.require_namespace(database, schema).await?;
                         session.use_database(database)?;
                         session.use_schema(schema)?;
                     }
@@ -436,6 +467,8 @@ impl Engine {
             }
         }
         let _ = self.catalog.ensure_database(&database).await?;
+        // Snowflake creates a PUBLIC schema in every new database.
+        let _ = self.catalog.ensure_schema(&database, "PUBLIC").await?;
         let _ = session;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
@@ -491,72 +524,324 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(&create.name, session)?;
-        if let Some(query) = &create.query {
-            let mut query = query.as_ref().clone();
-            self.rewrite_set_expr(session, &mut query.body).await?;
-            let (columns, batches, tz_offsets) = self
-                .execute_query_data(session, query.to_string().as_str(), request)
-                .await?;
-            let declared = columns
-                .iter()
-                .map(|column| DeclaredColumn {
-                    name: column.name.to_lowercase(),
-                    snowflake_type: SnowflakeType::from_result_column(column),
-                })
-                .collect();
-            let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
-            self.catalog
-                .create_table_from_batches(
-                    &database,
-                    &schema,
-                    &table,
-                    declared,
-                    batches,
-                    create.or_replace,
-                )
-                .await?;
-            return Ok(QueryResult::status(
-                Uuid::new_v4().to_string(),
-                StatementKind::CreateTableAs,
-                "Table created successfully.",
+        if create.or_replace && create.if_not_exists {
+            return Err(EmulatorError::Sql(
+                "The OR REPLACE and IF NOT EXISTS clauses are mutually exclusive.".to_string(),
             ));
         }
-
-        let existing_schemas = self.catalog.schema_names(&database).await;
-        if !existing_schemas
-            .iter()
-            .any(|candidate| candidate == &crate::catalog::normalize(&schema))
-        {
-            let _ = self.catalog.ensure_schema(&database, &schema).await?;
+        let properties = table_properties(create)?;
+        let temporary = properties.kind == TableKind::Temporary;
+        if !temporary {
+            self.require_namespace(&database, &schema).await?;
         }
-        if create.if_not_exists && self.table_exists(&database, &schema, &table).await {
+        if create.if_not_exists && self.table_exists(session, &database, &schema, &table).await {
             return Ok(QueryResult::status(
                 Uuid::new_v4().to_string(),
                 StatementKind::CreateTable,
-                "Table already exists.",
+                format!(
+                    "Table {} already exists, statement succeeded.",
+                    properties.display(&table)
+                )
+                .as_str(),
             ));
         }
+
+        if let Some(like) = create_like(create)? {
+            let (source_database, source_schema, source_table) =
+                resolve_table_name(&like, session)?;
+            let source = self
+                .table_provider(session, &source_database, &source_schema, &source_table)
+                .await?;
+            let mut columns = self.catalog.columns_of(&source, &source_table)?;
+            if like_excludes_defaults(create) {
+                for column in &mut columns {
+                    column.default_sql = None;
+                    column.identity = None;
+                }
+            }
+            self.create_table_target(
+                session,
+                temporary,
+                &database,
+                &schema,
+                &table,
+                columns,
+                properties.clone(),
+                create.or_replace,
+            )
+            .await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateTable,
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
+            ));
+        }
+
+        if let Some(clone) = &create.clone {
+            let (source_database, source_schema, source_table) =
+                resolve_table_name(clone, session)?;
+            let source = self
+                .table_provider(session, &source_database, &source_schema, &source_table)
+                .await?;
+            let columns = self.catalog.columns_of(&source, &source_table)?;
+            let source_path = if session
+                .temp()
+                .table_provider(&source_database, &source_schema, &source_table)
+                .await
+                .is_some()
+            {
+                session
+                    .temp()
+                    .path(&source_database, &source_schema, &source_table)
+            } else {
+                self.catalog
+                    .table_path(&source_database, &source_schema, &source_table)
+            };
+            if temporary {
+                session
+                    .temp()
+                    .clone_table(
+                        &database,
+                        &schema,
+                        &table,
+                        &source_path,
+                        columns,
+                        properties.clone(),
+                        create.or_replace,
+                    )
+                    .await?;
+            } else {
+                self.catalog
+                    .clone_table(
+                        &database,
+                        &schema,
+                        &table,
+                        &source_path,
+                        columns,
+                        properties.clone(),
+                        create.or_replace,
+                    )
+                    .await?;
+            }
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateTable,
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
+            ));
+        }
+
+        if let Some(query) = &create.query {
+            let mut query = query.as_ref().clone();
+            self.rewrite_set_expr(session, &mut query.body).await?;
+            crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
+            let (columns, batches, tz_offsets) = self
+                .execute_query_data(session, query.to_string().as_str(), request)
+                .await?;
+            let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
+            let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
+            self.create_table_from_batches_target(
+                session,
+                temporary,
+                &database,
+                &schema,
+                &table,
+                declared,
+                properties.clone(),
+                batches,
+                create.or_replace,
+            )
+            .await?;
+            return Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateTableAs,
+                format!("Table {} successfully created.", properties.display(&table)).as_str(),
+            ));
+        }
+
         let columns = create
             .columns
             .iter()
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
-        self.catalog
-            .create_table(&database, &schema, &table, columns, create.or_replace)
-            .await?;
+        let columns = apply_table_constraints(columns, &create.constraints)?;
+        self.create_table_target(
+            session,
+            temporary,
+            &database,
+            &schema,
+            &table,
+            columns,
+            properties.clone(),
+            create.or_replace,
+        )
+        .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::CreateTable,
-            "Table created successfully.",
+            format!("Table {} successfully created.", properties.display(&table)).as_str(),
         ))
     }
 
-    async fn table_exists(&self, database: &str, schema: &str, table: &str) -> bool {
+    /// Snowflake requires the database and schema to exist before a table can be
+    /// created inside them; the emulator used to create them on demand.
+    async fn require_namespace(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
+        self.require_namespace_database(database).await?;
+        let schema_key = crate::catalog::normalize(schema);
+        if !self
+            .catalog
+            .schema_names(database)
+            .await
+            .iter()
+            .any(|candidate| candidate == &schema_key)
+        {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn require_namespace_database(&self, database: &str) -> Result<(), EmulatorError> {
+        let database_key = crate::catalog::normalize(database);
+        if !self
+            .catalog
+            .database_names()
+            .await
+            .iter()
+            .any(|candidate| candidate == &database_key)
+        {
+            return Err(EmulatorError::ObjectNotFound(database.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `CREATE OR ALTER TABLE`: create the table, or add the columns it declares.
+    async fn create_or_alter_table(
+        &self,
+        session: &mut Session,
+        create: &datafusion::sql::sqlparser::ast::CreateTable,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let (database, schema, table) = resolve_table_name(&create.name, session)?;
+        if !self.table_exists(session, &database, &schema, &table).await {
+            let mut create = create.clone();
+            create.or_replace = false;
+            create.if_not_exists = false;
+            return self.create_table(session, &create, request).await;
+        }
+        let provider = self
+            .table_provider(session, &database, &schema, &table)
+            .await?;
+        let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Err(EmulatorError::Unsupported(
+                "CREATE OR ALTER TABLE on a view is not supported".to_string(),
+            ));
+        };
+        let added = create
+            .columns
+            .iter()
+            .map(|column| declared_column(column, session.timestamp_type_mapping))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.add_columns(session, &database, &schema, &table, table_provider, added)
+            .await?;
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::AlterTable,
+            format!(
+                "Table {} successfully altered.",
+                crate::model::ident::display_object_last(&create.name)
+            )
+            .as_str(),
+        ))
+    }
+
+    async fn table_exists(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> bool {
+        if session
+            .temp()
+            .table_provider(database, schema, table)
+            .await
+            .is_some()
+        {
+            return true;
+        }
         self.catalog
             .table_names(database, schema)
             .await
             .iter()
             .any(|candidate| candidate == &crate::catalog::normalize(table))
+    }
+
+    /// Look up a table in the session's temporary tables first, then the shared
+    /// catalog.
+    async fn table_provider(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, EmulatorError> {
+        if let Some(provider) = session.temp().table_provider(database, schema, table).await {
+            return Ok(provider);
+        }
+        self.catalog.table_provider(database, schema, table).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_table_target(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if temporary {
+            return session
+                .temp()
+                .create_table(database, schema, table, columns, properties, or_replace)
+                .await;
+        }
+        self.catalog
+            .create_table(database, schema, table, columns, properties, or_replace)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_table_from_batches_target(
+        &self,
+        session: &Session,
+        temporary: bool,
+        database: &str,
+        schema: &str,
+        table: &str,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        batches: Vec<RecordBatch>,
+        or_replace: bool,
+    ) -> Result<(), EmulatorError> {
+        if temporary {
+            return session
+                .temp()
+                .create_table_from_batches(
+                    database, schema, table, columns, properties, batches, or_replace,
+                )
+                .await;
+        }
+        self.catalog
+            .create_table_from_batches(
+                database, schema, table, columns, properties, batches, or_replace,
+            )
+            .await
     }
 
     async fn drop_objects(
@@ -570,7 +855,11 @@ impl Engine {
             match object_type {
                 ObjectType::Table | ObjectType::View => {
                     let (database, schema, table) = resolve_table_name(name, session)?;
-                    let removed = self.catalog.drop_table(&database, &schema, &table).await?;
+                    let removed = session
+                        .temp()
+                        .drop_table(&database, &schema, &table)
+                        .await?
+                        || self.catalog.drop_table(&database, &schema, &table).await?;
                     if !removed && !if_exists {
                         return Err(EmulatorError::ObjectNotFound(format!(
                             "{database}.{schema}.{table}"
@@ -615,8 +904,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(name, session)?;
         let provider = self
-            .catalog
-            .table_provider(&database, &schema, &table)
+            .table_provider(session, &database, &schema, &table)
             .await?;
         let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
         else {
@@ -624,15 +912,11 @@ impl Engine {
                 "ALTER TABLE on a non-Delta table".to_string(),
             ));
         };
-        let mut columns = table_provider.columns().to_vec();
+        let mut added = Vec::new();
         for operation in operations {
             match operation {
                 AlterTableOperation::AddColumn { column_def, .. } => {
-                    let column = declared_column(column_def, session.timestamp_type_mapping)?;
-                    if columns.iter().any(|existing| existing.name == column.name) {
-                        continue;
-                    }
-                    columns.push(column);
+                    added.push(declared_column(column_def, session.timestamp_type_mapping)?);
                 }
                 other => {
                     return Err(EmulatorError::Unsupported(format!(
@@ -641,23 +925,7 @@ impl Engine {
                 }
             }
         }
-        let path = self.catalog.table_path(&database, &schema, &table);
-        let delta = crate::catalog::load_table_for_alter(&path).await?;
-        let fields = columns
-            .iter()
-            .skip(table_provider.columns().len())
-            .flat_map(DeclaredColumn::storage_fields)
-            .collect::<Vec<_>>();
-        if !fields.is_empty() {
-            let fields = fields
-                .iter()
-                .map(crate::catalog::delta_struct_field)
-                .collect::<Result<Vec<_>, _>>()?;
-            let _ = delta.add_columns().with_fields(fields).await?;
-        }
-        let replacement = SnowflakeTable::new(path, columns).await?;
-        self.catalog
-            .register_table_provider(&database, &schema, &table, Arc::new(replacement))
+        self.add_columns(session, &database, &schema, &table, table_provider, added)
             .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
@@ -666,16 +934,81 @@ impl Engine {
         ))
     }
 
+    /// Add columns to an existing table, widening the Delta schema.
+    async fn add_columns(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+        table_provider: &SnowflakeTable,
+        added: Vec<DeclaredColumn>,
+    ) -> Result<(), EmulatorError> {
+        let mut columns = table_provider.columns().to_vec();
+        for column in added {
+            if columns.iter().any(|existing| existing.name == column.name) {
+                continue;
+            }
+            columns.push(column);
+        }
+        if columns.len() == table_provider.columns().len() {
+            return Ok(());
+        }
+        let temporary = session
+            .temp()
+            .table_provider(database, schema, table)
+            .await
+            .is_some();
+        let path = if temporary {
+            session.temp().path(database, schema, table)
+        } else {
+            self.catalog.table_path(database, schema, table)
+        };
+        let delta = crate::catalog::load_table_for_alter(&path).await?;
+        let fields = columns
+            .iter()
+            .skip(table_provider.columns().len())
+            .flat_map(DeclaredColumn::storage_fields)
+            .map(|field| crate::catalog::delta_struct_field(&field))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !fields.is_empty() {
+            let _ = delta.add_columns().with_fields(fields).await?;
+        }
+        self.catalog.persist_column_types(&path, &columns).await;
+        let replacement =
+            SnowflakeTable::new(path, columns, table_provider.properties().clone()).await?;
+        if temporary {
+            session.temp().register_table(
+                database,
+                schema,
+                table,
+                Arc::new(replacement) as Arc<dyn datafusion::datasource::TableProvider>,
+            )?;
+        } else {
+            self.catalog
+                .register_table_provider(database, schema, table, Arc::new(replacement))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn result_columns(&self, session: &Session, frame: &DataFrame) -> Vec<ResultColumn> {
-        let schema = frame.logical_plan().schema();
+        let plan = frame.logical_plan();
+        let schema = plan.schema();
         let mut columns = Vec::with_capacity(schema.fields().len());
-        for (qualifier, field) in schema.iter() {
+        for (index, (qualifier, field)) in schema.iter().enumerate() {
             if field.name().starts_with(HIDDEN_OFFSET_PREFIX) {
                 continue;
             }
-            let declared = self
+            let mut declared = self
                 .declared_column(session, qualifier.cloned(), field.name())
                 .await;
+            if declared.is_none() {
+                // Aliases, casts, set operations and semi-structured function
+                // calls lose the column qualifier, so recover the declared type
+                // from the plan instead of falling back to Arrow.
+                declared = self.declared_from_plan(session, plan, index).await;
+            }
             match declared {
                 Some(column) => {
                     columns.push(ResultColumn::from_declared_named(&column, field.name()))
@@ -688,6 +1021,169 @@ impl Engine {
             }
         }
         columns
+    }
+
+    /// Recover the declared type of an output field that lost its qualifier by
+    /// walking down through projections and set operations.
+    async fn declared_from_plan(
+        &self,
+        session: &Session,
+        plan: &LogicalPlan,
+        index: usize,
+    ) -> Option<DeclaredColumn> {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let expression = projection.expr.get(index)?;
+                Box::pin(self.declared_expression(session, expression)).await
+            }
+            LogicalPlan::Union(union) => {
+                for input in &union.inputs {
+                    if let Some(declared) =
+                        Box::pin(self.declared_from_plan(session, input, index)).await
+                    {
+                        return Some(declared);
+                    }
+                }
+                None
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                Box::pin(self.declared_from_plan(session, &alias.input, index)).await
+            }
+            LogicalPlan::Filter(filter) => {
+                Box::pin(self.declared_from_plan(session, &filter.input, index)).await
+            }
+            LogicalPlan::Sort(sort) => {
+                Box::pin(self.declared_from_plan(session, &sort.input, index)).await
+            }
+            LogicalPlan::Limit(limit) => {
+                Box::pin(self.declared_from_plan(session, &limit.input, index)).await
+            }
+            LogicalPlan::Distinct(distinct) => {
+                Box::pin(self.declared_from_plan(session, distinct.input().as_ref(), index)).await
+            }
+            LogicalPlan::Repartition(repartition) => {
+                Box::pin(self.declared_from_plan(session, &repartition.input, index)).await
+            }
+            _ => None,
+        }
+    }
+
+    /// Recover the declared Snowflake type of a projection expression whose
+    /// output field no longer carries a table qualifier.
+    async fn declared_expression(
+        &self,
+        session: &Session,
+        expression: &LogicalExpr,
+    ) -> Option<DeclaredColumn> {
+        match expression {
+            LogicalExpr::Alias(alias) => {
+                Box::pin(self.declared_expression(session, &alias.expr)).await
+            }
+            LogicalExpr::Column(column) => {
+                self.declared_column(session, column.relation.clone(), &column.name)
+                    .await
+            }
+            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
+                Box::pin(self.declared_expression(session, &cast.expr)).await
+            }
+            LogicalExpr::ScalarFunction(function) => json_udf::function_type(function.func.name())
+                .map(|snowflake_type| {
+                    DeclaredColumn::new(function.func.name().to_string(), snowflake_type)
+                }),
+            _ => None,
+        }
+    }
+
+    /// Collect the semi-structured columns of every table referenced by the
+    /// statement so the rewriter can recognise bare column references.
+    async fn json_context(
+        &self,
+        session: &Session,
+        statement: &Statement,
+    ) -> json_rewrite::JsonContext {
+        let mut relations = Vec::new();
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            relations.push(name.clone());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        let mut columns = Vec::new();
+        for name in relations {
+            let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
+                continue;
+            };
+            let Some(provider) = self
+                .catalog
+                .lookup_table_provider(&database, &schema, &table)
+                .await
+            else {
+                continue;
+            };
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            columns.extend(
+                provider_table
+                    .columns()
+                    .iter()
+                    .filter(|column| is_semi_structured(&column.snowflake_type))
+                    .map(|column| column.name.clone()),
+            );
+        }
+        json_rewrite::JsonContext::with_columns(columns)
+    }
+
+    /// Rewrite `FLATTEN` table functions into nested `UNNEST` derived tables.
+    ///
+    /// This covers every statement kind, including `INSERT ... SELECT` sources
+    /// and nested subqueries. Statements that do not mention `FLATTEN` skip the
+    /// catalog lookups entirely.
+    async fn rewrite_flatten_statement(&self, session: &Session, statement: &mut Statement) {
+        if !statement
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("flatten")
+        {
+            return;
+        }
+        let mut tables = flatten_rewrite::TableColumns::default();
+        let mut relations = Vec::new();
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            relations.push(name.clone());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        for name in relations {
+            let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
+                continue;
+            };
+            let Some(provider) = self
+                .catalog
+                .lookup_table_provider(&database, &schema, &table)
+                .await
+            else {
+                continue;
+            };
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            tables.insert(
+                &table,
+                provider_table
+                    .columns()
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+            );
+        }
+        flatten_rewrite::rewrite_statement(statement, &tables);
+    }
+
+    async fn apply_json_rewrite(&self, session: &Session, statement: &mut Statement) {
+        let context = self.json_context(session, statement).await;
+        json_rewrite::rewrite_statement(statement, &context);
     }
 
     async fn declared_column(
@@ -750,10 +1246,15 @@ impl Engine {
         ) {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
+        let mut statement = statement.clone();
+        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
+        self.rewrite_flatten_statement(session, &mut statement)
+            .await;
+        self.apply_json_rewrite(session, &mut statement).await;
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
-        let frame = apply_params(frame, statement, request.bindings)?;
+        let frame = apply_params(frame, &statement, request.bindings)?;
         let columns = self.result_columns(session, &frame).await;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
@@ -806,10 +1307,12 @@ impl Engine {
         if select.from.len() != 1 || !select.from[0].joins.is_empty() {
             return context;
         }
-        let TableFactor::Table { name, alias, .. } = &select.from[0].relation else {
+        // A `FLATTEN` rewrites the row source into a derived table; look through
+        // those levels so offset handling still sees the base table.
+        let Some((table_key, name)) = row_source_identity(&select.from[0].relation) else {
             return context;
         };
-        let Ok((database, schema, table)) = resolve_table_name(name, session) else {
+        let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
             return context;
         };
         let Some(provider) = self
@@ -825,10 +1328,7 @@ impl Engine {
         };
         let columns = provider_table.columns();
         tz_rewrite::TzContext {
-            table_key: alias
-                .as_ref()
-                .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| table.clone()),
+            table_key,
             table_name: table,
             tz_columns: columns
                 .iter()
@@ -847,6 +1347,9 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut insert = insert.clone();
+        let defaults_applied = self
+            .apply_insert_defaults(session, &mut insert, request)
+            .await?;
         let source_is_values = matches!(
             insert.source.as_ref().map(|source| source.body.as_ref()),
             Some(SetExpr::Values(_))
@@ -856,7 +1359,10 @@ impl Engine {
         let binary_rewritten =
             insert_rewrite::rewrite_insert_binary(self, session, &mut insert, request.bindings)
                 .await?;
-        let rewritten = tz_rewritten || binary_rewritten;
+        let variant_rewritten =
+            insert_rewrite::rewrite_insert_variant(self, session, &mut insert, request.bindings)
+                .await?;
+        let rewritten = defaults_applied || tz_rewritten || binary_rewritten || variant_rewritten;
         let bindings_inlined = tz_rewritten && source_is_values;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
@@ -880,6 +1386,232 @@ impl Engine {
         }
     }
 
+    /// Fill columns omitted by `INSERT` with their declared `DEFAULT`.
+    ///
+    /// Snowflake applies a column default when the column is missing from the
+    /// insert column list; DataFusion would insert `NULL` instead.
+    async fn apply_insert_defaults(
+        &self,
+        session: &mut Session,
+        insert: &mut datafusion::sql::sqlparser::ast::Insert,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<bool, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::{ObjectNamePart, TableObject};
+
+        /// How an omitted column is filled for every inserted row.
+        enum Fill {
+            /// The same expression for every row.
+            Constant(Box<SqlExpr>),
+            /// `AUTOINCREMENT`/`IDENTITY`: one value per row from `first`.
+            Sequence { first: i64, step: i64 },
+        }
+
+        let TableObject::TableName(name) = &insert.table else {
+            return Ok(false);
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let Ok(provider) = self
+            .table_provider(session, &database, &schema, &table)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(table_provider) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(false);
+        };
+        if insert.columns.is_empty() {
+            return Ok(false);
+        }
+        let explicit = insert
+            .columns
+            .iter()
+            .map(object_name_last)
+            .collect::<Vec<_>>();
+        let declared = table_provider.columns().to_vec();
+        // A sequence has to know how many values this statement consumes before
+        // it can reserve them.
+        let values_rows = match insert.source.as_deref().map(|source| &*source.body) {
+            Some(SetExpr::Values(values)) => Some(values.rows.len() as i64),
+            _ => None,
+        };
+        let fill_count = match values_rows {
+            Some(rows) => rows,
+            None => match insert.source.as_deref() {
+                Some(source) => {
+                    self.count_query_rows(session, request, &source.to_string())
+                        .await?
+                }
+                None => return Ok(false),
+            },
+        };
+        let mut fills: Vec<(String, Fill)> = Vec::new();
+        for column in &declared {
+            if explicit.iter().any(|name| name == &column.name) {
+                continue;
+            }
+            if let Some(default) = &column.default_sql {
+                let expr = Parser::new(&SnowflakeDialect {})
+                    .try_with_sql(default)
+                    .and_then(|mut parser| parser.parse_expr())
+                    .map_err(|error| {
+                        EmulatorError::Unsupported(format!(
+                            "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
+                            column.display_name()
+                        ))
+                    })?;
+                fills.push((column.name.clone(), Fill::Constant(Box::new(expr))));
+            } else if let Some(identity) = &column.identity {
+                let base = self
+                    .reserve_identity_block(
+                        session, request, &database, &schema, &table, column, identity, fill_count,
+                    )
+                    .await?;
+                fills.push((
+                    column.name.clone(),
+                    Fill::Sequence {
+                        first: base,
+                        step: identity.step,
+                    },
+                ));
+            }
+        }
+        if fills.is_empty() {
+            return Ok(false);
+        }
+
+        for (name, _) in &fills {
+            insert
+                .columns
+                .push(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                    name,
+                ))]));
+        }
+        let Some(source) = insert.source.as_mut() else {
+            return Ok(false);
+        };
+        if let SetExpr::Values(values) = source.body.as_mut() {
+            for (row_index, row) in values.rows.iter_mut().enumerate() {
+                for (_, fill) in &fills {
+                    row.push(match fill {
+                        Fill::Constant(expr) => expr.as_ref().clone(),
+                        Fill::Sequence { first, step } => {
+                            sequence_literal(*first + *step * row_index as i64)
+                        }
+                    });
+                }
+            }
+            return Ok(true);
+        }
+        let projection = fills
+            .iter()
+            .map(|(_, fill)| match fill {
+                Fill::Constant(expr) => expr.to_string(),
+                // One value per row for set-based inserts.
+                Fill::Sequence { first, step } => {
+                    format!("{first} + {step} * (ROW_NUMBER() OVER () - 1)")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let wrapped = format!("SELECT *, {projection} FROM ({source}) AS __sf_defaults");
+        let statements = Parser::parse_sql(&SnowflakeDialect {}, &wrapped)?;
+        if let Some(Statement::Query(query)) = statements.first() {
+            **source = query.as_ref().clone();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn count_query_rows(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        source: &str,
+    ) -> Result<i64, EmulatorError> {
+        let sql = format!("SELECT COUNT(*) FROM ({source}) AS __sf_count");
+        let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
+        let count = batches
+            .first()
+            .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
+            .and_then(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .map(|values| values.value(0))
+            })
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    /// Reserve `count` values of an `AUTOINCREMENT`/`IDENTITY` column and return
+    /// the first one.
+    ///
+    /// The sequence is seeded from the column maximum the first time it is used,
+    /// then advanced in memory, so two sessions inserting at the same time cannot
+    /// draw the same value.
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_identity_block(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        database: &str,
+        schema: &str,
+        table: &str,
+        column: &DeclaredColumn,
+        identity: &ColumnIdentity,
+        count: i64,
+    ) -> Result<i64, EmulatorError> {
+        let key = crate::catalog::sequence_key(database, schema, table, &column.name);
+        let floor = identity.start - identity.step;
+        if !self.catalog.has_sequence(&key) {
+            // Internal lookups address storage keys (always lower case) and skip
+            // the quoted-identifier lowering pass, so quote the key.
+            let qualified = format!(
+                "{}.{}.{}",
+                crate::model::ident::quote(&crate::catalog::normalize(database)),
+                crate::model::ident::quote(&crate::catalog::normalize(schema)),
+                crate::model::ident::quote(&crate::catalog::normalize(table))
+            );
+            let observed = self
+                .identity_max(session, request, &qualified, column)
+                .await?;
+            self.catalog.seed_sequence(&key, floor, observed);
+        }
+        Ok(self
+            .catalog
+            .reserve_sequence(&key, floor, identity.step, count.max(1)))
+    }
+
+    /// Highest value currently stored in an `AUTOINCREMENT`/`IDENTITY` column.
+    async fn identity_max(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        qualified_table: &str,
+        column: &DeclaredColumn,
+    ) -> Result<Option<i64>, EmulatorError> {
+        let sql = format!(
+            "SELECT CAST(MAX({column}) AS BIGINT) FROM {qualified_table}",
+            column = crate::model::ident::quote(&column.name),
+        );
+        let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
+        let last = batches
+            .first()
+            .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
+            .and_then(|batch| {
+                use datafusion::arrow::array::Array;
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .filter(|values| values.null_count() == 0)
+                    .map(|values| values.value(0))
+            });
+        Ok(last)
+    }
+
     async fn execute_update(
         &self,
         session: &mut Session,
@@ -887,11 +1619,13 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut update = update.clone();
-        let rewritten =
+        let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        let variant_rewritten =
+            insert_rewrite::rewrite_update_variant(self, session, &mut update).await?;
         self.rewrite_update_functions(session, &mut update).await?;
         let statement = Statement::Update(update);
-        if rewritten {
+        if tz_rewritten {
             let request = ExecuteRequest {
                 sql: "",
                 bindings: None,
@@ -902,6 +1636,7 @@ impl Engine {
             self.execute_query(session, &statement, StatementKind::Update, &request)
                 .await
         } else {
+            let _ = variant_rewritten;
             self.execute_query(session, &statement, StatementKind::Update, request)
                 .await
         }
@@ -972,7 +1707,11 @@ impl Engine {
             )));
         }
         let mut statement = statement.clone();
+        self.rewrite_flatten_statement(session, &mut statement)
+            .await;
         self.rewrite_tz_projection(session, &mut statement).await?;
+        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
+        self.apply_json_rewrite(session, &mut statement).await;
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) = rewrite_parameters(&statement.to_string());
         let sql = rewrite_session_functions(&sql, session);
@@ -1176,24 +1915,83 @@ impl Engine {
     }
 
     async fn show_tables(&self, session: &Session) -> Result<QueryResult, EmulatorError> {
-        let tables = self
+        let mut tables = session
+            .temp()
+            .table_names(&session.database, &session.schema);
+        for name in self
             .catalog
             .table_names(&session.database, &session.schema)
-            .await;
-        let rows = tables
-            .into_iter()
-            .map(|name| {
-                vec![
-                    name.to_uppercase(),
-                    session.database.clone(),
-                    session.schema.clone(),
-                    "TABLE".to_string(),
-                ]
-            })
-            .collect::<Vec<_>>();
+            .await
+        {
+            if !tables.contains(&name) {
+                tables.push(name);
+            }
+        }
+        let mut rows = Vec::with_capacity(tables.len());
+        for name in tables {
+            let properties = self
+                .catalog
+                .table_properties(&session.database, &session.schema, &name)
+                .await;
+            let properties = match properties {
+                Some(properties) => Some(properties),
+                None => session
+                    .temp()
+                    .table_provider(&session.database, &session.schema, &name)
+                    .await
+                    .and_then(|provider| {
+                        (provider.as_ref() as &dyn Any)
+                            .downcast_ref::<SnowflakeTable>()
+                            .map(|table| table.properties().clone())
+                    }),
+            };
+            let stats = self
+                .catalog
+                .table_stats(&session.database, &session.schema, &name)
+                .await;
+            // Anything registered outside the emulator's own table provider is a
+            // view in this catalog namespace.
+            let kind = properties
+                .as_ref()
+                .map(|properties| properties.label())
+                .unwrap_or("VIEW");
+            let properties = properties.unwrap_or_default();
+            rows.push(vec![
+                properties.display(&name),
+                session.database.clone(),
+                session.schema.clone(),
+                kind.to_string(),
+                properties.comment.clone().unwrap_or_default(),
+                properties.cluster_by_display(),
+                stats
+                    .as_ref()
+                    .and_then(|stats| stats.row_count)
+                    .map(|count| count.to_string())
+                    .unwrap_or_default(),
+                stats
+                    .as_ref()
+                    .and_then(|stats| stats.bytes)
+                    .map(|bytes| bytes.to_string())
+                    .unwrap_or_default(),
+                properties
+                    .data_retention_time_in_days
+                    .map(|days| days.to_string())
+                    .unwrap_or_default(),
+            ]);
+        }
         Ok(string_result(
             StatementKind::Show,
-            &["name", "database_name", "schema_name", "kind"],
+            &[
+                "name",
+                "database_name",
+                "schema_name",
+                "kind",
+                "comment",
+                "cluster_by",
+                "rows",
+                "bytes",
+                "retention_time",
+            ],
             rows,
         ))
     }
@@ -1220,6 +2018,160 @@ impl Engine {
         ))
     }
 
+    async fn show_columns(
+        &self,
+        session: &Session,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    ) -> Result<QueryResult, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::ShowStatementInParentType;
+
+        let (databases, schema_filter, table_filter) = match &options.show_in {
+            Some(show_in) => match show_in.parent_type {
+                Some(ShowStatementInParentType::Table)
+                | Some(ShowStatementInParentType::View)
+                | None => {
+                    let Some(name) = &show_in.parent_name else {
+                        return Err(EmulatorError::InvalidIdentifier(
+                            "SHOW COLUMNS IN TABLE".to_string(),
+                        ));
+                    };
+                    let (database, schema, table) = resolve_table_name(name, session)?;
+                    // An explicitly named table must exist, like DESCRIBE TABLE.
+                    let provider = self
+                        .catalog
+                        .table_provider(&database, &schema, &table)
+                        .await?;
+                    if (provider.as_ref() as &dyn Any)
+                        .downcast_ref::<SnowflakeTable>()
+                        .is_none()
+                    {
+                        return Err(EmulatorError::ObjectNotFound(format!(
+                            "{database}.{schema}.{table}"
+                        )));
+                    }
+                    (vec![database], Some(schema), Some(table))
+                }
+                Some(ShowStatementInParentType::Schema) => {
+                    let (database, schema) = match &show_in.parent_name {
+                        Some(name) => resolve_schema_name(name, session)?,
+                        None => (session.database.clone(), session.schema.clone()),
+                    };
+                    (vec![database], Some(schema), None)
+                }
+                Some(ShowStatementInParentType::Database) => {
+                    let database = show_in
+                        .parent_name
+                        .as_ref()
+                        .map(object_name_last)
+                        .unwrap_or_else(|| session.database.clone());
+                    (vec![database], None, None)
+                }
+                Some(ShowStatementInParentType::Account) => {
+                    (self.catalog.database_names().await, None, None)
+                }
+            },
+            None => (
+                vec![session.database.clone()],
+                Some(session.schema.clone()),
+                None,
+            ),
+        };
+
+        let pattern = match &options.filter_position {
+            Some(
+                datafusion::sql::sqlparser::ast::ShowStatementFilterPosition::Infix(filter)
+                | datafusion::sql::sqlparser::ast::ShowStatementFilterPosition::Suffix(filter),
+            ) => filter_value(filter),
+            None => None,
+        };
+        let starts_with = options
+            .starts_with
+            .as_ref()
+            .map(|value| value.value.to_string().trim_matches('\'').to_string());
+        let limit = match &options.limit {
+            Some(SqlExpr::Value(value)) => match &value.value {
+                SqlValue::Number(number, _) => number.parse::<usize>().ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let limit_from = options
+            .limit_from
+            .as_ref()
+            .map(|value| value.value.to_string().trim_matches('\'').to_uppercase());
+
+        // Resolve the visible tables first so ordering, `LIMIT ... FROM`, and
+        // row limits behave deterministically.
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        for database in databases {
+            let schemas = match &schema_filter {
+                Some(schema) => vec![schema.clone()],
+                None => self.catalog.schema_names(&database).await,
+            };
+            for schema in schemas {
+                for table in self.catalog.table_names(&database, &schema).await {
+                    if let Some(filter) = &table_filter
+                        && !table.eq_ignore_ascii_case(filter)
+                    {
+                        continue;
+                    }
+                    let upper = table.to_uppercase();
+                    if let Some(starts_with) = &starts_with
+                        && !upper.starts_with(&starts_with.to_uppercase())
+                    {
+                        continue;
+                    }
+                    if let Some(pattern) = &pattern
+                        && !like_matches(pattern, &upper)
+                    {
+                        continue;
+                    }
+                    targets.push((database.clone(), schema.clone(), table));
+                }
+            }
+        }
+        targets.sort();
+        if let Some(limit_from) = &limit_from {
+            targets.retain(|(_, _, table)| table.to_uppercase().as_str() >= limit_from.as_str());
+        }
+
+        let mut rows: Vec<ShowColumnRow> = Vec::new();
+        'targets: for (database, schema, table) in targets {
+            let provider = self
+                .catalog
+                .table_provider(&database, &schema, &table)
+                .await?;
+            let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            for column in provider_table.columns() {
+                rows.push(ShowColumnRow {
+                    table_name: table.to_uppercase(),
+                    schema_name: schema.to_uppercase(),
+                    column_name: snowflake_name(&column.name),
+                    data_type: column.snowflake_type.show_data_type(),
+                    nullable: true,
+                    default: String::new(),
+                    kind: "COLUMN".to_string(),
+                    expression: String::new(),
+                    comment: String::new(),
+                    database_name: database.to_uppercase(),
+                    autoincrement: String::new(),
+                    schema_evolution_record: None,
+                });
+                if let Some(limit) = limit
+                    && rows.len() >= limit
+                {
+                    break 'targets;
+                }
+            }
+        }
+
+        Ok(show_columns_result(rows))
+    }
+
     async fn describe_table(
         &self,
         session: &Session,
@@ -1227,8 +2179,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(table_name, session)?;
         let provider = self
-            .catalog
-            .table_provider(&database, &schema, &table)
+            .table_provider(session, &database, &schema, &table)
             .await?;
         let declared = (provider.as_ref() as &dyn Any)
             .downcast_ref::<SnowflakeTable>()
@@ -1240,16 +2191,16 @@ impl Engine {
             .iter()
             .map(|column| {
                 vec![
-                    snowflake_name(&column.name),
+                    column.display_name(),
                     column.snowflake_type.sql_type(),
                     "COLUMN".to_string(),
-                    "Y".to_string(),
+                    if column.nullable { "Y" } else { "N" }.to_string(),
+                    column.default_display().unwrap_or_default(),
+                    if column.primary_key { "Y" } else { "N" }.to_string(),
+                    if column.unique { "Y" } else { "N" }.to_string(),
+                    column.check_sql.clone().unwrap_or_default(),
                     String::new(),
-                    "N".to_string(),
-                    "N".to_string(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
+                    column.comment.clone().unwrap_or_default(),
                 ]
             })
             .collect::<Vec<_>>();
@@ -1376,6 +2327,176 @@ fn tz_context(session: &Session) -> tz_rewrite::TzContext {
         .parse::<chrono_tz::Tz>()
         .unwrap_or(chrono_tz::UTC);
     tz_rewrite::TzContext::empty(timezone)
+}
+
+/// Alias and base table behind a row source, looking through the derived tables
+/// that `FLATTEN` rewriting introduces.
+fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
+    match relation {
+        TableFactor::Table { name, alias, .. } => Some((
+            alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| object_name_last(name)),
+            name.clone(),
+        )),
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let alias = alias.as_ref()?.name.value.clone();
+            let SetExpr::Select(select) = subquery.body.as_ref() else {
+                return None;
+            };
+            for element in &select.from {
+                if flatten_rewrite::is_flatten_factor(&element.relation) {
+                    continue;
+                }
+                return Some((alias, row_source_identity(&element.relation)?.1));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
+    matches!(
+        snowflake_type,
+        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+    )
+}
+
+fn is_text_arrow_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// Snowflake allows a single-quoted variant key directly after `:`
+/// (`v:'a'`), but the bundled sqlparser build only accepts an identifier or a
+/// double-quoted key there. Normalize the form to `v:['a']` before parsing.
+fn normalize_json_path_quotes(sql: &str) -> String {
+    let characters = sql.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(sql.len() + 8);
+    let mut index = 0;
+    let mut single_quote = false;
+    let mut double_quote = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        if line_comment {
+            output.push(character);
+            if character == '\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            output.push(character);
+            if character == '*' && next == Some('/') {
+                output.push('/');
+                index += 2;
+                block_comment = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if single_quote {
+            output.push(character);
+            if character == '\'' {
+                if next == Some('\'') {
+                    output.push('\'');
+                    index += 2;
+                    continue;
+                }
+                single_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double_quote {
+            output.push(character);
+            if character == '"' {
+                if next == Some('"') {
+                    output.push('"');
+                    index += 2;
+                    continue;
+                }
+                double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => {
+                single_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '"' => {
+                double_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '-' if next == Some('-') => {
+                line_comment = true;
+                output.push(character);
+                output.push('-');
+                index += 2;
+            }
+            '/' if next == Some('*') => {
+                block_comment = true;
+                output.push(character);
+                output.push('*');
+                index += 2;
+            }
+            ':' if next != Some(':') => {
+                let mut cursor = index + 1;
+                while characters
+                    .get(cursor)
+                    .map(|character| character.is_whitespace())
+                    .unwrap_or(false)
+                {
+                    cursor += 1;
+                }
+                if characters.get(cursor) == Some(&'\'') {
+                    output.push(':');
+                    output.push('[');
+                    output.push('\'');
+                    cursor += 1;
+                    while cursor < characters.len() {
+                        let character = characters[cursor];
+                        output.push(character);
+                        if character == '\'' {
+                            if characters.get(cursor + 1) == Some(&'\'') {
+                                output.push('\'');
+                                cursor += 2;
+                                continue;
+                            }
+                            cursor += 1;
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                    output.push(']');
+                    index = cursor;
+                    continue;
+                }
+                output.push(character);
+                index += 1;
+            }
+            _ => {
+                output.push(character);
+                index += 1;
+            }
+        }
+    }
+    output
 }
 
 /// Snowflake accepts `TIMESTAMP_TZ '...'` typed literals, but the bundled
@@ -1548,10 +2669,405 @@ fn declared_column(
     column: &ColumnDef,
     timestamp_mapping: TimestampTypeMapping,
 ) -> Result<DeclaredColumn, EmulatorError> {
-    Ok(DeclaredColumn {
-        name: column.name.value.to_lowercase(),
-        snowflake_type: SnowflakeType::from_sql_with_mapping(&column.data_type, timestamp_mapping)?,
-    })
+    let inferred = is_inferred_type(&column.data_type);
+    let snowflake_type = if inferred {
+        // Placeholder from a `CREATE TABLE t (a, b) AS SELECT ...` column list;
+        // the real type comes from the query.
+        SnowflakeType::Integer
+    } else {
+        SnowflakeType::from_sql_with_mapping(&column.data_type, timestamp_mapping)?
+    };
+    let mut declared = DeclaredColumn::new(column.name.value.to_lowercase(), snowflake_type);
+    declared.inferred_type = inferred;
+    declared.display = Some(crate::model::ident::display_ident(&column.name));
+    for option in &column.options {
+        apply_column_option(&mut declared, &option.option)?;
+    }
+    if declared.identity.is_some()
+        && !matches!(
+            declared.snowflake_type,
+            SnowflakeType::Integer | SnowflakeType::Number { .. }
+        )
+    {
+        return Err(EmulatorError::Unsupported(format!(
+            "AUTOINCREMENT/IDENTITY requires a NUMBER column, '{}' is {}",
+            declared.display_name(),
+            declared.snowflake_type.sql_type()
+        )));
+    }
+    Ok(declared)
+}
+
+fn is_inferred_type(data_type: &datafusion::sql::sqlparser::ast::DataType) -> bool {
+    use datafusion::sql::sqlparser::ast::DataType;
+    matches!(
+        data_type,
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && name.to_string().eq_ignore_ascii_case(ddl_rewrite::INFERRED_TYPE)
+    )
+}
+
+fn apply_column_option(
+    column: &mut DeclaredColumn,
+    option: &ColumnOption,
+) -> Result<(), EmulatorError> {
+    match option {
+        ColumnOption::Null => column.nullable = true,
+        ColumnOption::NotNull => column.nullable = false,
+        ColumnOption::Default(expr) => column.default_sql = Some(expr.to_string()),
+        ColumnOption::Comment(comment) => column.comment = Some(comment.clone()),
+        ColumnOption::Collation(name) => column.collation = Some(name.to_string()),
+        ColumnOption::PrimaryKey(_) => {
+            column.primary_key = true;
+            column.nullable = false;
+        }
+        ColumnOption::Unique(_) => column.unique = true,
+        ColumnOption::Check(constraint) => column.check_sql = Some(constraint.expr.to_string()),
+        ColumnOption::ForeignKey(constraint) => {
+            let mut references = constraint.foreign_table.to_string();
+            if !constraint.referred_columns.is_empty() {
+                references.push('(');
+                references.push_str(
+                    &constraint
+                        .referred_columns
+                        .iter()
+                        .map(|column| column.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                references.push(')');
+            }
+            column.references = Some(references);
+        }
+        ColumnOption::Identity(kind) => {
+            column.identity = Some(identity_from_kind(kind)?);
+            // Snowflake identity columns never hold NULL.
+            column.nullable = false;
+        }
+        ColumnOption::DialectSpecific(tokens) => {
+            // Snowflake parses `COLLATE '<spec>'` into dialect-specific tokens.
+            let text = tokens
+                .iter()
+                .map(|token| token.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.to_uppercase().starts_with("COLLATE") {
+                let value = text
+                    .split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                column.collation = Some(value.trim_matches('\'').to_string());
+            }
+        }
+        ColumnOption::Policy(policy) => {
+            return Err(EmulatorError::Unsupported(format!(
+                "column policies (masking/projection) are not implemented: {policy}"
+            )));
+        }
+        ColumnOption::Tags(tags) => {
+            return Err(EmulatorError::Unsupported(format!(
+                "column tags are not implemented: {tags}"
+            )));
+        }
+        ColumnOption::Generated { .. } | ColumnOption::Materialized(_) | ColumnOption::Alias(_) => {
+            return Err(EmulatorError::Unsupported(
+                "generated/virtual columns are not implemented".to_string(),
+            ));
+        }
+        ColumnOption::Invisible
+        | ColumnOption::Ephemeral(_)
+        | ColumnOption::OnUpdate(_)
+        | ColumnOption::CharacterSet(_)
+        | ColumnOption::Options(_)
+        | ColumnOption::OnConflict(_)
+        | ColumnOption::Srid(_) => {}
+    }
+    Ok(())
+}
+
+fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, EmulatorError> {
+    let property = match kind {
+        IdentityPropertyKind::Autoincrement(property)
+        | IdentityPropertyKind::Identity(property) => property,
+    };
+    let mut identity = ColumnIdentity::default();
+    if let Some(parameters) = &property.parameters {
+        let parameters = match parameters {
+            IdentityPropertyFormatKind::FunctionCall(parameters)
+            | IdentityPropertyFormatKind::StartAndIncrement(parameters) => parameters,
+        };
+        if let Some(start) = integer_literal(&parameters.seed) {
+            identity.start = start;
+        }
+        if let Some(step) = integer_literal(&parameters.increment) {
+            identity.step = step;
+        }
+    }
+    if matches!(property.order, Some(IdentityPropertyOrder::NoOrder)) {
+        identity.order = false;
+    }
+    Ok(identity)
+}
+
+fn sequence_literal(value: i64) -> SqlExpr {
+    SqlExpr::Value(datafusion::sql::sqlparser::ast::ValueWithSpan::from(
+        SqlValue::Number(value.to_string(), false),
+    ))
+}
+
+fn integer_literal(expr: &SqlExpr) -> Option<i64> {
+    match expr {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::Number(number, _) => number.parse().ok(),
+            _ => None,
+        },
+        SqlExpr::UnaryOp { op, expr } => {
+            let value = integer_literal(expr)?;
+            match op {
+                datafusion::sql::sqlparser::ast::UnaryOperator::Minus => Some(-value),
+                _ => Some(value),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the identifier of a table-level constraint column reference.
+fn column_expr_ident(
+    column: &datafusion::sql::sqlparser::ast::IndexColumn,
+) -> Result<Ident, EmulatorError> {
+    match &column.column.expr {
+        SqlExpr::Identifier(ident) => Ok(ident.clone()),
+        other => Err(EmulatorError::Unsupported(format!(
+            "constraint expressions are not implemented: {other}"
+        ))),
+    }
+}
+
+/// Mark columns covered by out-of-line constraints (table-level `PRIMARY KEY`,
+/// `UNIQUE`, `CHECK`, `FOREIGN KEY`).
+fn apply_table_constraints(
+    mut columns: Vec<DeclaredColumn>,
+    constraints: &[TableConstraint],
+) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+    fn position(columns: &[DeclaredColumn], name: &Ident) -> Option<usize> {
+        let key = name.value.to_lowercase();
+        columns.iter().position(|column| column.name == key)
+    }
+    for constraint in constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(primary) => {
+                for column in &primary.columns {
+                    if let Some(index) = position(&columns, &column_expr_ident(column)?) {
+                        columns[index].primary_key = true;
+                        columns[index].nullable = false;
+                    }
+                }
+            }
+            TableConstraint::Unique(unique) => {
+                for column in &unique.columns {
+                    if let Some(index) = position(&columns, &column_expr_ident(column)?) {
+                        columns[index].unique = true;
+                    }
+                }
+            }
+            TableConstraint::Check(check) => {
+                let expr = check.expr.to_string();
+                if let Some(first) = columns.first_mut()
+                    && first.check_sql.is_none()
+                {
+                    first.check_sql = Some(expr);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(columns)
+}
+
+/// Column definitions for `CREATE TABLE ... AS SELECT`.
+///
+/// Types come from the query unless the statement declares them explicitly.
+fn ctas_columns(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+    result: &[ResultColumn],
+    timestamp_mapping: TimestampTypeMapping,
+) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+    let declared = create
+        .columns
+        .iter()
+        .map(|column| declared_column(column, timestamp_mapping))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !declared.is_empty() && declared.len() != result.len() {
+        return Err(EmulatorError::Sql(format!(
+            "CREATE TABLE AS SELECT declares {} columns but the query returns {}",
+            declared.len(),
+            result.len()
+        )));
+    }
+    Ok(result
+        .iter()
+        .enumerate()
+        .map(|(index, column_result)| {
+            let display = column_result.name.clone();
+            let key = display.to_lowercase();
+            match declared.get(index) {
+                // A declared column list wins over the query's own column names
+                // and types: `CREATE TABLE t (p, q) AS SELECT 1, 'a'` creates
+                // columns P and Q.
+                Some(explicit) => {
+                    let mut column = explicit.clone();
+                    column.nullable = true;
+                    if column.inferred_type {
+                        column.snowflake_type = SnowflakeType::from_result_column(column_result);
+                        column.inferred_type = false;
+                    }
+                    column
+                }
+                None => {
+                    let mut column =
+                        DeclaredColumn::new(key, SnowflakeType::from_result_column(column_result));
+                    column.display = Some(display);
+                    column
+                }
+            }
+        })
+        .collect())
+}
+
+fn create_like(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+) -> Result<Option<ObjectName>, EmulatorError> {
+    let Some(like) = &create.like else {
+        return Ok(None);
+    };
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    Ok(Some(like.name.clone()))
+}
+
+/// `CREATE TABLE ... LIKE src EXCLUDING DEFAULTS` drops the copied defaults.
+fn like_excludes_defaults(create: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
+    let Some(like) = &create.like else {
+        return false;
+    };
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    matches!(
+        like.defaults,
+        Some(datafusion::sql::sqlparser::ast::CreateTableLikeDefaults::Excluding)
+    )
+}
+
+/// Snowflake accepts `COMMENT = '<text>'`, which sqlparser collects into the
+/// table options rather than into `CreateTable::comment`.
+fn table_comment(create: &datafusion::sql::sqlparser::ast::CreateTable) -> Option<String> {
+    if let Some(comment) = &create.comment {
+        return Some(match comment {
+            CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment.clone(),
+        });
+    }
+    let options = match &create.table_options {
+        CreateTableOptions::With(options)
+        | CreateTableOptions::Options(options)
+        | CreateTableOptions::Plain(options)
+        | CreateTableOptions::TableProperties(options) => options,
+        CreateTableOptions::None => return None,
+    };
+    for option in options {
+        match option {
+            SqlOption::Comment(comment) => {
+                return Some(match comment {
+                    CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment.clone(),
+                });
+            }
+            SqlOption::KeyValue { key, value } if key.value.eq_ignore_ascii_case("COMMENT") => {
+                let text = match value {
+                    SqlExpr::Value(value) => sql_value_string(value),
+                    other => other.to_string(),
+                };
+                return Some(text.trim_matches('\'').to_string());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Table-level DDL metadata, including the clauses the emulator cannot honour.
+fn table_properties(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+) -> Result<TableProperties, EmulatorError> {
+    if create.external || create.snapshot || create.dynamic {
+        return Err(EmulatorError::Unsupported(format!(
+            "CREATE {}TABLE is not implemented",
+            if create.external { "EXTERNAL " } else { "" }
+        )));
+    }
+    if create.iceberg
+        || create.external_volume.is_some()
+        || create.base_location.is_some()
+        || create.catalog.is_some()
+        || create.storage_serialization_policy.is_some()
+    {
+        return Err(EmulatorError::Unsupported(
+            "Iceberg tables are not implemented".to_string(),
+        ));
+    }
+    if create.with_row_access_policy.is_some() {
+        return Err(EmulatorError::Unsupported(
+            "ROW ACCESS POLICY is not implemented".to_string(),
+        ));
+    }
+    if create.with_tags.is_some() {
+        return Err(EmulatorError::Unsupported(
+            "object tags are not implemented".to_string(),
+        ));
+    }
+    if create.with_aggregation_policy.is_some() || create.with_storage_lifecycle_policy.is_some() {
+        return Err(EmulatorError::Unsupported(
+            "table policies (aggregation/storage lifecycle) are not implemented".to_string(),
+        ));
+    }
+    if create.copy_grants {
+        return Err(EmulatorError::Unsupported(
+            "COPY GRANTS is not implemented: the emulator has no privilege model".to_string(),
+        ));
+    }
+
+    let cluster_by = create
+        .cluster_by
+        .as_ref()
+        .map(|cluster| match cluster {
+            datafusion::sql::sqlparser::ast::WrappedCollection::NoWrapping(items)
+            | datafusion::sql::sqlparser::ast::WrappedCollection::Parentheses(items) => items
+                .iter()
+                .map(|expr| expr.to_string())
+                .collect::<Vec<_>>(),
+        })
+        .unwrap_or_default();
+    let properties = TableProperties {
+        display_name: Some(crate::model::ident::display_object_last(&create.name)),
+        kind: if create.temporary || create.volatile || create.global.is_some() {
+            TableKind::Temporary
+        } else if create.transient {
+            TableKind::Transient
+        } else {
+            TableKind::Permanent
+        },
+        comment: table_comment(create),
+        cluster_by,
+        data_retention_time_in_days: create.data_retention_time_in_days,
+        max_data_extension_time_in_days: create.max_data_extension_time_in_days,
+        change_tracking: create.change_tracking,
+        default_ddl_collation: create.default_ddl_collation.clone(),
+        enable_schema_evolution: create.enable_schema_evolution,
+    };
+    Ok(properties)
 }
 
 fn session_option_value(option: &KeyValueOption) -> Option<String> {
@@ -1589,6 +3105,121 @@ fn dml_count_batch(counts: Vec<u64>, kind: StatementKind) -> RecordBatch {
         .map(|count| Arc::new(datafusion::arrow::array::UInt64Array::from(vec![count])) as ArrayRef)
         .collect::<Vec<_>>();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("DML count batch is valid")
+}
+
+fn filter_value(filter: &datafusion::sql::sqlparser::ast::ShowStatementFilter) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::ShowStatementFilter;
+    match filter {
+        ShowStatementFilter::Like(pattern)
+        | ShowStatementFilter::ILike(pattern)
+        | ShowStatementFilter::NoKeyword(pattern) => Some(pattern.to_uppercase()),
+        ShowStatementFilter::Where(SqlExpr::Value(value)) => match &value.value {
+            SqlValue::SingleQuotedString(pattern) => Some(pattern.to_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Minimal SQL `LIKE` matcher supporting `%` and `_`.
+fn like_matches(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let value = value.chars().collect::<Vec<_>>();
+    let (mut pattern_index, mut value_index) = (0usize, 0usize);
+    let (mut star, mut resume) = (None, 0usize);
+    while value_index < value.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '_' || pattern[pattern_index] == value[value_index])
+        {
+            pattern_index += 1;
+            value_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '%' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            resume = value_index;
+        } else if let Some(star) = star {
+            pattern_index = star + 1;
+            resume += 1;
+            value_index = resume;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '%' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+struct ShowColumnRow {
+    table_name: String,
+    schema_name: String,
+    column_name: String,
+    data_type: String,
+    nullable: bool,
+    default: String,
+    kind: String,
+    expression: String,
+    comment: String,
+    database_name: String,
+    autoincrement: String,
+    schema_evolution_record: Option<String>,
+}
+
+fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
+    let text = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let arrays: Vec<ArrayRef> = vec![
+        text(rows.iter().map(|row| row.table_name.clone()).collect()),
+        text(rows.iter().map(|row| row.schema_name.clone()).collect()),
+        text(rows.iter().map(|row| row.column_name.clone()).collect()),
+        text(rows.iter().map(|row| row.data_type.clone()).collect()),
+        Arc::new(datafusion::arrow::array::BooleanArray::from(
+            rows.iter().map(|row| row.nullable).collect::<Vec<_>>(),
+        )),
+        text(rows.iter().map(|row| row.default.clone()).collect()),
+        text(rows.iter().map(|row| row.kind.clone()).collect()),
+        text(rows.iter().map(|row| row.expression.clone()).collect()),
+        text(rows.iter().map(|row| row.comment.clone()).collect()),
+        text(rows.iter().map(|row| row.database_name.clone()).collect()),
+        text(rows.iter().map(|row| row.autoincrement.clone()).collect()),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|row| row.schema_evolution_record.clone())
+                .collect::<Vec<_>>(),
+        )),
+    ];
+    let names = [
+        "table_name",
+        "schema_name",
+        "column_name",
+        "data_type",
+        "null?",
+        "default",
+        "kind",
+        "expression",
+        "comment",
+        "database_name",
+        "autoincrement",
+        "schema_evolution_record",
+    ];
+    let fields = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let columns = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| ResultColumn::from_arrow(name, array.data_type(), true))
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("show columns batch is valid");
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Show,
+        columns,
+        vec![batch],
+    )
 }
 
 fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) -> QueryResult {

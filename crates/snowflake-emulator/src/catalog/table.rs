@@ -25,6 +25,7 @@ use deltalake::DeltaTable;
 use futures::future::BoxFuture;
 use url::Url;
 
+use crate::catalog::TableProperties;
 use crate::error::EmulatorError;
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
@@ -56,6 +57,7 @@ struct HiddenField {
 pub struct SnowflakeTable {
     path: PathBuf,
     columns: Vec<DeclaredColumn>,
+    properties: TableProperties,
     planner_schema: SchemaRef,
     mappings: Vec<ColumnMapping>,
     hidden_fields: Vec<HiddenField>,
@@ -63,16 +65,44 @@ pub struct SnowflakeTable {
 }
 
 impl SnowflakeTable {
-    pub async fn new(path: PathBuf, columns: Vec<DeclaredColumn>) -> Result<Self, EmulatorError> {
+    pub async fn new(
+        path: PathBuf,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+    ) -> Result<Self, EmulatorError> {
         let storage_schema = match load_delta_schema(&path).await {
             Some(schema) => schema,
-            None => Arc::new(Schema::new(
-                columns
-                    .iter()
-                    .flat_map(DeclaredColumn::storage_fields)
-                    .collect::<Vec<_>>(),
-            )),
+            None => Self::storage_schema_from_columns(&columns),
         };
+        Self::build(path, columns, properties, storage_schema)
+    }
+
+    /// Build from a storage schema the caller already loaded, so table
+    /// discovery does not open the same Delta table twice.
+    pub fn with_storage_schema(
+        path: PathBuf,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        storage_schema: SchemaRef,
+    ) -> Result<Self, EmulatorError> {
+        Self::build(path, columns, properties, storage_schema)
+    }
+
+    pub fn storage_schema_from_columns(columns: &[DeclaredColumn]) -> SchemaRef {
+        Arc::new(Schema::new(
+            columns
+                .iter()
+                .flat_map(DeclaredColumn::storage_fields)
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn build(
+        path: PathBuf,
+        columns: Vec<DeclaredColumn>,
+        properties: TableProperties,
+        storage_schema: SchemaRef,
+    ) -> Result<Self, EmulatorError> {
         let mut mappings = Vec::with_capacity(columns.len());
         let mut hidden_fields = Vec::new();
         for column in columns.iter() {
@@ -140,6 +170,7 @@ impl SnowflakeTable {
         Ok(Self {
             path,
             columns,
+            properties,
             planner_schema,
             mappings,
             hidden_fields,
@@ -149,6 +180,10 @@ impl SnowflakeTable {
 
     pub fn columns(&self) -> &[DeclaredColumn] {
         &self.columns
+    }
+
+    pub fn properties(&self) -> &TableProperties {
+        &self.properties
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -320,7 +355,18 @@ impl TableProvider for SnowflakeTable {
                             mapping.user_type.clone(),
                             None,
                         )),
-                        _ => column,
+                        MappingKind::Plain => {
+                            // The parquet reader can hand back a different
+                            // physical string type (e.g. `Utf8View`) than the
+                            // planner schema declares, which breaks comparisons.
+                            let physical = scan.schema().field(scan_index).data_type().clone();
+                            if physical == mapping.user_type {
+                                column
+                            } else {
+                                Arc::new(CastExpr::new(column, mapping.user_type.clone(), None))
+                            }
+                        }
+                        MappingKind::TimestampTz { .. } => column,
                     };
                     (expression, mapping.user_name.clone())
                 } else {
@@ -373,6 +419,17 @@ impl TableProvider for SnowflakeTable {
             )
             .collect::<Vec<_>>();
         let projected = Arc::new(ProjectionExec::try_new(expressions, input)?);
+        let required = self
+            .columns
+            .iter()
+            .filter(|column| !column.nullable)
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let projected: Arc<dyn ExecutionPlan> = if required.is_empty() {
+            projected
+        } else {
+            Arc::new(NotNullCheckExec::new(projected, required))
+        };
         provider.insert_into(state, projected, insert_op).await
     }
 
@@ -455,6 +512,107 @@ fn combine_filters(filters: Vec<Expr>) -> Option<Expr> {
 
 fn delta_session() -> Arc<dyn Session> {
     Arc::new(deltalake::delta_datafusion::create_session_state_with_spill_config(None, None))
+}
+
+/// Rejects batches that carry `NULL` in a `NOT NULL` column.
+///
+/// DataFusion and the Delta writer both accept `NULL`s for Arrow fields that are
+/// marked non-nullable, so the check has to happen on the write path.
+struct NotNullCheckExec {
+    input: Arc<dyn ExecutionPlan>,
+    required: Vec<String>,
+    properties: Arc<PlanProperties>,
+}
+
+impl NotNullCheckExec {
+    fn new(input: Arc<dyn ExecutionPlan>, required: Vec<String>) -> Self {
+        let schema = input.schema();
+        let properties = PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            input.properties().partitioning.clone(),
+            EmissionType::Incremental,
+            input.properties().boundedness,
+        );
+        Self {
+            input,
+            required,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl fmt::Debug for NotNullCheckExec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("NotNullCheckExec")
+    }
+}
+
+impl DisplayAs for NotNullCheckExec {
+    fn fmt_as(&self, _type: DisplayFormatType, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "NotNullCheckExec: {:?}", self.required)
+    }
+}
+
+impl ExecutionPlan for NotNullCheckExec {
+    fn name(&self) -> &str {
+        "NotNullCheckExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn PhysicalExpr>,
+        ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let input = children
+            .pop()
+            .ok_or_else(|| DataFusionError::Internal("NotNullCheckExec needs one child".into()))?;
+        Ok(Arc::new(NotNullCheckExec::new(
+            input,
+            self.required.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let required = self.required.clone();
+        let stream = self.input.execute(partition, context)?;
+        let schema = stream.schema();
+        use futures::StreamExt;
+        let checked = stream.map(move |batch| {
+            let batch = batch?;
+            for name in &required {
+                let Some(column) = batch.column_by_name(name) else {
+                    continue;
+                };
+                if column.null_count() > 0 {
+                    return Err(DataFusionError::Execution(format!(
+                        "NULL result in a non-nullable column '{name}'"
+                    )));
+                }
+            }
+            Ok(batch)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, checked)))
+    }
 }
 
 struct DeltaMutationExec {

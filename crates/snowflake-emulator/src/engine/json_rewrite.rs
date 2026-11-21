@@ -1,0 +1,686 @@
+//! AST rewriting for Snowflake semi-structured access syntax.
+//!
+//! DataFusion can parse `v:a` (`Expr::JsonAccess`) but cannot execute it: the
+//! logical planner turns it into `Operator::Colon`, which the physical planner
+//! rejects. Indexing a `VARIANT` column is planned as Arrow array access, which
+//! also fails because semi-structured values are `Utf8`. Both forms are
+//! therefore rewritten here into calls to the JSON scalar functions:
+//!
+//! | Snowflake form | Rewritten form |
+//! | --- | --- |
+//! | `v:a.b[0]` | `sf_json_get(v, 'a.b[0]')` |
+//! | `v['a']` | `sf_json_get(v, 'a')` |
+//! | `v:a::VARCHAR` | `sf_json_text(sf_json_get(v, 'a'))` |
+//! | `v:a = 'x'` | `sf_json_get(v, 'a') = to_variant('x')` |
+
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+
+use datafusion::sql::sqlparser::ast::{
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlDataType, Expr, JsonPath, JsonPathElem,
+    Statement, Subscript, UnaryOperator, Value, VisitMut, VisitorMut,
+};
+
+use crate::engine::json_udf;
+
+/// Names of semi-structured columns visible to the statement being rewritten.
+/// Only used to recognise bare column references; every other form is detected
+/// structurally.
+#[derive(Debug, Clone, Default)]
+pub struct JsonContext {
+    pub variant_columns: HashSet<String>,
+}
+
+impl JsonContext {
+    pub fn with_columns<I, S>(columns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            variant_columns: columns
+                .into_iter()
+                .map(|name| name.into().to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    fn is_variant_column(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Identifier(ident) => self.variant_columns.contains(&ident.value.to_lowercase()),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|ident| self.variant_columns.contains(&ident.value.to_lowercase())),
+            Expr::Nested(inner) => self.is_variant_column(inner),
+            _ => false,
+        }
+    }
+}
+
+struct JsonVisitor<'a> {
+    context: &'a JsonContext,
+}
+
+impl VisitorMut for JsonVisitor<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(rewritten) = rewrite_expr(expr, self.context) {
+            *expr = rewritten;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrite every semi-structured access in `statement` in place.
+pub fn rewrite_statement(statement: &mut Statement, context: &JsonContext) {
+    let mut visitor = JsonVisitor { context };
+    let _ = statement.visit(&mut visitor);
+}
+
+fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
+    match expr {
+        Expr::JsonAccess { value, path } => {
+            let segments = json_path_segments(path)?;
+            json_access_expr((**value).clone(), segments)
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // Snowflake only allows subscripting VARIANT values, so `a[0]` is
+            // always semi-structured access here (structured ARRAY/OBJECT
+            // types are out of scope).
+            let segments = access_chain_segments(access_chain)?;
+            json_access_expr((**root).clone(), segments)
+        }
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            if !is_variant_expression(inner, context) {
+                return None;
+            }
+            if is_text_cast(data_type) {
+                return Some(json_udf_expr("sf_json_text", vec![(**inner).clone()]));
+            }
+            // A JSON string variant keeps its quotes, so extract the text value
+            // first; numbers and booleans pass through unchanged.
+            let text = json_udf_expr("sf_json_text", vec![(**inner).clone()]);
+            // Bare Snowflake type names map to dedicated functions: DataFusion
+            // does not know `NUMBER`, and distinct function names also keep
+            // projections of the same expression uniquely named.
+            if let Some(expression) = decimal_cast_expr(data_type, &text) {
+                return Some(expression);
+            }
+            if let Some(function) = variant_cast_function(data_type) {
+                return Some(json_udf_expr(function, vec![text]));
+            }
+            let data_type = variant_cast_target(data_type)?;
+            Some(Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(text),
+                data_type,
+                format: None,
+                array: false,
+            })
+        }
+        Expr::BinaryOp { left, op, right } => match op {
+            // Equality is type-sensitive in Snowflake: the SQL operand is
+            // represented as JSON, so `v:a = 'x'` matches a JSON string while
+            // `v:a = '1'` does not match the JSON number 1.
+            BinaryOperator::Eq | BinaryOperator::NotEq => {
+                let (left_variant, right_variant) = (
+                    is_variant_expression(left, context),
+                    is_variant_expression(right, context),
+                );
+                if left_variant == right_variant {
+                    return None;
+                }
+                let (variant_side, other) = if left_variant {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let comparison = json_udf_expr(
+                    "sf_json_eq",
+                    vec![(**variant_side).clone(), (**other).clone()],
+                );
+                if matches!(op, BinaryOperator::NotEq) {
+                    return Some(Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(comparison),
+                    });
+                }
+                Some(comparison)
+            }
+            // Ordering keeps the numeric coercion, but a plain string literal is
+            // compared as a JSON string rather than as bare text.
+            BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq => {
+                let (left_variant, right_variant) = (
+                    is_variant_expression(left, context),
+                    is_variant_expression(right, context),
+                );
+                if left_variant == right_variant {
+                    return None;
+                }
+                let (variant_side, other) = if left_variant {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let Expr::Value(value) = other.as_ref() else {
+                    return None;
+                };
+                let Value::SingleQuotedString(text) = &value.value else {
+                    return None;
+                };
+                let wrapped = json_udf_expr("to_variant", vec![string_literal(text)]);
+                let (new_left, new_right) = if left_variant {
+                    (variant_side.clone(), Box::new(wrapped))
+                } else {
+                    (Box::new(wrapped), variant_side.clone())
+                };
+                Some(Expr::BinaryOp {
+                    left: new_left,
+                    op: op.clone(),
+                    right: new_right,
+                })
+            }
+            _ => None,
+        },
+        // `v:a IN ('x', 'y')` compares each element as JSON.
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            if !is_variant_expression(expr, context) || list.is_empty() {
+                return None;
+            }
+            let mut combined: Option<Expr> = None;
+            for item in list {
+                let equality = json_udf_expr("sf_json_eq", vec![(**expr).clone(), item.clone()]);
+                let term = if *negated {
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(equality),
+                    }
+                } else {
+                    equality
+                };
+                combined = Some(match combined {
+                    None => term,
+                    Some(previous) => Expr::BinaryOp {
+                        left: Box::new(previous),
+                        op: if *negated {
+                            BinaryOperator::And
+                        } else {
+                            BinaryOperator::Or
+                        },
+                        right: Box::new(term),
+                    },
+                });
+            }
+            combined
+        }
+        // `v:a LIKE 'x%'` matches the string value, not the JSON text.
+        Expr::Like {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            if *any || !is_variant_expression(expr, context) {
+                return None;
+            }
+            Some(Expr::Like {
+                negated: *negated,
+                any: false,
+                expr: Box::new(json_udf_expr("sf_json_text", vec![(**expr).clone()])),
+                pattern: pattern.clone(),
+                escape_char: escape_char.clone(),
+            })
+        }
+        Expr::ILike {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            if *any || !is_variant_expression(expr, context) {
+                return None;
+            }
+            Some(Expr::ILike {
+                negated: *negated,
+                any: false,
+                expr: Box::new(json_udf_expr("sf_json_text", vec![(**expr).clone()])),
+                pattern: pattern.clone(),
+                escape_char: escape_char.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `NUMBER(p,s)` with an explicit scale keeps exact precision through
+/// `sf_cast_decimal`, whose return type is derived from the literal arguments.
+fn decimal_cast_expr(data_type: &SqlDataType, text: &Expr) -> Option<Expr> {
+    let SqlDataType::Custom(name, arguments) = data_type else {
+        return None;
+    };
+    let canonical = name.to_string().to_uppercase();
+    if !matches!(canonical.as_str(), "NUMBER" | "DECIMAL" | "NUMERIC") || arguments.is_empty() {
+        return None;
+    }
+    let precision = arguments
+        .first()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(crate::model::types::MAX_PRECISION as i64);
+    let scale = arguments
+        .get(1)
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    Some(json_udf_expr(
+        "sf_cast_decimal",
+        vec![text.clone(), int_literal(precision), int_literal(scale)],
+    ))
+}
+
+fn int_literal(value: i64) -> Expr {
+    Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+/// Dedicated function for a Snowflake cast target that DataFusion cannot plan.
+fn variant_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
+    match data_type {
+        SqlDataType::Custom(name, arguments) => match name.to_string().to_uppercase().as_str() {
+            "NUMBER" | "DECIMAL" | "NUMERIC" if arguments.is_empty() => Some("sf_cast_number"),
+            "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => Some("sf_cast_double"),
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
+                Some("sf_cast_integer")
+            }
+            "BOOLEAN" => Some("sf_cast_boolean"),
+            "DATE" => Some("sf_cast_date"),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" | "DATETIME" => {
+                Some("sf_cast_timestamp")
+            }
+            _ => None,
+        },
+        SqlDataType::Double(_) | SqlDataType::DoublePrecision | SqlDataType::Float(_) => {
+            Some("sf_cast_double")
+        }
+        SqlDataType::TinyInt(_)
+        | SqlDataType::SmallInt(_)
+        | SqlDataType::Int(_)
+        | SqlDataType::Integer(_)
+        | SqlDataType::BigInt(_)
+        | SqlDataType::MediumInt(_) => Some("sf_cast_integer"),
+        SqlDataType::Boolean | SqlDataType::Bool => Some("sf_cast_boolean"),
+        SqlDataType::Date => Some("sf_cast_date"),
+        SqlDataType::Timestamp(..) | SqlDataType::TimestampNtz(_) => Some("sf_cast_timestamp"),
+        _ => None,
+    }
+}
+
+/// Translate a Snowflake cast target into a type DataFusion can plan.
+fn variant_cast_target(data_type: &SqlDataType) -> Option<SqlDataType> {
+    use datafusion::sql::sqlparser::ast::ExactNumberInfo;
+    match data_type {
+        SqlDataType::Custom(name, arguments) => {
+            let canonical = name.to_string().to_uppercase();
+            match canonical.as_str() {
+                "NUMBER" | "DECIMAL" | "NUMERIC" => {
+                    let precision = arguments
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(crate::model::types::MAX_PRECISION as u64);
+                    let scale = arguments
+                        .get(1)
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Some(SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(
+                        precision,
+                        scale as i64,
+                    )))
+                }
+                "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => {
+                    Some(SqlDataType::Double(ExactNumberInfo::None))
+                }
+                "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
+                    Some(SqlDataType::BigInt(None))
+                }
+                "BOOLEAN" => Some(SqlDataType::Boolean),
+                _ => None,
+            }
+        }
+        SqlDataType::Boolean | SqlDataType::Bool => Some(SqlDataType::Boolean),
+        SqlDataType::Double(_) | SqlDataType::DoublePrecision | SqlDataType::Float(_) => {
+            Some(SqlDataType::Double(ExactNumberInfo::None))
+        }
+        SqlDataType::TinyInt(_)
+        | SqlDataType::SmallInt(_)
+        | SqlDataType::Int(_)
+        | SqlDataType::Integer(_)
+        | SqlDataType::BigInt(_)
+        | SqlDataType::MediumInt(_) => Some(SqlDataType::BigInt(None)),
+        SqlDataType::Decimal(_) | SqlDataType::Numeric(_) | SqlDataType::Dec(_) => {
+            Some(data_type.clone())
+        }
+        SqlDataType::Date => Some(SqlDataType::Date),
+        SqlDataType::Timestamp(..) | SqlDataType::TimestampNtz(_) => Some(data_type.clone()),
+        _ => None,
+    }
+}
+
+fn is_text_cast(data_type: &SqlDataType) -> bool {
+    matches!(
+        data_type,
+        SqlDataType::Varchar(_)
+            | SqlDataType::CharVarying(_)
+            | SqlDataType::CharacterVarying(_)
+            | SqlDataType::Nvarchar(_)
+            | SqlDataType::Char(_)
+            | SqlDataType::Character(_)
+            | SqlDataType::String(_)
+            | SqlDataType::Text
+    )
+}
+
+/// `true` when the expression is known to produce a semi-structured value:
+/// a declared column of one of the three types, or a JSON function.
+fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_variant_expression(inner, context),
+        Expr::JsonAccess { .. } => true,
+        Expr::Function(function) => function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .and_then(|ident| {
+                json_udf::function_type(&ident.value).map(|snowflake_type| {
+                    matches!(
+                        snowflake_type,
+                        crate::model::types::SnowflakeType::Variant
+                            | crate::model::types::SnowflakeType::Object
+                            | crate::model::types::SnowflakeType::Array
+                    )
+                })
+            })
+            .unwrap_or(false),
+        _ => context.is_variant_column(expr),
+    }
+}
+
+fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {
+    crate::engine::tz_udf::function_expr(name, args)
+}
+
+fn string_literal(text: &str) -> Expr {
+    Expr::Value(Value::SingleQuotedString(text.to_string()).into())
+}
+
+/// One step of a semi-structured path. `Dynamic` segments are resolved at
+/// runtime through `get(value, key)`.
+enum Segment {
+    Key(String),
+    Index(i64),
+    /// A key computed at runtime; boxed because it carries a full expression.
+    Dynamic(Box<Expr>),
+}
+
+fn json_path_segments(path: &JsonPath) -> Option<Vec<Segment>> {
+    let mut segments = Vec::with_capacity(path.path.len());
+    for element in &path.path {
+        match element {
+            JsonPathElem::Dot { key, .. } => segments.push(Segment::Key(key.clone())),
+            JsonPathElem::Bracket { key } | JsonPathElem::ColonBracket { key } => {
+                segments.push(bracket_segment(key)?);
+            }
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn access_chain_segments(chain: &[AccessExpr]) -> Option<Vec<Segment>> {
+    let mut segments = Vec::with_capacity(chain.len());
+    for element in chain {
+        match element {
+            AccessExpr::Subscript(Subscript::Index { index }) => {
+                segments.push(bracket_segment(index)?);
+            }
+            AccessExpr::Dot(Expr::Identifier(ident)) => {
+                segments.push(Segment::Key(ident.value.clone()));
+            }
+            _ => return None,
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn bracket_segment(key: &Expr) -> Option<Segment> {
+    match key {
+        // A double-quoted bracket key parses as an identifier, e.g. `v["a"]`.
+        Expr::Identifier(ident) => Some(Segment::Key(ident.value.clone())),
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
+                Some(Segment::Key(text.clone()))
+            }
+            Value::Number(number, _) => Some(Segment::Index(number.parse::<i64>().ok()?)),
+            // Placeholders and other value forms are runtime keys.
+            _ => Some(Segment::Dynamic(Box::new(key.clone()))),
+        },
+        Expr::Nested(inner) => bracket_segment(inner),
+        // Anything else is a runtime key, resolved by `get(value, key)`.
+        other => Some(Segment::Dynamic(Box::new(other.clone()))),
+    }
+}
+
+/// Build `sf_json_get`/`get` calls for a path, keeping static runs as one path
+/// literal and delegating dynamic keys to `get`.
+fn json_access_expr(root: Expr, segments: Vec<Segment>) -> Option<Expr> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut current = root;
+    let mut path = String::new();
+    for segment in segments {
+        match segment {
+            Segment::Key(key) => {
+                if path.is_empty() {
+                    push_bare_or_quoted(&mut path, &key);
+                } else if is_bare_key(&key) {
+                    path.push('.');
+                    path.push_str(&key);
+                } else {
+                    push_key(&mut path, &key);
+                }
+            }
+            Segment::Index(index) => {
+                path.push('[');
+                path.push_str(&index.to_string());
+                path.push(']');
+            }
+            Segment::Dynamic(key) => {
+                if !path.is_empty() {
+                    current = json_udf_expr("sf_json_get", vec![current, string_literal(&path)]);
+                    path.clear();
+                }
+                current = json_udf_expr("get", vec![current, *key]);
+            }
+        }
+    }
+    if !path.is_empty() {
+        current = json_udf_expr("sf_json_get", vec![current, string_literal(&path)]);
+    }
+    Some(current)
+}
+
+fn push_key(output: &mut String, key: &str) {
+    output.push_str("['");
+    for character in key.chars() {
+        if character == '\\' || character == '\'' {
+            output.push('\\');
+        }
+        output.push(character);
+    }
+    output.push_str("']");
+}
+
+fn push_bare_or_quoted(output: &mut String, key: &str) {
+    if is_bare_key(key) {
+        output.push_str(key);
+    } else {
+        push_key(output, key);
+    }
+}
+
+fn is_bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains(char::is_whitespace)
+        && !key.contains('.')
+        && !key.contains('[')
+        && !key.contains(']')
+        && !key.contains('\'')
+        && !key.contains('"')
+        && !key.contains('\\')
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    use super::*;
+
+    fn rewrite(sql: &str, columns: &[&str]) -> String {
+        let mut statement = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .expect("parse")
+            .remove(0);
+        rewrite_statement(
+            &mut statement,
+            &JsonContext::with_columns(columns.iter().copied()),
+        );
+        statement.to_string()
+    }
+
+    #[test]
+    fn dot_notation_becomes_json_get() {
+        assert_eq!(
+            rewrite("SELECT v:a.b FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a.b') FROM t"
+        );
+    }
+
+    #[test]
+    fn array_index_becomes_json_get() {
+        assert_eq!(
+            rewrite("SELECT v:a[0].b FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a[0].b') FROM t"
+        );
+    }
+
+    #[test]
+    fn bracket_notation_becomes_json_get() {
+        // The path literal uses `['key']` segments for every bracket form.
+        assert_eq!(
+            rewrite("SELECT v['a']['b c'] FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a[''b c'']') FROM t"
+        );
+    }
+
+    #[test]
+    fn cast_of_variant_becomes_json_text() {
+        assert_eq!(
+            rewrite("SELECT v:a::VARCHAR FROM t", &["v"]),
+            "SELECT sf_json_text(sf_json_get(v, 'a')) FROM t"
+        );
+    }
+
+    #[test]
+    fn numeric_cast_target_is_translated() {
+        assert_eq!(
+            rewrite("SELECT v:a::NUMBER FROM t", &["v"]),
+            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) FROM t"
+        );
+    }
+
+    #[test]
+    fn flat_accessors_are_recognised_as_variants() {
+        assert_eq!(
+            rewrite("SELECT sf_flat_value(x)::NUMBER FROM t", &[]),
+            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) FROM t"
+        );
+    }
+
+    #[test]
+    fn explicit_number_cast_keeps_precision() {
+        assert_eq!(
+            rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
+            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) FROM t"
+        );
+    }
+
+    #[test]
+    fn equality_uses_json_aware_comparison() {
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE v:a = 'x'", &["v"]),
+            "SELECT 1 FROM t WHERE sf_json_eq(sf_json_get(v, 'a'), 'x')"
+        );
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE v:a <> 'x'", &["v"]),
+            "SELECT 1 FROM t WHERE NOT sf_json_eq(sf_json_get(v, 'a'), 'x')"
+        );
+        // A non-literal operand is compared the same way.
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE v:a = s", &["v"]),
+            "SELECT 1 FROM t WHERE sf_json_eq(sf_json_get(v, 'a'), s)"
+        );
+    }
+
+    #[test]
+    fn in_list_and_like_are_rewritten() {
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE v:a IN ('x', 'y')", &["v"]),
+            "SELECT 1 FROM t WHERE sf_json_eq(sf_json_get(v, 'a'), 'x') OR sf_json_eq(sf_json_get(v, 'a'), 'y')"
+        );
+        assert_eq!(
+            rewrite("SELECT 1 FROM t WHERE v:a LIKE 'x%'", &["v"]),
+            "SELECT 1 FROM t WHERE sf_json_text(sf_json_get(v, 'a')) LIKE 'x%'"
+        );
+    }
+
+    #[test]
+    fn dynamic_and_double_quoted_bracket_keys() {
+        assert_eq!(
+            rewrite("SELECT v[\"a\"] FROM t", &["v"]),
+            "SELECT sf_json_get(v, 'a') FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT v[$1] FROM t", &["v"]),
+            "SELECT get(v, $1) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT v['a'][$1] FROM t", &["v"]),
+            "SELECT get(sf_json_get(v, 'a'), $1) FROM t"
+        );
+    }
+
+    #[test]
+    fn casts_of_plain_columns_are_left_alone() {
+        assert_eq!(
+            rewrite("SELECT a::VARCHAR FROM t", &[]),
+            "SELECT a::VARCHAR FROM t"
+        );
+        // Subscripts are always semi-structured access in Snowflake.
+        assert_eq!(
+            rewrite("SELECT a[0] FROM t", &[]),
+            "SELECT sf_json_get(a, '[0]') FROM t"
+        );
+    }
+}
