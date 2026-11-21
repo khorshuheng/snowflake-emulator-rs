@@ -1235,7 +1235,13 @@ Phase 6b [probe]:
   `IS_DECIMAL`, `IS_DOUBLE`/`IS_REAL`), `UNIFORM`/`NORMAL` reproduce
   determinism per seed but not Snowflake's own sequence, and `BITAND`-style
   functions are 64-bit (values outside `i64` raise `100046`).
-- **Phase 7 (DECFLOAT)** is untouched: it is a new type, not a rewrite.
+- **Phase 7 (DECFLOAT)** is untouched: it is a new type, not a rewrite. Per D7
+  the only acceptable shapes are an explicit exclusion or a Utf8-backed exact
+  type with its own 38-significant-digit arithmetic; a type that parses and
+  compares but cannot do arithmetic would be the half-support D7 rejects. That
+  is a subsystem (storage, `DECFLOAT '…'` literals, `TO_DECFLOAT`/
+  `TRY_TO_DECFLOAT`, the "DECFLOAT wins" coercion rule, arithmetic), sized in
+  §9 at 2 d+, and is the remaining item in the plan.
 
 ---
 
