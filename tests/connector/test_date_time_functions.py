@@ -1076,3 +1076,62 @@ def test_a_format_must_describe_its_value(session):
     with pytest.raises(Exception) as error:
         session.execute("ALTER SESSION SET TIMESTAMP_NTZ_OUTPUT_FORMAT = 'YYYY'")
     assert "date and a time element" in str(error.value)
+
+
+# --- TIMESTAMP_TZ through the rest of the family -----------------------------
+
+
+@pytest.fixture()
+def tz_table(session):
+    session.execute("CREATE OR REPLACE TABLE tz_family (id INT, ts TIMESTAMP_TZ)")
+    session.execute("INSERT INTO tz_family VALUES (1, '2024-01-31 23:59:59 +0200')")
+    return session
+
+
+def test_tz_column_keeps_its_offset_through_extraction(tz_table):
+    # A TIMESTAMP_TZ carries its own offset; a function that reads the value must
+    # use it rather than the session zone.
+    tz_table.execute(
+        "SELECT LAST_DAY(ts), NEXT_DAY(ts, 'mo'), PREVIOUS_DAY(ts, 'su'), "
+        "DAYNAME(ts), MONTHNAME(ts), TO_DATE(ts), TO_TIME(ts), "
+        "TO_TIMESTAMP_NTZ(ts) FROM tz_family"
+    )
+    assert tz_table.fetchone() == (
+        datetime.date(2024, 1, 31),
+        datetime.date(2024, 2, 5),
+        datetime.date(2024, 1, 28),
+        "Wed",
+        "Jan",
+        datetime.date(2024, 1, 31),
+        datetime.time(23, 59, 59),
+        datetime.datetime(2024, 1, 31, 23, 59, 59),
+    )
+    tz_table.execute("SELECT MONTHS_BETWEEN(ts, '2024-01-01'::DATE) FROM tz_family")
+    # 30 days + 23:59:59, in 31-day months.
+    assert abs(tz_table.fetchone()[0] - (30 + 86_399 / 86_400) / 31) < 1e-9
+
+
+def test_tz_column_keeps_its_offset_through_arithmetic(tz_table):
+    tz_table.execute("SELECT ADD_MONTHS(ts, 1), ADD_MONTHS(ts, -2), TO_TIMESTAMP_TZ(ts) FROM tz_family")
+    added, subtracted, round_tripped = tz_table.fetchone()
+    plus_two = datetime.timezone(datetime.timedelta(hours=2))
+    assert added == datetime.datetime(2024, 2, 29, 23, 59, 59, tzinfo=plus_two)
+    assert subtracted == datetime.datetime(2023, 11, 30, 23, 59, 59, tzinfo=plus_two)
+    assert round_tripped == datetime.datetime(2024, 1, 31, 23, 59, 59, tzinfo=plus_two)
+    # The offset survives the round trip it just made.
+    tz_table.execute("SELECT TIMEZONE_HOUR(ADD_MONTHS(ts, 1)) FROM tz_family")
+    assert tz_table.fetchone()[0] == 2
+
+
+def test_tz_offsets_survive_the_row_path(session):
+    # Two values with different offsets: the row path keeps each one's own, which
+    # is the documented behaviour. (A pandas frame folds them into the session
+    # zone because Arrow has one time zone per column; see the docs.)
+    session.execute("CREATE OR REPLACE TABLE tz_rows (id INT, ts TIMESTAMP_TZ)")
+    session.execute(
+        "INSERT INTO tz_rows VALUES (1, '2024-02-15 11:22:33 +0200'), "
+        "(2, '2024-03-15 11:22:33 +0500')"
+    )
+    session.execute("SELECT ts FROM tz_rows ORDER BY id")
+    offsets = [row[0].utcoffset() for row in session.fetchall()]
+    assert offsets == [datetime.timedelta(hours=2), datetime.timedelta(hours=5)]

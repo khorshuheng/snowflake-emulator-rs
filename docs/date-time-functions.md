@@ -709,14 +709,10 @@ Known remaining gaps (deliberate, each with the reason):
   The docs do not say whether a cast to a lower precision rounds or truncates
   [open]; truncation is what the format model does, and the value is never
   rounded up.
-- **TZ columns in functions outside the timezone layer's set** (`ADD_MONTHS`,
-  `LAST_DAY`, `MONTHNAME`, …) see the value as a UTC instant, so they render in
-  the session zone rather than the value's own offset. The offset lives in a
-  hidden column that a scalar UDF cannot read; `DATEADD`, `DATEDIFF`,
-  `DATE_TRUNC`, `DATE_PART`/`EXTRACT` and `TO_CHAR` do get it, because
-  `tz_rewrite` decomposes those into instant + offset. The same applies to a TZ
-  value nested inside a larger expression: the offset column is added for a
-  top-level projection of a conversion, not for one buried under arithmetic.
+- **A TZ value nested inside a larger expression** (not a direct argument of a
+  supported function, e.g. `CASE … THEN tz_col END`) still renders in the
+  session zone: the offset column is added for a top-level projection and for a
+  TZ argument of the family, not for a value buried in arbitrary arithmetic.
 - **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
   interval type [code]. `DATE ± integer` works.
 - **Output formats** §7.1.
@@ -744,3 +740,57 @@ second) found nine more defects; all are fixed with regression tests.
 Also collapsed the duplicated session-argument count into one
 `dt_udf::SESSION_ARGS`, and the normaliser no longer allocates a `String` per
 input character.
+
+
+---
+
+## 10. Third phase: integration, and offsets for the whole family
+
+### Merging `main`
+
+`main` had moved to the stage/COPY INTO work (8 commits). The merge is
+mechanical apart from two shared shapes — the statement pipeline (stage option
+normalisation, then the date/time text normalisations, then the transient
+rewrite) and `QueryResult` (both `date_time` and `extra`). It exposed one real
+defect that arrived with stages: `stage::parse_text_command` tokenises *every*
+statement before dispatch, and its tokenizer is not a SQL lexer, so a `'` inside
+a comment (or a `$$…$$` literal) produced `unterminated quoted string in stage
+command` for perfectly valid SQL. The detector now only tokenises a statement
+whose first word is `PUT`/`GET`/`DESC`/`DESCRIBE`, and the tokenizer skips
+comment runs while treating `file:///tmp/*.csv` as a path rather than a block
+comment.
+
+### `TIMESTAMP_TZ` through the rest of the family
+
+Previously only `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `DATE_PART`/`EXTRACT`,
+`TIMEZONE_HOUR/MINUTE` and `TO_CHAR` saw a TZ value's own offset; everything
+else read the UTC instant. The timezone layer now substitutes each TZ argument
+with `sf_tz_to_ntz(instant, offset)` (the wallclock in the value's zone) and,
+for a function that returns the same kind, converts the result back with
+`sf_tz_to_instant` and re-attaches the offset through `sf_tz_from_parts`:
+
+| Function | Result |
+|---|---|
+| `ADD_MONTHS` | wallclock arithmetic, original offset kept |
+| `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY` | DATE from the value's wallclock |
+| `DAYNAME`, `MONTHNAME`, `MONTHS_BETWEEN` | from the value's wallclock |
+| `TO_DATE`, `TO_TIME`, `TO_TIMESTAMP_NTZ` | the value's wallclock |
+| `TO_TIMESTAMP_TZ` | the value itself (instant + offset) |
+
+`TO_TIMESTAMP_LTZ` keeps the instant by definition, and the bare
+`TO_TIMESTAMP` is left to the date/time layer, which resolves it through
+`TIMESTAMP_TYPE_MAPPING`.
+
+### Arrow: what a `TIMESTAMP_TZ` column looks like on the wire
+
+Verified with `snowflake-connector-python` 5.2:
+
+- `fetchall`/`fetchone` keep **each value's own offset** (`+02:00`, `+05:00`).
+- `fetch_pandas_all` folds them into the session zone, because Arrow has one
+  time zone per column. The payload itself is Snowflake's struct layout
+  (`epoch`, `fraction`, `timezone` = offset minutes + 1440), so the offsets do
+  reach the client; the driver's pandas conversion drops them.
+- Shipping the column as Arrow *text* (which would keep the offsets in pandas)
+  is **not viable**: the connector fails with `InterfaceError 252005: Failed to
+  convert rows` when a field declares `logicalType=TIMESTAMP_TZ` but carries
+  `Utf8`. The struct layout stays.

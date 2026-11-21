@@ -5,10 +5,10 @@ use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType as SqlDataType, Distinct, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Interval, ObjectName,
-    Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, Update, Value, Values,
-    VisitMut, VisitorMut, WildcardAdditionalOptions,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
+    Interval, ObjectName, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, TimezoneInfo,
+    Update, Value, Values, VisitMut, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::engine::tz_udf;
@@ -458,6 +458,38 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
                 ],
             ))
         }
+        // The rest of the date/time family needs the *wallclock* of a
+        // `TIMESTAMP_TZ` argument (the value's own offset), not its UTC instant.
+        // Substituting `sf_tz_to_ntz(instant, offset)` gives the UDF that, and a
+        // function that returns the same timestamp kind is wrapped back into
+        // instant + offset so the projection keeps the hidden offset column.
+        "ADD_MONTHS" => rewrite_wallclock_call(function, context, Wallclock::SameType),
+        "LAST_DAY"
+        | "NEXT_DAY"
+        | "PREVIOUS_DAY"
+        | "DAYNAME"
+        | "MONTHNAME"
+        | "MONTHS_BETWEEN"
+        | "TO_DATE"
+        | "DATE"
+        | "TRY_TO_DATE"
+        | "TO_TIME"
+        | "TIME"
+        | "TRY_TO_TIME"
+        | "TO_TIMESTAMP_NTZ"
+        | "TRY_TO_TIMESTAMP_NTZ" => rewrite_wallclock_call(function, context, Wallclock::Plain),
+        "TO_TIMESTAMP_TZ" | "TRY_TO_TIMESTAMP_TZ" => {
+            // TZ → TZ is the value itself; keep its instant and offset.
+            let inner = function_args(function).into_iter().next()?;
+            let parts = tz_parts(context, inner)?;
+            Some(tz_from_parts(parts.instant, parts.offset))
+        }
+        "TO_TIMESTAMP_LTZ" | "TRY_TO_TIMESTAMP_LTZ" | "TO_TIMESTAMP" | "TRY_TO_TIMESTAMP" => {
+            // LTZ keeps the UTC instant, and the bare `TO_TIMESTAMP` mapping is
+            // resolved later by the date/time rewrite, which knows the session's
+            // `TIMESTAMP_TYPE_MAPPING`.
+            None
+        }
         "TO_CHAR" | "TO_VARCHAR" => {
             let args = function_args(function);
             let inner = args.first()?;
@@ -749,6 +781,66 @@ fn windowed_min_offset(function: &Function, offset: Expr) -> Expr {
         *argument = FunctionArg::Unnamed(FunctionArgExpr::Expr(offset));
     }
     Expr::Function(function)
+}
+
+/// What a function does with the wallclock it is handed.
+#[derive(Clone, Copy)]
+enum Wallclock {
+    /// Returns a timestamp of the same kind as its argument (`ADD_MONTHS`).
+    SameType,
+    /// Returns a date, a name, a number or a string.
+    Plain,
+}
+
+/// Replace every `TIMESTAMP_TZ` argument with the wallclock in its own offset.
+fn rewrite_wallclock_call(
+    function: &Function,
+    context: &TzContext,
+    result: Wallclock,
+) -> Option<Expr> {
+    let args = function_args(function);
+    let mut converted = Vec::with_capacity(args.len());
+    let mut offset: Option<Expr> = None;
+    let mut converted_any = false;
+    for argument in &args {
+        match tz_parts(context, argument) {
+            Some(parts) => {
+                converted_any = true;
+                if offset.is_none() {
+                    offset = Some(parts.offset.clone());
+                }
+                converted.push(tz_udf::function_expr(
+                    "sf_tz_to_ntz",
+                    vec![parts.instant, parts.offset],
+                ));
+            }
+            None => converted.push((*argument).clone()),
+        }
+    }
+    if !converted_any {
+        return None;
+    }
+    let call = Expr::Function(Function {
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            clauses: Vec::new(),
+            args: converted
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+        }),
+        ..function.clone()
+    });
+    match result {
+        Wallclock::SameType => {
+            // The function returned a wallclock; the TZ value needs the instant
+            // back (`wallclock - offset`) plus the offset it came with.
+            let offset = offset?;
+            let instant = tz_udf::function_expr("sf_tz_to_instant", vec![call, offset.clone()]);
+            Some(tz_from_parts(instant, offset))
+        }
+        Wallclock::Plain => Some(call),
+    }
 }
 
 fn tz_from_parts(instant: Expr, offset: Expr) -> Expr {
