@@ -542,3 +542,88 @@ def test_hash_is_order_insensitive_and_never_null(connection):
     assert cursor.fetchone() == (True, False)
     cursor.execute("SELECT HASH(NULL) IS NOT NULL")
     assert cursor.fetchone()[0] is True
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/editdistance: Levenshtein, optionally capped.
+        ("SELECT EDITDISTANCE('kitten', 'sitting')", 3),
+        ("SELECT EDITDISTANCE('kitten', 'sitting', 2)", 2),
+        ("SELECT EDITDISTANCE('abc', 'abc')", 0),
+        ("SELECT RTRIMMED_LENGTH('abc   ')", 3),
+    ],
+)
+def test_distance_and_trimmed_length(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_jaro_winkler_similarity(connection):
+    score = one(connection, "SELECT JAROWINKLER_SIMILARITY('martha', 'marhta')")
+    assert 95.5 < score < 96.5, score
+    assert one(connection, "SELECT JAROWINKLER_SIMILARITY('same', 'same')") == 100.0
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/soundex: a letter plus three digits.
+        ("SELECT SOUNDEX('Robert')", "R163"),
+        ("SELECT SOUNDEX('Rupert')", "R163"),
+        # A vowel resets the previous code, so both C and Z count.
+        ("SELECT SOUNDEX('Tymczak')", "T522"),
+        # SOUNDEX_P123 is the variant that keeps the second letter's code.
+        ("SELECT SOUNDEX_P123('Pfister')", "P123"),
+    ],
+)
+def test_soundex(connection, sql, expected):
+    assert one(connection, sql) == expected
+
+
+def test_parse_url_object(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT PARSE_URL('https://example.com:8080/a/b?x=1&y=2#frag') AS u"
+    )
+    parsed = json.loads(cursor.fetchone()[0])
+    assert parsed == {
+        "fragment": "frag",
+        "host": "example.com",
+        "parameters": {"x": "1", "y": "2"},
+        "path": "/a/b",
+        "port": "8080",
+        "query": "x=1&y=2",
+        "scheme": "https",
+    }
+    # Traversal works because the result is a real OBJECT value.
+    assert json.loads(one(connection, "SELECT PARSE_URL('https://example.com/a?b=1'):host")) == "example.com"
+    assert one(connection, "SELECT TYPEOF(PARSE_URL('https://example.com'))") == "OBJECT"
+
+
+def test_parse_ip_object(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT PARSE_IP('10.0.0.0/8') AS ip")
+    parsed = json.loads(cursor.fetchone()[0])
+    assert parsed["family"] == 4
+    assert parsed["ip_type"] == "cidr"
+    assert parsed["network_prefix_length"] == 8
+    assert parsed["ipv4_range_start"] == 167772160
+    assert parsed["ipv4_range_end"] == 184549375
+    cursor.execute("SELECT PARSE_IP('2001:db8::1') AS ip")
+    v6 = json.loads(cursor.fetchone()[0])
+    assert v6["family"] == 6
+    assert v6["hex_ipv6"] == "20010db8000000000000000000000001"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # functions/startswith and functions/endswith are spelled without underscores.
+        ("SELECT STARTSWITH('abc', 'a')", True),
+        ("SELECT STARTSWITH('abc', 'b')", False),
+        ("SELECT ENDSWITH('abc', 'c')", True),
+        ("SELECT CONTAINS('abc', 'b')", True),
+    ],
+)
+def test_prefix_predicates(connection, sql, expected):
+    assert one(connection, sql) is expected

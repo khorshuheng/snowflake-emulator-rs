@@ -221,6 +221,15 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "STRTOK" => StrFunction::Strtok,
                 "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
                 "ARRAY_TO_STRING" => StrFunction::ArrayToString,
+                // STARTSWITH/ENDSWITH are spelled with underscores upstream.
+                "STARTSWITH" => {
+                    let args = plain_args(function)?;
+                    return Some(function_expr("starts_with", args));
+                }
+                "ENDSWITH" => {
+                    let args = plain_args(function)?;
+                    return Some(function_expr("ends_with", args));
+                }
                 _ => return codec_function(function, &name),
             };
             let args = plain_args(function)?;
@@ -263,6 +272,23 @@ fn codec_function(
         "UUID_STRING" => CodecFunction::UuidString,
         "RANDSTR" => CodecFunction::RandStr,
         "HASH" => CodecFunction::Hash,
+        _ => return misc_function(function, name),
+    };
+    let args = plain_args(function)?;
+    Some(function_expr(target.name(), args))
+}
+
+/// Similarity, phonetic and URL/IP parsers live in [`super::str_misc`].
+fn misc_function(function: &datafusion::sql::sqlparser::ast::Function, name: &str) -> Option<Expr> {
+    use super::str_misc::MiscFunction;
+    let target = match name {
+        "EDITDISTANCE" => MiscFunction::EditDistance,
+        "JAROWINKLER_SIMILARITY" => MiscFunction::JaroWinkler,
+        "RTRIMMED_LENGTH" => MiscFunction::RtrimmedLength,
+        "SOUNDEX" => MiscFunction::Soundex,
+        "SOUNDEX_P123" => MiscFunction::SoundexP123,
+        "PARSE_URL" => MiscFunction::ParseUrl,
+        "PARSE_IP" => MiscFunction::ParseIp,
         _ => return None,
     };
     let args = plain_args(function)?;

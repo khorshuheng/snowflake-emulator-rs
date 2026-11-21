@@ -820,6 +820,21 @@ The whole statement gate (`mentions_row_source`) was previously the literal
 registered row source. Bare `value`/`index`/`seq` resolve to the row source when
 it is the only one and the base relation has no column of that name.
 
+### What landed — phase 4 (codecs, digests, compression, generators, similarity)
+
+| File | Change |
+|---|---|
+| `engine/str_codec.rs` | New: `BASE64_*` (3-arg encode with `max_line_length` and a custom alphabet, `TRY_*` variants), `HEX_*` (case argument), `MD5`/`MD5_BINARY`/`MD5_NUMBER_*`, `SHA1`/`SHA2` (+`_BINARY`, `_HEX` aliases, `digest_size`), `COMPRESS`/`DECOMPRESS_BINARY`/`DECOMPRESS_STRING` over SNAPPY/ZLIB/ZSTD/BZ2, `UUID_STRING` (v4 and v5), `RANDSTR`, `HASH`. |
+| `engine/str_misc.rs` | New: `EDITDISTANCE` (with `max_distance` and the negative→0 rule), `JAROWINKLER_SIMILARITY`, `RTRIMMED_LENGTH`, `SOUNDEX`/`SOUNDEX_P123`, `PARSE_URL`, `PARSE_IP`. |
+| `engine/str_rewrite.rs` | Name dispatch for the above, and `STARTSWITH`/`ENDSWITH` mapped onto DataFusion's `starts_with`/`ends_with` (the documented spelling has no underscore). |
+
+Defects caught in this phase by its own tests: `UUID_STRING()` failed because
+`variadic_any` rejects a zero-argument call (now a dedicated signature, marked
+volatile so a random UUID is not constant-folded); `HASH` was order-sensitive
+until the per-argument hashes were combined commutatively; `SOUNDEX_P123` was
+indistinguishable from `SOUNDEX` until the "keep the second letter's code" rule
+was implemented.
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -855,6 +870,17 @@ it is the only one and the base relation has no column of that name.
     sequence, which the per-row unnest cannot see. `INDEX` is correct.
 15. `SPLIT_TO_TABLE` requires its delimiter like Snowflake does; the rewriter
     leaves a call without one to the planner to reject.
+16. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit
+    value; above 2^63-1 the emulator's `Int64` carries it negative.
+17. `HASH` is self-consistent and order-insensitive, but not bit-compatible with
+    Snowflake's unpublished algorithm.
+18. `RANDSTR` is deterministic per `gen` (xorshift) rather than reproducing
+    Snowflake's MT19937-64 sequence.
+19. `PARSE_URL.port` is text and `PARSE_IP` implements the documented key set
+    (family, ip_type, host, ip_fields, ranges, `hex_ipv6`) but not
+    `entity_analyzer`-based fields.
+20. `LIKE ANY (subquery)`/`REGEXP_*` `position` follow the emulator's own
+    scanning rules where Snowflake's docs are silent.
 
 ---
 
