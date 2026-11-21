@@ -1,15 +1,12 @@
 //! Snowflake's date/time format model.
 //!
 //! One token table drives both directions: `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP*`
-//! parse with it, and the JSON encoder renders with it. The supported tokens
-//! are the ones the docs list for `date-time-input-output`, minus the ones that
-//! mean nothing without a time zone database lookup the caller did not ask for
-//! (`TZD`, `TZHTZM` abbreviations, `DY`-independent locale forms). An unknown
-//! token is an error rather than a silent pass-through: a misspelt format that
-//! "works" is worse than one that is refused.
-//!
-//! Format strings are case-insensitive, as documented, and quoted text
-//! (`"at"`) is a literal.
+//! parse with it, and the JSON encoder renders with it. The element list is the
+//! one in `date-time-input-output#about-the-elements`; an *unquoted* run of
+//! letters that is not an element is an error, because a misspelt format that
+//! "works" is worse than one that is refused. Single letters stay legal
+//! separators (`…"T"…` is documented as optional to quote), and double quotes
+//! mark literal text.
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
@@ -41,35 +38,95 @@ impl Century {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
+    /// `YYYY`
     Year4,
+    /// `YYYY` written as `RRRR` by older Snowflake docs.
     Year3,
+    /// `YY`, expanded through [`Century`].
     Year2,
-    Year1,
+    /// `Y`: one or two digits, expanded through [`Century`].
+    Year1Or2,
+    /// `UUUU`: ISO year.
+    IsoYear,
+    /// `MM`
     Month2,
-    MonthName,
+    /// `MO`: one or two digits, no leading zero.
+    Month1Or2,
+    /// `MON`: abbreviated name (parsing accepts the full name too).
     MonthName3,
+    /// `MMMM`: full name (parsing accepts the abbreviation too).
+    MonthName,
+    /// `DD`
     Day2,
-    DayOfYear,
-    DayName,
+    /// `D`: one or two digits, no leading zero.
+    Day1Or2,
+    /// `DY`: abbreviated day name (parsing accepts the full name too).
     DayName3,
+    /// `HH24` and its synonym `HH`.
     Hour24,
+    /// `H24` and its synonym `H`: one or two digits.
+    Hour24NoPad,
+    /// `HH12`
     Hour12,
+    /// `H12`: one or two digits.
+    Hour12NoPad,
     Minute,
+    MinuteNoPad,
     Second,
-    /// Fractional seconds; `None` means "the column's precision".
-    Fraction(Option<u8>),
-    Meridiem,
+    SecondNoPad,
+    /// `FF[n]`; bare `FF` is `FF9`.
+    Fraction(u8),
+    /// `AM`/`PM`, and the single-letter `P`.
+    Meridiem {
+        letter: bool,
+    },
     TzHour,
     TzMinute,
-    /// `+HHMM` or `+HH:MM` written as a single token.
-    TzOffset {
-        colon: bool,
-    },
+    /// `+HHMM`
+    TzOffset,
+    /// `+HH:MM`
+    TzOffsetColon,
+}
+
+impl Token {
+    fn is_date(&self) -> bool {
+        matches!(
+            self,
+            Token::Year4
+                | Token::Year3
+                | Token::Year2
+                | Token::Year1Or2
+                | Token::IsoYear
+                | Token::Month2
+                | Token::Month1Or2
+                | Token::MonthName3
+                | Token::MonthName
+                | Token::Day2
+                | Token::Day1Or2
+                | Token::DayName3
+        )
+    }
+
+    fn is_time(&self) -> bool {
+        matches!(
+            self,
+            Token::Hour24
+                | Token::Hour24NoPad
+                | Token::Hour12
+                | Token::Hour12NoPad
+                | Token::Minute
+                | Token::MinuteNoPad
+                | Token::Second
+                | Token::SecondNoPad
+                | Token::Fraction(_)
+                | Token::Meridiem { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Segment {
-    Literal(String),
+    Literal { text: String, quoted: bool },
     Token(Token),
 }
 
@@ -88,19 +145,33 @@ impl Format {
         let mut index = 0;
         while index < characters.len() {
             if characters[index] == '"' {
-                // Quoted literal text.
+                // Quoted literal text: never mistaken for an element.
+                if !literal.is_empty() {
+                    segments.push(Segment::Literal {
+                        text: std::mem::take(&mut literal),
+                        quoted: false,
+                    });
+                }
                 index += 1;
+                let mut quoted = String::new();
                 while index < characters.len() && characters[index] != '"' {
-                    literal.push(characters[index]);
+                    quoted.push(characters[index]);
                     index += 1;
                 }
                 index += 1;
+                segments.push(Segment::Literal {
+                    text: quoted,
+                    quoted: true,
+                });
                 continue;
             }
             match match_token(&characters[index..]) {
                 Some((token, length)) => {
                     if !literal.is_empty() {
-                        segments.push(Segment::Literal(std::mem::take(&mut literal)));
+                        segments.push(Segment::Literal {
+                            text: std::mem::take(&mut literal),
+                            quoted: false,
+                        });
                     }
                     segments.push(Segment::Token(token));
                     index += length;
@@ -112,56 +183,82 @@ impl Format {
             }
         }
         if !literal.is_empty() {
-            segments.push(Segment::Literal(literal));
+            segments.push(Segment::Literal {
+                text: literal,
+                quoted: false,
+            });
         }
         if segments.is_empty() {
             return Err("format string is empty".to_string());
         }
+        // An unquoted word is not a separator: it is either a misspelt element or
+        // literal text that should be quoted.
+        for segment in &segments {
+            if let Segment::Literal {
+                text,
+                quoted: false,
+            } = segment
+            {
+                let word: String = text
+                    .chars()
+                    .filter(|character| character.is_ascii_alphabetic())
+                    .collect();
+                if word.chars().count() > 1 {
+                    return Err(format!(
+                        "'{word}' is not a date/time format element; quote literal text as \"{word}\""
+                    ));
+                }
+            }
+        }
         Ok(Format { segments })
     }
 
-    /// Whether the format contains any token at all (a string of pure literals
-    /// is not a format).
+    /// Whether the format contains any element at all.
     pub fn has_tokens(&self) -> bool {
         self.segments
             .iter()
             .any(|segment| matches!(segment, Segment::Token(_)))
     }
 
-    /// Whether the format expects a date, a time, or both.
-    pub fn has_time(&self) -> bool {
+    /// Whether the segment after `index` is a fractional-seconds element.
+    fn fraction_follows(&self, index: usize) -> bool {
+        matches!(
+            self.segments.get(index + 1),
+            Some(Segment::Token(Token::Fraction(_)))
+        )
+    }
+
+    /// Whether the format renders a date part.
+    pub fn has_date(&self) -> bool {
         self.segments.iter().any(|segment| match segment {
-            Segment::Token(token) => matches!(
-                token,
-                Token::Hour24
-                    | Token::Hour12
-                    | Token::Minute
-                    | Token::Second
-                    | Token::Fraction(_)
-                    | Token::Meridiem
-            ),
-            Segment::Literal(_) => false,
+            Segment::Token(token) => token.is_date(),
+            Segment::Literal { .. } => false,
         })
     }
 
-    /// Whether the format renders fractional seconds at all.
-    pub fn has_fraction(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|segment| matches!(segment, Segment::Token(Token::Fraction(_))))
+    /// Whether the format renders a time part.
+    pub fn has_time(&self) -> bool {
+        self.segments.iter().any(|segment| match segment {
+            Segment::Token(token) => token.is_time(),
+            Segment::Literal { .. } => false,
+        })
     }
 
-    /// Parse `text` into a naive wallclock, plus the offset written in it.
+    /// Parse `text` into a naive wallclock, plus any offset written in it.
     pub fn parse_text(&self, text: &str, century: Century) -> Result<Parsed, String> {
         let mut state = Accumulator::default();
         let mut rest = text.trim().to_string();
-        for segment in &self.segments {
-            match segment {
-                Segment::Literal(literal) => {
+        let mut index = 0;
+        while index < self.segments.len() {
+            match &self.segments[index] {
+                Segment::Literal { text: literal, .. } => {
                     let literal = literal.trim_start();
                     rest = rest.trim_start().to_string();
                     if let Some(tail) = rest.strip_prefix(literal) {
                         rest = tail.to_string();
+                    } else if literal == "." && self.fraction_follows(index) {
+                        // A value without fractional seconds may omit the
+                        // separator too: `SS.FF3` accepts `11:22:33`.
                     } else {
                         return Err(format!(
                             "expected '{literal}' in '{text}', found '{}'",
@@ -169,11 +266,17 @@ impl Format {
                         ));
                     }
                 }
+                // Fractional seconds are optional on input.
+                Segment::Token(Token::Fraction(digits)) => {
+                    rest = rest.trim_start().to_string();
+                    state.nanos = Some(take_optional_fraction(&mut rest, *digits));
+                }
                 Segment::Token(token) => {
                     rest = rest.trim_start().to_string();
                     state.consume(token, &mut rest, century, text)?;
                 }
             }
+            index += 1;
         }
         if !rest.trim().is_empty() {
             return Err(format!("unexpected '{}' in '{text}'", rest.trim()));
@@ -187,19 +290,18 @@ impl Format {
         date: Option<NaiveDate>,
         time: Option<NaiveTime>,
         offset_minutes: Option<i32>,
-        precision: u8,
     ) -> String {
         let mut pieces: Vec<String> = Vec::with_capacity(self.segments.len());
         for segment in &self.segments {
             match segment {
-                Segment::Literal(literal) => pieces.push(literal.clone()),
+                Segment::Literal { text, .. } => pieces.push(text.clone()),
                 Segment::Token(token) => {
-                    pieces.push(render_token(token, date, time, offset_minutes, precision))
+                    pieces.push(render_token(token, date, time, offset_minutes))
                 }
             }
         }
-        // A fractional-second token renders nothing when the precision is zero;
-        // the separator in front of it (`SS.FF` on a TIMESTAMP(0)) goes with it.
+        // A zero-precision fraction renders nothing; the separator in front of it
+        // (`SS.FF0`) goes with it.
         let mut out = String::new();
         for index in 0..pieces.len() {
             let piece = &pieces[index];
@@ -223,33 +325,43 @@ fn match_token(characters: &[char]) -> Option<(Token, usize)> {
         .take(10)
         .collect::<String>()
         .to_ascii_uppercase();
-    // Longest first so `HH24` wins over `HH` and `TZHTZM` over `TZH`.
+    // Longest first, so `HH24` wins over `HH` and `MMMM` over `MM`.
     for (text, token) in [
-        ("TZHTZM", Token::TzOffset { colon: false }),
-        ("TZH:TZM", Token::TzOffset { colon: true }),
+        ("TZHTZM", Token::TzOffset),
+        ("TZH:TZM", Token::TzOffsetColon),
+        ("A.M.", Token::Meridiem { letter: false }),
+        ("P.M.", Token::Meridiem { letter: false }),
+        ("MMMM", Token::MonthName),
+        ("MONTH", Token::MonthName),
         ("RRRR", Token::Year4),
         ("YYYY", Token::Year4),
-        ("MONTH", Token::MonthName),
+        ("UUUU", Token::IsoYear),
         ("HH24", Token::Hour24),
         ("HH12", Token::Hour12),
-        ("DDD", Token::DayOfYear),
-        ("A.M.", Token::Meridiem),
-        ("P.M.", Token::Meridiem),
-        ("DAY", Token::DayName),
+        ("H24", Token::Hour24NoPad),
+        ("H12", Token::Hour12NoPad),
         ("MON", Token::MonthName3),
         ("YYY", Token::Year3),
         ("YY", Token::Year2),
         ("MM", Token::Month2),
+        ("MO", Token::Month1Or2),
         ("DD", Token::Day2),
         ("DY", Token::DayName3),
-        ("HH", Token::Hour12),
+        ("DAY", Token::DayName3),
+        ("HH", Token::Hour24),
         ("MI", Token::Minute),
+        ("ME", Token::MinuteNoPad),
         ("SS", Token::Second),
         ("TZH", Token::TzHour),
         ("TZM", Token::TzMinute),
-        ("AM", Token::Meridiem),
-        ("PM", Token::Meridiem),
-        ("Y", Token::Year1),
+        ("AM", Token::Meridiem { letter: false }),
+        ("PM", Token::Meridiem { letter: false }),
+        ("Y", Token::Year1Or2),
+        ("D", Token::Day1Or2),
+        ("H", Token::Hour24NoPad),
+        ("S", Token::SecondNoPad),
+        ("A", Token::Meridiem { letter: true }),
+        ("P", Token::Meridiem { letter: true }),
     ] {
         if upper.starts_with(text) {
             return Some((token, text.chars().count()));
@@ -261,148 +373,11 @@ fn match_token(characters: &[char]) -> Option<(Token, usize)> {
             .take_while(|character| character.is_ascii_digit())
             .collect();
         let length = 2 + digits.len();
-        let precision = digits.parse::<u8>().ok().filter(|value| *value <= 9);
+        // A bare `FF` is `FF9`.
+        let precision = digits.parse::<u8>().ok().unwrap_or(9).min(9);
         return Some((Token::Fraction(precision), length));
     }
     None
-}
-
-#[derive(Debug, Default)]
-struct Accumulator {
-    year: Option<i32>,
-    month: Option<u32>,
-    day: Option<u32>,
-    day_of_year: Option<u32>,
-    hour: Option<u32>,
-    minute: Option<u32>,
-    second: Option<u32>,
-    nanos: Option<i64>,
-    meridiem: Option<bool>,
-    offset_minutes: Option<i32>,
-    offset_positive: bool,
-}
-
-impl Accumulator {
-    fn consume(
-        &mut self,
-        token: &Token,
-        rest: &mut String,
-        century: Century,
-        original: &str,
-    ) -> Result<(), String> {
-        match token {
-            Token::Year4 | Token::Year3 | Token::Year1 => {
-                let digits = match token {
-                    Token::Year4 => 4,
-                    Token::Year3 => 3,
-                    _ => 1,
-                };
-                self.year = Some(take_digits(rest, digits, digits, original)? as i32);
-            }
-            Token::Year2 => {
-                let value = take_digits(rest, 2, 2, original)? as i32;
-                self.year = Some(century.expand(value));
-            }
-            Token::Month2 => self.month = Some(take_digits(rest, 1, 2, original)? as u32),
-            Token::Day2 => self.day = Some(take_digits(rest, 1, 2, original)? as u32),
-            Token::DayOfYear => self.day_of_year = Some(take_digits(rest, 1, 3, original)? as u32),
-            Token::Hour24 | Token::Hour12 => {
-                self.hour = Some(take_digits(rest, 1, 2, original)? as u32)
-            }
-            Token::Minute => self.minute = Some(take_digits(rest, 1, 2, original)? as u32),
-            Token::Second => self.second = Some(take_digits(rest, 1, 2, original)? as u32),
-            Token::Fraction(digits) => {
-                let digits = digits.unwrap_or(9);
-                let text = take_digits(rest, 1, usize::from(digits), original)?;
-                let mut nanos = text;
-                for _ in text.to_string().len()..usize::from(digits) {
-                    nanos *= 10;
-                }
-                self.nanos = Some(nanos);
-            }
-            Token::Meridiem => {
-                let upper = rest.to_ascii_uppercase();
-                for (text, pm) in [("A.M.", false), ("P.M.", true), ("AM", false), ("PM", true)] {
-                    if upper.starts_with(text) {
-                        rest.drain(..text.len());
-                        self.meridiem = Some(pm);
-                        return Ok(());
-                    }
-                }
-                return Err(format!("expected AM or PM in '{original}'"));
-            }
-            Token::MonthName => {
-                self.month = Some(take_name(rest, false, &MONTHS, original)?);
-            }
-            Token::MonthName3 => {
-                self.month = Some(take_name(rest, true, &MONTHS, original)?);
-            }
-            Token::DayName | Token::DayName3 => {
-                take_name(rest, token == &Token::DayName3, &DAYS, original)?;
-            }
-            Token::TzOffset { colon } => {
-                let sign = take_sign(rest, original)?;
-                let hours = take_digits(rest, 2, 2, original)? as i32;
-                if *colon {
-                    take_exact(rest, ":", original)?;
-                }
-                let minutes = take_digits(rest, 2, 2, original)? as i32;
-                self.offset_positive = sign > 0;
-                self.offset_minutes = Some(sign * (hours * 60 + minutes));
-            }
-            Token::TzHour => {
-                let sign = take_sign(rest, original)?;
-                let hours = take_digits(rest, 2, 2, original)? as i32;
-                self.offset_positive = sign > 0;
-                self.offset_minutes = Some(sign * hours * 60);
-            }
-            Token::TzMinute => {
-                let minutes = take_digits(rest, 2, 2, original)? as i32;
-                let sign = if self.offset_positive { 1 } else { -1 };
-                let hours = self.offset_minutes.unwrap_or(0);
-                self.offset_minutes = Some(hours + sign * minutes);
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self, original: &str) -> Result<Parsed, String> {
-        let mut hour = self.hour.unwrap_or(0);
-        if let Some(pm) = self.meridiem {
-            if !(1..=12).contains(&hour) {
-                return Err(format!(
-                    "hour {hour} is not a 12-hour clock value in '{original}'"
-                ));
-            }
-            hour = match (pm, hour) {
-                (false, 12) => 0,
-                (true, 12) => 12,
-                (true, hour) => hour + 12,
-                (false, hour) => hour,
-            };
-        }
-        let date = match (self.year, self.month, self.day, self.day_of_year) {
-            (Some(year), Some(month), Some(day), _) => NaiveDate::from_ymd_opt(year, month, day)
-                .ok_or_else(|| format!("no such date: {year:04}-{month:02}-{day:02}"))?,
-            (Some(year), None, None, Some(day_of_year)) => {
-                NaiveDate::from_yo_opt(year, day_of_year)
-                    .ok_or_else(|| format!("no such day of year: {year}-{day_of_year}"))?
-            }
-            (None, None, None, None) => *DATE_FALLBACK,
-            _ => return Err(format!("incomplete date in '{original}'")),
-        };
-        let time = NaiveTime::from_hms_nano_opt(
-            hour,
-            self.minute.unwrap_or(0),
-            self.second.unwrap_or(0),
-            self.nanos.unwrap_or(0) as u32,
-        )
-        .ok_or_else(|| format!("no such time in '{original}'"))?;
-        Ok(Parsed {
-            wallclock: date.and_time(time),
-            offset_minutes: self.offset_minutes,
-        })
-    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -441,6 +416,162 @@ pub struct Parsed {
 static DATE_FALLBACK: std::sync::LazyLock<NaiveDate> =
     std::sync::LazyLock::new(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
 
+#[derive(Debug, Default)]
+struct Accumulator {
+    year: Option<i32>,
+    month: Option<u32>,
+    day: Option<u32>,
+    hour: Option<u32>,
+    minute: Option<u32>,
+    second: Option<u32>,
+    nanos: Option<i64>,
+    meridiem: Option<bool>,
+    offset_minutes: Option<i32>,
+    offset_positive: bool,
+}
+
+impl Accumulator {
+    fn consume(
+        &mut self,
+        token: &Token,
+        rest: &mut String,
+        century: Century,
+        original: &str,
+    ) -> Result<(), String> {
+        match token {
+            Token::Year4 => self.year = Some(take_digits(rest, 4, 4, original)? as i32),
+            Token::Year3 => self.year = Some(take_digits(rest, 1, 3, original)? as i32),
+            Token::Year2 => {
+                let value = take_digits(rest, 2, 2, original)? as i32;
+                self.year = Some(century.expand(value));
+            }
+            Token::Year1Or2 => {
+                let value = take_digits(rest, 1, 2, original)? as i32;
+                self.year = Some(century.expand(value));
+            }
+            Token::IsoYear => self.year = Some(take_digits(rest, 4, 4, original)? as i32),
+            Token::Month2 | Token::Month1Or2 => {
+                self.month = Some(take_digits(rest, 1, 2, original)? as u32)
+            }
+            Token::Day2 | Token::Day1Or2 => {
+                self.day = Some(take_digits(rest, 1, 2, original)? as u32)
+            }
+            Token::Hour24 | Token::Hour24NoPad | Token::Hour12 | Token::Hour12NoPad => {
+                self.hour = Some(take_digits(rest, 1, 2, original)? as u32)
+            }
+            Token::Minute | Token::MinuteNoPad => {
+                self.minute = Some(take_digits(rest, 1, 2, original)? as u32)
+            }
+            Token::Second | Token::SecondNoPad => {
+                self.second = Some(take_digits(rest, 1, 2, original)? as u32)
+            }
+            Token::Fraction(_) => {
+                // Handled by `parse_text`, which makes fractional seconds optional.
+            }
+            Token::Meridiem { letter } => {
+                let upper = rest.to_ascii_uppercase();
+                let candidates: &[(&str, bool)] = if *letter {
+                    &[("A", false), ("P", true)]
+                } else {
+                    &[("A.M.", false), ("P.M.", true), ("AM", false), ("PM", true)]
+                };
+                let mut matched = false;
+                for (text, pm) in candidates {
+                    if upper.starts_with(text) {
+                        rest.drain(..text.len());
+                        self.meridiem = Some(*pm);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(format!("expected AM or PM in '{original}'"));
+                }
+            }
+            Token::MonthName3 | Token::MonthName => {
+                self.month = Some(take_name(rest, &MONTHS, original)?);
+            }
+            Token::DayName3 => {
+                take_name(rest, &DAYS, original)?;
+            }
+            Token::TzOffset | Token::TzOffsetColon => {
+                let sign = take_sign(rest, original)?;
+                let hours = take_digits(rest, 2, 2, original)? as i32;
+                if matches!(token, Token::TzOffsetColon) {
+                    take_exact(rest, ":", original)?;
+                }
+                let minutes = take_digits(rest, 2, 2, original)? as i32;
+                self.offset_positive = sign > 0;
+                self.offset_minutes = Some(sign * (hours * 60 + minutes));
+            }
+            Token::TzHour => {
+                let sign = take_sign(rest, original)?;
+                let hours = take_digits(rest, 2, 2, original)? as i32;
+                self.offset_positive = sign > 0;
+                self.offset_minutes = Some(sign * hours * 60);
+            }
+            Token::TzMinute => {
+                let minutes = take_digits(rest, 2, 2, original)? as i32;
+                let sign = if self.offset_positive { 1 } else { -1 };
+                self.offset_minutes = Some(self.offset_minutes.unwrap_or(0) + sign * minutes);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, original: &str) -> Result<Parsed, String> {
+        let mut hour = self.hour.unwrap_or(0);
+        if let Some(pm) = self.meridiem {
+            if !(1..=12).contains(&hour) {
+                return Err(format!(
+                    "hour {hour} is not a 12-hour clock value in '{original}'"
+                ));
+            }
+            hour = match (pm, hour) {
+                (false, 12) => 0,
+                (true, 12) => 12,
+                (true, hour) => hour + 12,
+                (false, hour) => hour,
+            };
+        }
+        let date = match (self.year, self.month, self.day) {
+            (Some(year), Some(month), Some(day)) => NaiveDate::from_ymd_opt(year, month, day)
+                .ok_or_else(|| format!("no such date: {year:04}-{month:02}-{day:02}"))?,
+            (None, None, None) => *DATE_FALLBACK,
+            _ => return Err(format!("incomplete date in '{original}'")),
+        };
+        let time = NaiveTime::from_hms_nano_opt(
+            hour,
+            self.minute.unwrap_or(0),
+            self.second.unwrap_or(0),
+            self.nanos.unwrap_or(0) as u32,
+        )
+        .ok_or_else(|| format!("no such time in '{original}'"))?;
+        Ok(Parsed {
+            wallclock: date.and_time(time),
+            offset_minutes: self.offset_minutes,
+        })
+    }
+}
+
+/// Consume up to `digits` fractional digits (none is legal).
+fn take_optional_fraction(rest: &mut String, digits: u8) -> i64 {
+    if digits == 0 {
+        return 0;
+    }
+    let text: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .take(usize::from(digits))
+        .collect();
+    rest.drain(..text.len());
+    let mut nanos: i64 = text.parse().unwrap_or(0);
+    for _ in text.len()..usize::from(digits) {
+        nanos *= 10;
+    }
+    nanos
+}
+
 fn take_digits(rest: &mut String, min: usize, max: usize, original: &str) -> Result<i64, String> {
     let digits: String = rest
         .chars()
@@ -459,22 +590,16 @@ fn take_digits(rest: &mut String, min: usize, max: usize, original: &str) -> Res
         .map_err(|_| format!("'{digits}' is not a number in '{original}'"))
 }
 
-/// Match a month or day name; `short` matches the three-letter form.
-fn take_name(
-    rest: &mut String,
-    short: bool,
-    names: &[&str],
-    original: &str,
-) -> Result<u32, String> {
+/// Match a month or day name: the full name or its three-letter abbreviation,
+/// whichever the input uses (the docs promise both are accepted).
+fn take_name(rest: &mut String, names: &[&str], original: &str) -> Result<u32, String> {
     let upper = rest.to_ascii_uppercase();
     for (index, name) in names.iter().enumerate() {
-        if name.is_empty() {
-            continue;
-        }
-        let width = if short { 3 } else { name.len() };
-        if upper.len() >= width && upper.starts_with(&name[..width]) {
-            rest.drain(..width);
-            return Ok(index as u32 + 1);
+        for width in [name.len(), 3] {
+            if upper.len() >= width && upper.starts_with(&name[..width]) {
+                rest.drain(..width);
+                return Ok(index as u32 + 1);
+            }
         }
     }
     Err(format!(
@@ -519,60 +644,53 @@ fn render_token(
     date: Option<NaiveDate>,
     time: Option<NaiveTime>,
     offset_minutes: Option<i32>,
-    precision: u8,
 ) -> String {
     let date_text = |render: &dyn Fn(NaiveDate) -> String| date.map(render).unwrap_or_default();
     let time_text = |render: &dyn Fn(NaiveTime) -> String| time.map(render).unwrap_or_default();
     match token {
-        Token::Year4 => date_text(&|date| format!("{:04}", date.year())),
-        Token::Year3 => date_text(&|date| format!("{:03}", date.year().rem_euclid(1000))),
+        Token::Year4 | Token::Year3 => date_text(&|date| format!("{:04}", date.year())),
         Token::Year2 => date_text(&|date| format!("{:02}", date.year().rem_euclid(100))),
-        Token::Year1 => date_text(&|date| format!("{:01}", date.year().rem_euclid(10))),
+        Token::Year1Or2 => date_text(&|date| format!("{}", date.year())),
+        Token::IsoYear => date_text(&|date| format!("{:04}", date.iso_week().year())),
         Token::Month2 => date_text(&|date| format!("{:02}", date.month())),
-        Token::MonthName => date_text(&|date| {
-            let index = date.month0() as usize;
-            title_case(MONTHS[index])
-        }),
+        Token::Month1Or2 => date_text(&|date| format!("{}", date.month())),
+        Token::MonthName => date_text(&|date| title_case(MONTHS[date.month0() as usize])),
         Token::MonthName3 => date_text(&|date| {
-            let index = date.month0() as usize;
-            let name = MONTHS[index];
+            let name = MONTHS[date.month0() as usize];
             title_case(&name[..3])
         }),
         Token::Day2 => date_text(&|date| format!("{:02}", date.day())),
-        Token::DayOfYear => date_text(&|date| format!("{:03}", date.ordinal())),
-        Token::DayName => date_text(&|date| {
-            let index = date.weekday().num_days_from_monday() as usize;
-            title_case(DAYS[index])
-        }),
+        Token::Day1Or2 => date_text(&|date| format!("{}", date.day())),
         Token::DayName3 => date_text(&|date| {
-            let index = date.weekday().num_days_from_monday() as usize;
-            let name = DAYS[index];
+            let name = DAYS[date.weekday().num_days_from_monday() as usize];
             title_case(&name[..3])
         }),
         Token::Hour24 => time_text(&|time| format!("{:02}", time.hour())),
-        Token::Hour12 => time_text(&|time| {
-            let hour = time.hour() % 12;
-            format!("{:02}", if hour == 0 { 12 } else { hour })
-        }),
+        Token::Hour24NoPad => time_text(&|time| format!("{}", time.hour())),
+        Token::Hour12 => time_text(&|time| format!("{:02}", hour12(time))),
+        Token::Hour12NoPad => time_text(&|time| format!("{}", hour12(time))),
         Token::Minute => time_text(&|time| format!("{:02}", time.minute())),
+        Token::MinuteNoPad => time_text(&|time| format!("{}", time.minute())),
         Token::Second => time_text(&|time| format!("{:02}", time.second())),
+        Token::SecondNoPad => time_text(&|time| format!("{}", time.second())),
         Token::Fraction(digits) => time_text(&|time| {
-            let digits = digits.unwrap_or(precision).min(9) as usize;
-            if digits == 0 {
+            if *digits == 0 {
                 return String::new();
             }
-            let nanos = time.nanosecond() as i64;
-            let fraction = nanos / 10_i64.pow(9 - digits as u32);
-            format!("{fraction:0width$}", width = digits)
+            let fraction = i64::from(time.nanosecond()) / 10_i64.pow(9 - u32::from(*digits));
+            format!("{fraction:0width$}", width = usize::from(*digits))
         }),
-        Token::Meridiem => time_text(&|time| {
-            if time.hour() < 12 {
-                "AM".to_string()
-            } else {
-                "PM".to_string()
+        Token::Meridiem { letter } => time_text(&|time| {
+            let ante = time.hour() < 12;
+            match (letter, ante) {
+                (true, true) => "AM",
+                (true, false) => "PM",
+                (false, true) => "AM",
+                (false, false) => "PM",
             }
+            .to_string()
         }),
-        Token::TzHour | Token::TzMinute | Token::TzOffset { .. } => {
+        Token::TzHour | Token::TzMinute | Token::TzOffset | Token::TzOffsetColon => {
             let Some(minutes) = offset_minutes else {
                 return String::new();
             };
@@ -581,13 +699,16 @@ fn render_token(
             match token {
                 Token::TzHour => format!("{sign}{:02}", absolute / 60),
                 Token::TzMinute => format!("{:02}", absolute % 60),
-                Token::TzOffset { colon: true } => {
-                    format!("{sign}{:02}:{:02}", absolute / 60, absolute % 60)
-                }
+                Token::TzOffsetColon => format!("{sign}{:02}:{:02}", absolute / 60, absolute % 60),
                 _ => format!("{sign}{:02}{:02}", absolute / 60, absolute % 60),
             }
         }
     }
+}
+
+fn hour12(time: NaiveTime) -> u32 {
+    let hour = time.hour() % 12;
+    if hour == 0 { 12 } else { hour }
 }
 
 fn title_case(name: &str) -> String {
@@ -603,146 +724,6 @@ pub const DATE_OUTPUT_FORMAT: &str = "YYYY-MM-DD";
 pub const TIME_OUTPUT_FORMAT: &str = "HH24:MI:SS";
 pub const TIMESTAMP_OUTPUT_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM";
 pub const TIMESTAMP_NTZ_OUTPUT_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF3";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn date(text: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
-    }
-
-    fn stamp(text: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()
-    }
-
-    #[test]
-    fn renders_the_documented_defaults() {
-        let format = Format::parse(DATE_OUTPUT_FORMAT).unwrap();
-        assert_eq!(
-            format.render(Some(date("2024-02-15")), None, None, 9),
-            "2024-02-15"
-        );
-        let format = Format::parse(TIME_OUTPUT_FORMAT).unwrap();
-        assert_eq!(
-            format.render(
-                None,
-                Some(NaiveTime::from_hms_opt(8, 50, 48).unwrap()),
-                None,
-                9
-            ),
-            "08:50:48"
-        );
-        // The time default has no fractional seconds, which is why the
-        // documented TIME_FROM_PARTS examples set TIME_OUTPUT_FORMAT first.
-        let format = Format::parse("HH24:MI:SS.FF9").unwrap();
-        assert_eq!(
-            format.render(
-                None,
-                Some(NaiveTime::from_hms_nano_opt(12, 34, 56, 987_654_321).unwrap()),
-                None,
-                9
-            ),
-            "12:34:56.987654321"
-        );
-        let format = Format::parse(TIMESTAMP_NTZ_OUTPUT_FORMAT).unwrap();
-        assert_eq!(
-            format.render(
-                Some(stamp("2024-02-15 11:22:33.123").date()),
-                Some(stamp("2024-02-15 11:22:33.123").time()),
-                None,
-                9
-            ),
-            "2024-02-15 11:22:33.123"
-        );
-        let format = Format::parse(TIMESTAMP_OUTPUT_FORMAT).unwrap();
-        assert_eq!(
-            format.render(
-                Some(stamp("2024-02-15 11:22:33.123").date()),
-                Some(stamp("2024-02-15 11:22:33.123").time()),
-                Some(-480),
-                9
-            ),
-            "2024-02-15 11:22:33.123 -0800"
-        );
-    }
-
-    #[test]
-    fn fraction_without_digits_uses_the_column_precision() {
-        let format = Format::parse("YYYY-MM-DD HH24:MI:SS.FF").unwrap();
-        let when = stamp("2024-02-15 11:22:33.123456789");
-        assert_eq!(
-            format.render(Some(when.date()), Some(when.time()), None, 6),
-            "2024-02-15 11:22:33.123456"
-        );
-        assert_eq!(
-            format.render(Some(when.date()), Some(when.time()), None, 0),
-            "2024-02-15 11:22:33"
-        );
-    }
-
-    #[test]
-    fn parses_the_shapes_it_renders() {
-        for (format, text) in [
-            ("YYYY-MM-DD", "2024-02-15"),
-            ("YYYY/MM/DD", "2024/02/15"),
-            ("DD-MON-YYYY", "15-FEB-2024"),
-            ("YYYY-MM-DD HH24:MI:SS", "2024-02-15 23:59:59"),
-            ("YYYY-MM-DD HH24:MI:SS.FF9", "2024-02-15 11:22:33.987654321"),
-            ("YYYYMMDDTHH24MISS", "20240215T112233"),
-            ("MONTH DD, YYYY", "February 15, 2024"),
-            ("HH12:MI:SS AM", "11:22:33 PM"),
-        ] {
-            let parsed = Format::parse(format)
-                .unwrap()
-                .parse_text(text, Century::default());
-            assert!(parsed.is_ok(), "{format} / {text}: {parsed:?}");
-        }
-        let parsed = Format::parse("HH12:MI:SS AM")
-            .unwrap()
-            .parse_text("11:22:33 PM", Century::default())
-            .unwrap();
-        assert_eq!(
-            parsed.wallclock.time(),
-            NaiveTime::from_hms_opt(23, 22, 33).unwrap()
-        );
-    }
-
-    #[test]
-    fn parses_offsets_and_century_rules() {
-        let parsed = Format::parse("YYYY-MM-DD HH24:MI:SS TZHTZM")
-            .unwrap()
-            .parse_text("2024-02-15 11:22:33 +0200", Century::default())
-            .unwrap();
-        assert_eq!(parsed.offset_minutes, Some(120));
-        let parsed = Format::parse("YYYY-MM-DD HH24:MI:SS TZH:TZM")
-            .unwrap()
-            .parse_text("2024-02-15 11:22:33 -05:30", Century::default())
-            .unwrap();
-        assert_eq!(parsed.offset_minutes, Some(-330));
-        // TWO_DIGIT_CENTURY_START = 1970: 70..99 is the previous century.
-        let century = Century::default();
-        assert_eq!(century.expand(70), 1970);
-        assert_eq!(century.expand(99), 1999);
-        assert_eq!(century.expand(24), 2024);
-        assert_eq!(century.expand(0), 2000);
-    }
-
-    #[test]
-    fn rejects_text_that_does_not_match() {
-        let format = Format::parse("YYYY-MM-DD").unwrap();
-        assert!(format.parse_text("15/02/2024", Century::default()).is_err());
-        assert!(
-            format
-                .parse_text("2024-02-15 11:00", Century::default())
-                .is_err()
-        );
-        assert!(format.parse_text("2024-02-30", Century::default()).is_err());
-        assert!(Format::parse("").is_err());
-        let format = Format::parse("YYYY-MM-DD HH24:MI:SS").unwrap();
-        assert!(format.parse_text("not a date", Century::default()).is_err());
-    }
-}
 
 /// The session's date/time format parameters.
 ///
@@ -830,5 +811,269 @@ pub fn resolve_input_format<'a>(explicit: Option<&'a str>, session: &'a str) -> 
         None
     } else {
         Some(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    fn stamp(text: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()
+    }
+
+    fn render(
+        settings: &str,
+        date: Option<NaiveDate>,
+        time: Option<NaiveTime>,
+        offset: Option<i32>,
+    ) -> String {
+        Format::parse(settings).unwrap().render(date, time, offset)
+    }
+
+    #[test]
+    fn renders_the_documented_defaults() {
+        assert_eq!(
+            render(DATE_OUTPUT_FORMAT, Some(date("2024-02-15")), None, None),
+            "2024-02-15"
+        );
+        assert_eq!(
+            render(
+                TIME_OUTPUT_FORMAT,
+                None,
+                Some(NaiveTime::from_hms_opt(8, 50, 48).unwrap()),
+                None
+            ),
+            "08:50:48"
+        );
+        // The time default has no fractional seconds; the docs' own examples
+        // set `HH24:MI:SS.FF9` first for that reason.
+        assert_eq!(
+            render(
+                "HH24:MI:SS.FF9",
+                None,
+                Some(NaiveTime::from_hms_nano_opt(12, 34, 56, 987_654_321).unwrap()),
+                None
+            ),
+            "12:34:56.987654321"
+        );
+        let when = stamp("2024-02-15 11:22:33.123");
+        assert_eq!(
+            render(
+                TIMESTAMP_NTZ_OUTPUT_FORMAT,
+                Some(when.date()),
+                Some(when.time()),
+                None
+            ),
+            "2024-02-15 11:22:33.123"
+        );
+        assert_eq!(
+            render(
+                TIMESTAMP_OUTPUT_FORMAT,
+                Some(when.date()),
+                Some(when.time()),
+                Some(-480)
+            ),
+            "2024-02-15 11:22:33.123 -0800"
+        );
+    }
+
+    #[test]
+    fn renders_every_documented_element() {
+        let when = stamp("2024-02-15 23:05:07.123456");
+        let (day, time) = (Some(when.date()), Some(when.time()));
+        // MO, D, MMMM, HH24/H24, ME, S, UUUU, TZH:TZM and the lowercase forms.
+        assert_eq!(render("YYYY-MO-D", day, None, None), "2024-2-15");
+        assert_eq!(render("MMMM", day, None, None), "February");
+        assert_eq!(render("MON", day, None, None), "Feb");
+        assert_eq!(render("DY", day, None, None), "Thu");
+        assert_eq!(render("YYYY UUUU", day, None, None), "2024 2024");
+        assert_eq!(render("HH24:MI:SS", None, time, None), "23:05:07");
+        assert_eq!(render("H24:ME:S", None, time, None), "23:5:7");
+        assert_eq!(render("HH12:MI:SS AM", None, time, None), "11:05:07 PM");
+        assert_eq!(render("H12:MI:SS P", None, time, None), "11:05:07 PM");
+        assert_eq!(render("HH:MI:SS", None, time, None), "23:05:07");
+        assert_eq!(render("H:MI:SS", None, time, None), "23:05:07");
+        assert_eq!(render("TZH:TZM", None, time, Some(330)), "+05:30");
+        assert_eq!(render("TZHTZM", None, time, Some(-450)), "-0730");
+        // Quoted literal text is punctuation; a bare `T` is allowed as a separator.
+        assert_eq!(
+            render("YYYY-MM-DD\"T\"HH24:MI:SS", day, time, None),
+            "2024-02-15T23:05:07"
+        );
+        assert_eq!(
+            render("YYYY-MM-DDTHH24:MI:SS", day, time, None),
+            "2024-02-15T23:05:07"
+        );
+    }
+
+    #[test]
+    fn bare_ff_is_ff9_and_ff0_is_seconds() {
+        // The element table says "Specifying FF is equivalent to FF9".
+        let when = stamp("2024-02-15 11:22:33.123456789");
+        assert_eq!(
+            render("HH24:MI:SS.FF", None, Some(when.time()), None),
+            "11:22:33.123456789"
+        );
+        assert_eq!(
+            render("HH24:MI:SS.FF3", None, Some(when.time()), None),
+            "11:22:33.123"
+        );
+        assert_eq!(
+            render("HH24:MI:SS.FF0", None, Some(when.time()), None),
+            "11:22:33"
+        );
+        // And parsing accepts a value with no fractional seconds for FF0.
+        let parsed = Format::parse("HH24:MI:SS.FF0")
+            .unwrap()
+            .parse_text("11:22:33", Century::default())
+            .unwrap();
+        assert_eq!(
+            parsed.wallclock.time(),
+            NaiveTime::from_hms_opt(11, 22, 33).unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_the_shapes_it_renders() {
+        for (format, text) in [
+            ("YYYY-MM-DD", "2024-02-15"),
+            ("YYYY/MM/DD", "2024/02/15"),
+            ("DD-MON-YYYY", "15-FEB-2024"),
+            ("YYYY-MM-DD HH24:MI:SS", "2024-02-15 23:59:59"),
+            ("YYYY-MM-DD HH24:MI:SS.FF9", "2024-02-15 11:22:33.987654321"),
+            ("YYYYMMDDTHH24MISS", "20240215T112233"),
+            ("MMMM DD, YYYY", "February 15, 2024"),
+            ("HH12:MI:SS AM", "11:22:33 PM"),
+            ("YYYY-MO-D", "2024-2-15"),
+            ("H24:ME:S", "23:5:7"),
+        ] {
+            let parsed = Format::parse(format)
+                .unwrap()
+                .parse_text(text, Century::default());
+            assert!(parsed.is_ok(), "{format} / {text}: {parsed:?}");
+        }
+        let parsed = Format::parse("HH12:MI:SS AM")
+            .unwrap()
+            .parse_text("11:22:33 PM", Century::default())
+            .unwrap();
+        assert_eq!(
+            parsed.wallclock.time(),
+            NaiveTime::from_hms_opt(23, 22, 33).unwrap()
+        );
+    }
+
+    #[test]
+    fn month_and_day_names_accept_both_forms() {
+        // The element table's footnote: MON and the full-name element accept
+        // either the abbreviation or the full name when parsing.
+        for (format, text) in [
+            ("DD-MON-YYYY", "15-February-2024"),
+            ("DD-MON-YYYY", "15-Feb-2024"),
+            ("DD-MMMM-YYYY", "15-Feb-2024"),
+            ("DD-MMMM-YYYY", "15-February-2024"),
+        ] {
+            let parsed = Format::parse(format)
+                .unwrap()
+                .parse_text(text, Century::default())
+                .unwrap_or_else(|error| panic!("{format} / {text}: {error}"));
+            assert_eq!(
+                parsed.wallclock.date(),
+                date("2024-02-15"),
+                "{format} / {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn hh_is_a_synonym_for_hh24() {
+        // The element table: `HH` is a synonym for `HH24`, not `HH12`.
+        let time = NaiveTime::from_hms_opt(23, 45, 0).unwrap();
+        assert_eq!(render("HH:MI:SS", None, Some(time), None), "23:45:00");
+        let parsed = Format::parse("HH:MI:SS")
+            .unwrap()
+            .parse_text("23:45:00", Century::default())
+            .unwrap();
+        assert_eq!(parsed.wallclock.time(), time);
+    }
+
+    #[test]
+    fn unknown_elements_are_refused() {
+        // An unquoted word is not a separator: it is a typo or an element this
+        // model does not implement, and either way it must not render as text.
+        for format in ["YYYY WW", "TZD", "YYYY-MM-DD Hour"] {
+            assert!(Format::parse(format).is_err(), "{format}");
+        }
+        // A single letter is separator text (`T` is documented as one, quoted or
+        // not), so `Q` — which is not in Snowflake's element table — is literal.
+        assert_eq!(
+            render("YYYY-Q", Some(date("2024-02-15")), None, None),
+            "2024-Q"
+        );
+        assert_eq!(
+            render("YYYY\"-Q\"", Some(date("2024-02-15")), None, None),
+            "2024-Q"
+        );
+        assert_eq!(
+            render(
+                "YYYY-MM-DDTFF3",
+                Some(date("2024-02-15")),
+                Some(NaiveTime::from_hms_nano_opt(1, 2, 3, 123_000_000).unwrap()),
+                None
+            ),
+            "2024-02-15T123"
+        );
+        assert!(Format::parse("").is_err());
+    }
+
+    #[test]
+    fn parses_offsets_and_century_rules() {
+        let parsed = Format::parse("YYYY-MM-DD HH24:MI:SS TZHTZM")
+            .unwrap()
+            .parse_text("2024-02-15 11:22:33 +0200", Century::default())
+            .unwrap();
+        assert_eq!(parsed.offset_minutes, Some(120));
+        let parsed = Format::parse("YYYY-MM-DD HH24:MI:SS TZH:TZM")
+            .unwrap()
+            .parse_text("2024-02-15 11:22:33 -05:30", Century::default())
+            .unwrap();
+        assert_eq!(parsed.offset_minutes, Some(-330));
+        // TWO_DIGIT_CENTURY_START = 1970: 70..99 is the previous century.
+        let century = Century::default();
+        assert_eq!(century.expand(70), 1970);
+        assert_eq!(century.expand(99), 1999);
+        assert_eq!(century.expand(24), 2024);
+        assert_eq!(century.expand(0), 2000);
+    }
+
+    #[test]
+    fn rejects_text_that_does_not_match() {
+        let format = Format::parse("YYYY-MM-DD").unwrap();
+        assert!(format.parse_text("15/02/2024", Century::default()).is_err());
+        assert!(
+            format
+                .parse_text("2024-02-15 11:00", Century::default())
+                .is_err()
+        );
+        assert!(format.parse_text("2024-02-30", Century::default()).is_err());
+        let format = Format::parse("YYYY-MM-DD HH24:MI:SS").unwrap();
+        assert!(format.parse_text("not a date", Century::default()).is_err());
+    }
+
+    #[test]
+    fn reports_which_parts_a_format_carries() {
+        let date_only = Format::parse("YYYY-MM-DD").unwrap();
+        assert!(date_only.has_tokens());
+        assert!(date_only.has_date());
+        assert!(!date_only.has_time());
+        let time_only = Format::parse("HH24:MI:SS").unwrap();
+        assert!(!time_only.has_date());
+        assert!(time_only.has_time());
+        let both = Format::parse(TIMESTAMP_NTZ_OUTPUT_FORMAT).unwrap();
+        assert!(both.has_date() && both.has_time());
     }
 }

@@ -731,7 +731,9 @@ def test_convert_timezone_rejects_an_unsupported_zone_name(session):
     ):
         with pytest.raises(Exception) as error:
             one(session, sql)
-        assert "invalid time zone" in str(error.value), sql
+        # The second argument is resolved as a zone, then as a format; either
+        # way the message names it.
+        assert "PDT" in str(error.value), sql
 
 
 def test_timestamp_tz_from_parts_carries_its_zone(session):
@@ -897,7 +899,7 @@ def test_a_bad_format_is_reported_with_the_format(session):
     assert "YYYY/MM/DD" in str(error.value)
     with pytest.raises(Exception) as error:
         one(session, "SELECT TO_DATE('2024-02-15', 'NOT-A-FORMAT')")
-    assert "invalid" in str(error.value).lower()
+    assert "format element" in str(error.value).lower()
 
 
 def test_input_format_session_parameters(session):
@@ -916,7 +918,7 @@ def test_input_format_session_parameters(session):
     session.execute("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'AUTO'")
     with pytest.raises(Exception) as error:
         session.execute("ALTER SESSION SET DATE_OUTPUT_FORMAT = 'NOPE'")
-    assert "no date/time format elements" in str(error.value)
+    assert "format element" in str(error.value)
 
 
 def test_output_format_parameters(emulator_port):
@@ -980,3 +982,97 @@ def test_two_digit_century_start(session):
     assert one(session, "SELECT TO_DATE('99-02-15', 'YY-MM-DD')").year == 1999
     assert one(session, "SELECT TO_DATE('24-02-15', 'YY-MM-DD')").year == 1924
     session.execute("ALTER SESSION SET TWO_DIGIT_CENTURY_START = 1970")
+
+
+# --- regressions: the SQL-text normaliser's lexical contexts ----------------
+
+
+def test_date_part_from_ignores_comments_and_dollar_quotes(session):
+    # A `FROM` inside a comment or a literal is not the argument separator.
+    assert one(
+        session,
+        "SELECT 1 AS x -- don't\n, DATE_PART(year FROM '2024-02-15'::DATE) AS v",
+    ) == 1
+    session.execute(
+        "SELECT /* don't DATE_PART(y FROM z) */ DATE_PART(month FROM '2024-02-15'::DATE) AS v"
+    )
+    assert session.fetchone()[0] == 2
+    # Dollar-quoted text is a literal and must be copied verbatim.
+    assert one(session, "SELECT $$ DATE_PART(year FROM x) $$ AS v") == (
+        " DATE_PART(year FROM x) "
+    )
+    assert one(session, "SELECT $tag$ a FROM b $tag$ AS v") == " a FROM b "
+
+
+# --- regressions: documented format elements --------------------------------
+
+
+def test_hh_is_a_synonym_for_hh24(session, emulator_port):
+    # The element table lists `HH` as a synonym for `HH24`, not `HH12`.
+    assert one(session, "SELECT TO_TIME('23:45:00', 'HH:MI:SS')") == datetime.time(23, 45)
+    rows = _session_api(
+        emulator_port,
+        "ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH:MI:SS'; SELECT TO_TIME('23:45:00') AS t",
+    )
+    assert rows[0][0] == "23:45:00"
+
+
+def test_bare_ff_means_nine_digits(session, emulator_port):
+    # "Specifying FF is equivalent to FF9", including on a lower-precision column.
+    session.execute("CREATE OR REPLACE TABLE ff_cols (t TIME(3))")
+    session.execute("INSERT INTO ff_cols VALUES ('08:50:48.123')")
+    rows = _session_api(
+        emulator_port,
+        "ALTER SESSION SET TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF'; SELECT t FROM ff_cols",
+    )
+    assert rows[0][0] == "08:50:48.123000000"
+
+
+def test_month_names_accept_both_forms(session):
+    expected = datetime.date(2024, 2, 15)
+    for day, month, text in (
+        ("15", "MON", "February"),
+        ("15", "MON", "Feb"),
+        ("15", "MMMM", "Feb"),
+        ("15", "MMMM", "February"),
+    ):
+        assert one(session, f"SELECT TO_DATE('{day}-{text}-2024', 'DD-{month}-YYYY')") == expected
+
+
+def test_documented_elements_render(emulator_port):
+    rows = _session_api(
+        emulator_port,
+        "ALTER SESSION SET DATE_OUTPUT_FORMAT = 'YYYY-MO-D'; "
+        "ALTER SESSION SET TIME_OUTPUT_FORMAT = 'H24:ME:S P'; "
+        "SELECT CURRENT_DATE AS d, TO_TIME('13:05:07') AS t",
+    )
+    assert rows[0][0].startswith("20") and rows[0][0].count("-") == 2
+    assert rows[0][1] == "13:5:7 PM"
+
+
+def test_unknown_format_elements_are_refused(session, emulator_port):
+    # A multi-letter word is a typo or an element this model does not implement;
+    # rendering it as literal text would be silent corruption.
+    for parameter in ("DATE_OUTPUT_FORMAT", "TIMESTAMP_INPUT_FORMAT"):
+        with pytest.raises(Exception) as error:
+            session.execute(f"ALTER SESSION SET {parameter} = 'YYYY WW'")
+        assert "format element" in str(error.value)
+    # A single letter stays legal as a separator (`T` is documented as one).
+    rows = _session_api(
+        emulator_port, "ALTER SESSION SET DATE_OUTPUT_FORMAT = 'YYYY-MM-DDT'; SELECT CURRENT_DATE AS d"
+    )
+    assert rows[0][0].endswith("T")
+
+
+def test_a_format_must_describe_its_value(session):
+    # A TIME format with no time element renders an empty column for the whole
+    # session, so the parameter is refused instead.
+    with pytest.raises(Exception) as error:
+        session.execute("ALTER SESSION SET TIME_OUTPUT_FORMAT = 'YYYY'")
+    assert "time element" in str(error.value)
+    with pytest.raises(Exception) as error:
+        session.execute("ALTER SESSION SET DATE_OUTPUT_FORMAT = 'HH24:MI:SS'")
+    assert "date element" in str(error.value)
+    with pytest.raises(Exception) as error:
+        session.execute("ALTER SESSION SET TIMESTAMP_NTZ_OUTPUT_FORMAT = 'YYYY'")
+    assert "date and a time element" in str(error.value)

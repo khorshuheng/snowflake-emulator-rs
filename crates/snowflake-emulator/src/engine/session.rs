@@ -10,6 +10,16 @@ use datafusion::prelude::SessionConfig;
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
+
+/// Whether a format parameter must carry a date element, a time element, or both.
+fn format_family(name: &str) -> (bool, bool) {
+    match name {
+        "DATE_OUTPUT_FORMAT" | "DATE_INPUT_FORMAT" => (true, false),
+        "TIME_OUTPUT_FORMAT" | "TIME_INPUT_FORMAT" => (false, true),
+        // A timestamp format describes a date *and* a time.
+        _ => (true, true),
+    }
+}
 use crate::model::types::TimestampTypeMapping;
 
 pub struct Session {
@@ -155,16 +165,22 @@ impl Session {
         input: bool,
     ) -> Result<(), crate::error::EmulatorError> {
         let trimmed = value.trim();
-        if input && trimmed.eq_ignore_ascii_case("auto") {
-            // Accepted as-is below.
-        } else {
+        if !(input && trimmed.eq_ignore_ascii_case("auto")) {
             let format = crate::engine::dt_format::Format::parse(trimmed).map_err(|error| {
                 crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}': {error}"))
             })?;
-            // A string with no format tokens is not a format.
-            if !format.has_tokens() {
+            // A format has to describe the value it formats: a `TIME` format
+            // without a time element renders an empty column for the whole
+            // session, which is worse than refusing the parameter.
+            let (needs_date, needs_time) = format_family(name);
+            if (needs_date && !format.has_date()) || (needs_time && !format.has_time()) {
+                let what = match (needs_date, needs_time) {
+                    (true, true) => "a date and a time element",
+                    (true, false) => "a date element",
+                    _ => "a time element",
+                };
                 return Err(crate::error::EmulatorError::Sql(format!(
-                    "Invalid {name} '{value}': no date/time format elements"
+                    "Invalid {name} '{value}': needs {what}"
                 )));
             }
         }

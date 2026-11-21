@@ -507,14 +507,31 @@ threaded to the format parser.
 | input | `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP*` | explicit `format` argument, else `DATE_INPUT_FORMAT` / `TIME_INPUT_FORMAT` / `TIMESTAMP_INPUT_FORMAT` (default `AUTO`) |
 | output | JSON result rendering | `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`, `TIMESTAMP_OUTPUT_FORMAT`, and the `TIMESTAMP_{LTZ,NTZ,TZ}_OUTPUT_FORMAT` overrides |
 
-Supported elements: `YYYY`, `RRRR`, `YYY`, `YY`, `Y`, `MM`, `MON`, `MONTH`,
-`DD`, `DDD`, `DY`, `DAY`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `FF[n]` (bare `FF`
-uses the column's declared precision), `AM`/`PM`/`A.M.`/`P.M.`, `TZH`, `TZM`,
-`TZHTZM`, `TZH:TZM`, and double-quoted literal text. An unknown element is an
-error, not a silent pass-through. The documented defaults are exactly the
-parameters page's: `YYYY-MM-DD`, `HH24:MI:SS`, `YYYY-MM-DD HH24:MI:SS.FF3`
-for NTZ and `YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` for LTZ/TZ (the type-specific
-parameters are unset by default and fall back to the generic one).
+Supported elements are the ones in the docs' element table: `YYYY`, `YY`, `Y`,
+`UUUU`, `MM`, `MO`, `MON`, `MMMM`, `DD`, `D`, `DY`, `HH24`, `HH12`, `H24`,
+`H12`, `HH` (synonym for `HH24`), `H` (synonym for `H24`), `MI`, `ME`, `SS`,
+`S`, `FF[0-9]` (bare `FF` **is** `FF9`; `FF0` means whole seconds), `AM`/`PM`,
+`A`/`P`, `TZH`, `TZM`, `TZHTZM`, `TZH:TZM`, plus quoted literal text. `MON` and
+`MMMM` both accept the abbreviation *or* the full name when parsing, and
+fractional seconds are optional in an input value. `RRRR` and `MONTH` are
+accepted as aliases.
+
+Two deliberate deviations from "anything goes":
+
+- **An unquoted word is refused** (`'YYYY WW'`, `'NOT-A-FORMAT'`) rather than
+  rendered as literal text: a misspelt format that appears to work is silent
+  corruption. Quoted text (`"T"`, `"-Q"`) is literal, and a *single* unquoted
+  letter stays legal because the docs show `YYYY-MM-DDTHH24:MI:SS` with an
+  unquoted `T`.
+- **A parameter must describe its value**: `TIME_*` needs a time element,
+  `DATE_*` a date element, and `TIMESTAMP_*` both. `TIME_OUTPUT_FORMAT='YYYY'`
+  is refused instead of rendering an empty string for every `TIME` in the
+  session.
+
+The documented defaults are exactly the parameters page's: `YYYY-MM-DD`,
+`HH24:MI:SS`, `YYYY-MM-DD HH24:MI:SS.FF3` for NTZ and
+`YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` for LTZ/TZ (the type-specific parameters are
+unset by default and fall back to the generic one).
 
 Consequences worth knowing:
 
@@ -638,7 +655,7 @@ Three fidelity gaps from the first cut are closed:
 
 | Item | Before | After |
 |---|---|---|
-| `DATE_PART(<part> FROM <expr>)` | `sqlparser` rejected it (`Expected: ), found: FROM`) | a SQL-text normaliser rewrites it to `DATE_PART(<part>, <expr>)` before parsing; quoted strings and comments are preserved |
+| `DATE_PART(<part> FROM <expr>)` | `sqlparser` rejected it (`Expected: ), found: FROM`) | a SQL-text normaliser rewrites it to `DATE_PART(<part>, <expr>)` before parsing; it understands `'…'`, `"…"`, `$$…$$`/`$tag$…$tag$`, `--` and `/* */` |
 | `CAST(x AS DATETIME)` / `'…'::DATETIME` | planner error (`Unsupported SQL type DATETIME`) | mapped to `TIMESTAMP_NTZ`, as the docs' synonym rule says |
 | `CAST(x AS TIME(p))` | planner error | mapped to `TO_TIME` |
 | conversion `format` arguments | refused by design | implemented, with the session input-format parameters |
@@ -703,3 +720,27 @@ Known remaining gaps (deliberate, each with the reason):
 - **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
   interval type [code]. `DATE ± integer` works.
 - **Output formats** §7.1.
+
+
+---
+
+## 9. Second review pass: what it found and changed
+
+A review of the previous section's commit (constructed inputs first, suite
+second) found nine more defects; all are fixed with regression tests.
+
+| # | Defect | Cause | Fix |
+|---|---|---|---|
+| 1 | `$$…$$` string literals were rewritten (`SELECT $$ DATE_PART(year FROM x) $$` came back as `… year , x …`) — silent corruption of a literal | the DATE_PART normaliser skipped quotes but not dollar quoting | the normaliser understands `$$…$$` / `$tag$…$tag$`, `--` and `/* */`, and copies all of them verbatim |
+| 2 | an apostrophe in a *comment* disabled the `DATE_PART(part FROM x)` rewrite, so valid SQL failed with `Expected: ), found: FROM` | the `'` in `-- don't` opened a “string” that swallowed the real call | comments are lexical contexts now |
+| 3 | an unquoted word in a format rendered as text (`MMMM` → `1111`, `MO` → `MO`) | every unrecognised character became a literal | `MMMM`, `MO`, `D`, `H24`, `H12`, `H`, `P`, `ME`, `S`, `UUUU` are implemented; any other unquoted *word* is an error, quoted text is literal, single letters stay legal |
+| 4 | `FF` used the column precision instead of meaning `FF9`, and an input value without a fraction was rejected | bare `FF` defaulted to `digits.unwrap_or(precision)` and parsing required ≥1 digit | `FF` ≡ `FF9`; `FF0` is whole seconds; fractional seconds are optional on input (the separator goes with them) |
+| 5 | `HH` behaved as `HH12` (23:45 rendered `11:45`) | wrong entry in the token table | `HH` is a synonym for `HH24`, `H` for `H24`, per the element table |
+| 6 | `MON` rejected a full month name and `MMMM` rejected the abbreviation | fixed match width per token | names accept either form, longest match first |
+| 7 | a format parameter with no element for its type produced `""`/`"::"` for every value in the session | validation only checked that *some* element existed | per-family validation (`has_date`/`has_time`) at `ALTER SESSION` |
+| 8 | an invalid *explicit* format argument silently fell back to `AUTO` (`TO_DATE('2024-02-15','NOT-A-FORMAT')` succeeded) | the hoisted format cache used `.ok()` and dropped the error | the cache carries the error and reports it for every row |
+| 9 | the output format was parsed per cell, and an input format per row | `RenderFormats`/`FormatArgument` were introduced in this pass | formats are parsed once per result (encoder) and once per call (UDFs, with a per-row fallback for a format *column*); 19,683 dates: custom format 0.05 s (was 0.11 s), `TO_DATE` with a session format 0.09 s (was 0.20 s) |
+
+Also collapsed the duplicated session-argument count into one
+`dt_udf::SESSION_ARGS`, and the normaliser no longer allocates a `String` per
+input character.

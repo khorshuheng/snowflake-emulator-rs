@@ -2501,75 +2501,162 @@ fn normalize_date_time_sql(sql: &str) -> String {
 }
 
 /// `DATE_PART(<part> FROM <expr>)` → `DATE_PART(<part>, <expr>)`.
+///
+/// The scan understands the lexical contexts a `FROM` can hide in — line and
+/// block comments, single-quoted strings, double-quoted identifiers, and dollar
+/// quoting (`$$…$$`, `$tag$…$tag$`) — so it neither rewrites text inside a
+/// literal nor loses the rewrite after a comment that contains an apostrophe.
 fn normalize_date_part_from(sql: &str) -> String {
     let characters: Vec<char> = sql.chars().collect();
     let mut output = String::with_capacity(sql.len());
     let mut index = 0;
     while index < characters.len() {
         let character = characters[index];
-        if character == '\'' || character == '"' {
-            // Copy a quoted run verbatim so a `FROM` inside a string is safe.
-            let quote = character;
-            output.push(character);
-            index += 1;
-            while index < characters.len() {
+        // Comments and quoted runs are copied verbatim.
+        if character == '-' && characters.get(index + 1) == Some(&'-') {
+            while index < characters.len() && characters[index] != '\n' {
                 output.push(characters[index]);
-                if characters[index] == quote {
-                    if characters.get(index + 1) == Some(&quote) {
-                        output.push(quote);
-                        index += 2;
-                        continue;
-                    }
-                    index += 1;
-                    break;
-                }
                 index += 1;
             }
             continue;
         }
-        let rest: String = characters[index..].iter().take(9).collect();
-        if rest.eq_ignore_ascii_case("DATE_PART") {
-            // Copy the name, then look for the first top-level `FROM`.
-            output.push_str(&characters[index..index + 9].iter().collect::<String>());
-            index += 9;
-            let mut depth = 0usize;
+        if character == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push_str("/*");
+            index += 2;
             while index < characters.len() {
-                let current = characters[index];
-                if current == '(' {
-                    depth += 1;
-                } else if current == ')' {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                } else if depth == 1 {
-                    let word: String = characters[index..]
-                        .iter()
-                        .take(4)
-                        .collect::<String>()
-                        .to_ascii_uppercase();
-                    let boundary_before = characters
-                        .get(index.wrapping_sub(1))
-                        .is_none_or(|previous| !previous.is_alphanumeric() && *previous != '_');
-                    let boundary_after = characters
-                        .get(index + 4)
-                        .is_none_or(|next| !next.is_alphanumeric() && *next != '_');
-                    if word == "FROM" && boundary_before && boundary_after {
-                        output.push(',');
-                        // Keep the surrounding spacing natural.
-                        index += 4;
-                        continue;
-                    }
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push_str("*/");
+                    index += 2;
+                    break;
                 }
-                output.push(current);
+                output.push(characters[index]);
                 index += 1;
             }
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            index = copy_quoted(&characters, index, character, &mut output);
+            continue;
+        }
+        if character == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        if matches_word(&characters, index, "DATE_PART")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+        {
+            output.extend(characters[index..index + 9].iter());
+            index += 9;
+            index = rewrite_part_from(&characters, index, &mut output);
             continue;
         }
         output.push(character);
         index += 1;
     }
     output
+}
+
+fn is_word_char(character: Option<&char>) -> bool {
+    character.is_some_and(|character| character.is_alphanumeric() || *character == '_')
+}
+
+/// Case-insensitive word match at `index` without allocating.
+fn matches_word(characters: &[char], index: usize, word: &str) -> bool {
+    let mut expected = word.chars();
+    let mut position = index;
+    loop {
+        match expected.next() {
+            Some(character) => match characters.get(position) {
+                Some(actual) if actual.eq_ignore_ascii_case(&character) => position += 1,
+                _ => return false,
+            },
+            None => return true,
+        }
+    }
+}
+
+/// Copy a `'…'` string or `"…"` identifier, doubled quotes included.
+fn copy_quoted(characters: &[char], start: usize, quote: char, output: &mut String) -> usize {
+    let mut index = start;
+    output.push(quote);
+    index += 1;
+    while index < characters.len() {
+        output.push(characters[index]);
+        if characters[index] == quote {
+            if characters.get(index + 1) == Some(&quote) {
+                output.push(quote);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+/// Length of a dollar-quote tag starting at `start` (`$$`, `$tag$`), if any.
+fn dollar_tag_length(characters: &[char], start: usize) -> Option<usize> {
+    let mut position = start + 1;
+    while let Some(character) = characters.get(position) {
+        if *character == '$' {
+            return Some(position + 1 - start);
+        }
+        if !character.is_alphanumeric() && *character != '_' {
+            return None;
+        }
+        position += 1;
+    }
+    None
+}
+
+fn copy_dollar_quoted(
+    characters: &[char],
+    start: usize,
+    tag_length: usize,
+    output: &mut String,
+) -> usize {
+    let tag: Vec<char> = characters[start..start + tag_length].to_vec();
+    output.extend(tag.iter());
+    let mut index = start + tag_length;
+    while index < characters.len() {
+        if characters[index..].starts_with(&tag) {
+            output.extend(tag.iter());
+            return index + tag_length;
+        }
+        output.push(characters[index]);
+        index += 1;
+    }
+    index
+}
+
+/// Rewrite the first top-level `FROM` inside a `DATE_PART(…)` argument list.
+fn rewrite_part_from(characters: &[char], mut index: usize, output: &mut String) -> usize {
+    let mut depth = 0usize;
+    while index < characters.len() {
+        let current = characters[index];
+        if current == '(' {
+            depth += 1;
+        } else if current == ')' {
+            if depth == 0 {
+                return index;
+            }
+            depth -= 1;
+        } else if depth == 1
+            && matches_word(characters, index, "FROM")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+            && !is_word_char(characters.get(index + 4))
+        {
+            output.push(',');
+            return index + 4;
+        }
+        output.push(current);
+        index += 1;
+    }
+    index
 }
 
 fn normalize_json_path_quotes(sql: &str) -> String {

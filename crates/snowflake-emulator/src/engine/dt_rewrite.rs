@@ -36,10 +36,9 @@ use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 use crate::model::types::TimestampTypeMapping;
 
-/// How many session arguments every rewritten `sf_dt_*` call carries: the
-/// session zone, the two week parameters, the three input formats, and the
-/// two-digit-year century start.
-const SESSION_ARGS: usize = 7;
+/// The session arguments every rewritten `sf_dt_*` call carries; the count lives
+/// next to the UDFs that split it back off.
+use super::dt_udf::SESSION_ARGS;
 
 #[derive(Debug, Clone)]
 pub struct DtContext {

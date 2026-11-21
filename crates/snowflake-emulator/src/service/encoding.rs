@@ -585,7 +585,59 @@ fn string_value(array: &ArrayRef, row: usize) -> String {
     format!("{array:?}")
 }
 
+/// The output formats a result renders with, parsed once per query.
+struct RenderFormats {
+    date: Format,
+    time: Format,
+    timestamp_ntz: Format,
+    timestamp_ltz: Format,
+    timestamp_tz: Format,
+}
+
+impl RenderFormats {
+    fn resolve(settings: Option<&DateTimeSettings>) -> Self {
+        let defaults = DateTimeSettings::default();
+        let settings = settings.unwrap_or(&defaults);
+        let parse = |text: &str, fallback: &str| {
+            Format::parse(text).unwrap_or_else(|_| {
+                Format::parse(fallback).expect("the built-in default formats parse")
+            })
+        };
+        Self {
+            date: parse(
+                &settings.date_output,
+                crate::engine::dt_format::DATE_OUTPUT_FORMAT,
+            ),
+            time: parse(
+                &settings.time_output,
+                crate::engine::dt_format::TIME_OUTPUT_FORMAT,
+            ),
+            timestamp_ntz: parse(
+                settings.timestamp_output("timestamp_ntz"),
+                crate::engine::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT,
+            ),
+            timestamp_ltz: parse(
+                settings.timestamp_output("timestamp_ltz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+            timestamp_tz: parse(
+                settings.timestamp_output("timestamp_tz"),
+                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
+            ),
+        }
+    }
+
+    fn for_wire_type(&self, wire_type: &str) -> &Format {
+        match wire_type {
+            "timestamp_ltz" => &self.timestamp_ltz,
+            "timestamp_tz" => &self.timestamp_tz,
+            _ => &self.timestamp_ntz,
+        }
+    }
+}
+
 pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    let formats = RenderFormats::resolve(result.date_time.as_ref());
     let mut rows = Vec::with_capacity(result.num_rows());
     for batch in &result.batches {
         for row in 0..batch.num_rows() {
@@ -597,7 +649,7 @@ pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErr
                     column,
                     result.tz_offsets.get(&index),
                     result.timezone.as_deref(),
-                    result.date_time.as_ref(),
+                    &formats,
                 ));
             }
             rows.push(values);
@@ -612,7 +664,7 @@ fn sql_api_cell(
     column: &ResultColumn,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
-    date_time: Option<&DateTimeSettings>,
+    formats: &RenderFormats,
 ) -> Value {
     if array.is_null(row) {
         return Value::Null;
@@ -640,8 +692,8 @@ fn sql_api_cell(
         }
         "real" => json!(real_text(array, row).parse::<f64>().unwrap_or(0.0)),
         "boolean" => json!(boolean_value(array, row)),
-        "date" => json!(date_iso(array, row, date_time)),
-        "time" => json!(time_iso(array, row, column.scale, date_time)),
+        "date" => json!(date_iso(array, row, &formats.date)),
+        "time" => json!(time_iso(array, row, &formats.time)),
         "timestamp_ntz" | "timestamp_tz" | "timestamp_ltz" => {
             json!(timestamp_iso(
                 array,
@@ -649,8 +701,7 @@ fn sql_api_cell(
                 &column.wire_type,
                 offset,
                 session_timezone,
-                column.scale,
-                date_time
+                formats.for_wire_type(&column.wire_type)
             ))
         }
         "binary" => json!(binary_hex(array, row)),
@@ -662,27 +713,15 @@ fn sql_api_cell(
     }
 }
 
-fn date_iso(array: &ArrayRef, row: usize, date_time: Option<&DateTimeSettings>) -> String {
+fn date_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     let days = date_days(array, row);
     let date = chrono::DateTime::from_timestamp(days * 86_400, 0)
         .map(|value| value.date_naive())
         .unwrap_or_default();
-    let format = date_time
-        .map(|settings| settings.date_output.clone())
-        .unwrap_or_else(|| crate::engine::dt_format::DATE_OUTPUT_FORMAT.to_string());
-    match Format::parse(&format) {
-        Ok(format) => format.render(Some(date), None, None, 9),
-        // A stored format that no longer parses must not take the result down.
-        Err(_) => date.format("%Y-%m-%d").to_string(),
-    }
+    format.render(Some(date), None, None)
 }
 
-fn time_iso(
-    array: &ArrayRef,
-    row: usize,
-    scale: u8,
-    date_time: Option<&DateTimeSettings>,
-) -> String {
+fn time_iso(array: &ArrayRef, row: usize, format: &Format) -> String {
     if string_opt(array, row).is_some() {
         return string_value(array, row);
     }
@@ -691,13 +730,7 @@ fn time_iso(
     let nanos_of_second = u32::try_from(nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
     let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos_of_second)
         .unwrap_or_default();
-    let format = date_time
-        .map(|settings| settings.time_output.clone())
-        .unwrap_or_else(|| crate::engine::dt_format::TIME_OUTPUT_FORMAT.to_string());
-    match Format::parse(&format) {
-        Ok(format) => format.render(None, Some(time), None, scale),
-        Err(_) => time.format("%H:%M:%S").to_string(),
-    }
+    format.render(None, Some(time), None)
 }
 
 fn timestamp_iso(
@@ -706,8 +739,7 @@ fn timestamp_iso(
     wire_type: &str,
     offset: Option<&ArrayRef>,
     session_timezone: Option<&str>,
-    scale: u8,
-    date_time: Option<&DateTimeSettings>,
+    format: &Format,
 ) -> String {
     let micros = if let Some(values) = array.as_any().downcast_ref::<TimestampMicrosecondArray>() {
         values.value(row)
@@ -748,24 +780,7 @@ fn timestamp_iso(
         }
         _ => (instant.naive_utc(), None),
     };
-    let format = date_time
-        .map(|settings| settings.timestamp_output(wire_type).to_string())
-        .unwrap_or_else(|| {
-            if wire_type == "timestamp_ntz" {
-                crate::engine::dt_format::TIMESTAMP_NTZ_OUTPUT_FORMAT.to_string()
-            } else {
-                crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT.to_string()
-            }
-        });
-    match Format::parse(&format) {
-        Ok(format) => format.render(
-            Some(local.date()),
-            Some(local.time()),
-            display_offset,
-            scale,
-        ),
-        Err(_) => local.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
-    }
+    format.render(Some(local.date()), Some(local.time()), display_offset)
 }
 
 fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {

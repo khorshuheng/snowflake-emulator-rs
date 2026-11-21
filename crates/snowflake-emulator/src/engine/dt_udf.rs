@@ -42,6 +42,11 @@ use super::dt_semantics::{
     self, EpochUnit, Part, WeekPolicy, day_of_year, last_day_of_month, months_between, quarter,
 };
 
+/// How many session arguments the rewriter appends to every `sf_dt_*` call:
+/// the session zone, `WEEK_START`, `WEEK_OF_YEAR_POLICY`, the three input
+/// formats, and `TWO_DIGIT_CENTURY_START`.
+pub const SESSION_ARGS: usize = 7;
+
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
 
@@ -362,7 +367,6 @@ impl ScalarUDFImpl for DtUdf {
         // The rewriter appends the session arguments last (zone, the two week
         // parameters, the three input formats, the century start). They stay out
         // of the payload so each function's own argument positions are stable.
-        const SESSION_ARGS: usize = 7;
         let mut all = args.args;
         if all.len() < SESSION_ARGS {
             return Err(DataFusionError::Execution(format!(
@@ -1630,6 +1634,7 @@ fn to_date(
     settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let strict = function == DtFunction::ToDate;
+    let formats = FormatArgument::new(args.get(1), settings, InputFamily::Date);
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         let converted = convert_to_date(
@@ -1638,7 +1643,7 @@ fn to_date(
             session_tz,
             settings,
             InputFamily::Date,
-            args.get(1),
+            &formats,
         );
         match converted {
             Ok(value) => out.push(value),
@@ -1655,7 +1660,7 @@ fn convert_to_date(
     session_tz: Tz,
     settings: &DateTimeSettings,
     family: InputFamily,
-    format_argument: Option<&ArrayRef>,
+    formats: &FormatArgument,
 ) -> Result<Option<NaiveDate>> {
     if is_null_value(array, row) {
         return Ok(None);
@@ -1665,13 +1670,13 @@ fn convert_to_date(
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
-            if let Some(format) = input_format(format_argument, row, settings, family)? {
+            if let Some(format) = formats.resolve(row, settings, family)? {
                 let parsed = format
                     .parse_text(&text, settings.century())
                     .map_err(|error| {
                         DataFusionError::Execution(format!(
                             "cannot parse '{text}' as DATE with format '{}': {error}",
-                            format_source(format_argument, settings, family)
+                            format_source(formats.array.as_ref(), settings, family)
                         ))
                     })?;
                 return Ok(Some(parsed.wallclock.date()));
@@ -1726,9 +1731,10 @@ fn to_time(
     settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let strict = function == DtFunction::ToTime;
+    let formats = FormatArgument::new(args.get(1), settings, InputFamily::Time);
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        match convert_to_time(&args[0], row, session_tz, settings, args.get(1)) {
+        match convert_to_time(&args[0], row, session_tz, settings, &formats) {
             Ok(value) => out.push(value),
             Err(error) if strict => return Err(error),
             Err(_) => out.push(None),
@@ -1742,7 +1748,7 @@ fn convert_to_time(
     row: usize,
     session_tz: Tz,
     settings: &DateTimeSettings,
-    format_argument: Option<&ArrayRef>,
+    formats: &FormatArgument,
 ) -> Result<Option<NaiveTime>> {
     if is_null_value(array, row) {
         return Ok(None);
@@ -1752,13 +1758,13 @@ fn convert_to_time(
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
-            if let Some(format) = input_format(format_argument, row, settings, InputFamily::Time)? {
+            if let Some(format) = formats.resolve(row, settings, InputFamily::Time)? {
                 let parsed = format
                     .parse_text(&text, settings.century())
                     .map_err(|error| {
                         DataFusionError::Execution(format!(
                             "cannot parse '{text}' as TIME with format '{}': {error}",
-                            format_source(format_argument, settings, InputFamily::Time)
+                            format_source(formats.array.as_ref(), settings, InputFamily::Time)
                         ))
                     })?;
                 return Ok(Some(parsed.wallclock.time()));
@@ -1818,6 +1824,18 @@ fn to_timestamp(
         DtFunction::ToTimestampLtz | DtFunction::TryToTimestampLtz => Kind::Ltz,
         _ => Kind::Tz,
     };
+    // The second argument is a zone or a format. A constant one is classified
+    // once, outside the loop: a zone name is not a format and must not be handed
+    // to the format cache, which would report it as a bad format.
+    let constant_second = args
+        .get(1)
+        .filter(|array| array.len() <= 1 || matches!(array.data_type(), DataType::Null))
+        .and_then(|array| text_at(array, 0));
+    let constant_is_zone = constant_second
+        .as_deref()
+        .is_some_and(|text| text.trim().parse::<Tz>().is_ok());
+    let format_source = if constant_is_zone { None } else { args.get(1) };
+    let formats = FormatArgument::new(format_source, settings, InputFamily::Timestamp);
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         // The second argument of a `TIMESTAMP_TZ` conversion is a time zone or a
@@ -1833,7 +1851,6 @@ fn to_timestamp(
         } else {
             None
         };
-        let format_argument = if second_is_zone { None } else { args.get(1) };
         // The second argument is documented as a time zone for the `_TZ`
         // variants and as a format for the `timestampFunction(<string>, <format>)`
         // shape; when it is neither, say so instead of reporting a parse miss
@@ -1856,7 +1873,7 @@ fn to_timestamp(
             session_tz,
             zone,
             settings,
-            format_argument,
+            (!second_is_zone).then_some(&formats),
         ) {
             Ok(value) => value,
             Err(error) if strict => return Err(error),
@@ -1911,7 +1928,7 @@ fn convert_to_timestamp(
     session_tz: Tz,
     _zone: Option<Tz>,
     settings: &DateTimeSettings,
-    format_argument: Option<&ArrayRef>,
+    formats: Option<&FormatArgument>,
 ) -> Result<Option<Converted>> {
     if is_null_value(array, row) {
         return Ok(None);
@@ -1921,15 +1938,21 @@ fn convert_to_timestamp(
             let Some(text) = text_at(array, row) else {
                 return Ok(None);
             };
-            if let Some(format) =
-                input_format(format_argument, row, settings, InputFamily::Timestamp)?
-            {
+            let format = formats
+                .map(|formats| formats.resolve(row, settings, InputFamily::Timestamp))
+                .transpose()?
+                .flatten();
+            if let Some(format) = format {
                 let parsed = format
                     .parse_text(&text, settings.century())
                     .map_err(|error| {
                         DataFusionError::Execution(format!(
                             "cannot parse '{text}' as TIMESTAMP with format '{}': {error}",
-                            format_source(format_argument, settings, InputFamily::Timestamp)
+                            format_source(
+                                formats.and_then(|formats| formats.array.as_ref()),
+                                settings,
+                                InputFamily::Timestamp,
+                            )
                         ))
                     })?;
                 return Ok(Some(Converted::Wall {
@@ -1975,6 +1998,60 @@ fn convert_to_timestamp(
                 array.data_type()
             ))),
         },
+    }
+}
+
+/// A format argument that is constant for the whole batch, parsed once.
+///
+/// The explicit argument is usually a literal or NULL; only a per-row format
+/// column needs a parse per row, so the common case is hoisted out of the loop.
+struct FormatArgument {
+    constant: Option<Option<Format>>,
+    /// A constant argument that does not parse: reported for every row rather
+    /// than silently falling back to AUTO.
+    error: Option<String>,
+    array: Option<ArrayRef>,
+}
+
+impl FormatArgument {
+    fn new(array: Option<&ArrayRef>, settings: &DateTimeSettings, family: InputFamily) -> Self {
+        let mut error = None;
+        let constant = array
+            .filter(|array| array.len() <= 1 || matches!(array.data_type(), DataType::Null))
+            .map(|array| {
+                let explicit = text_at(array, 0);
+                let text = dt_format::resolve_input_format(
+                    explicit.as_deref(),
+                    settings.input_format(family),
+                )?;
+                match Format::parse(text) {
+                    Ok(format) => Some(format),
+                    Err(message) => {
+                        error = Some(format!("invalid {family:?} format '{text}': {message}"));
+                        None
+                    }
+                }
+            });
+        Self {
+            constant,
+            error,
+            array: array.cloned(),
+        }
+    }
+
+    fn resolve(
+        &self,
+        row: usize,
+        settings: &DateTimeSettings,
+        family: InputFamily,
+    ) -> Result<Option<Format>> {
+        if let Some(error) = &self.error {
+            return Err(DataFusionError::Execution(error.clone()));
+        }
+        if let Some(constant) = &self.constant {
+            return Ok(constant.clone());
+        }
+        input_format(self.array.as_ref(), row, settings, family)
     }
 }
 
@@ -2153,6 +2230,13 @@ fn tz_convert_instant(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<
 /// zone); otherwise the requested zone's offset applies, and with no zone
 /// argument the session zone does.
 fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+    // The format (when one was passed) is nearly always a literal.
+    let constant_format = args
+        .get(2)
+        .filter(|array| array.len() <= 1 || matches!(array.data_type(), DataType::Null))
+        .map(|array| format_at(Some(array), 0))
+        .transpose()?
+        .flatten();
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         let zone = zone_argument(args.get(1), row)?;
@@ -2164,7 +2248,11 @@ fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef>
         if let Some(text) = text_at(&args[0], row) {
             // A conversion that was given a format reads the offset with it; the
             // AUTO parser cannot know where the offset sits in a custom layout.
-            let parsed = format_at(args.get(2), row)?.and_then(|format| {
+            let format = match &constant_format {
+                Some(format) => Some(format.clone()),
+                None => format_at(args.get(2), row)?,
+            };
+            let parsed = format.and_then(|format| {
                 format
                     .parse_text(&text, Century::default())
                     .ok()
