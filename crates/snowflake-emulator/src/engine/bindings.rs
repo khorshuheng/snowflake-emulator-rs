@@ -344,7 +344,9 @@ pub fn rewrite_parameters(sql: &str) -> (String, usize) {
                 output.push(':');
                 index += 2;
             }
-            ':' if next.map(is_identifier_start).unwrap_or(false) => {
+            ':' if next.map(is_identifier_start).unwrap_or(false)
+                && !is_variant_path(&characters, index) =>
+            {
                 count += 1;
                 let mut end = index + 1;
                 while end < characters.len() && is_identifier_part(characters[end]) {
@@ -373,6 +375,16 @@ pub fn rewrite_parameters(sql: &str) -> (String, usize) {
     }
 
     (output, count)
+}
+
+/// `v:a` is semi-structured traversal, not a named bind: the colon directly
+/// follows a value expression (an identifier, a closing bracket/paren, or a
+/// quoted identifier).
+fn is_variant_path(characters: &[char], index: usize) -> bool {
+    index > 0 && {
+        let previous = characters[index - 1];
+        is_identifier_part(previous) || matches!(previous, ')' | ']' | '"' | '\'')
+    }
 }
 
 fn is_identifier_start(character: char) -> bool {

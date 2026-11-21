@@ -42,6 +42,9 @@ Implemented:
   semi-structured, geospatial, and vector-compatible columns
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
+- `SHOW COLUMNS` (whole session schema, `IN TABLE`/`IN SCHEMA`/`IN DATABASE`/
+  `IN ACCOUNT`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`) with the Snowflake
+  `data_type` JSON payload and a BOOLEAN `null?` column
 
 Not implemented yet:
 
@@ -56,11 +59,12 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- `SHOW` metadata beyond tables/databases/schemas
+- `SHOW` metadata beyond tables/databases/schemas/columns
 - Stages, `PUT`/`GET`, `COPY INTO`, file formats
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
-- Snowflake-specific functions such as `IFF`, `OBJECT_CONSTRUCT`, or `QUALIFY`
+- Snowflake-specific functions outside the semi-structured family (for example
+  `IFF` or `QUALIFY`)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -143,13 +147,14 @@ Each table lives at:
 ```text
 <storage>/<database>/<schema>/<table>/
   _delta_log/
-  .sfemu_schema.json
   *.parquet
 ```
 
-`.sfemu_schema.json` preserves the declared Snowflake types (for example
-`NUMBER(38,0)` vs `NUMBER(10,2)`, or `TIMESTAMP_LTZ(6)`) that Delta's Arrow schema
-alone cannot recover.
+The declared Snowflake types (for example `NUMBER(38,0)` vs `NUMBER(10,2)`,
+`TIMESTAMP_LTZ(6)`, or `VARIANT`) are stored in the Delta table property
+`sfemu.column_types`, because Delta's Arrow schema alone cannot recover them.
+Older builds wrote a `.sfemu_schema.json` sidecar; it is still read when present
+but no longer written.
 
 ## Types and precision
 
@@ -182,6 +187,98 @@ metadata, `INFORMATION_SCHEMA.COLUMNS`, and `SELECT` result metadata.
   `TIME` nanosecond storage and hidden `TIMESTAMP_TZ` offset fields.
 - CTAS preserves declared type metadata (`TIME` precision, `VARIANT`, binary
   length, timestamp kind) and per-row `TIMESTAMP_TZ` offsets.
+
+## Semi-structured types
+
+`VARIANT`, `OBJECT`, and `ARRAY` columns are supported end to end: DDL,
+`DESCRIBE TABLE`, `INFORMATION_SCHEMA.COLUMNS`, inserts, updates, traversal,
+casts, JSON functions, and CTAS.
+
+Storage is compact canonical JSON text in a Delta `STRING` field:
+
+- object keys are sorted ascending, so equal documents compare equal as text and
+  `DISTINCT` / `GROUP BY` / joins behave;
+- separators are compact and whitespace is dropped;
+- the declared type is preserved per column, so a restart keeps `VARIANT`,
+  `OBJECT`, and `ARRAY` distinct instead of degrading them to `VARCHAR`.
+
+Writes are strict: a value inserted into a semi-structured column must be valid
+JSON, `OBJECT` columns reject non-object documents, and `ARRAY` columns reject
+non-array documents. Duplicate object keys are rejected, matching `PARSE_JSON`'s
+default behaviour:
+
+```sql
+INSERT INTO events VALUES ('{"b": 1, "a": 2}');   -- stored as {"a":2,"b":1}
+INSERT INTO events VALUES ('not json');           -- error 100132: Error parsing JSON
+INSERT INTO events VALUES ('"plain text"');       -- a JSON string value
+```
+
+Traversal and casts:
+
+```sql
+SELECT v:customer[0].name        FROM t;   -- dot notation, 0-based index
+SELECT v['customer'][0]['name']  FROM t;   -- bracket notation
+SELECT v:"company name"          FROM t;   -- quoted keys, case sensitive
+SELECT v:salesperson.name::VARCHAR, v:price::NUMBER FROM t;
+SELECT GET_PATH(v, 'customer[0].name') FROM t;
+```
+
+`v:key` returns `VARIANT`, so string values keep their quotes until you cast
+them (`::VARCHAR` strips them and maps JSON null to SQL NULL). A missing key or
+out-of-range index is SQL NULL; JSON `null` is a distinct value — it renders as
+`null`, satisfies `IS_NULL_VALUE`, reports `TYPEOF` `NULL_VALUE`, and is *not*
+`IS NULL`.
+
+Bracket keys can be literals, dynamic expressions, or double-quoted identifiers:
+
+```sql
+SELECT v['a'], v[0], v[$1], v["a b"] FROM t;   -- $1 binds the key at runtime
+```
+
+Comparisons follow Snowflake's type-sensitive rules: the SQL operand is compared
+as JSON, so `v:a = 'x'` matches a JSON string, `v:a = <varchar column>` works the
+same way, and `v:a = '1'` does **not** match the JSON number `1`. `IN`, `NOT IN`,
+`LIKE` and `ILIKE` are supported on variant expressions.
+
+Functions: `PARSE_JSON`, `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`,
+`OBJECT_CONSTRUCT`, `OBJECT_CONSTRUCT_KEEP_NULL`, `ARRAY_CONSTRUCT`,
+`OBJECT_KEYS`, `ARRAY_SIZE`, `TYPEOF`, `IS_OBJECT`, `IS_ARRAY`,
+`IS_NULL_VALUE`, `STRIP_NULL_VALUE`, `OBJECT_INSERT`, `ARRAY_APPEND`, `GET`,
+`GET_PATH`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `TO_ARRAY`, `TO_OBJECT`.
+
+`FLATTEN` is supported for both the table-function and lateral forms:
+
+```sql
+SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{"a":1, "b":[77,88]}'))) f;
+SELECT id, f.key, f.value FROM persons p, LATERAL FLATTEN(INPUT => p.v) f;
+SELECT f.index, f.value FROM t, LATERAL FLATTEN(INPUT => v, PATH => 'tags') f;
+```
+
+- `INPUT`, `PATH`, `OUTER`, `RECURSIVE`, and `MODE` are honored, with or without
+  named arguments (`FLATTEN(v, 'tags', TRUE)` also works).
+- Output columns are `SEQ`, `KEY`, `PATH`, `INDEX`, `VALUE`, `THIS`; `*` expands
+  to the source columns followed by those six.
+- Chained flattens work because each level is a derived table:
+  `FROM t, LATERAL FLATTEN(INPUT => t.v) f, LATERAL FLATTEN(INPUT => f.value:items) f1`.
+- `OUTER => TRUE` yields one all-NULL row for an empty object/array; `RECURSIVE`
+  walks nested containers and `MODE` selects object keys, array elements, or both.
+  An unknown `MODE` is rejected, and `PATH => NULL` matches nothing.
+- SQL NULL input yields no rows (Snowflake does not document this case).
+- `FLATTEN` works in `SELECT`, `CREATE TABLE AS SELECT`, `INSERT ... SELECT`, and
+  nested subqueries.
+
+Writes and `PARSE_JSON` enforce Snowflake's 128 MB per-value limit; `NUMBER(p,s)`
+casts scale the decimal text as an `i128` and round half away from zero, so
+precision is preserved up to 38 digits (out-of-range integer casts raise an
+error, and an oversized exponent is rejected instead of being materialised).
+
+Known limitations:
+
+- `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's internal `undefined`
+  element has no JSON representation.
+- DataFusion requires unique projection expression names, so the same expression
+  cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
+  equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.
 
 `TIMESTAMP_TZ` storage and behavior:
 
