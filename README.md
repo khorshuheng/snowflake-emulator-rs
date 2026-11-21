@@ -467,5 +467,13 @@ Stage coverage lives in `crates/snowflake-emulator/tests/stage.rs` and drives th
 engine directly: it asserts the `PUT`/`GET` transfer payloads, plays the driver's
 part by copying files in and out of `stageInfo.location`, and covers `LIST`,
 `REMOVE`, `COPY INTO` (CSV, gzipped CSV, Parquet, `FILES`/`PATTERN`/`ON_ERROR`,
-column reordering, `TIMESTAMP_TZ` offsets), stage persistence across restarts,
-and stage/table namespace collisions.
+column reordering, `TIMESTAMP_TZ` offsets), stage relations (`SELECT`, joins,
+CTAS, `INSERT ... SELECT`), `COPY INTO ... FROM (SELECT ...)` transformations,
+unloads, file-format options, JSON/VARIANT loads, stage persistence across
+restarts, and stage/table namespace collisions.
+
+`tests/connector/test_stages.py` repeats the stage flows through
+`snowflake-connector-python`: a `URL = 'file://...'` stage covers querying,
+loading and unloading for any connector, while `PUT`/`GET` transfers run when the
+driver still supports `locationType: LOCAL_FS` (connector 3.x) and are skipped on
+newer releases.

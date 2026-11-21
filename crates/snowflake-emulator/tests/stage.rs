@@ -195,6 +195,13 @@ async fn put_list_copy_get_remove_roundtrip() {
         column_names(&list),
         vec!["NAME", "SIZE", "MD5", "LAST_MODIFIED"]
     );
+
+    // A stage path may name a single file.
+    let single = harness.exec("LIST @people_stage/people.csv").await;
+    assert_eq!(
+        file_list(&single),
+        vec!["PEOPLE_STAGE/people.csv".to_string()]
+    );
     let listed = rows(&list);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0][0], "PEOPLE_STAGE/people.csv");
@@ -852,6 +859,18 @@ async fn copy_into_location_unloads_csv_and_parquet() {
         .join("csv")
         .join("data_0_0_0.csv.gz");
     assert!(file.is_file(), "{file:?}");
+    let contents = {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::MultiGzDecoder::new(std::fs::File::open(&file).unwrap());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    };
+    assert_eq!(
+        contents.lines().next(),
+        Some("ID,NAME"),
+        "unloaded header: {contents:?}"
+    );
     // CSV unloads are gzipped by default; read it back through the stage.
     harness.exec("CREATE STAGE back_stage").await;
     let loaded = harness

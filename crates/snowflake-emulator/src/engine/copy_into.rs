@@ -34,6 +34,7 @@ use crate::engine::stage_reader::{self, Compression};
 use crate::engine::{Engine, ExecuteRequest, resolve_table_name, sql_value_string, string_result};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
+use crate::model::types::ResultColumn;
 use crate::model::types::{DeclaredColumn, HIDDEN_OFFSET_PREFIX, SnowflakeType};
 
 /// `COPY INTO ... FROM (SELECT ...)`, extracted from the statement text because
@@ -318,7 +319,7 @@ impl Engine {
                 .await
             }
             CopyIntoSnowflakeKind::Location => {
-                let rows = match (from_query, from_obj) {
+                let (names, rows) = match (from_query, from_obj) {
                     (Some(query), _) => {
                         self.unload_source_query(session, &Statement::Query(query.clone()))
                             .await?
@@ -340,6 +341,7 @@ impl Engine {
                 self.unload(
                     session,
                     &object_name_text(into),
+                    &names,
                     rows,
                     file_format,
                     copy_options,
@@ -390,10 +392,11 @@ impl Engine {
                 .await
             }
             CopyIntoSnowflakeKind::Location => {
-                let rows = self.unload_source_query(session, &query).await?;
+                let (names, rows) = self.unload_source_query(session, &query).await?;
                 self.unload(
                     session,
                     &object_name_text(into),
+                    &names,
                     rows,
                     file_format,
                     copy_options,
@@ -444,7 +447,7 @@ impl Engine {
         let mut accepted: Vec<RecordBatch> = Vec::new();
         let mut report = Vec::new();
         for (relative, path) in &targets {
-            let display = format!("{}/{}", stage.reference.display_name(), relative);
+            let display = crate::engine::stage::staged_display_name(&stage, relative);
             let batches = self.staged_batches(session, path, &format).await;
             let batches = match batches {
                 Ok(batches) => batches,
@@ -628,7 +631,7 @@ impl Engine {
         &self,
         session: &mut Session,
         statement: &Statement,
-    ) -> Result<Vec<RecordBatch>, EmulatorError> {
+    ) -> Result<(Vec<String>, Vec<RecordBatch>), EmulatorError> {
         let request = ExecuteRequest {
             sql: "",
             bindings: None,
@@ -639,13 +642,19 @@ impl Engine {
         let result = self
             .execute_query(session, statement, StatementKind::Select, &request)
             .await?;
-        Ok(result.batches)
+        let names = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        Ok((names, result.batches))
     }
 
     async fn unload(
         &self,
         session: &Session,
         target: &str,
+        names: &[String],
         batches: Vec<RecordBatch>,
         file_format: &KeyValueOptions,
         copy_options: &KeyValueOptions,
@@ -721,6 +730,7 @@ impl Engine {
             format: &format,
             header,
             columns: &columns,
+            names,
         };
         // CSV and JSON files are buffered so `MAX_FILE_SIZE` can split them; the
         // split happens on batch boundaries, so a file may exceed the limit by
@@ -762,22 +772,17 @@ impl Engine {
             rows_in_file += batch.num_rows();
         }
         flush(&mut buffer, &mut rows_in_file, &mut written)?;
-        let rows = written
+        let files = written
             .into_iter()
             .map(|(name, size, rows, _)| {
-                vec![
+                (
                     format!("{}/{}", stage.reference.display_name(), name),
-                    size.to_string(),
-                    rows.to_string(),
-                    rows.to_string(),
-                ]
+                    size,
+                    rows,
+                )
             })
             .collect::<Vec<_>>();
-        Ok(string_result(
-            StatementKind::CopyInto,
-            &["file", "size", "row_count", "row_parsed"],
-            rows,
-        ))
+        Ok(unload_report(files))
     }
 
     /// Read one staged file into batches, honouring its format.
@@ -895,37 +900,92 @@ impl FileReport {
 }
 
 fn copy_report(reports: Vec<FileReport>) -> QueryResult {
-    let rows = reports
-        .into_iter()
-        .map(|report| {
-            vec![
-                report.file,
-                report.status,
-                report.rows_parsed.to_string(),
-                report.rows_loaded.to_string(),
-                report.error_limit,
-                report.errors_seen.to_string(),
-                report.first_error,
-                String::new(),
-                String::new(),
-            ]
-        })
-        .collect::<Vec<_>>();
-    string_result(
+    let mut files = Vec::with_capacity(reports.len());
+    let mut statuses = Vec::with_capacity(reports.len());
+    let mut parsed = Vec::with_capacity(reports.len());
+    let mut loaded = Vec::with_capacity(reports.len());
+    let mut limits = Vec::with_capacity(reports.len());
+    let mut errors_seen = Vec::with_capacity(reports.len());
+    let mut first_errors = Vec::with_capacity(reports.len());
+    for report in reports {
+        files.push(Some(report.file));
+        statuses.push(Some(report.status));
+        parsed.push(Some(report.rows_parsed as i64));
+        loaded.push(Some(report.rows_loaded as i64));
+        limits.push(report.error_limit.parse::<i64>().ok());
+        errors_seen.push(Some(report.errors_seen as i64));
+        first_errors.push(Some(report.first_error));
+    }
+    let rows = files.len();
+    typed_result(
         StatementKind::CopyInto,
-        &[
-            "file",
-            "status",
-            "rows_parsed",
-            "rows_loaded",
-            "error_limit",
-            "errors_seen",
-            "first_error",
-            "first_error_line",
-            "first_error_column_name",
+        vec![
+            (
+                "file",
+                DataType::Utf8,
+                Arc::new(StringArray::from(files)) as ArrayRef,
+            ),
+            (
+                "status",
+                DataType::Utf8,
+                Arc::new(StringArray::from(statuses)) as ArrayRef,
+            ),
+            (
+                "rows_parsed",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(parsed)) as ArrayRef,
+            ),
+            (
+                "rows_loaded",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(loaded)) as ArrayRef,
+            ),
+            (
+                "error_limit",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(limits)) as ArrayRef,
+            ),
+            (
+                "errors_seen",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(errors_seen)) as ArrayRef,
+            ),
+            (
+                "first_error",
+                DataType::Utf8,
+                Arc::new(StringArray::from(first_errors)) as ArrayRef,
+            ),
+            (
+                "first_error_line",
+                DataType::Int64,
+                datafusion::arrow::array::new_null_array(&DataType::Int64, rows),
+            ),
+            (
+                "first_error_column_name",
+                DataType::Utf8,
+                datafusion::arrow::array::new_null_array(&DataType::Utf8, rows),
+            ),
         ],
-        rows,
     )
+}
+
+/// Build a result batch with the wire types Snowflake reports.
+fn typed_result(kind: StatementKind, columns: Vec<(&str, DataType, ArrayRef)>) -> QueryResult {
+    let fields = columns
+        .iter()
+        .map(|(name, data_type, _)| Field::new(*name, data_type.clone(), true))
+        .collect::<Vec<_>>();
+    let arrays = columns
+        .iter()
+        .map(|(_, _, array)| Arc::clone(array))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema, arrays).expect("report batch is valid");
+    let columns = columns
+        .iter()
+        .map(|(name, data_type, _)| ResultColumn::from_arrow(name, data_type, true))
+        .collect();
+    QueryResult::new(uuid::Uuid::new_v4().to_string(), kind, columns, vec![batch])
 }
 
 fn object_name_text(name: &ObjectName) -> String {
@@ -1000,6 +1060,8 @@ struct UnloadPlan<'a> {
     format: &'a StageFileFormat,
     header: bool,
     columns: &'a SchemaRef,
+    /// Snowflake-visible column names, used for CSV headers and JSON keys.
+    names: &'a [String],
 }
 
 impl UnloadPlan<'_> {
@@ -1029,12 +1091,7 @@ impl UnloadPlan<'_> {
             let mut writer = builder.from_writer(&mut output);
             if self.header && with_header {
                 writer
-                    .write_record(
-                        self.columns
-                            .fields()
-                            .iter()
-                            .map(|field| field.name().as_str()),
-                    )
+                    .write_record(self.names.iter().map(String::as_str))
                     .map_err(|error| EmulatorError::Sql(error.to_string()))?;
             }
             let null_value = self.format.null_if.first().cloned().unwrap_or_default();
@@ -1083,7 +1140,11 @@ impl UnloadPlan<'_> {
                     row,
                 )
                 .map_err(|error| EmulatorError::Sql(error.to_string()))?;
-                let name = batch.schema().field(column).name().clone();
+                let name = self
+                    .names
+                    .get(column)
+                    .cloned()
+                    .unwrap_or_else(|| batch.schema().field(column).name().clone());
                 if batch.column(column).is_null(row) {
                     object.insert(name, serde_json::Value::Null);
                 } else {
@@ -1539,6 +1600,42 @@ fn base64_array(array: &ArrayRef, column: &str) -> Result<ArrayRef, EmulatorErro
     Ok(Arc::new(BinaryArray::from_iter(
         bytes.iter().map(|value| value.as_deref()),
     )))
+}
+
+fn unload_report(files: Vec<(String, u64, usize)>) -> QueryResult {
+    let mut names = Vec::with_capacity(files.len());
+    let mut sizes = Vec::with_capacity(files.len());
+    let mut counts = Vec::with_capacity(files.len());
+    for (name, size, rows) in files {
+        names.push(Some(name));
+        sizes.push(size as i64);
+        counts.push(rows as i64);
+    }
+    typed_result(
+        StatementKind::CopyInto,
+        vec![
+            (
+                "file",
+                DataType::Utf8,
+                Arc::new(StringArray::from(names)) as ArrayRef,
+            ),
+            (
+                "size",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(sizes)) as ArrayRef,
+            ),
+            (
+                "row_count",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(counts.clone())) as ArrayRef,
+            ),
+            (
+                "row_parsed",
+                DataType::Int64,
+                Arc::new(datafusion::arrow::array::Int64Array::from(counts)) as ArrayRef,
+            ),
+        ],
+    )
 }
 
 fn parquet_error(error: datafusion::parquet::errors::ParquetError) -> EmulatorError {

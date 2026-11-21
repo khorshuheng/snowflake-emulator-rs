@@ -623,7 +623,7 @@ impl Engine {
         for (relative, path) in entries {
             let (size, modified) = file_metadata(&path);
             rows.push(vec![
-                format!("{}/{}", resolved.reference.display_name(), relative),
+                staged_display_name(&resolved, &relative),
                 size.to_string(),
                 String::new(),
                 modified,
@@ -650,7 +650,7 @@ impl Engine {
             let (size, modified) = file_metadata(&path);
             std::fs::remove_file(&path)?;
             rows.push(vec![
-                format!("{}/{}", resolved.reference.display_name(), relative),
+                staged_display_name(&resolved, &relative),
                 size.to_string(),
                 String::new(),
                 modified,
@@ -751,7 +751,8 @@ pub(crate) fn staged_file_names(
     directory: &Path,
     pattern: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
-    if !directory.is_dir() {
+    // A stage path may name a single file (`LIST @stage/file.csv`).
+    if !directory.is_dir() && !directory.is_file() {
         return Ok(Vec::new());
     }
     if directory.is_file() {
@@ -823,6 +824,21 @@ fn file_metadata(path: &Path) -> (u64, String) {
         })
         .unwrap_or_default();
     (size, modified)
+}
+
+/// `STAGE/file.csv` display name for a file of a resolved stage.
+///
+/// A reference that already names the file (`@stage/file.csv`) must not repeat
+/// it.
+pub(crate) fn staged_display_name(stage: &ResolvedStage, relative: &str) -> String {
+    let base = stage.reference.display_name();
+    if stage.reference.path == relative.trim_start_matches('/')
+        || base.ends_with(&format!("/{relative}"))
+    {
+        base
+    } else {
+        format!("{base}/{relative}")
+    }
 }
 
 /// Files of a resolved stage that match its file format.
