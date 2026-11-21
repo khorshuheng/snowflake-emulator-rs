@@ -1,0 +1,129 @@
+//! Shared harness for the engine-level integration tests.
+//!
+//! The tests drive `Engine` directly: no HTTP layer, so a case costs about a
+//! millisecond. Wire behaviour (types, error mapping, sessions, file transfer)
+//! lives in `tests/connector/` instead.
+
+// Each test binary compiles this module, so not every helper is used everywhere.
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use snowflake_emulator::catalog::CatalogStore;
+use snowflake_emulator::config::SnowflakeConfig;
+use snowflake_emulator::engine::session::Session;
+use snowflake_emulator::engine::{Engine, ExecuteRequest};
+use snowflake_emulator::error::EmulatorError;
+use snowflake_emulator::model::result::QueryResult;
+use tempfile::TempDir;
+
+pub struct Harness {
+    _dir: TempDir,
+    engine: Arc<Engine>,
+    session: Session,
+}
+
+impl Harness {
+    pub async fn new() -> Self {
+        Self::with_dir(tempfile::tempdir().unwrap()).await
+    }
+
+    /// Re-open the catalog from the same storage root, as a restart would.
+    pub async fn restart(self) -> Self {
+        Self::with_dir(self._dir).await
+    }
+
+    async fn with_dir(dir: TempDir) -> Self {
+        let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
+        catalog.ensure_database("emulator_db").await.unwrap();
+        catalog
+            .ensure_schema("emulator_db", "public")
+            .await
+            .unwrap();
+        catalog.install_information_schema().await.unwrap();
+        let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
+        let session = Session::new(
+            "token".to_string(),
+            Arc::clone(&catalog),
+            &SnowflakeConfig::default(),
+        )
+        .unwrap();
+        let mut harness = Self {
+            _dir: dir,
+            engine,
+            session,
+        };
+        harness.exec("USE SCHEMA emulator_db.public").await;
+        harness
+    }
+
+    pub async fn exec(&mut self, sql: &str) -> QueryResult {
+        self.try_exec(sql).await.unwrap_or_else(|error| {
+            panic!("statement failed: {sql}\n  {error}");
+        })
+    }
+
+    pub async fn try_exec(&mut self, sql: &str) -> Result<QueryResult, EmulatorError> {
+        self.engine
+            .execute(
+                &mut self.session,
+                ExecuteRequest {
+                    sql,
+                    bindings: None,
+                    describe_only: false,
+                    multi_statement_count: None,
+                    timezone: None,
+                },
+            )
+            .await
+    }
+
+    pub async fn setup_employee(&mut self) {
+        self.exec(
+            "CREATE OR REPLACE TABLE employee_table (\
+               employee_id INTEGER, last_name VARCHAR, first_name VARCHAR, department_id INTEGER)",
+        )
+        .await;
+        self.exec(
+            "INSERT INTO employee_table VALUES \
+             (101, 'Montgomery', 'Pat', 1), (102, 'Levine', 'Terry', 2), (103, 'Comstock', 'Dana', 2)",
+        )
+        .await;
+    }
+}
+
+pub fn rows(result: &QueryResult) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for batch in &result.batches {
+        for row in 0..batch.num_rows() {
+            let mut values = Vec::with_capacity(batch.num_columns());
+            for column in 0..batch.num_columns() {
+                values.push(
+                    datafusion::arrow::util::display::array_value_to_string(
+                        batch.column(column),
+                        row,
+                    )
+                    .unwrap_or_default(),
+                );
+            }
+            rows.push(values);
+        }
+    }
+    rows
+}
+
+pub fn column_names(result: &QueryResult) -> Vec<String> {
+    result
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub async fn tick() {
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+}

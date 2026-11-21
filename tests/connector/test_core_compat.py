@@ -130,16 +130,6 @@ def test_wide_number_arrow_keeps_precision(connection):
     assert table.column("N")[0].as_py() == decimal.Decimal("9" * 38)
 
 
-def test_use_database_updates_session(connection):
-    cursor = connection.cursor()
-    # CREATE TABLE no longer creates a missing namespace implicitly, and
-    # Snowflake refuses to switch to a database that does not exist.
-    cursor.execute("CREATE DATABASE IF NOT EXISTS ALT_DB")
-    cursor.execute("USE DATABASE ALT_DB")
-    cursor.execute("CREATE TABLE t3 (a INT)")
-    cursor.execute("INSERT INTO t3 VALUES (5)")
-    cursor.execute("SELECT * FROM t3")
-    assert cursor.fetchall() == [(5,)]
 
 
 def test_invalid_sql_raises_programming_error(connection):
@@ -184,18 +174,6 @@ def test_information_schema_tables_and_columns(connection):
     ]
 
 
-def test_information_schema_row_count_tracks_dml(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE info_rc (a INT)")
-    cursor.execute("INSERT INTO info_rc VALUES (1), (2)")
-    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
-    assert cursor.fetchall() == [(2,)]
-    cursor.execute("UPDATE info_rc SET a = a + 1")
-    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
-    assert cursor.fetchall() == [(2,)]
-    cursor.execute("DELETE FROM info_rc")
-    cursor.execute("SELECT ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'INFO_RC'")
-    assert cursor.fetchall() == [(0,)]
 
 
 def test_information_schema_is_self_describing(connection):

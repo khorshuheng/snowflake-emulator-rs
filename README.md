@@ -719,7 +719,7 @@ rewrites follow the documentation under `sql-reference/constructs`:
 
 ## Tests
 
-Rust-side:
+Rust-side (engine in-process, ~450 tests in ~2 s):
 
 ```bash
 cargo test --all-targets
@@ -733,8 +733,14 @@ PYTHON=../snowflake-emulator/.venv/bin/python make test-python
 ```
 
 The suite starts the compiled binary on a free port with a temporary storage
-directory, then exercises login, typed CRUD, row counts, `DESCRIBE`, Arrow
-results, bind parameters, `executemany`, `USE DATABASE`, and `INFORMATION_SCHEMA`.
+directory, then exercises what only a real driver can see: login and session
+parameters, `cursor.description` wire types, Arrow results, bind-parameter shapes,
+error mapping, and multi-session temporary tables. `make test-python` uses
+`pytest-xdist` (one emulator per worker) when it is installed and runs serially
+otherwise.
+
+`AGENTS.md` records which behaviour belongs in which suite; the short version is
+that SQL semantics go in Rust and the client side of the wire goes in Python.
 
 Stage coverage lives in `crates/snowflake-emulator/tests/stage.rs` and drives the
 engine directly: it asserts the `PUT`/`GET` transfer payloads, plays the driver's

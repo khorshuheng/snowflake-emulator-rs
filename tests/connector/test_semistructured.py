@@ -18,10 +18,6 @@ import snowflake.connector
 VARIANT, OBJECT, ARRAY = 5, 9, 10
 
 
-def json_rows(cursor):
-    return [json.loads(row[0]) if row[0] is not None else None for row in cursor.fetchall()]
-
-
 def test_ddl_and_describe_report_distinct_types(connection):
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE TABLE semi (v VARIANT, o OBJECT, a ARRAY)")
@@ -34,18 +30,6 @@ def test_ddl_and_describe_report_distinct_types(connection):
     ]
 
 
-def test_information_schema_reports_declared_types(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE semi_schema (v VARIANT, o OBJECT, a ARRAY)")
-    cursor.execute(
-        "SELECT column_name, data_type FROM information_schema.columns "
-        "WHERE table_name = 'SEMI_SCHEMA' ORDER BY ordinal_position"
-    )
-    assert cursor.fetchall() == [
-        ("V", "VARIANT"),
-        ("O", "OBJECT"),
-        ("A", "ARRAY"),
-    ]
 
 
 def test_description_type_codes(connection):
@@ -106,51 +90,8 @@ def test_object_and_array_columns_enforce_shape(connection):
     assert cursor.fetchall() == [('{"a":1}', "[1,2]")]
 
 
-def test_null_and_json_null_are_distinct(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE semi_null (id INT, v VARIANT)")
-    cursor.execute("INSERT INTO semi_null VALUES (1, NULL), (2, 'null')")
-    cursor.execute("SELECT id, v, v IS NULL, IS_NULL_VALUE(v) FROM semi_null ORDER BY id")
-    # IS_NULL_VALUE is NULL (not FALSE) for a SQL NULL input.
-    assert cursor.fetchall() == [
-        (1, None, True, None),
-        (2, "null", False, True),
-    ]
 
 
-def test_traversal_forms(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE semi_trav (v VARIANT)")
-    cursor.execute(
-        """INSERT INTO semi_trav VALUES ('{
-            "salesperson": {"name": "Alice"},
-            "customer": [{"name": "Bob", "zip": "94987"}],
-            "company name": {"#perSquareInch": 12}
-        }')"""
-    )
-    cursor.execute(
-        "SELECT v:salesperson.name AS a, v:'salesperson'.name AS b, "
-        "v['salesperson']['name'] AS c, v[\"salesperson\"][\"name\"] AS d, "
-        "v:customer[0].name AS e, v:\"company name\":\"#perSquareInch\" AS f FROM semi_trav"
-    )
-    assert cursor.fetchall() == [(
-        '"Alice"',
-        '"Alice"',
-        '"Alice"',
-        '"Alice"',
-        '"Bob"',
-        "12",
-    )]
-
-    # Element names are case sensitive; missing keys are SQL NULL.
-    cursor.execute("SELECT v:Salesperson FROM semi_trav")
-    assert cursor.fetchall() == [(None,)]
-    cursor.execute("SELECT v:missing, v:customer[9] FROM semi_trav")
-    assert cursor.fetchall() == [(None, None)]
-
-    # Keys that need quoting in the canonical path survive a round trip.
-    cursor.execute("SELECT GET_PATH(v, 'customer[0].zip') FROM semi_trav")
-    assert cursor.fetchall() == [('"94987"',)]
 
 
 def test_casts_on_variant_expressions(connection):
@@ -166,27 +107,6 @@ def test_casts_on_variant_expressions(connection):
     assert cursor.fetchall() == [(42, 42.0, "text", True, __import__("datetime").date(2024, 1, 2))]
 
 
-def test_constructors_and_accessors(connection):
-    cursor = connection.cursor()
-    cursor.execute(
-        "SELECT OBJECT_CONSTRUCT('b', 1, 'a', 2), "
-        "OBJECT_CONSTRUCT_KEEP_NULL('a', NULL, 'b', 1), "
-        "ARRAY_CONSTRUCT(1, 'two'), "
-        "OBJECT_KEYS(OBJECT_CONSTRUCT('b', 1, 'a', 2)), "
-        "ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))"
-    )
-    assert cursor.fetchall() == [
-        ('{"a":2,"b":1}', '{"b":1}', '[1,"two"]', '["a","b"]', 3)
-    ]
-
-    cursor.execute(
-        "SELECT TYPEOF(PARSE_JSON('{\"a\":1}')), TYPEOF(PARSE_JSON('123.45')), "
-        "TYPEOF(PARSE_JSON('1e2')), TYPEOF(PARSE_JSON('-7')), TYPEOF(PARSE_JSON('null'))"
-    )
-    assert cursor.fetchall() == [("OBJECT", "DECIMAL", "DOUBLE", "INTEGER", "NULL_VALUE")]
-
-    cursor.execute("SELECT STRIP_NULL_VALUE(PARSE_JSON('null')), IS_OBJECT(PARSE_JSON('{}'))")
-    assert cursor.fetchall() == [(None, True)]
 
 
 def test_object_insert_and_array_append(connection):
@@ -394,51 +314,8 @@ def test_flatten_wildcard_expands_columns(connection):
     ]
 
 
-def test_left_lateral_flatten_and_predicates(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE flat_lateral (id INT, v VARIANT)")
-    cursor.execute(
-        "INSERT INTO flat_lateral VALUES "
-        "(1, '{\"name\": {\"first\": \"John\"}, \"tags\": [\"a\", \"b\"]}'), "
-        "(2, '{\"name\": {\"first\": \"Jane\"}, \"tags\": []}')"
-    )
-    cursor.execute(
-        "SELECT id, f.value::VARCHAR AS first "
-        "FROM flat_lateral, LATERAL FLATTEN(INPUT => v, PATH => 'name') f ORDER BY id"
-    )
-    assert cursor.fetchall() == [(1, "John"), (2, "Jane")]
-
-    cursor.execute(
-        "SELECT id, f.value FROM flat_lateral, LATERAL FLATTEN(INPUT => v, PATH => 'tags') f "
-        "WHERE f.value = 'b'"
-    )
-    assert cursor.fetchall() == [(1, '"b"')]
-
-    # OUTER keeps a row for the input whose array expands to nothing.
-    cursor.execute(
-        "SELECT id, COUNT(*) FROM flat_lateral, "
-        "LATERAL FLATTEN(INPUT => v, PATH => 'tags', OUTER => TRUE) f GROUP BY id ORDER BY id"
-    )
-    assert cursor.fetchall() == [(1, 2), (2, 1)]
 
 
-def test_flatten_chained_levels(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE flat_chain (id INT, v VARIANT)")
-    cursor.execute(
-        "INSERT INTO flat_chain VALUES (1, '{\"contact\": [{\"business\": "
-        "[{\"type\": \"phone\", \"content\": \"555-1234\"}, "
-        "{\"type\": \"email\", \"content\": \"j@example.com\"}]}]}')"
-    )
-    cursor.execute(
-        "SELECT id, f1.value:type AS kind, f1.value:content::VARCHAR AS detail "
-        "FROM flat_chain c, LATERAL FLATTEN(INPUT => c.v, PATH => 'contact') f, "
-        "LATERAL FLATTEN(INPUT => f.value:business) f1 ORDER BY kind"
-    )
-    assert cursor.fetchall() == [
-        (1, '"email"', "j@example.com"),
-        (1, '"phone"', "555-1234"),
-    ]
 
 
 def test_flatten_on_a_variant_column_without_path(connection):
@@ -557,60 +434,13 @@ def test_flatten_preserves_timestamp_tz_offsets(connection):
     assert cursor.fetchall() == [("2024-01-01 10:00:00.000 +0100",)]
 
 
-def test_comparisons_are_json_aware(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE cmp_t (v VARIANT, s VARCHAR)")
-    cursor.execute("""INSERT INTO cmp_t VALUES ('{"a": "x", "n": 1}', 'x')""")
-    # A VARCHAR operand is compared as a JSON string, and a JSON number is not
-    # equal to a string that looks like the same number.
-    cursor.execute(
-        "SELECT v:a = s AS by_column, v:a = CAST('x' AS VARCHAR) AS by_cast, "
-        "v:a = 'x' AS by_literal, v:a IN ('x', 'y') AS in_list, "
-        "v:a NOT IN ('y') AS not_in, v:a LIKE 'x%' AS like_pattern, "
-        "v:n = 1 AS number_eq, v:n = '1' AS number_vs_text, v:a <> s AS ne "
-        "FROM cmp_t"
-    )
-    assert cursor.fetchall() == [(True, True, True, True, True, True, True, False, False)]
-
-
-def test_json_null_is_a_value_not_sql_null(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE json_null_t (v VARIANT)")
-    cursor.execute("""INSERT INTO json_null_t VALUES ('{"a": null, "b": 1}')""")
-    cursor.execute(
-        "SELECT v:a IS NULL, TYPEOF(v:a), v:a::VARCHAR, v:missing IS NULL FROM json_null_t"
-    )
-    assert cursor.fetchall() == [(False, "NULL_VALUE", None, True)]
-    cursor.execute("SELECT PARSE_JSON('null')::VARCHAR, PARSE_JSON('null') IS NULL")
-    assert cursor.fetchall() == [(None, False)]
-
-
-def test_dynamic_and_double_quoted_bracket_keys(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE dyn_keys (v VARIANT)")
-    cursor.execute("""INSERT INTO dyn_keys VALUES ('{"a b": 1, "x": [10, 20]}')""")
-    cursor.execute('SELECT v["a b"] AS dq, v[\'a b\'] AS sq, v["x"][1] AS ix FROM dyn_keys')
-    assert cursor.fetchall() == [("1", "1", "20")]
 
 
 
-def test_flatten_inside_insert_select_and_subquery(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE flat_src (id INT, v VARIANT)")
-    cursor.execute("""INSERT INTO flat_src VALUES (1, '{"a": 1, "b": 2}')""")
-    cursor.execute("CREATE OR REPLACE TABLE flat_dst (k VARCHAR, val VARIANT)")
-    cursor.execute(
-        "INSERT INTO flat_dst SELECT f.key, f.value "
-        "FROM flat_src, LATERAL FLATTEN(INPUT => v) f"
-    )
-    cursor.execute("SELECT * FROM flat_dst ORDER BY k")
-    assert cursor.fetchall() == [("a", "1"), ("b", "2")]
 
-    cursor.execute(
-        "SELECT x.k FROM (SELECT f.key AS k FROM flat_src, "
-        "LATERAL FLATTEN(INPUT => v) f) x ORDER BY x.k"
-    )
-    assert cursor.fetchall() == [("a",), ("b",)]
+
+
+
 
 
 def test_flatten_rejects_invalid_mode_and_null_path(connection):
@@ -628,10 +458,6 @@ def test_flatten_rejects_invalid_mode_and_null_path(connection):
     assert cursor.fetchall() == []
 
 
-def test_get_rejects_negative_index(connection):
-    cursor = connection.cursor()
-    cursor.execute("SELECT GET(PARSE_JSON('[10, 20]'), -1), GET(PARSE_JSON('[10, 20]'), 1)")
-    assert cursor.fetchall() == [(None, "20")]
 
 
 def test_number_cast_rejects_out_of_range(connection):

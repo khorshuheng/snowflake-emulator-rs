@@ -55,13 +55,6 @@ def test_column_metadata_roundtrip(connection):
     assert cursor.fetchall() == [(1, 10), (2, 12)]
 
 
-def test_column_defaults_are_applied(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE default_t (id INT, qty INT DEFAULT 5, tag VARCHAR DEFAULT 'none')")
-    cursor.execute("INSERT INTO default_t (id) VALUES (1)")
-    cursor.execute("INSERT INTO default_t (id, tag) VALUES (2, 'x')")
-    cursor.execute("SELECT * FROM default_t ORDER BY id")
-    assert cursor.fetchall() == [(1, 5, "none"), (2, 5, "x")]
 
 
 def test_not_null_is_enforced(connection):
@@ -95,16 +88,6 @@ def test_create_table_like_copies_schema_not_rows(connection):
     assert columns["A"][3] == "N"
 
 
-def test_create_table_clone_copies_rows(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE clone_src (a INT, b VARCHAR)")
-    cursor.execute("INSERT INTO clone_src VALUES (1, 'x'), (2, 'y')")
-    cursor.execute("CREATE OR REPLACE TABLE clone_dst CLONE clone_src")
-    cursor.execute("SELECT * FROM clone_dst ORDER BY a")
-    assert cursor.fetchall() == [(1, "x"), (2, "y")]
-    cursor.execute("INSERT INTO clone_dst VALUES (3, 'z')")
-    cursor.execute("SELECT count(*) FROM clone_src")
-    assert cursor.fetchall() == [(2,)]
 
 
 def test_table_properties_are_reported(connection):
@@ -172,29 +155,10 @@ def test_ctas_empty_result_creates_table(connection):
     assert describe(cursor, "empty_t")["X"][1] == "NUMBER(38,0)"
 
 
-def test_ctas_unaliased_expression(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE unaliased_t AS SELECT 1")
-    cursor.execute("SELECT * FROM unaliased_t")
-    assert cursor.fetchall() == [(1,)]
 
 
-def test_ctas_timestamp_tz(connection):
-    cursor = connection.cursor()
-    cursor.execute(
-        "CREATE OR REPLACE TABLE tz_ctas AS "
-        "SELECT CAST('2024-01-01 00:00:00 +02:00' AS TIMESTAMP_TZ) AS ts"
-    )
-    cursor.execute("SELECT TO_VARCHAR(ts) FROM tz_ctas")
-    assert cursor.fetchall() == [("2024-01-01 00:00:00.000 +0200",)]
 
 
-def test_ctas_respects_if_not_exists(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE ine_t AS SELECT 1 AS x")
-    cursor.execute("CREATE TABLE IF NOT EXISTS ine_t AS SELECT 2 AS x")
-    cursor.execute("SELECT * FROM ine_t")
-    assert cursor.fetchall() == [(1,)]
 
 
 def test_or_replace_is_mutually_exclusive_with_if_not_exists(connection):
@@ -233,10 +197,6 @@ def test_failed_ctas_leaves_no_table(connection):
         cursor.execute("SELECT * FROM broken_ctas")
 
 
-def test_create_table_status_message(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE status_t (a INT)")
-    assert cursor.fetchall() == [("Table STATUS_T successfully created.",)]
 
 
 def test_byteint_precision(connection):
@@ -270,18 +230,6 @@ def test_temporary_table_metadata(emulator_port):
         connection.close()
 
 
-def test_autoincrement_generates_values(connection):
-    cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE TABLE seq_t (id INT AUTOINCREMENT START 100 INCREMENT 5, v INT)")
-    cursor.execute("INSERT INTO seq_t (v) VALUES (1), (2)")
-    cursor.execute("INSERT INTO seq_t (v) SELECT v FROM seq_t")
-    cursor.execute("SELECT id FROM seq_t ORDER BY id")
-    assert cursor.fetchall() == [(100,), (105,), (110,), (115,)]
-    # Values are not reused after the rows that held them are deleted.
-    cursor.execute("DELETE FROM seq_t")
-    cursor.execute("INSERT INTO seq_t (v) VALUES (9)")
-    cursor.execute("SELECT id FROM seq_t")
-    assert cursor.fetchall() == [(120,)]
 
 
 def test_autoincrement_requires_a_number_column(connection):

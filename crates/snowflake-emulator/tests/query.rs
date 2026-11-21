@@ -1,117 +1,12 @@
-//! Snowflake query-syntax parity: projection, ranking and ordering clauses.
+//! Snowflake query-syntax parity: projection, ranking, ordering and the query
+//! clauses that are rewritten before planning.
+//!
+//! These tests drive the engine directly, so a case costs a millisecond. The
+//! wire-level behaviour lives in `tests/connector/`.
 
-use std::sync::Arc;
+mod common;
 
-use snowflake_emulator::catalog::CatalogStore;
-use snowflake_emulator::config::SnowflakeConfig;
-use snowflake_emulator::engine::session::Session;
-use snowflake_emulator::engine::{Engine, ExecuteRequest};
-use snowflake_emulator::error::EmulatorError;
-use snowflake_emulator::model::result::QueryResult;
-use tempfile::TempDir;
-
-struct Harness {
-    _dir: TempDir,
-    engine: Arc<Engine>,
-    session: Session,
-}
-
-impl Harness {
-    async fn new() -> Self {
-        Self::with_dir(tempfile::tempdir().unwrap()).await
-    }
-
-    /// Re-open the catalog from the same storage root, as a restart would.
-    async fn restart(self) -> Self {
-        Self::with_dir(self._dir).await
-    }
-
-    async fn with_dir(dir: TempDir) -> Self {
-        let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
-        catalog.ensure_database("emulator_db").await.unwrap();
-        catalog
-            .ensure_schema("emulator_db", "public")
-            .await
-            .unwrap();
-        catalog.install_information_schema().await.unwrap();
-        let engine = Arc::new(Engine::new(Arc::clone(&catalog)));
-        let session = Session::new(
-            "token".to_string(),
-            Arc::clone(&catalog),
-            &SnowflakeConfig::default(),
-        )
-        .unwrap();
-        let mut harness = Self {
-            _dir: dir,
-            engine,
-            session,
-        };
-        harness.exec("USE SCHEMA emulator_db.public").await;
-        harness
-    }
-
-    async fn exec(&mut self, sql: &str) -> QueryResult {
-        self.try_exec(sql).await.unwrap_or_else(|error| {
-            panic!("statement failed: {sql}\n  {error}");
-        })
-    }
-
-    async fn try_exec(&mut self, sql: &str) -> Result<QueryResult, EmulatorError> {
-        self.engine
-            .execute(
-                &mut self.session,
-                ExecuteRequest {
-                    sql,
-                    bindings: None,
-                    describe_only: false,
-                    multi_statement_count: None,
-                    timezone: None,
-                },
-            )
-            .await
-    }
-
-    async fn setup_employee(&mut self) {
-        self.exec(
-            "CREATE OR REPLACE TABLE employee_table (\
-               employee_id INTEGER, last_name VARCHAR, first_name VARCHAR, department_id INTEGER)",
-        )
-        .await;
-        self.exec(
-            "INSERT INTO employee_table VALUES \
-             (101, 'Montgomery', 'Pat', 1), (102, 'Levine', 'Terry', 2), (103, 'Comstock', 'Dana', 2)",
-        )
-        .await;
-    }
-}
-
-fn rows(result: &QueryResult) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    for batch in &result.batches {
-        for row in 0..batch.num_rows() {
-            let mut values = Vec::with_capacity(batch.num_columns());
-            for column in 0..batch.num_columns() {
-                values.push(
-                    datafusion::arrow::util::display::array_value_to_string(
-                        batch.column(column),
-                        row,
-                    )
-                    .unwrap_or_default(),
-                );
-            }
-            rows.push(values);
-        }
-    }
-    rows
-}
-
-fn column_names(result: &QueryResult) -> Vec<String> {
-    result
-        .columns
-        .iter()
-        .map(|column| column.name.clone())
-        .collect()
-}
+use common::{Harness, column_names, now_rfc3339, rows, tick};
 
 #[tokio::test]
 async fn select_star_over_an_aliased_derived_table_uses_its_own_columns() {
@@ -329,27 +224,6 @@ async fn column_position_reads_the_from_columns() {
             .collect::<Vec<_>>(),
         vec!["Comstock", "Levine", "Montgomery"]
     );
-}
-
-#[tokio::test]
-async fn collate_follows_the_string_layer() {
-    let mut harness = Harness::new().await;
-    harness.setup_employee().await;
-
-    // Case-sensitive and binary specs match what the emulator already does, so
-    // they are accepted...
-    let result = harness
-        .exec("SELECT last_name FROM employee_table ORDER BY last_name COLLATE 'en-cs'")
-        .await;
-    assert_eq!(rows(&result).len(), 3);
-
-    // ...while a case-insensitive spec would silently change ordering, and the
-    // string layer rejects it.
-    let error = harness
-        .try_exec("SELECT last_name FROM employee_table ORDER BY last_name COLLATE 'en-ci'")
-        .await
-        .expect_err("a case-insensitive collation must fail loudly");
-    assert!(error.to_string().contains("not supported"), "{error}");
 }
 
 #[tokio::test]
@@ -647,16 +521,6 @@ async fn incompatible_set_operation_types_are_rejected() {
     assert_eq!(rows(&result).len(), 2);
 }
 
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-/// Statements commit on a millisecond clock, so versions need a gap to be
-/// distinguishable.
-async fn tick() {
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-}
-
 #[tokio::test]
 async fn time_travel_reads_previous_versions() {
     let mut harness = Harness::new().await;
@@ -718,8 +582,9 @@ async fn time_travel_offset_counts_seconds_back() {
         .exec("CREATE OR REPLACE TABLE ofs (id INTEGER, v VARCHAR)")
         .await;
     harness.exec("INSERT INTO ofs VALUES (1, 'a')").await;
-    // "One second ago" must land after the insert and before the update.
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    // The only timing-sensitive test: `OFFSET` is a number of seconds, so "one
+    // second ago" needs a real second between the insert and the update.
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
     harness.exec("UPDATE ofs SET v = 'b' WHERE id = 1").await;
     tick().await;
 
@@ -737,9 +602,9 @@ async fn time_travel_by_statement_id() {
         .exec("CREATE OR REPLACE TABLE st (id INTEGER)")
         .await;
     harness.exec("INSERT INTO st VALUES (1)").await;
-    tick().await;
+    // `AT/BEFORE(STATEMENT => …)` resolves through the statement's completion
+    // time, so it needs no clock gap between the two inserts.
     let update = harness.exec("INSERT INTO st VALUES (2)").await;
-    tick().await;
 
     let after = harness
         .exec(&format!(

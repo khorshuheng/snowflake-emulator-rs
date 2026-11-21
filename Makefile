@@ -18,8 +18,14 @@ check:
 test:
 	cargo test --all-targets --locked
 
+# `pytest-xdist` is optional: with it installed the suite runs one emulator per
+# worker. Without it the same tests run serially.
 test-python:
-	$(PYTHON) -m pytest tests/connector -q
+	@if $(PYTHON) -c "import xdist" >/dev/null 2>&1; then \
+		$(PYTHON) -m pytest tests/connector -q -n auto; \
+	else \
+		$(PYTHON) -m pytest tests/connector -q; \
+	fi
 
 run:
 	cargo run --locked -- --host 127.0.0.1 --port 8000

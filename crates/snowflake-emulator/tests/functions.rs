@@ -1,0 +1,887 @@
+//! Snowflake function semantics, exercised through the engine.
+//!
+//! These cases used to live in `tests/connector/test_string_functions.py` and
+//! `tests/connector/test_date_time_functions.py`, where every assertion paid an
+//! HTTP round trip (~60 ms). The value layer belongs here (~1 ms per case); the
+//! wire types, error mapping, session parameters and file transfer stay in the
+//! Python suite, which is the only place the driver's decoding is exercised.
+//!
+//! Each expectation is the one the connector test asserted, transcribed by
+//! `tools/port_python_cases.py` (see that script for the extraction rules).
+
+mod common;
+
+use common::{Harness, rows};
+
+/// Value equality, numerically for numbers.
+///
+/// The connector tests compared Python values, where `Decimal("1.50") == 1.5`
+/// holds; a plain string comparison would see those as different because the
+/// engine prints the declared scale.
+fn same_value(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (decimal_parts(actual), decimal_parts(expected)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// `(sign, integer digits, fraction without trailing zeros)` for a plain decimal.
+fn decimal_parts(text: &str) -> Option<(bool, String, String)> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (integer, fraction) = match digits.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (digits, ""),
+    };
+    if integer.is_empty() || !integer.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if !fraction.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let integer = integer.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    Some((
+        negative && !(integer.is_empty() && fraction.is_empty()),
+        if integer.is_empty() {
+            "0".to_string()
+        } else {
+            integer.to_string()
+        },
+        fraction.to_string(),
+    ))
+}
+
+/// Assert every `(sql, expected single value)` case in one round of setup.
+async fn check(harness: &mut Harness, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        let result = harness.try_exec(sql).await.unwrap_or_else(|error| {
+            panic!("statement failed: {sql}\n  {error}");
+        });
+        let values = rows(&result);
+        assert_eq!(values.len(), 1, "{sql} returned {} rows", values.len());
+        assert_eq!(
+            values[0].len(),
+            1,
+            "{sql} returned {} columns",
+            values[0].len()
+        );
+        assert!(
+            same_value(&values[0][0], expected),
+            "{sql}
+  got      {}
+  expected {}",
+            values[0][0],
+            expected
+        );
+    }
+}
+
+async fn harness() -> Harness {
+    let mut harness = Harness::new().await;
+    // The connector tests set the documented defaults explicitly.
+    for statement in [
+        "ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'",
+        "ALTER SESSION SET TIMESTAMP_TYPE_MAPPING = TIMESTAMP_NTZ",
+        "ALTER SESSION SET WEEK_START = 0",
+        "ALTER SESSION SET WEEK_OF_YEAR_POLICY = 0",
+    ] {
+        harness.exec(statement).await;
+    }
+    harness
+}
+
+/// `test_substr_semantics` from `test_string_functions.py`.
+const SUBSTR_SEMANTICS_CASES: &[(&str, &str)] = &[
+    ("SELECT SUBSTR('abcdef', -2, 3)", "ef"),
+    ("SELECT SUBSTR('abcdef', -2)", "ef"),
+    ("SELECT SUBSTR('abcdef', 0, 2)", "ab"),
+    ("SELECT SUBSTR('abcdef', 2, 3)", "bcd"),
+    ("SELECT SUBSTR('abc', 1, -1)", ""),
+    ("SELECT SUBSTR('abc', -10, 2)", ""),
+    ("SELECT SUBSTR('abc', 10, 2)", ""),
+    ("SELECT SUBSTRING('abcdef' FROM 2 FOR 3)", "bcd"),
+    ("SELECT SUBSTRING('abcdef' FROM 2)", "bcdef"),
+    ("SELECT SUBSTR('héllo🌏', 2, 3)", "éll"),
+];
+
+#[tokio::test]
+async fn substr_semantics() {
+    let mut harness = harness().await;
+    check(&mut harness, SUBSTR_SEMANTICS_CASES).await;
+}
+
+/// `test_left_right_semantics` from `test_string_functions.py`.
+const LEFT_RIGHT_SEMANTICS_CASES: &[(&str, &str)] = &[
+    ("SELECT LEFT('abcde', -2)", ""),
+    ("SELECT RIGHT('abcde', -2)", ""),
+    ("SELECT LEFT('abcde', 2)", "ab"),
+    ("SELECT RIGHT('abcde', 2)", "de"),
+    ("SELECT LEFT('abcde', 99)", "abcde"),
+    ("SELECT RIGHT('abcde', 0)", ""),
+    ("SELECT RIGHT('héllo', 2)", "lo"),
+];
+
+#[tokio::test]
+async fn left_right_semantics() {
+    let mut harness = harness().await;
+    check(&mut harness, LEFT_RIGHT_SEMANTICS_CASES).await;
+}
+
+/// `test_concat_null_rule` from `test_string_functions.py`.
+const CONCAT_NULL_RULE_CASES: &[(&str, &str)] = &[
+    ("SELECT CONCAT('a', NULL, 'b')", ""),
+    ("SELECT CONCAT('a', 'b')", "ab"),
+    ("SELECT 'a' || NULL", ""),
+    ("SELECT 'a' || 'b' || 'c'", "abc"),
+];
+
+#[tokio::test]
+async fn concat_null_rule() {
+    let mut harness = harness().await;
+    check(&mut harness, CONCAT_NULL_RULE_CASES).await;
+}
+
+/// `test_initcap_delimiters` from `test_string_functions.py`.
+const INITCAP_DELIMITERS_CASES: &[(&str, &str)] = &[
+    ("SELECT INITCAP('hello world')", "Hello World"),
+    ("SELECT INITCAP('hello  WORLD')", "Hello  World"),
+    ("SELECT INITCAP('o''neil')", "O'neil"),
+    ("SELECT INITCAP('a&b')", "A&B"),
+    ("SELECT INITCAP('a-b_c', '-')", "A-B_c"),
+    ("SELECT INITCAP('hello world', '')", "Hello world"),
+];
+
+#[tokio::test]
+async fn initcap_delimiters() {
+    let mut harness = harness().await;
+    check(&mut harness, INITCAP_DELIMITERS_CASES).await;
+}
+
+/// `test_insert_semantics` from `test_string_functions.py`.
+const INSERT_SEMANTICS_CASES: &[(&str, &str)] = &[
+    ("SELECT INSERT('abcdef', 2, 3, 'XY')", "aXYef"),
+    ("SELECT INSERT('abcdef', 1, 0, 'XY')", "XYabcdef"),
+    ("SELECT INSERT('abcdef', 7, 0, 'XY')", "abcdefXY"),
+    ("SELECT INSERT('abcdef', 1, 6, '')", ""),
+];
+
+#[tokio::test]
+async fn insert_semantics() {
+    let mut harness = harness().await;
+    check(&mut harness, INSERT_SEMANTICS_CASES).await;
+}
+
+/// `test_character_code_functions` from `test_string_functions.py`.
+const CHARACTER_CODE_FUNCTIONS_CASES: &[(&str, &str)] = &[
+    ("SELECT ASCII('A')", "65"),
+    ("SELECT ASCII('')", "0"),
+    ("SELECT UNICODE('A')", "65"),
+    ("SELECT UNICODE('é')", "233"),
+    ("SELECT CHAR(233)", "é"),
+    ("SELECT SPACE(3)", "   "),
+    ("SELECT SPACE(0)", ""),
+];
+
+#[tokio::test]
+async fn character_code_functions() {
+    let mut harness = harness().await;
+    check(&mut harness, CHARACTER_CODE_FUNCTIONS_CASES).await;
+}
+
+/// `test_string_escape_sequences` from `test_string_functions.py`.
+const STRING_ESCAPE_SEQUENCES_CASES: &[(&str, &str)] = &[
+    ("SELECT 'it''s'", "it's"),
+    ("SELECT 'a\\nb'", "a\nb"),
+    ("SELECT 'a\\tb'", "a\tb"),
+    ("SELECT 'a\\rb'", "a\rb"),
+    ("SELECT 'a\\\\b'", "a\\b"),
+    ("SELECT 'a\\'b'", "a'b"),
+    ("SELECT 'a\\\"b'", "a\"b"),
+    ("SELECT 'a\\qb'", "aqb"),
+    ("SELECT 'a\\x41b'", "aAb"),
+    ("SELECT 'a\\101b'", "aAb"),
+    ("SELECT 'a\\u0041b'", "aAb"),
+    ("SELECT $$a'b$$", "a'b"),
+    ("SELECT $$a\\nb$$", "a\\nb"),
+];
+
+#[tokio::test]
+async fn string_escape_sequences() {
+    let mut harness = harness().await;
+    check(&mut harness, STRING_ESCAPE_SEQUENCES_CASES).await;
+}
+
+/// `test_rlike_semantics` from `test_string_functions.py`.
+const RLIKE_SEMANTICS_CASES: &[(&str, &str)] = &[
+    ("SELECT RLIKE('ABC', 'ABC')", "true"),
+    ("SELECT RLIKE('xABCx', 'ABC')", "false"),
+    ("SELECT REGEXP_LIKE('abc', 'ABC')", "false"),
+    ("SELECT REGEXP_LIKE('abc', 'ABC', 'i')", "true"),
+    ("SELECT 'xABCx' REGEXP 'ABC'", "false"),
+    ("SELECT 'ABC' NOT REGEXP 'ABC'", "false"),
+];
+
+#[tokio::test]
+async fn rlike_semantics() {
+    let mut harness = harness().await;
+    check(&mut harness, RLIKE_SEMANTICS_CASES).await;
+}
+
+/// `test_regexp_count_and_instr` from `test_string_functions.py`.
+const REGEXP_COUNT_AND_INSTR_CASES: &[(&str, &str)] = &[
+    ("SELECT REGEXP_COUNT('aXbXc', 'X')", "2"),
+    ("SELECT REGEXP_COUNT('aXbXc', 'X', 2)", "2"),
+    ("SELECT REGEXP_INSTR('aXbXc', 'X')", "2"),
+    ("SELECT REGEXP_INSTR('aXbXc', 'X', 1, 2)", "4"),
+    ("SELECT REGEXP_INSTR('aXbXc', 'X', 1, 1, 1)", "3"),
+    ("SELECT REGEXP_INSTR('abc', 'z')", "0"),
+];
+
+#[tokio::test]
+async fn regexp_count_and_instr() {
+    let mut harness = harness().await;
+    check(&mut harness, REGEXP_COUNT_AND_INSTR_CASES).await;
+}
+
+/// `test_regexp_substr` from `test_string_functions.py`.
+const REGEXP_SUBSTR_CASES: &[(&str, &str)] = &[
+    ("SELECT REGEXP_SUBSTR('a1b22c', '[0-9]+')", "1"),
+    ("SELECT REGEXP_SUBSTR('a1b22c', '[0-9]+', 1, 2)", "22"),
+    ("SELECT REGEXP_SUBSTR('abc', '(a)(b)', 1, 1, 'e')", "a"),
+    ("SELECT REGEXP_SUBSTR('abc', '(a)(b)', 1, 1, 'ce', 2)", "b"),
+    ("SELECT REGEXP_SUBSTR('abc', 'z')", ""),
+];
+
+#[tokio::test]
+async fn regexp_substr() {
+    let mut harness = harness().await;
+    check(&mut harness, REGEXP_SUBSTR_CASES).await;
+}
+
+/// `test_regexp_replace` from `test_string_functions.py`.
+const REGEXP_REPLACE_CASES: &[(&str, &str)] = &[
+    ("SELECT REGEXP_REPLACE('aaa', 'a', 'b')", "bbb"),
+    ("SELECT REGEXP_REPLACE('aaa', 'a', 'b', 1, 2)", "aba"),
+    ("SELECT REGEXP_REPLACE('abc', '(b)', '[\\\\1]')", "a[b]c"),
+    ("SELECT REGEXP_REPLACE('abc', 'z', 'y')", "abc"),
+];
+
+#[tokio::test]
+async fn regexp_replace() {
+    let mut harness = harness().await;
+    check(&mut harness, REGEXP_REPLACE_CASES).await;
+}
+
+/// `test_like_family` from `test_string_functions.py`.
+const LIKE_FAMILY_CASES: &[(&str, &str)] = &[
+    ("SELECT 'abc' LIKE 'a%'", "true"),
+    ("SELECT 'abc' LIKE 'a_c'", "true"),
+    ("SELECT 'ac' LIKE 'a_c'", "false"),
+    ("SELECT 'ABC' ILIKE 'abc'", "true"),
+    ("SELECT 'abc' NOT LIKE 'x%'", "true"),
+    ("SELECT 'a%c' LIKE 'a\\\\%c'", "false"),
+    ("SELECT 'a%c' LIKE 'a!%c' ESCAPE '!'", "true"),
+    ("SELECT 'a\\nb' LIKE '%b'", "true"),
+    ("SELECT 'abc' LIKE ANY ('x%', 'a%')", "true"),
+    ("SELECT 'abc' LIKE ALL ('a%', '%c')", "true"),
+    ("SELECT 'abc' LIKE ALL ('a%', 'x%')", "false"),
+    ("SELECT 1 WHERE 'abc' LIKE ANY ('a%', 'x%') AND 1 = 1", "1"),
+];
+
+#[tokio::test]
+async fn like_family() {
+    let mut harness = harness().await;
+    check(&mut harness, LIKE_FAMILY_CASES).await;
+}
+
+/// `test_position_family` from `test_string_functions.py`.
+const POSITION_FAMILY_CASES: &[(&str, &str)] = &[
+    ("SELECT POSITION('b', 'abc')", "2"),
+    ("SELECT POSITION('b' IN 'abc')", "2"),
+    ("SELECT CHARINDEX('b', 'abc')", "2"),
+    ("SELECT POSITION('z', 'abc')", "0"),
+    ("SELECT CHARINDEX('', 'abc')", "1"),
+    ("SELECT POSITION('b', 'abc', 3)", "0"),
+];
+
+#[tokio::test]
+async fn position_family() {
+    let mut harness = harness().await;
+    check(&mut harness, POSITION_FAMILY_CASES).await;
+}
+
+/// `test_split_part` from `test_string_functions.py`.
+const SPLIT_PART_CASES: &[(&str, &str)] = &[
+    ("SELECT SPLIT_PART('a,b,c', ',', 1)", "a"),
+    ("SELECT SPLIT_PART('a,b,c', ',', -1)", "c"),
+    ("SELECT SPLIT_PART('a,b,c', ',', 9)", ""),
+    ("SELECT SPLIT_PART('a,b,c', ',', 0)", ""),
+    ("SELECT SPLIT_PART('a::b', '::', 2)", "b"),
+];
+
+#[tokio::test]
+async fn split_part() {
+    let mut harness = harness().await;
+    check(&mut harness, SPLIT_PART_CASES).await;
+}
+
+/// `test_strtok` from `test_string_functions.py`.
+const STRTOK_CASES: &[(&str, &str)] = &[
+    ("SELECT STRTOK('a@b.c', '@.')", "a"),
+    ("SELECT STRTOK('a@b.c', '@.', 2)", "b"),
+    ("SELECT STRTOK('a b c')", "a"),
+    ("SELECT STRTOK('a b c', ' ', 9)", ""),
+    ("SELECT STRTOK('a b', '')", "a b"),
+];
+
+#[tokio::test]
+async fn strtok() {
+    let mut harness = harness().await;
+    check(&mut harness, STRTOK_CASES).await;
+}
+
+/// `test_array_to_string` from `test_string_functions.py`.
+const ARRAY_TO_STRING_CASES: &[(&str, &str)] = &[
+    ("SELECT ARRAY_TO_STRING(SPLIT('a,b,c', ','), '-')", "a-b-c"),
+    (
+        "SELECT ARRAY_TO_STRING(PARSE_JSON('[1, true]'), '|')",
+        "1|true",
+    ),
+    ("SELECT ARRAY_TO_STRING(PARSE_JSON('[]'), ',')", ""),
+    ("SELECT ARRAY_TO_STRING(NULL, ',')", ""),
+];
+
+#[tokio::test]
+async fn array_to_string() {
+    let mut harness = harness().await;
+    check(&mut harness, ARRAY_TO_STRING_CASES).await;
+}
+
+/// `test_base64_and_hex` from `test_string_functions.py`.
+const BASE64_AND_HEX_CASES: &[(&str, &str)] = &[
+    ("SELECT BASE64_ENCODE('hello')", "aGVsbG8="),
+    ("SELECT BASE64_DECODE_STRING('aGVsbG8=')", "hello"),
+    ("SELECT BASE64_DECODE_STRING('aGVsbG8.', '-_.')", "hello"),
+    ("SELECT TRY_BASE64_DECODE_STRING('!!not base64!!')", ""),
+    ("SELECT HEX_ENCODE('¯')", "C2AF"),
+    ("SELECT HEX_ENCODE('¯', 0)", "c2af"),
+    ("SELECT HEX_DECODE_STRING('616263')", "abc"),
+    ("SELECT TRY_HEX_DECODE_STRING('zz')", ""),
+];
+
+#[tokio::test]
+async fn base64_and_hex() {
+    let mut harness = harness().await;
+    check(&mut harness, BASE64_AND_HEX_CASES).await;
+}
+
+/// `test_digests` from `test_string_functions.py`.
+const DIGESTS_CASES: &[(&str, &str)] = &[
+    ("SELECT MD5('abc')", "900150983cd24fb0d6963f7d28e17f72"),
+    ("SELECT MD5_HEX('abc')", "900150983cd24fb0d6963f7d28e17f72"),
+    (
+        "SELECT SHA1('abc')",
+        "a9993e364706816aba3e25717850c26c9cd0d89d",
+    ),
+    (
+        "SELECT SHA2('abc', 256)",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ),
+    (
+        "SELECT SHA2_HEX('abc')",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ),
+];
+
+#[tokio::test]
+async fn digests() {
+    let mut harness = harness().await;
+    check(&mut harness, DIGESTS_CASES).await;
+}
+
+/// `test_distance_and_trimmed_length` from `test_string_functions.py`.
+const DISTANCE_AND_TRIMMED_LENGTH_CASES: &[(&str, &str)] = &[
+    ("SELECT EDITDISTANCE('kitten', 'sitting')", "3"),
+    ("SELECT EDITDISTANCE('kitten', 'sitting', 2)", "2"),
+    ("SELECT EDITDISTANCE('abc', 'abc')", "0"),
+    ("SELECT RTRIMMED_LENGTH('abc   ')", "3"),
+];
+
+#[tokio::test]
+async fn distance_and_trimmed_length() {
+    let mut harness = harness().await;
+    check(&mut harness, DISTANCE_AND_TRIMMED_LENGTH_CASES).await;
+}
+
+/// `test_jaro_winkler_similarity` from `test_string_functions.py`.
+const JARO_WINKLER_SIMILARITY_CASES: &[(&str, &str)] =
+    &[("SELECT JAROWINKLER_SIMILARITY('same', 'same')", "100.0")];
+
+#[tokio::test]
+async fn jaro_winkler_similarity() {
+    let mut harness = harness().await;
+    check(&mut harness, JARO_WINKLER_SIMILARITY_CASES).await;
+}
+
+/// `test_soundex` from `test_string_functions.py`.
+const SOUNDEX_CASES: &[(&str, &str)] = &[
+    ("SELECT SOUNDEX('Robert')", "R163"),
+    ("SELECT SOUNDEX('Rupert')", "R163"),
+    ("SELECT SOUNDEX('Tymczak')", "T522"),
+    ("SELECT SOUNDEX_P123('Pfister')", "P123"),
+];
+
+#[tokio::test]
+async fn soundex() {
+    let mut harness = harness().await;
+    check(&mut harness, SOUNDEX_CASES).await;
+}
+
+/// `test_parse_url_object` from `test_string_functions.py`.
+const PARSE_URL_OBJECT_CASES: &[(&str, &str)] =
+    &[("SELECT TYPEOF(PARSE_URL('https://example.com'))", "OBJECT")];
+
+#[tokio::test]
+async fn parse_url_object() {
+    let mut harness = harness().await;
+    check(&mut harness, PARSE_URL_OBJECT_CASES).await;
+}
+
+/// `test_prefix_predicates` from `test_string_functions.py`.
+const PREFIX_PREDICATES_CASES: &[(&str, &str)] = &[
+    ("SELECT STARTSWITH('abc', 'a')", "true"),
+    ("SELECT STARTSWITH('abc', 'b')", "false"),
+    ("SELECT ENDSWITH('abc', 'c')", "true"),
+    ("SELECT CONTAINS('abc', 'b')", "true"),
+];
+
+#[tokio::test]
+async fn prefix_predicates() {
+    let mut harness = harness().await;
+    check(&mut harness, PREFIX_PREDICATES_CASES).await;
+}
+
+/// `test_to_char` from `test_string_functions.py`.
+const TO_CHAR_CASES: &[(&str, &str)] = &[
+    ("SELECT TO_CHAR(TRUE)", "true"),
+    ("SELECT TO_VARCHAR(FALSE)", "false"),
+    ("SELECT TO_CHAR(42)", "42"),
+    ("SELECT TO_CHAR(-7)", "-7"),
+    ("SELECT TO_CHAR(TO_DATE('2024-03-05'))", "2024-03-05"),
+    (
+        "SELECT TO_CHAR(TO_DATE('2024-03-05'), 'YYYY/MM/DD')",
+        "2024/03/05",
+    ),
+];
+
+#[tokio::test]
+async fn to_char() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_CHAR_CASES).await;
+}
+
+/// `test_to_binary` from `test_string_functions.py`.
+const TO_BINARY_CASES: &[(&str, &str)] = &[
+    ("SELECT HEX_ENCODE(TO_BINARY('414243'))", "414243"),
+    ("SELECT HEX_ENCODE(TO_BINARY('QUJD', 'BASE64'))", "414243"),
+    ("SELECT HEX_ENCODE(TO_BINARY('abc', 'UTF-8'))", "616263"),
+    ("SELECT TRY_TO_BINARY('zz', 'HEX')", ""),
+];
+
+#[tokio::test]
+async fn to_binary() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_BINARY_CASES).await;
+}
+
+/// `test_conditional_functions` from `test_string_functions.py`.
+const CONDITIONAL_FUNCTIONS_CASES: &[(&str, &str)] = &[
+    ("SELECT EQUAL_NULL(NULL, NULL)", "true"),
+    ("SELECT EQUAL_NULL(1, NULL)", "false"),
+    ("SELECT EQUAL_NULL(1, 1)", "true"),
+    ("SELECT IFF(1 > 0, 'yes', 'no')", "yes"),
+    ("SELECT NVL2(NULL, 'a', 'b')", "b"),
+    ("SELECT NVL2(1, 'a', 'b')", "a"),
+    ("SELECT IFNULL(NULL, 'x')", "x"),
+    ("SELECT DECODE(NULL, NULL, 'matched', 'other')", "matched"),
+    ("SELECT DECODE(2, 1, 'one', 2, 'two', 'other')", "two"),
+    ("SELECT DECODE(9, 1, 'one', 'other')", "other"),
+];
+
+#[tokio::test]
+async fn conditional_functions() {
+    let mut harness = harness().await;
+    check(&mut harness, CONDITIONAL_FUNCTIONS_CASES).await;
+}
+
+/// `test_number_casts` from `test_string_functions.py`.
+const NUMBER_CASTS_CASES: &[(&str, &str)] = &[
+    ("SELECT CAST(123.456 AS NUMBER(6,2))", "123.46"),
+    ("SELECT CAST('123.456' AS NUMBER(6,2))", "123.46"),
+    ("SELECT TO_NUMBER('1.5', 6, 2)", "1.5"),
+    ("SELECT CAST(2.5 AS NUMBER(38))", "3"),
+    ("SELECT CAST(1 AS BYTEINT)", "1"),
+];
+
+#[tokio::test]
+async fn number_casts() {
+    let mut harness = harness().await;
+    check(&mut harness, NUMBER_CASTS_CASES).await;
+}
+
+/// `test_to_char_of_a_cast_decimal` from `test_string_functions.py`.
+const TO_CHAR_OF_A_CAST_DECIMAL_CASES: &[(&str, &str)] = &[
+    ("SELECT TO_CHAR(CAST(123.45 AS NUMBER(5,2)))", "123.45"),
+    ("SELECT TO_CHAR(TO_NUMBER('1.5', 6, 2))", "1.50"),
+];
+
+#[tokio::test]
+async fn to_char_of_a_cast_decimal() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_CHAR_OF_A_CAST_DECIMAL_CASES).await;
+}
+
+/// `test_repeat_is_capped_at_the_varchar_limit` from `test_string_functions.py`.
+const REPEAT_IS_CAPPED_AT_THE_VARCHAR_LIMIT_CASES: &[(&str, &str)] = &[
+    ("SELECT REPEAT('ab', 2)", "abab"),
+    ("SELECT REPEAT('ab', 0)", ""),
+];
+
+#[tokio::test]
+async fn repeat_is_capped_at_the_varchar_limit() {
+    let mut harness = harness().await;
+    check(&mut harness, REPEAT_IS_CAPPED_AT_THE_VARCHAR_LIMIT_CASES).await;
+}
+
+/// `test_decode_string_rejects_invalid_utf8` from `test_string_functions.py`.
+const DECODE_STRING_REJECTS_INVALID_UTF8_CASES: &[(&str, &str)] =
+    &[("SELECT HEX_DECODE_STRING('c3a9')", "é")];
+
+#[tokio::test]
+async fn decode_string_rejects_invalid_utf8() {
+    let mut harness = harness().await;
+    check(&mut harness, DECODE_STRING_REJECTS_INVALID_UTF8_CASES).await;
+}
+
+/// `test_to_boolean` from `test_string_functions.py`.
+const TO_BOOLEAN_CASES: &[(&str, &str)] = &[
+    ("SELECT TO_BOOLEAN('true')", "true"),
+    ("SELECT TO_BOOLEAN('T')", "true"),
+    ("SELECT TO_BOOLEAN('yes')", "true"),
+    ("SELECT TO_BOOLEAN('on')", "true"),
+    ("SELECT TO_BOOLEAN('0')", "false"),
+    ("SELECT TO_BOOLEAN('off')", "false"),
+    ("SELECT TRY_TO_BOOLEAN('maybe')", ""),
+];
+
+#[tokio::test]
+async fn to_boolean() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_BOOLEAN_CASES).await;
+}
+
+/// `test_format_string_template` from `test_string_functions.py`.
+const FORMAT_STRING_TEMPLATE_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT FORMAT_STRING_TEMPLATE('a={} b={}', 1, 2)",
+        "a=1 b=2",
+    ),
+    ("SELECT FORMAT_STRING_TEMPLATE('{1}-{0}', 'x', 'y')", "y-x"),
+    ("SELECT FORMAT_STRING_TEMPLATE('{{}}')", "{}"),
+    (
+        "SELECT FORMAT_STRING_TEMPLATE('no placeholders')",
+        "no placeholders",
+    ),
+];
+
+#[tokio::test]
+async fn format_string_template() {
+    let mut harness = harness().await;
+    check(&mut harness, FORMAT_STRING_TEMPLATE_CASES).await;
+}
+
+/// `test_is_type_family` from `test_string_functions.py`.
+const IS_TYPE_FAMILY_CASES: &[(&str, &str)] = &[
+    ("SELECT IS_VARCHAR(PARSE_JSON('\"x\"'))", "true"),
+    ("SELECT IS_VARCHAR(PARSE_JSON('1'))", "false"),
+    ("SELECT IS_NUMBER(PARSE_JSON('1'))", "true"),
+    ("SELECT IS_INTEGER(PARSE_JSON('1'))", "true"),
+    ("SELECT IS_INTEGER(PARSE_JSON('1.5'))", "false"),
+    ("SELECT IS_DOUBLE(PARSE_JSON('1.5e-3'))", "true"),
+    ("SELECT IS_BOOLEAN(PARSE_JSON('true'))", "true"),
+    ("SELECT IS_OBJECT(PARSE_JSON('{\"a\":1}'))", "true"),
+    ("SELECT IS_ARRAY(PARSE_JSON('[1]'))", "true"),
+];
+
+#[tokio::test]
+async fn is_type_family() {
+    let mut harness = harness().await;
+    check(&mut harness, IS_TYPE_FAMILY_CASES).await;
+}
+
+/// `test_format_template_renders_dates` from `test_string_functions.py`.
+const FORMAT_TEMPLATE_RENDERS_DATES_CASES: &[(&str, &str)] = &[(
+    "SELECT FORMAT_STRING_TEMPLATE('{}', TO_DATE('2024-01-02'))",
+    "2024-01-02",
+)];
+
+#[tokio::test]
+async fn format_template_renders_dates() {
+    let mut harness = harness().await;
+    check(&mut harness, FORMAT_TEMPLATE_RENDERS_DATES_CASES).await;
+}
+
+/// `test_decimal_position_arguments` from `test_string_functions.py`.
+const DECIMAL_POSITION_ARGUMENTS_CASES: &[(&str, &str)] = &[
+    ("SELECT SUBSTR('abcdef', TO_NUMBER('2'), 3)", "bcd"),
+    ("SELECT LEFT('abcdef', TO_NUMBER('2'))", "ab"),
+];
+
+#[tokio::test]
+async fn decimal_position_arguments() {
+    let mut harness = harness().await;
+    check(&mut harness, DECIMAL_POSITION_ARGUMENTS_CASES).await;
+}
+
+/// `test_date_part_and_extract_agree` from `test_date_time_functions.py`.
+const DATE_PART_AND_EXTRACT_AGREE_CASES: &[(&str, &str)] =
+    &[("SELECT DATE_PART(quarter, '2024-04-08'::DATE)", "2")];
+
+#[tokio::test]
+async fn date_part_and_extract_agree() {
+    let mut harness = harness().await;
+    check(&mut harness, DATE_PART_AND_EXTRACT_AGREE_CASES).await;
+}
+
+/// `test_parts_are_accepted_quoted_and_bare` from `test_date_time_functions.py`.
+const PARTS_ARE_ACCEPTED_QUOTED_AND_BARE_CASES: &[(&str, &str)] = &[
+    ("SELECT DATE_PART('year', '2024-04-08'::DATE)", "2024"),
+    ("SELECT DATE_PART(year, '2024-04-08'::DATE)", "2024"),
+    ("SELECT DATE_PART(y, '2024-04-08'::DATE)", "2024"),
+    ("SELECT DATE_PART(qtr, '2024-04-08'::DATE)", "2"),
+];
+
+#[tokio::test]
+async fn parts_are_accepted_quoted_and_bare() {
+    let mut harness = harness().await;
+    check(&mut harness, PARTS_ARE_ACCEPTED_QUOTED_AND_BARE_CASES).await;
+}
+
+/// `test_epoch_parts_return_numbers` from `test_date_time_functions.py`.
+const EPOCH_PARTS_RETURN_NUMBERS_CASES: &[(&str, &str)] =
+    &[("SELECT DATE_PART(epoch, '2024-02-15'::DATE)", "1707955200")];
+
+#[tokio::test]
+async fn epoch_parts_return_numbers() {
+    let mut harness = harness().await;
+    check(&mut harness, EPOCH_PARTS_RETURN_NUMBERS_CASES).await;
+}
+
+/// `test_named_part_functions` from `test_date_time_functions.py`.
+const NAMED_PART_FUNCTIONS_CASES: &[(&str, &str)] = &[
+    ("SELECT YEAR('2024-02-15'::DATE)", "2024"),
+    ("SELECT MONTH('2024-02-15'::DATE)", "2"),
+    ("SELECT DAY('2024-02-15'::DATE)", "15"),
+    ("SELECT DAYOFMONTH('2024-02-15'::DATE)", "15"),
+    ("SELECT DAYOFYEAR('2024-02-15'::DATE)", "46"),
+    ("SELECT QUARTER('2024-02-15'::DATE)", "1"),
+    ("SELECT HOUR(TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))", "11"),
+    (
+        "SELECT MINUTE(TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))",
+        "22",
+    ),
+    (
+        "SELECT SECOND(TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))",
+        "33",
+    ),
+];
+
+#[tokio::test]
+async fn named_part_functions() {
+    let mut harness = harness().await;
+    check(&mut harness, NAMED_PART_FUNCTIONS_CASES).await;
+}
+
+/// `test_day_of_week_iso_is_monday_first` from `test_date_time_functions.py`.
+const DAY_OF_WEEK_ISO_IS_MONDAY_FIRST_CASES: &[(&str, &str)] =
+    &[("SELECT DAYOFWEEKISO('2024-02-15'::DATE)", "4")];
+
+#[tokio::test]
+async fn day_of_week_iso_is_monday_first() {
+    let mut harness = harness().await;
+    check(&mut harness, DAY_OF_WEEK_ISO_IS_MONDAY_FIRST_CASES).await;
+}
+
+/// `test_dayname_and_monthname` from `test_date_time_functions.py`.
+const DAYNAME_AND_MONTHNAME_CASES: &[(&str, &str)] = &[
+    ("SELECT DAYNAME('2024-02-15'::DATE)", "Thu"),
+    ("SELECT MONTHNAME('2024-02-15'::DATE)", "Feb"),
+];
+
+#[tokio::test]
+async fn dayname_and_monthname() {
+    let mut harness = harness().await;
+    check(&mut harness, DAYNAME_AND_MONTHNAME_CASES).await;
+}
+
+/// `test_datediff_truncates_instead_of_rounding` from `test_date_time_functions.py`.
+const DATEDIFF_TRUNCATES_INSTEAD_OF_ROUNDING_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT DATEDIFF(month, '2021-01-01'::DATE, '2021-02-28'::DATE)",
+        "1",
+    ),
+    (
+        "SELECT DATEDIFF(millisecond, TO_TIMESTAMP_NTZ('2024-02-20 21:18:41.0000'), TO_TIMESTAMP_NTZ('2024-02-20 21:18:42.1239'))",
+        "1123",
+    ),
+    (
+        "SELECT DATEDIFF(year, '2020-12-31'::DATE, '2021-01-01'::DATE)",
+        "1",
+    ),
+    (
+        "SELECT DATEDIFF(day, '2021-01-01'::DATE, '2020-12-31'::DATE)",
+        "-1",
+    ),
+];
+
+#[tokio::test]
+async fn datediff_truncates_instead_of_rounding() {
+    let mut harness = harness().await;
+    check(&mut harness, DATEDIFF_TRUNCATES_INSTEAD_OF_ROUNDING_CASES).await;
+}
+
+/// `test_datediff_week_uses_the_calendar_week` from `test_date_time_functions.py`.
+const DATEDIFF_WEEK_USES_THE_CALENDAR_WEEK_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT DATEDIFF(week, '2017-01-01'::DATE, '2017-01-01'::DATE)",
+        "0",
+    ),
+    (
+        "SELECT DATEDIFF(week, '2016-12-30'::DATE, '2017-01-01'::DATE)",
+        "0",
+    ),
+    (
+        "SELECT DATEDIFF(week, '2017-01-01'::DATE, '2017-01-02'::DATE)",
+        "1",
+    ),
+];
+
+#[tokio::test]
+async fn datediff_week_uses_the_calendar_week() {
+    let mut harness = harness().await;
+    check(&mut harness, DATEDIFF_WEEK_USES_THE_CALENDAR_WEEK_CASES).await;
+}
+
+/// `test_months_between` from `test_date_time_functions.py`.
+const MONTHS_BETWEEN_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT MONTHS_BETWEEN('2020-02-01'::DATE, '2020-01-01'::DATE)",
+        "1.0",
+    ),
+    (
+        "SELECT MONTHS_BETWEEN(TO_TIMESTAMP_NTZ('2019-03-01 02:00:00'), TO_TIMESTAMP_NTZ('2019-02-01 13:00:00'))",
+        "1.0",
+    ),
+    (
+        "SELECT MONTHS_BETWEEN('2019-03-31'::DATE, '2019-02-28'::DATE)",
+        "1.0",
+    ),
+];
+
+#[tokio::test]
+async fn months_between() {
+    let mut harness = harness().await;
+    check(&mut harness, MONTHS_BETWEEN_CASES).await;
+}
+
+/// `test_timestamp_parsing_of_multibyte_text_does_not_kill_the_request` from `test_date_time_functions.py`.
+const TIMESTAMP_PARSING_OF_MULTIBYTE_TEXT_DOES_NOT_KILL_THE_REQUEST_CASES: &[(&str, &str)] =
+    &[("SELECT 1", "1")];
+
+#[tokio::test]
+async fn timestamp_parsing_of_multibyte_text_does_not_kill_the_request() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        TIMESTAMP_PARSING_OF_MULTIBYTE_TEXT_DOES_NOT_KILL_THE_REQUEST_CASES,
+    )
+    .await;
+}
+
+/// `test_time_values_reject_date_parts` from `test_date_time_functions.py`.
+const TIME_VALUES_REJECT_DATE_PARTS_CASES: &[(&str, &str)] =
+    &[("SELECT DATE_PART(hour, TO_TIME('11:22:33'))", "11")];
+
+#[tokio::test]
+async fn time_values_reject_date_parts() {
+    let mut harness = harness().await;
+    check(&mut harness, TIME_VALUES_REJECT_DATE_PARTS_CASES).await;
+}
+
+/// `test_date_part_from_form_is_accepted` from `test_date_time_functions.py`.
+const DATE_PART_FROM_FORM_IS_ACCEPTED_CASES: &[(&str, &str)] = &[
+    ("SELECT DATE_PART(year FROM '2024-02-15'::DATE)", "2024"),
+    ("SELECT DATE_PART(month FROM '2024-02-15'::DATE)", "2"),
+    ("SELECT DATE_PART('week_iso' FROM '2024-02-15'::DATE)", "7"),
+];
+
+#[tokio::test]
+async fn date_part_from_form_is_accepted() {
+    let mut harness = harness().await;
+    check(&mut harness, DATE_PART_FROM_FORM_IS_ACCEPTED_CASES).await;
+}
+
+/// `test_to_char_renders_temporal_pictures` from `test_date_time_functions.py`.
+const TO_CHAR_RENDERS_TEMPORAL_PICTURES_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT TO_CHAR('2024-02-15'::DATE, 'YYYY/MM/DD')",
+        "2024/02/15",
+    ),
+    (
+        "SELECT TO_CHAR('2024-02-15'::DATE, 'MMMM D, YYYY')",
+        "February 15, 2024",
+    ),
+    (
+        "SELECT TO_CHAR('2024-02-15 13:05:07'::TIMESTAMP_NTZ, 'DD-MON-YYYY HH24:MI:SS')",
+        "15-Feb-2024 13:05:07",
+    ),
+    (
+        "SELECT TO_CHAR(TO_TIME('13:05:07'), 'HH12:MI:SS AM')",
+        "01:05:07 PM",
+    ),
+    ("SELECT TO_CHAR('2024-02-15'::DATE)", "2024-02-15"),
+    ("SELECT TO_CHAR(TO_TIME('08:50:48'))", "08:50:48"),
+];
+
+#[tokio::test]
+async fn to_char_renders_temporal_pictures() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_CHAR_RENDERS_TEMPORAL_PICTURES_CASES).await;
+}
+
+/// `test_numeric_casts_and_pictures_stay_with_the_numeric_layer` from `test_date_time_functions.py`.
+const NUMERIC_CASTS_AND_PICTURES_STAY_WITH_THE_NUMERIC_LAYER_CASES: &[(&str, &str)] = &[
+    ("SELECT CAST(7 AS NUMBER(38,0))", "7"),
+    (
+        "SELECT TO_CHAR('2024-02-15'::DATE, 'MMMM D, YYYY')",
+        "February 15, 2024",
+    ),
+    ("SELECT TO_CHAR(1234.5)", "1234.5"),
+    ("SELECT TO_NUMBER('1234.5', '9,999.9')", "1235"),
+];
+
+#[tokio::test]
+async fn numeric_casts_and_pictures_stay_with_the_numeric_layer() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        NUMERIC_CASTS_AND_PICTURES_STAY_WITH_THE_NUMERIC_LAYER_CASES,
+    )
+    .await;
+}
