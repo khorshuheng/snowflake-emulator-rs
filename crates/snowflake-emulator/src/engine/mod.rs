@@ -3,8 +3,8 @@ mod agg_sketch;
 mod agg_udf;
 mod agg_wildcard;
 mod array_udf;
-mod bitmap;
 pub mod bindings;
+mod bitmap;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
@@ -1542,10 +1542,9 @@ impl Engine {
                 if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
-                if let Some(snowflake_type) = agg_udf::aggregate_type(
-                    function.func.name(),
-                    function.params.args.len(),
-                ) {
+                if let Some(snowflake_type) =
+                    agg_udf::aggregate_type(function.func.name(), function.params.args.len())
+                {
                     return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
                 }
                 if let Some(snowflake_type) = agg_sketch::aggregate_type(function.func.name()) {

@@ -244,7 +244,8 @@ impl ScalarUDFImpl for NumericArg {
         }
         match argument {
             ColumnarValue::Scalar(value) => {
-                let (ScalarValue::Utf8(text) | ScalarValue::LargeUtf8(text)
+                let (ScalarValue::Utf8(text)
+                | ScalarValue::LargeUtf8(text)
                 | ScalarValue::Utf8View(text)) = value
                 else {
                     return Ok(ColumnarValue::Scalar(ScalarValue::Float64(None)));
@@ -253,16 +254,20 @@ impl ScalarUDFImpl for NumericArg {
                     return Ok(ColumnarValue::Scalar(ScalarValue::Float64(None)));
                 };
                 Ok(ColumnarValue::Scalar(ScalarValue::Float64(Some(
-                    text.trim().parse::<f64>().map_err(|_| numeric_error(text))?,
+                    text.trim()
+                        .parse::<f64>()
+                        .map_err(|_| numeric_error(text))?,
                 ))))
             }
             ColumnarValue::Array(array) => {
                 let mut values = Vec::with_capacity(array.len());
                 for row in 0..array.len() {
                     values.push(match cell_text(array, row) {
-                        Some(text) => Some(text.trim().parse::<f64>().map_err(|_| {
-                            numeric_error(&text)
-                        })?),
+                        Some(text) => Some(
+                            text.trim()
+                                .parse::<f64>()
+                                .map_err(|_| numeric_error(&text))?,
+                        ),
                         None => None,
                     });
                 }
@@ -277,6 +282,7 @@ impl ScalarUDFImpl for NumericArg {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(clippy::enum_variant_names)]
 pub enum Agg {
     CountIf,
     MaxBy,
@@ -356,7 +362,13 @@ impl AggregateUDFImpl for AggUdaf {
             Agg::PercentileDisc => arg_types
                 .iter()
                 .enumerate()
-                .map(|(index, dtype)| if index == 0 { numeric_arg(dtype) } else { dtype.clone() })
+                .map(|(index, dtype)| {
+                    if index == 0 {
+                        numeric_arg(dtype)
+                    } else {
+                        dtype.clone()
+                    }
+                })
                 .collect(),
             Agg::Kurtosis | Agg::Skew => arg_types.iter().map(numeric_arg).collect(),
             _ => arg_types.to_vec(),
@@ -385,10 +397,9 @@ impl AggregateUDFImpl for AggUdaf {
             Agg::BoolAnd | Agg::BoolOr | Agg::BoolXor => DataType::Boolean,
             // `functions/bitand_agg`: "The data type of the returned value is
             // NUMBER(38, 0)."
-            Agg::BitAnd | Agg::BitOr | Agg::BitXor => DataType::Decimal128(
-                crate::model::types::MAX_PRECISION,
-                0,
-            ),
+            Agg::BitAnd | Agg::BitOr | Agg::BitXor => {
+                DataType::Decimal128(crate::model::types::MAX_PRECISION, 0)
+            }
             Agg::ListAgg => DataType::Utf8,
         })
     }
@@ -440,20 +451,22 @@ impl AggregateUDFImpl for AggUdaf {
                 order: Vec::new(),
             }),
             Agg::PercentileDisc => {
-                let percentile = literal_percentile(
-                    args.exprs.get(1).ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "PERCENTILE_DISC requires a percentile argument".to_string(),
-                        )
-                    })?,
-                )?;
+                let percentile = literal_percentile(args.exprs.get(1).ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "PERCENTILE_DISC requires a percentile argument".to_string(),
+                    )
+                })?)?;
                 let descending = args
                     .order_bys
                     .first()
                     .map(|ordering| ordering.options.descending)
                     .unwrap_or(false);
                 Box::new(QuantileDiscAccumulator {
-                    percentile: if descending { 1.0 - percentile } else { percentile },
+                    percentile: if descending {
+                        1.0 - percentile
+                    } else {
+                        percentile
+                    },
                     value_type: value_type.clone(),
                     values: Vec::new(),
                 })
@@ -493,6 +506,7 @@ impl AggregateUDFImpl for AggUdaf {
                     },
                     delimiter: listagg_delimiter(&args, value_index + 1)?,
                     pairs: Vec::new(),
+                    rows: 0,
                 })
             }
         })
@@ -664,7 +678,8 @@ impl Accumulator for ExtremesByAccumulator {
     }
 
     fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.pairs.capacity() * std::mem::size_of::<(ScalarValue, ScalarValue)>()
+        std::mem::size_of_val(self)
+            + self.pairs.capacity() * std::mem::size_of::<(ScalarValue, ScalarValue)>()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -695,8 +710,10 @@ impl Accumulator for ExtremesByAccumulator {
             for pair in pairs {
                 let Value::Array(pair) = pair else { continue };
                 let (Some(by_text), Some(value_text)) = (
-                    pair.first().and_then(|value| value.as_str().map(str::to_string)),
-                    pair.get(1).and_then(|value| value.as_str().map(str::to_string)),
+                    pair.first()
+                        .and_then(|value| value.as_str().map(str::to_string)),
+                    pair.get(1)
+                        .and_then(|value| value.as_str().map(str::to_string)),
                 ) else {
                     continue;
                 };
@@ -1016,8 +1033,7 @@ impl MomentsAccumulator {
                 if self.count < 4 {
                     return None;
                 }
-                let m4 = (self.sum4 - 4.0 * mean * self.sum3
-                    + 6.0 * mean * mean * self.sum2
+                let m4 = (self.sum4 - 4.0 * mean * self.sum3 + 6.0 * mean * mean * self.sum2
                     - 3.0 * n * mean.powi(4))
                     / n;
                 Some(
@@ -1089,10 +1105,7 @@ impl Accumulator for MomentsAccumulator {
                 continue;
             };
             let number = |index: usize| sums.get(index).and_then(Value::as_f64).unwrap_or(0.0);
-            self.count += sums
-                .first()
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            self.count += sums.first().and_then(Value::as_u64).unwrap_or(0);
             self.sum1 += number(1);
             self.sum2 += number(2);
             self.sum3 += number(3);
@@ -1257,11 +1270,9 @@ impl Accumulator for BitAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(match self.value {
-            Some(value) => ScalarValue::Decimal128(
-                Some(value),
-                crate::model::types::MAX_PRECISION,
-                0,
-            ),
+            Some(value) => {
+                ScalarValue::Decimal128(Some(value), crate::model::types::MAX_PRECISION, 0)
+            }
             None => ScalarValue::Decimal128(None, crate::model::types::MAX_PRECISION, 0),
         })
     }
@@ -1271,7 +1282,9 @@ impl Accumulator for BitAccumulator {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let state = self.value.map_or(Value::Null, |value| Value::from(value as i64));
+        let state = self
+            .value
+            .map_or(Value::Null, |value| Value::from(value as i64));
         Ok(vec![state_value(&json_text(&state))])
     }
 
@@ -1309,10 +1322,10 @@ impl Accumulator for BitAccumulator {
 /// (`functions/listagg`): the non-NULL values joined by `delimiter`, defaulting
 /// to the empty string.
 ///
-/// The doc page is explicit about the empty cases: "If the input is empty, an
-/// empty string is returned" and "If all input expressions evaluate to NULL, the
-/// output is an empty string". Both are handled here, which also keeps the
-/// zero-row case out of the rewrite (no `CASE`/`COUNT` wrapper).
+/// The doc page separates the two empty cases: "If all input expressions evaluate
+/// to NULL, the output is an empty string", while a group with no rows keeps the
+/// aggregate's NULL (the distinction `COUNT(*)` makes, and what
+/// `tests/connector/test_string_functions.py::test_listagg` pins).
 #[derive(Debug)]
 struct ListAggAccumulator {
     distinct: bool,
@@ -1327,6 +1340,9 @@ struct ListAggAccumulator {
     delimiter: String,
     /// `(sort key, value)`. Unordered calls store a `None` key.
     pairs: Vec<(Option<ScalarValue>, String)>,
+    /// Rows seen, including those whose value was NULL: it separates "no rows"
+    /// (NULL) from "rows, all NULL" (the empty string).
+    rows: u64,
 }
 
 /// The delimiter must be a constant (`functions/listagg`: "The delimiter must be
@@ -1352,10 +1368,9 @@ impl Accumulator for ListAggAccumulator {
         let Some(value_column) = values.get(self.value_index) else {
             return Ok(());
         };
-        let key_column = (self.value_index == 1)
-            .then(|| values.first())
-            .flatten();
+        let key_column = (self.value_index == 1).then(|| values.first()).flatten();
         for row in 0..value_column.len() {
+            self.rows += 1;
             let Some(text) = cell_text(value_column, row) else {
                 continue;
             };
@@ -1378,6 +1393,9 @@ impl Accumulator for ListAggAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.rows == 0 {
+            return Ok(ScalarValue::Utf8(None));
+        }
         if let Some(options) = self.sort {
             self.pairs
                 .sort_by(|left, right| compare_sort_keys(&left.0, &right.0, options));
@@ -1413,7 +1431,8 @@ impl Accumulator for ListAggAccumulator {
                 ])
             })
             .collect();
-        Ok(vec![state_value(&json_text(&Value::Array(pairs)))])
+        let state = serde_json::json!({ "rows": self.rows, "pairs": pairs });
+        Ok(vec![state_value(&json_text(&state))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -1424,10 +1443,14 @@ impl Accumulator for ListAggAccumulator {
             let Some(text) = cell_text(array, row) else {
                 continue;
             };
-            let Ok(Value::Array(pairs)) = serde_json::from_str::<Value>(&text) else {
+            let Ok(state) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
-            for pair in pairs {
+            self.rows += state.get("rows").and_then(Value::as_u64).unwrap_or(0);
+            let Some(Value::Array(pairs)) = state.get("pairs") else {
+                continue;
+            };
+            for pair in pairs.clone() {
                 let Value::Array(pair) = pair else { continue };
                 let Some(value) = pair.get(1).and_then(|value| value.as_str()) else {
                     continue;

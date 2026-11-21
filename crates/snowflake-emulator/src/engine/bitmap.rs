@@ -271,22 +271,24 @@ impl ScalarUDFImpl for BitmapUdf {
         if matches!(self.function, BitmapFunction::And | BitmapFunction::Or) {
             let mut output: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
             for row in 0..length {
-                output.push(match (
-                    bitmap_bytes(&arrays[0], row)?,
-                    bitmap_bytes(&arrays[1], row)?,
-                ) {
-                    (Some(left), Some(right)) => {
-                        let left = decode_positions(&left)?;
-                        let right = decode_positions(&right)?;
-                        let combined: BTreeSet<u16> = if self.function == BitmapFunction::And {
-                            left.intersection(&right).copied().collect()
-                        } else {
-                            left.union(&right).copied().collect()
-                        };
-                        Some(encode_positions(&combined))
-                    }
-                    _ => None,
-                });
+                output.push(
+                    match (
+                        bitmap_bytes(&arrays[0], row)?,
+                        bitmap_bytes(&arrays[1], row)?,
+                    ) {
+                        (Some(left), Some(right)) => {
+                            let left = decode_positions(&left)?;
+                            let right = decode_positions(&right)?;
+                            let combined: BTreeSet<u16> = if self.function == BitmapFunction::And {
+                                left.intersection(&right).copied().collect()
+                            } else {
+                                left.union(&right).copied().collect()
+                            };
+                            Some(encode_positions(&combined))
+                        }
+                        _ => None,
+                    },
+                );
             }
             let values: Vec<Option<&[u8]>> = output.iter().map(|value| value.as_deref()).collect();
             return Ok(ColumnarValue::Array(Arc::new(BinaryArray::from(values))));
@@ -301,10 +303,7 @@ impl ScalarUDFImpl for BitmapUdf {
                     integer_at(&arrays[0], row)?.map(|value| bit_position(value) as i64)
                 }
                 BitmapFunction::AbsolutePosition => {
-                    match (
-                        integer_at(&arrays[0], row)?,
-                        integer_at(&arrays[1], row)?,
-                    ) {
+                    match (integer_at(&arrays[0], row)?, integer_at(&arrays[1], row)?) {
                         (Some(bucket), Some(position)) => {
                             Some(absolute_position(bucket, position) as i64)
                         }

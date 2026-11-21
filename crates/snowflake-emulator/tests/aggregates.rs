@@ -82,7 +82,10 @@ async fn count_if_counts_only_true_conditions() {
         ("SELECT COUNT_IF(TRUE) FROM t", "4"),
         ("SELECT COUNT_IF(x > 100) FROM t", "0"),
         ("SELECT COUNT_IF(NULL) FROM t", "0"),
-        ("SELECT COUNT_IF(x IS NOT NULL AND y IS NOT NULL) FROM t", "3"),
+        (
+            "SELECT COUNT_IF(x IS NOT NULL AND y IS NOT NULL) FROM t",
+            "3",
+        ),
     ];
     check(&mut harness().await, cases).await;
 }
@@ -132,8 +135,14 @@ async fn max_by_is_aggregate_only() {
     check_errors(
         &mut harness().await,
         &[
-            ("SELECT MAX_BY(x, y) OVER () FROM t", "MAX_BY cannot be used as a window function"),
-            ("SELECT MIN_BY(x, y) OVER () FROM t", "MIN_BY cannot be used as a window function"),
+            (
+                "SELECT MAX_BY(x, y) OVER () FROM t",
+                "MAX_BY cannot be used as a window function",
+            ),
+            (
+                "SELECT MIN_BY(x, y) OVER () FROM t",
+                "MIN_BY cannot be used as a window function",
+            ),
         ],
     )
     .await;
@@ -145,9 +154,7 @@ async fn mode_returns_the_most_frequent_value() {
     // frequent value, the function does not return NULL"; ties return one of the
     // tied values, so only the unambiguous cases are asserted here.
     let mut harness = harness().await;
-    harness
-        .exec("CREATE OR REPLACE TABLE m (v INTEGER)")
-        .await;
+    harness.exec("CREATE OR REPLACE TABLE m (v INTEGER)").await;
     harness
         .exec("INSERT INTO m VALUES (1), (2), (2), (NULL), (NULL), (NULL)")
         .await;
@@ -165,7 +172,9 @@ async fn percentile_disc_chooses_the_nearest_rank() {
     // `10.00`, and of `(10, 20, 25, 30)` also `10.00` — `ceil(p * n)`, not
     // interpolation.
     let mut harness = harness().await;
-    harness.exec("CREATE OR REPLACE TABLE p (k INT, v DECIMAL(10,2))").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE p (k INT, v DECIMAL(10,2))")
+        .await;
     harness
         .exec(
             "INSERT INTO p VALUES (0, 0), (0, 10), (0, 20), (0, 30), (0, 40), \
@@ -199,7 +208,10 @@ async fn percentile_disc_chooses_the_nearest_rank() {
             "SELECT PERCENTILE_DISC(0.3) WITHIN GROUP (ORDER BY x) FROM t WHERE x = 2",
             "2",
         ),
-        ("SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY ny) IS NULL FROM t", "true"),
+        (
+            "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY ny) IS NULL FROM t",
+            "true",
+        ),
     ];
     check(&mut harness, cases).await;
 }
@@ -222,7 +234,9 @@ async fn kurtosis_and_skew_match_the_documented_formulas() {
     // 5.000000000000 and -2.324218750000; `functions/skew` example gives
     // -2.236069766 for the same k.
     let mut harness = harness().await;
-    harness.exec("CREATE OR REPLACE TABLE aggr (k INT, v DECIMAL(10,2))").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE aggr (k INT, v DECIMAL(10,2))")
+        .await;
     harness
         .exec("INSERT INTO aggr VALUES (1,10), (2,10), (2,20), (2,25), (2,30)")
         .await;
@@ -279,8 +293,12 @@ async fn bitwise_aggregates_fold_the_integers() {
     // `functions/bitand_agg`: "Numeric values are aggregated to the nearest
     // INTEGER"; "The data type of the returned value is NUMBER(38, 0)".
     let mut harness = harness().await;
-    harness.exec("CREATE OR REPLACE TABLE bits (v INTEGER)").await;
-    harness.exec("INSERT INTO bits VALUES (6), (3), (NULL)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE bits (v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO bits VALUES (6), (3), (NULL)")
+        .await;
     let cases: &[(&str, &str)] = &[
         ("SELECT BITAND_AGG(v) FROM bits", "2"),
         ("SELECT BITOR_AGG(v) FROM bits", "7"),
@@ -307,8 +325,16 @@ async fn variance_aliases_resolve_to_their_pages() {
 #[tokio::test]
 async fn grouping_id_is_an_alias_for_grouping() {
     let mut harness = harness().await;
-    let by_grouping = rows(&harness.exec("SELECT GROUPING(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1").await);
-    let by_alias = rows(&harness.exec("SELECT GROUPING_ID(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1").await);
+    let by_grouping = rows(
+        &harness
+            .exec("SELECT GROUPING(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1")
+            .await,
+    );
+    let by_alias = rows(
+        &harness
+            .exec("SELECT GROUPING_ID(x) FROM t GROUP BY ROLLUP(x) ORDER BY 1")
+            .await,
+    );
     assert_eq!(by_grouping, by_alias);
     assert_eq!(by_alias.first().unwrap()[0], "0");
     assert_eq!(by_alias.last().unwrap()[0], "1");
@@ -324,12 +350,23 @@ async fn listagg_keeps_distinct_and_its_empty_string_rules() {
         ("SELECT LISTAGG(x) FROM t", "123"),
         ("SELECT LISTAGG(x, '|') FROM t", "1|2|3"),
         ("SELECT LISTAGG(DISTINCT x) FROM t", "123"),
-        ("SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM t", "123"),
-        ("SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x DESC) FROM t", "321"),
-        ("SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x DESC) FROM t", "3,2,1"),
+        (
+            "SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM t",
+            "123",
+        ),
+        (
+            "SELECT LISTAGG(DISTINCT x) WITHIN GROUP (ORDER BY x DESC) FROM t",
+            "321",
+        ),
+        (
+            "SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x DESC) FROM t",
+            "3,2,1",
+        ),
         // NULLs are skipped, so the all-NULL group is the empty string.
         ("SELECT LISTAGG(ny) FROM t", ""),
-        ("SELECT LISTAGG(x) FROM t WHERE 1 = 0", ""),
+        // A group with no rows keeps the aggregate's NULL, which `COUNT(*)`
+        // distinguishes from the all-NULL case above.
+        ("SELECT LISTAGG(x) IS NULL FROM t WHERE 1 = 0", "true"),
         // A non-string expression is cast, as the page requires.
         ("SELECT LISTAGG(v, '-') FROM d", "10.00-20.00-21.00"),
     ];
@@ -374,7 +411,9 @@ async fn median_and_percentile_cont_declare_the_documented_scale() {
     // `functions/percentile_cont` prints `10.00000` for the same type: scale
     // `s + 3`, not the input scale and not a float.
     let mut harness = harness().await;
-    let result = harness.exec("SELECT MEDIAN(v), PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM d").await;
+    let result = harness
+        .exec("SELECT MEDIAN(v), PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM d")
+        .await;
     assert_eq!(result.columns[0].scale, 5, "{:?}", result.columns[0]);
     assert_eq!(result.columns[1].scale, 5, "{:?}", result.columns[1]);
     let values = rows(&result);
@@ -389,14 +428,23 @@ async fn numeric_aggregates_implicitly_cast_varchar() {
     let cases: &[(&str, &str)] = &[
         ("SELECT SUM('1.5')", "1.5"),
         ("SELECT AVG('2.5')", "2.5"),
-        ("SELECT SUM(c) FROM (SELECT '1.5' c UNION ALL SELECT '2.5')", "4.0"),
-        ("SELECT STDDEV(c) FROM (SELECT '1' c UNION ALL SELECT '3')", "1.4142135623730951"),
+        (
+            "SELECT SUM(c) FROM (SELECT '1.5' c UNION ALL SELECT '2.5')",
+            "4.0",
+        ),
+        (
+            "SELECT STDDEV(c) FROM (SELECT '1' c UNION ALL SELECT '3')",
+            "1.4142135623730951",
+        ),
     ];
     check(&mut harness().await, cases).await;
     check_errors(
         &mut harness().await,
         &[
-            ("SELECT SUM(c) FROM s", "Numeric value 'one' is not recognized"),
+            (
+                "SELECT SUM(c) FROM s",
+                "Numeric value 'one' is not recognized",
+            ),
             ("SELECT AVG('abc')", "Numeric value 'abc' is not recognized"),
         ],
     )
@@ -451,7 +499,9 @@ async fn rewritten_aggregates_keep_their_sql_name() {
     // `cursor.description` should report the call the user wrote, not the
     // internal name the emulator registers.
     let mut harness = harness().await;
-    let result = harness.exec("SELECT COUNT_IF(x > 1), MAX_BY(x, y), MODE(x) FROM t").await;
+    let result = harness
+        .exec("SELECT COUNT_IF(x > 1), MAX_BY(x, y), MODE(x) FROM t")
+        .await;
     let names = result
         .columns
         .iter()
@@ -525,7 +575,10 @@ async fn bitmap_aggregates_count_distinct_values() {
             "[50000]",
         ),
         ("SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(0))", "[1]"),
-        ("SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM (SELECT 1 v WHERE 1 = 0)", ""),
+        (
+            "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM (SELECT 1 v WHERE 1 = 0)",
+            "",
+        ),
     ];
     check(&mut harness, cases).await;
 }
@@ -534,8 +587,10 @@ async fn bitmap_aggregates_count_distinct_values() {
 async fn bitmap_and_or_aggregate_over_rows() {
     let mut harness = harness().await;
     harness
-        .exec("CREATE OR REPLACE TABLE bmp AS SELECT BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v)) b \
-                FROM (SELECT 1 v UNION ALL SELECT 2 UNION ALL SELECT 3) GROUP BY v")
+        .exec(
+            "CREATE OR REPLACE TABLE bmp AS SELECT BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v)) b \
+                FROM (SELECT 1 v UNION ALL SELECT 2 UNION ALL SELECT 3) GROUP BY v",
+        )
         .await;
     let cases: &[(&str, &str)] = &[
         ("SELECT BITMAP_COUNT(BITMAP_OR_AGG(b)) FROM bmp", "3"),
@@ -558,12 +613,17 @@ async fn bitmap_and_or_aggregate_over_rows() {
 async fn bitmap_payloads_cover_dense_ranges() {
     // More positions than the index vector holds, so the bitset form is used.
     let mut harness = harness().await;
-    harness.exec("CREATE OR REPLACE TABLE dense (v INTEGER)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE dense (v INTEGER)")
+        .await;
     harness
         .exec("INSERT INTO dense SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 5000))")
         .await;
     let cases: &[(&str, &str)] = &[
-        ("SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM dense", "5000"),
+        (
+            "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM dense",
+            "5000",
+        ),
         (
             "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(v))[4999]::INT FROM dense",
             "5000",
@@ -607,7 +667,10 @@ async fn hll_family_estimates_cardinality() {
         ),
         // `APPROX_COUNT_DISTINCT` is the documented alias of HLL.
         ("SELECT APPROX_COUNT_DISTINCT(v) FROM h", "8"),
-        ("SELECT TYPEOF(HLL_EXPORT(HLL_ACCUMULATE(v))) FROM h", "OBJECT"),
+        (
+            "SELECT TYPEOF(HLL_EXPORT(HLL_ACCUMULATE(v))) FROM h",
+            "OBJECT",
+        ),
         // The exported state round-trips into the binary form.
         (
             "SELECT HLL_ESTIMATE(HLL_IMPORT(HLL_EXPORT(HLL_ACCUMULATE(v)))) = HLL(v) FROM h",
@@ -727,7 +790,10 @@ async fn approx_top_k_returns_value_count_pairs() {
     let cases: &[(&str, &str)] = &[
         ("SELECT APPROX_TOP_K(v)::VARCHAR FROM k", "[[1,3]]"),
         ("SELECT APPROX_TOP_K(v, 2)::VARCHAR FROM k", "[[1,3],[2,2]]"),
-        ("SELECT APPROX_TOP_K(v, 3, 5)::VARCHAR FROM k", "[[1,3],[2,2],[3,1]]"),
+        (
+            "SELECT APPROX_TOP_K(v, 3, 5)::VARCHAR FROM k",
+            "[[1,3],[2,2],[3,1]]",
+        ),
         (
             "SELECT APPROX_TOP_K_ESTIMATE(APPROX_TOP_K_ACCUMULATE(v, 5), 2)::VARCHAR FROM k",
             "[[1,3],[2,2]]",
@@ -747,7 +813,9 @@ async fn approx_percentile_returns_a_double() {
     // `functions/approx_percentile`: "The output is returned as a DOUBLE value",
     // with the percentile a constant in `[0.0, 1.0)`.
     let mut harness = sketch_harness().await;
-    let result = harness.exec("SELECT APPROX_PERCENTILE(v, 0.5) FROM h").await;
+    let result = harness
+        .exec("SELECT APPROX_PERCENTILE(v, 0.5) FROM h")
+        .await;
     assert_eq!(result.columns[0].wire_type, "real");
     let cases: &[(&str, &str)] = &[
         ("SELECT APPROX_PERCENTILE(v, 0.5) FROM h", "3.5"),
@@ -815,4 +883,43 @@ async fn hash_agg_is_order_insensitive() {
     let left = harness.exec("SELECT HASH_AGG(v) FROM a").await;
     let right = harness.exec("SELECT HASH_AGG(v) FROM b").await;
     assert_eq!(rows(&left), rows(&right));
+}
+
+#[tokio::test]
+async fn agg_names_a_metric_in_a_semantic_view() {
+    // `functions/agg`: "Metric that you want to return in a query of a semantic
+    // view. Returns the value of the specified metric." The view expansion has
+    // already aggregated the metric, so `AGG` names its column.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE orders (id INTEGER, region VARCHAR, amount NUMBER(10,2))")
+        .await;
+    harness
+        .exec("INSERT INTO orders VALUES (1, 'west', 10), (2, 'east', 30)")
+        .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE SEMANTIC VIEW sales_view TABLES (o AS orders PRIMARY KEY (id)) \
+             DIMENSIONS (o.region AS o.region) METRICS (o.revenue AS SUM(o.amount))",
+        )
+        .await;
+
+    let result = harness
+        .exec("SELECT AGG(revenue) FROM SEMANTIC_VIEW(sales_view METRICS revenue)")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["40.00"]]);
+
+    let result = harness
+        .exec(
+            "SELECT region, AGG(revenue) FROM SEMANTIC_VIEW(sales_view METRICS revenue \
+             DIMENSIONS region) ORDER BY region",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["east", "30.00"], vec!["west", "10.00"]]
+    );
+
+    // Outside a semantic view `AGG` has nothing to name.
+    check_errors(&mut harness, &[("SELECT AGG(1)", "Invalid function 'agg'")]).await;
 }

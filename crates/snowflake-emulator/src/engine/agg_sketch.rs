@@ -38,9 +38,7 @@ use datafusion::logical_expr::{
 };
 use serde_json::Value;
 
-use crate::engine::agg_udf::{
-    cell_f64, cell_text, constant_scalar, json_text, scalar_json,
-};
+use crate::engine::agg_udf::{cell_f64, cell_text, constant_scalar, json_text, scalar_json};
 use crate::model::types::SnowflakeType;
 
 static IMMUTABLE: LazyLock<Signature> =
@@ -340,7 +338,9 @@ impl Accumulator for DistinctAccumulator {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Utf8(Some(json_text(&self.state_document())))])
+        Ok(vec![ScalarValue::Utf8(Some(json_text(
+            &self.state_document(),
+        )))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -435,7 +435,7 @@ impl AggregateUDFImpl for MinHashUdaf {
         let mut hash_count = 100usize;
         let mut first_value = 0usize;
         if self.role == MinHashRole::MinHash {
-            let Some(parameter) = args.exprs.first().and_then(|expr| constant_scalar(expr)) else {
+            let Some(parameter) = args.exprs.first().and_then(constant_scalar) else {
                 return Err(DataFusionError::Plan(
                     "MINHASH requires a constant number of hash functions".to_string(),
                 ));
@@ -730,7 +730,11 @@ impl AggregateUDFImpl for TopKUdaf {
         let (k, counters) = match self.role {
             TopKRole::TopK => (
                 literal_limit(args.exprs.get(1), 1, "k")?,
-                validate_counters(literal_limit(args.exprs.get(2), MAX_TOP_K_COUNTERS as usize, "counters")?)?,
+                validate_counters(literal_limit(
+                    args.exprs.get(2),
+                    MAX_TOP_K_COUNTERS as usize,
+                    "counters",
+                )?)?,
             ),
             TopKRole::Estimate => (
                 literal_limit(args.exprs.get(1), 1, "k")?,
@@ -837,19 +841,15 @@ impl TopKAccumulator {
     /// frequent first.
     fn top_values(&self) -> Value {
         let mut counts: Vec<(&String, &usize)> = self.counts.iter().collect();
-        counts.sort_by(|left, right| {
-            right
-                .1
-                .cmp(left.1)
-                .then_with(|| left.0.cmp(right.0))
-        });
+        counts.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
         Value::Array(
             counts
                 .into_iter()
                 .take(self.k)
                 .map(|(value, count)| {
                     Value::Array(vec![
-                        serde_json::from_str::<Value>(value).unwrap_or(Value::String(value.clone())),
+                        serde_json::from_str::<Value>(value)
+                            .unwrap_or(Value::String(value.clone())),
                         Value::from(*count as u64),
                     ])
                 })
@@ -1001,7 +1001,7 @@ impl AggregateUDFImpl for PercentileUdaf {
 fn percentile_argument(
     expr: Option<&Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
 ) -> Result<f64> {
-    let Some(value) = expr.and_then(|expr| constant_scalar(expr)) else {
+    let Some(value) = expr.and_then(constant_scalar) else {
         return Err(DataFusionError::Plan(
             "APPROX_PERCENTILE requires a constant percentile".to_string(),
         ));
@@ -1198,9 +1198,7 @@ impl ScalarUDFImpl for StateReaderUdf {
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(match self.reader {
             StateReader::Estimate { floating: false } => DataType::Int64,
-            StateReader::Estimate { floating: true } | StateReader::Percentile => {
-                DataType::Float64
-            }
+            StateReader::Estimate { floating: true } | StateReader::Percentile => DataType::Float64,
             StateReader::Export | StateReader::TopK => DataType::Utf8,
             StateReader::Import => DataType::Binary,
         })
@@ -1242,9 +1240,7 @@ impl ScalarUDFImpl for StateReaderUdf {
                 for row in 0..length {
                     let members = state_texts(state, row)?;
                     let document = document("hll", serde_json::json!({ "values": members }));
-                    values.push(ScalarValue::Binary(Some(
-                        json_text(&document).into_bytes(),
-                    )));
+                    values.push(ScalarValue::Binary(Some(json_text(&document).into_bytes())));
                 }
                 column(values)
             }
@@ -1258,7 +1254,9 @@ impl ScalarUDFImpl for StateReaderUdf {
                     let mut pairs: Vec<(String, u64)> = counts
                         .iter()
                         .filter_map(|entry| {
-                            let Value::Array(entry) = entry else { return None };
+                            let Value::Array(entry) = entry else {
+                                return None;
+                            };
                             let value = entry.first()?.as_str()?.to_string();
                             let count = entry.get(1)?.as_u64()?;
                             Some((value, count))
@@ -1268,7 +1266,9 @@ impl ScalarUDFImpl for StateReaderUdf {
                         Some(argument) => cell_f64(argument, row)?.unwrap_or(1.0).max(1.0) as usize,
                         None => 1,
                     };
-                    pairs.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                    pairs.sort_by(|left, right| {
+                        right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+                    });
                     let top = Value::Array(
                         pairs
                             .into_iter()
@@ -1300,14 +1300,11 @@ impl ScalarUDFImpl for StateReaderUdf {
                         .unwrap_or_default();
                     numbers.sort_by(|left, right| left.total_cmp(right));
                     let percentile = match arrays.get(1) {
-                        Some(argument) => {
-                            cell_f64(argument, row)?.ok_or_else(|| {
-                                DataFusionError::Plan(
-                                    "APPROX_PERCENTILE_ESTIMATE requires a percentile"
-                                        .to_string(),
-                                )
-                            })?
-                        }
+                        Some(argument) => cell_f64(argument, row)?.ok_or_else(|| {
+                            DataFusionError::Plan(
+                                "APPROX_PERCENTILE_ESTIMATE requires a percentile".to_string(),
+                            )
+                        })?,
                         None => {
                             return Err(DataFusionError::Plan(
                                 "APPROX_PERCENTILE_ESTIMATE requires a percentile".to_string(),

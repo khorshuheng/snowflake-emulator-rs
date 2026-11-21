@@ -57,6 +57,13 @@ Implemented:
   parameters (output formats apply to the JSON API; drivers fetch typed values)
 - `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` casts (`'…'::TIMESTAMP_NTZ`,
   `CAST(… AS TIMESTAMP_LTZ)`), which `sqlparser` cannot hand to DataFusion
+- The aggregate function family: every page of
+  `sql-reference/functions-aggregation` except the Cortex AI aggregates and the
+  VECTOR aggregates — general (`COUNT_IF`, `MODE`, `MAX_BY`, `MIN_BY`,
+  `PERCENTILE_DISC`, `KURTOSIS`, `SKEW`, the `VARIANCE` aliases), bitwise,
+  boolean, `HASH_AGG`, the bitmap family, HyperLogLog/DataSketches, MinHash with
+  `APPROXIMATE_SIMILARITY`, `APPROX_TOP_K`, `APPROX_PERCENTILE`, `GROUPING_ID`
+  and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
@@ -94,8 +101,10 @@ Not implemented yet:
   coexist
 - User-defined functions, stored procedures, tasks, pipes
 - Privileges and roles beyond session display values
-- Snowflake-specific functions outside the semi-structured, date/time and string
-  families (for example `IFF`)
+- Snowflake-specific functions outside the semi-structured, date/time, string and
+  aggregate families, and the Cortex AI aggregates (`AI_AGG`,
+  `AI_SUMMARIZE_AGG`) and VECTOR aggregates (`VECTOR_AVG`, `VECTOR_MAX`,
+  `VECTOR_MIN`, `VECTOR_SUM`), which need a model or a VECTOR type
 - The full Snowflake format model (`YYYY`/`MON`/`FF[n]`/`TZHTZM`/quoted
   literals are supported; `TZD` zone abbreviations and locale-dependent forms
   are not)
@@ -525,8 +534,7 @@ DOUBLE, `AS_VARCHAR` accepts the VARCHAR type alone, and a type mismatch returns
 NULL rather than an error. `AS_INTEGER` is `NUMBER(38,0)`, so a 30-digit JSON
 integer survives it and anything past 38 digits raises.
 
-Array functions are complete apart from `BITMAP_TO_ARRAY` (which needs
-Snowflake's bitmap binary format) and the structured types:
+Array functions are complete apart from the structured types:
 
 ```sql
 SELECT [1, 2, 3];                              -- ARRAY constant, ARRAY type
@@ -840,6 +848,36 @@ SELECT * FROM orders AT(OFFSET => -3600);          -- seconds relative to now
   `TABLE(RESULT_SCAN(LAST_QUERY_ID()))` re-read one of the last ten results of
   the session. Both the statement history and those results live in memory, so
   they do not survive a restart.
+
+## Aggregate functions
+
+Every documented aggregate answers a query except the Cortex AI aggregates and
+the VECTOR aggregates. The details — which doc page each behaviour comes from,
+the syntax the pages forbid, and the deviations — are in
+[docs/aggregate-functions.md](docs/aggregate-functions.md).
+
+```sql
+SELECT COUNT_IF(amount > 100), MODE(region), MAX_BY(id, amount) FROM orders;
+SELECT PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY amount) FROM orders;
+SELECT LISTAGG(DISTINCT region, ',') WITHIN GROUP (ORDER BY region) FROM orders;
+SELECT HLL(customer_id), APPROXIMATE_SIMILARITY(mh) FROM events;
+SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(id))) FROM events;
+```
+
+- `LISTAGG` is an aggregate of its own, so `DISTINCT`, `WITHIN GROUP` and the
+  empty delimiter all work, and an all-NULL group returns the empty string while a
+  group with no rows stays NULL.
+- `MEDIAN`/`PERCENTILE_CONT` declare `NUMBER(38, s + 3)` for a fixed-point
+  argument, which is the scale the doc examples print.
+- `AVG`, `SUM`, `STDDEV`, `VAR_*`, `MEDIAN`, `CORR`, `COVAR_*` and `REGR_*` apply
+  Snowflake's implicit VARCHAR-to-number cast.
+- `DISTINCT` and `ORDER BY` inside `OVER` are rejected on the pages that forbid
+  them, and so is `OVER` on the aggregates with no window form (`MAX_BY`,
+  `MIN_BY`, `SKEW`).
+- The sketch families keep the exact values inside their states, so estimates are
+  exact and `HLL(x) = HLL_ESTIMATE(HLL_ACCUMULATE(x))` holds; the states are not
+  DataSketches-compatible and grow with cardinality. The bitmap payload follows
+  the index-vector layout the bitmap user guide prints.
 
 ## Query syntax
 

@@ -39,9 +39,10 @@ pub async fn expand_aggregate_wildcards(
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
     if !projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(expression) | SelectItem::ExprWithAlias { expr: expression, .. } => {
-            has_wildcard_argument(expression)
-        }
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } => has_wildcard_argument(expression),
         _ => false,
     }) {
         return Ok(());
@@ -88,6 +89,7 @@ fn has_wildcard_argument(expression: &Expr) -> bool {
     let mut found = false;
     let _ = datafusion::sql::sqlparser::ast::visit_expressions(expression, |expression| {
         if let Expr::Function(function) = expression
+            && WILDCARD_FUNCTIONS.contains(&function_name(function).as_str())
             && let FunctionArguments::List(list) = &function.args
             && list
                 .args
@@ -102,19 +104,23 @@ fn has_wildcard_argument(expression: &Expr) -> bool {
     found
 }
 
+/// The upper-cased last part of a function name.
+fn function_name(function: &datafusion::sql::sqlparser::ast::Function) -> String {
+    function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())
+        .map(|ident| ident.value.to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
 fn expand(expression: &mut Expr, columns: &[String]) {
     let _ = visit_expressions_mut(expression, |expression| -> std::ops::ControlFlow<()> {
         let Expr::Function(function) = expression else {
             return std::ops::ControlFlow::Continue(());
         };
-        let name = function
-            .name
-            .0
-            .last()
-            .and_then(|part| part.as_ident())
-            .map(|ident| ident.value.to_ascii_uppercase())
-            .unwrap_or_default();
-        if !WILDCARD_FUNCTIONS.contains(&name.as_str()) {
+        if !WILDCARD_FUNCTIONS.contains(&function_name(function).as_str()) {
             return std::ops::ControlFlow::Continue(());
         }
         let FunctionArguments::List(list) = &mut function.args else {

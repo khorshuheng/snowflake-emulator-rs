@@ -182,9 +182,7 @@ fn internal_for(name: &str) -> Option<&'static str> {
         // Similarity estimation.
         "MINHASH" => "sf_agg_minhash",
         "MINHASH_COMBINE" => "sf_agg_minhash_combine",
-        "APPROXIMATE_SIMILARITY" | "APPROXIMATE_JACCARD_INDEX" => {
-            "sf_agg_approximate_similarity"
-        }
+        "APPROXIMATE_SIMILARITY" | "APPROXIMATE_JACCARD_INDEX" => "sf_agg_approximate_similarity",
         // Frequency and percentile estimation.
         "APPROX_TOP_K" => "sf_agg_approx_top_k",
         "APPROX_TOP_K_ACCUMULATE" => "sf_agg_approx_top_k_accumulate",

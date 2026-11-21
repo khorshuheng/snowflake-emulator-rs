@@ -651,6 +651,62 @@ fn take_identifier(text: &str) -> Option<(String, &str)> {
     Some((identifier, rest))
 }
 
+/// `AGG(<metric>)` in a query over a semantic view (`functions/agg`): "Metric
+/// that you want to return in a query of a semantic view. Returns the value of
+/// the specified metric."
+///
+/// The view expansion already aggregates each requested metric, so the outer
+/// reference is the metric's column; `AGG` only names it. Outside a semantic view
+/// `AGG` has no meaning and stays unregistered, which reports it as an invalid
+/// function.
+pub fn rewrite_metric_aggregates(select: &mut datafusion::sql::sqlparser::ast::Select) {
+    use datafusion::sql::sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, visit_expressions_mut,
+    };
+
+    if !select.from.iter().any(|element| {
+        matches!(element.relation, TableFactor::SemanticView { .. })
+            || element
+                .joins
+                .iter()
+                .any(|join| matches!(join.relation, TableFactor::SemanticView { .. }))
+    }) {
+        return;
+    }
+    for item in select.projection.iter_mut() {
+        let expression = match item {
+            SelectItem::UnnamedExpr(expression) => expression,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        let _ = visit_expressions_mut(expression, |expression| {
+            let Expr::Function(function) = expression else {
+                return std::ops::ControlFlow::<()>::Continue(());
+            };
+            let name = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.to_ascii_uppercase())
+                .unwrap_or_default();
+            if name != "AGG" {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let FunctionArguments::List(list) = &function.args else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            // `AGG(<metric>)` takes exactly one argument.
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = list.args.as_slice()
+            else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            *expression = argument.clone();
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SEMANTIC_VIEW(...) expansion
 // ---------------------------------------------------------------------------
