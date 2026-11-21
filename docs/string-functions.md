@@ -398,7 +398,7 @@ operator or literal-level handling.
 | `LTRIM`, `RTRIM`, `TRIM` | `ok` | verified identical |
 | `RTRIMMED_LENGTH` | `udf` | ODBC semantics, not `LENGTH` |
 | `PARSE_IP`, `PARSE_URL` | `udf` | fixed-key OBJECT results |
-| `REPEAT` | `ok` | add Snowflake's size cap |
+| `REPEAT` | `udf` | 16 MiB cap enforced before allocating |
 | `REVERSE` | `ok` | |
 | `SOUNDEX`, `SOUNDEX_P123` | `udf` | classic algorithm, no DF equivalent |
 | `SPACE` | `udf` | trivial |
@@ -873,6 +873,19 @@ So `TO_CHAR(CAST(123.45 AS NUMBER(5,2)))` — the case that motivated the phase 
 now returns `123.45`, and `INSERT` into a `VARCHAR(n)` reports
 `100078 (22001)` on both the `VALUES` and `INSERT … SELECT` paths.
 
+### What landed — phase 6 (review fixes)
+
+Five defects found by a review pass over the whole branch (constructed inputs,
+not the suite):
+
+| # | Sev | Finding | Fix |
+|---|---|---|---|
+| R1 | high | `LISTAGG(…) OVER (…)` and `HASH_AGG(…) OVER (…)` dropped the window spec, turning a windowed aggregate into a plain one — the query then failed with a misleading "must be in GROUP BY" error. | `over` is preserved; a windowed `LISTAGG` skips the `COUNT(1)` wrapper, which cannot coexist with a window. |
+| R2 | high | A bare `value` in `ORDER BY` was resolved to the row source even when the base table had a `value` column, silently reordering the result. The `ORDER BY` visitor never received the base column list. | `FlattenContext` carries `base_columns`; the visitor is given them (a base column always wins). |
+| R3 | high | `DECOMPRESS_*` with `ZSTD` used `decode_all`, allocating the whole output **before** the 16 MiB check — a small highly-compressible payload was a memory bomb. | Streams through `Decoder` + `take(MAX + 1)`, like the ZLIB/BZ2 paths. |
+| R4 | medium | `*_DECODE_STRING` replaced invalid UTF-8 with U+FFFD, silently corrupting the value. | Raises (and returns NULL for `TRY_*`); `*_DECODE_BINARY` is unaffected. The old unit test had enshrined the lossy behaviour. |
+| R5 | high | `REPEAT` delegated to DataFusion, which only bounds at `i32::MAX` — `REPEAT('x', 20000000)` returned 20 MB, past Snowflake's 16 MiB VARCHAR limit. | `sf_str_repeat` enforces the cap before allocating; negative counts return `''`. |
+
 ### Remaining deviations
 
 1. `BINARY` arguments are rejected by these UDFs; Snowflake accepts them for
@@ -930,7 +943,10 @@ now returns `123.45`, and `INSERT` into a `VARCHAR(n)` reports
     group.
 24. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
     Snowflake's own precision/scale *limits* are not enforced beyond `DECIMAL`'s.
-25. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+25. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as
+    metadata and enforced on `INSERT`, but a cast returns the full value. The
+    docs are ambiguous about CAST, so this needs a live probe before changing.
+26. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so
     a query that needs them must fail rather than return wrong results.
 

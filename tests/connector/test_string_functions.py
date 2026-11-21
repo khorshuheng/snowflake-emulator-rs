@@ -803,3 +803,40 @@ def test_to_char_of_a_cast_decimal(connection):
     """A decimal produced by CAST goes through TO_CHAR with its scale intact."""
     assert one(connection, "SELECT TO_CHAR(CAST(123.45 AS NUMBER(5,2)))") == "123.45"
     assert one(connection, "SELECT TO_CHAR(TO_NUMBER('1.5', 6, 2))") == "1.50"
+
+
+def test_repeat_is_capped_at_the_varchar_limit(connection):
+    assert one(connection, "SELECT REPEAT('ab', 2)") == "abab"
+    assert one(connection, "SELECT REPEAT('ab', 0)") == ""
+    # Snowflake caps a VARCHAR at 16 MiB; the plan asked for this guard.
+    with pytest.raises(Exception) as overflow:
+        one(connection, "SELECT REPEAT('x', 20000000)")
+    assert "limit" in str(overflow.value)
+
+
+def test_window_aggregates_keep_their_over_clause(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE str_window (g INT, v VARCHAR)")
+    try:
+        cursor.execute("INSERT INTO str_window VALUES (1, 'b'), (1, 'a'), (2, 'c')")
+        # A dropped OVER would turn these into plain aggregates and error out.
+        cursor.execute(
+            "SELECT g, LISTAGG(v, ',') OVER (PARTITION BY g) FROM str_window ORDER BY g"
+        )
+        rows = cursor.fetchall()
+        assert rows[0] == (1, "b,a") and rows[1] == (1, "b,a")
+        cursor.execute("SELECT HASH_AGG(v) OVER (PARTITION BY g) FROM str_window")
+        assert len(cursor.fetchall()) == 3
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS str_window")
+
+
+def test_decode_string_rejects_invalid_utf8(connection):
+    with pytest.raises(Exception) as invalid:
+        one(connection, "SELECT HEX_DECODE_STRING('ff')")
+    assert "UTF-8" in str(invalid.value)
+    # The BINARY form accepts any byte sequence.
+    cursor = connection.cursor()
+    cursor.execute("SELECT HEX_DECODE_BINARY('ff')")
+    assert bytes(cursor.fetchone()[0]) == b"\xff"
+    assert one(connection, "SELECT HEX_DECODE_STRING('c3a9')") == "é"

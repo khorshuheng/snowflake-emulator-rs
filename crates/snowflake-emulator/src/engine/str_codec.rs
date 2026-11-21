@@ -260,10 +260,18 @@ impl ScalarUDFImpl for CodecUdf {
                         continue;
                     };
                     match base64_decode(input, alphabet_arg) {
-                        Ok(decoded) => {
-                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
-                            binary.push(Some(decoded));
-                        }
+                        Ok(decoded) => match decode_text(&decoded, to_string) {
+                            Ok(value) => {
+                                text.push(value);
+                                binary.push(Some(decoded));
+                            }
+                            Err(error) if tolerated => {
+                                let _ = error;
+                                text.push(None);
+                                binary.push(None);
+                            }
+                            Err(error) => return Err(DataFusionError::Execution(error)),
+                        },
                         Err(error) if tolerated => {
                             let _ = error;
                             text.push(None);
@@ -326,10 +334,18 @@ impl ScalarUDFImpl for CodecUdf {
                         continue;
                     };
                     match hex::decode(input) {
-                        Ok(decoded) => {
-                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
-                            binary.push(Some(decoded));
-                        }
+                        Ok(decoded) => match decode_text(&decoded, to_string) {
+                            Ok(value) => {
+                                text.push(value);
+                                binary.push(Some(decoded));
+                            }
+                            Err(error) if tolerated => {
+                                let _ = error;
+                                text.push(None);
+                                binary.push(None);
+                            }
+                            Err(error) => return Err(DataFusionError::Execution(error)),
+                        },
                         Err(error) if tolerated => {
                             let _ = error;
                             text.push(None);
@@ -460,7 +476,10 @@ impl ScalarUDFImpl for CodecUdf {
                         (Some(input), Some(method)) => {
                             let decoded =
                                 decompress(input, method).map_err(DataFusionError::Execution)?;
-                            text.push(Some(String::from_utf8_lossy(&decoded).to_string()));
+                            text.push(
+                                decode_text(&decoded, to_string)
+                                    .map_err(DataFusionError::Execution)?,
+                            );
                             binary.push(Some(decoded));
                         }
                         _ => {
@@ -595,6 +614,17 @@ pub(crate) fn bytes_column(array: &ArrayRef) -> Result<BytesColumn> {
         }
     };
     Ok(BytesColumn { values })
+}
+
+/// A `*_DECODE_STRING` result must be valid UTF-8; Snowflake raises rather than
+/// substituting replacement characters.
+fn decode_text(decoded: &[u8], to_string: bool) -> Result<Option<String>, String> {
+    if !to_string {
+        return Ok(None);
+    }
+    String::from_utf8(decoded.to_vec())
+        .map(Some)
+        .map_err(|error| format!("decoded value is not valid UTF-8: {error}"))
 }
 
 fn binary_array(values: Vec<Option<Vec<u8>>>) -> BinaryArray {
@@ -777,7 +807,16 @@ fn decompress(input: &[u8], method: &str) -> Result<Vec<u8>, String> {
             Ok(output)
         }
         "ZSTD" => {
-            let output = zstd::stream::decode_all(input)
+            use std::io::Read as _;
+            // Stream through a bounded reader: `decode_all` allocates the whole
+            // output first, so a small highly-compressible payload would be a
+            // memory bomb that the length check only notices afterwards.
+            let decoder = zstd::stream::read::Decoder::new(input)
+                .map_err(|error| format!("zstd decompression failed: {error}"))?;
+            let mut output = Vec::new();
+            decoder
+                .take(MAX_TEXT_BYTES + 1)
+                .read_to_end(&mut output)
                 .map_err(|error| format!("zstd decompression failed: {error}"))?;
             check_decompressed_length(output.len())?;
             Ok(output)
@@ -1199,12 +1238,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(&binary), vec![Some("abc".to_string())]);
-        let text_value = run(
+        // A lone `e9` is an incomplete UTF-8 sequence: the STRING form raises
+        // rather than substituting a replacement character.
+        assert!(
+            run(
+                CodecFunction::HexDecodeString,
+                vec![strings(vec![Some("e9")])],
+            )
+            .is_err()
+        );
+        let round_trip = run(
             CodecFunction::HexDecodeString,
-            vec![strings(vec![Some("e9")])],
+            vec![strings(vec![Some("c3a9")])],
         )
         .unwrap();
-        assert_eq!(text(&text_value), vec![Some("\u{fffd}".to_string())]);
+        assert_eq!(text(&round_trip), vec![Some("é".to_string())]);
         assert!(
             run(
                 CodecFunction::HexDecodeString,
@@ -1218,6 +1266,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(&tolerated), vec![None]);
+    }
+
+    #[test]
+    fn decode_string_rejects_invalid_utf8() {
+        // `ff` is not valid UTF-8; substituting U+FFFD would corrupt the value.
+        assert!(
+            run(
+                CodecFunction::HexDecodeString,
+                vec![strings(vec![Some("ff")])],
+            )
+            .is_err()
+        );
+        let tolerated = run(
+            CodecFunction::TryHexDecodeString,
+            vec![strings(vec![Some("ff")])],
+        )
+        .unwrap();
+        assert_eq!(text(&tolerated), vec![None]);
+        // The BINARY form is unaffected: any byte sequence is legal.
+        let binary = run(
+            CodecFunction::HexDecodeBinary,
+            vec![strings(vec![Some("ff")])],
+        )
+        .unwrap();
+        assert_eq!(text(&binary), vec![Some("\u{fffd}".to_string())]);
     }
 
     #[test]

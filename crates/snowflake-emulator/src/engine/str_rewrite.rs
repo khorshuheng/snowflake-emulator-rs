@@ -263,6 +263,7 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "UNICODE" => StrFunction::Unicode,
                 "CHR" | "CHAR" => StrFunction::Chr,
                 "SPACE" => StrFunction::Space,
+                "REPEAT" => StrFunction::Repeat,
                 // CHARINDEX is documented as an alias of POSITION, with the
                 // same argument order.
                 "POSITION" | "CHARINDEX" => StrFunction::Position,
@@ -358,7 +359,8 @@ fn aggregate_call(
         args: FunctionArguments::List(list.clone()),
         filter: function.filter.clone(),
         null_treatment: function.null_treatment,
-        over: None,
+        // Keep `OVER`: a windowed `HASH_AGG` must stay a window function.
+        over: function.over.clone(),
         within_group: Vec::new(),
     }))
 }
@@ -561,9 +563,15 @@ fn listagg_expr(function: &datafusion::sql::sqlparser::ast::Function) -> Option<
         }),
         filter: function.filter.clone(),
         null_treatment: function.null_treatment,
-        over: None,
+        // Dropping `OVER` would turn a windowed aggregate into a plain one.
+        over: function.over.clone(),
         within_group: Vec::new(),
     });
+    if function.over.is_some() {
+        // A windowed LISTAGG keeps the aggregate's own frame; the row-count
+        // wrapper below is an aggregate and cannot appear beside a window.
+        return Some(aggregate);
+    }
     let grouping_marker = function_expr("count", vec![Expr::Value(Value::Null.into())]);
     let rows = function_expr("count", vec![Expr::Value(Value::Null.into())]);
     let coalesced = function_expr(
@@ -957,6 +965,25 @@ mod tests {
              coalesce(string_agg(v, '-' ORDER BY v DESC), '') ELSE NULL END \
              AS \"LISTAGG(v, '-') WITHIN GROUP (ORDER BY v DESC)\" FROM t"
         );
+    }
+
+    #[test]
+    fn a_windowed_listagg_keeps_its_over_clause() {
+        // The row-count wrapper is an aggregate and cannot coexist with a window,
+        // so a windowed LISTAGG is emitted as the plain aggregate.
+        let sql = rewrite("SELECT LISTAGG(v, ',') OVER (PARTITION BY g) FROM t");
+        assert_eq!(
+            sql,
+            "SELECT string_agg(v, ',') OVER (PARTITION BY g) AS \"LISTAGG(v, ',') OVER (PARTITION BY g)\" FROM t"
+        );
+        assert!(!sql.contains("COUNT"), "{sql}");
+    }
+
+    #[test]
+    fn a_windowed_hash_agg_keeps_its_over_clause() {
+        let sql = rewrite("SELECT HASH_AGG(v) OVER (PARTITION BY g) FROM t");
+        assert!(sql.contains("OVER (PARTITION BY g)"), "{sql}");
+        assert!(sql.contains("sf_codec_hash_agg(v)"), "{sql}");
     }
 
     #[test]

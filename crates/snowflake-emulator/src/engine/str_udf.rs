@@ -65,6 +65,7 @@ pub enum StrFunction {
     TryToBinary,
     /// Internal: raises for a collation specification this emulator cannot honour.
     CollateUnsupported,
+    Repeat,
 }
 
 impl StrFunction {
@@ -99,6 +100,7 @@ impl StrFunction {
             Self::ToBinary => "sf_str_to_binary",
             Self::TryToBinary => "sf_str_try_to_binary",
             Self::CollateUnsupported => "sf_str_collate_unsupported",
+            Self::Repeat => "sf_str_repeat",
         }
     }
 
@@ -133,6 +135,7 @@ impl StrFunction {
             "sf_str_to_binary" => Self::ToBinary,
             "sf_str_try_to_binary" => Self::TryToBinary,
             "sf_str_collate_unsupported" => Self::CollateUnsupported,
+            "sf_str_repeat" => Self::Repeat,
             _ => return None,
         })
     }
@@ -173,6 +176,7 @@ impl StrFunction {
             Self::ToBinary => (1, Some(2)),
             Self::TryToBinary => (1, Some(2)),
             Self::CollateUnsupported => (2, Some(2)),
+            Self::Repeat => (2, Some(2)),
         }
     }
 }
@@ -833,6 +837,35 @@ impl ScalarUDFImpl for StrUdf {
                 Ok(ColumnarValue::Array(Arc::new(
                     datafusion::arrow::array::BinaryArray::from(borrowed),
                 )))
+            }
+            StrFunction::Repeat => {
+                // DataFusion's `repeat` only guards `i32::MAX`; Snowflake caps a
+                // VARCHAR at 16 MiB, so the limit is enforced before allocating.
+                let values = text_column(&arrays[0])?;
+                let counts = int_column(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(value) = values.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    let Some(count) = counts.value(row) else {
+                        output.push(None);
+                        continue;
+                    };
+                    if count <= 0 {
+                        output.push(Some(String::new()));
+                        continue;
+                    }
+                    let bytes = value.len() as u64 * count as u64;
+                    if bytes > MAX_TEXT_BYTES {
+                        return Err(DataFusionError::Execution(format!(
+                            "REPEAT result of {bytes} bytes exceeds the {MAX_TEXT_BYTES}-byte limit"
+                        )));
+                    }
+                    output.push(Some(value.repeat(count as usize)));
+                }
+                text_output(output, &arrays[0])
             }
             StrFunction::CollateUnsupported => {
                 // `COLLATE` is honoured for the binary/case-sensitive defaults;
@@ -1516,6 +1549,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::ToBinary,
         StrFunction::TryToBinary,
         StrFunction::CollateUnsupported,
+        StrFunction::Repeat,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
@@ -2275,6 +2309,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes(tolerated), vec![None]);
+    }
+
+    #[test]
+    fn repeat_enforces_the_snowflake_size_cap() {
+        let ok = run(
+            StrFunction::Repeat,
+            vec![
+                strings(vec![Some("ab"), Some("x")]),
+                ints(vec![Some(2), Some(0)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(ok),
+            vec![Some("abab".to_string()), Some(String::new())]
+        );
+        // Negative counts repeat nothing.
+        let negative = run(
+            StrFunction::Repeat,
+            vec![strings(vec![Some("ab")]), ints(vec![Some(-3)])],
+        )
+        .unwrap();
+        assert_eq!(text(negative), vec![Some(String::new())]);
+        // Over the 16 MiB VARCHAR limit the query fails before allocating.
+        assert!(
+            run(
+                StrFunction::Repeat,
+                vec![strings(vec![Some("x")]), ints(vec![Some(20_000_000)])],
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -153,6 +153,9 @@ pub struct FlattenContext {
     pub rewritten: bool,
     /// Row-source alias (lowercase) → its generated `UNNEST` column.
     pub targets: HashMap<String, RowTarget>,
+    /// Columns of the base relation, so a bare name that belongs to the table is
+    /// never rewritten into a row-source accessor.
+    pub base_columns: Vec<String>,
 }
 
 /// Column names per referenced relation, keyed by the lowercase table name.
@@ -247,6 +250,7 @@ impl VisitorMut for FlattenRewriter<'_> {
                 let rewritten = rewrite_select(select, &base_columns);
                 context.rewritten = rewritten.rewritten;
                 context.targets = rewritten.targets;
+                context.base_columns = rewritten.base_columns;
             }
             SetExpr::SetOperation { left, right, .. } => {
                 rewrite_branch(left, self.tables, &mut context);
@@ -294,7 +298,7 @@ fn rewrite_order_by(
             .values()
             .next()
             .filter(|_| context.targets.len() == 1),
-        base_columns: &[],
+        base_columns: &context.base_columns,
     };
     let _ = order_by.visit(&mut visitor);
 }
@@ -457,6 +461,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
     FlattenContext {
         rewritten: true,
         targets,
+        base_columns: base_columns.to_vec(),
     }
 }
 
@@ -1009,6 +1014,50 @@ mod tests_split {
                 .to_string()
                 .to_ascii_lowercase()
                 .contains("sf_json_text")
+        );
+    }
+}
+
+#[cfg(test)]
+mod order_by_tests {
+    use super::*;
+
+    /// `ORDER BY value` must keep referring to the base table's `value` column:
+    /// rewriting it into a row-source accessor silently reorders the result.
+    #[test]
+    fn a_base_column_in_order_by_is_not_rewritten() {
+        let mut tables = TableColumns::default();
+        tables.insert("rv", vec!["g".into(), "v".into(), "value".into()]);
+        let mut statement = Parser::parse_sql(
+            &SnowflakeDialect {},
+            "SELECT v FROM rv, LATERAL SPLIT_TO_TABLE(rv.v, ',') x ORDER BY value",
+        )
+        .expect("parse")
+        .remove(0);
+        rewrite_statement(&mut statement, &tables);
+        let sql = statement.to_string();
+        let tail = sql.split("ORDER BY").nth(1).unwrap_or_default().trim();
+        assert_eq!(tail, "value", "{sql}");
+    }
+
+    /// The same statement without a base `value` column does resolve to the row
+    /// source, which is what makes the check above meaningful.
+    #[test]
+    fn a_bare_field_in_order_by_resolves_to_the_row_source() {
+        let mut tables = TableColumns::default();
+        tables.insert("rv", vec!["g".into(), "v".into()]);
+        let mut statement = Parser::parse_sql(
+            &SnowflakeDialect {},
+            "SELECT v FROM rv, LATERAL SPLIT_TO_TABLE(rv.v, ',') x ORDER BY value",
+        )
+        .expect("parse")
+        .remove(0);
+        rewrite_statement(&mut statement, &tables);
+        assert!(
+            statement
+                .to_string()
+                .contains("ORDER BY sf_json_text(sf_flat_value(__sf_split_1))"),
+            "{statement}"
         );
     }
 }
