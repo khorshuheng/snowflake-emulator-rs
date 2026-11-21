@@ -633,12 +633,16 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Arc<tokio::sync::RwLock<()>> {
-        let key = format!(
-            "{}.{}.{}",
+        self.named_lock(format!(
+            "t:{}.{}.{}",
             normalize(database),
             normalize(schema),
             normalize(table)
-        );
+        ))
+    }
+
+    /// A lock for an arbitrary lock key (`t:` table, `s:` schema, `d:` database).
+    pub fn named_lock(&self, key: String) -> Arc<tokio::sync::RwLock<()>> {
         let mut locks = self
             .table_locks
             .write()
@@ -1016,6 +1020,8 @@ impl CatalogStore {
                     (columns, TableProperties::default())
                 }
             };
+            let retention = properties.retention_days();
+            let history_path = path.clone();
             self.ensure_database(&database).await?;
             self.ensure_schema(&database, &schema).await?;
             let provider = match storage_schema {
@@ -1026,6 +1032,7 @@ impl CatalogStore {
             };
             self.register_table_provider(&database, &schema, &table_name, Arc::new(provider))
                 .await?;
+            purge_history_path(&history_path, retention);
         }
         Ok(())
     }
@@ -1103,6 +1110,36 @@ fn read_history_meta(path: &Path) -> Option<HistoryMeta> {
 }
 
 /// Archived pre-rebuild snapshots of a table, oldest first.
+/// Delete archived snapshots of the table at `table_path` that have aged out
+/// of `retention_days` (0 removes all).
+pub fn purge_history_path(table_path: &Path, retention_days: u64) {
+    let Some(schema_dir) = table_path.parent() else {
+        return;
+    };
+    let Some(name) = table_path.file_name() else {
+        return;
+    };
+    let root = schema_dir.join(HISTORY_ROOT).join(name);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let cutoff = now_millis() - (retention_days as i64).saturating_mul(86_400_000);
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let last = read_history_meta(&path)
+            .and_then(|meta| meta.last_millis)
+            .unwrap_or(0);
+        // Keep a one-hour margin so a concurrent Time Travel reader cannot have
+        // its just-selected snapshot deleted at the retention boundary.
+        if retention_days == 0 || last < cutoff - 3_600_000 {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub fn history_snapshots(table_path: &Path) -> Vec<(PathBuf, HistoryMeta)> {
     let Some(schema_dir) = table_path.parent() else {
         return Vec::new();
@@ -1568,7 +1605,14 @@ impl CatalogStore {
         copy_dir(source, staging)?;
         if let Some(version) = version {
             let staged = load_table_for_alter(staging).await?;
-            staged.restore().with_version_to_restore(version).await?;
+            let latest = staged.version().unwrap_or(0);
+            if version < latest {
+                staged.restore().with_version_to_restore(version).await?;
+            } else if version > latest {
+                return Err(EmulatorError::Sql(format!(
+                    "cannot read version {version} of the cloned table: the log has {latest} versions"
+                )));
+            }
             // A column added after the requested version does not exist in the
             // restored table; drop it from the clone's declaration.
             let restored = load_table(staging).await?;
@@ -1842,23 +1886,8 @@ impl CatalogStore {
 
     /// Delete snapshots that have aged out of the table's retention window.
     pub fn purge_history(&self, database: &str, schema: &str, table: &str, retention_days: u64) {
-        let root = self.history_root(database, schema, table);
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            return;
-        };
-        let cutoff = now_millis() - (retention_days as i64).saturating_mul(86_400_000);
-        for entry in entries.filter_map(|entry| entry.ok()) {
-            let path = entry.path();
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let last = read_history_meta(&path)
-                .and_then(|meta| meta.last_millis)
-                .unwrap_or(0);
-            if retention_days == 0 || last < cutoff {
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
+        let path = self.table_path(database, schema, table);
+        purge_history_path(&path, retention_days);
     }
 
     pub async fn lookup_table_provider(
@@ -1964,26 +1993,87 @@ impl CatalogStore {
         }
         let from_path = self.table_path(from_database, from_schema, from_table);
         let to_path = self.table_path(to_database, to_schema, to_table);
-        source_schema.deregister_table(&normalize(from_table))?;
-        self.clear_sequences(from_database, from_schema, from_table);
-        if let Some(parent) = to_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&from_path, &to_path)?;
+        // Keep the original metadata so a failed move can put the source back
+        // exactly as it was (the caller's properties carry the new name).
+        let original_metadata = read_table_sidecar(&from_path);
         let from_history = self.history_root(from_database, from_schema, from_table);
-        if from_history.exists() {
-            let to_history = self.history_root(to_database, to_schema, to_table);
+        let to_history = self.history_root(to_database, to_schema, to_table);
+        // Move the history first: if it fails, the table is still intact and
+        // registered under its old name.
+        let history_moved = if from_history.exists() {
             if let Some(parent) = to_history.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             self.remove_history(to_database, to_schema, to_table);
             std::fs::rename(&from_history, &to_history)?;
+            true
+        } else {
+            false
+        };
+        let rollback = |restore_table: bool| {
+            if restore_table {
+                let _ = std::fs::rename(&to_path, &from_path);
+                if let Some((columns, properties)) = &original_metadata {
+                    let _ = write_schema_sidecar(&from_path, columns, properties);
+                }
+            }
+            if history_moved {
+                let _ = std::fs::rename(&to_history, &from_history);
+            }
+        };
+        source_schema.deregister_table(&normalize(from_table))?;
+        self.clear_sequences(from_database, from_schema, from_table);
+        if let Some(parent) = to_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        write_schema_sidecar(&to_path, &columns, &properties)?;
-        let provider = SnowflakeTable::new(to_path, columns, properties).await?;
-        self.register_table_provider(to_database, to_schema, to_table, Arc::new(provider))
-            .await?;
+        if let Err(error) = std::fs::rename(&from_path, &to_path) {
+            rollback(false);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error.into());
+        }
+        if let Err(error) = write_schema_sidecar(&to_path, &columns, &properties) {
+            rollback(true);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error);
+        }
+        let provider = match SnowflakeTable::new(to_path.clone(), columns, properties).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                rollback(true);
+                self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .register_table_provider(to_database, to_schema, to_table, Arc::new(provider))
+            .await
+        {
+            rollback(true);
+            self.restore_table_registration(from_database, from_schema, from_table, &from_path)
+                .await;
+            return Err(error);
+        }
         Ok(())
+    }
+
+    async fn restore_table_registration(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        path: &Path,
+    ) {
+        let Some((columns, properties)) = read_table_sidecar(path) else {
+            return;
+        };
+        if let Ok(provider) = SnowflakeTable::new(path.to_path_buf(), columns, properties).await {
+            let _ = self
+                .register_table_provider(database, schema, table, Arc::new(provider))
+                .await;
+        }
     }
 
     /// `ALTER TABLE a SWAP WITH b`: exchange the two tables' data and
@@ -2036,9 +2126,6 @@ impl CatalogStore {
             schema,
             &format!("__sfemu_swap_{}", uuid::Uuid::new_v4().simple()),
         );
-        std::fs::rename(&first_path, &spare)?;
-        std::fs::rename(&second_path, &first_path)?;
-        std::fs::rename(&spare, &second_path)?;
         let first_history = self.history_root(database, schema, first);
         let second_history = self.history_root(database, schema, second);
         let spare_history = self.history_root(
@@ -2046,19 +2133,39 @@ impl CatalogStore {
             schema,
             &format!("__sfemu_swap_{}", uuid::Uuid::new_v4().simple()),
         );
-        let mut moved_first_history = false;
-        if first_history.exists() {
-            std::fs::rename(&first_history, &spare_history)?;
-            moved_first_history = true;
-        }
-        if second_history.exists() {
-            std::fs::rename(&second_history, &first_history)?;
-        }
-        if moved_first_history {
-            if let Some(parent) = second_history.parent() {
+        let first_history_exists = first_history.exists();
+        let second_history_exists = second_history.exists();
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let move_one = |from: &Path, to: &Path, done: &mut Vec<(PathBuf, PathBuf)>| {
+            if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::rename(&spare_history, &second_history)?;
+            std::fs::rename(from, to)?;
+            done.push((from.to_path_buf(), to.to_path_buf()));
+            Ok::<(), std::io::Error>(())
+        };
+        let moved = (|| -> std::io::Result<()> {
+            move_one(&first_path, &spare, &mut done)?;
+            move_one(&second_path, &first_path, &mut done)?;
+            move_one(&spare, &second_path, &mut done)?;
+            if first_history_exists {
+                move_one(&first_history, &spare_history, &mut done)?;
+            }
+            if second_history_exists {
+                move_one(&second_history, &first_history, &mut done)?;
+            }
+            if first_history_exists {
+                move_one(&spare_history, &second_history, &mut done)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = moved {
+            // Undo the completed renames in reverse order so both tables (and
+            // their histories) end up where they started.
+            for (from, to) in done.iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(error.into());
         }
         first_properties.display_name = Some(crate::model::types::snowflake_name(first));
         second_properties.display_name = Some(crate::model::types::snowflake_name(second));

@@ -448,31 +448,70 @@ pub async fn resolve_table(
     clause: &Clause,
 ) -> Result<(SnowflakeTable, u64), EmulatorError> {
     let timestamp = anchor_timestamp(session, &clause.anchor)?;
+    let snapshots = crate::catalog::history_snapshots(table.path());
     let active_first = table.first_version_timestamp().await?;
-    if active_first.is_none_or(|first| timestamp >= first) {
-        return Ok((
-            table.clone(),
-            resolve_at(table, timestamp, clause.mode).await?,
-        ));
-    }
-    for (path, meta) in crate::catalog::history_snapshots(table.path())
-        .into_iter()
-        .rev()
-    {
-        if !meta.first_millis.is_some_and(|first| first <= timestamp) {
-            continue;
+
+    // Pick the segment (an archived snapshot, or the active table) that held
+    // the data at the requested time.
+    let (segment, index) = if active_first.is_some_and(|first| timestamp >= first) {
+        (table.clone(), snapshots.len())
+    } else {
+        let mut found = None;
+        for (index, (path, meta)) in snapshots.iter().enumerate().rev() {
+            if !meta.first_millis.is_some_and(|first| first <= timestamp) {
+                continue;
+            }
+            found = Some((load_history_snapshot(path).await?, index));
+            break;
         }
-        let Some((columns, properties)) = crate::catalog::read_table_sidecar(&path) else {
-            continue;
-        };
-        let snapshot = SnowflakeTable::new(path, columns, properties).await?;
-        let version = resolve_at(&snapshot, timestamp, clause.mode).await?;
-        return Ok((snapshot, version));
+        match found {
+            Some(found) => found,
+            None => {
+                return Err(EmulatorError::Sql(
+                    "Time Travel data is not available for this table: the requested timestamp is older than the table's first version"
+                        .to_string(),
+                ));
+            }
+        }
+    };
+
+    let version = version_at(&segment, timestamp).await?;
+    // A rebuild's first two versions are its internal staging create (0) and the
+    // copy (1); the user-visible state before them is the previous snapshot.
+    // `Before` at those versions, and `At` inside the staging window, must cross
+    // the rebuild boundary instead of exposing the staging table.
+    let rebuilt = index > 0;
+    let cross_boundary =
+        rebuilt && version <= 1 && (matches!(clause.mode, Mode::Before) || version == 0);
+    if cross_boundary
+        && let Some((path, _)) = snapshots.get(index.saturating_sub(1))
+        && index > 0
+    {
+        let previous = load_history_snapshot(path).await?;
+        let last = previous.current_version().await?;
+        check_retention(&previous, last).await?;
+        return Ok((previous, last));
     }
-    Err(EmulatorError::Sql(
-        "Time Travel data is not available for this table: the requested timestamp is older than the table's first version"
-            .to_string(),
-    ))
+
+    let version = match clause.mode {
+        Mode::At => version,
+        Mode::Before => version.checked_sub(1).ok_or_else(|| {
+            EmulatorError::Sql(
+                "BEFORE(...) points before the first version of this table".to_string(),
+            )
+        })?,
+    };
+    check_retention(&segment, version).await?;
+    Ok((segment, version))
+}
+
+async fn load_history_snapshot(path: &std::path::Path) -> Result<SnowflakeTable, EmulatorError> {
+    let Some((columns, properties)) = crate::catalog::read_table_sidecar(path) else {
+        return Err(EmulatorError::Sql(
+            "a Time Travel snapshot is missing its schema".to_string(),
+        ));
+    };
+    SnowflakeTable::new(path.to_path_buf(), columns, properties).await
 }
 
 async fn resolve_at(

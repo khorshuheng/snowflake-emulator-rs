@@ -118,8 +118,29 @@ fn internal_execution() -> bool {
 #[allow(dead_code)]
 enum TableLocks {
     None,
-    Read(Vec<tokio::sync::OwnedRwLockReadGuard<()>>),
-    Write(Vec<tokio::sync::OwnedRwLockWriteGuard<()>>),
+    Held {
+        read: Vec<tokio::sync::OwnedRwLockReadGuard<()>>,
+        write: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    },
+}
+
+/// Lock keys a statement needs: table keys plus the schema/database scope keys
+/// that keep a namespace drop from racing the statement.
+#[derive(Default)]
+struct LockPlan {
+    keys: std::collections::BTreeSet<String>,
+    write: std::collections::HashSet<String>,
+}
+
+impl LockPlan {
+    fn read(&mut self, key: String) {
+        self.keys.insert(key);
+    }
+
+    fn write(&mut self, key: String) {
+        self.keys.insert(key.clone());
+        self.write.insert(key);
+    }
 }
 
 #[derive(Clone)]
@@ -144,13 +165,14 @@ impl Engine {
         &self.catalog
     }
 
-    /// Take the table locks one statement needs.
+    /// Take the table/namespace locks one statement needs.
     ///
     /// A schema rewrite (`ALTER TABLE`, `CREATE OR ALTER`, a replacing create,
-    /// truncate, drop, rename or swap) takes the write side; ordinary DML takes
-    /// the read side. `INSERT INTO a SELECT ... FROM b` therefore blocks a
-    /// rebuild of `a` and of `b`, and two statements locking the same pair
-    /// acquire in sorted order, so they cannot deadlock.
+    /// truncate, drop, rename or swap) takes the write side; ordinary DML and
+    /// reads take the read side. Every table statement also takes a read lock
+    /// on its schema and database, so `DROP SCHEMA`/`DROP DATABASE` (write
+    /// locks) cannot remove the tables under it. Keys are acquired in sorted
+    /// order, so two statements cannot deadlock.
     async fn lock_statement(
         &self,
         session: &Session,
@@ -160,32 +182,251 @@ impl Engine {
         if internal_execution() {
             return TableLocks::None;
         }
-        let keys = statement_lock_keys(session, statement);
-        if keys.is_empty() {
+        let plan = self.lock_plan(session, statement, force_write).await;
+        if plan.keys.is_empty() {
             return TableLocks::None;
         }
-        if force_write || statement_rewrites_storage(statement) {
-            let mut guards = Vec::with_capacity(keys.len());
-            for (database, schema, table) in keys {
-                guards.push(
-                    self.catalog
-                        .table_lock(&database, &schema, &table)
-                        .write_owned()
-                        .await,
+        let mut read = Vec::new();
+        let mut write = Vec::new();
+        for key in plan.keys {
+            let lock = self.catalog.named_lock(key.clone());
+            if plan.write.contains(&key) {
+                write.push(lock.write_owned().await);
+            } else {
+                read.push(lock.read_owned().await);
+            }
+        }
+        TableLocks::Held { read, write }
+    }
+
+    async fn lock_plan(
+        &self,
+        session: &Session,
+        statement: &Statement,
+        force_write: bool,
+    ) -> LockPlan {
+        let mut plan = LockPlan::default();
+        let tables = self.statement_tables(session, statement).await;
+        let write_tables = force_write || statement_rewrites_storage(statement);
+        for (database, schema, table) in tables {
+            let database = database.to_lowercase();
+            let schema = schema.to_lowercase();
+            let table = table.to_lowercase();
+            plan.read(format!("d:{database}"));
+            plan.read(format!("s:{database}.{schema}"));
+            let key = format!("t:{database}.{schema}.{table}");
+            if write_tables {
+                plan.write(key);
+            } else {
+                plan.read(key);
+            }
+        }
+        match statement {
+            Statement::Drop {
+                object_type: ObjectType::Schema,
+                names,
+                ..
+            } => {
+                for name in names {
+                    if let Ok((database, schema)) = resolve_schema_name(name, session) {
+                        let database = database.to_lowercase();
+                        let schema = schema.to_lowercase();
+                        plan.read(format!("d:{database}"));
+                        plan.write(format!("s:{database}.{schema}"));
+                    }
+                }
+            }
+            Statement::Drop {
+                object_type: ObjectType::Database,
+                names,
+                ..
+            } => {
+                for name in names {
+                    plan.write(format!("d:{}", object_name_last(name).to_lowercase()));
+                }
+            }
+            Statement::CreateSchema { schema_name, .. } => {
+                let name = match schema_name {
+                    SchemaName::Simple(name) | SchemaName::NamedAuthorization(name, _) => {
+                        Some(name)
+                    }
+                    SchemaName::UnnamedAuthorization(_) => None,
+                };
+                if let Some(name) = name
+                    && let Ok((database, _)) = resolve_schema_name(name, session)
+                {
+                    plan.read(format!("d:{}", database.to_lowercase()));
+                }
+            }
+            Statement::CreateDatabase { db_name, .. } => {
+                plan.read(format!("d:{}", object_name_last(db_name).to_lowercase()));
+            }
+            _ => {}
+        }
+        plan
+    }
+
+    /// Tables a statement reads or writes, with views expanded to their base
+    /// tables so a read through a view is locked against a base-table rebuild.
+    async fn statement_tables(
+        &self,
+        session: &Session,
+        statement: &Statement,
+    ) -> Vec<(String, String, String)> {
+        use datafusion::sql::sqlparser::ast::{RenameTableNameKind, TableObject};
+
+        let mut names = Vec::new();
+        let visit = |names: &mut Vec<ObjectName>| {
+            let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+                names.push(name.clone());
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        };
+        match statement {
+            Statement::AlterTable(alter) => {
+                names.push(alter.name.clone());
+                for operation in &alter.operations {
+                    match operation {
+                        AlterTableOperation::SwapWith { table_name } => {
+                            names.push(table_name.clone());
+                        }
+                        AlterTableOperation::RenameTable { table_name } => match table_name {
+                            RenameTableNameKind::To(name) | RenameTableNameKind::As(name) => {
+                                names.push(name.clone());
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            Statement::Drop {
+                names: dropped,
+                object_type: ObjectType::Table | ObjectType::View,
+                ..
+            } => {
+                names.extend(dropped.iter().cloned());
+            }
+            Statement::Truncate(truncate) => {
+                names.extend(
+                    truncate
+                        .table_names
+                        .iter()
+                        .map(|target| target.name.clone()),
                 );
             }
-            TableLocks::Write(guards)
-        } else {
-            let mut guards = Vec::with_capacity(keys.len());
-            for (database, schema, table) in keys {
-                guards.push(
-                    self.catalog
-                        .table_lock(&database, &schema, &table)
-                        .read_owned()
-                        .await,
-                );
+            Statement::CreateTable(create) => {
+                names.push(create.name.clone());
+                if let Some(clone) = &create.clone {
+                    names.push(clone.clone());
+                }
+                if let Some(like) = &create.like {
+                    let like = match like {
+                        CreateTableLikeKind::Plain(like)
+                        | CreateTableLikeKind::Parenthesized(like) => like,
+                    };
+                    names.push(like.name.clone());
+                }
+                visit(&mut names);
             }
-            TableLocks::Read(guards)
+            Statement::CreateView(create) => {
+                names.push(create.name.clone());
+                visit(&mut names);
+            }
+            Statement::CopyIntoSnowflake {
+                kind,
+                into,
+                from_obj,
+                ..
+            } => {
+                use datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind;
+                if matches!(kind, CopyIntoSnowflakeKind::Table) {
+                    names.push(into.clone());
+                }
+                if let Some(from) = from_obj {
+                    names.push(from.clone());
+                }
+                visit(&mut names);
+            }
+            Statement::Insert(insert) => {
+                if let TableObject::TableName(name) = &insert.table {
+                    names.push(name.clone());
+                }
+                visit(&mut names);
+            }
+            _ => visit(&mut names),
+        }
+        let mut tables = names
+            .into_iter()
+            .filter_map(|name| resolve_table_name(&name, session).ok())
+            .map(|(database, schema, table)| {
+                (
+                    database.to_lowercase(),
+                    schema.to_lowercase(),
+                    table.to_lowercase(),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.expand_views(&mut tables).await;
+        tables.sort();
+        tables.dedup();
+        tables
+    }
+
+    /// Add the base tables of every view in `tables` (recursively).
+    async fn expand_views(&self, tables: &mut Vec<(String, String, String)>) {
+        use datafusion::sql::sqlparser::ast::ObjectNamePart;
+
+        let mut visited = std::collections::HashSet::new();
+        let mut index = 0;
+        while index < tables.len() && tables.len() < 64 {
+            let (database, schema, table) = tables[index].clone();
+            index += 1;
+            let key = format!("{database}.{schema}.{table}");
+            if !visited.insert(key) {
+                continue;
+            }
+            let Some(view) = self
+                .catalog
+                .view_definition(&database, &schema, &table)
+                .await
+            else {
+                continue;
+            };
+            let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, &view.sql) else {
+                continue;
+            };
+            for statement in &statements {
+                let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+                    let parts = name
+                        .0
+                        .iter()
+                        .filter_map(ObjectNamePart::as_ident)
+                        .collect::<Vec<_>>();
+                    let resolved = match parts.as_slice() {
+                        [table] => {
+                            Some((database.clone(), schema.clone(), table.value.to_lowercase()))
+                        }
+                        [schema, table] => Some((
+                            database.clone(),
+                            schema.value.to_lowercase(),
+                            table.value.to_lowercase(),
+                        )),
+                        [database, schema, table] => Some((
+                            database.value.to_lowercase(),
+                            schema.value.to_lowercase(),
+                            table.value.to_lowercase(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some(resolved) = resolved
+                        && tables.len() < 64
+                        && !tables.contains(&resolved)
+                    {
+                        tables.push(resolved);
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
         }
     }
 
@@ -458,6 +699,10 @@ impl Engine {
             if let Err(error) = snowflake.refresh_stats().await {
                 tracing::debug!("statistics refresh of {table} skipped: {error}");
             }
+            crate::catalog::purge_history_path(
+                snowflake.path(),
+                snowflake.properties().retention_days(),
+            );
         }
     }
 
@@ -1249,25 +1494,7 @@ impl Engine {
                     "only Delta-backed tables can be cloned".to_string(),
                 ));
             };
-            let version = match clone_clause {
-                Some(clause_text) => {
-                    let clause = time_travel::parse_clone_clause(clause_text)?;
-                    Some(time_travel::resolve_version(session, source_provider, &clause).await?)
-                }
-                None => None,
-            };
-            let columns = self.catalog.columns_of(&source, &source_table)?;
-            // A clone keeps the source table's definition (clustering key,
-            // comment, retention, constraints); only the name and the table kind
-            // come from this statement.
-            let mut clone_properties = source_provider.properties().clone();
-            clone_properties.display_name = properties.display_name.clone();
-            clone_properties.kind = properties.kind;
-            if clone_properties.constraints.is_empty() {
-                clone_properties.constraints = TableProperties::derived_constraints(&columns);
-            }
-            normalize_check_constraints(session, &mut clone_properties.constraints)?;
-            let source_path = if session
+            let mut source_path = if session
                 .temp()
                 .table_provider(&source_database, &source_schema, &source_table)
                 .await
@@ -1280,6 +1507,31 @@ impl Engine {
                 self.catalog
                     .table_path(&source_database, &source_schema, &source_table)
             };
+            let mut columns = self.catalog.columns_of(&source, &source_table)?;
+            // A clone keeps the source table's definition (clustering key,
+            // comment, retention, constraints); only the name and the table kind
+            // come from this statement.
+            let mut clone_properties = source_provider.properties().clone();
+            // `CLONE ... AT|BEFORE` uses the same history-aware resolution as a
+            // query, including pre-rebuild snapshots.
+            let version = match clone_clause {
+                Some(clause_text) => {
+                    let clause = time_travel::parse_clone_clause(clause_text)?;
+                    let (chosen, resolved) =
+                        time_travel::resolve_table(session, source_provider, &clause).await?;
+                    source_path = chosen.path().to_path_buf();
+                    columns = chosen.columns().to_vec();
+                    clone_properties = chosen.properties().clone();
+                    Some(resolved)
+                }
+                None => None,
+            };
+            clone_properties.display_name = properties.display_name.clone();
+            clone_properties.kind = properties.kind;
+            if clone_properties.constraints.is_empty() {
+                clone_properties.constraints = TableProperties::derived_constraints(&columns);
+            }
+            normalize_check_constraints(session, &mut clone_properties.constraints)?;
             if temporary {
                 if version.is_some() {
                     return Err(EmulatorError::Unsupported(
@@ -2498,25 +2750,43 @@ impl Engine {
         session: &mut Session,
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        std::thread::scope(|scope| {
-            let handle = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .name("sfemu-alter-rebuild".to_string())
-                .spawn_scoped(scope, || {
-                    let _internal = InternalExecutionGuard::enter();
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| EmulatorError::Sql(error.to_string()))?;
-                    runtime.block_on(self.execute(session, request))
+        let run = || {
+            std::thread::scope(|scope| {
+                let handle = std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .name("sfemu-alter-rebuild".to_string())
+                    .spawn_scoped(scope, || {
+                        let _internal = InternalExecutionGuard::enter();
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| EmulatorError::Sql(error.to_string()))?;
+                        runtime.block_on(self.execute(session, request))
+                    })
+                    .map_err(|error| EmulatorError::Sql(error.to_string()))?;
+                handle.join().unwrap_or_else(|_| {
+                    Err(EmulatorError::Sql(
+                        "the table rewrite terminated unexpectedly".to_string(),
+                    ))
                 })
-                .map_err(|error| EmulatorError::Sql(error.to_string()))?;
-            handle.join().unwrap_or_else(|_| {
-                Err(EmulatorError::Sql(
-                    "the table rewrite terminated unexpectedly".to_string(),
-                ))
             })
-        })
+        };
+        // The copy blocks this thread. On a multi-thread runtime tell tokio to
+        // move other tasks to a spare worker; a current-thread runtime (tests)
+        // has no spare worker and would panic on `block_in_place`.
+        let multi_thread = tokio::runtime::Handle::try_current()
+            .map(|handle| {
+                matches!(
+                    handle.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                )
+            })
+            .unwrap_or(false);
+        if multi_thread {
+            tokio::task::block_in_place(run)
+        } else {
+            run()
+        }
     }
 
     async fn drop_alter_target(
@@ -6197,85 +6467,13 @@ fn check_multi_statement_count(
 fn statement_rewrites_storage(statement: &Statement) -> bool {
     match statement {
         Statement::AlterTable(_) | Statement::Truncate(_) => true,
-        Statement::Drop { object_type, .. } => matches!(object_type, ObjectType::Table),
+        Statement::Drop { object_type, .. } => {
+            matches!(object_type, ObjectType::Table | ObjectType::View)
+        }
+        Statement::CreateView(create) => create.or_replace,
         Statement::CreateTable(create) => create.or_replace,
         _ => false,
     }
-}
-
-/// Every table name a statement may read or write, resolved and sorted so two
-/// statements acquire shared locks in the same order.
-fn statement_lock_keys(session: &Session, statement: &Statement) -> Vec<(String, String, String)> {
-    use datafusion::sql::sqlparser::ast::{RenameTableNameKind, TableObject};
-
-    let mut names = Vec::new();
-    let visit = |names: &mut Vec<ObjectName>| {
-        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
-            names.push(name.clone());
-            std::ops::ControlFlow::<()>::Continue(())
-        });
-    };
-    match statement {
-        Statement::AlterTable(alter) => {
-            names.push(alter.name.clone());
-            for operation in &alter.operations {
-                match operation {
-                    AlterTableOperation::SwapWith { table_name } => {
-                        names.push(table_name.clone());
-                    }
-                    AlterTableOperation::RenameTable { table_name } => match table_name {
-                        RenameTableNameKind::To(name) | RenameTableNameKind::As(name) => {
-                            names.push(name.clone());
-                        }
-                    },
-                    _ => {}
-                }
-            }
-        }
-        Statement::Drop {
-            names: dropped,
-            object_type: ObjectType::Table,
-            ..
-        } => {
-            names.extend(dropped.iter().cloned());
-        }
-        Statement::Truncate(truncate) => {
-            names.extend(
-                truncate
-                    .table_names
-                    .iter()
-                    .map(|target| target.name.clone()),
-            );
-        }
-        Statement::CreateTable(create) => {
-            names.push(create.name.clone());
-            if let Some(clone) = &create.clone {
-                names.push(clone.clone());
-            }
-            if let Some(like) = &create.like {
-                let like = match like {
-                    CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => {
-                        like
-                    }
-                };
-                names.push(like.name.clone());
-            }
-        }
-        Statement::Insert(insert) => {
-            if let TableObject::TableName(name) = &insert.table {
-                names.push(name.clone());
-            }
-            visit(&mut names);
-        }
-        _ => visit(&mut names),
-    }
-    let mut keys = names
-        .into_iter()
-        .filter_map(|name| resolve_table_name(&name, session).ok())
-        .collect::<Vec<_>>();
-    keys.sort();
-    keys.dedup();
-    keys
 }
 
 fn resolve_table_name(

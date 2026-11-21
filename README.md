@@ -700,15 +700,25 @@ A rebuild rewrites the table's data, but it keeps Time Travel history: the old
 table (its Delta log, data, and schema sidecar) is moved to a hidden
 `.sf_history` directory under the schema before the replacement is swapped in,
 and `AT`/`BEFORE` queries for a point before the rebuild open that snapshot with
-the schema it had then. Snapshots are purged once they leave the table's
-`DATA_RETENTION_TIME_IN_DAYS` window (temporary/transient tables keep none), and
-they are discarded when the table is dropped or replaced. `CHANGES` across a
-rebuild is not stitched from the snapshots.
+the schema it had then. `BEFORE`/`AT` points that land on a rebuild's internal
+staging versions resolve to the pre-rebuild snapshot instead of an empty table.
+`CREATE TABLE ... CLONE ... AT|BEFORE` uses the same history-aware resolution,
+including cloning a point before a rebuild; cloning at the current version also
+works. Snapshots are purged once they leave the table's
+`DATA_RETENTION_TIME_IN_DAYS` window (temporary/transient tables keep none) when
+the table is loaded, written, or rebuilt, and they are discarded when the table
+is dropped or replaced. Repeated rebuilds keep one full copy per rebuild until
+the retention window purges it. `CHANGES` across a rebuild is not stitched from
+the snapshots.
 
-Statements take per-table locks: DML holds the read side for the duration of its
-statement and a schema rewrite holds the write side, so a rebuild waits for
-in-flight writes and new writes wait for the rebuild instead of writing into the
-table that is about to be replaced.
+Statements take per-table locks: DML and reads hold the read side for the
+duration of the statement and a schema rewrite holds the write side, so a
+rebuild waits for in-flight statements and new statements wait for the rebuild
+instead of writing into the table that is about to be replaced. View reads are
+expanded to their base tables before locking, and `DROP SCHEMA`/`DROP DATABASE`
+take the namespace's write lock, as does `DROP VIEW` for its name. A rebuild
+copies through a worker with a larger stack and yields the tokio worker while it
+does so.
 
 ## Correlated `LATERAL`
 

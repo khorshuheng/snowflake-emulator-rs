@@ -1027,3 +1027,142 @@ async fn replacing_a_table_discards_its_history() {
         "unexpected error: {message}"
     );
 }
+
+#[tokio::test]
+async fn cloning_at_the_current_point_works() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE clone_now (a INT)").await;
+    harness.exec("INSERT INTO clone_now VALUES (1)").await;
+    harness
+        .exec("CREATE TABLE clone_now_copy CLONE clone_now AT (OFFSET => 0)")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT * FROM clone_now_copy").await),
+        [["1"]]
+    );
+}
+
+#[tokio::test]
+async fn cloning_before_a_rebuild_uses_the_snapshot() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE clone_hist (a INT, b INT)").await;
+    harness.exec("INSERT INTO clone_hist VALUES (1, 2)").await;
+    let captured = captured_timestamp();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    harness
+        .exec("ALTER TABLE clone_hist RENAME COLUMN b TO c")
+        .await;
+    harness
+        .exec(&format!(
+            "CREATE TABLE clone_hist_old CLONE clone_hist AT (TIMESTAMP => '{captured}')"
+        ))
+        .await;
+    // The clone keeps the schema and rows from before the rebuild.
+    assert_eq!(
+        cells(&harness.exec("SELECT a, b FROM clone_hist_old").await),
+        [["1", "2"]]
+    );
+}
+
+#[tokio::test]
+async fn before_a_rebuild_crosses_to_the_archived_table() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE before_hist (a INT, b INT)")
+        .await;
+    harness.exec("INSERT INTO before_hist VALUES (1, 2)").await;
+    harness
+        .exec("ALTER TABLE before_hist RENAME COLUMN b TO c")
+        .await;
+    // `OFFSET => 0` lands after the rebuild: BEFORE must show the pre-rebuild
+    // table (2 rows), not the rebuild's internal staging create (0 rows).
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT COUNT(*) FROM before_hist BEFORE (OFFSET => 0)")
+                .await
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT b FROM before_hist BEFORE (OFFSET => 0)")
+                .await
+        ),
+        [["2"]]
+    );
+}
+
+#[tokio::test]
+async fn a_view_read_locks_its_base_table() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE lock_base (a INT)").await;
+    harness
+        .exec("CREATE VIEW lock_view AS SELECT * FROM lock_base")
+        .await;
+    let base = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "lock_base");
+    let write = base.clone().write_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("SELECT * FROM lock_view"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "a view read must take the base table's read lock"
+    );
+    drop(write);
+    harness.exec("SELECT * FROM lock_view").await;
+}
+
+#[tokio::test]
+async fn dropping_a_view_waits_for_its_readers() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE view_lock_base (a INT)").await;
+    harness
+        .exec("CREATE VIEW view_lock AS SELECT * FROM view_lock_base")
+        .await;
+    let view = harness
+        .catalog()
+        .table_lock("emulator_db", "public", "view_lock");
+    let read = view.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("DROP VIEW view_lock"),
+    )
+    .await;
+    assert!(blocked.is_err(), "DROP VIEW should take the write lock");
+    drop(read);
+    harness.exec("DROP VIEW view_lock").await;
+}
+
+#[tokio::test]
+async fn dropping_a_schema_waits_for_statements_in_it() {
+    use std::time::Duration;
+
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA guarded").await;
+    harness.exec("CREATE TABLE guarded.t (a INT)").await;
+    let schema = harness
+        .catalog()
+        .named_lock("s:emulator_db.guarded".to_string());
+    let read = schema.clone().read_owned().await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.try_exec("DROP SCHEMA guarded"),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "DROP SCHEMA should take the schema's write lock"
+    );
+    drop(read);
+    harness.exec("DROP SCHEMA guarded").await;
+}
