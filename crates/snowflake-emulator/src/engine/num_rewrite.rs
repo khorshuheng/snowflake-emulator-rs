@@ -20,8 +20,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Statement, UnaryOperator, Value,
-    VisitMut, VisitorMut,
+    BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Statement,
+    UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -83,6 +83,20 @@ impl VisitorMut for NumVisitor {
                     }
                 }
             }
+            Expr::Ceil { expr: inner, field } => {
+                let Some(scale) = ceil_floor_scale(field) else {
+                    return ControlFlow::Continue(());
+                };
+                let value = arithmetic_operand((**inner).clone());
+                *expr = num_udf::call_expr(num_udf::NumRounding::Ceil.name(), vec![value, scale]);
+            }
+            Expr::Floor { expr: inner, field } => {
+                let Some(scale) = ceil_floor_scale(field) else {
+                    return ControlFlow::Continue(());
+                };
+                let value = arithmetic_operand((**inner).clone());
+                *expr = num_udf::call_expr(num_udf::NumRounding::Floor.name(), vec![value, scale]);
+            }
             Expr::BinaryOp { left, op, right } => {
                 let function = match op {
                     BinaryOperator::Plus => NumFunction::Add,
@@ -139,15 +153,31 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
         return Ok(None);
     };
     let name = function.name.to_string().to_uppercase();
-    if name == "TRUNCATE" {
-        // `TRUNCATE` and `TRUNC` are synonyms; `TRUNC` is the name DataFusion
-        // knows (and the temporal overload shares it).
-        let mut function = function.clone();
-        function.name =
-            datafusion::sql::sqlparser::ast::ObjectName::from(vec![
-                datafusion::sql::sqlparser::ast::Ident::new("TRUNC"),
-            ]);
-        return Ok(Some(Expr::Function(function)));
+    // `TRUNCATE` and `TRUNC` are one function.
+    let name = if name == "TRUNCATE" { "TRUNC".to_string() } else { name };
+    if name == "ROUND" || name == "TRUNC" {
+        return rewrite_rounding(function, &name);
+    }
+    if name == "CEIL" || name == "FLOOR" {
+        // The parser uses a dedicated `Expr::Ceil`/`Expr::Floor` node only for
+        // simple forms; a general second argument arrives as a plain call.
+        let Some(args) = function_arguments(function) else {
+            return Ok(None);
+        };
+        if args.is_empty() || args.len() > 2 {
+            return Ok(None);
+        }
+        let rounding = if name == "CEIL" {
+            num_udf::NumRounding::Ceil
+        } else {
+            num_udf::NumRounding::Floor
+        };
+        let value = arithmetic_operand(args[0].clone());
+        let scale = args
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| Expr::Value(Value::Number("0".into(), false).into()));
+        return Ok(Some(num_udf::call_expr(rounding.name(), vec![value, scale])));
     }
     if name == "MOD" {
         let Some(args) = function_arguments(function) else {
@@ -185,6 +215,91 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     }
     let args = args.into_iter().map(arithmetic_operand).collect();
     Ok(Some(num_udf::call_expr(scalar.udf_name(), args)))
+}
+
+/// `CEIL`/`FLOOR` carry their scale argument in a dedicated AST node.
+fn ceil_floor_scale(field: &CeilFloorKind) -> Option<Expr> {
+    use datafusion::sql::sqlparser::ast::DateTimeField;
+    match field {
+        CeilFloorKind::Scale(value) => Some(Expr::Value(value.clone())),
+        // `CEIL(x)` without a scale is `CEIL(x TO NoDateTime)` in the AST.
+        CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) => {
+            Some(Expr::Value(Value::Number("0".into(), false).into()))
+        }
+        CeilFloorKind::DateTimeField(_) => None,
+    }
+}
+
+/// `ROUND` / `TRUNC`, including ROUND's third argument and Snowflake's named
+/// argument form (`ROUND(EXPR => …, SCALE => …, ROUNDING_MODE => …)`).
+fn rewrite_rounding(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    name: &str,
+) -> Result<Option<Expr>, EmulatorError> {
+    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let rounding = if name == "ROUND" {
+        num_udf::NumRounding::Round
+    } else {
+        num_udf::NumRounding::Trunc
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return Ok(None);
+    };
+    let mut positional: Vec<Expr> = Vec::new();
+    let mut named: Vec<(String, Expr)> = Vec::new();
+    for arg in &list.args {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => positional.push(expr.clone()),
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            } => named.push((name.value.to_uppercase(), expr.clone())),
+            FunctionArg::Named { .. } => return Ok(None),
+            _ => return Ok(None),
+        }
+    }
+    if !named.is_empty() {
+        let lookup = |key: &str| {
+            named
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, expr)| expr.clone())
+        };
+        let Some(value) = lookup("EXPR") else {
+            return Ok(None);
+        };
+        positional = vec![
+            value,
+            lookup("SCALE").unwrap_or_else(|| Expr::Value(Value::Number("0".into(), false).into())),
+        ];
+        if let Some(mode) = lookup("ROUNDING_MODE") {
+            positional.push(mode);
+        }
+    }
+    if positional.is_empty() || positional.len() > 3 {
+        return Ok(None);
+    }
+    // `TRUNC(date, 'MONTH')` is the temporal overload; leave it alone.
+    if name == "TRUNC"
+        && positional
+            .get(1)
+            .is_some_and(|scale| matches!(scale, Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))))
+    {
+        return Ok(None);
+    }
+    let mut args = Vec::with_capacity(3);
+    args.push(arithmetic_operand(positional[0].clone()));
+    args.push(
+        positional
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| Expr::Value(Value::Number("0".into(), false).into())),
+    );
+    if let Some(mode) = positional.get(2) {
+        args.push(mode.clone());
+    }
+    Ok(Some(num_udf::call_expr(rounding.name(), args)))
 }
 
 /// Positional arguments of a plain call, or `None` for named/wildcard forms.
@@ -583,8 +698,32 @@ mod tests {
             rewrite("SELECT LOG(2, 8)"),
             "SELECT sf_num_log(CAST(2 AS NUMERIC(1,0)), CAST(8 AS NUMERIC(1,0)))"
         );
-        // `TRUNCATE` is a synonym for `TRUNC`, which the planner knows.
-        assert_eq!(rewrite("SELECT TRUNCATE(3.14, 1)"), "SELECT TRUNC(3.14, 1)");
+        // `TRUNCATE` is a synonym for `TRUNC`, and both are scale-aware.
+        assert_eq!(rewrite("SELECT TRUNCATE(3.14, 1)"), "SELECT sf_num_trunc(3.14, 1)");
+    }
+
+    #[test]
+    fn rounding_functions_are_rewritten() {
+        assert_eq!(rewrite("SELECT CEIL(135.135, 1)"), "SELECT sf_num_ceil(135.135, 1)");
+        assert_eq!(rewrite("SELECT FLOOR(135.135, -2)"), "SELECT sf_num_floor(135.135, -2)");
+        // The one-argument forms are `CEIL(x TO NoDateTime)` in the AST.
+        assert_eq!(rewrite("SELECT CEIL(-1.9)"), "SELECT sf_num_ceil(-1.9, 0)");
+        assert_eq!(rewrite("SELECT FLOOR(-1.1)"), "SELECT sf_num_floor(-1.1, 0)");
+        assert_eq!(rewrite("SELECT ROUND(135.135)"), "SELECT sf_num_round(135.135, 0)");
+        assert_eq!(
+            rewrite("SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')"),
+            "SELECT sf_num_round(2.5, 0, 'HALF_TO_EVEN')"
+        );
+        assert_eq!(
+            rewrite("SELECT ROUND(EXPR => -2.5, SCALE => 0)"),
+            "SELECT sf_num_round(-2.5, 0)"
+        );
+        assert_eq!(rewrite("SELECT TRUNC(-9.6)"), "SELECT sf_num_trunc(-9.6, 0)");
+        // The temporal overload is not numeric.
+        assert_eq!(
+            rewrite("SELECT TRUNC(CAST('2024-01-15' AS DATE), 'MONTH')"),
+            "SELECT TRUNC(CAST('2024-01-15' AS DATE), 'MONTH')"
+        );
     }
 
     #[test]

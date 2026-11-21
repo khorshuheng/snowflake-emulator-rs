@@ -900,3 +900,327 @@ pub(crate) fn scalar_udfs() -> Vec<ScalarUDF> {
     .map(|function| ScalarUDF::new_from_impl(NumScalarUdf { function }))
     .collect()
 }
+
+// ---------------------------------------------------------------------------
+// Scale-aware rounding (phase 4)
+// ---------------------------------------------------------------------------
+
+/// `ROUND`, `CEIL`, `FLOOR`, `TRUNC` — the functions whose output scale is
+/// `clamp(scale_arg, 0, input_scale)` and whose output precision is the input's
+/// (`ROUND`) or one digit more (`CEIL`/`FLOOR`/`TRUNC`, for the carry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumRounding {
+    Round,
+    Ceil,
+    Floor,
+    Trunc,
+}
+
+impl NumRounding {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Round => "sf_num_round",
+            Self::Ceil => "sf_num_ceil",
+            Self::Floor => "sf_num_floor",
+            Self::Trunc => "sf_num_trunc",
+        }
+    }
+
+    fn carries(self) -> bool {
+        !matches!(self, Self::Round)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumRoundingUdf {
+    pub function: NumRounding,
+}
+
+impl NumRoundingUdf {
+    fn output_type(&self, input: &DataType, scale_argument: Option<i64>) -> Result<DataType> {
+        match operand(input)? {
+            Operand::Float => Ok(DataType::Float64),
+            operand @ (Operand::Integer | Operand::Decimal(_, _)) => {
+                let (precision, input_scale) = operand.precision_scale();
+                let output_scale = match scale_argument {
+                    Some(argument) => num_semantics::scale_arg_output(argument, input_scale),
+                    None => input_scale,
+                };
+                let precision = if self.function.carries() {
+                    num_semantics::carry_output_precision(precision)
+                } else {
+                    precision
+                };
+                Ok(DataType::Decimal128(
+                    precision.max(output_scale),
+                    output_scale as i8,
+                ))
+            }
+        }
+    }
+}
+
+impl ScalarUDFImpl for NumRoundingUdf {
+    fn name(&self) -> &str {
+        self.function.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &VARIADIC
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let input = arg_types.first().ok_or_else(|| {
+            DataFusionError::Plan(format!("{} needs a value", self.function.name()))
+        })?;
+        self.output_type(input, None)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let input = args.arg_fields.first().ok_or_else(|| {
+            DataFusionError::Plan(format!("{} needs a value", self.function.name()))
+        })?;
+        // Snowflake's output scale depends on the scale argument; when it is a
+        // constant we can report the exact type.
+        let scale = args
+            .scalar_arguments
+            .get(1)
+            .and_then(|value| value.and_then(scalar_as_i64));
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            "ignored_name",
+            self.output_type(input.data_type(), scale)?,
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let length = args.number_rows;
+        let mode = args
+            .args
+            .get(2)
+            .and_then(scalar_text)
+            .unwrap_or_else(|| "HALF_AWAY_FROM_ZERO".to_string());
+        let half_to_even = mode.eq_ignore_ascii_case("HALF_TO_EVEN");
+        match args.return_field.data_type() {
+            DataType::Float64 => {
+                let values = float_values(&arrays[0])?;
+                let scales = value_list(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    output.push(match (values[index], scales[index]) {
+                        (Some(value), Some(scale)) => {
+                            Some(float_round(self.function, value, scale, half_to_even))
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(ColumnarValue::Array(Arc::new(Float64Array::from(output))))
+            }
+            DataType::Decimal128(precision, scale) => {
+                let (values, input_scale) = decimal_values(&arrays[0])?;
+                let scales = value_list(&arrays[1])?;
+                let mut output = Vec::with_capacity(length);
+                for index in 0..length {
+                    let (Some(value), Some(argument)) = (values[index], scales[index]) else {
+                        output.push(None);
+                        continue;
+                    };
+                    output.push(Some(round_decimal(
+                        self.function,
+                        i256::from_i128(value),
+                        input_scale,
+                        argument,
+                        half_to_even,
+                    )?));
+                }
+                decimal_output(output, *precision, *scale)
+            }
+            other => Err(DataFusionError::Plan(format!(
+                "unsupported result type {other}"
+            ))),
+        }
+    }
+}
+
+fn scalar_as_i64(value: &datafusion::common::ScalarValue) -> Option<i64> {
+    use datafusion::common::ScalarValue;
+    match value {
+        ScalarValue::Int8(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::Int16(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::Int32(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::Int64(Some(value)) => Some(*value),
+        ScalarValue::UInt8(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::UInt16(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::UInt32(Some(value)) => Some(i64::from(*value)),
+        ScalarValue::UInt64(Some(value)) => i64::try_from(*value).ok(),
+        ScalarValue::Decimal128(Some(value), _, scale) => {
+            let divisor = 10i128.checked_pow(u32::try_from(*scale).ok()?)?;
+            i64::try_from(*value / divisor).ok()
+        }
+        _ => None,
+    }
+}
+
+fn scalar_text(value: &ColumnarValue) -> Option<String> {
+    match value {
+        ColumnarValue::Scalar(datafusion::common::ScalarValue::Utf8(Some(text))) => {
+            Some(text.clone())
+        }
+        ColumnarValue::Scalar(datafusion::common::ScalarValue::Utf8View(Some(text))) => {
+            Some(text.to_string())
+        }
+        ColumnarValue::Array(array) => array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .and_then(|values| values.is_valid(0).then(|| values.value(0).to_string())),
+        _ => None,
+    }
+}
+
+/// The scale argument per row.
+fn value_list(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
+    Ok(decimal_values(array)?.0)
+}
+
+fn float_round(function: NumRounding, value: f64, scale: i128, half_to_even: bool) -> f64 {
+    let Ok(scale) = i32::try_from(scale) else {
+        return value;
+    };
+    let factor = 10f64.powi(scale);
+    let scaled = value * factor;
+    let rounded = match function {
+        NumRounding::Round if half_to_even => scaled.round_ties_even(),
+        NumRounding::Round => scaled.round(),
+        NumRounding::Ceil => scaled.ceil(),
+        NumRounding::Floor => scaled.floor(),
+        NumRounding::Trunc => scaled.trunc(),
+    };
+    rounded / factor
+}
+
+/// Round an unscaled value written at `input_scale` to the position `argument`
+/// (which may be negative) and return it at the output scale
+/// `clamp(argument, 0, input_scale)`.
+fn round_decimal(
+    function: NumRounding,
+    value: i256,
+    input_scale: u8,
+    argument: i128,
+    half_to_even: bool,
+) -> Result<i256> {
+    let shift = i128::from(input_scale) - argument;
+    if shift <= 0 {
+        // The requested scale is at or above the input's: nothing to remove.
+        return Ok(value);
+    }
+    let shift = u32::try_from(shift).map_err(|_| overflow())?;
+    let divisor = power_of_ten(shift)?;
+    let quotient = value.checked_div(divisor).ok_or_else(overflow)?;
+    let remainder = value.checked_rem(divisor).ok_or_else(overflow)?;
+    if remainder == i256::ZERO {
+        return Ok(quotient);
+    }
+    let magnitude = remainder.checked_abs().ok_or_else(overflow)?;
+    let negative = value < i256::ZERO;
+    let away = i256::from_i128(if negative { -1 } else { 1 });
+    let adjust = match function {
+        NumRounding::Trunc => false,
+        NumRounding::Ceil => !negative,
+        NumRounding::Floor => negative,
+        NumRounding::Round => {
+            let twice = magnitude
+                .checked_mul(i256::from_i128(2))
+                .ok_or_else(overflow)?;
+            if twice != divisor {
+                twice > divisor
+            } else if half_to_even {
+                quotient.checked_rem(i256::from_i128(2)) != Some(i256::ZERO)
+            } else {
+                true
+            }
+        }
+    };
+    let rounded = if adjust {
+        quotient.checked_add(away).ok_or_else(overflow)?
+    } else {
+        quotient
+    };
+    // A negative rounding position leaves the quotient in units of 10^|arg|;
+    // the output scale is 0 there, so put the zeros back.
+    if argument < 0 {
+        let zeros = u32::try_from(-argument).map_err(|_| overflow())?;
+        return scale_up(rounded, zeros);
+    }
+    Ok(rounded)
+}
+
+pub(crate) fn rounding_udfs() -> Vec<ScalarUDF> {
+    [
+        NumRounding::Round,
+        NumRounding::Ceil,
+        NumRounding::Floor,
+        NumRounding::Trunc,
+    ]
+    .into_iter()
+    .map(|function| ScalarUDF::new_from_impl(NumRoundingUdf { function }))
+    .collect()
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::*;
+
+    fn round(
+        function: NumRounding,
+        value: i128,
+        input_scale: u8,
+        argument: i128,
+        half_to_even: bool,
+    ) -> i128 {
+        round_decimal(
+            function,
+            i256::from_i128(value),
+            input_scale,
+            argument,
+            half_to_even,
+        )
+        .expect("round")
+        .to_i128()
+        .expect("fits")
+    }
+
+    #[test]
+    fn round_halves_away_from_zero() {
+        // 2.5 at scale 1 -> 3
+        assert_eq!(round(NumRounding::Round, 25, 1, 0, false), 3);
+        // -2.5 -> -3
+        assert_eq!(round(NumRounding::Round, -25, 1, 0, false), -3);
+        // half to even: 2.5 -> 2, 3.5 -> 4
+        assert_eq!(round(NumRounding::Round, 25, 1, 0, true), 2);
+        assert_eq!(round(NumRounding::Round, 35, 1, 0, true), 4);
+        // 135.135 at scale 3, round to 1 -> 135.1
+        assert_eq!(round(NumRounding::Round, 135135, 3, 1, false), 1351);
+        // 33.33 at scale 2 rounded to -1 -> 30
+        assert_eq!(round(NumRounding::Round, 3333, 2, -1, false), 30);
+        // A scale above the input scale has no effect.
+        assert_eq!(round(NumRounding::Round, 135135, 3, 50, false), 135135);
+    }
+
+    #[test]
+    fn ceil_floor_trunc_directions() {
+        // -1.9: ceil -> -1, floor -> -2, trunc -> -1 (all at scale 0)
+        assert_eq!(round(NumRounding::Ceil, -19, 1, 0, false), -1);
+        assert_eq!(round(NumRounding::Floor, -19, 1, 0, false), -2);
+        assert_eq!(round(NumRounding::Trunc, -19, 1, 0, false), -1);
+        // 1.9: ceil -> 2, floor -> 1, trunc -> 1
+        assert_eq!(round(NumRounding::Ceil, 19, 1, 0, false), 2);
+        assert_eq!(round(NumRounding::Floor, 19, 1, 0, false), 1);
+        assert_eq!(round(NumRounding::Trunc, 19, 1, 0, false), 1);
+        // 135.135 truncated at -2 -> 100
+        assert_eq!(round(NumRounding::Trunc, 135135, 3, -2, false), 100);
+    }
+}

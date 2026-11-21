@@ -1057,7 +1057,7 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 
 ## 13. Implementation status
 
-### What landed: phases 0–3
+### What landed: phases 0–4
 
 | File | Change |
 |---|---|
@@ -1069,7 +1069,9 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
 | `engine/num_rewrite.rs` | `* / %` always become `sf_num_*`; `+`/`-` only when both operands are *statically* numeric, because `DATE ± INTEGER` and `DATE ± INTERVAL` are valid and a context-free rewrite cannot see column types. Integer-literal operands are wrapped in `CAST(… AS DECIMAL(p,0))` so the literal's digit count feeds the result type (`1 + 1` is `NUMBER(2,0)`).
 | `engine/num_udf.rs` | `sf_num_sign`, `sf_num_square`, `sf_num_factorial`, `sf_num_div0`, `sf_num_div0null`, `sf_num_width_bucket`, `sf_num_ln`, `sf_num_log` — the phase-3 function surface, including the `LOG`/`LN` domains and `WIDTH_BUCKET`'s documented range checks.
 | `engine/num_rewrite.rs` | name dispatch for those functions (with literal wrapping and `MOD` → `sf_num_mod`), `LOG` arity enforcement, and `TRUNCATE` → `TRUNC`.
-| `engine/session.rs` | registers both `sf_num_*` UDF sets.
+| `engine/num_udf.rs` | `sf_num_round`, `sf_num_ceil`, `sf_num_floor`, `sf_num_trunc`: output `(precision, scale)` from the input type and the *constant* scale argument (`return_field_from_args`), with `ROUND` keeping the input precision and the other three adding one carry digit. Values are rounded at the requested position (negative scales included) with half-away-from-zero, half-to-even, ceil, floor and truncation modes; `FLOAT` in ⇒ `FLOAT` out.
+| `engine/num_rewrite.rs` | `Expr::Ceil`/`Expr::Floor` (including the 1-argument `… TO NoDateTime` form), `ROUND` (1–3 arguments and Snowflake's `EXPR => / SCALE => / ROUNDING_MODE =>` named form), and numeric `TRUNC`/`TRUNCATE`; `TRUNC(date, 'MONTH')` is left to the temporal path.
+| `engine/session.rs` | registers the three `sf_num_*` UDF sets.
 | `error.rs` | `NumberOutOfRange` → `100046 (22003)`, `DivisionByZero` → `100051 (22012)`; `From<DataFusionError>` now unwraps emulator errors carried out of a UDF via `DataFusionError::External`, and `From<EmulatorError> for DataFusionError` wraps them. |
 
 Verified behaviour [probe, `target/debug/snowflake-emulator`]:
@@ -1128,6 +1130,25 @@ Phase 3 functions [probe]:
 | `LOG(2,8)` / `LOG(10)` / `LOG(1,10)` / `LOG(2,0)` | `3` / arity error / base error / argument error |
 | `TRUNCATE(3.14,1)` | `3.10` (values right; the `NUMBER(4,1)` output type is phase 4) |
 
+Phase 4 rounding [probe] — the archived return-type examples now hold exactly:
+
+| expression | result | `NUMBER(p,s)` |
+|---|---|---|
+| `ROUND(135.135)` | `135` | `(6,0)` = input precision |
+| `ROUND(33.33,-1)` | `30` | `(4,0)` |
+| `ROUND(135.135,1)` | `135.1` | `(6,1)` |
+| `ROUND(2.5,0)` / `ROUND(-2.5,0)` | `3` / `-3` | `(2,0)` |
+| `ROUND(2.5,0,'HALF_TO_EVEN')` / `ROUND(-2.5,0,'HALF_TO_EVEN')` | `2` / `-2` | `(2,0)` |
+| `ROUND(EXPR=>-2.5, SCALE=>0, ROUNDING_MODE=>'HALF_TO_EVEN')` | `-2` | `(2,0)` |
+| `CEIL(135.135)` | `136` | `(7,0)` = input precision + 1 |
+| `CEIL(33.33,-1)` | `40` | `(5,0)` |
+| `CEIL(135.135,1)` | `135.2` | `(7,1)` |
+| `FLOOR(-975.975)` / `FLOOR(135.135,-2)` | `-976` / `100` | `(7,0)` |
+| `TRUNC(-9.6)` / `TRUNC(135.135,-2)` | `-9` / `100` | `(3,0)` / `(7,0)` |
+| `TRUNCATE(3.14,1)` | `3.1` | `(4,1)` |
+| `ROUND(3.14159::FLOAT,2)`, `CEIL(1.5::FLOAT)`, `TRUNC(1.9::FLOAT)` | `3.14`, `2.0`, `1.0` | FLOAT |
+| `ROUND(1::NUMBER(10,2),1)` / `TRUNC(1::NUMBER(10,2),1)` | `1.0` / `1.0` | `(10,1)` / `(11,1)` |
+
 ### Remaining deviations
 
 - Outside an arithmetic operand, an integer literal is still `Int64`, so
@@ -1140,9 +1161,11 @@ Phase 3 functions [probe]:
 - An integer operand that reaches a `sf_num_*` call without the cast (for example
   a `COUNT(*)`) is typed `NUMBER(38,0)`, which matches Snowflake for aggregates
   but not for a bare unary literal such as `-1 / 2`'s dividend.
-- `CEIL`/`FLOOR`/`TRUNC` output types (`NUMBER(p+1, scale_arg)`), `ROUND`'s
-  third argument and the `HALF_TO_EVEN` mode, `CEIL`/`FLOOR` 2-argument forms,
-  and `TRUNC(date, part)` are phase 4.
+- `TRUNC(date, 'MONTH')` (the temporal overload) is still unimplemented and
+  fails with DataFusion's signature error; it was not part of the numeric work.
+- A non-constant scale argument makes `return_field_from_args` fall back to the
+  input scale, which is the documented rule, but the value is then computed per
+  row — fine, just not exercised by a connector test yet.
 - `SIGN` returns `NUMBER(38,0)` here. That is the only type consistent with the
   documented `-1 / 1 / 0` display, but the page has no `Returns` section, so it
   is still worth one `SYSTEM$TYPEOF(SIGN(1.5))` probe.
@@ -1159,10 +1182,8 @@ Phase 3 functions [probe]:
 
 ### Next
 
-Phase 4: scale-aware `CEIL`/`FLOOR` (2-argument), `ROUND` (3 arguments and
-named arguments), `TRUNC`/`TRUNCATE` output types, and `TRUNC(date, part)`.
-Then phase 5 (metadata for aggregates), 6 (conversions), 7 (DECFLOAT) and 8
-(NaN/signed zero).
+Phase 5 (aggregate result metadata: `SUM`/`AVG`/`MEDIAN`), then 6 (conversions
+and predicates), 7 (DECFLOAT) and 8 (NaN/signed zero).
 
 ---
 
