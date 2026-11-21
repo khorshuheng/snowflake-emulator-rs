@@ -109,7 +109,9 @@ impl VisitorMut for NumVisitor {
                 if let Err(error) = normalize_numeric_type(data_type) {
                     return ControlFlow::Break(error);
                 }
-                normalize_temporal_type(data_type);
+                if let Err(error) = normalize_temporal_type(data_type) {
+                    return ControlFlow::Break(error);
+                }
                 // `'1e3'::NUMBER(10,2)`: Arrow's string-to-decimal cast does not
                 // accept exponent notation, so normalise the literal first. A
                 // non-numeric string is left alone and still errors, as in
@@ -117,6 +119,7 @@ impl VisitorMut for NumVisitor {
                 if is_numeric_type(data_type)
                     && let Expr::Value(value) = inner.as_mut()
                     && let Value::SingleQuotedString(text) = &mut value.value
+                    && num_semantics::is_numeric_literal(text)
                 {
                     match num_semantics::positional_number(text) {
                         PositionalNumber::Value(positional) => *text = positional,
@@ -404,7 +407,20 @@ fn integer_literal(value: i64) -> Expr {
 /// `Timestamp` node it understands, normalising a precision inside a storage
 /// unit to that unit's Arrow precision. `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` need the
 /// session timezone and the hidden offset column, so they stay with `tz_*`.
-fn normalize_temporal_type(data_type: &mut DataType) {
+fn normalize_temporal_type(data_type: &mut DataType) -> Result<(), EmulatorError> {
+    // `TIMESTAMP_TZ` casts are handled by `tz_rewrite` (which adds the hidden
+    // offset column), so they must reach it untouched. `TIMESTAMP_LTZ` has no
+    // such path and would only produce a planner message, so name the limit.
+    if let DataType::Custom(name, _) = data_type {
+        let canonical = name.to_string().to_uppercase();
+        if matches!(canonical.as_str(), "TIMESTAMP_LTZ" | "LTZ") {
+            return Err(EmulatorError::Unsupported(format!(
+                "CAST to {canonical} is not supported by the emulator: a TIMESTAMP_LTZ value is \
+                 displayed in the session timezone, which the emulator only tracks for columns; \
+                 insert into a TIMESTAMP_LTZ column instead"
+            )));
+        }
+    }
     let precision = match data_type {
         DataType::TimestampNtz(precision) | DataType::Datetime(precision) => *precision,
         DataType::Custom(name, arguments)
@@ -417,7 +433,7 @@ fn normalize_temporal_type(data_type: &mut DataType) {
                 .first()
                 .and_then(|argument| argument.parse::<u64>().ok())
         }
-        _ => return,
+        _ => return Ok(()),
     };
     // DataFusion's planner accepts only the four Arrow precisions.
     let precision = match precision.unwrap_or(9) {
@@ -427,6 +443,7 @@ fn normalize_temporal_type(data_type: &mut DataType) {
         _ => 9,
     };
     *data_type = DataType::Timestamp(Some(precision), TimezoneInfo::None);
+    Ok(())
 }
 
 fn decfloat_unsupported() -> EmulatorError {
@@ -880,9 +897,13 @@ mod tests {
         assert_eq!(rewrite("SELECT '1000'::NUMBER(10,2)"), "SELECT '1000'::NUMERIC(10,2)");
         // A non-numeric cast target keeps its literal.
         assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
-        // Out-of-range values still fail.
+        // Out-of-range exponent values still fail...
         let error = try_rewrite("SELECT '1e40'::NUMBER(38,0)").expect_err("out of range");
         assert_eq!(error.code(), "100046");
+        // ...but text that is not a number is left for the cast to reject,
+        // even when it contains an `e` (the word "number" does).
+        assert_eq!(rewrite("SELECT 'not a number'::NUMBER(3,2)"), "SELECT 'not a number'::NUMERIC(3,2)");
+        assert_eq!(rewrite("SELECT 'abc'::NUMBER(3,2)"), "SELECT 'abc'::NUMERIC(3,2)");
     }
 
     #[test]
@@ -1100,13 +1121,19 @@ mod tests {
             rewrite("SELECT CAST('2024-01-15' AS DATETIME(5))"),
             "SELECT CAST('2024-01-15' AS TIMESTAMP(6))"
         );
-        // Timezone-carrying targets stay unsupported.
-        for sql in [
-            "SELECT CAST('2024-01-15' AS TIMESTAMP_LTZ)",
-            "SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)",
-        ] {
-            assert!(!rewrite(sql).contains("TIMESTAMP(9)"), "{sql}");
-        }
+        // `TIMESTAMP_LTZ` is rejected by name rather than by the planner...
+        let error =
+            try_rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_LTZ)").expect_err("unsupported");
+        assert!(
+            error.to_string().contains("is not supported by the emulator"),
+            "{error}"
+        );
+        // ... while `TIMESTAMP_TZ` is left for `tz_rewrite`, which adds the
+        // hidden offset column.
+        assert_eq!(
+            rewrite("SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)"),
+            "SELECT CAST('2024-01-15' AS TIMESTAMP_TZ)"
+        );
     }
 
     #[test]

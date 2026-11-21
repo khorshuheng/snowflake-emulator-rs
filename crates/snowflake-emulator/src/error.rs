@@ -75,15 +75,31 @@ impl EmulatorError {
 }
 
 impl From<DataFusionError> for EmulatorError {
-    /// Keep emulator errors raised inside a UDF: `DataFusionError::External`
-    /// carries them out of the execution engine, so unwrap it instead of
-    /// flattening it into a generic `100132` data error.
+    /// Keep emulator errors raised inside a UDF (`DataFusionError::External`
+    /// carries them out of the execution engine), and keep the *cause* behind a
+    /// wrapper such as "Optimizer rule 'simplify_expressions' failed" — the
+    /// wrapper alone tells a user nothing about, say, an unparseable cast.
     fn from(error: DataFusionError) -> Self {
         match error {
             DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {
                 Ok(inner) => *inner,
                 Err(other) => Self::DataFusion(DataFusionError::External(other)),
             },
+            DataFusionError::Context(message, inner) => {
+                let inner = Self::from(*inner);
+                match inner {
+                    // An emulator error keeps its Snowflake code and message.
+                    Self::NumberOutOfRange(_)
+                    | Self::DivisionByZero
+                    | Self::NumericValueOutOfRange(_)
+                    | Self::InvalidNumber(_)
+                    | Self::Unsupported(_) => inner,
+                    // Otherwise keep the data-error code but show the cause.
+                    other => {
+                        Self::DataFusion(DataFusionError::Execution(format!("{message}: {other}")))
+                    }
+                }
+            }
             other => Self::DataFusion(other),
         }
     }

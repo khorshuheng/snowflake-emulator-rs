@@ -126,6 +126,34 @@ pub(crate) enum PositionalNumber {
     TooLarge,
 }
 
+/// Whether `text` is a plain decimal literal: optional sign, digits, optional
+/// fraction and exponent. Used to tell "malformed" from "too large" before a
+/// literal is fed to the positional rewrite.
+pub(crate) fn is_numeric_literal(text: &str) -> bool {
+    let digits_only = |value: &str| value.chars().all(|character| character.is_ascii_digit());
+    let body = text.trim().trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (body, None),
+    };
+    if let Some(exponent) = exponent {
+        let exponent = exponent.trim_start_matches(['+', '-']);
+        if exponent.is_empty() || !digits_only(exponent) {
+            return false;
+        }
+    }
+    let mut parts = mantissa.split('.');
+    let integer = parts.next().unwrap_or("");
+    let fraction = parts.next();
+    if parts.next().is_some() || !digits_only(integer) {
+        return false;
+    }
+    match fraction {
+        Some(fraction) => digits_only(fraction) && (!integer.is_empty() || !fraction.is_empty()),
+        None => !integer.is_empty(),
+    }
+}
+
 /// Rewrite a numeric literal that uses an exponent into positional notation, so
 /// the planner derives the same `NUMBER(p,s)` Snowflake does.
 ///

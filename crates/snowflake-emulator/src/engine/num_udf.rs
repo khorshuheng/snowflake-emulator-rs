@@ -1830,7 +1830,7 @@ fn classify_variant_number(text: &str) -> Option<VariantNumber> {
     {
         return None;
     }
-    if !is_numeric_literal(trimmed) {
+    if !num_semantics::is_numeric_literal(trimmed) {
         return None;
     }
     let has_exponent = trimmed.contains(['e', 'E']);
@@ -1842,36 +1842,6 @@ fn classify_variant_number(text: &str) -> Option<VariantNumber> {
     } else {
         VariantNumber::Integer
     })
-}
-
-/// A plain decimal literal: optional sign, digits, optional fraction and
-/// exponent. `abc` must not be classified as a number just because it is not
-/// quoted.
-fn is_numeric_literal(text: &str) -> bool {
-    let digits_only = |value: &str| value.chars().all(|character| character.is_ascii_digit());
-    let body = text.trim().trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (body, None),
-    };
-    if let Some(exponent) = exponent {
-        let exponent = exponent.trim_start_matches(['+', '-']);
-        if exponent.is_empty() || !digits_only(exponent) {
-            return false;
-        }
-    }
-    let mut parts = mantissa.split('.');
-    let integer = parts.next().unwrap_or("");
-    let fraction = parts.next();
-    if parts.next().is_some() || !digits_only(integer) {
-        return false;
-    }
-    match fraction {
-        Some(fraction) => {
-            digits_only(fraction) && (!integer.is_empty() || !fraction.is_empty())
-        }
-        None => !integer.is_empty(),
-    }
 }
 
 /// `NORMAL` and `UNIFORM`, seeded so a `gen` argument reproduces its sequence.
