@@ -912,6 +912,13 @@ rewrites follow the documentation under `sql-reference/constructs`:
   the default out as non-compliant, and under the ANSI one `LAST_VALUE` silently
   degrades to the current row's value. The frame is written out explicitly by
   `engine/window_rewrite.rs`, so an explicit frame of the user's still wins.
+- A view body, a CTE and a derived table name every unaliased expression
+  projection after its own text before anything is planned: the outer query has to
+  know those names up front, and the guess the wildcard expansion made
+  (`upper`) did not match the name the planner gives the field (`upper(src.g)`),
+  so `SELECT *` over such a source — and therefore every view over an expression
+  — failed with "No field named upper". A bare column reference keeps the column's
+  own name.
 - `QUALIFY` filters after the window functions and before `DISTINCT` and
   `ORDER BY`, and may name a select-list alias. The same module settles the two
   points DataFusion gets wrong: it rejects a query whose only window function is

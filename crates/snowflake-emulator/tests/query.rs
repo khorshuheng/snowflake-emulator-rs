@@ -1753,3 +1753,92 @@ async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
         .await;
     assert_eq!(rows(&result).len(), 1);
 }
+
+#[tokio::test]
+async fn derived_tables_and_views_name_an_expression() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE src (v INTEGER, g VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO src VALUES (1,'A'),(2,'A')").await;
+
+    // A derived table, a CTE and a view body are row sources whose output names
+    // are needed before planning. Without an alias the wildcard expansion guessed
+    // `upper` while the plan named the field `upper(src.g)`, so reading any of
+    // these failed with "No field named upper".
+    let result = harness
+        .exec("SELECT * FROM (SELECT UPPER(g) FROM src) q")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["A"], vec!["A"]]);
+    assert_eq!(column_names(&result), vec!["UPPER(G)"]);
+
+    let result = harness
+        .exec("SELECT * FROM (SELECT v + 1 FROM src) q")
+        .await;
+    assert_eq!(column_names(&result), vec!["V + 1"]);
+
+    let result = harness
+        .exec("WITH c AS (SELECT MIN(v) OVER (PARTITION BY g) FROM src) SELECT * FROM c")
+        .await;
+    assert_eq!(column_names(&result), vec!["MIN(V) OVER (PARTITION BY G)"]);
+
+    harness
+        .exec(
+            "CREATE OR REPLACE VIEW named AS \
+             SELECT g, UPPER(g), MIN(v) OVER (PARTITION BY g) FROM src",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM named ORDER BY g").await;
+    assert_eq!(
+        column_names(&result),
+        vec!["G", "UPPER(G)", "MIN(V) OVER (PARTITION BY G)"]
+    );
+    assert_eq!(
+        rows(&result),
+        vec![vec!["A", "A", "1"], vec!["A", "A", "1"]]
+    );
+    // Reading the view twice must not stack aliases on top of each other.
+    let again = harness.exec("SELECT * FROM named ORDER BY g").await;
+    assert_eq!(rows(&again), rows(&result));
+
+    // A bare column reference keeps the column's own name, not `SRC.V`.
+    let result = harness
+        .exec("SELECT * FROM (SELECT src.v FROM src) q")
+        .await;
+    assert_eq!(column_names(&result), vec!["V"]);
+}
+
+#[tokio::test]
+async fn qualify_is_rejected_in_a_row_source_alias() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE docs (v VARIANT)")
+        .await;
+    harness
+        .exec("INSERT INTO docs SELECT PARSE_JSON('[1,2]')")
+        .await;
+
+    // The alias positions a table function can take, which `flatten_rewrite`
+    // consumes before the window pass would see them.
+    for sql in [
+        "SELECT f.value FROM docs, LATERAL FLATTEN(INPUT => v) AS qualify",
+        "SELECT qualify.value FROM docs, TABLE(FLATTEN(INPUT => v)) AS qualify",
+        "SELECT * FROM docs, TABLE(FLATTEN(INPUT => v)) AS t2(qualify)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("QUALIFY is reserved in every alias position");
+        assert!(error.to_string().contains("QUALIFY"), "{sql}: {error}");
+    }
+
+    // The same statements with an ordinary alias still answer.
+    let result = harness
+        .exec("SELECT f.value FROM docs, LATERAL FLATTEN(INPUT => v) AS f ORDER BY f.value")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+    let result = harness
+        .exec("SELECT \"qualify\".value FROM docs, LATERAL FLATTEN(INPUT => v) AS \"qualify\"")
+        .await;
+    assert_eq!(rows(&result).len(), 2);
+}

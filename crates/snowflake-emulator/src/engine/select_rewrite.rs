@@ -300,6 +300,7 @@ fn rewrite_query<'a>(
         if let Some(with) = query.with.as_mut() {
             for cte in &mut with.cte_tables {
                 rewrite_query(session, &mut cte.query, &scope).await?;
+                name_output_columns(&mut cte.query.body);
                 let name = cte.alias.name.value.clone();
                 let columns = if cte.alias.columns.is_empty() {
                     query_output_columns(session, &cte.query, &scope)
@@ -386,6 +387,10 @@ async fn rewrite_select(
     select: &mut Select,
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
+    // First, before `rewrite_from`/`flatten_rewrite` consume a row source's
+    // alias: `QUALIFY` is a reserved word
+    // (`sql-reference/reserved-keywords`), so it cannot name anything.
+    reject_reserved_aliases(select)?;
     // `AGG(<metric>)` over a semantic view names the metric's expanded column.
     // This runs before `rewrite_from`, which replaces the factor with a derived
     // table and would hide the semantic view from the check.
@@ -543,7 +548,11 @@ fn rewrite_factor<'a>(
             TableFactor::SemanticView { .. } => {
                 crate::engine::semantic_view::expand(session, factor).await
             }
-            TableFactor::Derived { subquery, .. } => rewrite_query(session, subquery, scope).await,
+            TableFactor::Derived { subquery, .. } => {
+                rewrite_query(session, subquery, scope).await?;
+                name_output_columns(&mut subquery.body);
+                Ok(())
+            }
             TableFactor::NestedJoin {
                 table_with_joins, ..
             } => {
@@ -1670,6 +1679,9 @@ async fn expand_view(
     let outcome = rewrite_query(session, &mut query, scope).await;
     scope.leave_view();
     outcome?;
+    // The view is inlined as a derived table below, so its output names have to
+    // be settled before the outer query asks for them.
+    name_output_columns(&mut query.body);
     let alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
@@ -3365,6 +3377,126 @@ fn is_plain_wildcard(options: &WildcardAdditionalOptions) -> bool {
         && options.opt_replace.is_none()
         && options.opt_rename.is_none()
         && options.opt_alias.is_none()
+}
+
+/// `QUALIFY` is a reserved word, so it cannot name a column or a table
+/// (`sql-reference/reserved-keywords`).
+///
+/// `sqlparser` reads it as an alias in `SELECT 1 AS qualify`, in
+/// `FROM t AS qualify` and in `FROM t, LATERAL FLATTEN(…) AS qualify`, where Snowflake reports a syntax error instead of
+/// returning a column (or table) called `QUALIFY`. A double-quoted `"qualify"` is
+/// an ordinary identifier, which the reserved-word pages allow.
+fn reject_reserved_aliases(select: &Select) -> Result<(), EmulatorError> {
+    for item in &select.projection {
+        if let SelectItem::ExprWithAlias { alias, .. } = item {
+            reject_reserved_ident(alias)?;
+        }
+    }
+    for table in &select.from {
+        reject_relation_alias(&table.relation)?;
+        for join in &table.joins {
+            reject_relation_alias(&join.relation)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_relation_alias(factor: &TableFactor) -> Result<(), EmulatorError> {
+    // Every `TableFactor` variant carries an alias, so one match covers all the
+    // positions a reserved word could name (`FROM t AS qualify`,
+    // `LATERAL FLATTEN(…) AS qualify`, `UNNEST(…) AS qualify`, …).
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => {
+            if let Some(alias) = alias {
+                reject_alias(alias)?;
+            }
+        }
+    }
+    // A nested join, a pivot and a match-recognize each wrap a further relation,
+    // which the visitor does not reach: it only descends into `Query` nodes.
+    match factor {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            reject_relation_alias(&table_with_joins.relation)?;
+            for join in &table_with_joins.joins {
+                reject_relation_alias(&join.relation)?;
+            }
+        }
+        TableFactor::Pivot { table, .. }
+        | TableFactor::Unpivot { table, .. }
+        | TableFactor::MatchRecognize { table, .. } => reject_relation_alias(table)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn reject_alias(alias: &TableAlias) -> Result<(), EmulatorError> {
+    reject_reserved_ident(&alias.name)?;
+    for column in &alias.columns {
+        reject_reserved_ident(&column.name)?;
+    }
+    Ok(())
+}
+
+fn reject_reserved_ident(
+    ident: &datafusion::sql::sqlparser::ast::Ident,
+) -> Result<(), EmulatorError> {
+    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("qualify") {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: QUALIFY is a reserved word and cannot be used as an alias"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Give every unaliased expression projection an explicit alias of its own text.
+///
+/// A view body, a CTE and a derived table are row sources whose output names the
+/// *outer* query has to know before anything is planned: [`select_output_columns`]
+/// guesses them ([`expr_output_name`] turns `UPPER(g)` into `upper`), while
+/// DataFusion names the derived field after the planned expression
+/// (`upper(t.g)`). The two disagree, so `SELECT *` over such a source — and every
+/// view, which `expand_view` inlines as one — failed with "No field named upper".
+/// An alias is a name both sides then read from the same place.
+///
+/// A bare column reference is left alone, because its name is already the
+/// column's (`SELECT t.v` reports `V`, not `t.v`).
+fn name_output_columns(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                let SelectItem::UnnamedExpr(expr) = item else {
+                    continue;
+                };
+                if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                    continue;
+                }
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: Ident::with_quote('"', expr.to_string()),
+                };
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            name_output_columns(left);
+            name_output_columns(right);
+        }
+        _ => {}
+    }
 }
 
 fn expr_output_name(expr: &Expr) -> Option<String> {

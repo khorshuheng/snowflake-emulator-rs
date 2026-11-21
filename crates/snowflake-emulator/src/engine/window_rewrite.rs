@@ -49,16 +49,17 @@
 //!   but checks it against the projection *after* the window expressions have
 //!   been replaced by column references, so that case is rejected. A tautological
 //!   window predicate is added to satisfy the check.
-//! * `QUALIFY` is a reserved word
-//!   (<https://docs.snowflake.com/en/sql-reference/reserved-keywords>), so it
-//!   cannot name a column; `sqlparser` accepts it as an alias.
+//!
+//! The reserved-word half of `QUALIFY` lives in [`super::select_rewrite`]: it has
+//! to run before `flatten_rewrite` consumes a row source's alias, which happens
+//! between the two passes.
 
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query,
-    Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, Value, VisitMut, VisitorMut,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
+    Select, SelectItem, SetExpr, Statement, Value, VisitMut, VisitorMut, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
 };
 
 use super::str_rewrite::projection_names;
@@ -132,7 +133,6 @@ impl VisitorMut for WindowVisitor {
 fn rewrite_body(body: &mut SetExpr) -> Result<(), EmulatorError> {
     match body {
         SetExpr::Select(select) => {
-            reject_reserved_alias(select)?;
             qualify_needs_a_window(select);
             Ok(())
         }
@@ -142,81 +142,6 @@ fn rewrite_body(body: &mut SetExpr) -> Result<(), EmulatorError> {
         }
         _ => Ok(()),
     }
-}
-
-/// `QUALIFY` is a reserved word, so it cannot name a column or a table
-/// (`sql-reference/reserved-keywords`).
-///
-/// `sqlparser` reads it as an alias in `SELECT 1 AS qualify` and in
-/// `FROM t AS qualify`, where Snowflake reports a syntax error instead of
-/// returning a column (or table) called `QUALIFY`. A double-quoted `"qualify"` is
-/// an ordinary identifier, which the reserved-word pages allow.
-fn reject_reserved_alias(select: &Select) -> Result<(), EmulatorError> {
-    for item in &select.projection {
-        if let SelectItem::ExprWithAlias { alias, .. } = item {
-            reject_reserved_ident(alias)?;
-        }
-    }
-    for table in &select.from {
-        reject_relation_alias(&table.relation)?;
-        for join in &table.joins {
-            reject_relation_alias(&join.relation)?;
-        }
-    }
-    Ok(())
-}
-
-fn reject_relation_alias(factor: &TableFactor) -> Result<(), EmulatorError> {
-    match factor {
-        TableFactor::Table { alias, .. }
-        | TableFactor::Derived { alias, .. }
-        | TableFactor::NestedJoin { alias, .. }
-        | TableFactor::Pivot { alias, .. }
-        | TableFactor::Unpivot { alias, .. }
-        | TableFactor::MatchRecognize { alias, .. } => {
-            if let Some(alias) = alias {
-                reject_alias(alias)?;
-            }
-        }
-        _ => {}
-    }
-    // A nested join, a pivot and a match-recognize each wrap a further relation,
-    // which the visitor does not reach: it only descends into `Query` nodes.
-    match factor {
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => {
-            reject_relation_alias(&table_with_joins.relation)?;
-            for join in &table_with_joins.joins {
-                reject_relation_alias(&join.relation)?;
-            }
-        }
-        TableFactor::Pivot { table, .. }
-        | TableFactor::Unpivot { table, .. }
-        | TableFactor::MatchRecognize { table, .. } => reject_relation_alias(table)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn reject_alias(alias: &TableAlias) -> Result<(), EmulatorError> {
-    reject_reserved_ident(&alias.name)?;
-    for column in &alias.columns {
-        reject_reserved_ident(&column.name)?;
-    }
-    Ok(())
-}
-
-fn reject_reserved_ident(
-    ident: &datafusion::sql::sqlparser::ast::Ident,
-) -> Result<(), EmulatorError> {
-    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("qualify") {
-        return Err(EmulatorError::Sql(
-            "SQL compilation error: QUALIFY is a reserved word and cannot be used as an alias"
-                .to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// `QUALIFY` requires a window function in the select list **or** in the
@@ -667,19 +592,6 @@ mod tests {
             rewrite("SELECT i FROM t QUALIFY i IN (SELECT ROW_NUMBER() OVER (ORDER BY i) FROM u)"),
             "SELECT i FROM t QUALIFY i IN (SELECT ROW_NUMBER() OVER (ORDER BY i) AS \
              \"ROW_NUMBER() OVER (ORDER BY i)\" FROM u)"
-        );
-    }
-
-    #[test]
-    fn qualify_cannot_name_a_column() {
-        assert_eq!(
-            error("SELECT 1 AS qualify"),
-            "SQL compilation error: QUALIFY is a reserved word and cannot be used as an alias"
-        );
-        // Quoted, it is an ordinary identifier.
-        assert_eq!(
-            rewrite("SELECT 1 AS \"qualify\""),
-            "SELECT 1 AS \"qualify\""
         );
     }
 
