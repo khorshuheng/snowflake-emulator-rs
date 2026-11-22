@@ -3,14 +3,15 @@
 Plan of record. §1 is the starting point and what the branch answers today;
 §5–§6 are the semantics and the order they land in.
 
-**Landed so far (P1, P2, the metadata half of P3, and P4):** `CREATE [OR REPLACE]
+**Landed so far (P1, P2, the metadata half of P3, P4 and P5):** `CREATE [OR REPLACE]
 [SECURE] FUNCTION`, `DROP FUNCTION`, `SHOW [USER] FUNCTIONS`, `DESCRIBE
 FUNCTION`, the storage sidecar, and the named rejections for everything outside
 the SQL handler. A created function is stored, listed, described and dropped —
 and a call now runs the body: `SELECT f(1)` inlines the definition, so a scalar
 SQL UDF works in a projection, `WHERE`, `ORDER BY`, `INSERT … VALUES`,
-`INSERT … SELECT`, `UPDATE`, `DELETE` and `MERGE`. A UDTF call is still refused
-by name (P5).
+`INSERT … SELECT`, `UPDATE`, `DELETE` and `MERGE`, and a `RETURNS TABLE`
+function runs in a `FROM` clause as a derived table. A **correlated** table
+function argument is refused by name (§5.8, §9.1).
 
 **Scope.** SQL handlers only: a scalar SQL UDF and a tabular SQL UDF (UDTF).
 Every other variation is *rejected by name*, not left to fail as a parse error:
@@ -90,6 +91,7 @@ tasks, pipes" as not implemented.
 | `CREATE TABLE ".sfemu_functions" …` | rejected: a leading `.` is reserved for the emulator's own per-schema state |
 | `DROP SCHEMA` / `DROP DATABASE` | forgets the schema's functions, views and semantic views with its stages |
 | `SELECT f(1)` | **works** — the body is inlined at the call site (§5.7) |
+| `SELECT * FROM TABLE(f(1))` | **works** — the body becomes a derived table named by the declared columns (§5.8) |
 | `ALTER FUNCTION`, `COMMENT ON FUNCTION`, `INFORMATION_SCHEMA.FUNCTIONS` | still unimplemented (`Unsupported` / not found) |
 
 ## 2. The parser is the real gate
@@ -128,7 +130,7 @@ The scanner has to know four lexical facts from the page [docs
 | Surface | Phase | State |
 |---|---|---|
 | `CREATE [OR REPLACE] [SECURE] FUNCTION name(args…) RETURNS <type>` | P1–P2 | **done** |
-| `… RETURNS TABLE (col type, …)` | P5 | stored and described; not callable |
+| `… RETURNS TABLE (col type, …)` | P5 | **done** — called as a derived table (§5.8) |
 | `arg type [DEFAULT <literal\|expression>]` | P2 | **done** (defaults stored, applied at the call site in P4) |
 | `[NOT] NULL`, `VOLATILE`, `IMMUTABLE`, `COMMENT =`, `COPY GRANTS` | P2 | **done** — `NOT NULL` and the volatility hints are accepted and ignored (§5.1, §5.5) |
 | `AS '<body>'` / `AS $$body$$` | P2 | **done**, body kept as text |
@@ -141,7 +143,7 @@ The scanner has to know four lexical facts from the page [docs
 | `INFORMATION_SCHEMA.FUNCTIONS`, `.PARAMETERS` | P3 | not yet |
 | `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | **done** |
 | named arguments at the call site (`f(x => 1)`) | P4 | **done** |
-| `SELECT … FROM TABLE(f(…))`, `FROM f(…)` | P5 | not yet; uncorrelated only, §5.8 |
+| `SELECT … FROM TABLE(f(…))`, `FROM f(…) [AS t]` | P5 | **done**; uncorrelated arguments only, §5.8 |
 | `TEMP` / `TEMPORARY FUNCTION` | P2 | **done** — session-scoped, beside the temporary tables (§5.6) |
 | `MEMOIZABLE` | P2 | **done** — accepted and reported (§5.5) |
 | `AGGREGATE`, any `LANGUAGE` other than `SQL`, `EXTERNAL` | — | **rejected**, §7 |
@@ -321,21 +323,32 @@ through the existing `declared_from_plan` path so `cursor.description` reports
 it; the inlined expression is not cast, per §5.1's "type constraints are
 ignored".
 
-### 5.8 UDTFs (P5)
+### 5.8 UDTFs (implemented, uncorrelated)
 
 `RETURNS TABLE (col type, …) AS '<select>'`, called in `FROM` as
-`TABLE(f(x))` or `f(x)` [docs `udf-sql-tabular-functions`]. The body is inlined
-as a derived table, select list aliased to the declared output columns.
+`TABLE(f(x))` or `f(x)`, optionally aliased [docs
+`udf-sql-tabular-functions`]. The body is inlined as a derived table:
 
-**Correlated arguments are the open problem.** The docs' own examples pass a
+- the body's `SELECT` (or `UNION`) becomes the derived table's query, so it goes
+  through the query rewrites like any other;
+- the **declared** column names ride on the derived table's column alias
+  (`… AS (seq, label)`), so `SELECT *` and `t.seq` both see them; a caller's own
+  alias (`v(q, w)`) wins;
+- a plain `SELECT` body is checked against the declared column count, and a
+  `SELECT *` body is refused because it cannot name the columns;
+- a scalar function used in a table position (`TABLE(addone(1))`) is rejected
+  with "is not a table function".
+
+**Correlated arguments are refused by name.** The docs' own example passes a
 join column (`from fashion f join table(favorite_colors(f.year)) fav`) [docs
 `udf-sql-tabular-functions`, inferred], and DataFusion cannot plan a correlated
 `TableFactor::Function` — the limitation already recorded for `FLATTEN`
-(`docs/semi-structured-types.md:564`). `flatten_rewrite` escapes it by turning
-the table function into a projection-level `UNNEST` over a nested derived table
-(`engine/flatten_rewrite.rs:1`), which does not generalize to an arbitrary
-SELECT body. P5 therefore ships **uncorrelated arguments only**, with an error
-that names correlation; the general escape is §9 entry 1.
+(`docs/semi-structured-types.md:564`); `flatten_rewrite` escapes it with a
+projection-level `UNNEST`, which does not generalize to an arbitrary SELECT
+body. An argument that reads a column of the outer query therefore returns
+`Unsupported feature: a correlated table function argument is not implemented …
+(NUMBERS(X NUMBER)): x.a reads a column of the outer query`. The general escape
+is §9 entry 1.
 
 ## 6. Phases
 
@@ -384,9 +397,10 @@ and rejects a body whose type does not match the declaration at `CREATE`
 (`090207 Declared return type … is incompatible with actual return type …`), so
 the declaration constrains the body, it does not convert the result.
 
-**P5 — UDTF.** `RETURNS TABLE` inlining for uncorrelated calls, `TABLE(f(x))`
-and `f(x)` in `FROM`, declared output columns. Exit: a UDTF joined against a
-table on a constant argument returns the documented rows.
+**P5 — UDTF.** ✅ `RETURNS TABLE` inlining for uncorrelated calls, `TABLE(f(x))`
+and `f(x)` in `FROM`, declared output columns (via the derived table's column
+alias, so a `UNION` body and a caller's own column aliases both work). A
+correlated argument is refused by name; that is §9.1.
 
 **P6 — record.** This document gains its "what landed" sections (coverage table,
 fixes, deviations, tests) in the shape of `docs/aggregate-functions.md`, and
@@ -474,11 +488,11 @@ missing, not a parser error and not silence:
    projection, so `AS 'SELECT b FROM v'` works (the body is rewritten as a
    query) while an expression body with a subquery over a view does not. A third
    round of the two passes would fix it; nothing depends on it today.
-1. **Correlated UDTF arguments.** Options: (a) leave unsupported with a named
-   error, as `FLATTEN` correlation is handled elsewhere; (b) execute the body
-   per distinct argument tuple and join back — the emulator can run its own
-   statements, so this is feasible, but it is a separate design with its own
-   cost model. Decide when P5 lands.
+1. **Correlated UDTF arguments.** P5 shipped the uncorrelated case and refuses
+   the correlated one by name (§5.8). Options to finish it: (a) keep the named
+   error; (b) execute the body per distinct argument tuple and join back — the
+   emulator can run its own statements, so this is feasible, but it is a
+   separate design with its own cost model.
 2. **The `sf_*` namespace.** Internal UDFs are user-callable today
    (`SELECT sf_str_substr('abcdef',1,2)` returns `'ab'`). Either reject a user
    function whose name starts with `sf_`, or let the user definition shadow the
@@ -494,7 +508,7 @@ missing, not a parser error and not silence:
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do. Forty-five engine-level cases are in place for P1–P4,
+as the other suites do. Forty-seven engine-level cases are in place for P1–P5,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
 dot-name, trailing comment, current-schema default, missing namespace, quoted
 name), the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
@@ -504,7 +518,10 @@ named and defaulted arguments, overloads by literal type, a body that calls a
 rewritten built-in, a query body as a scalar subquery, a body reading a view,
 `CURRENT_SCHEMA()` inside a body, an argument shadowing a column, a temporary
 function shadowing at the call site, calls in `INSERT`/`UPDATE`/`DELETE`/`MERGE`,
-the recursion error and the UDTF refusal):
+the recursion error, and the table function (a `TABLE(…)` call, the
+`f(…)` form with an alias, the declared columns, a caller's column aliases, a
+`UNION` body, a scalar function in table position, the column-count mismatch and
+the correlated-argument refusal):
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

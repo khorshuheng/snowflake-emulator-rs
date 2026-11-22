@@ -110,7 +110,15 @@ struct Resolved {
     /// Signature -> the body, prepared once: parsed, pinned, qualified, and with
     /// the views and nested calls inside it already expanded. `Err` keeps the
     /// reason so it surfaces only when that overload is the one the call picks.
-    prepared: HashMap<String, Result<Expr, String>>,
+    prepared: HashMap<String, Result<PreparedBody, String>>,
+}
+
+/// A body shaped for its call site: an expression for a scalar UDF, a query for
+/// a table function.
+#[derive(Debug, Clone)]
+enum PreparedBody {
+    Scalar(Box<Expr>),
+    Table(Box<Query>),
 }
 
 async fn lookup(session: &Session, name: &ObjectName) -> Option<Resolved> {
@@ -191,6 +199,37 @@ impl Visitor for NameCollector {
         }
         ControlFlow::Continue(())
     }
+
+    fn pre_visit_table_factor(
+        &mut self,
+        table_factor: &datafusion::sql::sqlparser::ast::TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        // `TABLE(f(…))`, `LATERAL f(…)` and `f(…)` in a FROM clause.
+        if let Some(name) = table_function_name(table_factor) {
+            self.names.push(name);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The name of the function a row source calls, when it is one.
+fn table_function_name(
+    table_factor: &datafusion::sql::sqlparser::ast::TableFactor,
+) -> Option<ObjectName> {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    match table_factor {
+        TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } => Some(name.clone()),
+        TableFactor::Function { name, .. } => Some(name.clone()),
+        TableFactor::TableFunction {
+            expr: Expr::Function(function),
+            ..
+        } => Some(function.name.clone()),
+        _ => None,
+    }
 }
 
 struct Inliner {
@@ -215,12 +254,83 @@ impl VisitorMut for Inliner {
         let FunctionArguments::List(list) = &function.args else {
             return ControlFlow::Continue(());
         };
-        let outcome = bound_arguments(&list.args).and_then(|arguments| {
+        let outcome = bound_arguments(&list.args).and_then(
+            |arguments| -> Result<Option<PreparedBody>, EmulatorError> {
+                let definition = resolve(&resolved.overloads, &arguments)?;
+                if returns_table(definition) {
+                    // A table function belongs in a FROM clause: `TABLE(f(…))` parses
+                    // as a table factor that *contains* this expression, and the
+                    // table-factor visitor replaces the whole factor. Anything left
+                    // here is a table function used as a value, which Snowflake does
+                    // not allow either; the planner reports it.
+                    return Ok(None);
+                }
+                let prepared = resolved
+                    .prepared
+                    .get(&definition.signature_key())
+                    .ok_or_else(|| {
+                        EmulatorError::Sql(format!(
+                            "the body of '{}' was not prepared",
+                            definition.qualified_signature()
+                        ))
+                    })?;
+                let body = prepared
+                    .as_ref()
+                    .map_err(|reason| EmulatorError::Sql(reason.clone()))?;
+                inline(definition, body, &arguments).map(Some)
+            },
+        );
+        match outcome {
+            Ok(Some(PreparedBody::Scalar(replacement))) => {
+                *expr = *replacement;
+                self.inlined = true;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    // Before the factor's children: `TABLE(f(1))` holds the call as an
+    // expression, and the expression visitor would otherwise inline it first and
+    // leave a derived table where a call used to be.
+    fn pre_visit_table_factor(
+        &mut self,
+        table_factor: &mut datafusion::sql::sqlparser::ast::TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        let Some(name) = table_function_name(table_factor) else {
+            return ControlFlow::Continue(());
+        };
+        let key = object_name_parts(&name).join(".");
+        let Some(resolved) = self.resolved.get(&key) else {
+            return ControlFlow::Continue(());
+        };
+        let Some(arguments) = table_factor_arguments(table_factor) else {
+            return ControlFlow::Continue(());
+        };
+        let caller_alias = table_factor_alias(table_factor).cloned();
+        let mut chosen: Option<String> = None;
+        let outcome = bound_arguments(&arguments).and_then(|arguments| {
             let definition = resolve(&resolved.overloads, &arguments)?;
-            if returns_table(definition) {
-                return Err(EmulatorError::Unsupported(format!(
-                    "table functions are not implemented by this emulator: {}",
+            if !returns_table(definition) {
+                return Err(EmulatorError::Sql(format!(
+                    "'{}' is not a table function",
                     definition.qualified_signature()
+                )));
+            }
+            if let Some(offender) = arguments
+                .iter()
+                .map(|(_, expr)| expr)
+                .find(|expr| !is_constant(expr))
+            {
+                return Err(EmulatorError::Unsupported(format!(
+                    "a correlated table function argument is not implemented by this emulator \
+                     ({}): {} reads a column of the outer query",
+                    definition.qualified_signature(),
+                    offender
                 )));
             }
             let prepared = resolved
@@ -235,19 +345,105 @@ impl VisitorMut for Inliner {
             let body = prepared
                 .as_ref()
                 .map_err(|reason| EmulatorError::Sql(reason.clone()))?;
-            inline(definition, body, &arguments)
+            let inlined = inline(definition, body, &arguments);
+            if inlined.is_ok() {
+                chosen = Some(definition.signature_key());
+            }
+            inlined
         });
         match outcome {
-            Ok(replacement) => {
-                *expr = replacement;
+            Ok(PreparedBody::Table(query)) => {
+                let chosen = chosen.unwrap_or_default();
+                let definition = resolved
+                    .overloads
+                    .iter()
+                    .find(|definition| definition.signature_key() == chosen)
+                    .expect("the overload was resolved above");
+                *table_factor = datafusion::sql::sqlparser::ast::TableFactor::Derived {
+                    lateral: false,
+                    subquery: query,
+                    alias: table_alias(definition, caller_alias.as_ref()),
+                    sample: None,
+                };
                 self.inlined = true;
             }
+            Ok(PreparedBody::Scalar(_)) => {}
             Err(error) => {
                 self.error = Some(error);
                 return ControlFlow::Break(());
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The arguments of a row source that calls a function.
+fn table_factor_arguments(
+    table_factor: &datafusion::sql::sqlparser::ast::TableFactor,
+) -> Option<Vec<FunctionArg>> {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    match table_factor {
+        TableFactor::Table {
+            args: Some(args), ..
+        } => Some(args.args.clone()),
+        TableFactor::Function { args, .. } => Some(args.clone()),
+        TableFactor::TableFunction {
+            expr: Expr::Function(function),
+            ..
+        } => match &function.args {
+            FunctionArguments::List(list) => Some(list.args.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn table_factor_alias(
+    table_factor: &datafusion::sql::sqlparser::ast::TableFactor,
+) -> Option<&datafusion::sql::sqlparser::ast::TableAlias> {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    match table_factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::TableFunction { alias, .. } => alias.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether an argument is evaluated once, so a derived table can carry it.
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) => true,
+        // `TRY_CAST` shares the `Cast` variant (`kind` tells them apart).
+        Expr::Cast { expr, .. } => is_constant(expr),
+        Expr::UnaryOp { expr, .. } => is_constant(expr),
+        Expr::Nested(expr) => is_constant(expr),
+        Expr::BinaryOp { left, right, .. } => is_constant(left) && is_constant(right),
+        Expr::Function(function) => match &function.args {
+            FunctionArguments::List(list) => list.args.iter().all(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => is_constant(expr),
+                FunctionArg::Named {
+                    arg: FunctionArgExpr::Expr(expr),
+                    ..
+                } => is_constant(expr),
+                _ => false,
+            }),
+            FunctionArguments::None => true,
+            _ => false,
+        },
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_ref().is_none_or(|expr| is_constant(expr))
+                && conditions
+                    .iter()
+                    .all(|when| is_constant(&when.condition) && is_constant(&when.result))
+                && else_result.as_ref().is_none_or(|expr| is_constant(expr))
+        }
+        _ => false,
     }
 }
 
@@ -484,7 +680,10 @@ async fn prepare_body(
     resolved: &Resolved,
     in_flight: &mut Vec<String>,
     depth: usize,
-) -> Result<Expr, EmulatorError> {
+) -> Result<PreparedBody, EmulatorError> {
+    if returns_table(definition) {
+        return prepare_table_body(session, definition, resolved, in_flight, depth).await;
+    }
     let mut body = body_expression(definition)?;
     pin_current_namespace(
         &mut body,
@@ -514,7 +713,7 @@ async fn prepare_body(
             )));
         };
         *query = expanded;
-        return Ok(body);
+        return Ok(PreparedBody::Scalar(Box::new(body)));
     }
     let text = format!("SELECT {body}");
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &text).map_err(|error| {
@@ -531,12 +730,132 @@ async fn prepare_body(
     };
     select_rewrite::rewrite_statement(session, statement).await?;
     Box::pin(expand_at_depth(session, statement, in_flight, depth + 1)).await?;
-    projection_expression(statement).ok_or_else(|| {
+    projection_expression(statement)
+        .map(|expression| PreparedBody::Scalar(Box::new(expression)))
+        .ok_or_else(|| {
+            EmulatorError::Sql(format!(
+                "the body of function '{}' is not an expression",
+                definition.name
+            ))
+        })
+}
+
+/// A table function's body: the query, with its projection named after the
+/// declared `RETURNS TABLE` columns.
+async fn prepare_table_body(
+    session: &Session,
+    definition: &FunctionDefinition,
+    resolved: &Resolved,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) -> Result<PreparedBody, EmulatorError> {
+    let FunctionReturn::Table { columns } = &definition.returns else {
+        return Err(EmulatorError::Sql(format!(
+            "'{}' is not a table function",
+            definition.name
+        )));
+    };
+    let mut query = body_query(definition)?;
+    check_column_count(&query, columns, definition)?;
+    pin_current_namespace(
+        &mut query,
+        &resolved.database_display,
+        &resolved.schema_display,
+    );
+    qualify_tables(&mut query, &resolved.database, &resolved.schema);
+    let mut statement = Statement::Query(Box::new(query));
+    select_rewrite::rewrite_statement(session, &mut statement).await?;
+    Box::pin(expand_at_depth(
+        session,
+        &mut statement,
+        in_flight,
+        depth + 1,
+    ))
+    .await?;
+    let Statement::Query(expanded) = statement else {
+        return Err(EmulatorError::Sql(format!(
+            "the body of function '{}' is not a query",
+            definition.name
+        )));
+    };
+    Ok(PreparedBody::Table(expanded))
+}
+
+/// The body of a table function has to be a query, not an expression.
+fn body_query(definition: &FunctionDefinition) -> Result<Query, EmulatorError> {
+    let body = definition.body.trim();
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, body).map_err(|error| {
         EmulatorError::Sql(format!(
-            "the body of function '{}' is not an expression",
+            "the body of table function '{}' does not parse: {error}",
             definition.name
         ))
-    })
+    })?;
+    if statements.len() == 1
+        && let Some(Statement::Query(query)) = statements.pop()
+    {
+        return Ok(*query);
+    }
+    Err(EmulatorError::Sql(format!(
+        "the body of table function '{}' must be a query",
+        definition.name
+    )))
+}
+
+/// `RETURNS TABLE` names the output columns; a plain `SELECT` body is checked
+/// against them here, and the names are applied on the derived table's alias, so
+/// a body that is a `UNION` works too.
+fn check_column_count(
+    query: &Query,
+    columns: &[crate::catalog::FunctionColumn],
+    definition: &FunctionDefinition,
+) -> Result<(), EmulatorError> {
+    use datafusion::sql::sqlparser::ast::SetExpr;
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(());
+    };
+    if matches!(
+        select.projection.first(),
+        Some(datafusion::sql::sqlparser::ast::SelectItem::Wildcard(_))
+    ) {
+        return Err(EmulatorError::Sql(format!(
+            "the body of table function '{}' must list its columns",
+            definition.name
+        )));
+    }
+    if select.projection.len() != columns.len() {
+        return Err(EmulatorError::Sql(format!(
+            "table function '{}' returns {} columns but its body selects {}",
+            definition.name,
+            columns.len(),
+            select.projection.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The derived table's alias, carrying the declared output column names.
+fn table_alias(
+    definition: &FunctionDefinition,
+    caller_alias: Option<&datafusion::sql::sqlparser::ast::TableAlias>,
+) -> Option<datafusion::sql::sqlparser::ast::TableAlias> {
+    let FunctionReturn::Table { columns } = &definition.returns else {
+        return caller_alias.cloned();
+    };
+    let mut alias = match caller_alias {
+        Some(alias) if !alias.columns.is_empty() => return Some(alias.clone()),
+        Some(alias) => alias.clone(),
+        None => datafusion::sql::sqlparser::ast::TableAlias {
+            explicit: false,
+            name: Ident::new(&definition.name),
+            columns: Vec::new(),
+            at: None,
+        },
+    };
+    alias.columns = columns
+        .iter()
+        .map(|column| datafusion::sql::sqlparser::ast::TableAliasColumnDef::from_name(&column.name))
+        .collect();
+    Some(alias)
 }
 
 /// The single expression of a `SELECT <expr>`.
@@ -558,12 +877,15 @@ fn projection_expression(statement: &Statement) -> Option<Expr> {
 /// Replace the body's parameter references with the caller's expressions.
 fn inline(
     definition: &FunctionDefinition,
-    body: &Expr,
+    body: &PreparedBody,
     arguments: &BoundArguments,
-) -> Result<Expr, EmulatorError> {
+) -> Result<PreparedBody, EmulatorError> {
     let bindings = bind(definition, arguments)?;
     let mut body = body.clone();
-    substitute(&mut body, &bindings);
+    match &mut body {
+        PreparedBody::Scalar(expression) => substitute(expression, &bindings),
+        PreparedBody::Table(query) => substitute(query, &bindings),
+    }
     Ok(body)
 }
 
@@ -683,7 +1005,7 @@ fn parse_expression(text: &str) -> Result<Expr, EmulatorError> {
 ///
 /// The lookup is by name and case-insensitive, which is what makes an argument
 /// shadow a column of the same name inside the body.
-fn substitute(body: &mut Expr, bindings: &HashMap<String, Expr>) {
+fn substitute<T: VisitMut>(body: &mut T, bindings: &HashMap<String, Expr>) {
     let mut visitor = Substituter { bindings };
     let _ = body.visit(&mut visitor);
 }
@@ -714,7 +1036,7 @@ impl VisitorMut for Substituter<'_> {
 
 /// `CURRENT_DATABASE()` and `CURRENT_SCHEMA()` inside a body are the function's
 /// database and schema, not the caller's (`create-function`, usage notes).
-fn pin_current_namespace(body: &mut Expr, database: &str, schema: &str) {
+fn pin_current_namespace<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
     let mut visitor = NamespacePin { database, schema };
     let _ = body.visit(&mut visitor);
 }
@@ -758,7 +1080,7 @@ impl VisitorMut for NamespacePin<'_> {
 }
 
 /// Resolve the body's unqualified table names against the function's schema.
-fn qualify_tables(body: &mut Expr, database: &str, schema: &str) {
+fn qualify_tables<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
     let mut visitor = TableQualifier { database, schema };
     let _ = body.visit(&mut visitor);
 }

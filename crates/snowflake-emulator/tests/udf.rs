@@ -879,14 +879,71 @@ async fn a_temporary_function_shadows_at_the_call_site() {
 }
 
 #[tokio::test]
-async fn a_table_function_call_says_it_is_not_implemented() {
+async fn a_table_function_runs_in_a_from_clause() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE years (y NUMBER)").await;
+    harness.exec("INSERT INTO years VALUES (2024)").await;
+    harness
+        .exec(
+            "CREATE FUNCTION months(x NUMBER) RETURNS TABLE (seq NUMBER, label VARCHAR) \
+             AS 'SELECT 1, ''jan'' UNION ALL SELECT 2, ''feb'''",
+        )
+        .await;
+    // `TABLE(f(...))`.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT * FROM TABLE(months(1)) ORDER BY seq")
+                .await
+        ),
+        vec![
+            vec!["1".to_string(), "jan".to_string()],
+            vec!["2".to_string(), "feb".to_string()]
+        ]
+    );
+    // `f(...)` without TABLE, with an alias and a joined table: the argument is a
+    // constant, so the derived table is evaluated once.
+    let joined = harness
+        .exec("SELECT y.y, m.label FROM years y JOIN months(1) m ON m.seq = 1")
+        .await;
+    assert_eq!(
+        rows(&joined),
+        vec![vec!["2024".to_string(), "jan".to_string()]]
+    );
+    // The declared columns are the names the body's projection takes.
+    let result = harness
+        .exec("SELECT seq FROM TABLE(months(1)) WHERE label = 'feb'")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+}
+
+#[tokio::test]
+async fn a_correlated_table_function_argument_says_so() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE years (y NUMBER)").await;
+    harness.exec("INSERT INTO years VALUES (2024)").await;
+    harness
+        .exec("CREATE FUNCTION per_year(x NUMBER) RETURNS TABLE (a NUMBER) AS 'SELECT x'")
+        .await;
+    // The documented `JOIN TABLE(f(t.col))` shape needs a lateral join DataFusion
+    // cannot plan (plan section 9.1), so it is refused by name.
+    let message = error(
+        &mut harness,
+        "SELECT * FROM years y JOIN TABLE(per_year(y.y)) m",
+    )
+    .await;
+    assert!(message.contains("correlated table function"), "{message}");
+}
+
+#[tokio::test]
+async fn a_table_function_body_must_match_its_declared_columns() {
     let mut harness = Harness::new().await;
     harness
-        .exec("CREATE FUNCTION tf(x NUMBER) RETURNS TABLE (a NUMBER) AS 'SELECT x'")
+        .exec("CREATE FUNCTION wrong(x NUMBER) RETURNS TABLE (a NUMBER) AS 'SELECT 1, 2'")
         .await;
-    let message = error(&mut harness, "SELECT * FROM TABLE(tf(1))").await;
+    let message = error(&mut harness, "SELECT * FROM TABLE(wrong(1))").await;
     assert!(
-        message.contains("table functions are not implemented"),
+        message.contains("returns 1 columns but its body selects 2"),
         "{message}"
     );
 }

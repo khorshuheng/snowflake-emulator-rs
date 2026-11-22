@@ -88,8 +88,10 @@ Implemented:
   `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and
   reported with Snowflake's columns, with `TEMP` functions scoped to the session.
   A scalar call inlines the body (projection, `WHERE`, `ORDER BY`, `INSERT`,
-  `UPDATE`, `DELETE`, `MERGE`); table functions, the other handler languages and
-  external functions are rejected by name;
+  `UPDATE`, `DELETE`, `MERGE`), and a `RETURNS TABLE` function runs in a `FROM`
+  clause as a derived table (uncorrelated arguments only). The other handler
+  languages, external functions and correlated table functions are rejected by
+  name;
   see [docs/user-defined-functions.md](docs/user-defined-functions.md)
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
   for named (`@stage`), user (`@~`), and table (`@%table`) stages
@@ -137,9 +139,8 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- Table functions (a `RETURNS TABLE` user-defined function is stored and
-  described, but calling one says so), stored procedures, `CALL`, tasks and
-  pipes
+- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
+  procedures, `CALL`, tasks and pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured, date/time, string and
   aggregate families, and the Cortex AI aggregates (`AI_AGG`,
