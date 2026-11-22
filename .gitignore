@@ -13,3 +13,7 @@ __pycache__/
 # during a test run (see SNOWFLAKE_TROUBLESHOOTING_ENABLED).
 sf_driver_troubleshooting.log
 SnowflakeConnectionTestReport.txt
+
+# Machine-local make targets (services, paths, binaries a checkout cannot
+# assume). See the `-include` in the Makefile.
+Makefile.local
