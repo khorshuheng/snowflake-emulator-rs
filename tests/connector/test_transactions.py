@@ -82,3 +82,31 @@ def test_connection_commit_and_rollback_discard_or_keep_the_writes(connection):
     connection.commit()
     cursor.execute("SELECT i FROM txn_client")
     assert cursor.fetchall() == [(3,)]
+
+
+def test_autocommit_false_holds_the_writes_until_a_commit(connector_factory):
+    """`connect(autocommit=False)` reaches the engine's implicit transaction.
+
+    This is the client contract the engine cannot check on its own: the value
+    travels in the login body, and the driver closes the session without a
+    `COMMIT`, which is the case the document calls an implicit `ROLLBACK` at the
+    end of a session.
+    """
+    first = connector_factory(autocommit=False, database="emulator_db", schema="public")
+    cursor = first.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE txn_autocommit (i INT)")
+
+    cursor.execute("INSERT INTO txn_autocommit VALUES (1)")
+    cursor.execute("SELECT COUNT(*) FROM txn_autocommit")
+    assert cursor.fetchone() == (1,), "the transaction reads its own writes"
+    first.rollback()
+    cursor.execute("SELECT COUNT(*) FROM txn_autocommit")
+    assert cursor.fetchone() == (0,), "a rollback discards them"
+
+    cursor.execute("INSERT INTO txn_autocommit VALUES (2)")
+    first.close()
+
+    second = connector_factory(database="emulator_db", schema="public")
+    other = second.cursor()
+    other.execute("SELECT COUNT(*) FROM txn_autocommit")
+    assert other.fetchone() == (0,), "closing the session rolled the transaction back"

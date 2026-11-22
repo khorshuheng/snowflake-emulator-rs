@@ -502,6 +502,12 @@ impl Engine {
         session: &mut Session,
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        // An aborted transaction ignores every statement but the two that end it.
+        // The check is on the first word because the statement may be one of the
+        // text-level commands below, which never reach the parser.
+        if session.aborted_transaction().is_some() && !txn_rewrite::ends_transaction(request.sql) {
+            return Err(EmulatorError::TransactionAborted);
+        }
         if let Some(command) = stage::parse_text_command(request.sql)? {
             if request.describe_only {
                 return Ok(QueryResult::empty(
@@ -544,6 +550,14 @@ impl Engine {
                 ));
             }
             check_multi_statement_count(1, request.multi_statement_count)?;
+            // This form bypasses the statement loop, so the two things the loop
+            // does for a DML statement have to happen here: with AUTOCOMMIT off
+            // the copy opens a transaction, and its target is staged for it.
+            if !session.autocommit && !session.in_transaction() {
+                session.begin_transaction(None);
+            }
+            self.stage_statement_targets(session, std::slice::from_ref(&copy.statement))
+                .await?;
             if let Some(timezone) = &request.timezone {
                 let escaped = timezone.replace('\'', "''");
                 let _ = session
@@ -716,6 +730,28 @@ impl Engine {
 
         let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
         for (start, end, kind) in piece_ranges.iter().copied() {
+            let piece = &statements[start..end];
+            let ends_transaction = piece.iter().all(|statement| {
+                matches!(
+                    statement,
+                    Statement::Commit { .. } | Statement::Rollback { .. }
+                )
+            });
+            if !request.describe_only {
+                // Only the statements that end it are allowed while aborted; the
+                // request's first statement was checked before parsing, this
+                // covers the rest of a batch.
+                if session.aborted_transaction().is_some() && !ends_transaction {
+                    return Err(EmulatorError::TransactionAborted);
+                }
+                // With AUTOCOMMIT off, the first DML statement opens a
+                // transaction even if the statement then fails, and it stays open
+                // until a COMMIT/ROLLBACK, the end of the session, or a DDL
+                // statement commits it.
+                if !session.autocommit && !session.in_transaction() && opens_transaction(piece) {
+                    session.begin_transaction(None);
+                }
+            }
             if !request.describe_only && session.in_transaction() {
                 // A DDL statement commits the open transaction before it runs.
                 // The set of statements that do this is measured, not guessed:
@@ -766,6 +802,15 @@ impl Engine {
                 Ok(piece_results) => results.extend(piece_results),
                 Err(error) => {
                     let undo = self.restore_versions(session, &captured).await;
+                    // `TRANSACTION_ABORT_ON_ERROR`: the whole transaction goes,
+                    // not just the statement. A `COMMIT`/`ROLLBACK` that failed
+                    // is not what the parameter is about.
+                    if session.transaction_abort_on_error
+                        && session.in_transaction()
+                        && !ends_transaction
+                    {
+                        session.abort_transaction();
+                    }
                     return Err(with_undo_failure(error, undo));
                 }
             }
@@ -1531,6 +1576,16 @@ impl Engine {
                 Ok(tcl_result(kind))
             }
             Statement::Commit { .. } => {
+                // A live account refuses the commit, says the transaction was
+                // already aborted, and ends it; nothing is published.
+                if let Some(transaction) = session.aborted_transaction() {
+                    let error = EmulatorError::CommitAborted {
+                        name: transaction.name.clone(),
+                        id: transaction.id,
+                    };
+                    session.close_aborted_transaction();
+                    return Err(error);
+                }
                 session.commit_transaction().await?;
                 Ok(tcl_result(kind))
             }
@@ -1748,6 +1803,17 @@ impl Engine {
         set: bool,
         options: &KeyValueOptions,
     ) -> Result<QueryResult, EmulatorError> {
+        // Setting `AUTOCOMMIT` commits an open transaction first, whatever the
+        // new value is and even when it is the value already in effect
+        // (`sql-reference/transactions`). `UNSET` changes the value too, so it is
+        // treated the same way; only `SET` is documented.
+        if options
+            .options
+            .iter()
+            .any(|option| option.option_name.eq_ignore_ascii_case("AUTOCOMMIT"))
+        {
+            session.commit_transaction().await?;
+        }
         for option in &options.options {
             let name = option.option_name.to_uppercase();
             if set {
@@ -1818,6 +1884,10 @@ impl Engine {
                 session.set_autocommit(value)?;
                 Ok(true)
             }
+            "TRANSACTION_ABORT_ON_ERROR" => {
+                session.set_transaction_abort_on_error(value)?;
+                Ok(true)
+            }
             "TIMEZONE" => {
                 session.set_timezone(value)?;
                 Ok(true)
@@ -1871,6 +1941,9 @@ impl Engine {
         match name {
             "AUTOCOMMIT" => {
                 session.set_autocommit("TRUE")?;
+            }
+            "TRANSACTION_ABORT_ON_ERROR" => {
+                session.set_transaction_abort_on_error("FALSE")?;
             }
             "TIMEZONE" => {
                 let value = session.default_timezone.clone();
@@ -7142,6 +7215,29 @@ fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorErr
 }
 
 /// The tables a statement writes to.
+/// Whether a statement is DML, and therefore opens a transaction when
+/// `AUTOCOMMIT` is off.
+///
+/// The documented DML list is `INSERT`, `UPDATE`, `DELETE`, `MERGE`, and
+/// `TRUNCATE`; `COPY INTO` writes rows the same way and a live account opens a
+/// transaction for it too (measured).
+fn opens_transaction(statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge { .. }
+                | Statement::Truncate(_)
+                | Statement::CopyIntoSnowflake {
+                    kind: datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind::Table,
+                    ..
+                }
+        )
+    })
+}
+
 /// Tables a statement writes to, as the transaction staging needs them.
 ///
 /// `statement_targets` covers what a rewrite can commit more than once; a

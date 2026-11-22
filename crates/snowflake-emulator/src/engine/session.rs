@@ -16,6 +16,21 @@ use crate::catalog::{
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
 
+/// The `TRUE`/`FALSE` (also `1`/`0`) form Snowflake accepts for a boolean
+/// session parameter.
+fn parse_boolean(value: &str) -> Result<bool, crate::error::EmulatorError> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true") || value == "1" {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") || value == "0" {
+        Ok(false)
+    } else {
+        Err(crate::error::EmulatorError::InvalidBoolean(
+            value.to_string(),
+        ))
+    }
+}
+
 /// Whether a format parameter must carry a date element, a time element, or both.
 fn format_family(name: &str) -> (bool, bool) {
     match name {
@@ -37,6 +52,16 @@ pub struct Transaction {
     pub id: i64,
     pub name: String,
     pub started_on: chrono::DateTime<chrono::Utc>,
+    /// When the transaction was aborted, if it was. A live account reports the
+    /// abort time as `ended_on`, even though the transaction is only closed by
+    /// the `ROLLBACK` that follows.
+    pub aborted_on: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Transaction {
+    pub fn aborted(&self) -> bool {
+        self.aborted_on.is_some()
+    }
 }
 
 /// How a transaction ended, in the words `SHOW`/`DESCRIBE TRANSACTION` use.
@@ -45,6 +70,7 @@ pub enum TransactionState {
     Running,
     Committed,
     RolledBack,
+    Aborted,
 }
 
 impl TransactionState {
@@ -53,6 +79,7 @@ impl TransactionState {
             Self::Running => "running",
             Self::Committed => "committed",
             Self::RolledBack => "rolled back",
+            Self::Aborted => "aborted",
         }
     }
 }
@@ -131,10 +158,13 @@ pub struct Session {
     /// `ERROR_ON_NONDETERMINISTIC_UPDATE`: an `UPDATE … FROM` that matches more
     /// than one source row raises an error instead of updating one of them.
     pub error_on_nondeterministic_update: bool,
-    /// `AUTOCOMMIT` (default `TRUE`). Recorded and reported back to the client;
-    /// every statement still opens and commits its own transaction until the
-    /// implicit-transaction rules land (see `docs/transactions.md`).
+    /// `AUTOCOMMIT` (default `TRUE`). With it off, the first DML statement opens
+    /// a transaction that stays open until a `COMMIT`/`ROLLBACK`, the end of the
+    /// session, or a DDL statement (see `docs/transactions.md`).
     pub autocommit: bool,
+    /// `TRANSACTION_ABORT_ON_ERROR` (default `FALSE`): an error inside a
+    /// transaction aborts the whole transaction instead of just its statement.
+    pub transaction_abort_on_error: bool,
     /// The open transaction, if any.
     transaction: Option<Transaction>,
     /// The last transaction this session committed or rolled back.
@@ -207,6 +237,7 @@ impl Session {
             date_time: DateTimeSettings::default(),
             error_on_nondeterministic_update: false,
             autocommit: true,
+            transaction_abort_on_error: false,
             transaction: None,
             last_transaction: None,
             txn,
@@ -318,6 +349,7 @@ impl Session {
             id,
             name: name.unwrap_or_else(|| Uuid::new_v4().to_string()),
             started_on,
+            aborted_on: None,
         });
         self.txn_ids.set(Some(id));
         true
@@ -339,11 +371,49 @@ impl Session {
 
     /// Discard the open transaction's staged writes.
     pub fn rollback_transaction(&mut self) {
-        if self.transaction.is_none() {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return;
+        };
+        let state = if transaction.aborted() {
+            TransactionState::Aborted
+        } else {
+            TransactionState::RolledBack
+        };
+        self.txn.rollback();
+        self.end_transaction(state);
+    }
+
+    /// Abort the open transaction (`TRANSACTION_ABORT_ON_ERROR`).
+    ///
+    /// Its staged writes are discarded — an aborted transaction can never commit
+    /// — but the transaction itself stays open, because every statement has to
+    /// keep failing with `000624` and only the `COMMIT`/`ROLLBACK` that follows
+    /// closes it.
+    pub fn abort_transaction(&mut self) {
+        let Some(transaction) = self.transaction.as_mut() else {
+            return;
+        };
+        if transaction.aborted() {
             return;
         }
+        transaction.aborted_on = Some(chrono::Utc::now());
         self.txn.rollback();
-        self.end_transaction(TransactionState::RolledBack);
+    }
+
+    /// Close a transaction that `COMMIT` refused because it was aborted.
+    ///
+    /// A live account answers `000670` and ends the transaction, so the next
+    /// statement runs normally.
+    pub fn close_aborted_transaction(&mut self) {
+        self.end_transaction(TransactionState::Aborted);
+    }
+
+    /// The open transaction, when it has been aborted and every statement must
+    /// be rejected until it is closed.
+    pub fn aborted_transaction(&self) -> Option<&Transaction> {
+        self.transaction
+            .as_ref()
+            .filter(|transaction| transaction.aborted())
     }
 
     fn end_transaction(&mut self, state: TransactionState) {
@@ -354,9 +424,11 @@ impl Session {
         self.txn_ids.remember(transaction.id);
         self.last_transaction = Some(EndedTransaction {
             id: transaction.id,
+            // An aborted transaction ends when it aborted, not when the
+            // `ROLLBACK` that closes it runs.
+            ended_on: transaction.aborted_on.unwrap_or_else(chrono::Utc::now),
             name: transaction.name,
             started_on: transaction.started_on,
-            ended_on: chrono::Utc::now(),
             state,
         });
     }
@@ -457,28 +529,18 @@ impl Session {
         Ok(())
     }
 
+    /// `ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = <boolean>`.
+    pub fn set_transaction_abort_on_error(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        self.transaction_abort_on_error = parse_boolean(value)?;
+        Ok(())
+    }
+
     /// `ALTER SESSION SET AUTOCOMMIT = <boolean>`.
     pub fn set_autocommit(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
-        let value = value.trim();
-        let flag = if value.eq_ignore_ascii_case("true") || value == "1" {
-            true
-        } else if value.eq_ignore_ascii_case("false") || value == "0" {
-            false
-        } else {
-            return Err(crate::error::EmulatorError::InvalidBoolean(
-                value.to_string(),
-            ));
-        };
-        // The value is recorded so the client is told what it asked for, but the
-        // engine still commits every statement on its own until it has a
-        // transaction to defer or roll back (docs/transactions.md).
-        if self.autocommit && !flag {
-            tracing::warn!(
-                "AUTOCOMMIT=FALSE is recorded but not enforced: transactions are not implemented \
-                 yet, so every statement commits on its own"
-            );
-        }
-        self.autocommit = flag;
+        self.autocommit = parse_boolean(value)?;
         Ok(())
     }
 

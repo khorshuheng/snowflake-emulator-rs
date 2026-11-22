@@ -112,6 +112,23 @@ pub fn describe_transaction(sql: &str) -> Option<&str> {
     Some(&sql[start..start + digits])
 }
 
+/// Whether the statement `sql` starts with `COMMIT` or `ROLLBACK`.
+///
+/// An aborted transaction accepts only those two, and the decision has to be
+/// made before the text is parsed — the request may be one of the statements
+/// handled from its text alone. A first word of `COMMIT`/`ROLLBACK` cannot be
+/// anything else: both are reserved words.
+pub fn ends_transaction(sql: &str) -> bool {
+    let mut scan = Scanner::new(sql);
+    scan.skip_trivia();
+    match scan.keyword() {
+        Some((_, keyword)) => {
+            keyword.eq_ignore_ascii_case("COMMIT") || keyword.eq_ignore_ascii_case("ROLLBACK")
+        }
+        None => false,
+    }
+}
+
 /// Snowflake's `001003 (42000)` for an id it does not know.
 ///
 /// A live account answers the same text for an id that has never existed, and
@@ -337,6 +354,16 @@ mod tests {
             error.to_string(),
             "SQL compilation error:\nsyntax error line 1 at position 11 unexpected '123'."
         );
+    }
+
+    #[test]
+    fn only_commit_and_rollback_end_a_transaction() {
+        assert!(ends_transaction("COMMIT"));
+        assert!(ends_transaction("  rollback work;"));
+        assert!(ends_transaction("/* done */ COMMIT"));
+        for sql in ["SELECT 1", "BEGIN", "DESCRIBE TRANSACTION 1", "", "COMMITS"] {
+            assert!(!ends_transaction(sql), "{sql}");
+        }
     }
 
     #[test]

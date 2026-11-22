@@ -4,9 +4,10 @@ What Snowflake promises, what this emulator does today, and what it will have to
 do. The "measured" column is a live account, because several rules that matter
 are not in the documentation.
 
-## Status: explicit transactions are real, `AUTOCOMMIT` is not
+## Status: transactions are enforced, the account-wide surface is not
 
-An explicit `BEGIN … COMMIT/ROLLBACK` now defers, hides, and undoes its writes.
+A transaction defers, hides, and undoes its writes — whether it was opened with
+`BEGIN` or implicitly by the first DML statement when `AUTOCOMMIT` is off.
 The first write to a table inside a transaction copies that table's Delta
 directory (hardlinking the files that are immutable once written) into a
 directory only the owning session resolves to; reads and later writes in that
@@ -21,20 +22,23 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | DDL in a transaction | Commits the transaction first, for the statement kinds a live account commits (see rule 8/9) |
 | `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` | The real ids, TEXT, `NULL` when there is nothing to name |
 | `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`); this emulator has no cross-session registry yet, so it lists the session's own transaction |
-| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, or `rolled back` with `ended_on` for the session's current and last transaction; any other id gets `001003 (42000) Invalid transaction <id>` |
+| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, `rolled back`, or `aborted` with `ended_on` for the session's current and last transaction; any other id gets `001003 (42000) Invalid transaction <id>` |
 | A failed statement in a transaction | Only that statement is undone; the transaction stays open and can still be committed |
 | End of session | Rolls back, leaving no staged copy behind |
 | `AT`/`BEFORE` inside a transaction | Read the staged copy; its history ends at the transaction's last statement |
-| `AUTOCOMMIT = FALSE` | **Not enforced**: every statement still commits on its own, so no implicit transaction starts |
-| `TRANSACTION_ABORT_ON_ERROR` | Accepted, ignored |
+| `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
+| `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
+| `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
 | `SYSTEM$ABORT_TRANSACTION` | Not implemented |
 | Concurrent writers to one table | A commit whose table moved since the copy was taken fails instead of overwriting; Snowflake would have blocked the second writer at the statement |
 
-What that means in practice: `conn.rollback()` and an exception handler that
-rolls back now work, as does a test fixture that wraps a case in
-`BEGIN … ROLLBACK`. What does not work is turning `AUTOCOMMIT` off and expecting
-statements to accumulate — they still commit one at a time, and the emulator logs
-a warning when the parameter is set to `FALSE`.
+What that means in practice: `conn.rollback()`, an exception handler that rolls
+back, a test fixture wrapped in `BEGIN … ROLLBACK`, and `connect(autocommit=False)`
+followed by a `commit()`/`rollback()` all behave as they do on a live account.
+What is still missing is the account-wide view — `SYSTEM$ABORT_TRANSACTION`, and
+`SHOW`/`DESCRIBE TRANSACTION` for a transaction another session owns — and the
+per-table write hold that makes two writers serialize instead of failing one
+commit.
 
 ## Rules to implement
 
@@ -72,19 +76,25 @@ scope: the emulator has no `CALL`.
    `SHOW`/`DESCRIBE TRANSACTION`, `AUTOCOMMIT` reporting.
 2. **Staging** — done: a session-private copy per table, published by swapping
    directories on `COMMIT`, deleted on `ROLLBACK` and at the end of the session.
-3. **Implicit transactions** — not started: `AUTOCOMMIT = FALSE`, the implicit
-   `BEGIN` on the first DML, the implicit commit when `AUTOCOMMIT` is set, and
-   `TRANSACTION_ABORT_ON_ERROR`.
-4. **Abort and locking** — not started: a session registry for account-wide
-   `SHOW TRANSACTIONS`, `SYSTEM$ABORT_TRANSACTION` and its `000624` lockout, and
-   a per-table write hold so two transactions cannot both publish.
+3. **Implicit transactions** — done: `AUTOCOMMIT = FALSE`, the implicit `BEGIN`
+   on the first DML (a failed one included), the implicit commit when
+   `AUTOCOMMIT` is set, and `TRANSACTION_ABORT_ON_ERROR` with its `000624`/`000670`
+   lockout.
+4. **Abort and locking** — partly done: `TRANSACTION_ABORT_ON_ERROR` is enforced;
+   still missing is a session registry for account-wide `SHOW TRANSACTIONS` and
+   `SYSTEM$ABORT_TRANSACTION`, and a per-table write hold so two transactions
+   serialize instead of one commit failing.
 5. **Edges** — temporary tables inside a transaction (works, untested), a crash
    between the two renames, `VACUUM` against a hardlinked copy.
 
 ## Known divergences
 
-- `AUTOCOMMIT = FALSE` is recorded and reported but not enforced, so an implicit
-  transaction never starts and no statement waits for a `COMMIT`.
+- `TRANSACTION_ABORT_ON_ERROR` aborts on any error, including one raised while
+  compiling the statement and one raised by a rewritten statement's undo; a live
+  account does the same for a compile error, but the undo path has no live
+  counterpart to compare against.
+- `ALTER SESSION UNSET AUTOCOMMIT` is treated as a value change and commits too.
+  Only `SET` is documented; `UNSET` was inferred.
 - A commit that touches several tables publishes them one at a time. Each publish
   is undone if a later one fails, but a crash between two of them is not
   recovered on start (the replaced directory is left as `<table>.sfemu-old-…`).
