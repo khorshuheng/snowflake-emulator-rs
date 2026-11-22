@@ -32,6 +32,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use serde_json::{Number, Value};
 
 use crate::engine::str_convert::parse_boolean;
+use crate::error::EmulatorError;
 use crate::model::types::SnowflakeType;
 
 static IMMUTABLE: LazyLock<Signature> =
@@ -96,10 +97,12 @@ pub(crate) fn cell_bool(array: &ArrayRef, row: usize) -> Result<Option<bool>> {
     {
         return match parse_boolean(text) {
             Ok(value) => Ok(Some(value)),
-            Err(_) => Err(DataFusionError::Execution(format!(
-                "100037 (22018): Boolean value '{}' is not recognized",
-                text.to_lowercase()
-            ))),
+            // The wire carries the code and SQLSTATE (`100037`/`22018`) next to
+            // the message; the message itself is Snowflake's plain
+            // "Boolean value … is not recognized", which is what a driver prints
+            // *with* the code in front. Baking the prefix into the message
+            // doubled it.
+            Err(_) => Err(EmulatorError::InvalidBoolean(text.to_string()).into()),
         };
     }
     // Numbers are TRUE when they are not zero (`functions/booland_agg`); Arrow

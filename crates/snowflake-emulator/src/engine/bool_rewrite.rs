@@ -6,10 +6,13 @@
 //! 1. **Missing functions.** `BOOLAND`, `BOOLOR`, `BOOLXOR` and `BOOLNOT` are
 //!    renamed onto [`super::bool_udf`] so DataFusion's unrelated `bool_and`
 //!    aggregate is never reached.
-//! 2. **Implicit conversion into BOOLEAN.** Snowflake converts text
-//!    (`'true'`/`'false'`) and numbers (zero/non-zero) to BOOLEAN where an
+//! 2. **Implicit conversion into BOOLEAN.** Snowflake converts text (the
+//!    `TO_BOOLEAN` accept list) and numbers (zero/non-zero) to BOOLEAN where an
 //!    operand has to be a predicate: an operand of `AND`/`OR`/`NOT`, and the
-//!    non-BOOLEAN side of a comparison whose other side is BOOLEAN.
+//!    non-BOOLEAN side of a comparison whose other side is BOOLEAN. A `WHERE`
+//!    predicate, a `CASE WHEN` condition and a function argument are **not**
+//!    such a position — a live Snowflake probe rejects all three (see
+//!    `docs/logical-types.md` §4), so they are rejected here too.
 //!    `SELECT 2 AND 0.3`, `SELECT NOT -0.4` and `SELECT 0.4 OR 0.3` are the
 //!    examples on `functions/booland`, `functions/boolnot` and
 //!    `functions/boolor`, and they only make sense with this conversion.
@@ -41,8 +44,8 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, DataType as SqlDataType, ExactNumberInfo, Expr, ObjectName, Query, Statement,
-    UnaryOperator, Value, VisitMut, VisitorMut,
+    BinaryOperator, DataType as SqlDataType, ExactNumberInfo, Expr, JoinConstraint, JoinOperator,
+    ObjectName, Query, SetExpr, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 
 use super::ast_helpers::function_expr;
@@ -121,6 +124,7 @@ impl VisitorMut for BoolVisitor<'_> {
         };
         let mut cursor = 0usize;
         apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.check_predicates(query.body.as_mut());
         ControlFlow::Continue(())
     }
 
@@ -179,6 +183,10 @@ impl BoolVisitor<'_> {
                 data_type,
                 ..
             } => self.cast(kind, inner, data_type),
+            Expr::Case { conditions, .. } => {
+                self.check_when_conditions(conditions);
+                None
+            }
             _ => None,
         }
     }
@@ -188,6 +196,72 @@ impl BoolVisitor<'_> {
         if let Some(target) = BoolFunction::from_sql_name(&name) {
             let args = plain_args(function)?;
             return Some(function_expr(target.name(), args));
+        }
+        // `TRY_TO_BOOLEAN(1)` is `001065`; handling the literal here keeps its
+        // own precision in the message (`NUMBER(1,0)`, not the Arrow type).
+        if name == "TRY_TO_BOOLEAN" {
+            let args = plain_args(function)?;
+            if let Some(label) = args.first().and_then(numeric_literal_label) {
+                self.error = Some(EmulatorError::UnsupportedTryCast {
+                    from: label,
+                    to: "BOOLEAN".to_string(),
+                });
+            }
+            return None;
+        }
+        // `TO_DOUBLE(TRUE)` is `001007`: BOOLEAN is not convertible to FLOAT,
+        // and the message names the conversion that was attempted.
+        if matches!(name.as_str(), "TO_DOUBLE" | "TO_FLOAT" | "TO_REAL") {
+            let args = plain_args(function)?;
+            if let Some(inner) = args.first()
+                && self.is_boolean(inner)
+            {
+                self.error = Some(EmulatorError::InvalidTypeForParameter {
+                    expression: format!("{name}({})", self.expr_text(inner)),
+                    parameter: "TO_DOUBLE".to_string(),
+                });
+            }
+            return None;
+        }
+        // A BOOLEAN argument to a numeric aggregate is an argument-type error
+        // (`001044`), not DataFusion's planner dump. `COUNT`, `MIN`, `MAX` and
+        // `ANY_VALUE` are absent on purpose: they accept BOOLEAN.
+        if numeric_aggregate(&name) {
+            let args = plain_args(function)?;
+            if args.iter().any(|arg| self.is_boolean(arg)) {
+                self.error = Some(EmulatorError::InvalidArgumentTypes {
+                    function: name,
+                    types: format!(
+                        "({})",
+                        args.iter()
+                            .map(|arg| self.type_label(arg))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+            return None;
+        }
+        // `IFF` is a function in Snowflake, so a non-BOOLEAN condition is an
+        // argument-type error (`001044`) rather than `CASE`'s `001038`. The call
+        // becomes a `CASE` later, in `str_rewrite`, which is why it is checked
+        // here.
+        if name == "IFF" {
+            let args = plain_args(function)?;
+            let condition = args.first()?;
+            if !self.is_boolean(condition) && self.is_coercible(condition) {
+                self.error = Some(EmulatorError::InvalidArgumentTypes {
+                    function: "IFF".to_string(),
+                    types: format!(
+                        "({})",
+                        args.iter()
+                            .map(|arg| self.type_label(arg))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+            return None;
         }
         // `TO_NUMBER(TRUE)` reaches the numeric-cast rule with its argument
         // still spelled as a function call, because `cast_rewrite` (which turns
@@ -216,9 +290,31 @@ impl BoolVisitor<'_> {
                 CastKind::TryCast | CastKind::SafeCast => ConvertFunction::TryToBoolean,
                 CastKind::Cast | CastKind::DoubleColon => ConvertFunction::ToBoolean,
             };
+            // `TRY_CAST` rejects every numeric input (`001065`); doing it here
+            // keeps the literal's own precision in the message instead of the
+            // Arrow type the planner would have assigned.
+            if matches!(kind, CastKind::TryCast | CastKind::SafeCast)
+                && let Some(label) = numeric_literal_label(inner)
+            {
+                self.error = Some(EmulatorError::UnsupportedTryCast {
+                    from: label,
+                    to: "BOOLEAN".to_string(),
+                });
+                return None;
+            }
             return Some(function_expr(target.name(), vec![inner.clone()]));
         }
         if !self.is_boolean(inner) {
+            return None;
+        }
+        // `data-type-conversion` marks BOOLEAN → NUMBER castable, but a live
+        // Snowflake probe rejects BOOLEAN → FLOAT/DOUBLE outright:
+        // `invalid type [CAST(TRUE AS FLOAT)] for parameter 'TO_DOUBLE'`.
+        if is_float_type(data_type) {
+            self.error = Some(EmulatorError::InvalidTypeForParameter {
+                expression: format!("CAST({} AS FLOAT)", self.expr_text(inner)),
+                parameter: "TO_DOUBLE".to_string(),
+            });
             return None;
         }
         let target = numeric_cast_data_type(data_type)?;
@@ -247,13 +343,12 @@ impl BoolVisitor<'_> {
         if !left_boolean && !right_boolean {
             return None;
         }
-        // Only a literal or a column may be converted implicitly.
-        if (left_boolean && !implicitly_textual(left))
-            || (right_boolean && !implicitly_textual(right))
+        // A *predicate* cannot be converted implicitly; a boolean *value* can.
+        if (left_boolean && self.is_predicate(left)) || (right_boolean && self.is_predicate(right))
         {
             self.error = Some(EmulatorError::InvalidArgumentTypes {
                 function: "||".to_string(),
-                types: format!("({}, {})", self.type_name(left), self.type_name(right)),
+                types: format!("({}, {})", self.type_label(left), self.type_label(right)),
             });
             return None;
         }
@@ -341,6 +436,19 @@ impl BoolVisitor<'_> {
             | Expr::ILike { .. }
             | Expr::RLike { .. }
             | Expr::SimilarTo { .. } => true,
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                !conditions.is_empty()
+                    && conditions
+                        .iter()
+                        .all(|branch| self.is_boolean(&branch.result))
+                    && else_result
+                        .as_ref()
+                        .is_none_or(|result| self.is_boolean(result))
+            }
             Expr::Cast { data_type, .. } => is_boolean_type(data_type),
             Expr::Function(function) => {
                 last_name(&function.name).is_some_and(|name| boolean_function(&name))
@@ -418,28 +526,336 @@ impl BoolVisitor<'_> {
             .is_some_and(is_numeric_snowflake_type)
     }
 
-    /// A short type name for the `Invalid argument types` compile error.
-    fn type_name(&self, expr: &Expr) -> String {
-        if self.is_boolean(expr) {
-            return "BOOLEAN".to_string();
+    /// The expression as the compile errors print it: Snowflake spells boolean
+    /// literals in upper case.
+    fn expr_text(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Value(value) => match value.value {
+                Value::Boolean(true) => "TRUE".to_string(),
+                Value::Boolean(false) => "FALSE".to_string(),
+                _ => expr.to_string(),
+            },
+            Expr::Nested(inner) => format!("({})", self.expr_text(inner)),
+            other => other.to_string(),
         }
-        let column_type = match expr {
-            Expr::Identifier(ident) => self.context.column_type(&ident.value),
-            Expr::CompoundIdentifier(parts) => parts
-                .last()
-                .and_then(|ident| self.context.column_type(&ident.value)),
+    }
+
+    /// The Snowflake type name of `expr`, as the compile errors print it
+    /// (`NUMBER(1,0)`, `VARCHAR(4)`, `BOOLEAN`).
+    fn type_label(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Nested(inner) => self.type_label(inner),
+            Expr::Value(value) => match &value.value {
+                Value::Boolean(_) => "BOOLEAN".to_string(),
+                Value::Null => "NULL".to_string(),
+                Value::Number(text, _) => number_label(text),
+                Value::SingleQuotedString(text)
+                | Value::EscapedStringLiteral(text)
+                | Value::NationalStringLiteral(text)
+                | Value::HexStringLiteral(text)
+                | Value::TripleSingleQuotedString(text)
+                | Value::TripleDoubleQuotedString(text) => {
+                    format!("VARCHAR({})", text.chars().count())
+                }
+                _ => "VARCHAR".to_string(),
+            },
+            Expr::Identifier(ident) => self.column_label(&ident.value),
+            Expr::CompoundIdentifier(parts) => parts.last().map_or_else(
+                || "VARCHAR".to_string(),
+                |ident| self.column_label(&ident.value),
+            ),
+            Expr::Cast { data_type, .. } => sql_type_label(data_type),
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus | UnaryOperator::Minus,
+                expr,
+            } => self.type_label(expr),
+            other if self.is_boolean(other) => "BOOLEAN".to_string(),
+            other if self.is_text(other) => "VARCHAR".to_string(),
+            other if self.is_numeric(other) => "NUMBER".to_string(),
+            _ => "UNKNOWN".to_string(),
+        }
+    }
+
+    fn column_label(&self, name: &str) -> String {
+        match self.context.column_type(name) {
+            Some(SnowflakeType::Integer) => "NUMBER(38,0)".to_string(),
+            Some(SnowflakeType::Number { precision, scale }) => {
+                format!("NUMBER({precision},{scale})")
+            }
+            Some(SnowflakeType::Float) => "FLOAT".to_string(),
+            Some(SnowflakeType::Text {
+                length: Some(length),
+            }) => format!("VARCHAR({length})"),
+            Some(SnowflakeType::Text { length: None }) => "VARCHAR(16777216)".to_string(),
+            Some(data_type) => type_label(data_type).to_string(),
+            None => "VARCHAR".to_string(),
+        }
+    }
+
+    /// A `CASE WHEN` condition must be BOOLEAN; Snowflake reports the value it
+    /// could not convert (`001038`).
+    fn check_when_conditions(&mut self, conditions: &[datafusion::sql::sqlparser::ast::CaseWhen]) {
+        for branch in conditions {
+            let condition = &branch.condition;
+            if self.error.is_some() || self.is_boolean(condition) || !self.is_coercible(condition) {
+                continue;
+            }
+            self.error = Some(EmulatorError::CannotConvertParameter {
+                value: condition.to_string(),
+                data_type: self.type_label(condition),
+                expected: "BOOLEAN".to_string(),
+            });
+            return;
+        }
+    }
+
+    /// `WHERE`, `HAVING`, `QUALIFY` and `JOIN … ON` need a real predicate; a
+    /// number or a string is `Invalid data type […] for predicate […]`
+    /// (`002034`), which a live Snowflake probe confirms for both.
+    fn check_predicates(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for predicate in [
+                    select.selection.as_mut(),
+                    select.having.as_mut(),
+                    select.qualify.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.check_predicate(predicate);
+                }
+                for table in &mut select.from {
+                    for join in &mut table.joins {
+                        if let Some(predicate) = join_condition(&mut join.join_operator) {
+                            self.check_predicate(predicate);
+                        }
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.check_predicates(left);
+                self.check_predicates(right);
+            }
+            SetExpr::Query(query) => self.check_predicates(query.body.as_mut()),
+            _ => {}
+        }
+    }
+
+    fn check_predicate(&mut self, predicate: &Expr) {
+        if self.error.is_some() || self.is_boolean(predicate) || !self.is_coercible(predicate) {
+            return;
+        }
+        self.error = Some(EmulatorError::InvalidPredicate {
+            data_type: self.type_label(predicate),
+            expression: predicate.to_string(),
+        });
+    }
+
+    /// A predicate expression: the side of the boolean value/predicate split
+    /// that `||` refuses to convert.
+    fn is_predicate(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Nested(inner) => self.is_predicate(inner),
+            Expr::BinaryOp { op, .. } => is_comparison(op),
+            Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::IsDistinctFrom(_, _)
+            | Expr::IsNotDistinctFrom(_, _)
+            | Expr::Between { .. }
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. }
+            | Expr::InUnnest { .. }
+            | Expr::Exists { .. }
+            | Expr::Like { .. }
+            | Expr::ILike { .. }
+            | Expr::RLike { .. }
+            | Expr::SimilarTo { .. } => true,
+            Expr::Function(function) => {
+                last_name(&function.name).is_some_and(|name| predicate_function(&name))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The `ON` predicate of a join, if it has one.
+fn join_condition(operator: &mut JoinOperator) -> Option<&mut Expr> {
+    let constraint = match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint) => constraint,
+        _ => return None,
+    };
+    match constraint {
+        JoinConstraint::On(predicate) => Some(predicate),
+        _ => None,
+    }
+}
+
+/// Aggregates whose page wants a numeric expression, so a BOOLEAN argument is
+/// an argument-type error. `COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN
+/// (a live probe) and `BOOL*_AGG` is the boolean family itself.
+fn numeric_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "SUM"
+            | "AVG"
+            | "MEDIAN"
+            | "STDDEV"
+            | "STDDEV_POP"
+            | "STDDEV_SAMP"
+            | "VARIANCE"
+            | "VAR_POP"
+            | "VAR_SAMP"
+            | "CORR"
+            | "COVAR_POP"
+            | "COVAR_SAMP"
+            | "KURTOSIS"
+            | "SKEW"
+            | "REGR_SLOPE"
+            | "REGR_INTERCEPT"
+            | "REGR_COUNT"
+            | "REGR_R2"
+            | "REGR_AVGX"
+            | "REGR_AVGY"
+            | "REGR_SXX"
+            | "REGR_SYY"
+            | "REGR_SXY"
+    )
+}
+
+/// `NUMBER(p,s)` for a numeric literal expression, if it is one.
+fn numeric_literal_label(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Number(text, _) => Some(number_label(text)),
             _ => None,
-        };
-        if let Some(data_type) = column_type {
-            return type_label(data_type).to_string();
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(value) => match &value.value {
+                Value::Number(text, _) => Some(number_label(text)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The functions whose result is a *predicate* rather than a value.
+fn predicate_function(name: &str) -> bool {
+    name.starts_with("IS_")
+        || matches!(
+            name,
+            "EQUAL_NULL"
+                | "REGEXP_LIKE"
+                | "REGEXP"
+                | "RLIKE"
+                | "CONTAINS"
+                | "STARTSWITH"
+                | "STARTS_WITH"
+                | "ENDSWITH"
+                | "ENDS_WITH"
+                | "ARRAY_CONTAINS"
+                | "ARRAYS_OVERLAP"
+                | "IS_ARRAY_CONTAINED_IN"
+                | "IS_ROLE_IN_SESSION"
+                | "IS_DATABASE_ROLE_IN_SESSION"
+        )
+}
+
+/// `NUMBER(p,s)` for a numeric literal, or a bare `NUMBER` when the text is not
+/// a plain positional number.
+fn number_label(text: &str) -> String {
+    use super::num_semantics::{PositionalNumber, literal_precision_scale, positional_number};
+    let positional = match positional_number(text) {
+        PositionalNumber::NotExponent => text.to_string(),
+        PositionalNumber::Value(value) => value,
+        PositionalNumber::TooLarge => return "NUMBER".to_string(),
+    };
+    match literal_precision_scale(&positional) {
+        Some((precision, scale)) => format!("NUMBER({precision},{scale})"),
+        None => "NUMBER".to_string(),
+    }
+}
+
+/// The Snowflake type name for a cast target.
+fn sql_type_label(data_type: &SqlDataType) -> String {
+    if is_boolean_type(data_type) {
+        return "BOOLEAN".to_string();
+    }
+    match data_type {
+        SqlDataType::Decimal(info) | SqlDataType::Numeric(info) | SqlDataType::Dec(info) => {
+            match info {
+                ExactNumberInfo::None => "NUMBER".to_string(),
+                ExactNumberInfo::Precision(precision) => format!("NUMBER({precision},0)"),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                    format!("NUMBER({precision},{scale})")
+                }
+            }
         }
-        if self.is_text(expr) {
-            return "VARCHAR".to_string();
-        }
-        if self.is_numeric(expr) {
-            return "NUMBER".to_string();
-        }
-        "UNKNOWN".to_string()
+        SqlDataType::TinyInt(_)
+        | SqlDataType::SmallInt(_)
+        | SqlDataType::Int(_)
+        | SqlDataType::Integer(_)
+        | SqlDataType::BigInt(_)
+        | SqlDataType::MediumInt(_) => "NUMBER(38,0)".to_string(),
+        SqlDataType::Float(_)
+        | SqlDataType::Real
+        | SqlDataType::Double(_)
+        | SqlDataType::DoublePrecision
+        | SqlDataType::Float4
+        | SqlDataType::Float8 => "FLOAT".to_string(),
+        SqlDataType::Varchar(_)
+        | SqlDataType::Char(_)
+        | SqlDataType::CharVarying(_)
+        | SqlDataType::CharacterVarying(_)
+        | SqlDataType::Character(_)
+        | SqlDataType::Nvarchar(_)
+        | SqlDataType::String(_)
+        | SqlDataType::Text
+        | SqlDataType::Clob(_) => "VARCHAR".to_string(),
+        SqlDataType::Custom(name, _) => last_name(name).unwrap_or_else(|| "VARCHAR".to_string()),
+        _ => "VARCHAR".to_string(),
+    }
+}
+
+fn is_float_type(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::Float(_)
+        | SqlDataType::Real
+        | SqlDataType::Double(_)
+        | SqlDataType::DoublePrecision
+        | SqlDataType::Float4
+        | SqlDataType::Float8 => true,
+        SqlDataType::Custom(name, _) => last_name(name).is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL"
+            )
+        }),
+        _ => false,
     }
 }
 
@@ -479,15 +895,6 @@ fn is_numeric_snowflake_type(data_type: &SnowflakeType) -> bool {
         data_type,
         SnowflakeType::Integer | SnowflakeType::Number { .. } | SnowflakeType::Float
     )
-}
-
-/// Only a BOOLEAN literal or a BOOLEAN column is implicitly convertible to text
-/// inside `||` (`data-types-logical`); a computed BOOLEAN is an error.
-fn implicitly_textual(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Value(value) if matches!(value.value, Value::Boolean(_))
-    ) || matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
 }
 
 fn last_name(name: &ObjectName) -> Option<String> {

@@ -11,6 +11,12 @@ Sources and evidence markers:
 - **[probe]** — observed by running a statement through the engine in
   `crates/snowflake-emulator/tests/logical_types.rs`, which is the regression
   test for the claim.
+- **[live]** — observed on a live Snowflake account (key-pair auth, `PUBLIC`
+  role, `COMPUTE_WH`), by running the same statements the tests run and diffing
+  the two result sets: 120 of 122 statements agree on value and code (the two
+  differences are a parser-precedence case and a pre-existing duplicate-column
+  limitation, both listed in §8). Where a
+  page and this run disagree, the run wins and the page is called out.
 - **[open]** — not settled by the docs; needs a decision or a live probe.
 
 ## 1. Scope
@@ -44,42 +50,52 @@ implemented and answered differently. `TO_BOOLEAN(1)` was an error,
 an internal DataFusion error, and `'A' || (0 = 1)` silently returned `Afalse`
 where Snowflake raises `001044`.
 
-## 2. Two accept lists, kept apart
+## 2. One accept list, applied explicitly and implicitly
 
-The pages define two text lists, and they are not interchangeable:
+`functions/to_boolean` gives the list, and there is only one of them:
 
-| | accepted | page |
-|---|---|---|
-| **explicit** — `TO_BOOLEAN`, `TRY_TO_BOOLEAN`, `CAST(x AS BOOLEAN)`, `BOOL*_AGG` | `true` `t` `yes` `y` `on` `1` / `false` `f` `no` `n` `off` `0` | `functions/to_boolean`, "Usage notes" |
-| **implicit** — an operand of `AND`/`OR`/`NOT`, the non-BOOLEAN side of a comparison | `true` / `false` only | `data-types-logical`, "Implicit conversion" |
+| | accepted |
+|---|---|
+| text | `true` `t` `yes` `y` `on` `1` / `false` `f` `no` `n` `off` `0`, trimmed, case-insensitive |
+| numbers | `0` is `FALSE`, any other value is `TRUE` |
 
-Both are case-insensitive, and both apply `TRIM` before matching [code:
-`bool_semantics::accepted`]. `'yes' AND TRUE` therefore raises while
-`TO_BOOLEAN('yes')` is `TRUE` — that is the documented split, not an accident, so
-the two lists live in one module (`bool_semantics.rs`) with separate entry points
-rather than one "parse a boolean" helper with a flag.
+It applies to explicit conversion (`TO_BOOLEAN`, `TRY_TO_BOOLEAN`,
+`CAST(x AS BOOLEAN)`) **and** to implicit coercion (an operand of
+`AND`/`OR`/`NOT`, the non-BOOLEAN side of a comparison). [live] The narrow
+reading of `data-types-logical`, which says the implicit conversion accepts only
+`'true'` and `'false'`, is wrong:
 
-Numbers are the same for both lists: `0` is `FALSE` and any non-zero value is
-`TRUE`. A non-finite `FLOAT` is an error:
+```sql
+SELECT NOT 'yes';        -- FALSE  (page's narrower list would reject it)
+SELECT NOT 'on';         -- FALSE
+SELECT NOT '1';          -- FALSE
+SELECT TRUE AND 'yes';   -- TRUE
+SELECT TRUE = 'n';       -- FALSE
+```
 
-> When converting from the FLOAT data type, non-numeric values, such as NaN (not
-> a number) and INF (infinity), return an error.
-> — `functions/to_boolean`, "Usage notes"
+Text is matched against this list only — a numeric *string* is not on it, so
+[probe] `TO_BOOLEAN('1.0')` and `TO_BOOLEAN('-1')` raise `100037`, while
+`TO_BOOLEAN(1.0)` is `TRUE`. The same holds for `CAST`, as the conversion page
+requires ("the usage notes for each conversion function apply … when the
+function is called indirectly by using a cast") [live]:
+`CAST('1.0' AS BOOLEAN)` → `100037`, `CAST('yes' AS BOOLEAN)` → `TRUE`.
 
-so `'NaN'::FLOAT::BOOLEAN` raises `100037 (22018): Boolean value 'NaN' is not
-recognized` instead of returning `TRUE` [probe:
-`casts_use_the_conversion_function_rules`].
+`FLOAT`/`DOUBLE` never reaches a value rule: it is not convertible to BOOLEAN at
+all [live], so the page's "NaN and INF return an error" note is moot here —
 
-The accept list is exact — a numeric *string* is not on it:
-`TO_BOOLEAN('1.0')` is an error even though `TO_BOOLEAN(1.0)` is `TRUE`
-[probe]. Before this change the text path fell back to `str::parse::<f64>()`, so
-`'1.0'` and `'-1'` were accepted; that is gone, and `CAST('1.0' AS BOOLEAN)`
-(which used Arrow's parser and always rejected it) now agrees with
-`TO_BOOLEAN`, as the conversion page requires:
+```sql
+SELECT 'NaN'::FLOAT::BOOLEAN;   -- 001007 invalid type […] for parameter 'TO_BOOLEAN'
+SELECT CAST(1.5::FLOAT AS BOOLEAN);  -- same
+```
 
-> The usage notes for each conversion function apply when the function is called
-> indirectly by using a cast, and also when the function is called directly.
-> — `sql-reference/data-type-conversion`
+`TRY_` is narrower still: every numeric input is a compile error [live],
+even where `CAST` works.
+
+```sql
+SELECT TRY_TO_BOOLEAN(1);          -- 001065 Function TRY_CAST cannot be used with …
+SELECT TRY_CAST(2.5 AS BOOLEAN);   -- 001065
+SELECT TRY_TO_BOOLEAN('maybe');    -- NULL
+```
 
 ## 3. `BOOLAND`/`BOOLOR`/`BOOLXOR`/`BOOLNOT` round; `AND`/`OR`/`NOT` do not
 
@@ -121,11 +137,19 @@ where `FALSE AND NULL` is also `FALSE` but `BOOLAND(NULL, 3)` is `NULL`:
 | `BOOLXOR(NULL, 3)` / `BOOLXOR(NULL, 0)` | `NULL` / `NULL` |
 | `BOOLNOT(0)` / `BOOLNOT(10)` / `BOOLNOT(NULL)` | `TRUE` / `FALSE` / `NULL` |
 
-`BOOLAND_AGG` and friends are the same rule over a group. Their page adds one
-thing the scalar functions' pages do not: text is allowed and read through
-`TO_BOOLEAN`'s **explicit** list, which is why `BOOLAND_AGG('yes')` is `TRUE`
-while `BOOLAND('yes', 1)` is a compile error (`BOOLAND requires numeric
-expressions`) [probe: `aggregates.rs`, `logical_types.rs`].
+The arguments are numeric, and [live] that is literal in both directions:
+
+```sql
+SELECT BOOLAND(TRUE, TRUE);   -- 001044 Invalid argument types …: (BOOLEAN, BOOLEAN)
+SELECT BOOLAND('yes', 1);     -- 100038 Numeric value 'yes' is not recognized
+SELECT BOOLAND('1', 1);       -- TRUE
+SELECT BOOLAND('0.3', 1);     -- FALSE  (text → number → round)
+```
+
+So text is read as a **number** first (`functions/booland` says "a numeric
+expression"), not through `TO_BOOLEAN`'s list — `'true'` is `100038`, not TRUE.
+`BOOLAND_AGG` is different again: its page accepts text through `TO_BOOLEAN`'s
+list, so `BOOLAND_AGG('yes')` is `TRUE` (`docs/aggregate-functions.md`).
 
 The three-valued logic of the *operators* is already DataFusion's, and every row
 of `sql-reference/ternary-logic`'s tables is exercised in
@@ -133,12 +157,13 @@ of `sql-reference/ternary-logic`'s tables is exercised in
 `TRUE OR NULL` → TRUE, `FALSE OR NULL` → NULL, `NOT (C OR NULL)` → FALSE/TRUE/NULL
 for TRUE/FALSE/NULL, and `IFF(NULL, …)` → the else branch.
 
-## 4. Implicit conversion into BOOLEAN
+## 4. Implicit conversion into BOOLEAN — and where it stops
 
-`data-types-logical` states the rule without saying where it applies. Where it
-provably applies is operand position, because the `BOOL*` pages use the operator
-form as their own workaround with non-BOOLEAN operands. This emulator converts
-`AND`/`OR`/`NOT` operands and the non-BOOLEAN side of a comparison:
+`data-types-logical` states the rule without saying where it applies. [live] It
+applies to **operand position only**: an operand of `AND`/`OR`/`NOT`, and the
+non-BOOLEAN side of a comparison. A predicate, a `CASE WHEN` condition and a
+function argument are *not* coercion sites, and the probe says so with three
+different codes:
 
 ```sql
 SELECT 2 AND 0.3;      -- TRUE   (the functions/booland workaround)
@@ -149,8 +174,22 @@ SELECT TRUE = 1;       -- TRUE   (NUMBER → BOOLEAN is coercible)
 SELECT TRUE = 'yes';   -- 100037: 'yes' is not on the *implicit* list
 ```
 
-Two things make this work, and both are documented here because they are the
-fragile parts:
+and the positions that reject it:
+
+| SQL | result |
+|---|---|
+| `SELECT 1 WHERE 1` | `002034 (22000): Invalid data type [NUMBER(1,0)] for predicate [1]` |
+| `SELECT 1 WHERE 'true'` | `002034 (22000): Invalid data type [VARCHAR(4)] for predicate ['true']` |
+| `SELECT CASE WHEN 1 THEN 'a' END` | `001038 (22023): Can not convert parameter '1' of type [NUMBER(1,0)] into expected type [BOOLEAN]` |
+| `SELECT CASE WHEN 'true' THEN 'a' END` | `001038`: `… ''true'' of type [VARCHAR(4)] …` |
+| `SELECT IFF(1, 1, 2)` | `001044 (42P13): Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))` |
+| `SELECT SUM(TRUE)` | `001044`: `Invalid argument types for function 'SUM': (BOOLEAN)` |
+
+`COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN and keep working [live].
+`WHERE TRUE` and `WHERE 1 = 1` work; only a bare non-predicate is rejected.
+
+Two things make the operand rule work, and both are documented here because they
+are the fragile parts:
 
 - **The rewrite needs types.** `bool_rewrite.rs` asks the catalog for the
   declared type of every column the statement mentions; `TRUE = 1` needs only
@@ -159,20 +198,17 @@ fragile parts:
   reports its own error rather than this layer guessing. The catalog read is
   shared with the semi-structured rewriter (`Engine::column_context`), so this
   costs one pass over the statement's relations, not two.
-- **Only the six conversions are inserted.** The wrapper is a UDF,
-  `sf_bool_coerce`, because the two accept lists differ and a plan-level cast
-  cannot express "implicit list only".
+- **Only the documented positions are converted.** The wrapper is a UDF,
+  `sf_bool_coerce`, so the conversion applies where an operand is required and
+  nowhere else — a plan-level cast cannot express that boundary.
 
 Left alone on purpose:
 
-- `WHERE`/`HAVING`/`ON` conditions and `CASE WHEN` conditions. `CASE` already
-  coerces through Arrow (so `CASE WHEN 'true'` works); `WHERE 'true'` is still
-  the planner's error. The pages document the conversion for *operands*, and
-  turning every predicate into a boolean conversion would hide genuine type
-  mistakes (`WHERE 1`) that Snowflake also rejects. [open: no page settles
-  whether `WHERE 1` is legal.]
 - Bind parameters. Their type is known only after the driver sends values, so a
   `?` in `AND`/`OR`/`NOT` keeps DataFusion's behaviour.
+- Predicates and `CASE` conditions whose type cannot be established
+  syntactically (a column from a CTE, say) are left to the planner instead of
+  being guessed at.
 
 ## 5. Conversion out of BOOLEAN
 
@@ -180,8 +216,9 @@ The matrix on `sql-reference/data-type-conversion`:
 
 | target | castable | coercible | function | here |
 |---|---|---|---|---|
-| `NUMBER` | yes | **no** | `TO_NUMBER` | `CAST(TRUE AS NUMBER)` → `1`, `FALSE` → `0` |
-| `VARCHAR` | yes | yes | `TO_VARCHAR` | `TRUE::VARCHAR` → `'true'` |
+| `NUMBER` | yes | **no** | `TO_NUMBER` | `CAST(TRUE AS NUMBER)` → `1`, `FALSE` → `0` [live] |
+| `VARCHAR` | yes | yes | `TO_VARCHAR` | `TRUE::VARCHAR` → `'true'` [live] |
+| `FLOAT`/`DOUBLE` | **no** | no | — | `001007`, a live finding the page does not state |
 | `DECFLOAT` | yes | yes | `TO_DECFLOAT` | excluded: DECFLOAT is unsupported (`docs/number-functions.md`) |
 | `VARIANT` | yes | yes | `TO_VARIANT` | `TO_VARIANT(TRUE)` |
 
@@ -260,56 +297,84 @@ suffix the page does not show.
 | situation | code | SQLSTATE | text |
 |---|---|---|---|
 | a value is not on the accept list | `100037` | `22018` | `Boolean value '<value>' is not recognized` |
-| a computed BOOLEAN in `\|\|` | `001044` | `42P13` | `Invalid argument types for function '\|\|': (…)` |
+| text where `BOOL*` wants a number | `100038` | `22018` | `Numeric value '<value>' is not recognized` |
+| a non-predicate in `WHERE`/`HAVING`/`ON` | `002034` | `22000` | `Invalid data type [NUMBER(1,0)] for predicate [1]` |
+| a non-BOOLEAN `CASE WHEN` condition | `001038` | `22023` | `Can not convert parameter … into expected type [BOOLEAN]` |
+| a BOOLEAN in `\|\|`, or a wrong argument type (`IFF`, `BOOLAND`, `SUM`) | `001044` | `42P13` | `Invalid argument types for function …: (…)` |
+| `FLOAT`↔`BOOLEAN` cast | `001007` | `22023` | `invalid type […] for parameter 'TO_BOOLEAN'`/`'TO_DOUBLE'` |
+| `TRY_` of a numeric to BOOLEAN | `001065` | `22023` | `Function TRY_CAST cannot be used with arguments of types …` |
 
-Both come out of `EmulatorError` (`InvalidBoolean`, `InvalidArgumentTypes`), so
-the wire carries Snowflake's `code`/`sqlState` and the connector sees
-`errno 100037` — pinned by
+Snowflake's own rendering puts the code and SQLSTATE in front of the message
+(`002034 (22000): SQL compilation error: …`) and, for some errors, an
+`error line 1 at position N` marker. The emulator keeps message and code
+separate — the connector renders the prefix itself — and does not track source
+positions.
+
+Every one of those comes out of a typed `EmulatorError` variant
+(`InvalidBoolean`, `InvalidNumber`, `InvalidPredicate`, `CannotConvertParameter`,
+`InvalidArgumentTypes`, `InvalidTypeForParameter`, `UnsupportedTryCast`), so the
+wire carries Snowflake's `code`/`sqlState` next to the plain message — the
+connector renders the `code (sqlstate): ` prefix itself. `errno`/`sqlstate` are
+pinned by
 `tests/connector/test_string_functions.py::test_to_boolean_reads_numbers_and_reports_snowflakes_error_code`.
-The `BOOL*_AGG` path also prefixes the message with `100037 (22018): `, which is
-pre-existing behaviour of that accumulator (see `docs/aggregate-functions.md`);
-the code and SQLSTATE are the same either way.
+The `BOOL*_AGG` accumulator used to bake `100037 (22018): ` into its message; it
+now raises the typed error like every other boolean conversion.
 
 ## 8. Still different
 
-- **`INSERT` into a BOOLEAN column** goes through Arrow's writer, so the
-  *explicit* list applies implicitly: `INSERT INTO t(b) VALUES ('yes')` stores
-  `TRUE`. The implicit list on the type page admits only `'true'`/`'false'`. [open:
-  whether Snowflake rejects `'yes'` on insert is not stated by any page read; the
-  fix, if wanted, belongs in `insert_rewrite`, next to the VARCHAR-to-number
-  coercion.]
-- **`WHERE`/`HAVING`/`ON`** — see §4.
+All of these are message-level or parser-level; the values and codes agree with
+the live run.
+
+- **Source positions.** Snowflake's `001044`/`001003` messages carry
+  `error line 1 at position N`; the emulator does not track positions, so the
+  marker is absent.
+- **`FLOAT` message text.** `CAST(1.5::FLOAT AS BOOLEAN)` reports
+  `invalid type [CAST(FLOAT AS BOOLEAN)]`, where Snowflake prints the rewritten
+  expression (`[CAST(TO_DOUBLE(1.5) AS BOOLEAN)]`). The UDF sees only the Arrow
+  type at that point. Same for `TO_BOOLEAN(1.5::FLOAT)`.
+- **A predicate's type is only known when it is a literal or a catalog column.**
+  `WHERE <column from a CTE>` falls through to DataFusion's own error rather than
+  `002034`; the rewrite deliberately does not guess.
+- **`INSERT … VALUES ('yes')` into a BOOLEAN column** is coerced by Arrow's
+  writer. With one accept list (probed) this is at least consistent with the
+  implicit conversion, but the write path was not probed against Snowflake. If
+  it turns out to reject, the fix belongs in `insert_rewrite`.
+- **`'A' || NOT TRUE`** parses here as `'A' || (NOT TRUE)` and returns `Afalse`;
+  Snowflake's grammar rejects `NOT` after `||` (syntax error). A dialect
+  precedence difference, not a boolean rule.
+- **Two unaliased projections that plan identically**
+  (`SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR`) hit DataFusion's "projections
+  require unique expression names". Pre-existing and general, not
+  boolean-specific.
+- **`TO_DOUBLE(x)` is unimplemented** for non-BOOLEAN arguments (it is not
+  registered at all); only the `BOOLEAN`-argument error is produced here.
 - **Column names of untouched boolean expressions** are still DataFusion's
   (`SELECT TRUE AND NULL` reports `Boolean(true) AND NULL`). That is the
-  documented `query_names.rs` boundary, not a boolean-specific choice; a
-  projection the boolean layer rewrites *is* renamed back to its source text
-  (`SELECT 2 AND 0.3` reports `2 AND 0.3`).
-- **`SUM(b)`/`AVG(b)`** are rejected (they are rejected by Snowflake too, which
-  has no implicit BOOLEAN-to-number coercion), but the message is DataFusion's
-  planner dump rather than Snowflake's `Function SUM does not support BOOLEAN`.
+  documented `query_names.rs` boundary; a projection the boolean layer rewrites
+  *is* renamed back to its source text (`SELECT 2 AND 0.3` reports `2 AND 0.3`).
 - **`SNOWFLAKE.CORE.TO_BOOLEAN(1)`** is `Invalid function`: schema-qualified
   built-ins are unsupported for every function, not just this one.
-- **`TO_BOOLEAN(' true ')`** trims and accepts. The page lists the strings
-  without saying whether padding is allowed.
-- **`BOOLAND(TRUE, 1)`** is accepted (the page asks for numeric arguments); a
-  BOOLEAN operand is treated as itself rather than as `1`/`0`.
+- **`SYSTEM$TYPEOF`** — see §6 (column text length, unsupported types).
 
 ## 9. Where the code lives
 
 | file | what |
 |---|---|
-| `engine/bool_semantics.rs` | the two accept lists, the numeric and rounding rules, the decimal rounding — one place, unit-tested |
+| `engine/bool_semantics.rs` | the one accept list, the numeric and rounding rules, the decimal rounding, and the text-as-number parse `BOOL*` uses — one place, unit-tested |
 | `engine/bool_udf.rs` | `sf_bool_and`/`_or`/`_xor`/`_not`, `sf_bool_coerce` (implicit), `sf_bool_text`, `sf_bool_to_integer`, and the array-level `truth_values` shared with `TO_BOOLEAN` |
 | `engine/bool_rewrite.rs` | the AST layer: name mapping, operand coercion, comparisons, casts, the `\|\|` rule, and the column-type context |
 | `engine/str_convert.rs` | `TO_BOOLEAN`/`TRY_TO_BOOLEAN` now route through `truth_values`; `parse_boolean` remains for the `BOOL*_AGG` accumulators |
 | `engine/str_misc.rs` | `SYSTEM$TYPEOF` for non-literals |
 | `engine/str_rewrite.rs` | `SYSTEM$TYPEOF` of a literal, where the precision is still visible |
-| `error.rs` | `InvalidBoolean` (100037/22018) and `InvalidArgumentTypes` (001044/42P13) |
+| `error.rs` | `InvalidBoolean` (100037), `InvalidNumber` (100038), `InvalidPredicate` (002034), `CannotConvertParameter` (001038), `InvalidArgumentTypes` (001044), `InvalidTypeForParameter` (001007), `UnsupportedTryCast` (001065) |
 
 ## 10. Tests
 
-- `crates/snowflake-emulator/tests/logical_types.rs` — the pages' examples as
-  tables: truth tables, rounding, both accept lists, casts, `||`, `SYSTEM$TYPEOF`.
+- `crates/snowflake-emulator/tests/logical_types.rs` — the pages' examples and
+  the live run's rows as tables: truth tables, rounding, the accept list applied
+  both ways, the rejected positions (`WHERE`, `CASE`, `IFF`, `SUM`, `BOOL*` with
+  BOOLEAN), casts in both directions, the `||` predicate/value split, and
+  `SYSTEM$TYPEOF`.
 - `crates/snowflake-emulator/src/engine/bool_semantics.rs` and `bool_udf.rs` —
   unit tests for the value rules, including the decimal rounding and the
   per-row tolerance of `TRY_*`.

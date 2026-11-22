@@ -31,8 +31,31 @@ pub enum EmulatorError {
     InvalidNumber(String),
     #[error("Boolean value '{0}' is not recognized")]
     InvalidBoolean(String),
-    #[error("Invalid argument types for function '{function}': {types}")]
+    #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
     InvalidArgumentTypes { function: String, types: String },
+    #[error("SQL compilation error: Invalid data type [{data_type}] for predicate [{expression}]")]
+    InvalidPredicate {
+        data_type: String,
+        expression: String,
+    },
+    #[error(
+        "SQL compilation error: Can not convert parameter '{value}' of type [{data_type}] \
+         into expected type [{expected}]"
+    )]
+    CannotConvertParameter {
+        value: String,
+        data_type: String,
+        expected: String,
+    },
+    #[error("SQL compilation error: invalid type [{expression}] for parameter '{parameter}'")]
+    InvalidTypeForParameter {
+        expression: String,
+        parameter: String,
+    },
+    #[error(
+        "SQL compilation error: Function TRY_CAST cannot be used with arguments of types {from} and {to}"
+    )]
+    UnsupportedTryCast { from: String, to: String },
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
@@ -144,6 +167,10 @@ impl EmulatorError {
             Self::NumericValueOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
             Self::InvalidArgumentTypes { .. } => "42P13",
+            Self::InvalidPredicate { .. } => "22000",
+            Self::CannotConvertParameter { .. }
+            | Self::InvalidTypeForParameter { .. }
+            | Self::UnsupportedTryCast { .. } => "22023",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
@@ -187,6 +214,14 @@ impl EmulatorError {
             Self::InvalidBoolean(_) => "100037",
             // Snowflake's "Invalid argument types for function …".
             Self::InvalidArgumentTypes { .. } => "001044",
+            // Snowflake's "Invalid data type … for predicate …".
+            Self::InvalidPredicate { .. } => "002034",
+            // Snowflake's "Can not convert parameter … into expected type …".
+            Self::CannotConvertParameter { .. } => "001038",
+            // Snowflake's "invalid type … for parameter …".
+            Self::InvalidTypeForParameter { .. } => "001007",
+            // Snowflake's "Function TRY_CAST cannot be used with arguments …".
+            Self::UnsupportedTryCast { .. } => "001065",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             Self::SessionExpired => "390112",
@@ -225,6 +260,10 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::InvalidNumber(_)
                     | Self::InvalidBoolean(_)
                     | Self::InvalidArgumentTypes { .. }
+                    | Self::InvalidPredicate { .. }
+                    | Self::CannotConvertParameter { .. }
+                    | Self::InvalidTypeForParameter { .. }
+                    | Self::UnsupportedTryCast { .. }
                     | Self::TextTooLong { .. }
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)

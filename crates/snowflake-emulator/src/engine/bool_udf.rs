@@ -106,11 +106,11 @@ impl BoolFunction {
         }
     }
 
-    /// The text list this conversion reads.
+    /// How this conversion reads text.
     fn text_rule(self) -> TextRule {
         match self {
-            Self::Coerce => TextRule::Implicit,
-            _ => TextRule::Explicit,
+            Self::And | Self::Or | Self::Xor | Self::Not => TextRule::Number,
+            _ => TextRule::BooleanList,
         }
     }
 
@@ -125,11 +125,15 @@ impl BoolFunction {
     }
 }
 
-/// Which text accept list a conversion reads.
+/// How a text argument is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextRule {
-    Explicit,
-    Implicit,
+    /// The accept list: `TO_BOOLEAN`, `CAST(x AS BOOLEAN)` and the implicit
+    /// coercions the pages define.
+    BooleanList,
+    /// As a number first: the `BOOL*` functions take "a numeric expression", so
+    /// `'yes'` is `100038` and `'0.3'` is a fraction that rounds to zero.
+    Number,
 }
 
 /// How a fractional number becomes TRUE or FALSE.
@@ -168,18 +172,31 @@ impl ScalarUDFImpl for BoolUdf {
             // `functions/booland`: "A numeric expression." Booleans are accepted
             // as the obvious extension (`BOOLAND(TRUE, TRUE)`).
             BoolFunction::And | BoolFunction::Or | BoolFunction::Xor | BoolFunction::Not => {
+                // `functions/booland`: "A numeric expression." Boolean operands
+                // are rejected (probed: `BOOLAND(TRUE, TRUE)` is `001044`), and
+                // text is accepted only because Snowflake reads it as a number.
+                let mut types = Vec::with_capacity(arg_types.len());
                 for data_type in arg_types {
-                    // A bare NULL literal is typed `Null` and imposes no type.
                     if !is_numeric_type(data_type)
-                        && !is_boolean_type(data_type)
+                        && !is_text_type(data_type)
                         && !matches!(data_type, DataType::Null)
                     {
-                        return Err(DataFusionError::Plan(format!(
-                            "{} requires numeric expressions, found {data_type}",
-                            self.function.sql_name()
-                        )));
+                        return Err(EmulatorError::InvalidArgumentTypes {
+                            function: self.function.sql_name().to_string(),
+                            types: format!(
+                                "({})",
+                                arg_types
+                                    .iter()
+                                    .map(snowflake_label)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        }
+                        .into());
                     }
+                    types.push(snowflake_label(data_type));
                 }
+                let _ = types;
                 Ok(DataType::Boolean)
             }
             BoolFunction::Coerce => {
@@ -327,13 +344,24 @@ pub(crate) fn truth_values(
     // only, which is why tolerating errors is a per-value decision here.
     let text_rule = |value: &str| -> Result<Option<bool>> {
         let parsed = match text {
-            TextRule::Explicit => bool_semantics::explicit_text(value),
-            TextRule::Implicit => bool_semantics::implicit_text(value),
+            TextRule::BooleanList => bool_semantics::text(value),
+            // A text argument to `BOOLAND` and friends is a number, so a value
+            // that is not one is Snowflake's *numeric* error, not a boolean one.
+            TextRule::Number => bool_semantics::number_text(value).map(|number| match numeric {
+                NumericRule::NonZero => number != 0.0,
+                NumericRule::Rounded => number.round() != 0.0,
+            }),
         };
         match parsed {
             Some(truth) => Ok(Some(truth)),
             None if tolerant => Ok(None),
-            None => Err(EmulatorError::InvalidBoolean(value.to_string()).into()),
+            None => {
+                let error = match text {
+                    TextRule::BooleanList => EmulatorError::InvalidBoolean(value.to_string()),
+                    TextRule::Number => EmulatorError::InvalidNumber(value.to_string()),
+                };
+                Err(error.into())
+            }
         }
     };
     let number_rule = |value: f64| -> Result<Option<bool>> {
@@ -443,6 +471,30 @@ pub(crate) fn convertible(data_type: &DataType) -> Result<()> {
 
 pub(crate) fn is_boolean_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Boolean)
+}
+
+/// A short Snowflake type name for messages (`NUMBER(38,0)`, `VARCHAR(4)`…).
+///
+/// Only the shapes a boolean conversion can meet need to be exact; everything
+/// else is reported with its Arrow name so the message is at least
+/// distinguishable.
+pub(crate) fn snowflake_label(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Null => "NULL".to_string(),
+        DataType::Boolean => "BOOLEAN".to_string(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "NUMBER(38,0)".to_string(),
+        DataType::Float32 | DataType::Float64 => "FLOAT".to_string(),
+        DataType::Decimal128(precision, scale) => format!("NUMBER({precision},{scale})"),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".to_string(),
+        other => other.to_string(),
+    }
 }
 
 pub(crate) fn is_text_type(data_type: &DataType) -> bool {
@@ -574,35 +626,85 @@ mod tests {
     }
 
     #[test]
-    fn text_is_rejected_for_the_numeric_functions() {
-        // `functions/booland`: the arguments are numeric expressions. Text goes
-        // through `TO_BOOLEAN` first, the way `BOOLAND_AGG`'s page says.
+    fn boolean_arguments_are_rejected_by_the_numeric_functions() {
+        // Probed against Snowflake: `BOOLAND(TRUE, TRUE)` is `001044`, while text
+        // is accepted because it is read as a number.
         let error = BoolUdf {
             function: BoolFunction::And,
         }
-        .return_type(&[DataType::Utf8, DataType::Int64])
+        .return_type(&[DataType::Boolean, DataType::Boolean])
         .unwrap_err()
         .to_string();
-        assert!(error.contains("requires numeric expressions"), "{error}");
+        assert!(
+            error.contains("Invalid argument types for function 'BOOLAND': (BOOLEAN, BOOLEAN)"),
+            "{error}"
+        );
+        assert!(
+            BoolUdf {
+                function: BoolFunction::And,
+            }
+            .return_type(&[DataType::Utf8, DataType::Int64])
+            .is_ok()
+        );
     }
 
     #[test]
-    fn implicit_coercion_reads_only_the_words() {
+    fn text_arguments_are_numbers_for_the_numeric_functions() {
+        // `functions/booland` takes a numeric expression, so text is parsed as a
+        // number: '1' is TRUE, '0.3' rounds to FALSE, 'yes' is `100038`.
         let out = run(
-            BoolFunction::Coerce,
-            vec![Arc::new(StringArray::from(vec![Some("true"), Some("FALSE")])) as Arc<dyn Array>],
+            BoolFunction::And,
+            vec![
+                Arc::new(StringArray::from(vec![Some("1"), Some("0.3")])) as Arc<dyn Array>,
+                ints(vec![Some(1), Some(1)]),
+            ],
         )
         .unwrap();
         assert_eq!(documents(&out), vec![Some(true), Some(false)]);
 
         let error = run(
-            BoolFunction::Coerce,
-            vec![Arc::new(StringArray::from(vec![Some("yes")])) as Arc<dyn Array>],
+            BoolFunction::And,
+            vec![
+                Arc::new(StringArray::from(vec![Some("yes")])) as Arc<dyn Array>,
+                ints(vec![Some(1)]),
+            ],
         )
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("Boolean value 'yes' is not recognized"),
+            error.contains("Numeric value 'yes' is not recognized"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn implicit_coercion_reads_the_whole_accept_list() {
+        // Probed: `NOT 'yes'` and `TRUE AND 'yes'` convert, so the implicit
+        // list is the same one `TO_BOOLEAN` reads.
+        let out = run(
+            BoolFunction::Coerce,
+            vec![Arc::new(StringArray::from(vec![
+                Some("true"),
+                Some("FALSE"),
+                Some("yes"),
+                Some("on"),
+                Some("1"),
+            ])) as Arc<dyn Array>],
+        )
+        .unwrap();
+        assert_eq!(
+            documents(&out),
+            vec![Some(true), Some(false), Some(true), Some(true), Some(true)]
+        );
+
+        let error = run(
+            BoolFunction::Coerce,
+            vec![Arc::new(StringArray::from(vec![Some("maybe")])) as Arc<dyn Array>],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Boolean value 'maybe' is not recognized"),
             "{error}"
         );
     }

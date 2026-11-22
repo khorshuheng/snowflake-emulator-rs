@@ -84,6 +84,26 @@ impl ScalarUDFImpl for ConvertUdf {
         ) && let Some(data_type) = arg_types.first()
         {
             bool_udf::convertible(data_type)?;
+            // Probed against Snowflake: a FLOAT/DOUBLE is not convertible to
+            // BOOLEAN at all (`001007`), and the `TRY_` form rejects every
+            // numeric type (`001065`), even the ones `CAST` accepts.
+            let label = bool_udf::snowflake_label(data_type);
+            if self.function == ConvertFunction::TryToBoolean
+                && bool_udf::is_numeric_type(data_type)
+            {
+                return Err(EmulatorError::UnsupportedTryCast {
+                    from: label,
+                    to: "BOOLEAN".to_string(),
+                }
+                .into());
+            }
+            if matches!(data_type, DataType::Float32 | DataType::Float64) {
+                return Err(EmulatorError::InvalidTypeForParameter {
+                    expression: format!("CAST({label} AS BOOLEAN)"),
+                    parameter: "TO_BOOLEAN".to_string(),
+                }
+                .into());
+            }
         }
         Ok(match self.function {
             ConvertFunction::ToBoolean | ConvertFunction::TryToBoolean => DataType::Boolean,
@@ -115,7 +135,7 @@ impl ScalarUDFImpl for ConvertUdf {
                 // with the `BOOL*` functions and the implicit coercions.
                 let output = bool_udf::truth_values(
                     &arrays[0],
-                    TextRule::Explicit,
+                    TextRule::BooleanList,
                     NumericRule::NonZero,
                     self.function.tolerant(),
                 )?;
@@ -163,7 +183,7 @@ impl ScalarUDFImpl for ConvertUdf {
 /// that the array-shaped entry point applies; this wrapper is for the callers
 /// that hold a single text value (`agg_udf`'s `BOOL*_AGG`).
 pub(crate) fn parse_boolean(value: &str) -> Result<bool, String> {
-    super::bool_semantics::explicit_text(value)
+    super::bool_semantics::text(value)
         .ok_or_else(|| EmulatorError::InvalidBoolean(value.to_string()).to_string())
 }
 

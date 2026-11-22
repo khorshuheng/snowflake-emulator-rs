@@ -139,8 +139,10 @@ All new, from their pages:
 
 ### 4.5 Bitwise and boolean aggregates, and the alias pages
 
-`BOOL*_AGG` convert numbers to TRUE when non-zero and read text through
-`TO_BOOLEAN`'s accept list (`functions/booland_agg`); `BIT*_AGG` round their
+`BOOL*_AGG` convert numbers to TRUE when non-zero, read text through
+`TO_BOOLEAN`'s accept list, and take a BOOLEAN argument directly
+(`BOOLAND_AGG(TRUE)` is TRUE) — unlike the scalar `BOOLAND`, which rejects
+BOOLEAN and reads text as a number (`docs/logical-types.md` §3); `BIT*_AGG` round their
 input to the nearest integer and return `NUMBER(38, 0)`
 (`functions/bitand_agg`). `VARIANCE`/`VARIANCE_SAMP` → `VAR_SAMP`,
 `VARIANCE_POP` → `VAR_POP`, and `GROUPING_ID` → `GROUPING` are pure alias pages.

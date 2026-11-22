@@ -1,45 +1,54 @@
 //! Snowflake's BOOLEAN value rules: which text and numbers are TRUE.
 //!
-//! Two text accept lists exist and are kept apart on purpose, because the pages
-//! define them separately:
+//! There is **one** text accept list, used both by explicit conversion
+//! (`TO_BOOLEAN`, `TRY_TO_BOOLEAN`, `CAST(x AS BOOLEAN)`) and by the implicit
+//! coercion of an operand (`AND`/`OR`/`NOT`, the non-BOOLEAN side of a
+//! comparison): `true`/`t`/`yes`/`y`/`on`/`1` and
+//! `false`/`f`/`no`/`n`/`off`/`0`, trimmed and case-insensitive
+//! (`functions/to_boolean`, "Usage notes"). Text is matched against this list
+//! only — a numeric *string* is not on it, so `TO_BOOLEAN('1.0')` is an error
+//! (`100037`) even though `TO_BOOLEAN(1.0)` is TRUE.
 //!
-//! * **explicit** conversion — `TO_BOOLEAN`, `TRY_TO_BOOLEAN`,
-//!   `CAST(x AS BOOLEAN)` and the `BOOL*_AGG` functions — accepts
-//!   `true`/`t`/`yes`/`y`/`on`/`1` and `false`/`f`/`no`/`n`/`off`/`0`
-//!   (`functions/to_boolean`, "Usage notes"), case-insensitively;
-//! * **implicit** coercion — an operand of `AND`/`OR`/`NOT`, or the non-BOOLEAN
-//!   side of a comparison — accepts only the words `true` and `false`
-//!   (`data-types-logical`, "Implicit conversion"). `yes` is therefore TRUE
-//!   through `TO_BOOLEAN('yes')` and an error through `'yes' AND TRUE`.
+//! `data-types-logical` says the *implicit* conversion accepts "`'true'`" and
+//! `'false'`" only. A live probe of a Snowflake account contradicts that:
+//! `NOT 'yes'`, `NOT 'on'`, `NOT '1'` and `TRUE AND 'yes'` all convert
+//! (`docs/logical-types.md` §2). The narrower reading is therefore not
+//! implemented.
 //!
-//! Numbers are TRUE when they are not zero, for both lists
-//! (`data-types-logical`). The `BOOL*` *functions* are the exception: their
-//! pages say they "round floating-point numbers", so `BOOLAND(2, 0.3)` is FALSE
-//! while `2 AND 0.3` is TRUE — the pages recommend the operator as the
-//! workaround, which only works if the two rules really differ.
+//! Numbers are TRUE when they are not zero. The `BOOL*` *functions* are the
+//! exception: their pages say they "round floating-point numbers", so
+//! `BOOLAND(2, 0.3)` is FALSE while `2 AND 0.3` is TRUE — the pages recommend
+//! the operator as the workaround, which only works if the two rules differ.
+//! Their text arguments are read as **numbers** first (a live probe: `'yes'` is
+//! `100038 Numeric value 'yes' is not recognized`, `'0.3'` rounds to FALSE).
 //!
-//! A non-finite FLOAT (`NaN`, `INF`) is an error rather than TRUE:
-//! "When converting from the FLOAT data type, non-numeric values, such as NaN
-//! (not a number) and INF (infinity), return an error"
-//! (`functions/to_boolean`, "Usage notes").
+//! `FLOAT`/`DOUBLE` is not convertible to BOOLEAN at all (`001007`), so the
+//! `NaN`/`INF` note in `functions/to_boolean` never gets a chance to apply;
+//! [`number`] still rejects non-finite values for the operator and `BOOL*`
+//! paths.
 
 use crate::error::EmulatorError;
 
-/// The text spellings the explicit accept list maps to TRUE.
-const EXPLICIT_TRUE: [&str; 6] = ["t", "true", "y", "yes", "on", "1"];
-/// The text spellings the explicit accept list maps to FALSE.
-const EXPLICIT_FALSE: [&str; 6] = ["f", "false", "n", "no", "off", "0"];
+/// The text spellings that map to TRUE.
+const TRUE_TEXTS: [&str; 6] = ["t", "true", "y", "yes", "on", "1"];
+/// The text spellings that map to FALSE.
+const FALSE_TEXTS: [&str; 6] = ["f", "false", "n", "no", "off", "0"];
 
-/// Explicit conversion: the `TO_BOOLEAN` accept list, trimmed and
-/// case-insensitive. `None` means "not in the list", which is an error for
-/// `TO_BOOLEAN` and NULL for `TRY_TO_BOOLEAN`.
-pub(crate) fn explicit_text(value: &str) -> Option<bool> {
-    accepted(value, &EXPLICIT_TRUE, &EXPLICIT_FALSE)
+/// The one accept list, trimmed and case-insensitive. `None` means "not in the
+/// list": an error for `TO_BOOLEAN`, NULL for `TRY_TO_BOOLEAN`.
+pub(crate) fn text(value: &str) -> Option<bool> {
+    accepted(value, &TRUE_TEXTS, &FALSE_TEXTS)
 }
 
-/// Implicit coercion: only the words `true` and `false` are convertible.
-pub(crate) fn implicit_text(value: &str) -> Option<bool> {
-    accepted(value, &["true"], &["false"])
+/// A number written as text, for the `BOOL*` functions.
+///
+/// `functions/booland` takes "a numeric expression", and Snowflake reads text
+/// through the numeric conversion: `BOOLAND('1', 1)` is TRUE, `BOOLAND('0.3',
+/// 1)` is FALSE (it rounds), and `BOOLAND('yes', 1)` raises
+/// `100038 Numeric value 'yes' is not recognized`.
+pub(crate) fn number_text(value: &str) -> Option<f64> {
+    let number: f64 = value.trim().parse().ok()?;
+    number.is_finite().then_some(number)
 }
 
 fn accepted(value: &str, truthy: &[&str], falsy: &[&str]) -> Option<bool> {
@@ -93,32 +102,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_list_is_the_documented_one() {
-        for text in ["true", "t", "yes", "y", "on", "1"] {
-            assert_eq!(explicit_text(text), Some(true), "{text}");
+    fn the_accept_list_is_the_documented_one() {
+        for value in ["true", "t", "yes", "y", "on", "1"] {
+            assert_eq!(text(value), Some(true), "{value}");
         }
-        for text in ["false", "f", "no", "n", "off", "0"] {
-            assert_eq!(explicit_text(text), Some(false), "{text}");
+        for value in ["false", "f", "no", "n", "off", "0"] {
+            assert_eq!(text(value), Some(false), "{value}");
         }
         // Case-insensitive, and padded text is trimmed.
-        assert_eq!(explicit_text("TRUE"), Some(true));
-        assert_eq!(explicit_text("Yes"), Some(true));
-        assert_eq!(explicit_text(" oFF "), Some(false));
+        assert_eq!(text("TRUE"), Some(true));
+        assert_eq!(text("Yes"), Some(true));
+        assert_eq!(text(" oFF "), Some(false));
         // Not on the list, even though it parses as a number: the page says
         // "All other strings return an error", and numbers reach the numeric
         // rule only by keeping their numeric type.
-        assert_eq!(explicit_text("1.0"), None);
-        assert_eq!(explicit_text("-1"), None);
-        assert_eq!(explicit_text("maybe"), None);
-        assert_eq!(explicit_text(""), None);
+        assert_eq!(text("1.0"), None);
+        assert_eq!(text("-1"), None);
+        assert_eq!(text("maybe"), None);
+        assert_eq!(text(""), None);
     }
 
     #[test]
-    fn implicit_list_is_only_the_words() {
-        assert_eq!(implicit_text("true"), Some(true));
-        assert_eq!(implicit_text("FALSE"), Some(false));
-        for text in ["yes", "t", "1", "on", "maybe"] {
-            assert_eq!(implicit_text(text), None, "{text}");
+    fn the_same_list_serves_implicit_coercion() {
+        // Probed against Snowflake: `NOT 'yes'`, `NOT 'on'`, `NOT '1'` and
+        // `TRUE AND 'yes'` all convert, so there is no narrower implicit list.
+        for value in ["yes", "t", "1", "on", "y", "TRUE"] {
+            assert_eq!(text(value), Some(true), "{value}");
+        }
+        for value in ["no", "off", "0", "n"] {
+            assert_eq!(text(value), Some(false), "{value}");
+        }
+        assert_eq!(text("maybe"), None);
+    }
+
+    #[test]
+    fn bool_function_text_is_read_as_a_number() {
+        assert_eq!(number_text("1"), Some(1.0));
+        assert_eq!(number_text(" 0.3 "), Some(0.3));
+        assert_eq!(number_text("-1"), Some(-1.0));
+        for value in ["yes", "true", "NaN", "inf", ""] {
+            assert_eq!(number_text(value), None, "{value}");
         }
     }
 

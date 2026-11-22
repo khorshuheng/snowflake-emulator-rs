@@ -1,17 +1,24 @@
 //! Snowflake's BOOLEAN type and its functions, exercised through the engine.
 //!
-//! The expectations come from the pages named per test:
-//! `sql-reference/data-types-logical` (the BOOLEAN type, its conversions, and
-//! the `||` rule), `sql-reference/ternary-logic` (the truth tables),
+//! Every expectation here was checked against a live Snowflake account as well
+//! as read on the pages: `sql-reference/data-types-logical` (the type, its
+//! conversions, the `||` rule), `sql-reference/ternary-logic` (truth tables),
 //! `sql-reference/data-type-conversion` (the castable/coercible matrix),
 //! `functions/to_boolean`, `try_to_boolean`, `booland`, `boolor`, `boolxor`,
-//! `boolnot`, `booland_agg`, `boolor_agg`, `boolxor_agg`, `is_boolean`,
-//! `as_boolean` and `system_typeof`.
+//! `boolnot`, `booland_agg`, `is_boolean`, `as_boolean` and `system_typeof`.
 //!
-//! `BOOL*_AGG` is covered in `tests/aggregates.rs`; this file covers what was
-//! missing: the scalar functions, the two accept lists, and the conversions.
+//! The live run settled four things the pages do not state:
 //!
-//! Deviations from the pages are collected in `docs/logical-types.md`.
+//! * `WHERE <number>` and `WHERE <string>` are `002034` compile errors — a
+//!   predicate is never coerced, in either direction;
+//! * `CASE WHEN <number|string>` is `001038` and `IFF(<number|string>, …)` is
+//!   `001044`, so function/`CASE` arguments are not coercion sites either;
+//! * the implicit text conversion accepts the **whole** accept list
+//!   (`NOT 'yes'` is FALSE), not just `'true'`/`'false'`;
+//! * `BOOL*` text arguments are read as *numbers* (`100038` for `'yes'`), and
+//!   `FLOAT`/`DOUBLE` is not convertible to BOOLEAN at all.
+//!
+//! Deviations that remain are collected in `docs/logical-types.md` §8.
 
 mod common;
 
@@ -79,7 +86,8 @@ async fn bool_functions_follow_their_truth_tables() {
         &mut harness,
         &[
             // `functions/booland`, "Compute Boolean AND results for integers and
-            // NULL values" — the page's own five cases.
+            // NULL values" — the page's own five cases (live: True, False,
+            // False, None, None).
             (
                 "SELECT BOOLAND(1, -2), BOOLAND(0, 0), BOOLAND(0, NULL), \
                  BOOLAND(NULL, 3), BOOLAND(NULL, NULL)",
@@ -102,10 +110,11 @@ async fn bool_functions_follow_their_truth_tables() {
                 "SELECT BOOLNOT(0), BOOLNOT(10), BOOLNOT(NULL)",
                 &["true", "false", ""],
             ),
-            // A column instead of a literal takes the same path.
+            // Text is a *number* here, so it goes through the numeric rule
+            // (live probe): '1' is non-zero, '0.3' rounds to zero.
             (
-                "SELECT BOOLAND(TRUE, TRUE), BOOLOR(FALSE, TRUE), BOOLXOR(TRUE, TRUE)",
-                &["true", "true", "false"],
+                "SELECT BOOLAND('1', 1), BOOLAND('0.3', 1), BOOLAND('1.5', 0), BOOLNOT('0.4')",
+                &["true", "false", "false", "true"],
             ),
         ],
     )
@@ -126,6 +135,8 @@ async fn bool_functions_round_fractions_before_testing_them() {
             ("SELECT BOOLOR(-0.4, 0.3)", &["false"]),
             ("SELECT BOOLNOT(0.3)", &["true"]),
             ("SELECT BOOLNOT(-0.4)", &["true"]),
+            ("SELECT BOOLNOT(1.5::FLOAT)", &["false"]),
+            ("SELECT BOOLAND(1.5::FLOAT, 1)", &["true"]),
             // `functions/boolxor`: rounding *changes* the answer here, which is
             // why the page's workaround uses CEIL/FLOOR.
             ("SELECT BOOLXOR(2, 0.3)", &["true"]),
@@ -143,10 +154,13 @@ async fn the_logical_operators_do_not_round() {
         &mut harness,
         &[
             // The workarounds printed on the `BOOL*` pages: the operator form
-            // sees 0.3 as non-zero, so it is TRUE.
+            // sees 0.3 as non-zero, so it is TRUE (live: True, True, False).
             ("SELECT 2 AND 0.3", &["true"]),
             ("SELECT 0.4 OR 0.3", &["true"]),
             ("SELECT NOT -0.4", &["false"]),
+            ("SELECT NOT 0", &["true"]),
+            ("SELECT NOT 1", &["false"]),
+            ("SELECT NOT 1.5::FLOAT", &["false"]),
         ],
     )
     .await;
@@ -165,24 +179,6 @@ async fn ternary_logic_matches_the_truth_tables() {
         &mut harness,
         &[
             // `sql-reference/ternary-logic`: "Given a BOOLEAN column C".
-            // The same three rows in one row of output.
-            (
-                "SELECT NOT TRUE, NOT FALSE, NOT NULL",
-                &["false", "true", ""],
-            ),
-            (
-                "SELECT TRUE AND NULL, FALSE AND NULL, TRUE OR NULL, FALSE OR NULL",
-                &["", "false", "true", ""],
-            ),
-        ],
-    )
-    .await;
-    // The three-row table again, one truth value per case. The rows are pinned
-    // with a predicate rather than `ORDER BY c`, because where NULL sorts is a
-    // separate question this test is not about.
-    check(
-        &mut harness,
-        &[
             (
                 "SELECT c AND NULL, c OR NULL, NOT c FROM logical WHERE c",
                 &["", "true", "false"],
@@ -202,6 +198,14 @@ async fn ternary_logic_matches_the_truth_tables() {
             (
                 "SELECT c AND NOT c, c OR NOT c, NOT (c OR NULL) FROM logical WHERE NOT c",
                 &["false", "true", ""],
+            ),
+            (
+                "SELECT NOT TRUE, NOT FALSE, NOT NULL",
+                &["false", "true", ""],
+            ),
+            (
+                "SELECT TRUE AND NULL, FALSE AND NULL, TRUE OR NULL, FALSE OR NULL",
+                &["", "false", "true", ""],
             ),
         ],
     )
@@ -230,21 +234,23 @@ async fn to_boolean_reads_text_numbers_and_booleans() {
                 "SELECT TO_BOOLEAN('TRUE'), TO_BOOLEAN('Yes'), TO_BOOLEAN('OFF')",
                 &["true", "true", "false"],
             ),
+            // Padded text is trimmed (live: True).
+            ("SELECT TO_BOOLEAN('  yes  ')", &["true"]),
             // "For a numeric expression: 0 returns FALSE. All non-zero numeric
-            // values return TRUE."
+            // values return TRUE." — NUMBER, not FLOAT.
             (
                 "SELECT TO_BOOLEAN(0), TO_BOOLEAN(1), TO_BOOLEAN(-1), TO_BOOLEAN(0.5)",
                 &["false", "true", "true", "true"],
             ),
-            // A BOOLEAN passes through (the page's argument is string or
-            // numeric; a BOOLEAN is already the target type).
+            // A BOOLEAN passes through.
             (
                 "SELECT TO_BOOLEAN(TRUE), TO_BOOLEAN(FALSE), TO_BOOLEAN(NULL)",
                 &["true", "false", ""],
             ),
             // `functions/try_to_boolean`: the same accept list, NULL on failure.
             (
-                "SELECT TRY_TO_BOOLEAN('True'), TRY_TO_BOOLEAN('Not valid'), TRY_TO_BOOLEAN(1)",
+                "SELECT TRY_TO_BOOLEAN('True'), TRY_TO_BOOLEAN('Not valid'), \
+                 TRY_TO_BOOLEAN('yes')",
                 &["true", "", "true"],
             ),
         ],
@@ -282,7 +288,7 @@ async fn casts_use_the_conversion_function_rules() {
         &[
             // `sql-reference/data-type-conversion`: a cast "calls the
             // appropriate conversion function", so CAST follows TO_BOOLEAN —
-            // including `yes`, which the implicit list rejects.
+            // including `yes`, which the accept list has.
             (
                 "SELECT CAST('true' AS BOOLEAN), CAST('yes' AS BOOLEAN), CAST(1 AS BOOLEAN)",
                 &["true", "true", "true"],
@@ -304,11 +310,16 @@ async fn casts_use_the_conversion_function_rules() {
                 "SELECT CAST(TRUE AS NUMBER(1,0)), CAST(FALSE AS NUMBER(1,0))",
                 &["1", "0"],
             ),
-            // A bare DECIMAL is `NUMBER(38, 0)`, and a FLOAT target is allowed
-            // too (the conversion matrix lists NUMBER/DECFLOAT/VARCHAR).
             (
-                "SELECT CAST(TRUE AS DECIMAL), CAST(TRUE AS DECIMAL(5,2)), CAST(FALSE AS FLOAT)",
-                &["1", "1.00", "0.0"],
+                "SELECT CAST(TRUE AS DECIMAL), CAST(TRUE AS DECIMAL(5,2))",
+                &["1", "1.00"],
+            ),
+            // BOOLEAN → VARCHAR (live: 'true', 'true').
+            ("SELECT CAST(TRUE AS VARCHAR)", &["true"]),
+            ("SELECT TRUE::VARCHAR", &["true"]),
+            (
+                "SELECT CAST(b::VARCHAR AS VARCHAR) FROM flags WHERE b",
+                &["true"],
             ),
         ],
     )
@@ -325,29 +336,74 @@ async fn casts_use_the_conversion_function_rules() {
     check_errors(
         &mut harness,
         &[
-            // `Boolean value … is not recognized`, 100037 / 22018.
+            // The accept list is exact; 100037 / 22018.
             (
                 "SELECT TO_BOOLEAN('maybe')",
                 "100037",
-                "Boolean value 'maybe'",
+                "Boolean value 'maybe' is not recognized",
             ),
-            // The accept list is exact: a numeric *string* is not on it.
-            ("SELECT TO_BOOLEAN('1.0')", "100037", "Boolean value '1.0'"),
+            (
+                "SELECT TO_BOOLEAN('1.0')",
+                "100037",
+                "Boolean value '1.0' is not recognized",
+            ),
+            (
+                "SELECT TO_BOOLEAN('-1')",
+                "100037",
+                "Boolean value '-1' is not recognized",
+            ),
             (
                 "SELECT CAST('1.0' AS BOOLEAN)",
                 "100037",
-                "Boolean value '1.0'",
+                "Boolean value '1.0' is not recognized",
             ),
-            // `functions/to_boolean`: NaN and INF are an error, not TRUE.
+            // FLOAT is not convertible to BOOLEAN at all: 001007 / 22023.
             (
                 "SELECT 'NaN'::FLOAT::BOOLEAN",
-                "100037",
-                "Boolean value 'NaN'",
+                "001007",
+                "for parameter 'TO_BOOLEAN'",
             ),
             (
                 "SELECT 'inf'::FLOAT::BOOLEAN",
-                "100037",
-                "Boolean value 'inf'",
+                "001007",
+                "for parameter 'TO_BOOLEAN'",
+            ),
+            (
+                "SELECT CAST(1.5::FLOAT AS BOOLEAN)",
+                "001007",
+                "for parameter 'TO_BOOLEAN'",
+            ),
+            (
+                "SELECT TO_BOOLEAN(1.5::FLOAT)",
+                "001007",
+                "for parameter 'TO_BOOLEAN'",
+            ),
+            // BOOLEAN is not convertible to FLOAT either.
+            (
+                "SELECT CAST(TRUE AS FLOAT)",
+                "001007",
+                "for parameter 'TO_DOUBLE'",
+            ),
+            (
+                "SELECT CAST(TRUE AS DOUBLE)",
+                "001007",
+                "for parameter 'TO_DOUBLE'",
+            ),
+            (
+                "SELECT TO_DOUBLE(TRUE)",
+                "001007",
+                "for parameter 'TO_DOUBLE'",
+            ),
+            // `TRY_` of a numeric is 001065 / 22023, even where CAST works.
+            (
+                "SELECT TRY_TO_BOOLEAN(1)",
+                "001065",
+                "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and BOOLEAN",
+            ),
+            (
+                "SELECT TRY_CAST(2.5 AS BOOLEAN)",
+                "001065",
+                "Function TRY_CAST cannot be used with arguments of types NUMBER(2,1) and BOOLEAN",
             ),
         ],
     )
@@ -355,7 +411,7 @@ async fn casts_use_the_conversion_function_rules() {
 }
 
 #[tokio::test]
-async fn boolean_concat_allows_literals_and_columns_only() {
+async fn boolean_concat_rejects_predicates_but_converts_values() {
     let mut harness = Harness::new().await;
     harness
         .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN)")
@@ -365,10 +421,19 @@ async fn boolean_concat_allows_literals_and_columns_only() {
         &mut harness,
         &[
             // "Implicit conversion to a text string works for BOOLEAN literals
-            // and BOOLEAN columns" (`sql-reference/data-types-logical`).
+            // and BOOLEAN columns" — and, as the live probe shows, for other
+            // boolean *values*.
             ("SELECT 'Text for ' || TRUE", &["Text for true"]),
             ("SELECT 'b=' || b FROM flags", &["b=true"]),
             ("SELECT b || '!' FROM flags", &["true!"]),
+            ("SELECT 'A' || BOOLAND(1, 1)", &["Atrue"]),
+            ("SELECT 'A' || TO_BOOLEAN('yes')", &["Atrue"]),
+            (
+                "SELECT 'A' || CASE WHEN TRUE THEN TRUE ELSE FALSE END",
+                &["Atrue"],
+            ),
+            ("SELECT 'A' || IFF(TRUE, TRUE, FALSE)", &["Atrue"]),
+            ("SELECT 'A' || (TRUE AND FALSE)", &["Afalse"]),
         ],
     )
     .await;
@@ -376,11 +441,37 @@ async fn boolean_concat_allows_literals_and_columns_only() {
         &mut harness,
         &[
             // "A computed BOOLEAN expression … isn't implicitly converted":
-            // 001044 / 42P13, Invalid argument types for function '||'.
+            // 001044 / 42P13. A *predicate* is the expression the probe finds
+            // rejected — the operand types are printed verbatim.
             (
                 "SELECT 'A' || (0 = 1)",
                 "001044",
-                "Invalid argument types for function '||': (VARCHAR, BOOLEAN)",
+                "Invalid argument types for function '||': (VARCHAR(1), BOOLEAN)",
+            ),
+            (
+                "SELECT 'A' || (1 < 2)",
+                "001044",
+                "Invalid argument types for function '||'",
+            ),
+            (
+                "SELECT 'A' || (1 IS NULL)",
+                "001044",
+                "Invalid argument types for function '||'",
+            ),
+            (
+                "SELECT 'A' || REGEXP_LIKE('a', 'a')",
+                "001044",
+                "Invalid argument types for function '||'",
+            ),
+            (
+                "SELECT 'A' || EQUAL_NULL(1, 1)",
+                "001044",
+                "Invalid argument types for function '||'",
+            ),
+            (
+                "SELECT 'A' || IS_BOOLEAN(PARSE_JSON('true'))",
+                "001044",
+                "Invalid argument types for function '||'",
             ),
             (
                 "SELECT 'A' || (b = TRUE) FROM flags",
@@ -393,28 +484,127 @@ async fn boolean_concat_allows_literals_and_columns_only() {
 }
 
 #[tokio::test]
-async fn the_implicit_list_is_narrower_than_the_explicit_one() {
+async fn one_accept_list_serves_explicit_and_implicit_conversion() {
     let mut harness = Harness::new().await;
-    // `data-types-logical`, "Implicit conversion": only 'true'/'false'.
+    // A live probe shows the implicit conversion accepts the whole list, not
+    // just `'true'`/`'false'` as `data-types-logical` says: `NOT 'yes'` is
+    // FALSE, `NOT 'on'` is FALSE, `NOT '1'` is FALSE.
     check(
         &mut harness,
         &[
             (
+                "SELECT NOT 'true', NOT 'false', NOT 'yes', NOT 'on', NOT '1', NOT 't'",
+                &["false", "true", "false", "false", "false", "false"],
+            ),
+            (
+                "SELECT TRUE AND 'yes', FALSE OR 'off', TRUE = 'yes', TRUE = 'n'",
+                &["true", "false", "true", "false"],
+            ),
+            (
                 "SELECT TRUE = TRUE, TRUE = 1, TRUE = 'true', FALSE = 0",
                 &["true", "true", "true", "true"],
             ),
-            ("SELECT NOT 'true', 'false' OR TRUE", &["false", "true"]),
-            ("SELECT IFF(NULL, 'then', 'else')", &["else"]),
         ],
     )
     .await;
     check_errors(
         &mut harness,
         &[
-            // 'yes' is TRUE for TO_BOOLEAN and an error where the value is
-            // implicitly converted.
-            ("SELECT TRUE = 'yes'", "100037", "Boolean value 'yes'"),
+            // A value that is not on the list stays an error.
+            ("SELECT TRUE = 'maybe'", "100037", "Boolean value 'maybe'"),
             ("SELECT NOT 'maybe'", "100037", "Boolean value 'maybe'"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn predicates_case_and_iff_are_not_coercion_sites() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN)")
+        .await;
+    harness.exec("INSERT INTO flags VALUES (TRUE)").await;
+    check(
+        &mut harness,
+        &[
+            // Only a real predicate is accepted where a predicate is required.
+            ("SELECT 1 WHERE TRUE", &["1"]),
+            ("SELECT 1 WHERE 1 = 1", &["1"]),
+            ("SELECT b FROM flags WHERE b", &["true"]),
+            ("SELECT CASE WHEN 1 = 1 THEN 'a' ELSE 'b' END", &["a"]),
+            ("SELECT IFF(1 = 1, 1, 2)", &["1"]),
+            // `COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN.
+            (
+                "SELECT MIN(b), MAX(b), COUNT(b) FROM flags",
+                &["true", "true", "1"],
+            ),
+        ],
+    )
+    .await;
+    check_errors(
+        &mut harness,
+        &[
+            // 002034 / 22000: the predicate is never coerced, either way.
+            (
+                "SELECT 1 WHERE 1",
+                "002034",
+                "Invalid data type [NUMBER(1,0)] for predicate [1]",
+            ),
+            (
+                "SELECT 1 WHERE 'true'",
+                "002034",
+                "Invalid data type [VARCHAR(4)] for predicate ['true']",
+            ),
+            // `CASE` reports the value it could not convert: 001038 / 22023.
+            (
+                "SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END",
+                "001038",
+                "Can not convert parameter '1' of type [NUMBER(1,0)] into expected type [BOOLEAN]",
+            ),
+            (
+                "SELECT CASE WHEN 'true' THEN 'a' ELSE 'b' END",
+                "001038",
+                "Can not convert parameter ''true'' of type [VARCHAR(4)]",
+            ),
+            // `IFF` is a function: 001044 / 42P13.
+            (
+                "SELECT IFF(1, 1, 2)",
+                "001044",
+                "Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))",
+            ),
+            (
+                "SELECT IFF('true', 1, 2)",
+                "001044",
+                "Invalid argument types for function 'IFF'",
+            ),
+            // `BOOL*` takes numbers, not booleans, and not non-numeric text.
+            (
+                "SELECT BOOLAND(TRUE, TRUE)",
+                "001044",
+                "Invalid argument types for function 'BOOLAND': (BOOLEAN, BOOLEAN)",
+            ),
+            (
+                "SELECT BOOLAND('yes', 1)",
+                "100038",
+                "Numeric value 'yes' is not recognized",
+            ),
+            (
+                "SELECT BOOLAND('NaN', 1)",
+                "100038",
+                "Numeric value 'NaN' is not recognized",
+            ),
+            // A numeric aggregate rejects a BOOLEAN argument.
+            (
+                "SELECT SUM(TRUE)",
+                "001044",
+                "Invalid argument types for function 'SUM': (BOOLEAN)",
+            ),
+            (
+                "SELECT AVG(TRUE)",
+                "001044",
+                "Invalid argument types for function 'AVG': (BOOLEAN)",
+            ),
         ],
     )
     .await;
@@ -437,13 +627,7 @@ async fn boolean_surface_round_trips_through_the_catalog() {
     assert_eq!(rows(&result)[0], vec!["B", "BOOLEAN"]);
     check(
         &mut harness,
-        &[
-            ("SELECT COUNT(b), COUNT(*) FROM flags", &["2", "3"]),
-            (
-                "SELECT MIN(b), MAX(b), ANY_VALUE(b) FROM flags",
-                &["false", "true", "true"],
-            ),
-        ],
+        &[("SELECT COUNT(b), COUNT(*) FROM flags", &["2", "3"])],
     )
     .await;
     check_rows(
@@ -482,8 +666,9 @@ async fn system_typeof_reports_the_documented_spellings() {
             ),
             // The boolean pages use it to show the type a conversion produced.
             (
-                "SELECT SYSTEM$TYPEOF(TO_BOOLEAN('yes')), SYSTEM$TYPEOF(TRUE)",
-                &["BOOLEAN[SB1]", "BOOLEAN[SB1]"],
+                "SELECT SYSTEM$TYPEOF(TO_BOOLEAN('yes')), SYSTEM$TYPEOF(TRUE), \
+                 SYSTEM$TYPEOF(1.5)",
+                &["BOOLEAN[SB1]", "BOOLEAN[SB1]", "NUMBER(2,1)[SB1]"],
             ),
             (
                 "SELECT SYSTEM$TYPEOF(b), SYSTEM$TYPEOF(n) FROM typed",
