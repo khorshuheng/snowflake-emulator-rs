@@ -12,6 +12,13 @@ invocation — so the make targets are the default, and `make setup-nextest` cov
 a fresh machine. Plain `pytest` picks `-n auto`, which oversubscribes above a
 handful of cores.
 
+The build links with **mold** (`.cargo/config.toml`): each of the sixteen
+integration test binaries embeds the library plus DataFusion's debug info, so a
+one-file change is linker-bound. Measured on the same tree, one touched source
+file: 3 m 09 s with the default GNU ld, 45 s with mold (the switch itself costs
+one full rebuild, ~8 min). Cargo keys artifacts on `rustflags`, so a checkout
+that already had a `target/` rebuilds once after pulling this.
+
 `cargo test` also used to abort on the default 2 MiB test stack, which is why
 `make test` exported `RUST_MIN_STACK=32MB`; that is fixed (see `Cargo.toml`'s dev
 profile and the README's Tests section), so both runners now pass — nextest is
