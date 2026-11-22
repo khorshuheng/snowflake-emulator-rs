@@ -14,6 +14,7 @@
 //! an ordinary `Expr::Function` and only needs its name swapped so the UDF wins
 //! over any DataFusion builtin with the same name.
 
+use super::query_names::ProjectionNamer;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
@@ -22,7 +23,6 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 use super::ast_helpers::function_expr;
-use super::query_names::{apply_projection_names, name_cast_projections, projection_names};
 use super::str_udf::StrFunction;
 
 pub fn rewrite_statement(statement: &mut Statement) {
@@ -34,27 +34,21 @@ pub fn rewrite_statement(statement: &mut Statement) {
 struct StrVisitor {
     /// Original text of each unnamed projection, per query level, so the
     /// output column can keep the name Snowflake would have shown.
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
 }
 
 impl VisitorMut for StrVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
         // A cast keeps its own text as the column name, so two spellings of the
         // same cast do not collide at plan time.
-        let mut casts = 0usize;
-        name_cast_projections(query.body.as_mut(), &originals, &mut casts);
+        self.names.leave_with_casts(query.body.as_mut());
         ControlFlow::Continue(())
     }
 

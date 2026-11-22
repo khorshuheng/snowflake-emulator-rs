@@ -50,7 +50,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::ast_helpers::function_expr;
 use super::bool_udf::BoolFunction;
-use super::query_names::{apply_projection_names, projection_names};
+use super::query_names::ProjectionNamer;
 use super::str_convert::ConvertFunction;
 use crate::error::EmulatorError;
 use crate::model::types::SnowflakeType;
@@ -91,7 +91,7 @@ pub(crate) fn rewrite_statement(
 ) -> Result<(), EmulatorError> {
     let mut visitor = BoolVisitor {
         context,
-        projections: Vec::new(),
+        names: ProjectionNamer::default(),
         error: None,
     };
     let _ = statement.visit(&mut visitor);
@@ -105,7 +105,7 @@ struct BoolVisitor<'a> {
     context: &'a BoolContext,
     /// Original text of each unnamed projection, per query level, so a renamed
     /// projection keeps the name Snowflake would have shown.
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     /// `VisitorMut` cannot carry a `Result`; the first error stops the rewrite.
     error: Option<EmulatorError>,
 }
@@ -133,16 +133,12 @@ impl VisitorMut for BoolVisitor<'_> {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.names.leave(query.body.as_mut());
         self.check_predicates(query.body.as_mut());
         ControlFlow::Continue(())
     }

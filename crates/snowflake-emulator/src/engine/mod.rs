@@ -30,6 +30,7 @@ mod num_udf;
 mod query_names;
 mod resample;
 mod sample_udf;
+mod scalars;
 mod select_rewrite;
 mod semantic_view;
 pub mod session;
@@ -265,7 +266,10 @@ impl Engine {
                 ..
             } => {
                 for name in names {
-                    plan.write(format!("d:{}", object_name_last(name).to_lowercase()));
+                    plan.write(format!(
+                        "d:{}",
+                        ast_helpers::last_ident_key(name).to_lowercase()
+                    ));
                 }
             }
             Statement::CreateSchema { schema_name, .. } => {
@@ -285,7 +289,10 @@ impl Engine {
                 }
             }
             Statement::CreateDatabase { db_name, .. } => {
-                plan.read(format!("d:{}", object_name_last(db_name).to_lowercase()));
+                plan.read(format!(
+                    "d:{}",
+                    ast_helpers::last_ident_key(db_name).to_lowercase()
+                ));
             }
             _ => {}
         }
@@ -1558,7 +1565,7 @@ impl Engine {
             Set::SingleAssignment {
                 variable, values, ..
             } => {
-                let name = object_name_last(variable).to_uppercase();
+                let name = ast_helpers::last_ident_key(variable).to_uppercase();
                 let value = values.first().and_then(session_value_from_expr);
                 if let Some(value) = value
                     && self.apply_session_parameter(session, &name, &value)?
@@ -1708,14 +1715,14 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         match use_statement {
             Use::Database(name) => {
-                let database = object_name_last(name);
+                let database = ast_helpers::last_ident_key(name);
                 crate::catalog::validate_path_identifier("database", &database)?;
                 // Snowflake refuses to switch to a database that does not exist.
                 self.require_namespace_database(&database).await?;
                 session.use_database(&database)?;
             }
             Use::Schema(name) => {
-                let parts = object_name_parts(name);
+                let parts = ast_helpers::object_name_parts(name);
                 match parts.as_slice() {
                     [schema] => {
                         crate::catalog::validate_path_identifier("schema", schema)?;
@@ -1737,11 +1744,11 @@ impl Engine {
                 }
             }
             Use::Warehouse(name) => {
-                session.warehouse = object_name_last(name).to_uppercase();
+                session.warehouse = ast_helpers::last_ident_key(name).to_uppercase();
                 session.rebuild_context()?;
             }
             Use::Role(name) => {
-                session.role = object_name_last(name).to_uppercase();
+                session.role = ast_helpers::last_ident_key(name).to_uppercase();
                 session.rebuild_context()?;
             }
             _ => {}
@@ -1766,7 +1773,7 @@ impl Engine {
         clone: Option<&ObjectName>,
         clone_clause: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
-        let database = object_name_last(name);
+        let database = ast_helpers::last_ident_key(name);
         crate::catalog::validate_path_identifier("database", &database)?;
         if let Some(clone) = clone {
             if clone_clause.is_some() {
@@ -1774,7 +1781,7 @@ impl Engine {
                     "CREATE DATABASE ... CLONE with AT|BEFORE is not implemented".to_string(),
                 ));
             }
-            let source = object_name_last(clone);
+            let source = ast_helpers::last_ident_key(clone);
             if if_not_exists
                 && self
                     .catalog
@@ -2558,7 +2565,7 @@ impl Engine {
                     }
                 }
                 ObjectType::Database => {
-                    let database = object_name_last(name);
+                    let database = ast_helpers::last_ident_key(name);
                     crate::catalog::validate_path_identifier("database", &database)?;
                     session.temp().drop_database(&database)?;
                     let removed = self.catalog.drop_database(&database).await?;
@@ -3662,7 +3669,7 @@ impl Engine {
         for name in relations {
             // Stage tables are registered in the session context rather than the
             // catalog, and their `$1` column is semi-structured for JSON files.
-            let relation = object_name_parts(&name).join(".");
+            let relation = ast_helpers::object_name_parts(&name).join(".");
             if let Ok(provider) = session.context.table_provider(relation).await
                 && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
             {
@@ -3687,7 +3694,9 @@ impl Engine {
                 provider_table
                     .columns()
                     .iter()
-                    .filter(|column| is_semi_structured(&column.snowflake_type))
+                    .filter(|column| {
+                        crate::model::types::is_semi_structured(&column.snowflake_type)
+                    })
                     .map(|column| column.name.clone()),
             );
             typed.extend(
@@ -4131,7 +4140,7 @@ impl Engine {
         let explicit = insert
             .columns
             .iter()
-            .map(object_name_last)
+            .map(ast_helpers::last_ident_key)
             .collect::<Vec<_>>();
         let has_column_list = !insert.columns.is_empty();
         let target_names = if has_column_list {
@@ -4562,7 +4571,7 @@ impl Engine {
                 .columns
                 .iter()
                 .filter_map(|name| {
-                    let column = object_name_last(name);
+                    let column = ast_helpers::last_ident_key(name);
                     declared
                         .iter()
                         .position(|declared| declared.name.eq_ignore_ascii_case(&column))
@@ -4805,7 +4814,7 @@ impl Engine {
             let AssignmentTarget::ColumnName(target) = &assignment.target else {
                 continue;
             };
-            let target = object_name_last(target);
+            let target = ast_helpers::last_ident_key(target);
             let Some((_, limit)) = limits
                 .iter()
                 .find(|(column, _)| column.eq_ignore_ascii_case(&target))
@@ -5309,7 +5318,7 @@ impl Engine {
                     let database = show_in
                         .parent_name
                         .as_ref()
-                        .map(object_name_last)
+                        .map(ast_helpers::last_ident_key)
                         .unwrap_or_else(|| session.database.clone());
                     (vec![database], None, None)
                 }
@@ -5772,7 +5781,7 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
             alias
                 .as_ref()
                 .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name)),
+                .unwrap_or_else(|| ast_helpers::last_ident_key(name)),
             name.clone(),
         )),
         TableFactor::Derived {
@@ -5792,13 +5801,6 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
         }
         _ => None,
     }
-}
-
-fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
-    matches!(
-        snowflake_type,
-        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
-    )
 }
 
 fn is_text_arrow_type(data_type: &DataType) -> bool {
@@ -7677,7 +7679,7 @@ fn resolve_table_name(
     name: &ObjectName,
     session: &Session,
 ) -> Result<(String, String, String), EmulatorError> {
-    let parts = object_name_parts(name);
+    let parts = ast_helpers::object_name_parts(name);
     let resolved = match parts.as_slice() {
         [table] => (
             session.database.clone(),
@@ -7696,7 +7698,7 @@ fn resolve_schema_name(
     name: &ObjectName,
     session: &Session,
 ) -> Result<(String, String), EmulatorError> {
-    let parts = object_name_parts(name);
+    let parts = ast_helpers::object_name_parts(name);
     let resolved = match parts.as_slice() {
         [schema] => (session.database.clone(), schema.clone()),
         [database, schema] => (database.clone(), schema.clone()),
@@ -7705,20 +7707,6 @@ fn resolve_schema_name(
     crate::catalog::validate_path_identifier("database", &resolved.0)?;
     crate::catalog::validate_path_identifier("schema", &resolved.1)?;
     Ok(resolved)
-}
-
-fn object_name_parts(name: &ObjectName) -> Vec<String> {
-    name.0
-        .iter()
-        .filter_map(|part| {
-            part.as_ident()
-                .map(|identifier| identifier.value.to_lowercase())
-        })
-        .collect()
-}
-
-fn object_name_last(name: &ObjectName) -> String {
-    object_name_parts(name).last().cloned().unwrap_or_default()
 }
 
 /// `sf_str_check_length(value, limit)`: passes the value through, or raises

@@ -38,6 +38,7 @@
 //! INTERSECT SELECT 1` compared `'1'` with `'1'` by luck, and `SELECT '42'
 //! EXCEPT SELECT 1` returned the text rather than the number.
 
+use super::scalars::is_text;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -413,13 +414,6 @@ fn is_float(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Float16 | DataType::Float32 | DataType::Float64
-    )
-}
-
-fn is_text(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
 }
 

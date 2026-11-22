@@ -18,6 +18,7 @@
 //! the emulator's array functions read) and cannot plan `ARRAY` as a cast target
 //! without an element type.
 
+use super::query_names::ProjectionNamer;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -28,7 +29,6 @@ use datafusion::sql::sqlparser::ast::{
     VisitorMut,
 };
 
-use crate::engine::query_names::{apply_projection_names, projection_names};
 use crate::engine::{array_udf, json_udf};
 use crate::error::EmulatorError;
 
@@ -70,7 +70,7 @@ struct JsonVisitor<'a> {
     context: &'a JsonContext,
     /// Original text of each unnamed projection, so a rewritten expression keeps
     /// the column name Snowflake would have shown instead of the UDF's.
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     /// The first statement-level error, which stops the rewrite.
     error: Option<EmulatorError>,
 }
@@ -79,16 +79,12 @@ impl VisitorMut for JsonVisitor<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.names.leave(query.body.as_mut());
         ControlFlow::Continue(())
     }
 
@@ -117,7 +113,7 @@ pub fn rewrite_statement(
 ) -> Result<(), EmulatorError> {
     let mut visitor = JsonVisitor {
         context,
-        projections: Vec::new(),
+        names: ProjectionNamer::default(),
         error: None,
     };
     let _ = statement.visit(&mut visitor);

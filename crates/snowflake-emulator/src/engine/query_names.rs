@@ -69,46 +69,61 @@ fn collect_projection_names(body: &SetExpr, names: &mut Vec<Option<String>>) {
     }
 }
 
-/// Name a projection that *is* a cast after the SQL the user wrote.
+/// The `pre_visit_query` / `post_visit_query` half of a rewrite visitor.
 ///
-/// DataFusion names an unaliased cast after the planned expression, and two
-/// casts that differ only in spelling plan to the same name —
-/// `SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR` fails with "Projections require
-/// unique expression names". Snowflake names each column after its own text, so
-/// aliasing the cast is both the fix and the documented behavior.
-///
-/// Only a top-level cast is named; a cast inside a larger expression keeps
-/// DataFusion's name (the rest of that gap is deliberate, see the module doc).
-pub fn name_cast_projections(body: &mut SetExpr, originals: &[Option<String>], cursor: &mut usize) {
-    match body {
-        SetExpr::Select(select) => {
-            for item in &mut select.projection {
-                let Some(original) = originals.get(*cursor) else {
-                    return;
-                };
-                *cursor += 1;
-                let Some(original) = original else { continue };
-                let SelectItem::UnnamedExpr(expr) = item else {
-                    continue;
-                };
-                if !is_top_level_cast(expr) {
-                    continue;
-                }
-                *item = SelectItem::ExprWithAlias {
-                    expr: expr.clone(),
-                    alias: Ident::with_quote('"', original.clone()),
-                };
-            }
-        }
-        SetExpr::SetOperation { left, right, .. } => {
-            name_cast_projections(left, originals, cursor);
-            name_cast_projections(right, originals, cursor);
-        }
-        _ => {}
+/// Every rewrite visitor has to remember a query's original projection names on
+/// the way in and re-alias the projections it changed on the way out, and nested
+/// queries push their own frame. Five visitors each spelled that stack out by
+/// hand; the ordering rule (push on entry, pop on exit, one frame per query) is
+/// the part that must not diverge, so it lives here.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectionNamer {
+    stack: Vec<Vec<Option<String>>>,
+}
+
+impl ProjectionNamer {
+    /// Remember the names of `body`'s projections before rewriting them.
+    pub(crate) fn enter(&mut self, body: &SetExpr) {
+        self.stack.push(projection_names(body));
+    }
+
+    /// Re-alias the projections `body` itself changed, using this query's frame.
+    pub(crate) fn leave(&mut self, body: &mut SetExpr) {
+        self.leave_with(body, |expr, original| expr.to_string() != *original);
+    }
+
+    /// [`ProjectionNamer::leave`], plus a name for a projection that *is* a cast.
+    ///
+    /// Two spellings of the same cast plan to one expression name, and
+    /// DataFusion refuses the projection list ("Projections require unique
+    /// expression names"): `SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR`. Naming
+    /// the cast after its text is both the fix and Snowflake's own rule, so the
+    /// pass that restores names applies it.
+    pub(crate) fn leave_with_casts(&mut self, body: &mut SetExpr) {
+        self.leave_with(body, |expr, original| {
+            expr.to_string() != *original || is_top_level_cast(expr)
+        });
+    }
+
+    /// [`ProjectionNamer::leave`] with the caller deciding which unchanged
+    /// projections still need their name (see [`apply_projection_names_when`]).
+    pub(crate) fn leave_with<F>(&mut self, body: &mut SetExpr, needs_alias: F)
+    where
+        F: Fn(&Expr, &String) -> bool + Copy,
+    {
+        let Some(originals) = self.stack.pop() else {
+            return;
+        };
+        let mut cursor = 0usize;
+        apply_projection_names_when(body, &originals, &mut cursor, needs_alias);
     }
 }
 
 /// A cast, possibly parenthesised.
+///
+/// A projection that is one is named after its text (see
+/// [`ProjectionNamer::leave_with_casts`]); a cast inside a larger expression
+/// keeps DataFusion's name.
 fn is_top_level_cast(expr: &Expr) -> bool {
     match expr {
         Expr::Cast { .. } => true,
@@ -117,15 +132,21 @@ fn is_top_level_cast(expr: &Expr) -> bool {
     }
 }
 
-/// Name each rewritten projection after the SQL the user wrote.
+/// Re-alias projections, with the caller deciding which unchanged
+/// projections still need the name the user wrote.
 ///
-/// Only an expression the rewrite actually changed gets an alias; untouched
-/// projections keep DataFusion's own naming.
-pub fn apply_projection_names(
+/// The window rewrite is the reason this is a parameter: it aliases an
+/// expression it left alone when that expression contains a window function, so
+/// `MIN(v) OVER (…)` reports the text the user wrote instead of the plan's
+/// rendering.
+pub fn apply_projection_names_when<F>(
     body: &mut SetExpr,
     originals: &[Option<String>],
     cursor: &mut usize,
-) {
+    needs_alias: F,
+) where
+    F: Fn(&Expr, &String) -> bool + Copy,
+{
     match body {
         SetExpr::Select(select) => {
             for item in &mut select.projection {
@@ -137,7 +158,7 @@ pub fn apply_projection_names(
                 let SelectItem::UnnamedExpr(expr) = item else {
                     continue;
                 };
-                if expr.to_string() != *original {
+                if needs_alias(expr, original) {
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),
                         alias: Ident::with_quote('"', original.clone()),
@@ -146,8 +167,8 @@ pub fn apply_projection_names(
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            apply_projection_names(left, originals, cursor);
-            apply_projection_names(right, originals, cursor);
+            apply_projection_names_when(left, originals, cursor, needs_alias);
+            apply_projection_names_when(right, originals, cursor, needs_alias);
         }
         _ => {}
     }

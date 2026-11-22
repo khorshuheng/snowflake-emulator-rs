@@ -54,6 +54,46 @@ pub(crate) fn call_arguments(function: &Function) -> Option<Vec<Expr>> {
         .collect()
 }
 
+/// Every identifier part of a name, lower-cased — the storage key of each part.
+///
+/// Objects are stored under lower-case keys (`ident::key_ident`), so a name
+/// that has to match something in the catalog folds here.
+pub(crate) fn object_name_parts(name: &ObjectName) -> Vec<String> {
+    ident::idents(name)
+        .into_iter()
+        .map(|identifier| identifier.value.to_lowercase())
+        .collect()
+}
+
+/// The name as written, dot-joined, which is what belongs in generated SQL and
+/// in messages (`@stage/path` fragments keep their case).
+pub(crate) fn object_name_text(name: &ObjectName) -> String {
+    ident::idents(name)
+        .into_iter()
+        .map(|identifier| identifier.value.clone())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Last identifier part as written.
+pub(crate) fn last_ident_value(name: &ObjectName) -> String {
+    ident::idents(name)
+        .last()
+        .map(|identifier| identifier.value.clone())
+        .unwrap_or_default()
+}
+
+/// Last identifier part, folded to its storage key.
+pub(crate) fn last_ident_key(name: &ObjectName) -> String {
+    last_ident_value(name).to_lowercase()
+}
+
+/// Last part of a function's name as written (`STRTOK_SPLIT_TO_TABLE` in
+/// `db.STRTOK_SPLIT_TO_TABLE`).
+pub(crate) fn function_name_last(function: &Function) -> String {
+    last_ident_value(&function.name)
+}
+
 /// The name a row source is known by: its alias, or for a plain table its last
 /// identifier part.
 ///
@@ -66,7 +106,7 @@ pub(crate) fn factor_alias(factor: &TableFactor) -> Option<String> {
     match factor {
         TableFactor::Table { name, alias, .. } => Some(match alias {
             Some(alias) => alias.name.value.clone(),
-            None => last_ident_value(name),
+            None => last_ident_key(name),
         }),
         TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
             alias.as_ref().map(|alias| alias.name.value.clone())
@@ -75,24 +115,16 @@ pub(crate) fn factor_alias(factor: &TableFactor) -> Option<String> {
     }
 }
 
-/// Last identifier part, folded to lower case.
-///
-/// The storage key for an object is lower case (`ident::key_ident`), so a
-/// qualified reference generated from the table name has to be lower case to
-/// name the same object; the two copies this replaced disagreed about that, and
-/// the `SELECT` one was the case that the generated SQL depends on.
-fn last_ident_value(name: &ObjectName) -> String {
-    ident::idents(name)
-        .last()
-        .map(|ident| ident.value.to_lowercase())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::function_expr;
     use datafusion::sql::sqlparser::ast::{Expr, Value};
 
+    fn literal(text: &str) -> Expr {
+        Expr::Value(Value::SingleQuotedString(text.to_string()).into())
+    }
+
+    /// The `TableFactor` of the first `FROM` item.
     fn factor_of(sql: &str) -> datafusion::sql::sqlparser::ast::TableFactor {
         use datafusion::sql::sqlparser::ast::{SetExpr, Statement};
         use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -109,8 +141,14 @@ mod tests {
         from.remove(0).relation
     }
 
-    fn literal(text: &str) -> Expr {
-        Expr::Value(Value::SingleQuotedString(text.to_string()).into())
+    /// The `ObjectName` of the first `FROM` table.
+    fn name_of(sql: &str) -> datafusion::sql::sqlparser::ast::ObjectName {
+        use datafusion::sql::sqlparser::ast::TableFactor;
+
+        let TableFactor::Table { name, .. } = factor_of(sql) else {
+            panic!("not a table");
+        };
+        name
     }
 
     #[test]
@@ -123,6 +161,52 @@ mod tests {
     fn a_call_without_arguments_still_renders_parentheses() {
         let call = function_expr("row_number", Vec::new());
         assert_eq!(call.to_string(), "row_number()");
+    }
+
+    #[test]
+    fn a_name_is_read_as_written_or_as_its_storage_key() {
+        let mixed = name_of("SELECT 1 FROM Mixed.Case");
+        // The storage key is lower case for every part, so a lookup built from
+        // a generated reference matches the object that was created.
+        assert_eq!(super::object_name_parts(&mixed), vec!["mixed", "case"]);
+        // The text keeps the case, because it is what goes back into SQL.
+        assert_eq!(super::object_name_text(&mixed), "Mixed.Case");
+        assert_eq!(super::last_ident_value(&mixed), "Case");
+        assert_eq!(super::last_ident_key(&mixed), "case");
+
+        // A quoted name is one part and keeps its dots; the key still folds.
+        let quoted = name_of(r#"SELECT 1 FROM "Quoted.Name""#);
+        assert_eq!(super::object_name_text(&quoted), "Quoted.Name");
+        assert_eq!(super::last_ident_key(&quoted), "quoted.name");
+    }
+
+    #[test]
+    fn a_function_is_named_by_its_last_part() {
+        use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, SelectItem, SetExpr, Statement};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let statements =
+            Parser::parse_sql(&SnowflakeDialect {}, "SELECT db.Strtok_Split_To_Table(x)")
+                .expect("parses");
+        let Statement::Query(query) = statements.into_iter().next().expect("one") else {
+            panic!("not a query");
+        };
+        let SetExpr::Select(select) = *query.body else {
+            panic!("not a select");
+        };
+        let SelectItem::UnnamedExpr(SqlExpr::Function(function)) = select
+            .projection
+            .into_iter()
+            .next()
+            .expect("one projection")
+        else {
+            panic!("not a function");
+        };
+        assert_eq!(
+            super::function_name_last(&function),
+            "Strtok_Split_To_Table"
+        );
     }
 
     #[test]

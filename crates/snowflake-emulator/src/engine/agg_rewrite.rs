@@ -21,6 +21,8 @@
 //! user wrote, so `cursor.description` reports `COUNT_IF(X > 1)` rather than the
 //! internal name.
 
+use super::ast_helpers::function_name_last;
+use super::query_names::ProjectionNamer;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
@@ -31,7 +33,6 @@ use datafusion::sql::sqlparser::ast::{
 use crate::error::EmulatorError;
 
 use super::ast_helpers::function_expr;
-use super::query_names::{apply_projection_names, projection_names};
 
 pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     let mut visitor = AggVisitor::default();
@@ -44,7 +45,7 @@ pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError>
 
 #[derive(Default)]
 struct AggVisitor {
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     error: Option<EmulatorError>,
 }
 
@@ -52,16 +53,12 @@ impl VisitorMut for AggVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.names.leave(query.body.as_mut());
         ControlFlow::Continue(())
     }
 
@@ -220,7 +217,7 @@ fn contains_aggregate(expr: &Expr) -> bool {
     let mut found = false;
     let _ = visit_expressions(expr, |expr| {
         if let Expr::Function(function) = expr {
-            let name = object_name_last(function).to_ascii_lowercase();
+            let name = function_name_last(function).to_ascii_lowercase();
             if name.starts_with("sf_agg_")
                 || matches!(
                     name.as_str(),
@@ -303,7 +300,7 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     let Expr::Function(function) = expr else {
         return Ok(None);
     };
-    let name = object_name_last(function);
+    let name = function_name_last(function);
     let upper = name.to_ascii_uppercase();
     // `upper` is what the planner will resolve; `documented` is what the rules
     // and their messages talk about.
@@ -381,7 +378,7 @@ fn wrap_numeric_arguments(function: &mut Function, positions: &[usize]) -> bool 
         };
         // Already wrapped (a re-rewrite), or not a value at all: leave it.
         if matches!(expr, Expr::Function(inner)
-            if object_name_last(inner) == "sf_agg_numeric")
+            if function_name_last(inner) == "sf_agg_numeric")
         {
             continue;
         }
@@ -415,16 +412,6 @@ fn over_has_order_by(function: &Function) -> bool {
         return false;
     };
     !spec.order_by.is_empty()
-}
-
-fn object_name_last(function: &Function) -> String {
-    function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
