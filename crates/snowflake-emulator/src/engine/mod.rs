@@ -22,6 +22,7 @@ mod flatten_rewrite;
 mod function_parse;
 mod insert_rewrite;
 mod json_rewrite;
+mod lambda;
 mod json_udf;
 mod match_recognize;
 mod merge;
@@ -777,6 +778,9 @@ impl Engine {
         // (`DATE_PART(part FROM …)`, timezone literals) run last and are
         // text-preserving.
         let decoded = str_lex::decode_literals(&resampled);
+        // `FILTER`/`TRANSFORM`/`REDUCE` become calls to a registered lambda function:
+        // the planner cannot evaluate a body whose variable is an array element.
+        let decoded = lambda::rewrite_sql(session, &decoded).await?;
         // `MERGE … THEN UPDATE ALL BY NAME` has no `sqlparser` grammar; the
         // marker it becomes is expanded once the merge's relations are known.
         let decoded = merge::rewrite_all_by_name(&decoded).unwrap_or(decoded);

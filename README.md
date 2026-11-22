@@ -835,8 +835,9 @@ Known limitations:
 - DataFusion requires unique projection expression names, so the same expression
   cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
   equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.
-- Not implemented: the higher-order functions (`FILTER`, `TRANSFORM`, `REDUCE`,
-  which also need lambda syntax), the typed-VARIANT predicates and casts
+- Not implemented over array **columns**: `FILTER`/`TRANSFORM`/`REDUCE` work over
+  array literals (see below); a `VARIANT`/`ARRAY` column and a NULL array are recorded
+  defects, `engine/lambda.rs`, not silently degraded, the typed-VARIANT predicates and casts
   (`IS_DATE`, `IS_TIME`, `IS_TIMESTAMP_*`, `AS_DATE`, `AS_TIME`,
   `AS_TIMESTAMP_*`, `AS_BINARY` — a DATE/TIME/TIMESTAMP stored in a VARIANT has
   no JSON form, and `TYPEOF` has the same limitation), and

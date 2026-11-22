@@ -1052,3 +1052,52 @@ async fn variant_order_and_text_match_a_live_account() {
         );
     }
 }
+
+/// `FILTER`, `TRANSFORM` and `REDUCE`: the lambda body is compiled once per argument
+/// shape and evaluated per element, and the element type is inferred from the JSON
+/// values, so a numeric literal array needs no cast while a `VARIANT` array keeps the
+/// documented VARIANT semantics.
+#[tokio::test]
+async fn higher_order_functions_evaluate_per_element() {
+    let mut harness = ArrayHarness::new().await;
+
+    for (sql, expected) in [
+        ("SELECT TRANSFORM([1, 2, 3], x -> x * 2)", "[2,4,6]"),
+        ("SELECT FILTER([1, 2, 3], x -> x > 1)", "[2,3]"),
+        ("SELECT TRANSFORM([1.5, 2.5], x -> x + 1)", "[2.5,3.5]"),
+        ("SELECT TRANSFORM(['a', 'b'], x -> UPPER(x))", "[\"A\",\"B\"]"),
+        ("SELECT FILTER(['a', 'bb'], x -> LENGTH(x) > 1)", "[\"bb\"]"),
+        ("SELECT REDUCE([1, 2, 3], 0, (a, x) -> a + x)", "6"),
+        // Empty arrays: `[]` for the element-wise functions, `init` for the fold.
+        // A NULL array is a recorded defect (see bug `lambda NULL array`), not an
+        // assertion here.
+        ("SELECT TRANSFORM([], x -> x)", "[]"),
+        ("SELECT REDUCE([], 5, (a, x) -> a + x)", "5"),
+        // A NULL predicate drops the element; a NULL accumulator is the whole result.
+        ("SELECT FILTER([1, 2, 3], x -> CASE WHEN x = 2 THEN NULL ELSE TRUE END)", "[1,3]"),
+        // A body that returns NULL makes the whole result SQL NULL (rendered empty).
+        ("SELECT REDUCE([1, 2, 3], 0, (a, x) -> CASE WHEN x = 2 THEN NULL ELSE a + x END)", ""),
+        // The result is an array: it chains into the array family.
+        ("SELECT ARRAY_SIZE(TRANSFORM([1, 2], x -> x))", "2"),
+    ] {
+        assert_eq!(harness.value(sql).await, expected, "{sql}");
+    }
+
+
+    // The documented argument shapes are enforced rather than guessed.
+    for (sql, message) in [
+        ("SELECT TRANSFORM([1, 2], (a, b) -> a)", "takes"),
+        ("SELECT REDUCE([1, 2], 0, x -> x)", "takes"),
+        ("SELECT FILTER([1, 2], x -> TRANSFORM([1], y -> y))", "nested lambda"),
+        ("SELECT FILTER([1, 2], x -> x)", "must be BOOLEAN"),
+    ] {
+        let error = harness
+            .0
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert!(error.contains(message), "{sql}: {error}");
+    }
+}
