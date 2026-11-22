@@ -62,7 +62,7 @@ use datafusion::sql::sqlparser::ast::{
     WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
 };
 
-use super::str_rewrite::projection_names;
+use super::query_names::projection_names;
 use crate::error::EmulatorError;
 
 /// Window functions whose default frame is the entire window, not the ANSI

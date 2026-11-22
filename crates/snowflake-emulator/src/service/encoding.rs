@@ -14,6 +14,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use serde_json::{Value, json};
 
+use crate::catalog::parse_time_nanos;
 use crate::error::EmulatorError;
 use chrono::Offset as _;
 
@@ -406,23 +407,6 @@ fn time_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, Emu
         return Ok(Arc::new(Int64Array::from(output)));
     }
     Ok(cast(&array, &DataType::Int64)?)
-}
-
-fn parse_time_nanos(value: &str) -> Option<i64> {
-    let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let parts = time.split(':').collect::<Vec<_>>();
-    if parts.len() != 3 {
-        return None;
-    }
-    let hours = parts[0].parse::<i64>().ok()?;
-    let minutes = parts[1].parse::<i64>().ok()?;
-    let seconds = parts[2].parse::<i64>().ok()?;
-    let mut text = fraction.to_string();
-    while text.len() < 9 {
-        text.push('0');
-    }
-    let nanos = text[..9].parse::<i64>().ok()?;
-    Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
 }
 
 pub fn wire_rowset(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {

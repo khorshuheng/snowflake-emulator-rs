@@ -33,6 +33,9 @@ pub use stage::{
     TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
 };
 pub use table::SnowflakeTable;
+// One parser for the `TIME`/`Time64` text form, shared with the wire encoder so
+// the two layers cannot disagree about it.
+pub(crate) use table::parse_time_nanos;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
 pub use view::{VIEW_SIDECAR, ViewDefinition};
 

@@ -549,7 +549,7 @@ fn time_assignment_expr(expr: Expr) -> DfResult<Expr> {
     Ok(expr)
 }
 
-fn parse_time_nanos(value: &str) -> Option<i64> {
+pub(crate) fn parse_time_nanos(value: &str) -> Option<i64> {
     let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
     let parts = time.split(':').collect::<Vec<_>>();
     if parts.len() != 3 {
