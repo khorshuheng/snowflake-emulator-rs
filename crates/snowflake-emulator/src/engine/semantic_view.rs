@@ -156,7 +156,7 @@ pub fn parse_create(sql: &str) -> Result<SemanticViewDefinition, EmulatorError> 
         name,
         ..Default::default()
     };
-    for item in split_top_level(tables) {
+    for item in text_scan::split_top_level_commas(tables) {
         definition.tables.push(parse_table(item)?);
     }
     if definition.tables.is_empty() {
@@ -175,7 +175,7 @@ pub fn parse_create(sql: &str) -> Result<SemanticViewDefinition, EmulatorError> 
     }
 
     if let Some(block) = find_block(body, "RELATIONSHIPS") {
-        for item in split_top_level(block) {
+        for item in text_scan::split_top_level_commas(block) {
             definition.relationships.push(parse_relationship(item)?);
         }
     }
@@ -185,7 +185,7 @@ pub fn parse_create(sql: &str) -> Result<SemanticViewDefinition, EmulatorError> 
         ("METRICS", Kind::Metric),
     ] {
         if let Some(block) = find_block(body, keyword) {
-            for item in split_top_level(block) {
+            for item in text_scan::split_top_level_commas(block) {
                 let definition_item = parse_definition(item)?;
                 match target {
                     Kind::Fact => definition.facts.push(definition_item),
@@ -565,37 +565,6 @@ fn matching_paren_bytes(text: &str, open: usize) -> Option<usize> {
     let open_index = text[..open].chars().count();
     text_scan::matching_paren(&characters, open_index)
         .map(|index| text_scan::byte_offset(&characters, index))
-}
-
-fn split_top_level(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut items = Vec::new();
-    let mut start = 0usize;
-    for (index, byte) in bytes.iter().enumerate() {
-        if let Some(inner) = quote {
-            if *byte == inner {
-                quote = None;
-            }
-            continue;
-        }
-        match byte {
-            b'\'' | b'"' => quote = Some(*byte),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                items.push(text[start..index].trim());
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = text[start..].trim();
-    if !tail.is_empty() {
-        items.push(tail);
-    }
-    items.into_iter().filter(|item| !item.is_empty()).collect()
 }
 
 fn take_identifier(text: &str) -> Option<(String, &str)> {
