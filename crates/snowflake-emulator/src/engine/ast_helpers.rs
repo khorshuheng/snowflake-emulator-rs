@@ -9,8 +9,10 @@
 
 use datafusion::sql::sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName,
+    ObjectName, TableFactor,
 };
+
+use crate::model::ident;
 
 /// `name(args)` as a plain, unfiltered function call.
 pub(crate) fn function_expr(name: &str, args: Vec<Expr>) -> Expr {
@@ -33,10 +35,60 @@ pub(crate) fn function_expr(name: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
+/// The name a row source is known by: its alias, or for a plain table its last
+/// identifier part.
+///
+/// `None` means the factor carries no name at all — a subquery or a table
+/// function without an alias — which is a property the callers test, not an
+/// error. `FLATTEN` and `SELECT` had one copy each and only one of them handled
+/// `TableFunction`, so a table function with an alias was reported as "needs an
+/// alias" in the reshaping paths while `FLATTEN` accepted it.
+pub(crate) fn factor_alias(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => Some(match alias {
+            Some(alias) => alias.name.value.clone(),
+            None => last_ident_value(name),
+        }),
+        TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
+            alias.as_ref().map(|alias| alias.name.value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Last identifier part, folded to lower case.
+///
+/// The storage key for an object is lower case (`ident::key_ident`), so a
+/// qualified reference generated from the table name has to be lower case to
+/// name the same object; the two copies this replaced disagreed about that, and
+/// the `SELECT` one was the case that the generated SQL depends on.
+fn last_ident_value(name: &ObjectName) -> String {
+    ident::idents(name)
+        .last()
+        .map(|ident| ident.value.to_lowercase())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::function_expr;
     use datafusion::sql::sqlparser::ast::{Expr, Value};
+
+    fn factor_of(sql: &str) -> datafusion::sql::sqlparser::ast::TableFactor {
+        use datafusion::sql::sqlparser::ast::{SetExpr, Statement};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("parses");
+        let Statement::Query(query) = statements.into_iter().next().expect("one statement") else {
+            panic!("not a query");
+        };
+        let SetExpr::Select(select) = *query.body else {
+            panic!("not a select");
+        };
+        let mut from = select.from;
+        from.remove(0).relation
+    }
 
     fn literal(text: &str) -> Expr {
         Expr::Value(Value::SingleQuotedString(text.to_string()).into())
@@ -52,5 +104,28 @@ mod tests {
     fn a_call_without_arguments_still_renders_parentheses() {
         let call = function_expr("row_number", Vec::new());
         assert_eq!(call.to_string(), "row_number()");
+    }
+
+    #[test]
+    fn a_table_is_named_by_its_alias_or_its_last_part() {
+        let unaliased = factor_of("SELECT 1 FROM db.schema.items");
+        assert_eq!(super::factor_alias(&unaliased).as_deref(), Some("items"));
+
+        let aliased = factor_of("SELECT 1 FROM db.items AS i");
+        assert_eq!(super::factor_alias(&aliased).as_deref(), Some("i"));
+    }
+
+    #[test]
+    fn a_table_function_with_an_alias_has_a_name() {
+        // `TABLE(FLATTEN(...)) f`: the copy in the select rewrites said `None`
+        // here, so an aliased table function was refused with "needs an alias".
+        let factor = factor_of("SELECT 1 FROM TABLE(FLATTEN(INPUT => a)) f");
+        assert_eq!(super::factor_alias(&factor).as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn a_subquery_without_an_alias_has_no_name() {
+        let factor = factor_of("SELECT 1 FROM (SELECT 1)");
+        assert_eq!(super::factor_alias(&factor), None);
     }
 }

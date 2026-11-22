@@ -44,6 +44,8 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
+use super::ast_helpers::factor_alias;
+
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
 use crate::engine::time_travel;
@@ -3154,19 +3156,6 @@ fn strip_hidden_projection(columns: &[String], inner: Query) -> Query {
         settings: None,
         format_clause: None,
         pipe_operators: Vec::new(),
-    }
-}
-
-fn factor_alias(factor: &TableFactor) -> Option<String> {
-    match factor {
-        TableFactor::Table { alias, name, .. } => Some(
-            alias
-                .as_ref()
-                .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name)),
-        ),
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
-        _ => None,
     }
 }
 

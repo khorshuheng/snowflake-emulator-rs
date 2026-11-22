@@ -31,7 +31,7 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
-use super::ast_helpers::function_expr;
+use super::ast_helpers::{factor_alias, function_expr};
 
 /// How the generated struct fields map onto Snowflake's output columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,21 +665,6 @@ fn split_spec(
 /// argument list as `<array expression>, '', FALSE, FALSE, 'BOTH'`.
 fn generator_call(spec: &Spec) -> Expr {
     function_expr("sf_flatten_list", spec.args.clone())
-}
-
-fn factor_alias(factor: &TableFactor) -> Option<String> {
-    match factor {
-        TableFactor::Table { name, alias, .. } => Some(
-            alias
-                .as_ref()
-                .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name)),
-        ),
-        TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
-            alias.as_ref().map(|alias| alias.name.value.clone())
-        }
-        _ => None,
-    }
 }
 
 fn attach_alias(factor: &mut TableFactor, alias: &str) {
