@@ -364,9 +364,10 @@ async fn listagg_keeps_distinct_and_its_empty_string_rules() {
         ),
         // NULLs are skipped, so the all-NULL group is the empty string.
         ("SELECT LISTAGG(ny) FROM t", ""),
-        // A group with no rows keeps the aggregate's NULL, which `COUNT(*)`
-        // distinguishes from the all-NULL case above.
-        ("SELECT LISTAGG(x) IS NULL FROM t WHERE 1 = 0", "true"),
+        // A group with no rows is the empty string too: live answers
+        // `LISTAGG(x, ',')` over `WHERE 1 = 0` with `''`.
+        ("SELECT LISTAGG(x) FROM t WHERE 1 = 0", ""),
+        ("SELECT LISTAGG(x) IS NULL FROM t WHERE 1 = 0", "false"),
         // A non-string expression is cast, as the page requires.
         ("SELECT LISTAGG(v, '-') FROM d", "10.00-20.00-21.00"),
     ];
@@ -922,4 +923,77 @@ async fn agg_names_a_metric_in_a_semantic_view() {
 
     // Outside a semantic view `AGG` has nothing to name.
     check_errors(&mut harness, &[("SELECT AGG(1)", "Invalid function 'agg'")]).await;
+}
+
+/// The aggregate result *types* a live account reports, which the pages either
+/// leave implicit or state differently.
+#[tokio::test]
+async fn aggregate_types_match_a_live_account() {
+    let mut harness = harness().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE typed_aggs (\
+               a NUMBER(10,0), b NUMBER(2,0), c NUMBER(10,2), d INT)",
+        )
+        .await;
+    harness
+        .exec("INSERT INTO typed_aggs VALUES (6, 6, 6.5, 6)")
+        .await;
+    // `BITAND_AGG` keeps the input's integer width (the page says 38,0);
+    // `HASH_AGG` is `NUMBER(19,0)`; `SKEW` is FLOAT and `KURTOSIS` NUMBER(38,12).
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT SYSTEM$TYPEOF(BITAND_AGG(a)) FROM typed_aggs",
+            "NUMBER(10,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(BITAND_AGG(b)) FROM typed_aggs",
+            "NUMBER(2,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(BITAND_AGG(c)) FROM typed_aggs",
+            "NUMBER(8,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(BITAND_AGG(d)) FROM typed_aggs",
+            "NUMBER(38,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(BITOR_AGG(a)) FROM typed_aggs",
+            "NUMBER(10,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(BITXOR_AGG(a)) FROM typed_aggs",
+            "NUMBER(10,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(HASH_AGG(a)) FROM typed_aggs",
+            "NUMBER(19,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(SKEW(c)) FROM typed_aggs",
+            "FLOAT[DOUBLE]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(KURTOSIS(c)) FROM typed_aggs",
+            "NUMBER(38,12)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(COUNT_IF(a > 0)) FROM typed_aggs",
+            "NUMBER(13,0)[SB1]",
+        ),
+        (
+            "SELECT SYSTEM$TYPEOF(COUNT(*)) FROM typed_aggs",
+            "NUMBER(18,0)[SB1]",
+        ),
+    ];
+    check(&mut harness, cases).await;
+
+    // The hash is signed, so it fits the declared 19 digits.
+    let hash = harness.exec("SELECT HASH_AGG(a) FROM typed_aggs").await;
+    let value = rows(&hash)[0][0].clone();
+    assert!(
+        value.trim_start_matches('-').len() <= 19,
+        "HASH_AGG {value} does not fit NUMBER(19,0)"
+    );
 }

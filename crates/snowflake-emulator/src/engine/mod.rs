@@ -4615,11 +4615,18 @@ impl Engine {
             };
             let declared = match declared {
                 Some(declared) => Some(declared),
-                None => match (bare, schema) {
-                    // An aggregate's type comes from its own family, not from
-                    // the Arrow type of the result expression.
-                    (LogicalExpr::AggregateFunction(function), Some(schema)) => {
-                        aggregate_function_type(function, schema)
+                None => match bare {
+                    // An aggregate's type comes from its own family, and its
+                    // arguments are typed against the aggregate's *input*, not
+                    // against the projection's schema (which holds the
+                    // aggregate's output column, not the source columns).
+                    LogicalExpr::AggregateFunction(function) => {
+                        let aggregate_schema = derived_from.map(|input| match input {
+                            LogicalPlan::Aggregate(aggregate) => aggregate.input.schema(),
+                            other => other.schema(),
+                        });
+                        aggregate_schema
+                            .and_then(|schema| aggregate_function_type(function, schema))
                     }
                     _ => None,
                 },
@@ -7288,6 +7295,43 @@ fn aggregate_function_type(
     // `OBJECT_AGG` is the semi-structured aggregate.
     if let Some(snowflake_type) = json_udf::function_type(name) {
         return Some(snowflake_type);
+    }
+    // The aggregates whose declared type is fixed or derived from the *argument
+    // type* rather than from a family rule above.
+    if let Some(argument_type) = function
+        .params
+        .args
+        .first()
+        .and_then(|argument| argument.get_type(schema).ok())
+    {
+        match name.to_ascii_lowercase().as_str() {
+            "sf_agg_bit_and" | "sf_agg_bit_or" | "sf_agg_bit_xor" => {
+                return Some(SnowflakeType::Number {
+                    precision: agg_udf::integer_digits(&argument_type),
+                    scale: 0,
+                });
+            }
+            "sf_agg_skew" => return Some(SnowflakeType::Float),
+            "sf_agg_kurtosis" => {
+                return Some(
+                    if matches!(argument_type, DataType::Float32 | DataType::Float64) {
+                        SnowflakeType::Float
+                    } else {
+                        SnowflakeType::Number {
+                            precision: crate::model::types::MAX_PRECISION,
+                            scale: 12,
+                        }
+                    },
+                );
+            }
+            "sf_codec_hash_agg" => {
+                return Some(SnowflakeType::Number {
+                    precision: 19,
+                    scale: 0,
+                });
+            }
+            _ => {}
+        }
     }
     // `COUNT` and `COUNT_IF` are counters, not derived from their argument
     // (live: `COUNT(*)` and `COUNT(x)` are `NUMBER(18,0)`, `COUNT_IF` is

@@ -281,16 +281,20 @@ a `0xFF` marker. Bucket and bit arithmetic match the documented examples exactly
 
 ### 6.3 Smaller choices
 
-| Behaviour | Emulator | Doc |
+Everything in this table was settled against a live Snowflake account rather than
+the pages alone; where the two disagreed the account won.
+
+| Behaviour | Emulator (= live) | Notes |
 |---|---|---|
-| `COUNT_IF` with rows but no match | `0` | `functions/count_if`'s summary says "or NULL if no records satisfy the condition", which reads as the empty-group case; COUNT semantics are used. [open] |
-| `KURTOSIS` scale for fixed-point input | 12 | The page's example prints twelve decimals for both INTEGER and `DECIMAL(10,2)` input, and only says "DECIMAL". [inferred] |
-| `SKEW` last digits | the formula's exact value | The page's example prints `-2.236069766`; the formula gives `-2.2360680`. The test asserts the leading digits. [inferred] |
-| `OBJECT_AGG` key type | a non-VARCHAR key is coerced to its text | `functions/object_agg`: "key must be a VARCHAR" |
+| `COUNT_IF` with rows but no match | `0` | `functions/count_if` says "or NULL if no records satisfy the condition"; live answers `0`, so COUNT semantics are used. |
+| `KURTOSIS` for fixed-point input | `NUMBER(38,12)` | Live: `NUMBER(38,12)` for both INTEGER and `DECIMAL(10,2)` input; `FLOAT` input gives `FLOAT`. |
+| `SKEW` | `FLOAT` | Live answers `FLOAT[DOUBLE]`; the value is the formula's own, and the page's example rounds its last digits. |
+| `BITAND_AGG`/`BITOR_AGG`/`BITXOR_AGG` | `NUMBER(p - s, 0)` of the input (`INT` → 38) | Live: `NUMBER(10,0)`→(10,0), `NUMBER(2,0)`→(2,0), `NUMBER(10,2)`→(8,0) — the input's integer width, not the page's "NUMBER(38,0)". |
+| `HASH_AGG` | a deterministic signed 64-bit hash of the type-tagged values; `NUMBER(19,0)` | Live declares `NUMBER(19,0)` (and a signed value); the specific hash is not reproducible, which the page allows. |
+| `OBJECT_AGG` key type | a non-VARCHAR key is coerced to its text | `functions/object_agg`: "key must be a VARCHAR". |
 | `MINHASH(k, DISTINCT expr)` | parse error | The syntax allows a leading `DISTINCT` inside the argument list; sqlparser cannot read it there, and the page says it has no effect, so `MINHASH(k, expr)` is equivalent. |
-| `HASH_AGG` value and precision | a deterministic 64-bit hash of the type-tagged values; `NUMBER(38, 0)` | Not Snowflake's specific hash (not reproducible); the page declares `NUMBER(19, 0)`. |
 | `MAX_BY`/`MIN_BY` state | the `(by, value)` pairs as text, so a merge can compare them | Affects only a multi-partition merge, which the engine does not run (`target_partitions = 1`). |
-| `LISTAGG` with a zero-row group | `''` for an all-NULL group, NULL when the group has no rows | "If the input is empty, an empty string is returned". A zero-row group is the aggregate's NULL, which the pre-existing `tests/connector/test_string_functions.py::test_listagg` pins; the sentence reads as the all-NULL case. [open] |
+| `LISTAGG` with a zero-row group | `''` | Live answers `''` for both the all-NULL group and the group with no rows, matching "If the input is empty, an empty string is returned". |
 
 ---
 

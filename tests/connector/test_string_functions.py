@@ -349,9 +349,9 @@ def test_listagg(connection):
         # Per group: an all-NULL group is '' (not NULL) …
         cursor.execute("SELECT g, LISTAGG(v, ',') FROM str_listagg GROUP BY g ORDER BY g")
         assert cursor.fetchall() == [(1, "a,b"), (2, "")]
-        # … while a group with no rows is NULL.
+        # … and a group with no rows is the empty string too (live).
         cursor.execute("SELECT LISTAGG(v, ',') FROM str_listagg WHERE g = 99")
-        assert cursor.fetchone()[0] is None
+        assert cursor.fetchone()[0] == ""
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_listagg")
 

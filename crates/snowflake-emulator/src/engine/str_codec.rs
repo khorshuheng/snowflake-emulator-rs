@@ -1027,10 +1027,11 @@ impl datafusion::logical_expr::Accumulator for HashAccumulator {
 
     fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
         let value = if self.saw_row { avalanche(self.sum) } else { 0 };
-        // A positive decimal, matching the declared `NUMBER(19,0)`; the hash is
-        // an internal value, so only its width is a fidelity question.
+        // Signed, so the value fits the declared `NUMBER(19,0)`; live's hash is
+        // a signed 64-bit value too (ours is a different hash, which the page
+        // allows — it documents the value as unstable).
         Ok(datafusion::common::ScalarValue::Decimal128(
-            Some(i128::from(value)),
+            Some(i128::from(value as i64)),
             19,
             0,
         ))

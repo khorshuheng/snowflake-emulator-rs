@@ -401,11 +401,16 @@ impl AggregateUDFImpl for AggUdaf {
             },
             Agg::Skew => DataType::Float64,
             Agg::BoolAnd | Agg::BoolOr | Agg::BoolXor => DataType::Boolean,
-            // `functions/bitand_agg`: "The data type of the returned value is
-            // NUMBER(38, 0)."
-            Agg::BitAnd | Agg::BitOr | Agg::BitXor => {
-                DataType::Decimal128(crate::model::types::MAX_PRECISION, 0)
-            }
+            // Live returns the *input's* integer width with scale 0:
+            // `BITAND_AGG(NUMBER(10,0))` is `NUMBER(10,0)`, `BITAND_AGG(NUMBER(10,2))`
+            // is `NUMBER(8,0)` and an `INT` (which is `NUMBER(38,0)`) stays 38.
+            Agg::BitAnd | Agg::BitOr | Agg::BitXor => DataType::Decimal128(
+                arg_types
+                    .first()
+                    .map(integer_digits)
+                    .unwrap_or(crate::model::types::MAX_PRECISION),
+                0,
+            ),
             Agg::ListAgg => DataType::Utf8,
         })
     }
@@ -493,6 +498,11 @@ impl AggregateUDFImpl for AggUdaf {
             Agg::BitAnd | Agg::BitOr | Agg::BitXor => Box::new(BitAccumulator {
                 function: self.function,
                 value: None,
+                precision: args
+                    .expr_fields
+                    .first()
+                    .map(|field| integer_digits(field.data_type()))
+                    .unwrap_or(crate::model::types::MAX_PRECISION),
             }),
             Agg::ListAgg => {
                 // With `WITHIN GROUP (ORDER BY …)` DataFusion prepends the
@@ -1214,6 +1224,8 @@ impl Accumulator for BoolAccumulator {
 struct BitAccumulator {
     function: Agg,
     value: Option<i128>,
+    /// The declared `NUMBER(precision, 0)`, which `evaluate` must produce.
+    precision: u8,
 }
 
 fn round_to_integer(value: f64) -> Option<i128> {
@@ -1255,6 +1267,18 @@ fn cell_integer(array: &ArrayRef, row: usize) -> Option<i128> {
     }
 }
 
+/// The integer digits an aggregate keeps: `NUMBER(p,s)` has `p - s`, an Arrow
+/// integer is Snowflake's `NUMBER(38,0)`.
+pub(crate) fn integer_digits(data_type: &DataType) -> u8 {
+    match data_type {
+        DataType::Decimal128(precision, scale) => {
+            let digits = i16::from(*precision) - i16::from(*scale).max(0);
+            u8::try_from(digits.max(1)).unwrap_or(crate::model::types::MAX_PRECISION)
+        }
+        _ => crate::model::types::MAX_PRECISION,
+    }
+}
+
 impl Accumulator for BitAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let Some(column) = values.first() else {
@@ -1276,10 +1300,8 @@ impl Accumulator for BitAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(match self.value {
-            Some(value) => {
-                ScalarValue::Decimal128(Some(value), crate::model::types::MAX_PRECISION, 0)
-            }
-            None => ScalarValue::Decimal128(None, crate::model::types::MAX_PRECISION, 0),
+            Some(value) => ScalarValue::Decimal128(Some(value), self.precision, 0),
+            None => ScalarValue::Decimal128(None, self.precision, 0),
         })
     }
 
@@ -1346,8 +1368,9 @@ struct ListAggAccumulator {
     delimiter: String,
     /// `(sort key, value)`. Unordered calls store a `None` key.
     pairs: Vec<(Option<ScalarValue>, String)>,
-    /// Rows seen, including those whose value was NULL: it separates "no rows"
-    /// (NULL) from "rows, all NULL" (the empty string).
+    /// Rows seen, including those whose value was NULL. Both "no rows" and
+    /// "rows, all NULL" answer with the empty string (live), so this only drives
+    /// whether any value was collected.
     rows: u64,
 }
 
@@ -1399,8 +1422,11 @@ impl Accumulator for ListAggAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        // A group with no rows is the empty string, not NULL: live answers
+        // `LISTAGG(x, ',')` over `WHERE 1 = 0` with `''`, the docs' "If the input
+        // is empty, an empty string is returned".
         if self.rows == 0 {
-            return Ok(ScalarValue::Utf8(None));
+            return Ok(ScalarValue::Utf8(Some(String::new())));
         }
         if let Some(options) = self.sort {
             self.pairs
