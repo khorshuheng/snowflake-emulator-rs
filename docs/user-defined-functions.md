@@ -384,6 +384,13 @@ parser error. `SHOW FUNCTIONS` is emulator output — it has to be, because
 DataFusion's version reads `information_schema.parameters` and reports the wrong
 shape anyway.
 
+**§9.0 — a body whose expression holds a subquery.** ✅ fixed in the same
+release: the function pass lifts each scalar subquery out of the expression,
+rewrites it as its own statement (views expanded, calls inlined) and puts it
+back, so `AS '(SELECT a FROM one_view) + 1'` works. The view pass still does not
+walk projection subqueries — that remains the general limitation, worked around
+here rather than in `select_rewrite`.
+
 **P4 — scalar calls.** ✅ `engine/udf_rewrite.rs`: argument-type resolution
 (§5.3), defaults, named arguments, inlining, namespace qualification, recursion
 guard. The pass runs on both sides of the view pass, and on `DELETE` and `MERGE`
@@ -483,11 +490,6 @@ missing, not a parser error and not silence:
 
 ## 9. Open questions
 
-0. **A body that reads an expression-position subquery containing a view.** The
-   view pass walks a query's row sources, not the scalar subqueries in a
-   projection, so `AS 'SELECT b FROM v'` works (the body is rewritten as a
-   query) while an expression body with a subquery over a view does not. A third
-   round of the two passes would fix it; nothing depends on it today.
 1. **Correlated UDTF arguments.** P5 shipped the uncorrelated case and refuses
    the correlated one by name (§5.8). Options to finish it: (a) keep the named
    error; (b) execute the body per distinct argument tuple and join back — the

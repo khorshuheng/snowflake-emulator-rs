@@ -697,6 +697,7 @@ async fn prepare_body(
     // pass, which walks a query's row sources but not the scalar subqueries in a
     // projection.
     if let Expr::Subquery(query) = &mut body {
+        prepare_query_subqueries(session, query, in_flight, depth).await?;
         let mut statement = Statement::Query(query.clone());
         select_rewrite::rewrite_statement(session, &mut statement).await?;
         Box::pin(expand_at_depth(
@@ -715,6 +716,10 @@ async fn prepare_body(
         *query = expanded;
         return Ok(PreparedBody::Scalar(Box::new(body)));
     }
+    // A scalar subquery inside the expression is invisible to the view pass,
+    // which walks a query's row sources but not the subqueries in a projection
+    // (§9.0), so they are rewritten here, one at a time.
+    rewrite_nested_subqueries(session, &mut body, in_flight, depth).await?;
     let text = format!("SELECT {body}");
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &text).map_err(|error| {
         EmulatorError::Sql(format!(
@@ -757,6 +762,7 @@ async fn prepare_table_body(
     };
     let mut query = body_query(definition)?;
     check_column_count(&query, columns, definition)?;
+    prepare_query_subqueries(session, &mut query, in_flight, depth).await?;
     pin_current_namespace(
         &mut query,
         &resolved.database_display,
@@ -856,6 +862,135 @@ fn table_alias(
         .map(|column| datafusion::sql::sqlparser::ast::TableAliasColumnDef::from_name(&column.name))
         .collect();
     Some(alias)
+}
+
+/// Marker that stands in for a scalar subquery while it is rewritten.
+///
+/// A quoted identifier rather than a placeholder, so it cannot be confused with a
+/// bind parameter (`$1`, `:name`) that is rewritten to `?` later.
+const SUBQUERY_MARKER: &str = "__sf_udf_subquery_";
+
+/// Rewrite the scalar subqueries inside one query, so a view they read is
+/// expanded and a call they make is inlined.
+async fn prepare_query_subqueries(
+    session: &Session,
+    query: &mut Query,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), EmulatorError> {
+    Box::pin(rewrite_nested_subqueries(session, query, in_flight, depth)).await
+}
+
+async fn rewrite_nested_subqueries<T: VisitMut>(
+    session: &Session,
+    node: &mut T,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), EmulatorError> {
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
+    let mut taken = take_subqueries(node);
+    if taken.is_empty() {
+        return Ok(());
+    }
+    for query in &mut taken {
+        // A query may nest another scalar subquery; the recursion is one level
+        // per real nesting, not one per rewrite round.
+        Box::pin(rewrite_nested_subqueries(
+            session,
+            query,
+            in_flight,
+            depth + 1,
+        ))
+        .await?;
+        let mut statement = Statement::Query(Box::new(query.clone()));
+        select_rewrite::rewrite_statement(session, &mut statement).await?;
+        Box::pin(expand_at_depth(
+            session,
+            &mut statement,
+            in_flight,
+            depth + 1,
+        ))
+        .await?;
+        if let Statement::Query(expanded) = statement {
+            *query = *expanded;
+        }
+    }
+    restore_subqueries(node, taken)
+}
+
+/// Lift every scalar subquery out of `node`, leaving markers behind.
+fn take_subqueries<T: VisitMut>(node: &mut T) -> Vec<Query> {
+    let mut taker = SubqueryTaker { taken: Vec::new() };
+    let _ = node.visit(&mut taker);
+    taker.taken
+}
+
+fn restore_subqueries<T: VisitMut>(node: &mut T, taken: Vec<Query>) -> Result<(), EmulatorError> {
+    let mut restorer = SubqueryRestorer {
+        taken,
+        leftover: false,
+    };
+    let _ = node.visit(&mut restorer);
+    if restorer.leftover {
+        return Err(EmulatorError::Sql(
+            "a nested subquery could not be restored".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+struct SubqueryTaker {
+    taken: Vec<Query>,
+}
+
+impl VisitorMut for SubqueryTaker {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // Replace through a tempororary so the borrow of `expr` ends first.
+        if matches!(expr, Expr::Subquery(_)) {
+            let replaced = std::mem::replace(
+                expr,
+                Expr::Identifier(Ident::with_quote(
+                    '"',
+                    format!("{SUBQUERY_MARKER}{}", self.taken.len()),
+                )),
+            );
+            if let Expr::Subquery(query) = replaced {
+                self.taken.push(*query);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct SubqueryRestorer {
+    taken: Vec<Query>,
+    leftover: bool,
+}
+
+impl VisitorMut for SubqueryRestorer {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let Expr::Identifier(ident) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(index) = ident.value.strip_prefix(SUBQUERY_MARKER) else {
+            return ControlFlow::Continue(());
+        };
+        match index
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| (index < self.taken.len()).then(|| self.taken[index].clone()))
+        {
+            Some(query) => *expr = Expr::Subquery(Box::new(query)),
+            None => self.leftover = true,
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The single expression of a `SELECT <expr>`.

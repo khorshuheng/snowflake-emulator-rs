@@ -1179,3 +1179,22 @@ async fn information_schema_functions_lists_a_temporary_function_for_its_session
         .is_empty()
     );
 }
+
+#[tokio::test]
+async fn an_expression_body_may_read_a_view() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base (a NUMBER)").await;
+    harness.exec("INSERT INTO base VALUES (5)").await;
+    harness
+        .exec("CREATE VIEW one_row AS SELECT a FROM base WHERE a = 5")
+        .await;
+    // The view sits in a *scalar subquery* inside the expression, which the view
+    // pass does not walk; the function pass rewrites it before wrapping (§9.0).
+    harness
+        .exec("CREATE FUNCTION from_view_plus() RETURNS NUMBER AS '(SELECT a FROM one_row) + 1'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT from_view_plus() AS v").await),
+        vec![vec!["6".to_string()]]
+    );
+}
