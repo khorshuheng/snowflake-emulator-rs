@@ -29,6 +29,7 @@ use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 
+use super::text_scan::matching_paren;
 use crate::engine::session::Session;
 use crate::error::EmulatorError;
 
@@ -105,7 +106,9 @@ fn find_clause(sql: &str) -> Result<Option<Found>, EmulatorError> {
                     "RESAMPLE must be followed by a parenthesised clause".to_string(),
                 ));
             }
-            let close = matching_paren(&characters, open)?;
+            let close = matching_paren(&characters, open).ok_or_else(|| {
+                EmulatorError::Sql("RESAMPLE clause is missing its closing parenthesis".to_string())
+            })?;
             let clause_text: String = characters[open + 1..close].iter().collect();
             let clause = parse_clause(&clause_text)?;
             let (factor_start, factor, alias) = factor_before(&characters, start)?;
@@ -127,37 +130,6 @@ fn byte_offset(characters: &[char], index: usize) -> usize {
         .iter()
         .map(|character| character.len_utf8())
         .sum()
-}
-
-fn matching_paren(characters: &[char], open: usize) -> Result<usize, EmulatorError> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut index = open;
-    while index < characters.len() {
-        let character = characters[index];
-        if let Some(inner) = quote {
-            if character == inner {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    Err(EmulatorError::Sql(
-        "RESAMPLE clause is missing its closing parenthesis".to_string(),
-    ))
 }
 
 /// The object reference (and optional alias) that `RESAMPLE` applies to.

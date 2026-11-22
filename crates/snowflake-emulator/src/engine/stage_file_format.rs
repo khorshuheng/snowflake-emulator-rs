@@ -8,6 +8,7 @@ use datafusion::sql::sqlparser::ast::helpers::key_value_options::{
     KeyValueOptionKind, KeyValueOptions,
 };
 
+use super::text_scan::matching_paren;
 use crate::catalog::{StageFileFormat, StageFileType};
 use crate::engine::sql_value_string;
 use crate::error::EmulatorError;
@@ -346,48 +347,6 @@ fn skip_space(characters: &[char], mut index: usize) -> usize {
         index += 1;
     }
     index
-}
-
-fn matching_paren(characters: &[char], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut single = false;
-    let mut double = false;
-    let mut index = start;
-    while index < characters.len() {
-        let character = characters[index];
-        if single {
-            if character == '\'' {
-                if characters.get(index + 1) == Some(&'\'') {
-                    index += 2;
-                    continue;
-                }
-                single = false;
-            }
-            index += 1;
-            continue;
-        }
-        if double {
-            if character == '"' {
-                double = false;
-            }
-            index += 1;
-            continue;
-        }
-        match character {
-            '\'' => single = true,
-            '"' => double = true,
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
 }
 
 /// Rewrite `A=1 B=2` as `A=1, B=2` when the options are space separated.

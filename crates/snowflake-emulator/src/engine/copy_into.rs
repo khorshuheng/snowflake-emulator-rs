@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::text_scan::matching_paren;
 use chrono::{
     Datelike as _, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _, Timelike as _, Utc,
 };
@@ -156,48 +157,6 @@ fn find_top_level_word(characters: &[char], word: &str) -> Option<(usize, usize)
 
 fn is_word_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_' || character == '$'
-}
-
-fn matching_paren(characters: &[char], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut single = false;
-    let mut double = false;
-    let mut index = start;
-    while index < characters.len() {
-        let character = characters[index];
-        if single {
-            if character == '\'' {
-                if characters.get(index + 1) == Some(&'\'') {
-                    index += 2;
-                    continue;
-                }
-                single = false;
-            }
-            index += 1;
-            continue;
-        }
-        if double {
-            if character == '"' {
-                double = false;
-            }
-            index += 1;
-            continue;
-        }
-        match character {
-            '\'' => single = true,
-            '"' => double = true,
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
 }
 
 /// `ON_ERROR` policy.

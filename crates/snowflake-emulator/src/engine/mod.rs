@@ -43,6 +43,7 @@ mod str_rewrite;
 mod str_semantics;
 mod str_split;
 mod str_udf;
+mod text_scan;
 mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;

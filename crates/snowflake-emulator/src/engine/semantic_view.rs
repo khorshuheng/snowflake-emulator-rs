@@ -23,6 +23,7 @@ use datafusion::sql::sqlparser::ast::{Expr, TableFactor};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
+use super::text_scan::{self, byte_offset};
 use crate::catalog::CatalogStore;
 use crate::catalog::{LogicalTable, NamedDefinition, Relationship, SemanticViewDefinition};
 use crate::engine::session::Session;
@@ -250,7 +251,7 @@ fn parse_table(item: &str) -> Result<LogicalTable, EmulatorError> {
     if let Some(start) = find_word(text, "PRIMARY") {
         let after = &text[start..];
         if let Some(open) = after.find('(')
-            && let Some(close) = matching_paren(after, open)
+            && let Some(close) = matching_paren_bytes(after, open)
         {
             primary_key = after[open + 1..close]
                 .split(',')
@@ -331,7 +332,7 @@ fn split_alias_columns(text: &str) -> Result<(String, Vec<String>), EmulatorErro
     let text = text.trim();
     match text.find('(') {
         Some(open) => {
-            let close = matching_paren(text, open)
+            let close = matching_paren_bytes(text, open)
                 .ok_or_else(|| EmulatorError::Sql(format!("unbalanced parentheses in '{text}'")))?;
             let alias = text[..open].trim().trim_matches('"').to_string();
             let columns = text[open + 1..close]
@@ -488,7 +489,7 @@ fn find_block<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     let position = find_word(text, keyword)?;
     let after = &text[position + keyword.len()..];
     let open = after.find('(')?;
-    let close = matching_paren(after, open)?;
+    let close = matching_paren_bytes(after, open)?;
     Some(&after[open + 1..close])
 }
 
@@ -554,39 +555,16 @@ fn find_word_sequence(text: &str, keyword: &str) -> Option<usize> {
     None
 }
 
-fn byte_offset(characters: &[char], index: usize) -> usize {
-    characters[..index]
-        .iter()
-        .map(|character| character.len_utf8())
-        .sum()
-}
-
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
+/// Byte offset of the `)` closing the `(` at byte `open`.
+///
+/// The scanning rules live in [`super::text_scan`]; this only translates
+/// between the byte offsets this module slices with and the character indices
+/// the scan counts in.
+fn matching_paren_bytes(text: &str, open: usize) -> Option<usize> {
     let characters: Vec<char> = text.chars().collect();
     let open_index = text[..open].chars().count();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for index in open_index..characters.len() {
-        let character = characters[index];
-        if let Some(inner) = quote {
-            if character == inner {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(byte_offset(&characters, index));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    text_scan::matching_paren(&characters, open_index)
+        .map(|index| text_scan::byte_offset(&characters, index))
 }
 
 fn split_top_level(text: &str) -> Vec<&str> {
