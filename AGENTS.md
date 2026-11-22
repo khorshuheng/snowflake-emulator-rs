@@ -113,7 +113,16 @@ tools/lane.sh release 1            # warns about commits not in main
 A slot is claimed by an atomic `mkdir` under `.claims/`, so two lanes cannot
 take the same one; `acquire` resets the slot to `main` and refuses a dirty tree
 unless `--force` is given. `tools/lane.sh setup` creates missing slots and warms
-them (that is the only time the ~8 min build is paid again).
+them - the only time the ~8 min build is paid again. It warms **one slot at a
+time**: two full builds in parallel exhausted this machine's 62 GB (three OOM
+kills, both slots half-built), and the failure looks like a slow build rather
+than a killed one.
+
+Measured in a warm slot (`lane-2`, this machine): `make test` with nothing
+changed is 5 s; one touched source file is 30 s, because the sixteen test
+binaries relink. That is the number a lane pays per edit; a fresh worktree pays
+~8 min and ~23 GB for the same first build (a slot's `target/` is ~23 GB, not
+the main checkout's ~110 GB, which still holds artifacts from before mold).
 
 Rules that keep the pool honest:
 

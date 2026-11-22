@@ -92,14 +92,20 @@ cmd_acquire() {
 reset_slot() {
   local n=$1 force=$2 path branch
   path=$(slot_path "$n"); branch=$(slot_branch "$n")
-  local flags=(-C)
-  [ "$force" -eq 1 ] && flags+=(--discard-changes)
-  # `switch -C` recreates the slot branch at the base commit, so a slot never
-  # carries a previous lane's commits into the next one.
-  if ! git -C "$path" switch "${flags[@]}" "$branch" "$BASE" >/dev/null 2>&1; then
-    printf 'lane: slot %s is not clean; `reset %s --force` discards its work\n' "$n" "$n" >&2
+  # Check dirtiness explicitly: `switch -C` to the commit the slot is already on
+  # changes no file, so it happily succeeds and leaves a lane's scratch edit in
+  # place - the slot then hands a dirty tree to the next lane.
+  if [ -n "$(git -C "$path" status --porcelain)" ] && [ "$force" -eq 0 ]; then
+    printf 'lane: slot %s is not clean; `reset %s --force` discards its work:\n' "$n" "$n" >&2
+    git -C "$path" status --short >&2
     return 1
   fi
+  # `-C <branch> <base>` recreates the slot branch at the base commit, so a slot
+  # never carries a previous lane's commits into the next one. `-C` takes its
+  # argument immediately, so options go before it.
+  local discard=()
+  [ "$force" -eq 1 ] && discard=(--discard-changes)
+  git -C "$path" switch --quiet "${discard[@]}" -C "$branch" "$BASE" >/dev/null || return 1
   git -C "$path" clean -fdq
 }
 
@@ -141,18 +147,38 @@ cmd_setup() {
   for n in $(seq 1 "$SLOTS"); do
     path=$(slot_path "$n"); branch=$(slot_branch "$n")
     if [ -d "$path" ]; then
-      printf 'lane: slot %s already exists at %s\n' "$n" "$path"
       continue
     fi
     git -C "$REPO" worktree add -B "$branch" "$path" "$BASE" >/dev/null
     printf 'lane: created %s on %s\n' "$path" "$branch"
-    # Warm the two caches a lane needs: the Rust test binaries and the Python
-    # venv. Both are per-worktree, so this is the one cost a pool cannot share.
-    ( cd "$path" && cargo nextest run --locked --no-run >/dev/null 2>&1 \
-        && make setup-python >/dev/null 2>&1 ) &
   done
-  wait
+  # Warm the two caches a lane needs: the Rust test binaries and the Python
+  # venv. Both are per-worktree, so this is the one cost a pool cannot share.
+  #
+  # Sequentially, and with a job cap: two full builds at once exhausted 62 GB of
+  # RAM here (three OOM kills, both slots left half-built), which is a silent
+  # failure because the build itself only fails under memory pressure.
+  for n in $(seq 1 "$SLOTS"); do
+    warm_slot "$n"
+  done
   cmd_list
+}
+
+warm_slot() {
+  local n=$1 path
+  path=$(slot_path "$n")
+  [ -d "$path" ] || die "slot $n does not exist"
+  # Always run the build: it is idempotent (a warm slot finishes in ~2 s) and a
+  # cheaper test - "is there an http_session binary?" - called a half-built slot
+  # warm after the OOM kills above, which then failed inside a lane's first turn.
+  printf 'lane: warming slot %s (idempotent; ~8 min from cold, %s jobs)\n' "$n" "${LANE_JOBS:-12}"
+  ( cd "$path" && cargo nextest run --locked --no-run -j "${LANE_JOBS:-12}" ) \
+    || die "slot $n: cargo nextest --no-run failed"
+  if [ ! -d "$path/.venv" ]; then
+    ( cd "$path" && make setup-python ) \
+      || die "slot $n: make setup-python failed"
+  fi
+  printf 'lane: slot %s is warm (%s)\n' "$n" "$(du -sh "$path/target" 2>/dev/null | cut -f1)"
 }
 
 case "${1:-list}" in
@@ -160,6 +186,6 @@ case "${1:-list}" in
   acquire) shift; cmd_acquire "$@" ;;
   reset) shift; cmd_reset "$@" ;;
   release) shift; cmd_release "$@" ;;
-  setup) shift; cmd_setup "$@" ;;
+  setup|warm) shift; cmd_setup "$@" ;;
   *) die "unknown command ${1}; try list|acquire|reset|release|setup" ;;
 esac
