@@ -994,6 +994,32 @@ def test_empty_results_still_describe_their_columns(connection):
     assert cursor.fetchall() == [("Statement executed successfully.",)]
 
 
+def test_quoted_alias_and_show_filter_reach_the_client(connection):
+    """A quoted alias is reported as written, and `SHOW … LIKE` filters.
+
+    Both are name-addressed by clients: a `DictCursor` key or a pandas label has
+    to match what Snowflake reports, and a filter that returns everything is
+    indistinguishable from "no filter" until someone counts the rows.
+    """
+    import snowflake.connector
+
+    cursor = connection.cursor()
+    cursor.execute('SELECT 1 AS "Mixed Case", 2 AS plain')
+    assert [column.name for column in cursor.description] == ["Mixed Case", "PLAIN"]
+    dict_cursor = connection.cursor(snowflake.connector.DictCursor)
+    dict_cursor.execute('SELECT 1 AS "Mixed Case"')
+    assert list(dict_cursor.fetchone()) == ["Mixed Case"]
+
+    cursor.execute("CREATE OR REPLACE TABLE like_filter_t (i INT)")
+    try:
+        cursor.execute("SHOW TABLES LIKE 'LIKE_FILTER_T'")
+        assert [row[0] for row in cursor.fetchall()] == ["LIKE_FILTER_T"]
+        cursor.execute("SHOW TABLES LIKE 'LIKE_FILTER_NOPE'")
+        assert cursor.fetchall() == []
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS like_filter_t")
+
+
 def test_update_from_keeps_unassigned_columns_and_offsets(connection):
     """`UPDATE … FROM` applies one update per matched row, so the columns it does
     not assign — including a TIMESTAMP_TZ value's own offset — survive."""

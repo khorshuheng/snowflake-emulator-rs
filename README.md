@@ -56,7 +56,12 @@ Implemented:
   [LIKE …]`, `$name`, `GETVARIABLE(...)`, and `IDENTIFIER(...)`/`TABLE(...)` name
   arguments). `SHOW`/`DESCRIBE`/`COPY INTO`/`LIST` results and the `status` row use
   Snowflake's lower-case labels (`value`, `file`, `status`), while a column the
-  user names keeps identifier casing (`SELECT 1 AS x` → `X`). A variable keeps the type its expression produces, so `$v + 1` is
+  user names keeps identifier casing (`SELECT 1 AS x` → `X`, `SELECT 1 AS "Mixed
+  Case"` → `Mixed Case`). `SHOW TABLES`/`DATABASES`/`SCHEMAS`/`COLUMNS`/`STAGES`
+  honour `LIKE '<pattern>'` (case-insensitive, `%`/`_`) against the command's
+  identifying name column — `column_name` for `SHOW COLUMNS`, whose table is
+  chosen with `IN TABLE` — and reject `STARTS WITH`/`LIMIT`/`WHERE` instead of
+  silently returning every row. A variable keeps the type its expression produces, so `$v + 1` is
   arithmetic on the value, and it lives exactly as long as its session; the
   documented name and 16 KB value limits apply, and an `IDENTIFIER()` argument is
   always resolved as a name, never as SQL. See
@@ -149,6 +154,10 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
+- A view's *own* output spelling: the view's stored column list keeps the storage
+  (lower-cased) form, so `CREATE VIEW v AS SELECT 1 AS "out col"` reports `OUT COL`
+  from `SELECT * FROM v` even though the alias itself is reported as written
+  everywhere else. `SELECT * FROM (SELECT 1 AS "out col") q` is correct.
 - User-defined functions, stored procedures, tasks, pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
   variables (`SET <schema>.<name> = …`), and session variables of a type the

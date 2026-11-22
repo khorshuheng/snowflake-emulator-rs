@@ -317,7 +317,7 @@ fn unset_name_parts(name: &str) -> Vec<ObjectNamePart> {
 /// `UNSET` and `SHOW VARIABLES` are recognised from the text (this dialect has no
 /// grammar for either), so a client that prefixes a comment — `/* app */ SHOW
 /// VARIABLES` — would otherwise fall through to the parser and fail.
-fn strip_comments(sql: &str) -> String {
+pub(crate) fn strip_comments(sql: &str) -> String {
     let mut output = String::with_capacity(sql.len());
     let mut characters = sql.chars().peekable();
     let mut quoted = false;
@@ -376,7 +376,7 @@ pub fn parse_unset(sql: &str) -> Result<Option<Vec<String>>, EmulatorError> {
 
 /// Case-insensitive keyword strip that leaves identifiers such as `UNSETTING`
 /// alone.
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+pub(crate) fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     if text.len() < keyword.len() {
         return None;
     }

@@ -2150,3 +2150,146 @@ async fn describe_reports_absent_fields_as_null_not_an_empty_string() {
     assert_eq!(rows[1][9], "label");
     assert_eq!(rows[0][3], "N");
 }
+
+/// A quoted alias keeps its spelling; an unquoted one is upper-cased.
+///
+/// Snowflake folds an unquoted identifier (`SELECT 1 AS x` → `X`) and reports a
+/// quoted one as written (`SELECT 1 AS "Mixed Case"` → `Mixed Case`). `SELECT *`
+/// keeps the table's own display spelling, and `CREATE TABLE … AS` carries the
+/// alias into the new table.
+#[tokio::test]
+async fn quoted_aliases_keep_their_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE alias_source (loop_col INT, \"QuotedCol\" INT)")
+        .await;
+
+    for (sql, expected) in [
+        ("SELECT 1 AS mixed", "MIXED"),
+        ("SELECT 1 AS \"mixed\"", "mixed"),
+        ("SELECT 1 AS \"Mixed Case\"", "Mixed Case"),
+        (
+            "SELECT 1 AS \"Mixed Case\" UNION ALL SELECT 2",
+            "Mixed Case",
+        ),
+        ("SELECT loop_col FROM alias_source", "LOOP_COL"),
+        ("SELECT \"QuotedCol\" FROM alias_source", "QuotedCol"),
+        // A wildcard reports the table's own spelling, not the plan's key.
+        ("SELECT * FROM alias_source", "LOOP_COL"),
+    ] {
+        let names = column_names(&harness.exec(sql).await);
+        assert_eq!(names[0], expected, "{sql}");
+    }
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM alias_source").await),
+        vec!["LOOP_COL", "QuotedCol"]
+    );
+
+    // The spelling survives into a created table.
+    harness
+        .exec("CREATE TABLE alias_ctas AS SELECT 1 AS \"Mixed Case\", 2 AS upper_me")
+        .await;
+    let described = harness.exec("DESCRIBE TABLE alias_ctas").await;
+    assert_eq!(
+        rows(&described)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        vec!["Mixed Case", "UPPER_ME"]
+    );
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM alias_ctas").await),
+        vec!["Mixed Case", "UPPER_ME"]
+    );
+}
+
+/// `SHOW … LIKE` filters the command's identifying name column, and a filter this
+/// emulator does not implement is an error rather than a silent "everything".
+#[tokio::test]
+async fn show_like_filters_by_name() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE show_filter_a (i INT, other INT)")
+        .await;
+    harness.exec("CREATE TABLE show_filter_b (j INT)").await;
+    harness.exec("CREATE SCHEMA show_filter_schema").await;
+
+    let names = |result: &snowflake_emulator::model::result::QueryResult, index: usize| {
+        rows(result)
+            .into_iter()
+            .map(|row| row[index].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Case-insensitive, `%`/`_` wildcards, matched against `SHOW TABLES.name`.
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_A'").await, 0),
+        vec!["SHOW_FILTER_A"]
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES LIKE 'show_filter%'").await, 0),
+        vec!["SHOW_FILTER_A", "SHOW_FILTER_B"]
+    );
+    assert!(names(&harness.exec("SHOW TABLES LIKE 'nope%'").await, 0).is_empty());
+    assert!(
+        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_'").await, 0).is_empty(),
+        "_ matches exactly one character"
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW SCHEMAS LIKE 'SHOW_FILTER%'").await, 0),
+        vec!["SHOW_FILTER_SCHEMA"]
+    );
+    // `SHOW COLUMNS` filters `column_name`; the table comes from `IN TABLE`.
+    assert_eq!(
+        names(
+            &harness
+                .exec("SHOW COLUMNS LIKE 'oth%' IN TABLE show_filter_a")
+                .await,
+            2
+        ),
+        vec!["OTHER"]
+    );
+    assert!(
+        names(
+            &harness
+                .exec("SHOW COLUMNS LIKE 'nope%' IN TABLE show_filter_a")
+                .await,
+            2
+        )
+        .is_empty()
+    );
+    // `SHOW STAGES` has no AST node, so its filter is read from the statement text.
+    harness.exec("CREATE STAGE show_filter_stage").await;
+    harness.exec("CREATE STAGE other_stage_name").await;
+    assert_eq!(
+        names(&harness.exec("SHOW STAGES LIKE 'SHOW_FILTER%'").await, 1),
+        vec!["SHOW_FILTER_STAGE"]
+    );
+    assert_eq!(
+        names(
+            &harness.exec("/* app */ SHOW STAGES LIKE 'other%'").await,
+            1
+        ),
+        vec!["OTHER_STAGE_NAME"]
+    );
+
+    // A filter that would be dropped must not return everything instead.
+    for (sql, expected) in [
+        (
+            "SHOW TABLES STARTS WITH 'SHOW'",
+            "Unsupported feature: SHOW TABLES STARTS WITH/LIMIT is not implemented",
+        ),
+        (
+            "SHOW TABLES WHERE name = 'SHOW_FILTER_A'",
+            "Unsupported feature: SHOW TABLES WHERE name = 'SHOW_FILTER_A' is not implemented",
+        ),
+    ] {
+        let text = harness
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert_eq!(text, expected, "{sql}");
+    }
+}

@@ -628,6 +628,17 @@ impl Engine {
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
+            // `SHOW STAGES … LIKE` has no AST node: the dialect parses it as
+            // `SHOW VARIABLE STAGES` and drops the pattern, so it is read from the
+            // text too.
+            if let Some(pattern) = parse_show_stages(piece)? {
+                statements.push(show_stages_statement(pattern));
+                or_alter_flags.push(false);
+                clone_clauses.push(None);
+                add_columns.push(Vec::new());
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
             // `SHOW VARIABLES LIKE '<pattern>'` is only in `sqlparser` for MySQL,
             // so the filter is read from the text and the statement is built.
             if let Some(pattern) = variables::parse_show_variables(piece)? {
@@ -1331,16 +1342,26 @@ impl Engine {
                     vec![deleted],
                 ))
             }
-            Statement::ShowTables { .. } => self.show_tables(session).await,
+            Statement::ShowTables { show_options, .. } => {
+                let pattern = show_like_filter(show_options, "TABLES")?;
+                self.show_tables(session, pattern.as_deref()).await
+            }
             Statement::ShowVariable { variable }
                 if variable
                     .first()
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("STAGES")) =>
             {
-                self.show_stages(session).await
+                let pattern = show_stages_pattern(variable);
+                self.show_stages(session, pattern.as_deref()).await
             }
-            Statement::ShowDatabases { .. } => self.show_databases().await,
-            Statement::ShowSchemas { .. } => self.show_schemas(session).await,
+            Statement::ShowDatabases { show_options, .. } => {
+                let pattern = show_like_filter(show_options, "DATABASES")?;
+                self.show_databases(pattern.as_deref()).await
+            }
+            Statement::ShowSchemas { show_options, .. } => {
+                let pattern = show_like_filter(show_options, "SCHEMAS")?;
+                self.show_schemas(session, pattern.as_deref()).await
+            }
             // Boxed, like `run_piece`: this match already holds the largest
             // future in the engine, and the session-variable arms push a debug
             // build past the test thread's stack.
@@ -2293,6 +2314,7 @@ impl Engine {
             // FROM t) q` expanded to `"upper"` while the plan named the field
             // `upper(t.g)`, so the statement failed with "No field named upper".
             let mut statement = Statement::Query(query.clone());
+            let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
             let registered =
                 Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
             let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
@@ -2306,6 +2328,7 @@ impl Engine {
                     session,
                     &str_lex::escape_literals(&query.to_string()),
                     request,
+                    &quoted_aliases,
                 )
                 .await?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
@@ -3588,7 +3611,17 @@ impl Engine {
         Ok(())
     }
 
-    async fn result_columns(&self, session: &Session, frame: &DataFrame) -> Vec<ResultColumn> {
+    /// The wire columns of a planned query.
+    ///
+    /// `quoted_aliases` restores the spelling of an alias written with quotes:
+    /// the plan carries the lower-cased name, and Snowflake reports a quoted
+    /// alias as written.
+    async fn result_columns(
+        &self,
+        session: &Session,
+        frame: &DataFrame,
+        quoted_aliases: &std::collections::HashMap<String, String>,
+    ) -> Vec<ResultColumn> {
         let plan = frame.logical_plan();
         let schema = plan.schema();
         let mut columns = Vec::with_capacity(schema.fields().len());
@@ -3605,16 +3638,16 @@ impl Engine {
                 // from the plan instead of falling back to Arrow.
                 declared = self.declared_from_plan(session, plan, index).await;
             }
-            match declared {
-                Some(column) => {
-                    columns.push(ResultColumn::from_declared_named(&column, field.name()))
+            let mut column = match declared {
+                Some(column) => ResultColumn::from_declared_named(&column, field.name()),
+                None => {
+                    ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
-                None => columns.push(ResultColumn::from_arrow(
-                    field.name(),
-                    field.data_type(),
-                    field.is_nullable(),
-                )),
+            };
+            if let Some(display) = quoted_aliases.get(field.name()) {
+                column.name = display.clone();
             }
+            columns.push(column);
         }
         columns
     }
@@ -3976,6 +4009,7 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
+        let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
         // The same normalisation as a real execution, so `DESCRIBE` sees views,
         // Time Travel and the other query rewrites.
         // Boxed: the rewrite future is large, and DESCRIBE runs inside the
@@ -3996,7 +4030,7 @@ impl Engine {
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, &statement, request.bindings)?;
-        let columns = self.result_columns(session, &frame).await;
+        let columns = self.result_columns(session, &frame, &quoted_aliases).await;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
         Ok(result)
@@ -4244,7 +4278,9 @@ impl Engine {
             return Ok(());
         };
         let sql = format!("SELECT * FROM ({source}) AS __sf_validate");
-        let (_, _, _) = self.execute_query_data(session, &sql, request).await?;
+        let (_, _, _) = self
+            .execute_query_data(session, &sql, request, &Default::default())
+            .await?;
         Ok(())
     }
 
@@ -4586,7 +4622,9 @@ impl Engine {
         source: &str,
     ) -> Result<i64, EmulatorError> {
         let sql = format!("SELECT COUNT(*) FROM ({source}) AS __sf_count");
-        let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
+        let (_, batches, _) = self
+            .execute_query_data(session, &sql, request, &Default::default())
+            .await?;
         let count = batches
             .first()
             .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
@@ -4651,7 +4689,9 @@ impl Engine {
             "SELECT CAST(MAX({column}) AS BIGINT) FROM {qualified_table}",
             column = crate::model::ident::quote(&column.name),
         );
-        let (_, batches, _) = self.execute_query_data(session, &sql, request).await?;
+        let (_, batches, _) = self
+            .execute_query_data(session, &sql, request, &Default::default())
+            .await?;
         let last = batches
             .first()
             .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
@@ -5034,6 +5074,10 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        // Before the rewrites: the wildcard expansion invents quoted aliases for
+        // the expanded columns, and those must not be mistaken for the user's own
+        // (`SELECT *` has to keep the table's display names).
+        let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
         let registered = select_rewrite::rewrite_statement(session, &mut statement).await?;
         // Time Travel and RESULT_SCAN reads register temporary tables; they live
         // exactly as long as this statement.
@@ -5057,7 +5101,15 @@ impl Engine {
         match decoded {
             DecodedBindings::None => {
                 let output = self
-                    .run_sql(session, &sql, None, kind, bind_count, handle)
+                    .run_sql(
+                        session,
+                        &sql,
+                        None,
+                        kind,
+                        bind_count,
+                        handle,
+                        &quoted_aliases,
+                    )
                     .await?;
                 Ok(with_sql_output(
                     QueryResult::new(
@@ -5073,7 +5125,15 @@ impl Engine {
             DecodedBindings::Positional(entries) => {
                 let params = positional_params(&entries)?;
                 let output = self
-                    .run_sql(session, &sql, Some(params), kind, bind_count, handle)
+                    .run_sql(
+                        session,
+                        &sql,
+                        Some(params),
+                        kind,
+                        bind_count,
+                        handle,
+                        &quoted_aliases,
+                    )
                     .await?;
                 Ok(with_sql_output(
                     QueryResult::new(
@@ -5089,7 +5149,15 @@ impl Engine {
             DecodedBindings::Named(entries) => {
                 let params = named_params(&entries)?;
                 let output = self
-                    .run_sql(session, &sql, Some(params), kind, bind_count, handle)
+                    .run_sql(
+                        session,
+                        &sql,
+                        Some(params),
+                        kind,
+                        bind_count,
+                        handle,
+                        &quoted_aliases,
+                    )
                     .await?;
                 Ok(with_sql_output(
                     QueryResult::new(
@@ -5116,6 +5184,7 @@ impl Engine {
                             kind,
                             bind_count,
                             Uuid::new_v4().to_string(),
+                            &quoted_aliases,
                         )
                         .await?;
                     if columns.is_empty() {
@@ -5163,6 +5232,7 @@ impl Engine {
         session: &mut Session,
         sql: &str,
         request: &ExecuteRequest<'_>,
+        quoted_aliases: &std::collections::HashMap<String, String>,
     ) -> Result<
         (
             Vec<ResultColumn>,
@@ -5189,6 +5259,7 @@ impl Engine {
                 StatementKind::Select,
                 bind_count,
                 handle,
+                quoted_aliases,
             )
             .await?;
         Ok((output.columns, output.batches, output.tz_offsets))
@@ -5245,6 +5316,7 @@ impl Engine {
         kind: StatementKind,
         bind_count: usize,
         handle: String,
+        quoted_aliases: &std::collections::HashMap<String, String>,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
         // A set operation whose branches disagree on a column type is converted
@@ -5262,7 +5334,7 @@ impl Engine {
         let columns = if kind.is_dml() {
             Vec::new()
         } else {
-            self.result_columns(session, &frame).await
+            self.result_columns(session, &frame, quoted_aliases).await
         };
         let plan_schema = frame.logical_plan().schema().clone();
         let batches = frame.collect().await?;
@@ -5307,7 +5379,11 @@ impl Engine {
         }
     }
 
-    async fn show_tables(&self, session: &Session) -> Result<QueryResult, EmulatorError> {
+    async fn show_tables(
+        &self,
+        session: &Session,
+        pattern: Option<&str>,
+    ) -> Result<QueryResult, EmulatorError> {
         let mut tables = session
             .temp()
             .table_names(&session.database, &session.schema);
@@ -5364,8 +5440,14 @@ impl Engine {
                 .map(|properties| properties.label())
                 .unwrap_or("VIEW");
             let properties = properties.unwrap_or_default();
+            let display = properties.display(&name);
+            // The filter matches the name this row reports, which for a quoted
+            // table is its case-sensitive spelling.
+            if !keeps_name(pattern, &display) {
+                continue;
+            }
             rows.push(vec![
-                properties.display(&name),
+                display,
                 session.database.clone(),
                 session.schema.clone(),
                 kind.to_string(),
@@ -5404,20 +5486,28 @@ impl Engine {
         ))
     }
 
-    async fn show_databases(&self) -> Result<QueryResult, EmulatorError> {
+    async fn show_databases(&self, pattern: Option<&str>) -> Result<QueryResult, EmulatorError> {
         let databases = self.catalog.database_names().await;
         let rows = databases
             .into_iter()
-            .map(|name| vec![name.to_uppercase()])
+            .map(|name| name.to_uppercase())
+            .filter(|name| keeps_name(pattern, name))
+            .map(|name| vec![name])
             .collect::<Vec<_>>();
         Ok(string_result(StatementKind::Show, &["name"], rows))
     }
 
-    async fn show_schemas(&self, session: &Session) -> Result<QueryResult, EmulatorError> {
+    async fn show_schemas(
+        &self,
+        session: &Session,
+        pattern: Option<&str>,
+    ) -> Result<QueryResult, EmulatorError> {
         let schemas = self.catalog.schema_names(&session.database).await;
         let rows = schemas
             .into_iter()
-            .map(|name| vec![name.to_uppercase(), session.database.clone()])
+            .map(|name| name.to_uppercase())
+            .filter(|name| keeps_name(pattern, name))
+            .map(|name| vec![name, session.database.clone()])
             .collect::<Vec<_>>();
         Ok(string_result(
             StatementKind::Show,
@@ -5433,6 +5523,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         use datafusion::sql::sqlparser::ast::ShowStatementInParentType;
 
+        let pattern = show_like_filter(options, "COLUMNS")?;
         let (databases, schema_filter, table_filter) = match &options.show_in {
             Some(show_in) => match show_in.parent_type {
                 Some(ShowStatementInParentType::Table)
@@ -5482,31 +5573,11 @@ impl Engine {
             ),
         };
 
-        let pattern = match &options.filter_position {
-            Some(
-                datafusion::sql::sqlparser::ast::ShowStatementFilterPosition::Infix(filter)
-                | datafusion::sql::sqlparser::ast::ShowStatementFilterPosition::Suffix(filter),
-            ) => filter_value(filter),
-            None => None,
-        };
-        let starts_with = options
-            .starts_with
-            .as_ref()
-            .map(|value| value.value.to_string().trim_matches('\'').to_string());
-        let limit = match &options.limit {
-            Some(SqlExpr::Value(value)) => match &value.value {
-                SqlValue::Number(number, _) => number.parse::<usize>().ok(),
-                _ => None,
-            },
-            _ => None,
-        };
-        let limit_from = options
-            .limit_from
-            .as_ref()
-            .map(|value| value.value.to_string().trim_matches('\'').to_uppercase());
-
-        // Resolve the visible tables first so ordering, `LIMIT ... FROM`, and
-        // row limits behave deterministically.
+        // `SHOW COLUMNS` documents only `LIKE` and `IN`
+        // (`sql-reference/sql/show-columns`), and `LIKE` filters the **column**
+        // name — the table comes from `IN TABLE <name>`.
+        //
+        // Resolve the visible tables first so the output is deterministic.
         let mut targets: Vec<(String, String, String)> = Vec::new();
         for database in databases {
             let schemas = match &schema_filter {
@@ -5520,28 +5591,14 @@ impl Engine {
                     {
                         continue;
                     }
-                    let upper = table.to_uppercase();
-                    if let Some(starts_with) = &starts_with
-                        && !upper.starts_with(&starts_with.to_uppercase())
-                    {
-                        continue;
-                    }
-                    if let Some(pattern) = &pattern
-                        && !like_matches(pattern, &upper)
-                    {
-                        continue;
-                    }
                     targets.push((database.clone(), schema.clone(), table));
                 }
             }
         }
         targets.sort();
-        if let Some(limit_from) = &limit_from {
-            targets.retain(|(_, _, table)| table.to_uppercase().as_str() >= limit_from.as_str());
-        }
 
         let mut rows: Vec<ShowColumnRow> = Vec::new();
-        'targets: for (database, schema, table) in targets {
+        for (database, schema, table) in targets {
             let provider = self
                 .catalog
                 .table_provider(&database, &schema, &table)
@@ -5552,10 +5609,14 @@ impl Engine {
                 continue;
             };
             for column in provider_table.columns() {
+                let column_name = snowflake_name(&column.name);
+                if !keeps_name(pattern.as_deref(), &column_name) {
+                    continue;
+                }
                 rows.push(ShowColumnRow {
                     table_name: table.to_uppercase(),
                     schema_name: schema.to_uppercase(),
-                    column_name: snowflake_name(&column.name),
+                    column_name,
                     data_type: column.snowflake_type.show_data_type(),
                     nullable: true,
                     default: String::new(),
@@ -5566,11 +5627,6 @@ impl Engine {
                     autoincrement: String::new(),
                     schema_evolution_record: None,
                 });
-                if let Some(limit) = limit
-                    && rows.len() >= limit
-                {
-                    break 'targets;
-                }
             }
         }
 
@@ -7671,50 +7727,6 @@ fn dml_count_batch(counts: Vec<u64>, kind: StatementKind) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("DML count batch is valid")
 }
 
-fn filter_value(filter: &datafusion::sql::sqlparser::ast::ShowStatementFilter) -> Option<String> {
-    use datafusion::sql::sqlparser::ast::ShowStatementFilter;
-    match filter {
-        ShowStatementFilter::Like(pattern)
-        | ShowStatementFilter::ILike(pattern)
-        | ShowStatementFilter::NoKeyword(pattern) => Some(pattern.to_uppercase()),
-        ShowStatementFilter::Where(SqlExpr::Value(value)) => match &value.value {
-            SqlValue::SingleQuotedString(pattern) => Some(pattern.to_uppercase()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Minimal SQL `LIKE` matcher supporting `%` and `_`.
-fn like_matches(pattern: &str, value: &str) -> bool {
-    let pattern = pattern.chars().collect::<Vec<_>>();
-    let value = value.chars().collect::<Vec<_>>();
-    let (mut pattern_index, mut value_index) = (0usize, 0usize);
-    let (mut star, mut resume) = (None, 0usize);
-    while value_index < value.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == '_' || pattern[pattern_index] == value[value_index])
-        {
-            pattern_index += 1;
-            value_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == '%' {
-            star = Some(pattern_index);
-            pattern_index += 1;
-            resume = value_index;
-        } else if let Some(star) = star {
-            pattern_index = star + 1;
-            resume += 1;
-            value_index = resume;
-        } else {
-            return false;
-        }
-    }
-    while pattern_index < pattern.len() && pattern[pattern_index] == '%' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
-}
-
 struct ShowColumnRow {
     table_name: String,
     schema_name: String,
@@ -7786,6 +7798,45 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
         columns,
         vec![batch],
     )
+}
+
+/// The `LIKE` pattern of a `SHOW`, or an error for a filter this emulator does
+/// not implement.
+///
+/// A filter that is silently dropped returns *everything*, which is the one
+/// outcome a pattern must never produce, so an unsupported spelling (`STARTS
+/// WITH`, `LIMIT`, `WHERE`, a suffix-position filter this dialect parses) is an
+/// error rather than a no-op.
+fn show_like_filter(
+    options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    what: &str,
+) -> Result<Option<String>, EmulatorError> {
+    use datafusion::sql::sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition};
+    if options.starts_with.is_some() || options.limit.is_some() {
+        return Err(EmulatorError::Unsupported(format!(
+            "SHOW {what} STARTS WITH/LIMIT is not implemented"
+        )));
+    }
+    match &options.filter_position {
+        None => Ok(None),
+        Some(
+            ShowStatementFilterPosition::Infix(filter)
+            | ShowStatementFilterPosition::Suffix(filter),
+        ) => match filter {
+            ShowStatementFilter::Like(pattern) => Ok(Some(pattern.clone())),
+            other => Err(EmulatorError::Unsupported(format!(
+                "SHOW {what} {other} is not implemented"
+            ))),
+        },
+    }
+}
+
+/// Whether a `SHOW … LIKE '<pattern>'` filter keeps a name.
+///
+/// "The filter uses case-insensitive pattern matching, with support for SQL
+/// wildcard characters (`%` and `_`)" (`sql-reference/sql/show-tables`).
+fn keeps_name(pattern: Option<&str>, name: &str) -> bool {
+    pattern.is_none_or(|pattern| str_semantics::like_match(name, pattern, None, true))
 }
 
 /// "The command returns a maximum of ten thousand records" — the limit every
@@ -7947,6 +7998,64 @@ fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError>
     let name = parts[0].to_uppercase();
     variables::check_variable_name(&name)?;
     Ok(name)
+}
+
+/// Marker ident that carries a `SHOW STAGES … LIKE` pattern.
+///
+/// `<https://docs.snowflake.com/en/sql-reference/sql/show-stages>` documents
+/// `LIKE`, but this dialect has no `SHOW STAGES` node — it parses as
+/// `SHOW VARIABLE STAGES`, and `parse_identifiers` keeps only the word `STAGES`
+/// (the pattern is dropped), so the statement is read from the text and the
+/// pattern travels in an internal ident. That is the same convention
+/// `ddl_rewrite` uses for `OR ALTER` and the `SET`/`UNSET` property clauses.
+const SHOW_LIKE_MARKER: &str = "__sf_show_like__";
+
+/// `SHOW [TERSE] STAGES [ LIKE '<pattern>' ]` → the pattern, or `None` when the
+/// text is not a `SHOW STAGES`.
+fn parse_show_stages(sql: &str) -> Result<Option<Option<String>>, EmulatorError> {
+    let text = variables::strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
+    let Some(rest) = variables::strip_keyword(text, "SHOW") else {
+        return Ok(None);
+    };
+    let rest = variables::strip_keyword(rest, "TERSE").unwrap_or(rest);
+    let Some(rest) = variables::strip_keyword(rest, "STAGES") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(None));
+    }
+    let Some(pattern) = variables::strip_keyword(rest, "LIKE") else {
+        // `SHOW STAGES IN SCHEMA …` and friends keep their documented behaviour
+        // (the session schema's stages); only `LIKE` is handled here.
+        return Ok(None);
+    };
+    let pattern = pattern.trim();
+    let inner = pattern
+        .strip_prefix('\'')
+        .and_then(|pattern| pattern.strip_suffix('\''))
+        .ok_or_else(|| {
+            EmulatorError::Sql("SHOW STAGES LIKE expects a pattern in single quotes".to_string())
+        })?;
+    Ok(Some(Some(inner.replace("''", "'"))))
+}
+
+/// The statement [`parse_show_stages`] produces.
+fn show_stages_statement(pattern: Option<String>) -> Statement {
+    let mut variable = vec![Ident::new("STAGES")];
+    if let Some(pattern) = pattern {
+        let marker = format!("{SHOW_LIKE_MARKER}{pattern}");
+        variable.push(Ident::new(marker));
+    }
+    Statement::ShowVariable { variable }
+}
+
+/// The pattern [`show_stages_statement`] carried, if any.
+fn show_stages_pattern(variable: &[Ident]) -> Option<String> {
+    variable
+        .get(1)
+        .and_then(|ident| ident.value.strip_prefix(SHOW_LIKE_MARKER))
+        .map(str::to_string)
 }
 
 /// The `created_on`/`updated_on` rendering `SHOW` output uses: a

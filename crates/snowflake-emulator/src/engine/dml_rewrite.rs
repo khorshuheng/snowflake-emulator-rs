@@ -988,7 +988,9 @@ impl IdentityDelete {
             "SELECT {projection} FROM {} WHERE {} LIMIT {IDENTITY_CHUNK}",
             paged.from_sql, paged.predicate
         );
-        let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+        let (_, batches, _) = engine
+            .execute_query_data(session, &sql, request, &Default::default())
+            .await?;
         let predicates = identity_predicates(&batches, &paged.columns);
         Ok(match predicates.len() {
             0 => Vec::new(),
@@ -1353,7 +1355,9 @@ async fn identity_delete(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {projection} FROM {from_sql} WHERE {predicate}");
-    let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+    let (_, batches, _) = engine
+        .execute_query_data(session, &sql, request, &Default::default())
+        .await?;
     Ok(IdentityDelete::pinned(
         identity_predicates(&batches, &columns)
             .chunks(IDENTITY_CHUNK)
@@ -1403,7 +1407,9 @@ async fn count_rows(
     request: &crate::engine::ExecuteRequest<'_>,
     sql: &str,
 ) -> Result<i64, EmulatorError> {
-    let (_, batches, _) = engine.execute_query_data(session, sql, request).await?;
+    let (_, batches, _) = engine
+        .execute_query_data(session, sql, request, &Default::default())
+        .await?;
     Ok(batches
         .first()
         .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)

@@ -367,6 +367,7 @@ impl Engine {
     pub(crate) async fn show_stages(
         &self,
         session: &Session,
+        pattern: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         let names = self
             .catalog
@@ -381,6 +382,11 @@ impl Engine {
             else {
                 continue;
             };
+            if !pattern.is_none_or(|pattern| {
+                crate::engine::str_semantics::like_match(&name, pattern, None, true)
+            }) {
+                continue;
+            }
             rows.push(vec![
                 format_created_on(definition.created_on),
                 name.clone(),

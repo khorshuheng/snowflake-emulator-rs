@@ -403,9 +403,15 @@ def test_show_columns_reports_semi_structured_types(connection):
         "fixed": False,
     }
 
-    cursor.execute("SHOW COLUMNS LIKE 'SHOW_SE%' IN SCHEMA PUBLIC")
-    assert {row[0] for row in cursor.fetchall()} == {"SHOW_SEMI"}
-    cursor.execute("SHOW COLUMNS LIKE 'NOPE%' IN SCHEMA PUBLIC")
+    # `LIKE` filters this command's identifying name column — `column_name` for
+    # SHOW COLUMNS, with the table chosen by `IN TABLE` [docs:
+    # sql-reference/sql/show-columns]. Filtering *table* names here would make the
+    # pattern mean something different from every other SHOW.
+    cursor.execute("SHOW COLUMNS LIKE 'V' IN TABLE show_semi")
+    assert [row[2] for row in cursor.fetchall()] == ["V"]
+    cursor.execute("SHOW COLUMNS LIKE 'NOPE%' IN TABLE show_semi")
+    assert cursor.fetchall() == []
+    cursor.execute("SHOW COLUMNS LIKE 'SHOW_SE%' IN TABLE show_semi")
     assert cursor.fetchall() == []
 
 

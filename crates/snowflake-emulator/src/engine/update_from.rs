@@ -273,7 +273,9 @@ pub async fn rows_to_update(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {projection} FROM {target_from}, {from_sql} WHERE ({condition})");
-    let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+    let (_, batches, _) = engine
+        .execute_query_data(session, &sql, request, &Default::default())
+        .await?;
 
     // Group the joined rows by the target row they matched. The key is the
     // Arrow row encoding, which is typed: a display string would merge distinct
@@ -367,7 +369,9 @@ async fn identity_multiplicity(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {key}, COUNT(*) AS sf_copies FROM {target_from} GROUP BY {key}");
-    let (_, batches, _) = engine.execute_query_data(session, &sql, request).await?;
+    let (_, batches, _) = engine
+        .execute_query_data(session, &sql, request, &Default::default())
+        .await?;
     // `group_rows` needs a key plus one extra column; the extra column is the
     // count, which lands in `Group::assigned`.
     let groups = group_rows(&batches, identity_columns.len(), 0)?;
