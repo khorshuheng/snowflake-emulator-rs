@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Harness, column_names, exec_on, rows, try_exec_on};
 use snowflake_emulator::model::result::QueryResult;
 
@@ -970,4 +972,138 @@ async fn a_session_that_ends_closes_its_transaction_in_the_registry() {
             .any(|row| row[0] == id),
         "an ended transaction is not listed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Two transactions on one table
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_transactions_on_one_table_serialize() {
+    // The second transaction waits at its first write instead of staging from
+    // the same version and losing its commit — Snowflake's write lock, and the
+    // reason the second `COMMIT` here succeeds.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut first = harness.second_session();
+    let mut second = harness.second_session();
+
+    exec_on(&engine, &mut first, "BEGIN").await;
+    exec_on(&engine, &mut first, "INSERT INTO t VALUES (1)").await;
+    exec_on(&engine, &mut second, "BEGIN").await;
+
+    let mut blocked = Box::pin(exec_on(&engine, &mut second, "INSERT INTO t VALUES (2)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut blocked)
+            .await
+            .is_err(),
+        "the second transaction waits for the first"
+    );
+
+    exec_on(&engine, &mut first, "COMMIT").await;
+    tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the second transaction proceeds once the first ends");
+    exec_on(&engine, &mut second, "COMMIT").await;
+
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_statement_outside_a_transaction_waits_for_the_claim() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut writer = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+
+    let mut blocked = Box::pin(exec_on(&engine, &mut writer, "INSERT INTO t VALUES (2)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut blocked)
+            .await
+            .is_err(),
+        "an autocommit statement waits for the transaction's claim"
+    );
+
+    exec_on(&engine, &mut holder, "COMMIT").await;
+    tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the statement proceeds once the transaction ends");
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn two_transactions_claiming_in_opposite_orders_do_not_hang() {
+    // A holds `one` and wants `two`; B holds `two` and wants `one`. The second
+    // request closes a cycle in the wait-for graph, so it fails instead of
+    // waiting for ever; the other statement then proceeds once B rolls back.
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE one (i INT)").await;
+    harness.exec("CREATE OR REPLACE TABLE two (i INT)").await;
+    let engine = harness.engine();
+    let mut first = harness.second_session();
+    let mut second = harness.second_session();
+
+    exec_on(&engine, &mut first, "BEGIN").await;
+    exec_on(&engine, &mut first, "INSERT INTO one VALUES (1)").await;
+    exec_on(&engine, &mut second, "BEGIN").await;
+    exec_on(&engine, &mut second, "INSERT INTO two VALUES (2)").await;
+
+    let mut first_wants_two = Box::pin(exec_on(&engine, &mut first, "INSERT INTO two VALUES (1)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut first_wants_two)
+            .await
+            .is_err(),
+        "the first transaction is waiting for `two`"
+    );
+
+    let error = try_exec_on(&engine, &mut second, "INSERT INTO one VALUES (2)")
+        .await
+        .expect_err("the request would deadlock");
+    assert!(error.to_string().contains("Deadlock"), "{error}");
+
+    // The victim's statement failed, not its transaction: rolling it back frees
+    // the table the other one is waiting for.
+    exec_on(&engine, &mut second, "ROLLBACK").await;
+    tokio::time::timeout(Duration::from_secs(10), first_wants_two)
+        .await
+        .expect("the waiting statement proceeds");
+    exec_on(&engine, &mut first, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn lock_timeout_zero_refuses_to_wait() {
+    // `LOCK_TIMEOUT = 0` is documented as "the statement must acquire the lock
+    // immediately or abort".
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut other = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+    exec_on(&engine, &mut other, "ALTER SESSION SET LOCK_TIMEOUT = 0").await;
+
+    let started = std::time::Instant::now();
+    let error = try_exec_on(&engine, &mut other, "INSERT INTO t VALUES (2)")
+        .await
+        .expect_err("it does not wait");
+    assert!(error.to_string().contains("Lock timeout"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "it failed at once"
+    );
+
+    exec_on(&engine, &mut holder, "ROLLBACK").await;
 }

@@ -30,14 +30,15 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
 | `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
 | `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
-| Concurrent writers to one table | A commit whose table moved since the copy was taken fails instead of overwriting; Snowflake would have blocked the second writer at the statement |
+| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement |
+| Two transactions claiming tables in opposite orders | The request that would close the cycle fails with a deadlock error; its statement is rolled back and its transaction stays open, which is Snowflake's victim rule. The wording of that error is the one thing here not measured |
+| `LOCK_TIMEOUT` | Seconds a statement waits for a claim, default 43200; `0` means do not wait at all |
 
 What that means in practice: `conn.rollback()`, an exception handler that rolls
 back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
-followed by a `commit()`/`rollback()`, and aborting another session's transaction
-with `SYSTEM$ABORT_TRANSACTION` all behave as they do on a live account. What is
-still missing is the per-table write hold that makes two transactions serialize
-instead of failing one commit.
+followed by a `commit()`/`rollback()`, aborting another session's transaction
+with `SYSTEM$ABORT_TRANSACTION`, and two transactions writing the same table one
+after the other all behave as they do on a live account.
 
 ## Rules to implement
 
@@ -79,10 +80,10 @@ scope: the emulator has no `CALL`.
    on the first DML (a failed one included), the implicit commit when
    `AUTOCOMMIT` is set, and `TRANSACTION_ABORT_ON_ERROR` with its `000624`/`000670`
    lockout.
-4. **Abort and locking** — partly done: `TRANSACTION_ABORT_ON_ERROR` and
-   `SYSTEM$ABORT_TRANSACTION` are enforced, and `SHOW`/`DESCRIBE TRANSACTION` read
-   a registry shared by every session. Still missing is the per-table write hold
-   that makes two transactions serialize instead of one commit failing.
+4. **Abort and locking** — done: `TRANSACTION_ABORT_ON_ERROR` and
+   `SYSTEM$ABORT_TRANSACTION` are enforced, `SHOW`/`DESCRIBE TRANSACTION` read a
+   registry shared by every session, and a per-table claim makes a second writer
+   wait instead of failing one commit. `SHOW LOCKS` is not implemented.
 5. **Edges** — temporary tables inside a transaction (works, untested), a crash
    between the two renames, `VACUUM` against a hardlinked copy.
 
@@ -97,8 +98,15 @@ scope: the emulator has no `CALL`.
 - A commit that touches several tables publishes them one at a time. Each publish
   is undone if a later one fails, but a crash between two of them is not
   recovered on start (the replaced directory is left as `<table>.sfemu-old-…`).
-- A table written by another session while a transaction held its copy makes the
-  `COMMIT` fail rather than block the second writer at its statement.
+- A DDL statement does not take the claim: `ALTER`/`DROP`/`CREATE OR REPLACE` on
+  a table another transaction has staged takes only the statement-scoped schema
+  lock, so the transaction's `COMMIT` fails instead of the DDL waiting. The
+  failure is reported (`… was written by another session`), not silent.
+- `LOCK_TIMEOUT` bounds the wait for a claim only; the statement-scoped schema
+  locks still wait indefinitely, as they did before.
+- The deadlock error's text and code are unverified — a live account cannot be
+  made to deadlock on demand, so only the behaviour (the later request fails, the
+  transaction stays open) follows the documented victim rule.
 - `AT`/`BEFORE`/`CHANGES` inside a transaction resolve against the staged copy,
   so they can reach the versions before the transaction but not a version another
   session committed after the copy was taken.

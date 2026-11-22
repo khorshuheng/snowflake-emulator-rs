@@ -17,6 +17,9 @@ use crate::catalog::{
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
 
+/// `LOCK_TIMEOUT`'s documented default: 12 hours, in seconds.
+pub const DEFAULT_LOCK_TIMEOUT: u64 = 43_200;
+
 /// The `TRUE`/`FALSE` (also `1`/`0`) form Snowflake accepts for a boolean
 /// session parameter.
 fn parse_boolean(value: &str) -> Result<bool, crate::error::EmulatorError> {
@@ -113,6 +116,9 @@ pub struct Session {
     /// `TRANSACTION_ABORT_ON_ERROR` (default `FALSE`): an error inside a
     /// transaction aborts the whole transaction instead of just its statement.
     pub transaction_abort_on_error: bool,
+    /// `LOCK_TIMEOUT` in seconds (default 43200): how long a statement waits for
+    /// a table another transaction holds. `0` means do not wait at all.
+    pub lock_timeout: u64,
     /// The open transaction, if any. The record is shared with the registry, so
     /// another session's `SYSTEM$ABORT_TRANSACTION` can reach it.
     transaction: Option<Arc<TransactionRecord>>,
@@ -187,6 +193,7 @@ impl Session {
             error_on_nondeterministic_update: false,
             autocommit: true,
             transaction_abort_on_error: false,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
             transaction: None,
             last_transaction: None,
             txn,
@@ -426,7 +433,24 @@ impl Session {
         else {
             return Ok(());
         };
-        self.txn.stage(database, schema, table, source).await
+        // Claim the table until the transaction ends, before the copy is taken:
+        // another transaction that wants it waits at its own first write instead
+        // of staging from the same version and losing its commit.
+        let owner = self
+            .transaction
+            .as_ref()
+            .map(|transaction| transaction.id)
+            .expect("staging needs an open transaction");
+        let hold = self
+            .catalog
+            .txn_registry()
+            .hold(
+                owner,
+                crate::catalog::table_key(database, schema, table),
+                std::time::Duration::from_secs(self.lock_timeout),
+            )
+            .await?;
+        self.txn.stage(database, schema, table, source, hold).await
     }
 
     /// Mark the session as active, used by idle-expiry.
@@ -498,6 +522,17 @@ impl Session {
             )));
         };
         self.error_on_nondeterministic_update = flag;
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET LOCK_TIMEOUT = <seconds>`.
+    pub fn set_lock_timeout(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        self.lock_timeout = value.trim().parse::<u64>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid LOCK_TIMEOUT '{}'; expected a number of seconds",
+                value.trim()
+            ))
+        })?;
         Ok(())
     }
 

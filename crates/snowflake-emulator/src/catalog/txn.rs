@@ -39,7 +39,7 @@ use crate::error::EmulatorError;
 pub const TXN_ROOT: &str = ".sfemu_txn";
 
 /// One staged table: the session-private copy plus what it was copied from.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StagedTable {
     provider: Arc<SnowflakeTable>,
     /// Directory of the table all other sessions read.
@@ -49,6 +49,11 @@ struct StagedTable {
     /// Delta version the copy was taken at. A commit whose base is no longer at
     /// this version would drop another writer's commit, so it fails instead.
     base_version: u64,
+    /// The transaction's claim on the table. It is held here — and so released
+    /// by `commit`/`rollback` dropping this entry — so another transaction waits
+    /// from its first write until this one ends, instead of both staging from
+    /// the same version and one losing its commit.
+    _hold: TxnHold,
 }
 
 /// The staged tables of one session.
@@ -77,7 +82,7 @@ impl TxnStore {
         schema: &str,
         table: &str,
     ) -> Option<Arc<dyn TableProvider>> {
-        let key = key(database, schema, table);
+        let key = table_key(database, schema, table);
         self.staged
             .read()
             .expect("transaction map is not poisoned")
@@ -131,8 +136,9 @@ impl TxnStore {
         schema: &str,
         table: &str,
         source: &SnowflakeTable,
+        hold: TxnHold,
     ) -> Result<(), EmulatorError> {
-        let key = key(database, schema, table);
+        let key = table_key(database, schema, table);
         if self
             .staged
             .read()
@@ -172,6 +178,7 @@ impl TxnStore {
                     base_path: source.path().to_path_buf(),
                     shadow_path: shadow,
                     base_version,
+                    _hold: hold,
                 },
             );
         Ok(())
@@ -184,11 +191,20 @@ impl TxnStore {
     /// without dropping that write, so the commit fails; tables already
     /// published by this call are put back first, and the transaction stays open.
     pub async fn commit(&self) -> Result<(), EmulatorError> {
-        let mut staged: Vec<((String, String, String), StagedTable)> = {
+        // Only the paths are copied out: the claims stay in the map and are
+        // released once every table is published.
+        let mut staged: Vec<(TableKey, PathBuf, PathBuf, u64)> = {
             let guard = self.staged.read().expect("transaction map is not poisoned");
             guard
                 .iter()
-                .map(|(key, table)| (key.clone(), table.clone()))
+                .map(|(key, table)| {
+                    (
+                        key.clone(),
+                        table.base_path.clone(),
+                        table.shadow_path.clone(),
+                        table.base_version,
+                    )
+                })
                 .collect()
         };
         if staged.is_empty() {
@@ -197,8 +213,8 @@ impl TxnStore {
         staged.sort_by(|left, right| left.0.cmp(&right.0));
 
         let mut published: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
-        for ((database, schema, table), staged) in &staged {
-            let current = match latest_log_version(&staged.base_path) {
+        for ((database, schema, table), base_path, shadow_path, base_version) in &staged {
+            let current = match latest_log_version(base_path) {
                 Some(version) => version,
                 // The table directory is gone (dropped by another session); the
                 // copy is the only remaining state, and publishing it would
@@ -211,22 +227,21 @@ impl TxnStore {
                     )));
                 }
             };
-            if current != staged.base_version {
+            if current != *base_version {
                 restore_published(published);
                 return Err(EmulatorError::Sql(format!(
                     "Transaction cannot be committed: table {database}.{schema}.{table} was \
-                     written by another session (version {current}, staged from {})",
-                    staged.base_version
+                     written by another session (version {current}, staged from {base_version})"
                 )));
             }
-            let old = match publish(&staged.base_path, &staged.shadow_path) {
+            let old = match publish(base_path, shadow_path) {
                 Ok(old) => old,
                 Err(error) => {
                     restore_published(published);
                     return Err(error);
                 }
             };
-            published.push((staged.base_path.clone(), staged.shadow_path.clone(), old));
+            published.push((base_path.clone(), shadow_path.clone(), old));
         }
         // Every table is published, so the kept copies of the replaced
         // directories can go.
@@ -265,7 +280,11 @@ pub fn purge(root: &Path) {
     }
 }
 
-fn key(database: &str, schema: &str, table: &str) -> (String, String, String) {
+/// The key a table is staged and claimed under.
+///
+/// Both the staging map and the per-table claims use it, so a claim taken for
+/// staging is the claim a statement lock asks for.
+pub fn table_key(database: &str, schema: &str, table: &str) -> TableKey {
     (normalize(database), normalize(schema), normalize(table))
 }
 
@@ -540,22 +559,192 @@ impl TransactionRecord {
     }
 }
 
+/// A claim on one table, released when it is dropped.
+///
+/// A reentrant claim (`owned: false`) is a borrow of the owner's existing claim
+/// and releases nothing.
+#[derive(Debug)]
+pub struct TxnHold {
+    registry: Arc<TxnRegistry>,
+    key: TableKey,
+    owned: bool,
+}
+
+impl Drop for TxnHold {
+    fn drop(&mut self) {
+        if self.owned {
+            self.registry.release(&self.key);
+        }
+    }
+}
+
+/// Does claiming `key`, held by `holder`, close a cycle in the wait-for graph?
+///
+/// Follow the holders: the requester is already recorded as waiting for `key`,
+/// so the claim deadlocks when the chain of "owner is waiting for a table held by
+/// …" comes back to the requester.
+fn closes_cycle(held: &HeldTables, requester: i64, holder: i64) -> bool {
+    let mut current = Some(holder);
+    let mut steps = 0;
+    while let Some(owner) = current {
+        if owner == requester {
+            return true;
+        }
+        let Some(next) = held.waiting.get(&owner) else {
+            return false;
+        };
+        current = held.holds.get(next).copied();
+        steps += 1;
+        if steps > held.holds.len() + held.waiting.len() {
+            return false;
+        }
+    }
+    false
+}
+
 /// How many ended transactions are kept for `DESCRIBE TRANSACTION`.
 ///
 /// A live account keeps them for hours; the emulator keeps a fixed window so a
 /// long-running process cannot grow without bound.
 const RETENTION: usize = 256;
 
-/// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION` and
-/// `SYSTEM$ABORT_TRANSACTION`.
+/// A table claimed exclusively by a transaction, or by a statement outside one.
+pub type TableKey = (String, String, String);
+
+/// The tables that are held, and what is waiting for what.
 #[derive(Debug, Default)]
+struct HeldTables {
+    /// Table → the owner holding it. An owner is a transaction id, or a negative
+    /// id belonging to one autocommit statement.
+    holds: HashMap<TableKey, i64>,
+    /// Owner → the table it is waiting for. The wait-for graph; a cycle in it is
+    /// a deadlock.
+    waiting: HashMap<i64, TableKey>,
+}
+
+/// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION`,
+/// `SYSTEM$ABORT_TRANSACTION`, and the per-table holds.
+#[derive(Debug)]
 pub struct TxnRegistry {
     records: std::sync::RwLock<HashMap<i64, Arc<TransactionRecord>>>,
     /// Registration order, oldest first, so an ended record can be evicted.
     order: std::sync::Mutex<std::collections::VecDeque<i64>>,
+    held: std::sync::Mutex<HeldTables>,
+    /// Bumped whenever a hold is released, to wake the waiters.
+    released: tokio::sync::watch::Sender<u64>,
+    /// Ids for statements outside a transaction. They are negative so they can
+    /// never collide with a transaction id.
+    statement_owners: std::sync::atomic::AtomicI64,
+}
+
+impl Default for TxnRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TxnRegistry {
+    pub fn new() -> Self {
+        Self {
+            records: std::sync::RwLock::new(HashMap::new()),
+            order: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            held: std::sync::Mutex::new(HeldTables::default()),
+            released: tokio::sync::watch::channel(0).0,
+            statement_owners: std::sync::atomic::AtomicI64::new(-1),
+        }
+    }
+
+    /// An owner id for a statement that is not inside a transaction.
+    pub fn next_statement_owner(&self) -> i64 {
+        self.statement_owners
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Claim a table until the returned guard is dropped.
+    ///
+    /// A transaction claims a table when it stages it and keeps the claim until
+    /// it commits or rolls back; a statement outside a transaction claims it for
+    /// the statement. The claim is reentrant for its owner, so the statement
+    /// locks of a transaction that already owns the table change nothing.
+    ///
+    /// Waiters are woken when a claim is released, and a request that would
+    /// close a cycle in the wait-for graph fails instead of waiting: two
+    /// transactions claiming the same tables in opposite orders would otherwise
+    /// wait for each other for ever.
+    pub async fn hold(
+        self: &Arc<Self>,
+        owner: i64,
+        key: TableKey,
+        timeout: std::time::Duration,
+    ) -> Result<TxnHold, EmulatorError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let seen = *self.released.borrow();
+            {
+                let mut held = self.held.lock().expect("table holds are not poisoned");
+                match held.holds.get(&key).copied() {
+                    None => {
+                        held.holds.insert(key.clone(), owner);
+                        held.waiting.remove(&owner);
+                        return Ok(TxnHold {
+                            registry: Arc::clone(self),
+                            key,
+                            owned: true,
+                        });
+                    }
+                    Some(holder) if holder == owner => {
+                        return Ok(TxnHold {
+                            registry: Arc::clone(self),
+                            key,
+                            owned: false,
+                        });
+                    }
+                    Some(holder) => {
+                        held.waiting.insert(owner, key.clone());
+                        if closes_cycle(&held, owner, holder) {
+                            held.waiting.remove(&owner);
+                            return Err(EmulatorError::Sql(format!(
+                                "Deadlock detected on table {}.{}.{}: the statement was rolled \
+                                 back and the transaction is still active",
+                                key.0, key.1, key.2
+                            )));
+                        }
+                    }
+                }
+            }
+            // A release between the check and here has already moved the
+            // generation, so the wait below returns at once instead of sleeping
+            // through a wakeup it missed.
+            let mut released = self.released.subscribe();
+            if tokio::time::timeout_at(deadline, released.wait_for(|value| *value != seen))
+                .await
+                .is_err()
+            {
+                self.held
+                    .lock()
+                    .expect("table holds are not poisoned")
+                    .waiting
+                    .remove(&owner);
+                return Err(EmulatorError::Sql(format!(
+                    "Lock timeout on table {}.{}.{} after {} seconds",
+                    key.0,
+                    key.1,
+                    key.2,
+                    timeout.as_secs()
+                )));
+            }
+        }
+    }
+
+    fn release(&self, key: &TableKey) {
+        self.held
+            .lock()
+            .expect("table holds are not poisoned")
+            .holds
+            .remove(key);
+        self.released.send_modify(|value| *value += 1);
+    }
+
     pub fn register(&self, record: Arc<TransactionRecord>) {
         let id = record.id;
         self.records

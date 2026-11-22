@@ -146,6 +146,10 @@ enum TableLocks {
     Held {
         read: Vec<tokio::sync::OwnedRwLockReadGuard<()>>,
         write: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+        /// Claims on the tables this statement writes. A transaction already
+        /// holds them for its whole life; a statement outside one holds them
+        /// until it finishes. Kept only so they are released on drop.
+        _holds: Vec<crate::catalog::TxnHold>,
     },
 }
 
@@ -155,6 +159,9 @@ enum TableLocks {
 struct LockPlan {
     keys: std::collections::BTreeSet<String>,
     write: std::collections::HashSet<String>,
+    /// Tables the statement writes, which need the exclusive claim as well as
+    /// the statement-scoped write lock.
+    holds: Vec<crate::catalog::TableKey>,
 }
 
 impl LockPlan {
@@ -165,6 +172,10 @@ impl LockPlan {
     fn write(&mut self, key: String) {
         self.keys.insert(key.clone());
         self.write.insert(key);
+    }
+
+    fn hold(&mut self, key: crate::catalog::TableKey) {
+        self.holds.push(key);
     }
 }
 
@@ -210,13 +221,45 @@ impl Engine {
         session: &Session,
         statement: &Statement,
         force_write: bool,
-    ) -> TableLocks {
+    ) -> Result<TableLocks, EmulatorError> {
         if internal_execution() {
-            return TableLocks::None;
+            return Ok(TableLocks::None);
         }
-        let plan = self.lock_plan(session, statement, force_write).await;
-        if plan.keys.is_empty() {
-            return TableLocks::None;
+        let mut plan = self.lock_plan(session, statement, force_write).await;
+        // A statement that writes rows claims each target table for itself, on
+        // top of the statement-scoped locks the plan above lists: those are about
+        // schema rewrites, while a row write must also wait for another
+        // transaction's claim.
+        for (database, schema, table) in self
+            .write_targets(session, std::slice::from_ref(statement))
+            .await
+        {
+            plan.hold(crate::catalog::table_key(&database, &schema, &table));
+        }
+        if plan.keys.is_empty() && plan.holds.is_empty() {
+            return Ok(TableLocks::None);
+        }
+        // The claims come first. A statement blocks on another transaction's
+        // claim before it takes any statement-scoped lock, so a wait never spans
+        // both classes and the wait-for graph behind the claims sees every one.
+        plan.holds.sort();
+        plan.holds.dedup();
+        let registry = self.catalog.txn_registry();
+        let owner = session
+            .transaction()
+            .map(|transaction| transaction.id)
+            .unwrap_or_else(|| registry.next_statement_owner());
+        let mut holds = Vec::with_capacity(plan.holds.len());
+        for key in plan.holds {
+            holds.push(
+                registry
+                    .hold(
+                        owner,
+                        key,
+                        std::time::Duration::from_secs(session.lock_timeout),
+                    )
+                    .await?,
+            );
         }
         let mut read = Vec::new();
         let mut write = Vec::new();
@@ -228,7 +271,11 @@ impl Engine {
                 read.push(lock.read_owned().await);
             }
         }
-        TableLocks::Held { read, write }
+        Ok(TableLocks::Held {
+            read,
+            write,
+            _holds: holds,
+        })
     }
 
     async fn lock_plan(
@@ -561,6 +608,30 @@ impl Engine {
             }
             self.stage_statement_targets(session, std::slice::from_ref(&copy.statement))
                 .await?;
+            // This path does not go through `lock_statement`, so the claim on the
+            // target is taken here: with a transaction open the staging above
+            // already made it (and this is reentrant), and outside one it keeps
+            // another transaction from publishing under the copy.
+            let registry = self.catalog.txn_registry();
+            let owner = session
+                .transaction()
+                .map(|transaction| transaction.id)
+                .unwrap_or_else(|| registry.next_statement_owner());
+            let mut copy_holds = Vec::new();
+            for (database, schema, table) in self
+                .write_targets(session, std::slice::from_ref(&copy.statement))
+                .await
+            {
+                copy_holds.push(
+                    registry
+                        .hold(
+                            owner,
+                            crate::catalog::table_key(&database, &schema, &table),
+                            std::time::Duration::from_secs(session.lock_timeout),
+                        )
+                        .await?,
+                );
+            }
             if let Some(timezone) = &request.timezone {
                 let escaped = timezone.replace('\'', "''");
                 let _ = session
@@ -581,6 +652,7 @@ impl Engine {
                 )
                 .await;
             stage_tables.cleanup(session);
+            drop(copy_holds);
             if request.timezone.is_some() {
                 let escaped = session.timezone.replace('\'', "''");
                 let _ = session
@@ -1029,7 +1101,7 @@ impl Engine {
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {
-                self.lock_statement(session, statement, or_alter).await
+                self.lock_statement(session, statement, or_alter).await?
             };
             let result = Box::pin(self.run_statement(
                 session,
@@ -1135,6 +1207,32 @@ impl Engine {
             .any(|definition| definition.name.eq_ignore_ascii_case(&view))
     }
 
+    /// The tables these statements write rows into, in name order.
+    ///
+    /// Resolving is shared by staging and by the table claims, so the copy a
+    /// transaction stages and the claim it holds are the same table. The order
+    /// is fixed so a transaction that writes several tables cannot claim them in
+    /// an order another transaction claims in reverse.
+    fn write_targets(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> impl std::future::Future<Output = Vec<(String, String, String)>> {
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        for statement in statements {
+            for name in statement_write_targets(statement) {
+                let Ok(target) = resolve_table_name(&name, session) else {
+                    continue;
+                };
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets.sort();
+        std::future::ready(targets)
+    }
+
     /// Copy every table these statements write to, before they run.
     ///
     /// A statement inside a transaction must resolve its target to this
@@ -1145,16 +1243,13 @@ impl Engine {
         session: &Session,
         statements: &[Statement],
     ) -> Result<(), EmulatorError> {
-        for statement in statements {
-            for name in statement_write_targets(statement) {
-                let (database, schema, table) = resolve_table_name(&name, session)?;
-                match session.stage_table(&database, &schema, &table).await {
-                    Ok(()) => {}
-                    // A target that does not exist is the statement's error to
-                    // report, not the staging's.
-                    Err(EmulatorError::ObjectNotFound(_)) => {}
-                    Err(error) => return Err(error),
-                }
+        for (database, schema, table) in self.write_targets(session, statements).await {
+            match session.stage_table(&database, &schema, &table).await {
+                Ok(()) => {}
+                // A target that does not exist is the statement's error to
+                // report, not the staging's.
+                Err(EmulatorError::ObjectNotFound(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -1869,6 +1964,10 @@ impl Engine {
                 session.set_transaction_abort_on_error(value)?;
                 Ok(true)
             }
+            "LOCK_TIMEOUT" => {
+                session.set_lock_timeout(value)?;
+                Ok(true)
+            }
             "TIMEZONE" => {
                 session.set_timezone(value)?;
                 Ok(true)
@@ -1925,6 +2024,9 @@ impl Engine {
             }
             "TRANSACTION_ABORT_ON_ERROR" => {
                 session.set_transaction_abort_on_error("FALSE")?;
+            }
+            "LOCK_TIMEOUT" => {
+                session.set_lock_timeout(&self::session::DEFAULT_LOCK_TIMEOUT.to_string())?;
             }
             "TIMEZONE" => {
                 let value = session.default_timezone.clone();
