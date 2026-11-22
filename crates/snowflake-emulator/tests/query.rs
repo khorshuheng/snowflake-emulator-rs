@@ -2356,3 +2356,47 @@ async fn view_output_columns_keep_their_spelling() {
         assert_eq!(column_names(&harness.exec(sql).await), expected, "{sql}");
     }
 }
+
+/// Statement text is arbitrary UTF-8 and two pre-parse scanners used to slice it
+/// at a fixed byte index: `show_parameters::pattern` at byte 15 ("SHOW PARAMETERS")
+/// and `variables::strip_keyword` at byte 4 ("SHOW"). A multibyte character that
+/// straddled either offset panicked the request instead of answering.
+#[tokio::test]
+async fn a_multibyte_character_at_a_scanner_offset_does_not_panic() {
+    let mut harness = Harness::new().await;
+
+    // Byte 15 falls inside the fourth 'é': the SHOW PARAMETERS probe runs on
+    // every statement, so a plain SELECT must not reach it.
+    let result = harness.exec("SELECT 'ééééé' AS s").await;
+    assert_eq!(rows(&result), vec![vec!["ééééé".to_string()]]);
+
+    // Byte 4 falls inside the 'é' of `SHOé`: the SHOW STAGES / SHOW VARIABLES
+    // scanners run on every statement too.
+    let error = harness
+        .try_exec("SHOé")
+        .await
+        .expect_err("not a statement");
+    assert!(
+        error.to_string().to_lowercase().contains("statement")
+            || error.to_string().contains("001003"),
+        "{error}"
+    );
+
+    // A character that ends exactly on the boundary does not panic. What the
+    // parser then makes of `SHOWé TABLES` is a separate defect (it answers a
+    // database list instead of rejecting the statement); this test only pins the
+    // panic, so the call's result is deliberately not asserted here.
+    let _ = harness.try_exec("SHOWé TABLES").await;
+
+    // A zero-width no-break space (BOM) in front of a keyword is not a keyword.
+    assert!(harness.try_exec("\u{feff}SHOW PARAMETERS").await.is_err());
+
+    // The keyword itself still works, and a unicode LIKE pattern filters nothing
+    // instead of panicking or widening.
+    let result = harness.exec("SHOW PARAMETERS").await;
+    assert!(rows(&result).len() > 3);
+    let result = harness.exec("SHOW PARAMETERS LIKE 'é%'").await;
+    assert!(rows(&result).is_empty());
+    let result = harness.exec("SHOW VARIABLES LIKE 'é%'").await;
+    assert!(rows(&result).is_empty());
+}

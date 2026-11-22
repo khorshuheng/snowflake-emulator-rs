@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::engine::dt_format::DateTimeSettings;
 use crate::engine::session::{DEFAULT_LOCK_TIMEOUT, Session};
+use crate::engine::variables;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::ResultColumn;
 
@@ -34,20 +35,20 @@ struct Spec {
 ///
 /// `Some(None)` is a plain `SHOW PARAMETERS`; `None` means the statement is
 /// something else (or has a shape this emulator does not answer from the text).
+///
+/// The statement text reaches this function before the parser sees it, so it must
+/// tolerate any UTF-8 at any offset; the keyword strip goes through
+/// [`variables::strip_keyword`], which compares bytes rather than slicing the
+/// string at a fixed index.
 pub fn pattern(sql: &str) -> Option<Option<String>> {
     const LEAD: &str = "SHOW PARAMETERS";
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    if !ascii_starts_with_ignore_case(trimmed, LEAD) {
-        return None;
-    }
-    let rest = trimmed[LEAD.len()..].trim_start();
+    let rest = variables::strip_keyword(trimmed, LEAD)?;
     if rest.is_empty() {
         return Some(None);
     }
-    if !ascii_starts_with_ignore_case(rest, "LIKE") {
-        return None;
-    }
-    let mut characters = rest["LIKE".len()..].trim_start().chars();
+    let rest = variables::strip_keyword(rest, "LIKE")?;
+    let mut characters = rest.trim_start().chars();
     if characters.next() != Some('\'') {
         return None;
     }
@@ -68,10 +69,6 @@ pub fn pattern(sql: &str) -> Option<Option<String>> {
         return None;
     }
     Some(Some(value))
-}
-
-fn ascii_starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /// The `SHOW PARAMETERS` result, filtered by a `LIKE` pattern when one is given.
@@ -316,6 +313,23 @@ mod tests {
         ] {
             assert_eq!(pattern(sql), None, "{sql}");
         }
+    }
+
+    /// The scanners run on every statement, so non-ASCII text is ordinary input,
+    /// not an error case: it must answer `None`, never panic.
+    #[test]
+    fn non_ascii_statement_text_is_not_this_statement() {
+        for sql in [
+            "SELECT 'ééééé'",
+            "SHOé",
+            "SHOW PARAMETERé",
+            "SHOW PARAMETERSé",
+            "\u{feff}SHOW PARAMETERS",
+            "SELECT 'SHOW PARAMETERS LIKE \'é\''",
+        ] {
+            assert_eq!(pattern(sql), None, "{sql}");
+        }
+        assert_eq!(pattern("SHOW PARAMETERS LIKE 'é%'"), Some(Some("é%".to_string())));
     }
 
     #[test]
