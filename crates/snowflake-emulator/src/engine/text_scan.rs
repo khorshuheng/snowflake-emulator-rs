@@ -70,9 +70,97 @@ pub(crate) fn byte_offset(characters: &[char], index: usize) -> usize {
         .sum()
 }
 
+/// Split on the commas that separate items of a parenthesised list.
+///
+/// Commas inside a nested parenthesis (an argument type such as
+/// `NUMBER(38,2)`) and inside a literal (`'a,b'`, `'it''s, ok'`, `$$a,b$$`) do
+/// not separate items. Items are trimmed and empty ones are dropped, so an empty
+/// list (`f()`) yields nothing rather than one blank item.
+pub(crate) fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < characters.len() {
+        match characters[index] {
+            '\'' | '"' => index = skip_quoted(&characters, index),
+            '$' => index = skip_dollar_quoted(&characters, index),
+            '(' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            ',' if depth == 0 => {
+                items.push(slice(text, &characters, start, index));
+                index += 1;
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    items.push(slice(text, &characters, start, characters.len()));
+    items.into_iter().filter(|item| !item.is_empty()).collect()
+}
+
+fn slice<'a>(text: &'a str, characters: &[char], start: usize, end: usize) -> &'a str {
+    text[byte_offset(characters, start)..byte_offset(characters, end)].trim()
+}
+
+/// Index just past the quoted run that opens at `start`, honouring `''`.
+fn skip_quoted(characters: &[char], start: usize) -> usize {
+    let quote = characters[start];
+    let mut index = start + 1;
+    while index < characters.len() {
+        if characters[index] == quote {
+            if characters.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    characters.len()
+}
+
+/// Index just past `$$…$$` or `$tag$…$tag$`, or `start + 1` when the `$` is part
+/// of an identifier (`a$b`) rather than a fence.
+fn skip_dollar_quoted(characters: &[char], start: usize) -> usize {
+    if start > 0
+        && (characters[start - 1].is_alphanumeric()
+            || characters[start - 1] == '_'
+            || characters[start - 1] == '$')
+    {
+        return start + 1;
+    }
+    let mut index = start + 1;
+    while characters
+        .get(index)
+        .is_some_and(|character| character.is_ascii_alphanumeric() || *character == '_')
+    {
+        index += 1;
+    }
+    if characters.get(index) != Some(&'$') {
+        return start + 1;
+    }
+    let fence: Vec<char> = characters[start..=index].to_vec();
+    index += 1;
+    while index + fence.len() <= characters.len() {
+        if characters[index..index + fence.len()] == fence[..] {
+            return index + fence.len();
+        }
+        index += 1;
+    }
+    characters.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{byte_offset, matching_paren};
+    use super::{byte_offset, matching_paren, split_top_level_commas};
 
     fn chars(text: &str) -> Vec<char> {
         text.chars().collect()
@@ -120,5 +208,46 @@ mod tests {
         assert_eq!(byte_offset(&characters, 0), 0);
         assert_eq!(byte_offset(&characters, 2), 3);
         assert_eq!(byte_offset(&characters, 6), 7);
+    }
+
+    #[test]
+    fn splits_top_level_commas() {
+        assert_eq!(split_top_level_commas("a, b"), vec!["a", "b"]);
+        assert!(split_top_level_commas("").is_empty());
+        assert!(split_top_level_commas("  ").is_empty());
+        assert_eq!(split_top_level_commas("a"), vec!["a"]);
+    }
+
+    #[test]
+    fn a_nested_parenthesis_hides_its_commas() {
+        assert_eq!(
+            split_top_level_commas("a NUMBER(38,2), b VARCHAR"),
+            vec!["a NUMBER(38,2)", "b VARCHAR"]
+        );
+    }
+
+    #[test]
+    fn a_literal_hides_its_commas() {
+        assert_eq!(
+            split_top_level_commas("a VARCHAR DEFAULT 'x,y', b INT"),
+            vec!["a VARCHAR DEFAULT 'x,y'", "b INT"]
+        );
+        // A doubled quote is an escaped quote, not the end of the literal.
+        assert_eq!(
+            split_top_level_commas("a VARCHAR DEFAULT 'it''s, ok', b INT"),
+            vec!["a VARCHAR DEFAULT 'it''s, ok'", "b INT"]
+        );
+        assert_eq!(
+            split_top_level_commas("a VARCHAR DEFAULT $$x,y$$, b INT"),
+            vec!["a VARCHAR DEFAULT $$x,y$$", "b INT"]
+        );
+    }
+
+    #[test]
+    fn a_dollar_sign_inside_an_identifier_is_not_a_fence() {
+        assert_eq!(
+            split_top_level_commas("a$b INT, c INT"),
+            vec!["a$b INT", "c INT"]
+        );
     }
 }

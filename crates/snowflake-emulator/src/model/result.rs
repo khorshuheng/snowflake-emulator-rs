@@ -41,6 +41,11 @@ pub enum StatementKind {
     CreateStage,
     CreateView,
     DropView,
+    CreateFunction,
+    DropFunction,
+    ShowFunctions,
+    DescribeFunction,
+    AlterFunction,
     DropDatabase,
     DropSchema,
     DropStage,
@@ -78,6 +83,8 @@ impl StatementKind {
             Statement::CreateSchema { .. } => Self::CreateSchema,
             Statement::CreateStage { .. } => Self::CreateStage,
             Statement::CreateView(_) => Self::CreateView,
+            // The function statements are scanned from the text, so they never
+            // reach this matcher; `execute_function_command` names their kind.
             Statement::List(_) => Self::ListStage,
             Statement::Remove(_) => Self::RemoveStage,
             Statement::CopyIntoSnowflake { .. } => Self::CopyInto,
@@ -112,7 +119,9 @@ impl StatementKind {
             Self::Merge => TYPE_MERGE,
             Self::Use => TYPE_USE,
             Self::Show => TYPE_SHOW,
+            Self::ShowFunctions => TYPE_SHOW,
             Self::Describe => TYPE_DESCRIBE,
+            Self::DescribeFunction => TYPE_DESCRIBE,
             Self::Tcl => TYPE_TCL,
             Self::CreateTable
             | Self::CreateTableAs
@@ -121,6 +130,9 @@ impl StatementKind {
             | Self::CreateStage
             | Self::CreateView
             | Self::DropView
+            | Self::CreateFunction
+            | Self::DropFunction
+            | Self::AlterFunction
             | Self::DropDatabase
             | Self::DropSchema
             | Self::DropStage

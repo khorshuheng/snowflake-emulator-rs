@@ -281,7 +281,7 @@ impl SessionManager {
             Some(entry) => {
                 // Temporary tables do not outlive the session that created them.
                 let session = entry.session.lock().await;
-                session.drop_temp_tables();
+                session.drop_temp_objects();
                 true
             }
             None => false,
@@ -320,7 +320,7 @@ impl SessionManager {
         };
         for (_, session) in victims {
             let session = session.lock().await;
-            session.drop_temp_tables();
+            session.drop_temp_objects();
         }
     }
 
@@ -395,7 +395,7 @@ impl SessionManager {
                 break;
             };
             let session = entry.session.lock().await;
-            session.drop_temp_tables();
+            session.drop_temp_objects();
         }
     }
 }

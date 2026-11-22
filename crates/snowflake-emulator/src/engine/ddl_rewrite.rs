@@ -271,6 +271,12 @@ fn parse_identifier_list(text: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// Split a comma-separated identifier list.
+///
+/// Deliberately not [`super::text_scan::split_top_level_commas`]: that one trims
+/// and drops empty items, which is what an argument list needs (`f()`) and what
+/// an identifier list must *not* do — `DROP COLUMN a,,b` has to keep its empty
+/// item so [`parse_identifier_list`] can reject it.
 fn split_top_level_commas(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut parts = Vec::new();

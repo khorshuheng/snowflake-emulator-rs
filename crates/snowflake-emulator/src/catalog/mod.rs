@@ -17,6 +17,7 @@ use url::Url;
 use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
+mod function;
 mod information_schema;
 mod semantic_view;
 mod stage;
@@ -24,6 +25,10 @@ mod table;
 mod temp;
 mod view;
 
+pub use function::{
+    FUNCTION_DIR, FUNCTION_SIDECAR, FunctionArgument, FunctionColumn, FunctionDefinition,
+    FunctionReturn, parse_type_text_public, parsed_signature_key, signature_key,
+};
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
 pub use semantic_view::{
     LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
@@ -532,6 +537,9 @@ pub struct CatalogStore {
     sequences: Arc<Mutex<HashMap<String, i64>>>,
     /// `"<db>.<schema>"` -> normalized view name -> definition.
     views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
+    /// `"<db>.<schema>"` -> name and argument types -> definition. A function is
+    /// identified by its signature, so the inner key is not the name alone.
+    functions: Arc<RwLock<HashMap<String, HashMap<String, FunctionDefinition>>>>,
     /// Fast path over the statistics sidecars, keyed by the file each entry was
     /// read from. Never used as an invalidation signal.
     stats_cache: Arc<RwLock<HashMap<PathBuf, CachedStats>>>,
@@ -562,6 +570,7 @@ impl CatalogStore {
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
+            functions: Arc::new(RwLock::new(HashMap::new())),
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
             semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
@@ -572,6 +581,7 @@ impl CatalogStore {
         store.load_existing().await?;
         store.load_stages().await?;
         store.load_views().await?;
+        store.load_functions().await?;
         store.load_semantic_views().await?;
         Ok(store)
     }
@@ -810,6 +820,328 @@ impl CatalogStore {
             let _ = std::fs::remove_dir_all(self.view_dir(database, schema, name));
         }
         removed
+    }
+
+    /// Directory holding a function's sidecar file.
+    pub fn function_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
+        self.root()
+            .join(normalize(database))
+            .join(normalize(schema))
+            .join(FUNCTION_DIR)
+            .join(normalize(name))
+    }
+
+    /// Lock key for the sidecar of one function name.
+    ///
+    /// The file holds every overload of that name, so its read-modify-write has
+    /// to be serialized across sessions — two concurrent creates of different
+    /// signatures would otherwise each write a list missing the other.
+    fn function_lock_key(database: &str, schema: &str, name: &str) -> String {
+        format!(
+            "f:{}.{}.{}",
+            normalize(database),
+            normalize(schema),
+            normalize(name)
+        )
+    }
+
+    /// Store one overload of a function, or report that the signature exists.
+    ///
+    /// `replace = false` is a real "create if absent": the existence check and
+    /// the write both happen under the per-name lock, so two sessions cannot
+    /// both see an absent signature.
+    pub async fn define_function(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: FunctionDefinition,
+        replace: bool,
+    ) -> Result<bool, EmulatorError> {
+        let signature = definition.signature_key();
+        let lock = self.named_lock(Self::function_lock_key(database, schema, &definition.name));
+        let _guard = lock.write().await;
+        let mut overloads = self
+            .function_overloads(database, schema, &definition.name)
+            .await;
+        if !replace
+            && overloads
+                .iter()
+                .any(|existing| existing.signature_key() == signature)
+        {
+            return Ok(false);
+        }
+        overloads.retain(|existing| existing.signature_key() != signature);
+        overloads.push(definition.clone());
+        FunctionDefinition::write_all(
+            &self.function_dir(database, schema, &definition.name),
+            &overloads,
+        )?;
+        self.functions
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(signature, definition);
+        Ok(true)
+    }
+
+    /// A function by name and argument types (`f(number(38,0))`).
+    pub async fn function_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+    ) -> Option<FunctionDefinition> {
+        self.functions
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|functions| functions.get(signature))
+            .cloned()
+    }
+
+    /// Every overload of one name, ordered by signature.
+    pub async fn function_overloads(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Vec<FunctionDefinition> {
+        let mut overloads = self
+            .functions
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|functions| {
+                functions
+                    .values()
+                    .filter(|definition| definition.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        overloads.sort_by_key(FunctionDefinition::call_signature);
+        overloads
+    }
+
+    /// Every function of a schema, ordered by signature.
+    pub async fn function_definitions(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Vec<FunctionDefinition> {
+        let mut definitions = self
+            .functions
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|functions| functions.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        definitions.sort_by_key(FunctionDefinition::call_signature);
+        definitions
+    }
+
+    /// Apply `change` to one overload, rewriting its sidecar. `false` when the
+    /// signature does not exist.
+    pub async fn update_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        change: impl FnOnce(&mut FunctionDefinition),
+    ) -> Result<bool, EmulatorError> {
+        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let mut overloads = self.function_overloads(database, schema, name).await;
+        let Some(definition) = overloads
+            .iter_mut()
+            .find(|definition| definition.signature_key() == signature)
+        else {
+            return Ok(false);
+        };
+        change(definition);
+        definition.touch();
+        let updated = definition.clone();
+        // A write failure is an error, not "the function does not exist".
+        FunctionDefinition::write_all(
+            &self.function_dir(database, schema, &updated.name),
+            &overloads,
+        )?;
+        self.functions
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(signature.to_string(), updated);
+        Ok(true)
+    }
+
+    /// Move one overload to a new name. The signature stays the same, so the
+    /// sidecar moves between the two name directories.
+    pub async fn rename_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        // Both names are read and rewritten, so both are locked — in a stable
+        // order, so two renames cannot deadlock each other.
+        let source_key = Self::function_lock_key(database, schema, name);
+        let destination_key = Self::function_lock_key(database, schema, new_name);
+        let (first, second) = if source_key <= destination_key {
+            (source_key, destination_key)
+        } else {
+            (destination_key, source_key)
+        };
+        let first_lock = self.named_lock(first);
+        let _first_guard = first_lock.write().await;
+        let second_lock = self.named_lock(second);
+        let _second_guard = second_lock.write().await;
+        let mut overloads = self.function_overloads(database, schema, name).await;
+        let Some(position) = overloads
+            .iter()
+            .position(|definition| definition.signature_key() == signature)
+        else {
+            return Ok(false);
+        };
+        let mut moved = overloads.remove(position);
+        moved.name = new_name.to_string();
+        let destination_signature = moved.signature_key();
+        let mut destination = self.function_overloads(database, schema, new_name).await;
+        if destination
+            .iter()
+            .any(|existing| existing.signature_key() == destination_signature)
+        {
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        destination.push(moved.clone());
+        moved.touch();
+        // The destination is written first: a failure there leaves the source
+        // intact, which is the state a retry can work from.
+        FunctionDefinition::write_all(
+            &self.function_dir(database, schema, new_name),
+            &destination,
+        )?;
+        FunctionDefinition::write_all(&self.function_dir(database, schema, name), &overloads)?;
+        let mut all = self.functions.write().await;
+        let schema_functions = all.entry(Self::view_key(database, schema)).or_default();
+        schema_functions.remove(signature);
+        schema_functions.insert(destination_signature, moved);
+        Ok(true)
+    }
+
+    /// Remove one overload. `true` when it existed.
+    pub async fn drop_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+    ) -> bool {
+        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let (definition, remaining) = {
+            let mut all = self.functions.write().await;
+            let Some(functions) = all.get_mut(&Self::view_key(database, schema)) else {
+                return false;
+            };
+            let Some(definition) = functions.remove(signature) else {
+                return false;
+            };
+            let remaining = functions
+                .values()
+                .filter(|other| other.name.eq_ignore_ascii_case(&definition.name))
+                .cloned()
+                .collect::<Vec<_>>();
+            (definition, remaining)
+        };
+        let directory = self.function_dir(database, schema, &definition.name);
+        if remaining.is_empty() {
+            let _ = std::fs::remove_dir_all(&directory);
+        } else {
+            let _ = FunctionDefinition::write_all(&directory, &remaining);
+        }
+        true
+    }
+
+    /// Forget the view, semantic-view and function state of a schema.
+    ///
+    /// `DROP SCHEMA` already forgets the schema's stages; these three maps are
+    /// catalog state of the same kind. Left behind, a dropped function still
+    /// answered `SHOW`/`DESCRIBE` from memory, and the next `CREATE FUNCTION` of
+    /// that name wrote it back to disk from the stale entry.
+    async fn forget_schema_objects(&self, database: &str, schema: &str) {
+        let key = Self::view_key(database, schema);
+        self.views.write().await.remove(&key);
+        self.semantic_views.write().await.remove(&key);
+        self.functions.write().await.remove(&key);
+    }
+
+    async fn forget_database_objects(&self, database: &str) {
+        let prefix = format!("{}.", normalize(database));
+        self.views
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.semantic_views
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.functions
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    async fn load_functions(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                let directory = schema_entry.path().join(FUNCTION_DIR);
+                if !directory.is_dir() {
+                    continue;
+                }
+                for function_entry in std::fs::read_dir(&directory)? {
+                    let function_entry = function_entry?;
+                    if !function_entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    for definition in FunctionDefinition::read_all(&function_entry.path()) {
+                        self.ensure_database(&database).await?;
+                        self.ensure_schema(&database, &schema).await?;
+                        self.functions
+                            .write()
+                            .await
+                            .entry(Self::view_key(&database, &schema))
+                            .or_default()
+                            .insert(definition.signature_key(), definition);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn load_semantic_views(&self) -> Result<(), EmulatorError> {
@@ -2480,6 +2812,7 @@ impl CatalogStore {
                 .await
                 .remove(&(key, normalize(schema)));
             self.forget_schema_stages(database, schema).await;
+            self.forget_schema_objects(database, schema).await;
             let path = self.database_path(database).join(normalize(schema));
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -2500,6 +2833,7 @@ impl CatalogStore {
                 .await
                 .retain(|(database, _)| database != &key);
             self.forget_database_stages(database).await;
+            self.forget_database_objects(database).await;
             let path = self.root.join(&key);
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -2574,10 +2908,16 @@ pub fn normalize(identifier: &str) -> String {
 /// Identifiers become filesystem path components (`<database>/<schema>/<table>`,
 /// stage directories, user stage roots). Reject anything that could escape its
 /// component instead of letting `Path::join` interpret it.
+///
+/// A leading `.` is rejected as well: the emulator keeps its own state in
+/// dot-named entries inside those directories (`.sfemu_stats.json`,
+/// `.sfemu_view.json`, `.sfemu_functions/`, the transient markers), and a table
+/// or schema named `.sfemu_functions` would share the directory with the
+/// function store — `DROP TABLE` would then delete every function definition in
+/// the schema.
 pub fn validate_path_identifier(kind: &str, identifier: &str) -> Result<(), EmulatorError> {
     let invalid = identifier.is_empty()
-        || identifier == "."
-        || identifier == ".."
+        || identifier.starts_with('.')
         || identifier.contains('/')
         || identifier.contains('\\')
         || identifier.contains('\0');

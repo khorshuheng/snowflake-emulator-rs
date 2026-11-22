@@ -54,7 +54,7 @@ pub async fn query_request(
     if ephemeral {
         // An unauthenticated request gets a throwaway session: nothing it
         // creates (including temporary tables) survives this call.
-        session.drop_temp_tables();
+        session.drop_temp_objects();
     }
     match outcome {
         Ok(result) => {

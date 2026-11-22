@@ -20,6 +20,7 @@ use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::datasource::TableProvider;
 
+use crate::catalog::FunctionDefinition;
 use crate::error::EmulatorError;
 use crate::model::types::DeclaredColumn;
 
@@ -35,6 +36,11 @@ pub const TEMP_ROOT: &str = ".sf_temp";
 pub struct TempStore {
     root: PathBuf,
     databases: RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>,
+    /// `TEMP FUNCTION` definitions: `"<db>.<schema>"` -> signature ->
+    /// definition. Session-scoped like a temporary table: never written to the
+    /// storage root, gone when the session ends, and dropped with the namespace
+    /// it was created in.
+    functions: RwLock<HashMap<String, HashMap<String, FunctionDefinition>>>,
     /// Number of requests currently using this namespace. Namespace drops skip
     /// active sessions instead of deleting files under a running scan.
     active: Arc<AtomicUsize>,
@@ -45,6 +51,7 @@ impl TempStore {
         Self {
             root,
             databases: RwLock::new(HashMap::new()),
+            functions: RwLock::new(HashMap::new()),
             active: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -306,10 +313,129 @@ impl TempStore {
             .flatten()
     }
 
+    /// Store (or replace) a session-scoped function. `false` when the signature
+    /// already exists and `replace` is unset.
+    pub fn define_function(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: FunctionDefinition,
+        replace: bool,
+    ) -> Result<bool, EmulatorError> {
+        // A temporary object makes this session's namespace exist for the
+        // database, which is what makes the session-aware metadata views overlay
+        // it (`SessionCatalogList::catalog`).
+        self.ensure_schema(database, schema)?;
+        let key = function_schema_key(database, schema);
+        let signature = definition.signature_key();
+        let mut functions = self.functions.write().map_err(|_| {
+            EmulatorError::Sql("the temporary function namespace is poisoned".to_string())
+        })?;
+        let schema_functions = functions.entry(key).or_default();
+        if !replace && schema_functions.contains_key(&signature) {
+            return Ok(false);
+        }
+        schema_functions.insert(signature, definition);
+        Ok(true)
+    }
+
+    pub fn function_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+    ) -> Option<FunctionDefinition> {
+        let functions = self.functions.read().ok()?;
+        functions
+            .get(&function_schema_key(database, schema))
+            .and_then(|schema_functions| schema_functions.get(signature))
+            .cloned()
+    }
+
+    /// Every session-scoped function of a schema.
+    pub fn function_definitions(&self, database: &str, schema: &str) -> Vec<FunctionDefinition> {
+        let Ok(functions) = self.functions.read() else {
+            return Vec::new();
+        };
+        let mut definitions = functions
+            .get(&function_schema_key(database, schema))
+            .map(|schema_functions| schema_functions.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        definitions.sort_by_key(FunctionDefinition::call_signature);
+        definitions
+    }
+
+    /// Remove one session-scoped function. `true` when it existed.
+    pub fn drop_function(&self, database: &str, schema: &str, signature: &str) -> bool {
+        let Ok(mut functions) = self.functions.write() else {
+            return false;
+        };
+        functions
+            .get_mut(&function_schema_key(database, schema))
+            .and_then(|schema_functions| schema_functions.remove(signature))
+            .is_some()
+    }
+
+    /// Apply `change` to one session-scoped overload. `false` when it is absent.
+    pub fn update_function(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        change: impl FnOnce(&mut FunctionDefinition),
+    ) -> bool {
+        let Ok(mut functions) = self.functions.write() else {
+            return false;
+        };
+        let Some(definition) = functions
+            .get_mut(&function_schema_key(database, schema))
+            .and_then(|schema_functions| schema_functions.get_mut(signature))
+        else {
+            return false;
+        };
+        change(definition);
+        definition.touch();
+        true
+    }
+
+    /// Move one session-scoped overload to a new name.
+    pub fn rename_function(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        let mut functions = self.functions.write().map_err(|_| {
+            EmulatorError::Sql("the temporary function namespace is poisoned".to_string())
+        })?;
+        let Some(schema_functions) = functions.get_mut(&function_schema_key(database, schema))
+        else {
+            // No session-scoped function of that schema: the catalog owns it.
+            return Ok(false);
+        };
+        let Some(mut moved) = schema_functions.remove(signature) else {
+            return Ok(false);
+        };
+        moved.name = new_name.to_string();
+        moved.touch();
+        let destination_signature = moved.signature_key();
+        if schema_functions.contains_key(&destination_signature) {
+            // Put it back: the rename did not happen.
+            schema_functions.insert(signature.to_string(), moved);
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        schema_functions.insert(destination_signature, moved);
+        Ok(true)
+    }
+
     /// Remove the temporary tables of one schema, used by `DROP SCHEMA`.
     pub fn drop_schema(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
         super::validate_path_identifier("database", database)?;
         super::validate_path_identifier("schema", schema)?;
+        if let Ok(mut functions) = self.functions.write() {
+            functions.remove(&function_schema_key(database, schema));
+        }
         let database_key = normalize(database);
         let schema_key = normalize(schema);
         if let Some(catalog) = self.database(&database_key) {
@@ -325,6 +451,10 @@ impl TempStore {
     /// Remove the temporary tables of one database, used by `DROP DATABASE`.
     pub fn drop_database(&self, database: &str) -> Result<(), EmulatorError> {
         super::validate_path_identifier("database", database)?;
+        let prefix = format!("{}.", normalize(database));
+        if let Ok(mut functions) = self.functions.write() {
+            functions.retain(|key, _| !key.starts_with(&prefix));
+        }
         let database_key = normalize(database);
         if let Ok(mut databases) = self.databases.write() {
             databases.remove(&database_key);
@@ -336,13 +466,16 @@ impl TempStore {
         Ok(())
     }
 
-    /// Remove every temporary table of this session.
+    /// Remove every temporary table and function of this session.
     pub fn drop_all(&self) {
         if self.root.exists() {
             let _ = std::fs::remove_dir_all(&self.root);
         }
         if let Ok(mut databases) = self.databases.write() {
             databases.clear();
+        }
+        if let Ok(mut functions) = self.functions.write() {
+            functions.clear();
         }
     }
 
@@ -541,6 +674,11 @@ impl SchemaProvider for TempSchema {
 }
 
 /// Remove leftover temporary tables from a previous run.
+/// `"<db>.<schema>"` key of the session-scoped function map.
+fn function_schema_key(database: &str, schema: &str) -> String {
+    format!("{}.{}", normalize(database), normalize(schema))
+}
+
 pub fn purge(root: &Path) {
     let temp = root.join(TEMP_ROOT);
     if temp.exists() {

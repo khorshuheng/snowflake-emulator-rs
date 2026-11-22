@@ -961,7 +961,7 @@ pub(crate) fn stage_files(
     Ok(matched)
 }
 
-fn format_created_on(created_on: Option<i64>) -> String {
+pub(crate) fn format_created_on(created_on: Option<i64>) -> String {
     let Some(millis) = created_on else {
         return String::new();
     };
