@@ -9,14 +9,13 @@ UV ?= uv
 # 3.0-3.2 s at 8-16 workers. Default to half the cores, clamped to 4..16; pin it
 # with `make test-python PYTEST_WORKERS=8`.
 PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (n > 16) n = 16; print n}')
-# `cargo test` spawns one thread per test, and a spawned thread's stack defaults to
-# 2 MiB — the stack the suite is measured against (`cargo-nextest` uses the same
-# default, so the two runners agree). Nothing here raises it: `Cargo.toml`'s dev
-# profile compiles this crate at `opt-level = 1`, which is what stopped a `MERGE`
-# or an `ALTER TABLE` chain from touching the 2 MiB limit in a debug build.
-# `RUST_MIN_STACK` remains a way to diagnose a regression (the suite is green at
-# half the default, so `RUST_MIN_STACK=1048576 make test` says whether a new
-# failure is about stack), not something `make test` needs.
+# A spawned thread's stack defaults to 2 MiB — `cargo test` and `cargo-nextest`
+# agree on that, so the two runners see the same frames — and an unoptimized
+# statement chain needs more. Nothing here sets it: `.cargo/config.toml` raises the
+# stack to 4 MiB through cargo's `[env]`, which every cargo-run process inherits,
+# `make test` and a bare `cargo test` alike. The value is not `force`d, so
+# `RUST_MIN_STACK=1048576 make test` still lowers it to check whether a new
+# failure is about stack (the suite overflows there and is green at 2 MiB).
 # `cargo test` runs one test binary after another, and a binary's wall time is its
 # own slowest test, so sixteen targets pay sixteen maxima. cargo-nextest schedules
 # individual tests across the binaries instead: ~4 s against ~8 s here. `make test`
@@ -43,7 +42,7 @@ MACHETE ?= cargo machete
 help:
 	@echo "build            build the binary"
 	@echo "check            cargo check all targets"
-	@echo "test             run Rust tests (cargo-nextest; green on the default 2 MiB test stack)"
+	@echo "test             run Rust tests (cargo-nextest; 4 MiB thread stack from .cargo/config.toml)"
 	@echo "setup-nextest    install cargo-nextest (pacman -S cargo-nextest is quicker)"
 	@echo "setup-python     create the connector test environment with uv"
 	@echo "test-python      run the connector suite (pytest-xdist, PYTEST_WORKERS=half the cores)"

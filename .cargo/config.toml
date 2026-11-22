@@ -8,3 +8,21 @@
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# A spawned thread's stack is 2 MiB by default, optimized or not: the size is a
+# property of the thread, not of the codegen, so a release build gets the same
+# 2 MiB. An unoptimized statement chain needs more than that (see `Cargo.toml`),
+# and raising the stack is cheaper than optimizing the crate to shrink the
+# frames, so the 2 MiB is raised here instead of there.
+#
+# `RUST_MIN_STACK` is read by std whenever a thread is spawned without an
+# explicit `stack_size`, and cargo applies this table to the processes it runs,
+# which covers `make test` (nextest), `cargo test` and `cargo run` without
+# anything in the makefile. It does not follow a binary out of cargo: a release
+# build started on its own, or from a container entrypoint, is back to 2 MiB.
+#
+# `force = false` is the default and is what makes the value diagnostic: an
+# exported `RUST_MIN_STACK` wins, so `RUST_MIN_STACK=1048576 make test` still
+# lowers the stack to check whether a failure is about stack.
+[env]
+RUST_MIN_STACK = { value = "4194304", force = false }

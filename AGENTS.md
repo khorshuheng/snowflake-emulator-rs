@@ -14,18 +14,24 @@ handful of cores.
 
 The build links with **mold** (`.cargo/config.toml`): each of the sixteen
 integration test binaries embeds the library plus DataFusion's debug info, so a
-one-file change is linker-bound. Measured on the same tree, one touched source
-file: 3 m 09 s with the default GNU ld, 45 s with mold (the switch itself costs
-one full rebuild, ~8 min). Cargo keys artifacts on `rustflags`, so a checkout
-that already had a `target/` rebuilds once after pulling this.
+one-file change relinks sixteen of them. Measured on a 32-core checkout with the
+lane pool busy, one touched source file: 3 m 09 s with the default GNU ld against
+45 s with mold on the tree that measurement was taken on, but the same edit now
+costs ~1 m 16 s end to end — the crate is unoptimized (see below), so what is left
+is one `rustc` pass plus the links. The mold switch itself costs one full rebuild,
+~8 min. Cargo keys artifacts on `rustflags`, so a checkout that already had a
+`target/` rebuilds once after pulling this.
 
-`cargo test` also used to abort on the default 2 MiB test stack, which is why
-`make test` exported `RUST_MIN_STACK=32MB`; that is fixed (see `Cargo.toml`'s dev
-profile and the README's Tests section), so both runners now pass — nextest is
-the default for speed, not for stack. Both use the same 2 MiB default stack, so
-if a change starts overflowing, `RUST_MIN_STACK=1048576 make test` reports it:
-the suite is green at half the default, and a failure at 1 MiB means a statement
-chain grew, not that the machine is unlucky.
+`cargo test` also used to abort on the default 2 MiB test stack. The crate is now
+left at `opt-level = 0` and `.cargo/config.toml` raises the stack instead:
+`RUST_MIN_STACK = 4 MiB` through cargo's `[env]`, which `make test`, a bare
+`cargo test` and `cargo run` all inherit (see `Cargo.toml`'s dev profile and the
+README's Tests section). Measured, one touched source file: `make test` green in
+1 m 16 s against 3 m 15 s at `opt-level = 1`, 2 m 07 CPU against 12 m 49 CPU, and
+the suite 1 s slower. The 4 MiB stack is the same margin `opt-level = 1` gave, for
+nothing. Because the value is not `force`d, `RUST_MIN_STACK=1048576 make test`
+still overrides it — the suite overflows there and is green at 2 MiB, so a
+failure at 1 MiB is a statement chain that grew, not the machine.
 
 Two suites cover the emulator, and they answer different questions. Put a test
 where it can fail for the right reason.

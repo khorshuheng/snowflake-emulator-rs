@@ -1260,26 +1260,33 @@ each binary's slowest test in turn. Neither runner sees a doctest here — every
 fence in the source is tagged `sql` — so nothing moved out of the suite, and
 `cargo test --all-targets` remains the plain-runner reference.
 
-Both runners give a test thread the default 2 MiB stack, and the suite fits in
-it: `make test` no longer sets `RUST_MIN_STACK`. It used to, because in a debug
-build a `MERGE` or an `ALTER TABLE` chain reached ~2.0 MB of planner and engine
-frames; three things took that apart. `parse_sql_type` recovers a column's type
-directly instead of parsing a wrapping `CREATE TABLE t (c …)` statement (it ran
-once per column on every sidecar read, and the statement grammar's frames were
-~400 KB). `Engine::execute` boxes its future, so a caller no longer embeds the
-statement chain's state machine per call site (that alone was ~800 KB of a test
-function's frame). And the dev profile compiles this crate at `opt-level = 1`
-(`Cargo.toml`), which halves what is left; see its comment for the measurements
-and for the dependency-wide variant that was measured and not taken. The suite is
-green at half the default stack, so `RUST_MIN_STACK=1048576 make test` is the
-quickest way to tell a stack regression from an ordinary failure.
+Both runners give a test thread the default 2 MiB stack, and a debug build needs
+more than that: a `MERGE` or an `ALTER TABLE` chain reached ~2.0 MB of planner
+and engine frames and aborted the suite, which is why `make test` used to export
+`RUST_MIN_STACK=32MB`. Two of the three causes were taken apart in the code.
+`parse_sql_type` recovers a column's type directly instead of parsing a wrapping
+`CREATE TABLE t (c …)` statement (it ran once per column on every sidecar read,
+and the statement grammar's frames were ~400 KB), and `Engine::execute` boxes its
+future, so a caller no longer embeds the statement chain's state machine per call
+site (that alone was ~800 KB of a test function's frame). What is left is bought
+with stack rather than with optimization: the crate stays at `opt-level = 0` and
+`.cargo/config.toml` sets `RUST_MIN_STACK = 4 MiB` through cargo's `[env]`, which
+`make test`, a bare `cargo test` and `cargo run` all inherit. Unoptimized, the
+worst chain in the suite lands between 1 and 2 MiB — it overflows at
+`RUST_MIN_STACK=1048576` and is green at 2 MiB — so 4 MiB keeps the margin that
+`opt-level = 1` used to provide, for ~6x less CPU per source change (`make test`
+green in 1 m 16 s against 3 m 15 s; see `Cargo.toml` for the breakdown). Because
+the value is not `force`d, an exported `RUST_MIN_STACK` wins, so
+`RUST_MIN_STACK=1048576 make test` is still the quickest way to tell a stack
+regression from an ordinary failure.
 
 The remaining stack goes to DataFusion's planner, which recurses once per
-nesting level of the query: unoptimized, ~12 levels of `SELECT * FROM (…)` were
-enough to abort a 2 MiB worker (which is what the debug-built server runs on),
-and the profile above roughly doubles that ceiling. Nothing in the suite nests
-that deep; a query past the parser's own limit (~24 levels) is refused with
-`recursion limit exceeded` before any planning happens.
+nesting level of the query: unoptimized, ~12 levels of `SELECT * FROM (…)` cost
+enough to fill a 2 MiB thread, which is what the tokio workers behind `cargo run`
+are, and `[env]` is what gives them the 4 MiB. A binary started outside cargo — a
+release build, a container entrypoint — gets the 2 MiB default back, since a
+thread's stack size is not something optimization changes. Nothing in the suite
+nests that deep.
 
 Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 `pyproject.toml` declares the dev group and `uv.lock` pins it.

@@ -39,28 +39,32 @@ float_cmp_const = "deny"
 # size; variable values in a backtrace are the only thing given up.
 debug = "line-tables-only"
 
-# A `cargo test` thread gets a 2 MiB stack, and in a debug build a `MERGE` or an
-# `ALTER TABLE` chain reached ~2.0 MB of it: the suite aborted with a stack
-# overflow unless `RUST_MIN_STACK` raised the limit. `opt-level = 1` for this
-# crate alone (dependencies stay at 0, so their frames are unchanged) keeps the
-# debug info and line tables while dropping the worst case to ~0.8 MB, which is
-# why `make test` no longer sets `RUST_MIN_STACK`: the suite is green on the
-# default stack, and still green at half of one. Measured cost on this checkout:
-# touch-and-rebuild 34.9 s against 34.6 s at `opt-level = 0` (the test binaries'
-# link step dominates either way), plus a one-off ~5 min rebuild when the profile
-# itself changes.
+# This crate is deliberately left at the default `opt-level = 0`. A debug build
+# once aborted the suite with a 2 MiB stack overflow, and optimizing this crate
+# alone was one way to buy the margin back; raising the stack is the cheaper one,
+# so `.cargo/config.toml` sets `RUST_MIN_STACK` to 4 MiB instead.
+#
+# Measured on a 32-core checkout with the lane pool busy, one comment line added
+# to `src/`: `make test` goes green in 1 m 16 s (2 m 07 CPU) at `opt-level = 0`
+# and in 3 m 15 s (12 m 49 CPU) at 1. Broken down, the crate's own `rustc` pass is
+# 52 s (1 m 29 CPU) against 2 m 41 s (4 m 33 CPU), and the sixteen test binaries
+# 1 m 14 s (2 m 31 CPU) against 3 m 23 s (5 m 39 CPU) — links included, which pay
+# for the larger code as well. The suite itself is ~1 s slower unoptimized (5.6 to
+# 6.2 s against 3.9 to 4.9 s), so the trade is ~2 min per edit for ~1 s of test
+# time; the earlier claim that the two levels cost the same to rebuild did not
+# reproduce on this tree.
+#
+# Unoptimized, the worst chain in the suite lands between 1 and 2 MiB (the suite
+# overflows at `RUST_MIN_STACK=1048576` and is green at 2 MiB; at `opt-level = 1`
+# the same breakpoints are 512 KiB and 1 MiB), so 4 MiB keeps the margin the
+# profile used to provide without the compile cost.
 #
 # What is left is DataFusion's planner, which recurses once per nesting level of
 # the query: unoptimized, one level of `SELECT * FROM (…)` costs ~170 KB of
-# planner frames, so ~12 levels aborted a 2 MiB worker — which is what the
-# debug-built server runs a statement on, not just a test thread. This profile
-# roughly doubles that ceiling; the parser refuses ~24 levels of nesting before
-# planning starts. Compiling the dependencies at 1 as well would take the worst
-# case to ~430 KB and cut the suite's wall time roughly in half (2.0 s against
-# 4.1 s), at the cost of an 8 min cold build and no variables in dependency
+# planner frames, so ~12 levels fill a 2 MiB thread. That is what makes the 4 MiB
+# matter for the server as well as the suite: the tokio workers `cargo run` starts
+# are ordinary 2 MiB threads otherwise. A binary started outside cargo gets the
+# 2 MiB default back, since `[env]` is cargo's. Compiling the dependencies at 1
+# instead would cut the suite's wall time roughly in half (2.0 s against 4.1 s
+# measured) at the cost of an 8 min cold build and no variables in dependency
 # frames.
-[profile.dev.package.snowflake-emulator]
-opt-level = 1
-
-[profile.test.package.snowflake-emulator]
-opt-level = 1
