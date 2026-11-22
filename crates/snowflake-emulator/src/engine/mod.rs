@@ -5930,7 +5930,20 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         use datafusion::sql::sqlparser::ast::ShowStatementInParentType;
 
-        let pattern = show_like_filter(options, "COLUMNS")?;
+        // A single named table or view is fully specified, and live ignores
+        // `STARTS WITH`/`LIMIT` there (they filter object names).
+        let named_table = matches!(
+            options.show_in.as_ref().map(|show_in| &show_in.parent_type),
+            Some(
+                Some(ShowStatementInParentType::Table)
+                    | Some(ShowStatementInParentType::View)
+                    | None
+            )
+        ) && options
+            .show_in
+            .as_ref()
+            .is_some_and(|show_in| show_in.parent_name.is_some());
+        let pattern = show_like_filter_impl(options, "COLUMNS", named_table)?;
         let (databases, schema_filter, table_filter) = match &options.show_in {
             Some(show_in) => match show_in.parent_type {
                 Some(ShowStatementInParentType::Table)
@@ -8463,8 +8476,24 @@ fn show_like_filter(
     options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
     what: &str,
 ) -> Result<Option<String>, EmulatorError> {
+    show_like_filter_impl(options, what, false)
+}
+
+/// [`show_like_filter`], optionally tolerating the clauses live Snowflake
+/// ignores.
+///
+/// `SHOW COLUMNS IN TABLE <t> STARTS WITH 'x'` and `… LIMIT n` return every
+/// column of the named table on a live account — the clauses filter *object*
+/// names, and the object is already named exactly. Accepting them can therefore
+/// only produce the right rows, which is why this is a tolerance rather than a
+/// silent drop: with a named table there is no wider set to fall back to.
+fn show_like_filter_impl(
+    options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    what: &str,
+    ignore_unimplemented: bool,
+) -> Result<Option<String>, EmulatorError> {
     use datafusion::sql::sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition};
-    if options.starts_with.is_some() || options.limit.is_some() {
+    if (options.starts_with.is_some() || options.limit.is_some()) && !ignore_unimplemented {
         return Err(EmulatorError::Unsupported(format!(
             "SHOW {what} STARTS WITH/LIMIT is not implemented"
         )));

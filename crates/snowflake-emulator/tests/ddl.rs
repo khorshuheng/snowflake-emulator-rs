@@ -1463,3 +1463,50 @@ async fn show_columns_and_describe_report_the_documented_shape() {
     assert_eq!(row_of("D")[9], "hello");
     assert_eq!(row_of("A")[4], "");
 }
+
+/// `SHOW COLUMNS` filters on the *column* name with `LIKE`, and a live account
+/// ignores `STARTS WITH`/`LIMIT` when the object is already named by
+/// `IN TABLE <name>` (the clauses filter object names, so with one table named
+/// there is nothing left to filter):
+///
+/// ```
+/// SHOW COLUMNS IN TABLE t STARTS WITH 'N'   -- all columns
+/// SHOW COLUMNS IN TABLE t LIMIT 2           -- all columns
+/// SHOW COLUMNS LIKE 'N%' IN TABLE t         -- the columns starting with N
+/// ```
+#[tokio::test]
+async fn show_columns_filters_columns_and_ignores_name_only_clauses() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE shown (n_a INT, n_b INT, other INT)")
+        .await;
+
+    let columns = |result: &snowflake_emulator::model::result::QueryResult| -> Vec<String> {
+        rows(result).into_iter().map(|row| row[2].clone()).collect()
+    };
+
+    assert_eq!(
+        columns(
+            &harness
+                .exec("SHOW COLUMNS IN TABLE shown STARTS WITH 'N'")
+                .await
+        ),
+        ["N_A", "N_B", "OTHER"]
+    );
+    assert_eq!(
+        columns(&harness.exec("SHOW COLUMNS IN TABLE shown LIMIT 2").await),
+        ["N_A", "N_B", "OTHER"]
+    );
+    // `LIKE` is the clause that does filter, on the column name.
+    assert_eq!(
+        columns(&harness.exec("SHOW COLUMNS LIKE 'N%' IN TABLE shown").await),
+        ["N_A", "N_B"]
+    );
+    // Without a named object there is nothing to fall back to, so an
+    // unimplemented clause stays an error instead of returning everything.
+    let message = error_of(&mut harness, "SHOW COLUMNS IN SCHEMA PUBLIC LIMIT 2").await;
+    assert!(
+        message.contains("STARTS WITH/LIMIT"),
+        "unexpected error: {message}"
+    );
+}
