@@ -139,6 +139,35 @@ fn starts_with_create_or_alter(statement: &str) -> bool {
     words.len() == 3 && words[0] == "CREATE" && words[1] == "OR" && words[2] == "ALTER"
 }
 
+/// Rewrite `DESC[RIBE] VIEW <name>` into the `DESCRIBE TABLE` spelling.
+///
+/// `DESC[RIBE] VIEW <name>` is documented (`sql-reference/sql/desc-view`) and
+/// describes exactly what `DESCRIBE TABLE <name>` describes - the sidecar decides
+/// whether the object is a table or a view - but `sqlparser` has no grammar for
+/// the `VIEW` keyword there, so the statement is rewritten before it is parsed.
+pub fn rewrite_describe_view(sql: &str) -> Option<String> {
+    let text = crate::engine::variables::strip_comments(sql);
+    let trimmed = text.trim_start();
+    let rest = crate::engine::variables::strip_keyword(trimmed, "DESCRIBE")
+        .or_else(|| crate::engine::variables::strip_keyword(trimmed, "DESC"))?;
+    let rest = match crate::engine::variables::strip_keyword(rest, "VIEW") {
+        Some(rest) => rest,
+        None => return None,
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    // Everything after the keyword is the object name, kept as written (quoted
+    // names must survive verbatim).
+    let name = trimmed
+        .len()
+        .checked_sub(rest.len())
+        .map(|offset| &trimmed[offset..])
+        .unwrap_or(rest)
+        .trim();
+    Some(format!("DESCRIBE TABLE {name}"))
+}
+
 /// Rewrite `CREATE TABLE t (a, b) AS SELECT ...` so the column list carries a
 /// placeholder type the parser accepts.
 pub fn rewrite_names_only_ctas(sql: &str) -> Option<String> {

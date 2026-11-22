@@ -2772,3 +2772,45 @@ async fn information_schema_stages_and_describe_view() {
         .to_string();
     assert!(error.contains("is invalid"), "{error}");
 }
+
+/// The metadata family now agrees on view columns: `INFORMATION_SCHEMA.COLUMNS`
+/// covers views (it documents "tables and views"), `DESCRIBE VIEW` works like
+/// `DESCRIBE TABLE`, and both report the declared column list's spelling.
+#[tokio::test]
+async fn information_schema_columns_and_describe_view() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE m_src (a INT, b INT)").await;
+    harness
+        .exec("CREATE VIEW m_view (first, second) AS SELECT a, CAST(b AS VARCHAR(7)) FROM m_src")
+        .await;
+
+    // INFORMATION_SCHEMA.COLUMNS: the view's columns, with types from the sidecar.
+    let columns = harness
+        .exec(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'M_VIEW' ORDER BY ordinal_position",
+        )
+        .await;
+    assert_eq!(
+        rows(&columns),
+        vec![
+            vec!["FIRST".to_string(), "NUMBER(38,0)".to_string()],
+            vec!["SECOND".to_string(), "VARCHAR(7)".to_string()],
+        ]
+    );
+
+    // `DESCRIBE VIEW` is the documented spelling and describes the same object.
+    let described = harness.exec("DESCRIBE VIEW m_view").await;
+    assert_eq!(
+        rows(&described)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        vec!["FIRST", "SECOND"]
+    );
+    // A quoted view name reaches the same path.
+    harness.exec("CREATE VIEW \"m w\" AS SELECT a FROM m_src").await;
+    assert_eq!(rows(&harness.exec("DESCRIBE VIEW \"m w\"").await)[0][0], "A");
+    // And a table is still described by the table path.
+    assert_eq!(rows(&harness.exec("DESCRIBE VIEW m_src").await)[0][0], "A");
+}

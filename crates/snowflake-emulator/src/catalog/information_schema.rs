@@ -491,6 +491,35 @@ impl InformationSchemaTable {
                         rows.push(column_row(database, schema, &table.name, column, index + 1));
                     }
                 }
+                // `info-schema/columns` covers "columns in tables and views". A
+                // view's columns cannot be recomputed here (this side has no
+                // planner), so they come from the types recorded at creation; a
+                // sidecar written before that field existed contributes nothing
+                // rather than a row with a guessed type.
+                for view in &schema.views {
+                    if view.column_types.len() != view.columns.len() {
+                        continue;
+                    }
+                    for (index, storage) in view.columns.iter().enumerate() {
+                        let Some(snowflake_type) =
+                            crate::catalog::parse_type_text_public(&view.column_types[index])
+                        else {
+                            continue;
+                        };
+                        let display = view
+                            .column_display
+                            .get(index)
+                            .filter(|display| !display.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| storage.clone());
+                        let column = DeclaredColumn {
+                            display: Some(display),
+                            nullable: true,
+                            ..DeclaredColumn::new(storage.clone(), snowflake_type)
+                        };
+                        rows.push(column_row(database, schema, &view.name, &column, index + 1));
+                    }
+                }
             }
             for view in InfoSchemaView::ALL {
                 for (index, field) in view.schema().fields().iter().enumerate() {

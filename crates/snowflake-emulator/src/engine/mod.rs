@@ -849,6 +849,9 @@ impl Engine {
                 piece_ranges.push((start, statements.len(), kind));
                 continue;
             }
+            // `DESCRIBE VIEW <name>` has no `sqlparser` grammar; it describes the
+            // same object `DESCRIBE TABLE` does.
+            let piece = ddl_rewrite::rewrite_describe_view(&piece).unwrap_or(piece);
             let parsed = match Parser::parse_sql(&dialect, &piece) {
                 Ok(parsed) => parsed,
                 Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&piece) {
@@ -2072,6 +2075,19 @@ impl Engine {
         } else {
             listed.iter().map(|(_, display)| display.clone()).collect()
         };
+        // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
+        // (a catalog-side view) has no planner to derive them from the body.
+        // `columns` is already computed, so this only needs the types.
+        let mut type_query = (*create.query).clone();
+        select_rewrite::qualify_view_tables(&mut type_query, &database, &schema);
+        let mut type_statement = Statement::Query(Box::new(type_query));
+        let (typed, _) = Box::pin(self.planned_columns(session, &mut type_statement, None)).await?;
+        let column_types = typed
+            .iter()
+            .map(|column| {
+                crate::model::types::SnowflakeType::from_result_column(column).sql_type()
+            })
+            .collect::<Vec<_>>();
         let definition = crate::catalog::ViewDefinition {
             name: snowflake_name(&name),
             sql,
@@ -2081,6 +2097,7 @@ impl Engine {
             comment: create.comment.clone(),
             secure: create.secure,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
+            column_types,
         };
         self.catalog
             .define_view(&database, &schema, definition)
@@ -7357,6 +7374,55 @@ impl Engine {
         Ok(show_columns_result(rows))
     }
 
+    /// A view's output columns: `(display name, Snowflake type)`, derived from
+    /// its **stored body** and renamed by a declared column list.
+    ///
+    /// One helper for `SHOW COLUMNS IN VIEW`, `DESCRIBE TABLE <view>` and (through
+    /// the sidecar's recorded types) `INFORMATION_SCHEMA.COLUMNS`: the body is
+    /// planned, never the view's name, because a view name can need quoting and
+    /// the expansion path does not re-quote it.
+    async fn view_output_columns(
+        &self,
+        session: &Session,
+        view: &crate::catalog::ViewDefinition,
+    ) -> Result<Vec<(String, crate::model::types::SnowflakeType)>, EmulatorError> {
+        use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
+
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
+        let mut statement = statements.pop().ok_or_else(|| {
+            EmulatorError::Sql("the view definition did not parse".to_string())
+        })?;
+        let columns = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
+            Ok((columns, _)) => columns,
+            // A view whose body no longer resolves is *invalid*, and Snowflake
+            // says so: the planner's own message names our internals.
+            Err(_) => {
+                return Err(EmulatorError::Sql(format!(
+                    "View '{}' is invalid.",
+                    view.name.to_uppercase()
+                )))
+            }
+        };
+        Ok(columns
+            .into_iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let name = if view.columns_declared {
+                    view.column_display
+                        .get(index)
+                        .filter(|display| !display.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| column.name.clone())
+                } else {
+                    column.name.clone()
+                };
+                let snowflake_type =
+                    crate::model::types::SnowflakeType::from_result_column(&column);
+                (name, snowflake_type)
+            })
+            .collect())
+    }
+
     /// `SHOW COLUMNS IN VIEW <v>`: the view's own output columns.
     ///
     /// The columns are planned from the view's **stored body**, never from a
@@ -7371,42 +7437,11 @@ impl Engine {
         view: &crate::catalog::ViewDefinition,
         pattern: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
-        use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
-
-        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
-        let mut statement = statements.pop().ok_or_else(|| {
-            EmulatorError::Sql(
-                "SHOW COLUMNS IN VIEW: the view definition did not parse".to_string(),
-            )
-        })?;
-        let (columns, _) = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
-            Ok(columns) => columns,
-            // A view whose body no longer resolves is *invalid*, and Snowflake
-            // says so: the planner's own message names our internals.
-            Err(_) => {
-                return Err(EmulatorError::Sql(format!(
-                    "View '{}' is invalid.",
-                    format!("{database}.{schema}.{}", view.name).to_uppercase()
-                )))
-            }
-        };
         let mut rows = Vec::new();
-        for (index, column) in columns.into_iter().enumerate() {
-            // `CREATE VIEW v (a, b) AS …` renames the body's output columns, so a
-            // declared list wins; otherwise the body's own expression names stand.
-            let column_name = if view.columns_declared {
-                view.column_display
-                    .get(index)
-                    .filter(|display| !display.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| column.name.clone())
-            } else {
-                column.name.clone()
-            };
+        for (column_name, snowflake_type) in self.view_output_columns(session, view).await? {
             if !keeps_name(pattern, &column_name) {
                 continue;
             }
-            let snowflake_type = crate::model::types::SnowflakeType::from_result_column(&column);
             rows.push(ShowColumnRow {
                 table_name: view.name.to_uppercase(),
                 schema_name: schema.to_uppercase(),
@@ -7437,50 +7472,24 @@ impl Engine {
         session: &Session,
         view: &crate::catalog::ViewDefinition,
     ) -> Result<QueryResult, EmulatorError> {
-        use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
-
-        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
-        let mut statement = statements.pop().ok_or_else(|| {
-            EmulatorError::Sql("DESCRIBE: the view definition did not parse".to_string())
-        })?;
-        let (columns, _) = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
-            Ok(columns) => columns,
-            Err(_) => {
-                return Err(EmulatorError::Sql(format!(
-                    "View '{}' is invalid.",
-                    view.name.to_uppercase()
-                )))
-            }
-        };
-        let rows = columns
+        let rows = self
+            .view_output_columns(session, view)
+            .await?
             .into_iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let name = if view.columns_declared {
-                    view.column_display
-                        .get(index)
-                        .filter(|display| !display.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| column.name.clone())
-                } else {
-                    column.name.clone()
-                };
-                let snowflake_type = crate::model::types::SnowflakeType::from_result_column(&column);
-                DescribeColumnRow {
-                    name,
-                    sql_type: snowflake_type.sql_type(),
-                    kind: "COLUMN".to_string(),
-                    nullable: "Y".to_string(),
-                    default: None,
-                    primary_key: "N".to_string(),
-                    unique: "N".to_string(),
-                    check: None,
-                    expression: None,
-                    comment: None,
-                    policy_name: None,
-                    privacy_domain: None,
-                    write_default: None,
-                }
+            .map(|(name, snowflake_type)| DescribeColumnRow {
+                name,
+                sql_type: snowflake_type.sql_type(),
+                kind: "COLUMN".to_string(),
+                nullable: "Y".to_string(),
+                default: None,
+                primary_key: "N".to_string(),
+                unique: "N".to_string(),
+                check: None,
+                expression: None,
+                comment: None,
+                policy_name: None,
+                privacy_domain: None,
+                write_default: None,
             })
             .collect::<Vec<_>>();
         Ok(describe_result(rows))

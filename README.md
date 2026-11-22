@@ -142,7 +142,7 @@ Implemented:
   `APPROXIMATE_SIMILARITY`, `APPROX_TOP_K`, `APPROX_PERCENTILE`, `GROUPING_ID`
   and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
-  `VIEWS`, `DATABASES`, `FUNCTIONS`
+  `VIEWS`, `DATABASES`, `STAGES`, `FUNCTIONS`
 - Transactions: `BEGIN`/`COMMIT`/`ROLLBACK` (and `BEGIN … NAME`), writes staged
   in a per-session copy of the table so a rollback restores it exactly, DDL that
   commits the transaction first, `AUTOCOMMIT` (including a statement opening one

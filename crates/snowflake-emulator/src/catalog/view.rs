@@ -47,6 +47,14 @@ pub struct ViewDefinition {
     /// existed, in which case the display is derived from the storage name.
     #[serde(default)]
     pub column_display: Vec<String>,
+    /// The SQL type text of each output column, recorded at creation.
+    ///
+    /// A view's shape is its body's, so it cannot be recomputed from the sidecar
+    /// alone; `INFORMATION_SCHEMA.COLUMNS` has no planner, so the types are kept
+    /// here. Empty for a sidecar written before this field existed, in which case
+    /// `SHOW COLUMNS IN VIEW` still plans the body.
+    #[serde(default)]
+    pub column_types: Vec<String>,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
