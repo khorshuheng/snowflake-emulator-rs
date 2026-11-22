@@ -489,36 +489,208 @@ async fn join_lateral_flatten_is_a_row_source() {
 }
 
 #[tokio::test]
-async fn incompatible_set_operation_types_are_rejected() {
+async fn set_operation_columns_take_a_common_type() {
     let mut harness = Harness::new().await;
-    harness
-        .exec("CREATE OR REPLACE TABLE mixed (i INTEGER, s VARCHAR)")
-        .await;
-    harness.exec("INSERT INTO mixed VALUES (1, 'a')").await;
+    // `sql-reference/data-type-conversion` lists `VARCHAR → NUMBER` and
+    // `DATE → TIMESTAMP` as coercions; the docs' own UNION example is accepted
+    // and only fails while converting a value.
+    for (sql, expected) in [
+        (
+            "SELECT 1 UNION ALL SELECT 2.5",
+            vec![vec!["1.0"], vec!["2.5"]],
+        ),
+        // Duplicate elimination compares the converted values.
+        ("SELECT 1 UNION SELECT 1.0", vec![vec!["1.0"]]),
+        (
+            "SELECT '42' UNION ALL SELECT 1",
+            vec![vec!["42"], vec!["1"]],
+        ),
+        ("SELECT NULL UNION ALL SELECT 1", vec![vec![""], vec!["1"]]),
+        (
+            "SELECT '2024-01-01'::DATE UNION ALL SELECT '2024-01-02 03:04:05'::TIMESTAMP_NTZ",
+            vec![vec!["2024-01-01T00:00:00"], vec!["2024-01-02T03:04:05"]],
+        ),
+        // A union inside an expression subquery is converted as well.
+        ("SELECT (SELECT 1 UNION SELECT 1.0)", vec![vec!["1.0"]]),
+        // `INTERSECT` and `EXCEPT` compare converted values too.
+        ("SELECT 1 INTERSECT SELECT '1'", vec![vec!["1"]]),
+        ("SELECT '1' INTERSECT SELECT 1", vec![vec!["1"]]),
+        ("SELECT '42' INTERSECT SELECT 1", vec![]),
+        ("SELECT '42' EXCEPT SELECT 1", vec![vec!["42"]]),
+        ("SELECT 1 EXCEPT SELECT '1'", vec![]),
+        ("SELECT 1.5 INTERSECT SELECT 1.50", vec![vec!["1.50"]]),
+        ("SELECT NULL EXCEPT SELECT 1", vec![vec![""]]),
+        // The left side is deduplicated after conversion, so the two spellings
+        // of 42 collapse instead of both matching.
+        (
+            "SELECT a FROM (SELECT '42' a UNION ALL SELECT '42.0') INTERSECT SELECT 42",
+            vec![vec!["42"]],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
 
+    // Two `NUMBER` columns of different precision and scale: the wider integer
+    // part and the larger scale both survive.
+    harness
+        .exec("CREATE OR REPLACE TABLE narrow (v NUMBER(5,2))")
+        .await;
+    harness.exec("INSERT INTO narrow VALUES (2.50)").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE wide (v NUMBER(10,2))")
+        .await;
+    harness.exec("INSERT INTO wide VALUES (4.25)").await;
+    let result = harness
+        .exec("SELECT v FROM narrow UNION SELECT v FROM wide ORDER BY 1")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["2.50"], vec!["4.25"]]);
+    assert_eq!(
+        (result.columns[0].precision, result.columns[0].scale),
+        (Some(10), 2)
+    );
+
+    // Null-filling unmatched names still works for `UNION BY NAME`.
+    let result = harness
+        .exec("SELECT 1 AS x UNION BY NAME SELECT 2 AS y")
+        .await;
+    assert_eq!(column_names(&result), vec!["X", "Y"]);
+    assert_eq!(rows(&result), vec![vec!["1", ""], vec!["", "2"]]);
+}
+
+#[tokio::test]
+async fn non_coercible_set_operation_types_are_rejected() {
+    let mut harness = Harness::new().await;
+    // `BOOLEAN → NUMBER` is "explicit cast only" in the conversion table.
     for sql in [
-        "SELECT i FROM mixed UNION SELECT s FROM mixed",
-        "SELECT i FROM mixed UNION BY NAME SELECT s AS i FROM mixed",
-        "SELECT i FROM mixed UNION ALL BY NAME SELECT s AS i FROM mixed",
+        "SELECT TRUE UNION SELECT 1",
+        "SELECT 1 UNION ALL SELECT TRUE",
+        "SELECT TRUE a UNION BY NAME SELECT 1 a",
+        "SELECT TRUE INTERSECT SELECT 1",
+        "SELECT 1 EXCEPT SELECT TRUE",
     ] {
         let error = harness
             .try_exec(sql)
             .await
-            .expect_err("incompatible column types must be rejected");
+            .expect_err("boolean and number do not share a set-operation type");
         assert!(
             error.to_string().contains("incompatible types"),
             "{sql}: unexpected error {error}"
         );
     }
 
-    // Compatible types still work, as does null-filling unmatched names.
-    let result = harness.exec("SELECT i FROM mixed UNION SELECT 2").await;
-    assert_eq!(rows(&result).len(), 2);
-    let result = harness
-        .exec("SELECT i AS x FROM mixed UNION BY NAME SELECT s AS y FROM mixed")
+    // A text branch is converted to the numeric type, so a value that is not a
+    // number fails during conversion rather than at compile time.
+    harness
+        .exec("CREATE OR REPLACE TABLE mixed (i INTEGER, s VARCHAR)")
         .await;
-    assert_eq!(column_names(&result), vec!["X", "Y"]);
+    harness.exec("INSERT INTO mixed VALUES (1, 'a')").await;
+    let error = harness
+        .try_exec("SELECT i FROM mixed UNION SELECT s FROM mixed")
+        .await
+        .expect_err("'a' does not convert to a number");
+    let message = error.to_string().to_lowercase();
+    assert!(message.contains("cast"), "unexpected error {error}");
+    assert!(!message.contains("incompatible types"), "{error}");
+}
+
+#[tokio::test]
+async fn intersect_and_except_take_no_quantifier() {
+    let mut harness = Harness::new().await;
+    // The syntax block on `sql-reference/operators-query` gives `UNION` an
+    // optional quantifier and `BY NAME`; `INTERSECT` and `MINUS`/`EXCEPT` take
+    // neither, so these are syntax errors rather than set operations.
+    for sql in [
+        "SELECT 1 INTERSECT ALL SELECT 1",
+        "SELECT 1 INTERSECT DISTINCT SELECT 1",
+        "SELECT 1 INTERSECT BY NAME SELECT 1",
+        "SELECT 1 EXCEPT ALL SELECT 1",
+        "SELECT 1 MINUS ALL SELECT 1",
+        "SELECT 1 EXCEPT BY NAME SELECT 1",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("the quantifier is not part of the grammar");
+        assert!(
+            error.to_string().contains("syntax error"),
+            "{sql}: unexpected error {error}"
+        );
+    }
+
+    // `UNION` still accepts them.
+    let result = harness.exec("SELECT 1 UNION ALL SELECT 1").await;
     assert_eq!(rows(&result).len(), 2);
+}
+
+#[tokio::test]
+async fn timestamp_tz_set_operations_compare_utc_times() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz (ts TIMESTAMP_TZ(6))")
+        .await;
+    harness
+        .exec("INSERT INTO tz VALUES ('2024-01-01 10:00:00 +0100'), ('2024-01-01 11:00:00 +0200')")
+        .await;
+
+    // Both rows are the same UTC time with different offsets, and Snowflake
+    // compares `TIMESTAMP_TZ` values by their UTC time
+    // (`sql-reference/data-types-datetime`), so every distinct form collapses.
+    for sql in [
+        "SELECT ts FROM tz UNION SELECT ts FROM tz",
+        "(SELECT ts FROM tz) UNION (SELECT ts FROM tz)",
+        "SELECT ts AS t FROM tz UNION BY NAME SELECT ts AS t FROM tz",
+        "SELECT ts AS t FROM tz UNION DISTINCT BY NAME SELECT ts AS t FROM tz",
+        "SELECT ts FROM tz INTERSECT SELECT ts FROM tz",
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result).len(), 1, "{sql}");
+    }
+    let result = harness
+        .exec("SELECT ts FROM tz EXCEPT SELECT ts FROM tz")
+        .await;
+    assert!(rows(&result).is_empty());
+
+    // `UNION ALL` keeps every row.
+    let result = harness
+        .exec("SELECT ts FROM tz UNION ALL SELECT ts FROM tz")
+        .await;
+    assert_eq!(rows(&result).len(), 4);
+
+    // `UNION BY NAME` matches the column even when it sits at a different
+    // position in each branch, so the offsets do not land on another column.
+    let result = harness
+        .exec("SELECT ts, 1 x FROM tz UNION BY NAME SELECT 2 y, ts FROM tz")
+        .await;
+    assert_eq!(column_names(&result), vec!["TS", "X", "Y"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["2024-01-01T09:00:00Z", "1", ""],
+            vec!["2024-01-01T09:00:00Z", "", "2"]
+        ]
+    );
+
+    // A union that carries offsets and also widens a column keeps both.
+    for (sql, expected) in [
+        (
+            "SELECT 1 a, ts FROM tz UNION SELECT 2.5, ts FROM tz",
+            vec![
+                vec!["1.0", "2024-01-01T09:00:00Z"],
+                vec!["2.5", "2024-01-01T09:00:00Z"],
+            ],
+        ),
+        (
+            "SELECT ts AS t, 1 a FROM tz UNION BY NAME SELECT ts AS t, 2.5 AS a FROM tz",
+            vec![
+                vec!["2024-01-01T09:00:00Z", "1.0"],
+                vec!["2024-01-01T09:00:00Z", "2.5"],
+            ],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
 }
 
 #[tokio::test]

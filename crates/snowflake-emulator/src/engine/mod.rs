@@ -29,6 +29,7 @@ mod sample_udf;
 mod select_rewrite;
 mod semantic_view;
 pub mod session;
+mod set_operations;
 mod stage;
 mod stage_file_format;
 mod stage_reader;
@@ -1175,6 +1176,10 @@ impl Engine {
         clone_clause: Option<&str>,
         add_column_if_not_exists: &[String],
     ) -> Result<QueryResult, EmulatorError> {
+        // `INTERSECT` and `MINUS`/`EXCEPT` take no `ALL` or `BY NAME` in
+        // Snowflake's grammar (`sql-reference/operators-query`); DataFusion
+        // would happily run them.
+        set_operations::reject_unsupported_quantifiers(statement)?;
         let kind = StatementKind::from_statement(statement);
         if request.describe_only {
             return self
@@ -3832,7 +3837,7 @@ impl Engine {
         if let SetExpr::SetOperation { left, right, .. } = body {
             Box::pin(self.rewrite_set_expr(session, left)).await?;
             Box::pin(self.rewrite_set_expr(session, right)).await?;
-            tz_rewrite::normalize_union_distinct(body);
+            tz_rewrite::normalize_set_operation(body);
             return Ok(());
         }
         match body {
@@ -5058,11 +5063,14 @@ impl Engine {
         handle: String,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
-        // A set operation whose branches disagree on a column type is rejected
-        // by Snowflake; DataFusion instead keeps the first branch's schema, which
-        // would put (for example) text values into a numeric column and produce a
-        // result set no client can decode.
-        validate_set_operations(frame.logical_plan())?;
+        // A set operation whose branches disagree on a column type is converted
+        // rather than rejected: Snowflake resolves a common type per column
+        // (`sql-reference/operators-query`). DataFusion keeps the first branch's
+        // schema instead, so the plan has to be rewritten before it runs.
+        let frame = match set_operations::coerce(frame.logical_plan().clone())? {
+            Some(plan) => DataFrame::new(session.context.state(), plan),
+            None => frame,
+        };
         let frame = match params {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
@@ -5561,67 +5569,6 @@ fn align_declared_numerics(
         }
     }
     Ok(())
-}
-
-/// Reject a `UNION` / `INTERSECT` / `EXCEPT` whose branches produced different
-/// column types, as Snowflake does at compile time.
-fn validate_set_operations(plan: &LogicalPlan) -> Result<(), EmulatorError> {
-    if let LogicalPlan::Union(union) = plan {
-        let schema = union.schema.clone();
-        for input in &union.inputs {
-            for (index, field) in input.schema().fields().iter().enumerate() {
-                let Some(expected) = schema.fields().get(index) else {
-                    continue;
-                };
-                if field.data_type() != expected.data_type()
-                    && !compatible_types(field.data_type(), expected.data_type())
-                {
-                    return Err(EmulatorError::Sql(format!(
-                        "Set operation column {} has incompatible types {} and {}",
-                        index + 1,
-                        expected.data_type(),
-                        field.data_type()
-                    )));
-                }
-            }
-        }
-    }
-    for input in plan.inputs() {
-        validate_set_operations(input)?;
-    }
-    Ok(())
-}
-
-/// Types DataFusion (and Snowflake) may combine in a set operation without an
-/// explicit cast: numeric with numeric, text with text, and `NULL` with anything.
-fn compatible_types(left: &DataType, right: &DataType) -> bool {
-    use datafusion::arrow::datatypes::DataType::*;
-    fn class(data_type: &DataType) -> u8 {
-        match data_type {
-            Null => 0,
-            Int8
-            | Int16
-            | Int32
-            | Int64
-            | UInt8
-            | UInt16
-            | UInt32
-            | UInt64
-            | Float16
-            | Float32
-            | Float64
-            | Decimal128(_, _)
-            | Decimal256(_, _) => 1,
-            Utf8 | LargeUtf8 | Utf8View => 2,
-            Boolean => 3,
-            Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) => 4,
-            Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => 5,
-            _ => 6,
-        }
-    }
-    let left = class(left);
-    let right = class(right);
-    left == 0 || right == 0 || left == right
 }
 
 fn strip_hidden_columns(

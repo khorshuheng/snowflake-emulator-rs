@@ -791,6 +791,19 @@ def test_timestamp_tz_insert_select_keeps_bindings(emulator_port):
         con.close()
 
 
+def test_union_reports_the_widened_decimal_type(connection):
+    # The branches are converted to a common type, and the driver parses each
+    # value against the declared scale, so the scale has to follow the widened
+    # type rather than the first branch's.
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1 UNION ALL SELECT 2.5")
+    assert sorted(cursor.fetchall()) == [
+        (decimal.Decimal("1.0"),),
+        (decimal.Decimal("2.5"),),
+    ]
+    assert cursor.description[0][5] == 1
+
+
 def test_timestamp_tz_insert_select_union_distinct(connection):
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE TABLE tz_union_src (ts TIMESTAMP_TZ(6))")

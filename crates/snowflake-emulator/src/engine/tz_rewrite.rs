@@ -7,8 +7,9 @@ use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType as SqlDataType, Distinct, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
     Interval, ObjectName, Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, TableWithJoins, TimezoneInfo,
-    Update, Value, Values, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, TimezoneInfo, Update, Value, Values, VisitMut, VisitorMut,
+    WildcardAdditionalOptions,
 };
 
 use crate::engine::tz_udf;
@@ -1117,10 +1118,43 @@ fn is_varchar(data_type: &SqlDataType) -> bool {
     )
 }
 
-/// A `UNION` / `INTERSECT` / `EXCEPT` with `DISTINCT` semantics deduplicates
-/// every output column, including the hidden offsets. Wrap the set operation in
-/// a grouping subquery so only the user-visible columns form the dedupe key and
-/// the displayed offset is the deterministic `MIN(offset)` per group.
+/// Rewrite a set operation so the hidden `TIMESTAMP_TZ` offset columns do not
+/// change its result.
+///
+/// The hidden columns let a projected `TIMESTAMP_TZ` keep the offset it was
+/// stored with, but they must not take part in set semantics: Snowflake
+/// compares `TIMESTAMP_TZ` values "based on their times in UTC"
+/// (`sql-reference/data-types-datetime`), so two rows that differ only in their
+/// offset are the same row for `UNION [DISTINCT]`, `INTERSECT` and `EXCEPT`.
+///
+/// Each rewrite keeps one row per distinct value and picks the deterministic
+/// `MIN(offset)` for display, which is what `UNION DISTINCT` already did.
+pub fn normalize_set_operation(body: &mut SetExpr) {
+    let SetExpr::SetOperation {
+        op, set_quantifier, ..
+    } = body
+    else {
+        return;
+    };
+    match op {
+        SetOperator::Union
+            if matches!(
+                set_quantifier,
+                SetQuantifier::None
+                    | SetQuantifier::Distinct
+                    | SetQuantifier::ByName
+                    | SetQuantifier::DistinctByName
+            ) =>
+        {
+            normalize_union_distinct(body);
+        }
+        SetOperator::Intersect | SetOperator::Except => normalize_intersect_except(body),
+        _ => {}
+    }
+}
+
+/// `UNION [DISTINCT] [BY NAME]`: a `GROUP BY` over the visible columns with
+/// `MIN(offset)` per group, so only the user-visible values form the dedupe key.
 pub fn normalize_union_distinct(body: &mut SetExpr) {
     let SetExpr::SetOperation {
         left,
@@ -1131,130 +1165,175 @@ pub fn normalize_union_distinct(body: &mut SetExpr) {
     else {
         return;
     };
-    if !matches!(
+    let by_name = matches!(
         set_quantifier,
-        SetQuantifier::Distinct | SetQuantifier::None
-    ) {
-        return;
-    }
-    let UnionBranch {
-        visible_count,
-        names,
-        hidden,
-    } = {
-        let SetExpr::Select(select) = left.as_mut() else {
-            return;
-        };
-        let Some(shape) = prepare_union_branch(select) else {
-            return;
-        };
-        shape
+        SetQuantifier::ByName | SetQuantifier::DistinctByName
+    );
+    let naming = if by_name {
+        BranchNaming::Name
+    } else {
+        BranchNaming::Position
     };
-    let right_matches = {
-        let SetExpr::Select(select) = right.as_mut() else {
+    let columns = {
+        let Some(left_select) = branch_select(left) else {
             return;
         };
-        let Some(shape) = prepare_union_branch(select) else {
+        let Some(left_branch) = inspect_branch(left_select) else {
             return;
         };
-        shape.visible_count == visible_count && shape.hidden == hidden
+        let Some(right_select) = branch_select(right) else {
+            return;
+        };
+        let Some(right_branch) = inspect_branch(right_select) else {
+            return;
+        };
+        let Some(columns) = combined_columns(&left_branch, &right_branch, naming, by_name) else {
+            return;
+        };
+        // Without hidden offsets there is nothing to keep out of the comparison.
+        if columns.hidden.is_empty() {
+            return;
+        }
+        apply_branch_aliases(left_select, &left_branch, naming);
+        apply_branch_aliases(right_select, &right_branch, naming);
+        columns
     };
-    if !right_matches {
-        return;
-    }
-    if let SetExpr::SetOperation { set_quantifier, .. } = body {
-        *set_quantifier = SetQuantifier::All;
-    }
 
-    let mut projection = Vec::with_capacity(visible_count + hidden.len());
-    for (index, name) in names.iter().enumerate() {
+    let mut projection = Vec::with_capacity(columns.visible.len() + columns.hidden.len());
+    for (index, name) in columns.visible.iter().enumerate() {
+        // A by-name union names its output after the columns themselves; a
+        // positional one after `__sf_union_col_<index>`.
+        let expr = if by_name {
+            Expr::Identifier(Ident::with_quote('"', name.clone()))
+        } else {
+            Expr::Identifier(Ident::new(union_column(index)))
+        };
         projection.push(SelectItem::ExprWithAlias {
-            expr: Expr::Identifier(Ident::new(union_column(index))),
+            expr,
             alias: Ident::with_quote('"', name.clone()),
         });
     }
-    for hidden_name in &hidden {
+    for hidden_name in &columns.hidden {
         projection.push(SelectItem::ExprWithAlias {
             expr: aggregate_expr("MIN", Expr::Identifier(Ident::with_quote('"', hidden_name))),
             alias: Ident::with_quote('"', hidden_name),
         });
     }
+
+    // `UNION BY NAME` derives its schema by walking the inputs' fields in order,
+    // so the offsets can sit between two visible columns; name the derived
+    // table's columns positionally to match.
+    let aliases = columns.derived.as_ref().map(|order| {
+        order
+            .iter()
+            .map(|name| TableAliasColumnDef {
+                name: Ident::with_quote('"', name.clone()),
+                data_type: None,
+            })
+            .collect::<Vec<_>>()
+    });
     let group_by = GroupByExpr::Expressions(
-        (1..=visible_count)
-            .map(|position| Expr::Value(Value::Number(position.to_string(), false).into()))
+        columns
+            .visible
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                if by_name {
+                    Expr::Identifier(Ident::with_quote('"', name.clone()))
+                } else {
+                    Expr::Identifier(Ident::new(union_column(index)))
+                }
+            })
             .collect(),
         Vec::new(),
     );
 
-    let original = std::mem::replace(
-        body,
-        SetExpr::Values(Values {
-            explicit_row: false,
-            value_keyword: false,
-            rows: Vec::new(),
-        }),
-    );
-    let subquery = Query {
-        with: None,
-        body: Box::new(original),
-        order_by: None,
-        limit_clause: None,
-        fetch: None,
-        locks: Vec::new(),
-        for_clause: None,
-        settings: None,
-        format_clause: None,
-        pipe_operators: Vec::new(),
-    };
-    let select = Select {
-        select_token: AttachedToken::empty(),
-        optimizer_hints: Vec::new(),
-        distinct: None,
-        select_modifiers: None,
-        top: None,
-        top_before_distinct: false,
-        projection,
-        exclude: None,
-        into: None,
-        from: vec![TableWithJoins {
-            relation: TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(subquery),
-                alias: Some(TableAlias {
-                    explicit: true,
-                    name: Ident::new("__sf_union"),
-                    columns: Vec::new(),
-                    at: None,
-                }),
-                sample: None,
-            },
-            joins: Vec::new(),
-        }],
-        lateral_views: Vec::new(),
-        prewhere: None,
-        selection: None,
-        connect_by: Vec::new(),
-        group_by,
-        cluster_by: Vec::new(),
-        distribute_by: Vec::new(),
-        sort_by: Vec::new(),
-        having: None,
-        named_window: Vec::new(),
-        qualify: None,
-        window_before_qualify: false,
-        value_table_mode: None,
-        flavor: SelectFlavor::Standard,
-    };
+    // The grouping below does the deduplication, so the union inside the
+    // derived table does not have to repeat it. `BY NAME` has to survive as
+    // `ALL BY NAME`, otherwise the union would match columns by position.
+    if let SetExpr::SetOperation { set_quantifier, .. } = body {
+        *set_quantifier = if by_name {
+            SetQuantifier::AllByName
+        } else {
+            SetQuantifier::All
+        };
+    }
+    let original = take_set_operation(body);
+    let derived = derived_table(original, "__sf_union", aliases);
+    let select = simple_select(projection, vec![derived], None, group_by);
     *body = SetExpr::Select(Box::new(select));
 }
 
-struct UnionBranch {
-    visible_count: usize,
+/// `INTERSECT` / `EXCEPT` compare every projected column, including the hidden
+/// offsets, so two rows for the same instant with a different offset never
+/// match. Snowflake compares `TIMESTAMP_TZ` values "based on their times in UTC"
+/// (`sql-reference/data-types-datetime`), so both branches' offsets are replaced
+/// by a constant: the operator then compares the visible values only and its
+/// existing duplicate elimination is right, because `INTERSECT` and `EXCEPT`
+/// take no `ALL` in Snowflake's grammar.
+///
+/// Which offset a set operation reports for a value that occurs with several
+/// offsets is not documented; the surviving rows are reported in UTC here, the
+/// same choice `UNION DISTINCT` makes when it picks `MIN(offset)`.
+fn normalize_intersect_except(body: &mut SetExpr) {
+    let SetExpr::SetOperation {
+        left, right, op, ..
+    } = body
+    else {
+        return;
+    };
+    if !matches!(op, SetOperator::Intersect | SetOperator::Except) {
+        return;
+    }
+    let Some(left_select) = branch_select(left) else {
+        return;
+    };
+    let Some(left_branch) = inspect_branch(left_select) else {
+        return;
+    };
+    let Some(right_select) = branch_select(right) else {
+        return;
+    };
+    let Some(right_branch) = inspect_branch(right_select) else {
+        return;
+    };
+    if left_branch.hidden.is_empty()
+        || left_branch.names.len() != right_branch.names.len()
+        || left_branch.hidden.len() != right_branch.hidden.len()
+    {
+        return;
+    }
+    zero_hidden_offsets(left_select, left_branch.names.len());
+    zero_hidden_offsets(right_select, right_branch.names.len());
+}
+
+/// Replace a branch's hidden offset expressions with `0`, keeping the columns so
+/// the operator still lines up positionally.
+fn zero_hidden_offsets(select: &mut Select, visible_count: usize) {
+    for item in select.projection.iter_mut().skip(visible_count) {
+        if let SelectItem::ExprWithAlias { expr, .. } = item {
+            *expr = Expr::Value(Value::Number("0".to_string(), false).into());
+        }
+    }
+}
+
+/// How a branch's projection is aliased before its union/intersection.
+#[derive(Clone, Copy, PartialEq)]
+enum BranchNaming {
+    /// By position: `__sf_union_col_<index>`.
+    Position,
+    /// By name (`UNION BY NAME`): the column's own name, so the two branches line
+    /// up by identifier instead of by position.
+    Name,
+}
+
+struct SetBranch {
     names: Vec<String>,
     hidden: Vec<String>,
 }
 
-fn prepare_union_branch(select: &mut Select) -> Option<UnionBranch> {
+/// Read a branch's visible names and hidden offsets without changing it.
+fn inspect_branch(select: &Select) -> Option<SetBranch> {
     let visible_count = select
         .projection
         .iter()
@@ -1274,7 +1353,7 @@ fn prepare_union_branch(select: &mut Select) -> Option<UnionBranch> {
         .projection
         .iter()
         .skip(visible_count)
-        .filter_map(|item| match item {
+        .map(|item| match item {
             SelectItem::ExprWithAlias { alias, .. }
                 if alias.value.starts_with(HIDDEN_OFFSET_PREFIX) =>
             {
@@ -1282,26 +1361,225 @@ fn prepare_union_branch(select: &mut Select) -> Option<UnionBranch> {
             }
             _ => None,
         })
-        .collect::<Vec<_>>();
-    if hidden.is_empty() || hidden.len() != select.projection.len() - visible_count {
-        return None;
+        .collect::<Option<Vec<_>>>()?;
+    Some(SetBranch { names, hidden })
+}
+
+/// The hidden offset columns as they must be named for the two branches to line
+/// up, or `None` when the branch cannot be rewritten.
+fn hidden_names(branch: &SetBranch, naming: BranchNaming) -> Option<Vec<String>> {
+    match naming {
+        BranchNaming::Position => Some(branch.hidden.clone()),
+        BranchNaming::Name => {
+            if has_duplicate_names(&branch.names) {
+                return None;
+            }
+            branch
+                .hidden
+                .iter()
+                .map(|hidden| {
+                    match hidden
+                        .strip_prefix(HIDDEN_OFFSET_PREFIX)
+                        .and_then(|rest| rest.strip_prefix('#'))
+                    {
+                        Some(position) => position
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|position| branch.names.get(position))
+                            .map(|name| format!("{HIDDEN_OFFSET_PREFIX}{name}")),
+                        // A hidden offset already named after its column (the
+                        // wildcard and `INSERT ... SELECT` paths) needs no rename.
+                        None => Some(hidden.clone()),
+                    }
+                })
+                .collect()
+        }
     }
+}
+
+/// The columns the rewritten union produces.
+struct UnionColumns {
+    /// Visible names, in output order.
+    visible: Vec<String>,
+    /// Hidden offset names, in output order.
+    hidden: Vec<String>,
+    /// `UNION BY NAME` only: the order the derived table's columns appear in.
+    /// The union derives its schema by walking each input's fields in order, so
+    /// hidden offsets from the first branch precede columns only the second one
+    /// has.
+    derived: Option<Vec<String>>,
+}
+
+fn combined_columns(
+    left: &SetBranch,
+    right: &SetBranch,
+    naming: BranchNaming,
+    by_name: bool,
+) -> Option<UnionColumns> {
+    let left_hidden = hidden_names(left, naming)?;
+    let right_hidden = hidden_names(right, naming)?;
+    if !by_name {
+        if left.names.len() != right.names.len() || left_hidden != right_hidden {
+            return None;
+        }
+        return Some(UnionColumns {
+            visible: left.names.clone(),
+            hidden: left_hidden,
+            derived: None,
+        });
+    }
+    // `UNION BY NAME` takes the columns in the order they are first seen, and
+    // each branch may be missing columns the other has.
+    let mut order: Vec<String> = Vec::new();
+    for name in left
+        .names
+        .iter()
+        .chain(left_hidden.iter())
+        .chain(right.names.iter())
+        .chain(right_hidden.iter())
+    {
+        if !order.iter().any(|existing| same_identifier(existing, name)) {
+            order.push(name.clone());
+        }
+    }
+    let is_hidden = |name: &String| name.starts_with(HIDDEN_OFFSET_PREFIX);
+    let visible = order
+        .iter()
+        .filter(|name| !is_hidden(name))
+        .cloned()
+        .collect();
+    let hidden = order
+        .iter()
+        .filter(|name| is_hidden(name))
+        .cloned()
+        .collect();
+    Some(UnionColumns {
+        visible,
+        hidden,
+        derived: Some(order),
+    })
+}
+
+/// Alias a branch's projection: visible columns to their match key, hidden
+/// offsets to the name they must carry in the combined result.
+fn apply_branch_aliases(select: &mut Select, branch: &SetBranch, naming: BranchNaming) {
+    let visible_count = branch.names.len();
     for (index, item) in select.projection.iter_mut().take(visible_count).enumerate() {
         let expr = match item {
             SelectItem::UnnamedExpr(expr) => expr.clone(),
             SelectItem::ExprWithAlias { expr, .. } => expr.clone(),
-            _ => return None,
+            _ => continue,
         };
-        *item = SelectItem::ExprWithAlias {
-            expr,
-            alias: Ident::new(union_column(index)),
+        let alias = match naming {
+            BranchNaming::Position => Ident::new(union_column(index)),
+            BranchNaming::Name => Ident::with_quote('"', branch.names[index].clone()),
         };
+        *item = SelectItem::ExprWithAlias { expr, alias };
     }
-    Some(UnionBranch {
-        visible_count,
-        names,
-        hidden,
+    if naming == BranchNaming::Name
+        && let Some(hidden) = hidden_names(branch, naming)
+    {
+        for (item, name) in select.projection.iter_mut().skip(visible_count).zip(hidden) {
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                alias.value = name;
+                alias.quote_style = Some('"');
+            }
+        }
+    }
+}
+
+fn has_duplicate_names(names: &[String]) -> bool {
+    names.iter().enumerate().any(|(index, name)| {
+        names[..index]
+            .iter()
+            .any(|other| same_identifier(other, name))
     })
+}
+
+/// Identifiers that `UNION BY NAME` treats as the same column.
+fn same_identifier(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn take_set_operation(body: &mut SetExpr) -> SetExpr {
+    std::mem::replace(
+        body,
+        SetExpr::Values(Values {
+            explicit_row: false,
+            value_keyword: false,
+            rows: Vec::new(),
+        }),
+    )
+}
+
+fn empty_query(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
+fn derived_table(
+    body: SetExpr,
+    alias: &str,
+    columns: Option<Vec<TableAliasColumnDef>>,
+) -> TableWithJoins {
+    TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(empty_query(body)),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new(alias),
+                columns: columns.unwrap_or_default(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }
+}
+
+fn simple_select(
+    projection: Vec<SelectItem>,
+    from: Vec<TableWithJoins>,
+    selection: Option<Expr>,
+    group_by: GroupByExpr,
+) -> Select {
+    Select {
+        select_token: AttachedToken::empty(),
+        optimizer_hints: Vec::new(),
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection,
+        exclude: None,
+        into: None,
+        from,
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection,
+        connect_by: Vec::new(),
+        group_by,
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: SelectFlavor::Standard,
+    }
 }
 
 fn is_hidden_output(item: &SelectItem) -> bool {
@@ -1324,4 +1602,29 @@ fn visible_output_name(item: &SelectItem, index: usize) -> Option<String> {
 
 fn union_column(index: usize) -> String {
     format!("__sf_union_col_{index}")
+}
+
+/// A branch may be written as a parenthesized query; unwrap it when it carries
+/// nothing the set operation would have to keep.
+fn branch_select(body: &mut SetExpr) -> Option<&mut Select> {
+    match body {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query)
+            if query.with.is_none()
+                && query.order_by.is_none()
+                && query.limit_clause.is_none()
+                && query.fetch.is_none()
+                && query.locks.is_empty()
+                && query.for_clause.is_none()
+                && query.settings.is_none()
+                && query.format_clause.is_none()
+                && query.pipe_operators.is_empty() =>
+        {
+            match query.body.as_mut() {
+                SetExpr::Select(select) => Some(select),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
