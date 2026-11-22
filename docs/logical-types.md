@@ -309,9 +309,10 @@ predicate: the concatenation is what `NOT` converts.
 ## 6. `SYSTEM$TYPEOF`
 
 The boolean pages print their results as types (`BOOLEAN[SB1]`), so the system
-function had to exist to reproduce their examples. It is implemented with a
-rewrite for literals (where the declared precision is still visible) and a UDF
-for everything else:
+function has to reproduce their examples. `engine/type_rewrite.rs` owns it: the
+AST renames the call to `sf_system_typeof`, the plan-time resolver answers from
+the engine's declared types (so a `VARCHAR(5)` column reports its length), and a
+registered UDF is the fallback for placements the plan pass does not reach.
 
 | SQL | result |
 |---|---|
@@ -329,12 +330,16 @@ threshold reproduces (≤3 digits → `SB1`, ≤5 → `SB2`, ≤10 → `SB4`, el
 `BOOLEAN[SB1]`, `NULL[LOB]` and `VARCHAR(n)[LOB]` are quoted from
 `functions/system_typeof` and `data-types-logical`.
 
-Deliberately partial: `SYSTEM$TYPEOF` of a `VARCHAR` **column** reports the
-longest value in the result rather than the declared length (the UDF sees an
-Arrow `Utf8`, not `VARCHAR(n)`); `DATE`, `TIME`, the `TIMESTAMP` family,
-`BINARY`, `VARIANT`, `OBJECT`, `ARRAY` and the geospatial types raise
-`Unsupported feature: SYSTEM$TYPEOF of <arrow type>` instead of inventing a
-suffix the page does not show.
+Two spellings were wrong when the two implementations were unified during the
+merge and are now fixed against the page and a live account: a bare `NULL`
+literal answered `VARCHAR(16777216)[LOB]` (it is `NULL[LOB]`), and every
+`NUMBER` claimed `[SB1]` (the class follows the precision, so `NUMBER(5,0)` is
+`SB2` and `NUMBER(11,0)` is `SB8`).
+
+Only where the plan resolver cannot type the argument does the UDF answer, and
+there a text column reports the longest value instead of the declared length.
+`FLOAT[DOUBLE]`, `DATE[SB4]`, `TIME[SB8]` and `TIMESTAMP_*[SB16]` are that path's
+spellings; they were not checked against a live account.
 
 ## 7. Error codes
 
@@ -415,8 +420,8 @@ the live run.
 | `engine/bool_udf.rs` | `sf_bool_and`/`_or`/`_xor`/`_not`, `sf_bool_coerce` (implicit), `sf_bool_text`, `sf_bool_to_integer`, and the array-level `truth_values` shared with `TO_BOOLEAN` |
 | `engine/bool_rewrite.rs` | the AST layer: name mapping, operand coercion, comparisons, casts, the `\|\|` rule, and the column-type context |
 | `engine/str_convert.rs` | `TO_BOOLEAN`/`TRY_TO_BOOLEAN` now route through `truth_values`; `parse_boolean` remains for the `BOOL*_AGG` accumulators |
-| `engine/str_misc.rs` | `SYSTEM$TYPEOF` for non-literals |
-| `engine/str_rewrite.rs` | `SYSTEM$TYPEOF` of a literal, where the precision is still visible |
+| `engine/type_rewrite.rs` | `SYSTEM$TYPEOF`: the AST rename, the plan-time answer and the Arrow fallback |
+| `model/types.rs` | `SnowflakeType::system_typeof()` (the `[SB…]`/`[LOB]` spelling) and the `SB` class by precision |
 | `error.rs` | `InvalidBoolean` (100037), `InvalidNumber` (100038), `InvalidPredicate` (002034), `CannotConvertParameter` (001038), `InvalidArgumentTypes` (001044), `InvalidTypeForParameter` (001007), `UnsupportedTryCast` (001065) |
 
 ## 10. Tests
