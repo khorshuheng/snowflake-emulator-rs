@@ -289,6 +289,34 @@ impl Session {
         &self.catalog
     }
 
+    /// The key a table is claimed under.
+    ///
+    /// A temporary table is private to its session, so its claim must not meet a
+    /// permanent table of the same name in another session (nor another
+    /// session's temporary table of that name): for one, the claim's first
+    /// component is the session's temporary namespace, which no database name can
+    /// equal.
+    pub async fn claim_key(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> crate::catalog::TableKey {
+        if self
+            .temp
+            .table_provider(database, schema, table)
+            .await
+            .is_some()
+        {
+            return (
+                self.temp.claim_namespace(),
+                crate::catalog::normalize(schema),
+                crate::catalog::normalize(table),
+            );
+        }
+        crate::catalog::table_key(database, schema, table)
+    }
+
     pub fn in_transaction(&self) -> bool {
         self.transaction.is_some()
     }
@@ -322,8 +350,18 @@ impl Session {
     /// (a failed publish is undone), so the statement that failed to commit can
     /// be retried or rolled back.
     pub async fn commit_transaction(&mut self) -> Result<(), crate::error::EmulatorError> {
-        if self.transaction.is_none() {
+        let Some(transaction) = self.transaction.as_ref() else {
             return Ok(());
+        };
+        // An abort from another session can land between the statement starting
+        // and this point; it still wins, so nothing is published.
+        if transaction.aborted() {
+            let error = crate::error::EmulatorError::CommitAborted {
+                name: transaction.name.clone(),
+                id: transaction.id,
+            };
+            self.close_aborted_transaction();
+            return Err(error);
         }
         self.txn.commit().await?;
         self.end_transaction(TransactionState::Committed);
@@ -374,6 +412,11 @@ impl Session {
     /// A live account answers `000670` and ends the transaction, so the next
     /// statement runs normally.
     pub fn close_aborted_transaction(&mut self) {
+        // Discard the staged copies first: an aborted transaction can never
+        // publish, and the claims they hold would otherwise keep the tables
+        // unwritable for the rest of the session — including for this session's
+        // own later statements, which take the claim under a new owner.
+        self.txn.rollback();
         self.end_transaction(TransactionState::Aborted);
     }
 
@@ -446,7 +489,7 @@ impl Session {
             .txn_registry()
             .hold(
                 owner,
-                crate::catalog::table_key(database, schema, table),
+                self.claim_key(database, schema, table).await,
                 std::time::Duration::from_secs(self.lock_timeout),
             )
             .await?;

@@ -272,6 +272,54 @@ impl Drop for TxnStore {
     }
 }
 
+/// Put back the table directories a commit parked, or remove the stale copies.
+///
+/// `publish` renames `<table>` to `<table>.sfemu-old-<uuid>` and then moves the
+/// staged copy into place. A crash between the two leaves the table missing with
+/// its data in the parked directory; this restores it. A parked directory whose
+/// table is present is a copy left by an interrupted removal and goes away.
+pub(crate) fn recover_interrupted_swaps(root: &Path) {
+    const MARKER: &str = ".sfemu-old-";
+    let Ok(databases) = std::fs::read_dir(root) else {
+        return;
+    };
+    for database in databases.flatten() {
+        let name = database.file_name().to_string_lossy().into_owned();
+        // `.sf_temp`, `.sfemu_txn` and friends are not table namespaces.
+        if name.starts_with('.') || !database.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(schemas) = std::fs::read_dir(database.path()) else {
+            continue;
+        };
+        for schema in schemas.flatten() {
+            if !schema.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(tables) = std::fs::read_dir(schema.path()) else {
+                continue;
+            };
+            for table in tables.flatten() {
+                let name = table.file_name().to_string_lossy().into_owned();
+                let Some(index) = name.rfind(MARKER) else {
+                    continue;
+                };
+                let base = schema.path().join(&name[..index]);
+                if base.exists() {
+                    // The swap finished and the removal was interrupted.
+                    let _ = std::fs::remove_dir_all(table.path());
+                } else {
+                    tracing::warn!(
+                        "restoring {} from a transaction commit that was interrupted",
+                        base.display()
+                    );
+                    let _ = std::fs::rename(table.path(), &base);
+                }
+            }
+        }
+    }
+}
+
 /// Remove staged tables left by a previous run.
 pub fn purge(root: &Path) {
     let staged = root.join(TXN_ROOT);
@@ -559,6 +607,28 @@ impl TransactionRecord {
     }
 }
 
+/// An owner's entry in the wait-for graph, removed when it is dropped.
+///
+/// The entry is written before the wait and cleared by the next loop iteration,
+/// so the only case the drop handles is an abandoned wait: a cancelled statement,
+/// a disconnected client. Without it the stale edge would make a later,
+/// unrelated request look like a deadlock.
+struct WaitingEdge<'a> {
+    registry: &'a TxnRegistry,
+    owner: i64,
+}
+
+impl Drop for WaitingEdge<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .held
+            .lock()
+            .expect("table holds are not poisoned")
+            .waiting
+            .remove(&self.owner);
+    }
+}
+
 /// A claim on one table, released when it is dropped.
 ///
 /// A reentrant claim (`owned: false`) is a borrow of the owner's existing claim
@@ -677,7 +747,10 @@ impl TxnRegistry {
         key: TableKey,
         timeout: std::time::Duration,
     ) -> Result<TxnHold, EmulatorError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        // `LOCK_TIMEOUT` is documented as "0 to any integer (no limit)", so a
+        // deadline that cannot be represented means "no deadline" rather than a
+        // panic in the instant arithmetic.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         loop {
             let seen = *self.released.borrow();
             {
@@ -712,19 +785,26 @@ impl TxnRegistry {
                     }
                 }
             }
+            // The waiting edge is a guard, so a statement abandoned while it
+            // waits (a client that disconnects) takes its edge out of the graph
+            // instead of leaving behind a cycle for the next request to trip on.
+            let edge = WaitingEdge {
+                registry: self,
+                owner,
+            };
             // A release between the check and here has already moved the
             // generation, so the wait below returns at once instead of sleeping
             // through a wakeup it missed.
             let mut released = self.released.subscribe();
-            if tokio::time::timeout_at(deadline, released.wait_for(|value| *value != seen))
-                .await
-                .is_err()
-            {
-                self.held
-                    .lock()
-                    .expect("table holds are not poisoned")
-                    .waiting
-                    .remove(&owner);
+            let moved = async { released.wait_for(|value| *value != seen).await.is_ok() };
+            let woke = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, moved)
+                    .await
+                    .unwrap_or(false),
+                None => moved.await,
+            };
+            drop(edge);
+            if !woke {
                 return Err(EmulatorError::Sql(format!(
                     "Lock timeout on table {}.{}.{} after {} seconds",
                     key.0,

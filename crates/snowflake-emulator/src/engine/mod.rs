@@ -234,7 +234,7 @@ impl Engine {
             .write_targets(session, std::slice::from_ref(statement))
             .await
         {
-            plan.hold(crate::catalog::table_key(&database, &schema, &table));
+            plan.hold(session.claim_key(&database, &schema, &table).await);
         }
         if plan.keys.is_empty() && plan.holds.is_empty() {
             return Ok(TableLocks::None);
@@ -626,7 +626,7 @@ impl Engine {
                     registry
                         .hold(
                             owner,
-                            crate::catalog::table_key(&database, &schema, &table),
+                            session.claim_key(&database, &schema, &table).await,
                             std::time::Duration::from_secs(session.lock_timeout),
                         )
                         .await?,
@@ -1652,16 +1652,8 @@ impl Engine {
                 Ok(tcl_result(kind))
             }
             Statement::Commit { .. } => {
-                // A live account refuses the commit, says the transaction was
-                // already aborted, and ends it; nothing is published.
-                if let Some(transaction) = session.aborted_transaction() {
-                    let error = EmulatorError::CommitAborted {
-                        name: transaction.name.clone(),
-                        id: transaction.id,
-                    };
-                    session.close_aborted_transaction();
-                    return Err(error);
-                }
+                // `commit_transaction` refuses and closes an aborted transaction
+                // with `000670`, whatever state the statement started in.
                 session.commit_transaction().await?;
                 Ok(tcl_result(kind))
             }

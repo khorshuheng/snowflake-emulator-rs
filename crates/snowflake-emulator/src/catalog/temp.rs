@@ -346,6 +346,16 @@ impl TempStore {
         }
     }
 
+    /// A name for this session's temporary namespace, used to keep a temporary
+    /// table's transaction claim apart from a permanent table of the same name.
+    /// No database name can contain `/`, so the two can never be equal.
+    pub fn claim_namespace(&self) -> String {
+        match self.root.file_name() {
+            Some(identity) => format!(".sf_temp/{}", identity.to_string_lossy()),
+            None => ".sf_temp".to_string(),
+        }
+    }
+
     /// The temporary catalog for a database, created if this session has none.
     ///
     /// The transaction overlay needs a stable catalog even when the session has

@@ -30,9 +30,9 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
 | `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
 | `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
-| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement |
+| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement. A temporary table's claim is keyed by the session's temporary namespace, so it never meets a permanent table of the same name. A statement abandoned while it waits takes its place in the wait-for graph with it |
 | Two transactions claiming tables in opposite orders | The request that would close the cycle fails with a deadlock error; its statement is rolled back and its transaction stays open, which is Snowflake's victim rule. The wording of that error is the one thing here not measured |
-| `LOCK_TIMEOUT` | Seconds a statement waits for a claim, default 43200; `0` means do not wait at all |
+| `LOCK_TIMEOUT` | Seconds a statement waits for a claim, default 43200; `0` means do not wait at all, and a value with no representable deadline waits without one (the parameter is documented as "0 to any integer, no limit") |
 
 What that means in practice: `conn.rollback()`, an exception handler that rolls
 back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
@@ -40,7 +40,7 @@ followed by a `commit()`/`rollback()`, aborting another session's transaction
 with `SYSTEM$ABORT_TRANSACTION`, and two transactions writing the same table one
 after the other all behave as they do on a live account.
 
-## Rules to implement
+## The rules
 
 `D` = documented in `sql-reference/transactions`, `sql/begin`, `sql/commit`,
 `sql/rollback`, `sql-reference/parameters#AUTOCOMMIT`;
@@ -96,8 +96,10 @@ scope: the emulator has no `CALL`.
 - `ALTER SESSION UNSET AUTOCOMMIT` is treated as a value change and commits too.
   Only `SET` is documented; `UNSET` was inferred.
 - A commit that touches several tables publishes them one at a time. Each publish
-  is undone if a later one fails, but a crash between two of them is not
-  recovered on start (the replaced directory is left as `<table>.sfemu-old-…`).
+  is undone if a later one fails. A crash *between* a table's two renames leaves
+  the table missing with its data in `<table>.sfemu-old-…`; the next start moves
+  it back (and deletes a parked copy whose table is present), so the window
+  costs a `SHOW TABLES`-visible absence, not data.
 - A DDL statement does not take the claim: `ALTER`/`DROP`/`CREATE OR REPLACE` on
   a table another transaction has staged takes only the statement-scoped schema
   lock, so the transaction's `COMMIT` fails instead of the DDL waiting. The
@@ -114,10 +116,9 @@ scope: the emulator has no `CALL`.
   account keeps them for hours. `SYSTEM$ABORT_TRANSACTION` can only reach a
   transaction in this process, and aborting one whose session is mid-statement is
   not attempted (the owning session notices at its next statement instead).
-- Publishing replaces the table's directory, so a crash between the two renames
-  leaves `<table>` missing and `<table>.sfemu-old-…` in its place; the swap also
-  needs a filesystem where a directory can be renamed over another (hardlinks and
-  renamed directories are both used).
+- Publishing replaces the table's directory, so the swap needs a filesystem where
+  a directory can be renamed and where hardlinks are available (a filesystem
+  without hardlinks falls back to copying the data files).
 - `VACUUM` concurrent with a transaction that hardlinked the vacuumed files is
   unsafe; Snowflake's `VACUUM` is not transactional either.
 - The statistics sidecar and `.sf_history` travel with the copy, so `SHOW TABLES`
