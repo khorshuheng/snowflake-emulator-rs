@@ -2667,3 +2667,52 @@ async fn show_views_lists_definitions() {
     assert_eq!(rows(&harness.exec("SHOW VIEWS LIMIT 1").await).len(), 1);
     assert!(harness.try_exec("SHOW TERSE VIEWS").await.is_err());
 }
+
+/// The review of the SHOW metadata delta (`fedcaa9`) found these five: a quoted
+/// view name split by the statement the column path builds, a comment hiding the
+/// pagination cursor from the guard, a planner message leaking out of an invalid
+/// view, `created_on` without a timezone, and the statements being undocumented.
+#[tokio::test]
+async fn show_metadata_survives_quoted_names_and_comments() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base_t (a INT)").await;
+
+    // 1. A view name that needs quoting reaches the parser as one identifier.
+    harness.exec("CREATE VIEW \"a b\" AS SELECT 1 AS x").await;
+    let described = harness.exec("SHOW COLUMNS IN VIEW \"a b\"").await;
+    assert_eq!(column_names(&described)[2], "column_name");
+    assert_eq!(rows(&described)[0][2], "X");
+    assert_eq!(rows(&described)[0][0], "A B");
+
+    // 2. A comment in front of the statement keeps the LIMIT cursor.
+    for name in ["page_a", "page_b", "page_c"] {
+        harness.exec(&format!("CREATE TABLE {name} (i INT)")).await;
+    }
+    let names = |result: &snowflake_emulator::model::result::QueryResult| {
+        rows(result).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&harness.exec("/* app */ SHOW TABLES STARTS WITH 'PAGE_' LIMIT 5 FROM 'PAGE_B'").await),
+        vec!["PAGE_C"],
+        "the cursor must survive a leading comment"
+    );
+
+    // 3. A view whose body no longer resolves is invalid, not a planner error.
+    harness.exec("CREATE VIEW broken_v AS SELECT a FROM base_t").await;
+    harness.exec("DROP TABLE base_t").await;
+    let error = harness
+        .try_exec("SHOW COLUMNS IN VIEW broken_v")
+        .await
+        .expect_err("invalid view")
+        .to_string();
+    assert!(error.contains("is invalid"), "{error}");
+    assert!(!error.contains("Error during planning"), "{error}");
+
+    // 4. `created_on` carries the session timezone offset, like every SHOW timestamp.
+    let views = harness.exec("SHOW VIEWS LIKE 'broken%'").await;
+    let created_on = &rows(&views)[0][0];
+    assert!(
+        created_on.len() > 5 && (created_on.ends_with(" -0800") || created_on.ends_with(" -0700")),
+        "created_on should end with the session offset: {created_on}"
+    );
+}

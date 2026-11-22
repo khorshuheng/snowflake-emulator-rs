@@ -267,8 +267,12 @@ pub fn strip_limit_from_clause(sql: &str) -> String {
 }
 
 /// Whether the statement text before `index` is a `SHOW` statement.
+///
+/// The head test runs on the comment-stripped text: a client that prefixes its
+/// statement (`/* app */ SHOW TABLES …`) must still get its pagination cursor.
 fn statement_is_show(prefix: &[char]) -> bool {
     let text: String = prefix.iter().collect();
+    let text = super::variables::strip_comments(&text);
     let text = text.trim_start();
     let head: String = text
         .chars()

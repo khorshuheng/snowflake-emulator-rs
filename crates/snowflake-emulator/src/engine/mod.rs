@@ -7076,6 +7076,13 @@ impl Engine {
         for database in self.scoped_databases(&scope).await {
             for schema in self.scoped_schemas(&scope, &database).await {
                 for view in self.catalog.view_definitions(&database, &schema).await {
+                    // `created_on` is a TIMESTAMP_LTZ like every other SHOW
+                    // timestamp: rendered in the session timezone with its offset.
+                    let created_on = view
+                        .created_on
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|time| show_timestamp(time, &session.timezone))
+                        .unwrap_or_default();
                     let name = view.name.clone();
                     if !keeps_name(filters.like.as_deref(), &name) {
                         continue;
@@ -7084,7 +7091,7 @@ impl Engine {
                         continue;
                     }
                     rows.push(vec![
-                        crate::engine::stage::format_created_on(view.created_on),
+                        created_on.clone(),
                         name,
                         String::new(), // reserved
                         "VIEW".to_string(),
@@ -7218,17 +7225,16 @@ impl Engine {
             // A table and a view cannot share a name, so the sidecar decides
             // before the table path is tried: `session.table_provider` answers
             // "does not exist" for a view.
-            if self
+            if let Some(definition) = self
                 .catalog
                 .view_definition(&database, &schema, &table)
                 .await
-                .is_some()
             {
                 return Box::pin(self.show_view_columns(
                     session,
                     &database,
                     &schema,
-                    &table,
+                    &definition,
                     pattern.as_deref(),
                 ))
                 .await;
@@ -7353,37 +7359,58 @@ impl Engine {
 
     /// `SHOW COLUMNS IN VIEW <v>`: the view's own output columns.
     ///
-    /// A view has no catalog column records - its shape is whatever its `SELECT`
-    /// produces - so the columns come from planning `SELECT * FROM <view>` through
-    /// the same path `DESCRIBE` uses, including the view's own output spelling.
+    /// The columns are planned from the view's **stored body**, never from a
+    /// `SELECT * FROM <name>` the emulator builds: a view name can need quoting
+    /// (`"v w"`, a dot, a reserved word), and resolving it through statement text
+    /// loses that - the expansion path does not re-quote it either.
     async fn show_view_columns(
         &self,
         session: &Session,
         database: &str,
         schema: &str,
-        view: &str,
+        view: &crate::catalog::ViewDefinition,
         pattern: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
 
-        let sql = format!("SELECT * FROM {database}.{schema}.{view}");
-        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &sql)?;
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
         let mut statement = statements.pop().ok_or_else(|| {
             EmulatorError::Sql(
                 "SHOW COLUMNS IN VIEW: the view definition did not parse".to_string(),
             )
         })?;
-        let (columns, _) = Box::pin(self.planned_columns(session, &mut statement, None)).await?;
+        let (columns, _) = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
+            Ok(columns) => columns,
+            // A view whose body no longer resolves is *invalid*, and Snowflake
+            // says so: the planner's own message names our internals.
+            Err(_) => {
+                return Err(EmulatorError::Sql(format!(
+                    "View '{}' is invalid.",
+                    format!("{database}.{schema}.{}", view.name).to_uppercase()
+                )))
+            }
+        };
         let mut rows = Vec::new();
-        for column in columns {
-            if !keeps_name(pattern, &column.name) {
+        for (index, column) in columns.into_iter().enumerate() {
+            // `CREATE VIEW v (a, b) AS …` renames the body's output columns, so a
+            // declared list wins; otherwise the body's own expression names stand.
+            let column_name = if view.columns_declared {
+                view.column_display
+                    .get(index)
+                    .filter(|display| !display.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| column.name.clone())
+            } else {
+                column.name.clone()
+            };
+            if !keeps_name(pattern, &column_name) {
                 continue;
             }
             let snowflake_type = crate::model::types::SnowflakeType::from_result_column(&column);
             rows.push(ShowColumnRow {
-                table_name: view.to_uppercase(),
+                table_name: view.name.to_uppercase(),
                 schema_name: schema.to_uppercase(),
-                column_name: column.name.clone(),
+                column_name,
                 data_type: snowflake_type.sql_type(),
                 // A view's output is nullable unless the body says otherwise, and
                 // the emulator keeps no per-view nullability.

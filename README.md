@@ -77,7 +77,13 @@ Implemented:
   error while an existing empty one answers the full header with no rows. A
   clause the statement does not document, `SHOW TERSE`(whose `created_on` column
   this emulator does not have) and `SHOW EXTENDED`/`FULL`/`EXTERNAL` are errors
-  naming the clause instead of being silently ignored.
+  naming the clause instead of being silently ignored. `SHOW VIEWS` lists view
+  definitions in the documented 13 columns (`text` is the stored `SELECT`,
+  `is_secure` follows the sidecar, `created_on` is a `TIMESTAMP_LTZ` in the
+  session timezone), and `SHOW COLUMNS` describes a view as well as a table: the
+  view's output columns come from planning its body, so they carry the view's own
+  spelling and Snowflake types, and a view whose body no longer resolves reports
+  `View '<name>' is invalid.`
   A variable keeps the type its expression produces, so `$v + 1` is
   arithmetic on the value, and it lives exactly as long as its session; the
   documented name and 16 KB value limits apply, and an `IDENTIFIER()` argument is
