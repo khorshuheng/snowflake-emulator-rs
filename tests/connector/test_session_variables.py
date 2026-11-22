@@ -139,6 +139,6 @@ def test_login_ignores_parameters_the_emulator_does_not_implement(connector_fact
 def test_an_unimplemented_session_parameter_is_an_error_over_the_wire(connection):
     cursor = connection.cursor()
     with pytest.raises(Exception) as error:
-        cursor.execute("ALTER SESSION SET AUTOCOMMIT = FALSE")
-    assert "AUTOCOMMIT is not implemented" in str(error.value)
+        cursor.execute("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 60")
+    assert "STATEMENT_TIMEOUT_IN_SECONDS is not implemented" in str(error.value)
     assert error.value.errno == 1001, error.value

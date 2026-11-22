@@ -1,0 +1,1109 @@
+//! The transaction surface and what a transaction does to the data.
+//!
+//! The emulator stages a transaction's writes in a session-private copy of each
+//! table it touches: readers of the real table never see them, `ROLLBACK`
+//! deletes the copy, `COMMIT` publishes it. These cases pin the user-visible
+//! consequences of that — read-your-writes, isolation from a second session,
+//! undo of every DML shape — plus the transaction surface a client reads (the
+//! `status` row, the two context functions, `SHOW`/`DESCRIBE TRANSACTION`).
+//!
+//! The rules themselves, and which of them come from the documentation rather
+//! than a live account, are in `docs/transactions.md`.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Harness, column_names, exec_on, rows, try_exec_on};
+use snowflake_emulator::model::result::QueryResult;
+
+/// Snowflake answers every TCL statement with one `status` row.
+fn assert_status_row(result: &QueryResult, statement: &str) {
+    assert_eq!(
+        column_names(result),
+        vec!["status".to_string()],
+        "{statement}"
+    );
+    assert_eq!(
+        result.columns[0].wire_type, "text",
+        "{statement}: the status column is TEXT"
+    );
+    assert_eq!(
+        rows(result),
+        vec![vec!["Statement executed successfully.".to_string()]],
+        "{statement}"
+    );
+}
+
+/// The rows of the one-column table these cases write to, in order.
+async fn values(harness: &mut Harness) -> Vec<String> {
+    rows(&harness.exec("SELECT i FROM t ORDER BY i").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// A one-column table, empty.
+async fn table(harness: &mut Harness) {
+    harness.exec("CREATE OR REPLACE TABLE t (i INT)").await;
+}
+
+// ---------------------------------------------------------------------------
+// The surface
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tcl_statements_report_a_status_row() {
+    let mut harness = Harness::new().await;
+    for statement in [
+        "BEGIN",
+        "BEGIN WORK",
+        "BEGIN TRANSACTION",
+        "START TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+        "BEGIN NAME a_name",
+        "BEGIN WORK NAME a_name",
+        "START TRANSACTION NAME a_name",
+    ] {
+        let result = harness.exec(statement).await;
+        assert_status_row(&result, statement);
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_name_is_an_identifier_not_a_string() {
+    let mut harness = Harness::new().await;
+    for statement in [
+        "BEGIN NAME \"Qux Quux\"",
+        "BEGIN NAME \"with \"\"quotes\"\"\"",
+    ] {
+        assert_status_row(&harness.exec(statement).await, statement);
+    }
+
+    let error = harness
+        .try_exec("BEGIN NAME 'bar baz'")
+        .await
+        .expect_err("a string literal is not a transaction name");
+    assert_eq!(error.code(), "001003");
+    assert_eq!(
+        error.to_string(),
+        "SQL compilation error:\nsyntax error line 1 at position 11 unexpected ''bar baz''."
+    );
+
+    let error = harness
+        .try_exec("BEGIN NAME")
+        .await
+        .expect_err("a name clause needs a name");
+    assert_eq!(error.code(), "001003");
+}
+
+#[tokio::test]
+async fn a_named_begin_still_runs_the_statement() {
+    // The name clause is removed before parsing; what is left must still be a
+    // statement, with the terminator of a multi-statement request intact.
+    let mut harness = Harness::new().await;
+    harness.exec("BEGIN NAME one; COMMIT").await;
+    harness.exec("START TRANSACTION NAME two; ROLLBACK;").await;
+}
+
+#[tokio::test]
+async fn the_context_functions_report_the_transaction() {
+    let mut harness = Harness::new().await;
+    // No transaction yet: both are NULL, as a live session reports.
+    let result = harness
+        .exec("SELECT CURRENT_TRANSACTION(), LAST_TRANSACTION()")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["CURRENT_TRANSACTION()", "LAST_TRANSACTION()"]
+    );
+    for column in &result.columns {
+        assert_eq!(column.wire_type, "text");
+    }
+    use datafusion::arrow::array::Array as _;
+    assert!(result.batches[0].column(0).is_null(0));
+    assert!(result.batches[0].column(1).is_null(0));
+
+    harness.exec("BEGIN").await;
+    let current = harness.exec("SELECT CURRENT_TRANSACTION()").await.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("a text id")
+        .value(0)
+        .to_string();
+    // Snowflake ids are epoch milliseconds scaled by 10^6 — 19 digits, signed
+    // 64-bit. The low digits carry a counter so two transactions that start in
+    // the same millisecond do not collide.
+    assert_eq!(current.len(), 19, "{current}");
+    assert!(current.parse::<i64>().is_ok(), "{current}");
+
+    harness.exec("COMMIT").await;
+    let result = harness
+        .exec("SELECT CURRENT_TRANSACTION(), LAST_TRANSACTION()")
+        .await;
+    assert!(
+        result.batches[0].column(0).is_null(0),
+        "no open transaction"
+    );
+    assert_eq!(
+        result.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("a text id")
+            .value(0),
+        current,
+        "the last transaction is the one just committed"
+    );
+}
+
+#[tokio::test]
+async fn describe_transaction_of_an_unknown_id_is_invalid() {
+    let mut harness = Harness::new().await;
+    let error = harness
+        .try_exec("DESCRIBE TRANSACTION 123")
+        .await
+        .expect_err("no transaction has that id");
+    assert_eq!(error.code(), "001003");
+    assert_eq!(error.sql_state(), "42000");
+    assert_eq!(
+        error.to_string(),
+        "SQL compilation error:\nInvalid transaction 123"
+    );
+
+    // A non-numeric argument is a syntax error, not a transaction id.
+    let error = harness
+        .try_exec("DESCRIBE TRANSACTION abc")
+        .await
+        .expect_err("an id is numeric");
+    assert_eq!(error.code(), "001003");
+}
+
+#[tokio::test]
+async fn show_and_describe_report_the_open_transaction() {
+    let mut harness = Harness::new().await;
+
+    // With none open, the columns are still sent and there are no rows.
+    let result = harness.exec("SHOW TRANSACTIONS").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "id",
+            "user",
+            "session",
+            "name",
+            "started_on",
+            "state",
+            "scope"
+        ]
+    );
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.wire_type.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "fixed",
+            "text",
+            "fixed",
+            "text",
+            "timestamp_ltz",
+            "text",
+            "fixed"
+        ]
+    );
+    assert!(result.batches.is_empty(), "no transaction is open");
+
+    harness.exec("BEGIN NAME shown").await;
+    let result = harness.exec("SHOW TRANSACTIONS").await;
+    let row = rows(&result);
+    assert_eq!(row.len(), 1);
+    assert_eq!(row[0][3], "SHOWN", "the name is upper-cased");
+    assert_eq!(row[0][5], "running");
+    let id = row[0][0].clone();
+
+    let result = harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "id",
+            "user",
+            "session",
+            "name",
+            "started_on",
+            "state",
+            "ended_on"
+        ]
+    );
+    let row = rows(&result);
+    assert_eq!(row[0][5], "running");
+    assert_eq!(row[0][6], "", "a running transaction has not ended");
+
+    harness.exec("COMMIT").await;
+    let result = harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await;
+    let row = rows(&result);
+    assert_eq!(row[0][5], "committed");
+    assert_ne!(row[0][6], "", "a committed transaction reports ended_on");
+
+    // The transaction is over, so `SHOW` goes back to reporting nothing.
+    assert!(harness.exec("SHOW TRANSACTIONS").await.batches.is_empty());
+}
+
+#[tokio::test]
+async fn a_second_begin_is_ignored() {
+    let mut harness = Harness::new().await;
+    harness.exec("BEGIN NAME first").await;
+    let first = harness.exec("SELECT CURRENT_TRANSACTION()").await;
+    harness.exec("BEGIN NAME second").await;
+    let second = harness.exec("SELECT CURRENT_TRANSACTION()").await;
+    assert_eq!(
+        rows(&first),
+        rows(&second),
+        "the open transaction continues"
+    );
+    // The name of the open transaction does not change either.
+    assert_eq!(
+        rows(&harness.exec("SHOW TRANSACTIONS").await)[0][3],
+        "FIRST"
+    );
+    harness.exec("ROLLBACK").await;
+}
+
+// ---------------------------------------------------------------------------
+// What a transaction does to the data
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rollback_discards_every_dml_shape() {
+    // Each case leaves `t` with 1 and 2, changes it, and rolls back.
+    let cases: &[(&str, &str)] = &[
+        ("INSERT INTO t VALUES (3)", "an insert"),
+        ("UPDATE t SET i = 10 WHERE i = 1", "an update"),
+        ("DELETE FROM t WHERE i = 1", "a delete"),
+        ("TRUNCATE TABLE t", "a truncate"),
+        (
+            "MERGE INTO t USING (SELECT 2 AS i) s ON t.i = s.i \
+             WHEN MATCHED THEN UPDATE SET i = 20",
+            "a merge",
+        ),
+        (
+            "INSERT OVERWRITE INTO t VALUES (7)",
+            "a conditional overwrite",
+        ),
+    ];
+    let mut harness = Harness::new().await;
+    for (statement, what) in cases {
+        table(&mut harness).await;
+        harness.exec("INSERT INTO t VALUES (1), (2)").await;
+
+        harness.exec("BEGIN").await;
+        harness.exec(statement).await;
+        harness.exec("ROLLBACK").await;
+
+        assert_eq!(
+            values(&mut harness).await,
+            vec!["1".to_string(), "2".to_string()],
+            "{what} was not rolled back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn commit_publishes_the_writes() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1), (2)").await;
+    harness.exec("DELETE FROM t WHERE i = 1").await;
+    harness.exec("COMMIT").await;
+    assert_eq!(values(&mut harness).await, vec!["2".to_string()]);
+}
+
+#[tokio::test]
+async fn a_transaction_reads_its_own_writes() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    assert_eq!(values(&mut harness).await, vec!["1".to_string()]);
+    harness.exec("DELETE FROM t").await;
+    assert!(values(&mut harness).await.is_empty());
+    harness.exec("ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn another_session_sees_nothing_until_the_commit() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let seen = exec_on(&engine, &mut other, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(rows(&seen), vec![vec!["0".to_string()]], "uncommitted");
+
+    harness.exec("COMMIT").await;
+    let seen = exec_on(&engine, &mut other, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(rows(&seen), vec![vec!["1".to_string()]], "committed");
+}
+
+#[tokio::test]
+async fn a_failed_statement_keeps_the_transaction_and_its_earlier_writes() {
+    // Snowflake rolls back only the failed statement; the transaction stays open
+    // and its earlier statements can still be committed.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let error = harness
+        .try_exec("INSERT INTO t VALUES ('not an integer')")
+        .await
+        .expect_err("the value is not an integer");
+    assert!(error.to_string().contains("not an integer"), "{error}");
+    harness.exec("INSERT INTO t VALUES (2)").await;
+    harness.exec("COMMIT").await;
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn ddl_commits_the_open_transaction() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("CREATE TABLE side (s INT)").await;
+    harness.exec("ROLLBACK").await;
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string()],
+        "the insert was committed by the DDL"
+    );
+    harness.exec("DROP TABLE side").await;
+}
+
+#[tokio::test]
+async fn a_no_op_ddl_does_not_commit() {
+    // `CREATE TABLE IF NOT EXISTS` on a table that is already there does
+    // nothing, so it leaves the transaction open (measured on a live account).
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("CREATE TABLE IF NOT EXISTS t (i INT)").await;
+    assert!(
+        harness.exec("SHOW TRANSACTIONS").await.batches.len() == 1,
+        "the transaction is still open"
+    );
+    harness.exec("ROLLBACK").await;
+    assert!(values(&mut harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn creating_a_schema_does_not_commit() {
+    // Measured: `CREATE SCHEMA` is metadata that does not touch a transaction,
+    // while `DROP SCHEMA` does commit. The documentation only says "most DDL".
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("CREATE SCHEMA emulator_db.side_schema").await;
+    harness.exec("ROLLBACK").await;
+    assert!(values(&mut harness).await.is_empty());
+    harness.exec("DROP SCHEMA emulator_db.side_schema").await;
+}
+
+#[tokio::test]
+async fn the_end_of_a_session_rolls_back() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut ending = harness.second_session();
+    exec_on(&engine, &mut ending, "BEGIN").await;
+    exec_on(&engine, &mut ending, "INSERT INTO t VALUES (1)").await;
+    drop(ending);
+    assert!(
+        values(&mut harness).await.is_empty(),
+        "a session that ends without a commit leaves nothing behind"
+    );
+}
+
+#[tokio::test]
+async fn autocommit_is_a_session_parameter() {
+    let mut harness = Harness::new().await;
+    assert!(harness.session().autocommit, "AUTOCOMMIT defaults to TRUE");
+
+    assert_status_row(
+        &harness.exec("ALTER SESSION SET AUTOCOMMIT = FALSE").await,
+        "ALTER SESSION SET AUTOCOMMIT = FALSE",
+    );
+    assert!(!harness.session().autocommit);
+
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = TRUE").await;
+    assert!(harness.session().autocommit);
+
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = FALSE").await;
+    harness.exec("ALTER SESSION UNSET AUTOCOMMIT").await;
+    assert!(harness.session().autocommit, "UNSET restores the default");
+
+    let error = harness
+        .try_exec("ALTER SESSION SET AUTOCOMMIT = 'maybe'")
+        .await
+        .expect_err("AUTOCOMMIT is a boolean");
+    assert!(error.to_string().contains("maybe"), "{error}");
+}
+
+#[tokio::test]
+async fn a_commit_keeps_the_history_of_the_table() {
+    // The staged copy carries the table's versions, and publishing it by
+    // replacing the directory keeps them: Time Travel still reads the state
+    // before the transaction, and the transaction's writes are one more version.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let before_transaction = harness.exec("INSERT INTO t VALUES (1)").await;
+
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (2)").await;
+    harness.exec("COMMIT").await;
+
+    let historical = harness
+        .exec(&format!(
+            "SELECT i FROM t AT(STATEMENT => '{}')",
+            before_transaction.handle
+        ))
+        .await;
+    assert_eq!(rows(&historical), vec![vec!["1".to_string()]]);
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn staged_copies_do_not_outlive_their_transaction() {
+    // A committed copy is swapped into the table's place, a rolled-back one is
+    // deleted; neither may leave a second copy of the table's data behind.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (2)").await;
+    harness.exec("COMMIT").await;
+
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (3)").await;
+    harness.exec("ROLLBACK").await;
+
+    let root = harness.catalog().root().to_path_buf();
+    let leftovers = walk(&root);
+    assert!(
+        !leftovers
+            .iter()
+            .any(|path| path.to_string_lossy().contains(".sfemu-old-")),
+        "a replaced directory was left behind: {leftovers:?}"
+    );
+    assert!(
+        !leftovers.iter().any(|path| {
+            path.to_string_lossy().contains(".sfemu_txn")
+                && path.to_string_lossy().ends_with(".parquet")
+        }),
+        "a staged copy of table data was left behind: {leftovers:?}"
+    );
+}
+
+/// Every path under `root`, for the storage checks.
+fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            paths.push(entry.path());
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    paths
+}
+
+// ---------------------------------------------------------------------------
+// `AUTOCOMMIT = FALSE` and `TRANSACTION_ABORT_ON_ERROR`
+// ---------------------------------------------------------------------------
+
+/// The session's `CURRENT_TRANSACTION()` as a string, `None` when none is open.
+async fn current_transaction(harness: &mut Harness) -> Option<String> {
+    transaction_function(harness, "CURRENT_TRANSACTION()").await
+}
+
+async fn last_transaction(harness: &mut Harness) -> Option<String> {
+    transaction_function(harness, "LAST_TRANSACTION()").await
+}
+
+async fn transaction_function(harness: &mut Harness, function: &str) -> Option<String> {
+    use datafusion::arrow::array::{Array, StringArray};
+
+    let result = harness.exec(&format!("SELECT {function}")).await;
+    let values = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("the transaction id is TEXT");
+    (!values.is_null(0)).then(|| values.value(0).to_string())
+}
+
+async fn autocommit_off(harness: &mut Harness) {
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = FALSE").await;
+}
+
+#[tokio::test]
+async fn autocommit_off_opens_a_transaction_on_the_first_dml() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+
+    // Disabling the parameter does not open one, and neither does a query.
+    assert_eq!(
+        current_transaction(&mut harness).await,
+        None,
+        "after disabling"
+    );
+    harness.exec("SELECT 1").await;
+    assert_eq!(
+        current_transaction(&mut harness).await,
+        None,
+        "after a query"
+    );
+
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let first = current_transaction(&mut harness)
+        .await
+        .expect("the first DML opens one");
+
+    harness.exec("COMMIT").await;
+    assert_eq!(current_transaction(&mut harness).await, None);
+    assert_eq!(
+        last_transaction(&mut harness).await.as_deref(),
+        Some(&*first)
+    );
+
+    harness.exec("INSERT INTO t VALUES (2)").await;
+    let second = current_transaction(&mut harness)
+        .await
+        .expect("the next DML opens a new one");
+    assert_ne!(first, second, "a new transaction, not the closed one");
+    harness.exec("ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn autocommit_off_keeps_rows_until_a_commit() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+    autocommit_off(&mut harness).await;
+
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let seen = exec_on(&engine, &mut other, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(rows(&seen), vec![vec!["0".to_string()]], "uncommitted");
+
+    harness.exec("COMMIT").await;
+    let seen = exec_on(&engine, &mut other, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(rows(&seen), vec![vec!["1".to_string()]], "committed");
+}
+
+#[tokio::test]
+async fn autocommit_off_discards_on_rollback() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("ROLLBACK").await;
+    assert!(values(&mut harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn autocommit_off_rolls_back_at_the_end_of_the_session() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut ending = harness.second_session();
+    exec_on(&engine, &mut ending, "ALTER SESSION SET AUTOCOMMIT = FALSE").await;
+    exec_on(&engine, &mut ending, "INSERT INTO t VALUES (1)").await;
+    drop(ending);
+    assert!(
+        values(&mut harness).await.is_empty(),
+        "an implicit transaction is rolled back when the session ends"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_dml_leaves_the_transaction_open() {
+    // Measured: the implicit `BEGIN` happens before the statement runs, so a
+    // failed first DML still leaves a transaction to roll back.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+    harness
+        .try_exec("INSERT INTO t VALUES ('not an integer')")
+        .await
+        .expect_err("the value is not an integer");
+    assert!(
+        current_transaction(&mut harness).await.is_some(),
+        "the transaction is open"
+    );
+    assert!(values(&mut harness).await.is_empty(), "nothing was written");
+    harness.exec("ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn a_ddl_commits_an_implicit_transaction() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("CREATE TABLE side (s INT)").await;
+    harness.exec("ROLLBACK").await;
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string()],
+        "the DDL committed the implicit transaction"
+    );
+    harness.exec("DROP TABLE side").await;
+}
+
+#[tokio::test]
+async fn setting_autocommit_commits_the_open_transaction() {
+    // Documented: setting the parameter commits an open transaction, even when
+    // the value is the one already in effect.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = FALSE").await;
+    assert_eq!(current_transaction(&mut harness).await, None);
+    assert_eq!(values(&mut harness).await, vec!["1".to_string()]);
+
+    harness.exec("INSERT INTO t VALUES (2)").await;
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = TRUE").await;
+    assert_eq!(current_transaction(&mut harness).await, None);
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn abort_on_error_discards_the_transaction_and_locks_the_session() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness
+        .exec("ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = TRUE")
+        .await;
+    harness.exec("BEGIN NAME doomed").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    let id = current_transaction(&mut harness)
+        .await
+        .expect("the transaction is open");
+    harness
+        .try_exec("INSERT INTO t VALUES ('not an integer')")
+        .await
+        .expect_err("the value is not an integer");
+
+    // Every statement is ignored until the transaction is closed — including the
+    // one that would report its id.
+    for statement in ["SELECT 1", "SHOW TRANSACTIONS", "BEGIN"] {
+        let error = harness
+            .try_exec(statement)
+            .await
+            .expect_err("an aborted transaction ignores statements");
+        assert_eq!(error.code(), "000624", "{statement}");
+        assert_eq!(error.sql_state(), "57014", "{statement}");
+    }
+
+    harness.exec("ROLLBACK").await;
+    assert!(values(&mut harness).await.is_empty(), "nothing was kept");
+    assert_eq!(last_transaction(&mut harness).await.as_deref(), Some(&*id));
+
+    // The aborted transaction is reported as such, with the time it aborted.
+    let described = harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await;
+    let report = rows(&described);
+    assert_eq!(report[0][3], "DOOMED");
+    assert_eq!(report[0][5], "aborted");
+    assert_ne!(report[0][6], "", "an aborted transaction has ended");
+}
+
+#[tokio::test]
+async fn abort_on_error_refuses_the_commit_and_closes_the_transaction() {
+    // Measured: `COMMIT` answers `000670` and ends the transaction, so the next
+    // statement runs again; nothing is published.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness
+        .exec("ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = TRUE")
+        .await;
+    harness.exec("BEGIN NAME doomed").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness
+        .try_exec("INSERT INTO t VALUES ('not an integer')")
+        .await
+        .expect_err("the value is not an integer");
+
+    let error = harness
+        .try_exec("COMMIT")
+        .await
+        .expect_err("an aborted transaction cannot commit");
+    assert_eq!(error.code(), "000670");
+    assert_eq!(error.sql_state(), "57014");
+    assert!(error.to_string().contains("DOOMED"), "{error}");
+    assert!(error.to_string().contains("already aborted"), "{error}");
+
+    assert_eq!(
+        current_transaction(&mut harness).await,
+        None,
+        "it is closed"
+    );
+    harness.exec("SELECT 1").await;
+    assert!(
+        values(&mut harness).await.is_empty(),
+        "nothing was committed"
+    );
+}
+
+#[tokio::test]
+async fn abort_on_error_applies_to_a_compile_error() {
+    // Measured: a statement that fails to compile aborts the transaction too.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = TRUE")
+        .await;
+    harness.exec("BEGIN").await;
+    harness
+        .try_exec("SELECT * FROM no_such_table")
+        .await
+        .expect_err("the table does not exist");
+    let error = harness
+        .try_exec("SELECT 1")
+        .await
+        .expect_err("the transaction was aborted");
+    assert_eq!(error.code(), "000624");
+    harness.exec("ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn abort_on_error_is_a_session_parameter() {
+    let mut harness = Harness::new().await;
+    assert!(
+        !harness.session().transaction_abort_on_error,
+        "default FALSE"
+    );
+
+    harness
+        .exec("ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = TRUE")
+        .await;
+    assert!(harness.session().transaction_abort_on_error);
+
+    harness
+        .exec("ALTER SESSION UNSET TRANSACTION_ABORT_ON_ERROR")
+        .await;
+    assert!(
+        !harness.session().transaction_abort_on_error,
+        "UNSET restores the default"
+    );
+
+    let error = harness
+        .try_exec("ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = 'maybe'")
+        .await
+        .expect_err("the parameter is a boolean");
+    assert!(error.to_string().contains("maybe"), "{error}");
+}
+
+#[tokio::test]
+async fn a_copy_from_a_query_is_staged_like_any_other_write() {
+    // `COPY INTO … FROM (SELECT …)` is handled from the statement text, before
+    // the parser, so it has to take the staging path itself.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    autocommit_off(&mut harness).await;
+
+    harness.exec("COPY INTO t FROM (SELECT 1)").await;
+    assert!(
+        current_transaction(&mut harness).await.is_some(),
+        "the copy opened a transaction"
+    );
+    harness.exec("ROLLBACK").await;
+    assert!(values(&mut harness).await.is_empty(), "the copy was staged");
+}
+
+// ---------------------------------------------------------------------------
+// The shared registry: another session's view, and SYSTEM$ABORT_TRANSACTION
+// ---------------------------------------------------------------------------
+
+/// Start a transaction in `session` and return its id.
+async fn begin_on(
+    engine: &snowflake_emulator::engine::Engine,
+    session: &mut snowflake_emulator::engine::session::Session,
+    name: &str,
+) -> String {
+    exec_on(engine, session, &format!("BEGIN NAME {name}")).await;
+    exec_on(engine, session, "SELECT CURRENT_TRANSACTION()")
+        .await
+        .batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("the transaction id is TEXT")
+        .value(0)
+        .to_string()
+}
+
+#[tokio::test]
+async fn another_session_sees_the_transaction_in_show_and_describe() {
+    // A live account lists every session of the calling user, and describes any
+    // transaction it still remembers.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+    let id = begin_on(&engine, &mut other, "visible").await;
+
+    let listed = rows(&harness.exec("SHOW TRANSACTIONS").await);
+    let row = listed
+        .iter()
+        .find(|row| row[0] == id)
+        .unwrap_or_else(|| panic!("{id} is not in {listed:?}"));
+    assert_eq!(row[3], "VISIBLE");
+    assert_eq!(row[5], "running");
+
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][0], id);
+    assert_eq!(described[0][5], "running");
+
+    exec_on(&engine, &mut other, "COMMIT").await;
+    // Still describable, no longer listed.
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "committed");
+    assert!(
+        !rows(&harness.exec("SHOW TRANSACTIONS").await)
+            .iter()
+            .any(|row| row[0] == id),
+        "a committed transaction is not listed"
+    );
+}
+
+#[tokio::test]
+async fn another_session_can_abort_the_transaction() {
+    // `SYSTEM$ABORT_TRANSACTION` answers with the id it aborted; the owning
+    // session then ignores every statement until it closes the transaction.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut victim = harness.second_session();
+    let id = begin_on(&engine, &mut victim, "victim").await;
+    exec_on(&engine, &mut victim, "INSERT INTO t VALUES (1)").await;
+
+    let aborted = harness
+        .exec(&format!("SELECT SYSTEM$ABORT_TRANSACTION({id})"))
+        .await;
+    assert_eq!(
+        rows(&aborted),
+        vec![vec![format!("Aborted transaction id: {id}")]]
+    );
+
+    // The aborted transaction is reported as such, with the time it aborted.
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "aborted");
+    assert_ne!(described[0][6], "");
+
+    // Its next statement is ignored and the commit is refused; nothing it wrote
+    // is published.
+    let error = try_exec_on(&engine, &mut victim, "SELECT 1")
+        .await
+        .expect_err("an aborted transaction ignores statements");
+    assert_eq!(error.code(), "000624");
+    let error = try_exec_on(&engine, &mut victim, "COMMIT")
+        .await
+        .expect_err("an aborted transaction cannot commit");
+    assert_eq!(error.code(), "000670");
+    assert!(values(&mut harness).await.is_empty());
+
+    // Aborting it again, or an id that never existed, reports that there was
+    // nothing to abort rather than failing.
+    for (statement, expected) in [
+        (
+            format!("SELECT SYSTEM$ABORT_TRANSACTION({id})"),
+            format!("Could not abort txn: {id}"),
+        ),
+        (
+            "SELECT SYSTEM$ABORT_TRANSACTION(123)".to_string(),
+            "Could not abort txn: 123".to_string(),
+        ),
+    ] {
+        let result = harness.exec(&statement).await;
+        assert_eq!(rows(&result), vec![vec![expected]], "{statement}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_ends_closes_its_transaction_in_the_registry() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut ending = harness.second_session();
+    let id = begin_on(&engine, &mut ending, "ending").await;
+    exec_on(&engine, &mut ending, "INSERT INTO t VALUES (1)").await;
+    drop(ending);
+
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "rolled back");
+    assert!(
+        !rows(&harness.exec("SHOW TRANSACTIONS").await)
+            .iter()
+            .any(|row| row[0] == id),
+        "an ended transaction is not listed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Two transactions on one table
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_transactions_on_one_table_serialize() {
+    // The second transaction waits at its first write instead of staging from
+    // the same version and losing its commit — Snowflake's write lock, and the
+    // reason the second `COMMIT` here succeeds.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut first = harness.second_session();
+    let mut second = harness.second_session();
+
+    exec_on(&engine, &mut first, "BEGIN").await;
+    exec_on(&engine, &mut first, "INSERT INTO t VALUES (1)").await;
+    exec_on(&engine, &mut second, "BEGIN").await;
+
+    let mut blocked = Box::pin(exec_on(&engine, &mut second, "INSERT INTO t VALUES (2)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut blocked)
+            .await
+            .is_err(),
+        "the second transaction waits for the first"
+    );
+
+    exec_on(&engine, &mut first, "COMMIT").await;
+    tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the second transaction proceeds once the first ends");
+    exec_on(&engine, &mut second, "COMMIT").await;
+
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_statement_outside_a_transaction_waits_for_the_claim() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut writer = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+
+    let mut blocked = Box::pin(exec_on(&engine, &mut writer, "INSERT INTO t VALUES (2)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut blocked)
+            .await
+            .is_err(),
+        "an autocommit statement waits for the transaction's claim"
+    );
+
+    exec_on(&engine, &mut holder, "COMMIT").await;
+    tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the statement proceeds once the transaction ends");
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["1".to_string(), "2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn two_transactions_claiming_in_opposite_orders_do_not_hang() {
+    // A holds `one` and wants `two`; B holds `two` and wants `one`. The second
+    // request closes a cycle in the wait-for graph, so it fails instead of
+    // waiting for ever; the other statement then proceeds once B rolls back.
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE one (i INT)").await;
+    harness.exec("CREATE OR REPLACE TABLE two (i INT)").await;
+    let engine = harness.engine();
+    let mut first = harness.second_session();
+    let mut second = harness.second_session();
+
+    exec_on(&engine, &mut first, "BEGIN").await;
+    exec_on(&engine, &mut first, "INSERT INTO one VALUES (1)").await;
+    exec_on(&engine, &mut second, "BEGIN").await;
+    exec_on(&engine, &mut second, "INSERT INTO two VALUES (2)").await;
+
+    let mut first_wants_two = Box::pin(exec_on(&engine, &mut first, "INSERT INTO two VALUES (1)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut first_wants_two)
+            .await
+            .is_err(),
+        "the first transaction is waiting for `two`"
+    );
+
+    let error = try_exec_on(&engine, &mut second, "INSERT INTO one VALUES (2)")
+        .await
+        .expect_err("the request would deadlock");
+    assert!(error.to_string().contains("Deadlock"), "{error}");
+
+    // The victim's statement failed, not its transaction: rolling it back frees
+    // the table the other one is waiting for.
+    exec_on(&engine, &mut second, "ROLLBACK").await;
+    tokio::time::timeout(Duration::from_secs(10), first_wants_two)
+        .await
+        .expect("the waiting statement proceeds");
+    exec_on(&engine, &mut first, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn lock_timeout_zero_refuses_to_wait() {
+    // `LOCK_TIMEOUT = 0` is documented as "the statement must acquire the lock
+    // immediately or abort".
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut other = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+    exec_on(&engine, &mut other, "ALTER SESSION SET LOCK_TIMEOUT = 0").await;
+
+    let started = std::time::Instant::now();
+    let error = try_exec_on(&engine, &mut other, "INSERT INTO t VALUES (2)")
+        .await
+        .expect_err("it does not wait");
+    assert!(error.to_string().contains("Lock timeout"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "it failed at once"
+    );
+
+    exec_on(&engine, &mut holder, "ROLLBACK").await;
+}

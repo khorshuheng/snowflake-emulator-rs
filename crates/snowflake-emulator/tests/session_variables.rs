@@ -304,8 +304,12 @@ async fn an_unimplemented_session_parameter_is_reported() {
     // Silence would be worse than an error: the client would believe the
     // parameter took effect.
     assert_eq!(
-        error(&mut harness, "ALTER SESSION SET AUTOCOMMIT = FALSE").await,
-        "Unsupported feature: the session parameter AUTOCOMMIT is not implemented"
+        error(
+            &mut harness,
+            "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 60"
+        )
+        .await,
+        "Unsupported feature: the session parameter STATEMENT_TIMEOUT_IN_SECONDS is not implemented"
     );
     assert_eq!(
         error(&mut harness, "ALTER SESSION UNSET QUERY_TAG").await,
@@ -471,10 +475,10 @@ async fn alter_session_validates_the_whole_list_before_applying_any_of_it() {
     assert_eq!(
         error(
             &mut harness,
-            "ALTER SESSION SET WEEK_START = 3, AUTOCOMMIT = FALSE"
+            "ALTER SESSION SET WEEK_START = 3, STATEMENT_TIMEOUT_IN_SECONDS = 60"
         )
         .await,
-        "Unsupported feature: the session parameter AUTOCOMMIT is not implemented"
+        "Unsupported feature: the session parameter STATEMENT_TIMEOUT_IN_SECONDS is not implemented"
     );
     assert_eq!(value(&mut harness, with_wednesday).await, "1");
     // An invalid value later in the list is the same.
@@ -490,7 +494,7 @@ async fn alter_session_validates_the_whole_list_before_applying_any_of_it() {
     assert_eq!(value(&mut harness, with_wednesday).await, "52");
     assert!(
         harness
-            .try_exec("ALTER SESSION UNSET WEEK_START, AUTOCOMMIT")
+            .try_exec("ALTER SESSION UNSET WEEK_START, STATEMENT_TIMEOUT_IN_SECONDS")
             .await
             .is_err()
     );

@@ -23,6 +23,7 @@ mod semantic_view;
 mod stage;
 mod table;
 mod temp;
+mod txn;
 mod view;
 
 pub use function::{
@@ -42,6 +43,10 @@ pub use table::SnowflakeTable;
 // the two layers cannot disagree about it.
 pub(crate) use table::parse_time_nanos;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
+pub use txn::{
+    TXN_ROOT, TableKey, TransactionRecord, TransactionState, TxnHold, TxnRegistry, TxnStore,
+    next_transaction_id, table_key,
+};
 pub use view::{VIEW_SIDECAR, ViewDefinition};
 
 #[derive(Debug, Clone)]
@@ -68,7 +73,7 @@ pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
 
 /// Highest `NNNNN.json` commit in the transaction log; a directory scan, used to
 /// decide whether a statistics sidecar is current.
-fn latest_log_version(path: &Path) -> Option<u64> {
+pub(crate) fn latest_log_version(path: &Path) -> Option<u64> {
     let mut latest = None;
     for entry in std::fs::read_dir(path.join("_delta_log")).ok()? {
         let name = entry.ok()?.file_name();
@@ -555,12 +560,19 @@ pub struct CatalogStore {
     /// Per-table async locks: DML takes a read lock, a schema rewrite takes a
     /// write lock, so a rebuild cannot discard a concurrent write.
     table_locks: Arc<StdRwLock<HashMap<String, Weak<tokio::sync::RwLock<()>>>>>,
+    /// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION` and
+    /// `SYSTEM$ABORT_TRANSACTION`. It is shared through the catalog because that
+    /// is what every session and the engine already hold.
+    txn_registry: Arc<TxnRegistry>,
 }
 
 impl CatalogStore {
     pub async fn open(root: PathBuf) -> Result<Self, EmulatorError> {
         std::fs::create_dir_all(&root)?;
         temp::purge(&root);
+        // Staged tables belong to a session that no longer exists after a
+        // restart; a directory left behind is never picked up again.
+        txn::purge(&root);
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let store = Self {
             root: Arc::new(root),
@@ -577,6 +589,7 @@ impl CatalogStore {
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
             table_locks: Arc::new(StdRwLock::new(HashMap::new())),
+            txn_registry: Arc::new(TxnRegistry::default()),
         };
         store.load_existing().await?;
         store.load_stages().await?;
@@ -1234,6 +1247,11 @@ impl CatalogStore {
 
     pub fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
         Arc::clone(&self.catalogs)
+    }
+
+    /// The transaction registry shared by every session of this emulator.
+    pub fn txn_registry(&self) -> &Arc<TxnRegistry> {
+        &self.txn_registry
     }
 
     pub fn root(&self) -> &Path {

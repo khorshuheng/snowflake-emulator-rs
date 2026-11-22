@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::catalog::validate_path_identifier;
 use crate::dto::session::{login_response, token_response};
+use crate::engine::session::Session;
 use crate::handler::extract_token;
 use crate::service::session::SessionLease;
 use crate::state::AppState;
@@ -74,6 +75,41 @@ fn login_failure() -> Json<Value> {
     }))
 }
 
+/// Apply the session parameters a client sends in the login body.
+///
+/// The connector sends the parameters it was configured with as
+/// `data.SESSION_PARAMETERS` rather than as `ALTER SESSION` afterwards, so the
+/// value has to be applied before the login response reports it: otherwise a
+/// client that asked for `AUTOCOMMIT = FALSE` is told autocommit is on.
+///
+/// Parameters the engine does not model are ignored, the way an unknown
+/// `ALTER SESSION` parameter is, and an unparsable value leaves the default in
+/// place rather than failing a login over a parameter that is only recorded.
+fn apply_login_session_parameters(session: &mut Session, login_data: Option<&Value>) {
+    let Some(parameters) = login_data
+        .and_then(|data| {
+            data.get("SESSION_PARAMETERS")
+                .or_else(|| data.get("sessionParameters"))
+        })
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for (name, value) in parameters {
+        if !name.eq_ignore_ascii_case("AUTOCOMMIT") {
+            continue;
+        }
+        let Some(value) = (match value {
+            Value::Bool(flag) => Some(flag.to_string()),
+            Value::String(text) => Some(text.clone()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let _ = session.set_autocommit(&value);
+    }
+}
+
 pub async fn login(
     State(state): State<AppState>,
     Query(query): Query<LoginQuery>,
@@ -138,6 +174,11 @@ pub async fn login(
     if let Some(role) = &query.role_name {
         session.role = role.clone();
     }
+    // The connector sends the parameters it was configured with in the login
+    // body (`data.SESSION_PARAMETERS`), not as `ALTER SESSION` afterwards. The
+    // value has to be applied before the login response reports it, or a client
+    // that asked for `AUTOCOMMIT = FALSE` is told autocommit is on.
+    apply_login_session_parameters(&mut session, login_data);
     session.user = login_name;
     // A client's session parameters arrive in the login body, not as
     // `ALTER SESSION` statements: the Python connector sends its

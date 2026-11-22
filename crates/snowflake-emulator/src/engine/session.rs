@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
@@ -9,10 +10,33 @@ use datafusion::prelude::SessionConfig;
 use uuid::Uuid;
 
 use crate::catalog::validate_path_identifier;
-use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
+use crate::catalog::{
+    CatalogStore, SessionCatalogList, SnowflakeTable, TEMP_ROOT, TXN_ROOT, TempStore,
+    TransactionRecord, TransactionState, TxnStore, next_transaction_id,
+};
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
 use crate::engine::variables::Variables;
+
+/// `LOCK_TIMEOUT`'s documented default: 12 hours, in seconds.
+pub const DEFAULT_LOCK_TIMEOUT: u64 = 43_200;
+
+/// The `TRUE`/`FALSE` (also `1`/`0`) form Snowflake accepts for a boolean
+/// session parameter, as `ALTER SESSION`'s own parser reports it (`100037`).
+/// [`parse_boolean`] is the `parameter_update` form, which names the parameter
+/// in the message.
+fn parse_flag(value: &str) -> Result<bool, crate::error::EmulatorError> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true") || value == "1" {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") || value == "0" {
+        Ok(false)
+    } else {
+        Err(crate::error::EmulatorError::InvalidBoolean(
+            value.to_string(),
+        ))
+    }
+}
 
 /// Whether a format parameter must carry a date element, a time element, or both.
 fn format_family(name: &str) -> (bool, bool) {
@@ -78,6 +102,9 @@ enum ParameterUpdate<'a> {
         value: &'a str,
         input: bool,
     },
+    Autocommit(bool),
+    TransactionAbortOnError(bool),
+    LockTimeout(u64),
 }
 
 /// Validate one `name = value` pair; `None` when `name` is not a parameter this
@@ -92,6 +119,20 @@ fn parameter_update<'a>(
     let name = name.to_uppercase();
     let update = match name.as_str() {
         "TIMEZONE" => ParameterUpdate::Timezone(value),
+        "AUTOCOMMIT" => ParameterUpdate::Autocommit(parse_boolean("AUTOCOMMIT", value)?),
+        "TRANSACTION_ABORT_ON_ERROR" => ParameterUpdate::TransactionAbortOnError(parse_boolean(
+            "TRANSACTION_ABORT_ON_ERROR",
+            value,
+        )?),
+        "LOCK_TIMEOUT" => {
+            let seconds = value.trim().parse::<u64>().map_err(|_| {
+                crate::error::EmulatorError::Sql(format!(
+                    "Invalid LOCK_TIMEOUT '{}'; expected a number of seconds",
+                    value.trim()
+                ))
+            })?;
+            ParameterUpdate::LockTimeout(seconds)
+        }
         "TIMESTAMP_TYPE_MAPPING" => {
             let mapping = TimestampTypeMapping::parse(value).ok_or_else(|| {
                 crate::error::EmulatorError::Sql(format!(
@@ -142,11 +183,14 @@ fn parameter_update<'a>(
 }
 
 fn parse_boolean(name: &str, value: &str) -> Result<bool, crate::error::EmulatorError> {
-    match value.trim().to_ascii_uppercase().as_str() {
+    let written = value.trim();
+    match written.to_ascii_uppercase().as_str() {
         "TRUE" | "1" => Ok(true),
         "FALSE" | "0" => Ok(false),
-        other => Err(crate::error::EmulatorError::Sql(format!(
-            "Invalid {name} '{other}'; expected TRUE or FALSE"
+        // The message quotes the value as the caller wrote it, which is what a
+        // client's error surfaces.
+        _ => Err(crate::error::EmulatorError::Sql(format!(
+            "Invalid {name} '{written}'; expected TRUE or FALSE"
         ))),
     }
 }
@@ -167,6 +211,41 @@ fn parse_integer(
         )));
     }
     Ok(parsed)
+}
+
+/// The ids the transaction context functions report.
+///
+/// The session context is built once and a transaction starts afterwards, so the
+/// functions read this shared state instead of being registered per transaction.
+/// `0` means "no id", which is what the functions report as `NULL`.
+#[derive(Debug, Default)]
+pub struct TransactionIds {
+    current: AtomicI64,
+    last: AtomicI64,
+}
+
+impl TransactionIds {
+    pub fn current(&self) -> Option<i64> {
+        match self.current.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    pub fn last(&self) -> Option<i64> {
+        match self.last.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    fn set(&self, current: Option<i64>) {
+        self.current.store(current.unwrap_or(0), Ordering::Release);
+    }
+
+    fn remember(&self, id: i64) {
+        self.last.store(id, Ordering::Release);
+    }
 }
 
 pub struct Session {
@@ -197,6 +276,26 @@ pub struct Session {
     /// `ERROR_ON_NONDETERMINISTIC_UPDATE`: an `UPDATE … FROM` that matches more
     /// than one source row raises an error instead of updating one of them.
     pub error_on_nondeterministic_update: bool,
+    /// `AUTOCOMMIT` (default `TRUE`). With it off, the first DML statement opens
+    /// a transaction that stays open until a `COMMIT`/`ROLLBACK`, the end of the
+    /// session, or a DDL statement (see `docs/transactions.md`).
+    pub autocommit: bool,
+    /// `TRANSACTION_ABORT_ON_ERROR` (default `FALSE`): an error inside a
+    /// transaction aborts the whole transaction instead of just its statement.
+    pub transaction_abort_on_error: bool,
+    /// `LOCK_TIMEOUT` in seconds (default 43200): how long a statement waits for
+    /// a table another transaction holds. `0` means do not wait at all.
+    pub lock_timeout: u64,
+    /// The open transaction, if any. The record is shared with the registry, so
+    /// another session's `SYSTEM$ABORT_TRANSACTION` can reach it.
+    transaction: Option<Arc<TransactionRecord>>,
+    /// The last transaction this session committed or rolled back.
+    last_transaction: Option<Arc<TransactionRecord>>,
+    /// Writes staged by the open transaction. Always present, empty between
+    /// transactions, and read by the catalog overlay on every table lookup.
+    txn: Arc<TxnStore>,
+    /// Ids reported by `CURRENT_TRANSACTION()`/`LAST_TRANSACTION()`.
+    txn_ids: Arc<TransactionIds>,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -235,9 +334,17 @@ impl Session {
             catalog.root().join(TEMP_ROOT).join(identity.to_string()),
         ));
         catalog.register_temp_store(&temp);
+        // Staged transaction writes live beside the temporary tables, keyed by
+        // the same server-minted identity.
+        let txn = Arc::new(TxnStore::new(
+            catalog.root().join(TXN_ROOT).join(identity.to_string()),
+        ));
+        let txn_ids = Arc::new(TransactionIds::default());
         let context = build_context(
             &catalog,
             &temp,
+            &txn,
+            &txn_ids,
             &database,
             &schema,
             "EMULATOR_USER",
@@ -255,6 +362,13 @@ impl Session {
             error_on_nondeterministic_merge: true,
             date_time: DateTimeSettings::default(),
             error_on_nondeterministic_update: false,
+            autocommit: true,
+            transaction_abort_on_error: false,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            transaction: None,
+            last_transaction: None,
+            txn,
+            txn_ids,
             database,
             schema,
             warehouse,
@@ -309,7 +423,8 @@ impl Session {
         &self.temp
     }
 
-    /// Resolve a table the way the session sees it: a temporary table shadows a
+    /// Resolve a table the way the session sees it: a table staged by the open
+    /// transaction shadows everything, then a temporary table shadows a
     /// permanent one with the same name.
     pub async fn table_provider(
         &self,
@@ -317,6 +432,9 @@ impl Session {
         schema: &str,
         table: &str,
     ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, crate::error::EmulatorError> {
+        if let Some(provider) = self.txn.provider(database, schema, table) {
+            return Ok(provider);
+        }
         match self.temp.table_provider(database, schema, table).await {
             Some(provider) => Ok(provider),
             None => self.catalog.table_provider(database, schema, table).await,
@@ -326,6 +444,185 @@ impl Session {
     /// Drop the session's temporary namespace: temporary tables and functions.
     pub fn drop_temp_objects(&self) {
         self.temp.drop_all();
+    }
+
+    /// The open transaction, if any.
+    pub fn transaction(&self) -> Option<&Arc<TransactionRecord>> {
+        self.transaction.as_ref()
+    }
+
+    /// The last transaction this session ended.
+    pub fn last_transaction(&self) -> Option<&Arc<TransactionRecord>> {
+        self.last_transaction.as_ref()
+    }
+
+    /// The catalog, whose registry holds every transaction of this emulator.
+    pub fn catalog_store(&self) -> &Arc<CatalogStore> {
+        &self.catalog
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    /// Start a transaction.
+    ///
+    /// A `BEGIN` while one is open is ignored, as Snowflake documents: the open
+    /// transaction continues and its id and name are unchanged. Returns whether
+    /// a transaction was started.
+    pub fn begin_transaction(&mut self, name: Option<String>) -> bool {
+        if self.transaction.is_some() {
+            return false;
+        }
+        let id = next_transaction_id();
+        let record = Arc::new(TransactionRecord::new(
+            id,
+            &self.user,
+            self.session_id,
+            name.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            chrono::Utc::now(),
+        ));
+        self.catalog.txn_registry().register(Arc::clone(&record));
+        self.transaction = Some(record);
+        self.txn_ids.set(Some(id));
+        true
+    }
+
+    /// Publish the open transaction's staged writes.
+    ///
+    /// A failure leaves the transaction open: the staged copies are still there
+    /// (a failed publish is undone), so the statement that failed to commit can
+    /// be retried or rolled back.
+    pub async fn commit_transaction(&mut self) -> Result<(), crate::error::EmulatorError> {
+        if self.transaction.is_none() {
+            return Ok(());
+        }
+        self.txn.commit().await?;
+        self.end_transaction(TransactionState::Committed);
+        Ok(())
+    }
+
+    /// Discard the open transaction's staged writes.
+    pub fn rollback_transaction(&mut self) {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return;
+        };
+        let state = if transaction.aborted() {
+            TransactionState::Aborted
+        } else {
+            TransactionState::RolledBack
+        };
+        self.txn.rollback();
+        self.end_transaction(state);
+    }
+
+    /// Discard the staged writes of a transaction another session aborted.
+    ///
+    /// The abort is recorded in the shared record, so the owning session only
+    /// notices at its next statement; this is where the copies go.
+    pub fn discard_aborted_transaction(&self) {
+        if self.aborted_transaction().is_some() {
+            self.txn.rollback();
+        }
+    }
+
+    /// Abort the open transaction (`TRANSACTION_ABORT_ON_ERROR`).
+    ///
+    /// Its staged writes are discarded — an aborted transaction can never commit
+    /// — but the transaction itself stays open, because every statement has to
+    /// keep failing with `000624` and only the `COMMIT`/`ROLLBACK` that follows
+    /// closes it.
+    pub fn abort_transaction(&mut self) {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return;
+        };
+        if transaction.abort() {
+            self.txn.rollback();
+        }
+    }
+
+    /// Close a transaction that `COMMIT` refused because it was aborted.
+    ///
+    /// A live account answers `000670` and ends the transaction, so the next
+    /// statement runs normally.
+    pub fn close_aborted_transaction(&mut self) {
+        self.end_transaction(TransactionState::Aborted);
+    }
+
+    /// The open transaction, when it has been aborted and every statement must
+    /// be rejected until it is closed.
+    pub fn aborted_transaction(&self) -> Option<&Arc<TransactionRecord>> {
+        self.transaction
+            .as_ref()
+            .filter(|transaction| transaction.aborted())
+    }
+
+    fn end_transaction(&mut self, state: TransactionState) {
+        let Some(transaction) = self.transaction.take() else {
+            return;
+        };
+        // The record keeps the abort time as `ended_on` even though the
+        // `ROLLBACK` that closes it runs later.
+        transaction.end(state);
+        self.txn_ids.set(None);
+        self.txn_ids.remember(transaction.id);
+        self.last_transaction = Some(transaction);
+    }
+
+    /// A session that ends rolls its open transaction back, and the registry
+    /// says so: without this an ephemeral session or an evicted one would leave a
+    /// transaction reported as running for ever.
+    fn end_open_transaction(&self) {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return;
+        };
+        let state = if transaction.aborted() {
+            TransactionState::Aborted
+        } else {
+            TransactionState::RolledBack
+        };
+        transaction.end(state);
+    }
+
+    /// Stage a table for the open transaction, before a statement writes it.
+    ///
+    /// Copying here, rather than at the write, is what makes the statement plan
+    /// against the copy: the session's catalog and every provider lookup resolve
+    /// to it from now on. A target that is not a plain table (a view, a stage
+    /// relation) is left alone; the statement reports its own error.
+    pub async fn stage_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        if self.transaction.is_none() || self.txn.provider(database, schema, table).is_some() {
+            return Ok(());
+        }
+        let provider = self.table_provider(database, schema, table).await?;
+        let Some(source) =
+            (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(());
+        };
+        // Claim the table until the transaction ends, before the copy is taken:
+        // another transaction that wants it waits at its own first write instead
+        // of staging from the same version and losing its commit.
+        let owner = self
+            .transaction
+            .as_ref()
+            .map(|transaction| transaction.id)
+            .expect("staging needs an open transaction");
+        let hold = self
+            .catalog
+            .txn_registry()
+            .hold(
+                owner,
+                crate::catalog::table_key(database, schema, table),
+                std::time::Duration::from_secs(self.lock_timeout),
+            )
+            .await?;
+        self.txn.stage(database, schema, table, source, hold).await
     }
 
     /// Mark the session as active, used by idle-expiry.
@@ -342,6 +639,8 @@ impl Session {
         self.context = build_context(
             &self.catalog,
             &self.temp,
+            &self.txn,
+            &self.txn_ids,
             &self.database,
             &self.schema,
             &self.user,
@@ -395,6 +694,32 @@ impl Session {
             )));
         };
         self.error_on_nondeterministic_update = flag;
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET LOCK_TIMEOUT = <seconds>`.
+    pub fn set_lock_timeout(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        self.lock_timeout = value.trim().parse::<u64>().map_err(|_| {
+            crate::error::EmulatorError::Sql(format!(
+                "Invalid LOCK_TIMEOUT '{}'; expected a number of seconds",
+                value.trim()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = <boolean>`.
+    pub fn set_transaction_abort_on_error(
+        &mut self,
+        value: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        self.transaction_abort_on_error = parse_flag(value)?;
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET AUTOCOMMIT = <boolean>`.
+    pub fn set_autocommit(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        self.autocommit = parse_flag(value)?;
         Ok(())
     }
 
@@ -541,6 +866,9 @@ impl Session {
         matches!(
             name,
             "TIMEZONE"
+                | "AUTOCOMMIT"
+                | "TRANSACTION_ABORT_ON_ERROR"
+                | "LOCK_TIMEOUT"
                 | "TIMESTAMP_TYPE_MAPPING"
                 | "ERROR_ON_NONDETERMINISTIC_UPDATE"
                 | "WEEK_START"
@@ -567,6 +895,11 @@ impl Session {
             ParameterUpdate::ErrorOnNondeterministicMerge(value) => {
                 self.error_on_nondeterministic_merge = value
             }
+            ParameterUpdate::Autocommit(value) => self.autocommit = value,
+            ParameterUpdate::TransactionAbortOnError(value) => {
+                self.transaction_abort_on_error = value
+            }
+            ParameterUpdate::LockTimeout(seconds) => self.lock_timeout = seconds,
             ParameterUpdate::ErrorOnNondeterministicUpdate(value) => {
                 self.error_on_nondeterministic_update = value
             }
@@ -589,6 +922,9 @@ impl Session {
                 let value = self.default_timezone.clone();
                 self.set_timezone(&value)?;
             }
+            "AUTOCOMMIT" => self.set_autocommit("TRUE")?,
+            "TRANSACTION_ABORT_ON_ERROR" => self.set_transaction_abort_on_error("FALSE")?,
+            "LOCK_TIMEOUT" => self.set_lock_timeout(&DEFAULT_LOCK_TIMEOUT.to_string())?,
             "TIMESTAMP_TYPE_MAPPING" => {
                 self.set_timestamp_type_mapping(self.default_timestamp_type_mapping)?;
             }
@@ -641,14 +977,20 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Safety net: a temporary table never outlives its session, even if the
         // session is dropped without an explicit close (ephemeral requests,
-        // errors, process shutdown).
+        // errors, process shutdown). Staged transaction writes go with the
+        // `TxnStore`.
         self.temp.drop_all();
+        // The registry has to learn that the transaction ended, or `SHOW
+        // TRANSACTIONS` would report it as running for ever.
+        self.end_open_transaction();
     }
 }
 
 fn build_context(
     catalog: &Arc<CatalogStore>,
     temp: &Arc<TempStore>,
+    txn: &Arc<TxnStore>,
+    txn_ids: &Arc<TransactionIds>,
     database: &str,
     schema: &str,
     user: &str,
@@ -670,6 +1012,7 @@ fn build_context(
         Arc::new(SessionCatalogList::new(
             catalog.catalog_list(),
             Arc::clone(temp),
+            Arc::clone(txn),
             Arc::downgrade(catalog),
         ));
     let state = SessionStateBuilder::new_with_default_features()
@@ -683,6 +1026,16 @@ fn build_context(
     register_constant(&context, "current_user", user);
     register_constant(&context, "current_role", role);
     register_constant(&context, "current_warehouse", warehouse);
+    // A live account reports both as `TEXT`, and `NULL` when there is no
+    // transaction to name.
+    register_transaction_id(&context, "current_transaction", Arc::clone(txn_ids), false);
+    register_transaction_id(&context, "last_transaction", Arc::clone(txn_ids), true);
+    // `SYSTEM$ABORT_TRANSACTION` reaches the shared registry, and is restricted
+    // to the user whose transaction it is.
+    context.register_udf(crate::engine::txn_udf::abort_transaction_udf(
+        Arc::clone(catalog.txn_registry()),
+        user,
+    ));
     for udf in crate::engine::agg_sketch::udfs() {
         context.register_udf(udf);
     }
@@ -775,6 +1128,32 @@ fn register_constant(context: &SessionContext, name: &str, value: &str) {
             Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
                 value.clone(),
             ))))
+        }),
+    );
+    context.register_udf(function);
+}
+
+/// `CURRENT_TRANSACTION()` (`last = false`) or `LAST_TRANSACTION()`.
+///
+/// Snowflake types both as `TEXT` and answers `NULL` when there is no
+/// transaction to name. The id is read from shared state when the function runs,
+/// because the session context is built before any transaction starts.
+fn register_transaction_id(
+    context: &SessionContext,
+    name: &str,
+    ids: Arc<TransactionIds>,
+    last: bool,
+) {
+    let function = create_udf(
+        name,
+        Vec::new(),
+        DataType::Utf8,
+        Volatility::Stable,
+        Arc::new(move |_| {
+            let id = if last { ids.last() } else { ids.current() };
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(
+                id.map(|id| id.to_string()),
+            )))
         }),
     );
     context.register_udf(function);

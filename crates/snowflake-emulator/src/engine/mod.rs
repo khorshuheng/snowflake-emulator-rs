@@ -52,6 +52,8 @@ mod str_udf;
 mod text_scan;
 mod time_travel;
 mod transient_rewrite;
+mod txn_rewrite;
+mod txn_udf;
 pub(crate) mod type_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -100,6 +102,7 @@ use self::bindings::{
 };
 use self::session::Session;
 use self::stage::format_created_on;
+use crate::catalog::TransactionRecord;
 
 /// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
 ///
@@ -149,6 +152,10 @@ enum TableLocks {
     Held {
         read: Vec<tokio::sync::OwnedRwLockReadGuard<()>>,
         write: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+        /// Claims on the tables this statement writes. A transaction already
+        /// holds them for its whole life; a statement outside one holds them
+        /// until it finishes. Kept only so they are released on drop.
+        _holds: Vec<crate::catalog::TxnHold>,
     },
 }
 
@@ -158,6 +165,9 @@ enum TableLocks {
 struct LockPlan {
     keys: std::collections::BTreeSet<String>,
     write: std::collections::HashSet<String>,
+    /// Tables the statement writes, which need the exclusive claim as well as
+    /// the statement-scoped write lock.
+    holds: Vec<crate::catalog::TableKey>,
 }
 
 impl LockPlan {
@@ -168,6 +178,10 @@ impl LockPlan {
     fn write(&mut self, key: String) {
         self.keys.insert(key.clone());
         self.write.insert(key);
+    }
+
+    fn hold(&mut self, key: crate::catalog::TableKey) {
+        self.holds.push(key);
     }
 }
 
@@ -213,13 +227,45 @@ impl Engine {
         session: &Session,
         statement: &Statement,
         force_write: bool,
-    ) -> TableLocks {
+    ) -> Result<TableLocks, EmulatorError> {
         if internal_execution() {
-            return TableLocks::None;
+            return Ok(TableLocks::None);
         }
-        let plan = self.lock_plan(session, statement, force_write).await;
-        if plan.keys.is_empty() {
-            return TableLocks::None;
+        let mut plan = self.lock_plan(session, statement, force_write).await;
+        // A statement that writes rows claims each target table for itself, on
+        // top of the statement-scoped locks the plan above lists: those are about
+        // schema rewrites, while a row write must also wait for another
+        // transaction's claim.
+        for (database, schema, table) in self
+            .write_targets(session, std::slice::from_ref(statement))
+            .await
+        {
+            plan.hold(crate::catalog::table_key(&database, &schema, &table));
+        }
+        if plan.keys.is_empty() && plan.holds.is_empty() {
+            return Ok(TableLocks::None);
+        }
+        // The claims come first. A statement blocks on another transaction's
+        // claim before it takes any statement-scoped lock, so a wait never spans
+        // both classes and the wait-for graph behind the claims sees every one.
+        plan.holds.sort();
+        plan.holds.dedup();
+        let registry = self.catalog.txn_registry();
+        let owner = session
+            .transaction()
+            .map(|transaction| transaction.id)
+            .unwrap_or_else(|| registry.next_statement_owner());
+        let mut holds = Vec::with_capacity(plan.holds.len());
+        for key in plan.holds {
+            holds.push(
+                registry
+                    .hold(
+                        owner,
+                        key,
+                        std::time::Duration::from_secs(session.lock_timeout),
+                    )
+                    .await?,
+            );
         }
         let mut read = Vec::new();
         let mut write = Vec::new();
@@ -231,7 +277,11 @@ impl Engine {
                 read.push(lock.read_owned().await);
             }
         }
-        TableLocks::Held { read, write }
+        Ok(TableLocks::Held {
+            read,
+            write,
+            _holds: holds,
+        })
     }
 
     async fn lock_plan(
@@ -507,6 +557,13 @@ impl Engine {
         session: &mut Session,
         request: ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        // An aborted transaction ignores every statement but the two that end it.
+        // The check is on the first word because the statement may be one of the
+        // text-level commands below, which never reach the parser.
+        if session.aborted_transaction().is_some() && !txn_rewrite::ends_transaction(request.sql) {
+            session.discard_aborted_transaction();
+            return Err(EmulatorError::TransactionAborted);
+        }
         if let Some(command) = stage::parse_text_command(request.sql)? {
             if request.describe_only {
                 return Ok(QueryResult::empty(
@@ -515,6 +572,21 @@ impl Engine {
                 ));
             }
             return self.execute_text_stage_command(session, command).await;
+        }
+        // `DESCRIBE TRANSACTION <id>` has no `sqlparser` shape. It is answered
+        // from the session's own transactions; an id this session never used is
+        // the error a live account gives for an id it does not know.
+        if let Some(id) = txn_rewrite::describe_transaction(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Describe,
+                ));
+            }
+            check_multi_statement_count(1, request.multi_statement_count)?;
+            let result = self.describe_transaction(session, id)?;
+            session.remember(&result);
+            return Ok(result);
         }
         if select_rewrite::select_into_variable(request.sql) {
             return Err(EmulatorError::Unsupported(
@@ -534,6 +606,38 @@ impl Engine {
                 ));
             }
             check_multi_statement_count(1, request.multi_statement_count)?;
+            // This form bypasses the statement loop, so the two things the loop
+            // does for a DML statement have to happen here: with AUTOCOMMIT off
+            // the copy opens a transaction, and its target is staged for it.
+            if !session.autocommit && !session.in_transaction() {
+                session.begin_transaction(None);
+            }
+            self.stage_statement_targets(session, std::slice::from_ref(&copy.statement))
+                .await?;
+            // This path does not go through `lock_statement`, so the claim on the
+            // target is taken here: with a transaction open the staging above
+            // already made it (and this is reentrant), and outside one it keeps
+            // another transaction from publishing under the copy.
+            let registry = self.catalog.txn_registry();
+            let owner = session
+                .transaction()
+                .map(|transaction| transaction.id)
+                .unwrap_or_else(|| registry.next_statement_owner());
+            let mut copy_holds = Vec::new();
+            for (database, schema, table) in self
+                .write_targets(session, std::slice::from_ref(&copy.statement))
+                .await
+            {
+                copy_holds.push(
+                    registry
+                        .hold(
+                            owner,
+                            crate::catalog::table_key(&database, &schema, &table),
+                            std::time::Duration::from_secs(session.lock_timeout),
+                        )
+                        .await?,
+                );
+            }
             if let Some(timezone) = &request.timezone {
                 let escaped = timezone.replace('\'', "''");
                 let _ = session
@@ -558,6 +662,7 @@ impl Engine {
                 )
                 .await;
             stage_tables.cleanup(session);
+            drop(copy_holds);
             if request.timezone.is_some() {
                 let escaped = session.timezone.replace('\'', "''");
                 let _ = session
@@ -641,6 +746,8 @@ impl Engine {
         // One entry per request statement: the range of generated statements and
         // whether they came from a multi-table insert.
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
+        // Per statement, aligned with `statements`: the `NAME` of a `BEGIN`.
+        let mut transaction_names: Vec<Option<String>> = Vec::new();
         for piece in &pieces {
             let start = statements.len();
             // `UNSET <variable>` has no `sqlparser` grammar (Snowflake's `UNSET`
@@ -653,6 +760,7 @@ impl Engine {
                     or_alter_flags.push(false);
                     clone_clauses.push(None);
                     add_columns.push(Vec::new());
+                    transaction_names.push(None);
                 }
                 piece_ranges.push((start, statements.len(), None));
                 continue;
@@ -665,6 +773,7 @@ impl Engine {
                 or_alter_flags.push(false);
                 clone_clauses.push(None);
                 add_columns.push(Vec::new());
+                transaction_names.push(None);
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
@@ -675,6 +784,7 @@ impl Engine {
                 or_alter_flags.push(false);
                 clone_clauses.push(None);
                 add_columns.push(Vec::new());
+                transaction_names.push(None);
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
@@ -683,12 +793,20 @@ impl Engine {
                 None => (piece.clone(), Vec::new()),
             };
             let piece = ddl_rewrite::rewrite_alter_set(&piece).unwrap_or(piece);
+            // `BEGIN … NAME <name>`: the clause is not part of the statement that
+            // runs, and a name Snowflake would reject is rejected here. A named
+            // `BEGIN` is never split, so the name belongs to the piece.
+            let (piece, transaction_name) = match txn_rewrite::strip_transaction_name(&piece)? {
+                Some(named) => (named.sql, Some(named.name)),
+                None => (piece, None),
+            };
             if let Some(split) = dml_rewrite::split(&piece)? {
                 let kind = Some(split.kind);
                 statements.extend(split.statements);
                 or_alter_flags.resize(statements.len(), false);
                 clone_clauses.resize(statements.len(), None);
                 add_columns.resize(statements.len(), Vec::new());
+                transaction_names.resize(statements.len(), None);
                 piece_ranges.push((start, statements.len(), kind));
                 continue;
             }
@@ -711,6 +829,11 @@ impl Engine {
                 or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
                 clone_clauses.push(clones.get(index).cloned().flatten());
                 add_columns.push(names.get(index).cloned().unwrap_or_default());
+                transaction_names.push(if index == 0 {
+                    transaction_name.clone()
+                } else {
+                    None
+                });
                 statements.push(statement);
             }
             piece_ranges.push((start, statements.len(), None));
@@ -740,6 +863,44 @@ impl Engine {
 
         let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
         for (start, end, kind) in piece_ranges.iter().copied() {
+            let piece = &statements[start..end];
+            let ends_transaction = piece.iter().all(|statement| {
+                matches!(
+                    statement,
+                    Statement::Commit { .. } | Statement::Rollback { .. }
+                )
+            });
+            if !request.describe_only {
+                // Only the statements that end it are allowed while aborted; the
+                // request's first statement was checked before parsing, this
+                // covers the rest of a batch.
+                if session.aborted_transaction().is_some() && !ends_transaction {
+                    session.discard_aborted_transaction();
+                    return Err(EmulatorError::TransactionAborted);
+                }
+                // With AUTOCOMMIT off, the first DML statement opens a
+                // transaction even if the statement then fails, and it stays open
+                // until a COMMIT/ROLLBACK, the end of the session, or a DDL
+                // statement commits it.
+                if !session.autocommit && !session.in_transaction() && opens_transaction(piece) {
+                    session.begin_transaction(None);
+                }
+            }
+            if !request.describe_only && session.in_transaction() {
+                // A DDL statement commits the open transaction before it runs.
+                // The set of statements that do this is measured, not guessed:
+                // see `commits_transaction`.
+                if self
+                    .commits_transaction(session, &statements[start..end])
+                    .await?
+                {
+                    session.commit_transaction().await?;
+                }
+                // A DML statement writes to a copy of every table it targets, so
+                // the copy has to exist before the statement is planned.
+                self.stage_statement_targets(session, &statements[start..end])
+                    .await?;
+            }
             // A rewritten statement can touch several tables or commit more than
             // once, so the versions of its targets are captured first: a failure
             // that cannot be avoided (a writer error between two commits) is
@@ -765,6 +926,7 @@ impl Engine {
                 &or_alter_flags[start..end],
                 &clone_clauses[start..end],
                 &add_columns[start..end],
+                &transaction_names[start..end],
                 &request,
                 &transient_schemas,
                 kind,
@@ -774,6 +936,15 @@ impl Engine {
                 Ok(piece_results) => results.extend(piece_results),
                 Err(error) => {
                     let undo = self.restore_versions(session, &captured).await;
+                    // `TRANSACTION_ABORT_ON_ERROR`: the whole transaction goes,
+                    // not just the statement. A `COMMIT`/`ROLLBACK` that failed
+                    // is not what the parameter is about.
+                    if session.transaction_abort_on_error
+                        && session.in_transaction()
+                        && !ends_transaction
+                    {
+                        session.abort_transaction();
+                    }
                     return Err(with_undo_failure(error, undo));
                 }
             }
@@ -913,6 +1084,7 @@ impl Engine {
         or_alter: bool,
         clone_clause: Option<&str>,
         add_column_if_not_exists: &[String],
+        transaction_name: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         if or_alter
             && !request.describe_only
@@ -932,6 +1104,7 @@ impl Engine {
             transient_schemas,
             clone_clause,
             add_column_if_not_exists,
+            transaction_name,
         ))
         .await;
         stage_tables.cleanup(session);
@@ -947,6 +1120,7 @@ impl Engine {
         or_alter_flags: &[bool],
         clone_clauses: &[Option<String>],
         add_columns: &[Vec<String>],
+        transaction_names: &[Option<String>],
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
         kind: Option<dml_rewrite::SplitKind>,
@@ -989,10 +1163,13 @@ impl Engine {
                 .get(offset)
                 .and_then(|clause| clause.as_deref());
             let add_column = add_columns.get(offset).map(Vec::as_slice).unwrap_or(&[]);
+            let transaction_name = transaction_names
+                .get(offset)
+                .and_then(|name| name.as_deref());
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {
-                self.lock_statement(session, statement, or_alter).await
+                self.lock_statement(session, statement, or_alter).await?
             };
             let result = Box::pin(self.run_statement(
                 session,
@@ -1002,6 +1179,7 @@ impl Engine {
                 or_alter,
                 clone_clause,
                 add_column,
+                transaction_name,
             ))
             .await?;
             results.push(result);
@@ -1010,6 +1188,141 @@ impl Engine {
     }
 
     /// The current Delta version of every table a statement writes to.
+    /// `DESCRIBE TRANSACTION <id>` (`sql-reference/sql/desc-transaction`).
+    ///
+    /// Answers for any transaction this emulator still remembers — running,
+    /// committed, rolled back, or aborted, and whichever session started it. An
+    /// id it does not know is the error a live account gives.
+    fn describe_transaction(
+        &self,
+        session: &Session,
+        id: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed: i64 = id
+            .parse()
+            .map_err(|_| txn_rewrite::invalid_transaction(id))?;
+        let Some(record) = session.catalog_store().txn_registry().by_id(parsed) else {
+            return Err(txn_rewrite::invalid_transaction(id));
+        };
+        Ok(transaction_report(
+            StatementKind::Describe,
+            &[TransactionReport::of(&record)],
+            true,
+        ))
+    }
+
+    /// Whether one of these statements commits the open transaction.
+    ///
+    /// Snowflake documents "most DDL" (`sql-reference/transactions`); the set here
+    /// is what a live account does, recorded in `docs/transactions.md`. Creating a
+    /// namespace or a stage does not commit, and a `CREATE … IF NOT EXISTS` that
+    /// finds the object already present is a no-op that does not commit either.
+    async fn commits_transaction(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Result<bool, EmulatorError> {
+        for statement in statements {
+            let commits = match statement {
+                Statement::AlterTable(_) => true,
+                Statement::Drop { object_type, .. } => matches!(
+                    object_type,
+                    ObjectType::Table
+                        | ObjectType::View
+                        | ObjectType::Stage
+                        | ObjectType::Schema
+                        | ObjectType::Database
+                ),
+                Statement::CreateTable(create) => {
+                    !create.if_not_exists || !self.create_table_is_noop(session, create).await
+                }
+                Statement::CreateView(create) => {
+                    !create.if_not_exists || !self.view_exists(session, &create.name).await
+                }
+                _ => false,
+            };
+            if commits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A `CREATE TABLE … IF NOT EXISTS` whose table is already there does
+    /// nothing, so it does not commit an open transaction.
+    async fn create_table_is_noop(
+        &self,
+        session: &Session,
+        create: &datafusion::sql::sqlparser::ast::CreateTable,
+    ) -> bool {
+        if create.or_replace {
+            return false;
+        }
+        let Ok((database, schema, table)) = resolve_table_name(&create.name, session) else {
+            return false;
+        };
+        self.table_exists(session, &database, &schema, &table).await
+    }
+
+    async fn view_exists(&self, session: &Session, name: &ObjectName) -> bool {
+        let Ok((database, schema, view)) = resolve_table_name(name, session) else {
+            return false;
+        };
+        self.catalog
+            .view_definitions(&database, &schema)
+            .await
+            .iter()
+            .any(|definition| definition.name.eq_ignore_ascii_case(&view))
+    }
+
+    /// The tables these statements write rows into, in name order.
+    ///
+    /// Resolving is shared by staging and by the table claims, so the copy a
+    /// transaction stages and the claim it holds are the same table. The order
+    /// is fixed so a transaction that writes several tables cannot claim them in
+    /// an order another transaction claims in reverse.
+    fn write_targets(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> impl std::future::Future<Output = Vec<(String, String, String)>> {
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        for statement in statements {
+            for name in statement_write_targets(statement) {
+                let Ok(target) = resolve_table_name(&name, session) else {
+                    continue;
+                };
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets.sort();
+        std::future::ready(targets)
+    }
+
+    /// Copy every table these statements write to, before they run.
+    ///
+    /// A statement inside a transaction must resolve its target to this
+    /// session's staged copy, and that has to be true before the statement is
+    /// planned, not when the write executes.
+    async fn stage_statement_targets(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Result<(), EmulatorError> {
+        for (database, schema, table) in self.write_targets(session, statements).await {
+            match session.stage_table(&database, &schema, &table).await {
+                Ok(()) => {}
+                // A target that does not exist is the statement's error to
+                // report, not the staging's.
+                Err(EmulatorError::ObjectNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     async fn capture_versions(
         &self,
         session: &Session,
@@ -1123,6 +1436,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let deleted =
@@ -1138,6 +1452,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let deleted = self
@@ -1159,6 +1474,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let inserted = Box::pin(self.run_statement(
@@ -1169,6 +1485,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 Ok(Some((deleted, inserted)))
@@ -1254,6 +1571,7 @@ impl Engine {
         transient_schemas: &std::collections::HashSet<String>,
         clone_clause: Option<&str>,
         add_column_if_not_exists: &[String],
+        transaction_name: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         // `INTERSECT` and `MINUS`/`EXCEPT` take no `ALL` or `BY NAME` in
         // Snowflake's grammar (`sql-reference/operators-query`); DataFusion
@@ -1383,6 +1701,15 @@ impl Engine {
                 let pattern = show_stages_pattern(variable);
                 self.show_stages(session, pattern.as_deref()).await
             }
+            // `SHOW TRANSACTIONS` has no AST node either: it parses as
+            // `SHOW VARIABLE TRANSACTIONS`.
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("TRANSACTIONS")) =>
+            {
+                Ok(show_transactions(session))
+            }
             Statement::ShowDatabases { show_options, .. } => {
                 let pattern = show_like_filter(show_options, "DATABASES")?;
                 self.show_databases(pattern.as_deref()).await
@@ -1403,10 +1730,30 @@ impl Engine {
             Statement::ExplainTable { table_name, .. } => {
                 self.describe_table(session, table_name).await
             }
-            Statement::StartTransaction { .. }
-            | Statement::Commit { .. }
-            | Statement::Rollback { .. } => {
-                Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind))
+            // A `BEGIN` while a transaction is open is ignored (the open one
+            // continues, id and name unchanged); `COMMIT`/`ROLLBACK` with none
+            // open are no-ops. All three answer with the same `status` row.
+            Statement::StartTransaction { .. } => {
+                session.begin_transaction(transaction_name.map(str::to_string));
+                Ok(tcl_result(kind))
+            }
+            Statement::Commit { .. } => {
+                // A live account refuses the commit, says the transaction was
+                // already aborted, and ends it; nothing is published.
+                if let Some(transaction) = session.aborted_transaction() {
+                    let error = EmulatorError::CommitAborted {
+                        name: transaction.name.clone(),
+                        id: transaction.id,
+                    };
+                    session.close_aborted_transaction();
+                    return Err(error);
+                }
+                session.commit_transaction().await?;
+                Ok(tcl_result(kind))
+            }
+            Statement::Rollback { .. } => {
+                session.rollback_transaction();
+                Ok(tcl_result(kind))
             }
             Statement::AlterSession {
                 set,
@@ -2121,6 +2468,17 @@ impl Engine {
         set: bool,
         options: &KeyValueOptions,
     ) -> Result<QueryResult, EmulatorError> {
+        // Setting `AUTOCOMMIT` commits an open transaction first, whatever the
+        // new value is and even when it is the value already in effect
+        // (`sql-reference/transactions`). `UNSET` changes the value too, so it is
+        // treated the same way; only `SET` is documented.
+        if options
+            .options
+            .iter()
+            .any(|option| option.option_name.eq_ignore_ascii_case("AUTOCOMMIT"))
+        {
+            session.commit_transaction().await?;
+        }
         // Validate the whole list first, then apply it: `ALTER SESSION SET
         // TIMEZONE = 'UTC', AUTOCOMMIT = FALSE` must not change the timezone and
         // then fail. A parameter this emulator does not implement is an error
@@ -2201,7 +2559,8 @@ impl Engine {
                 // `SET <name>` with no value is the engine-internal form of
                 // `UNSET <name>` — see [`variables::unset_statement`].
                 if values.is_empty() {
-                    self.unset_variables(session, std::slice::from_ref(variable))?;
+                    self.unset_variables(session, std::slice::from_ref(variable))
+                        .await?;
                     return Ok(status());
                 }
                 let [value] = values.as_slice() else {
@@ -2268,11 +2627,24 @@ impl Engine {
     }
 
     /// Drop the variables `UNSET <name> [, …]` names.
-    fn unset_variables(
+    ///
+    /// `UNSET AUTOCOMMIT` changes the value too, so it commits an open
+    /// transaction first, exactly as `SET AUTOCOMMIT` does.
+    async fn unset_variables(
         &self,
         session: &mut Session,
         variables: &[ObjectName],
     ) -> Result<(), EmulatorError> {
+        let mut names = Vec::with_capacity(variables.len());
+        for variable in variables {
+            names.push(session_variable_name(variable)?);
+        }
+        if names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("AUTOCOMMIT"))
+        {
+            session.commit_transaction().await?;
+        }
         for variable in variables {
             let name = session_variable_name(variable)?;
             // `UNSET` of a name that was never set is a no-op, like `DROP … IF
@@ -2301,9 +2673,15 @@ impl Engine {
         }
         if let ([name], [value]) = (names.as_slice(), values)
             && let Some(raw) = session_value_from_expr(value)
-            && session.apply_parameter(name, &raw)?
         {
-            return Ok(());
+            // `sql-reference/transactions`: setting `AUTOCOMMIT` commits an open
+            // transaction first, whatever the new value is.
+            if name.eq_ignore_ascii_case("AUTOCOMMIT") {
+                session.commit_transaction().await?;
+            }
+            if session.apply_parameter(name, &raw)? {
+                return Ok(());
+            }
         }
         // "The value of the variable named max is set based on the old value of
         // min": every right-hand side is evaluated before the first assignment.
@@ -3154,10 +3532,9 @@ impl Engine {
         table: &str,
     ) -> bool {
         if session
-            .temp()
             .table_provider(database, schema, table)
             .await
-            .is_some()
+            .is_ok()
         {
             return true;
         }
@@ -3183,14 +3560,7 @@ impl Engine {
         schema: &str,
         table: &str,
     ) -> Option<Arc<dyn datafusion::datasource::TableProvider>> {
-        match session.temp().table_provider(database, schema, table).await {
-            Some(provider) => Some(provider),
-            None => {
-                self.catalog
-                    .lookup_table_provider(database, schema, table)
-                    .await
-            }
-        }
+        session.table_provider(database, schema, table).await.ok()
     }
 
     async fn table_provider(
@@ -3200,10 +3570,7 @@ impl Engine {
         schema: &str,
         table: &str,
     ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, EmulatorError> {
-        if let Some(provider) = session.temp().table_provider(database, schema, table).await {
-            return Ok(provider);
-        }
-        self.catalog.table_provider(database, schema, table).await
+        session.table_provider(database, schema, table).await
     }
 
     async fn create_table_target(
@@ -8050,6 +8417,54 @@ fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorErr
 }
 
 /// The tables a statement writes to.
+/// Whether a statement is DML, and therefore opens a transaction when
+/// `AUTOCOMMIT` is off.
+///
+/// The documented DML list is `INSERT`, `UPDATE`, `DELETE`, `MERGE`, and
+/// `TRUNCATE`; `COPY INTO` writes rows the same way and a live account opens a
+/// transaction for it too (measured).
+fn opens_transaction(statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge { .. }
+                | Statement::Truncate(_)
+                | Statement::CopyIntoSnowflake {
+                    kind: datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind::Table,
+                    ..
+                }
+        )
+    })
+}
+
+/// Tables a statement writes to, as the transaction staging needs them.
+///
+/// `statement_targets` covers what a rewrite can commit more than once; a
+/// transaction has to stage the target of every DML statement, including the
+/// single-commit ones.
+fn statement_write_targets(statement: &Statement) -> Vec<ObjectName> {
+    use datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind;
+
+    match statement {
+        Statement::Update(update) => match &update.table.relation {
+            TableFactor::Table { name, .. } => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::Merge(merge) => match &merge.table {
+            TableFactor::Table { name, .. } => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::CopyIntoSnowflake { kind, into, .. } => match kind {
+            CopyIntoSnowflakeKind::Table => vec![into.clone()],
+            _ => Vec::new(),
+        },
+        other => statement_targets(other),
+    }
+}
+
 fn statement_targets(statement: &Statement) -> Vec<ObjectName> {
     use datafusion::sql::sqlparser::ast::{FromTable, TableFactor, TableObject};
     match statement {
@@ -9233,6 +9648,153 @@ fn nullable_string_result(
         .map(|name| ResultColumn::from_arrow_verbatim(name, &DataType::Utf8, true))
         .collect();
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, vec![batch])
+}
+
+/// The one-row `status` result every TCL statement answers with.
+fn tcl_result(kind: StatementKind) -> QueryResult {
+    QueryResult::status(
+        Uuid::new_v4().to_string(),
+        kind,
+        "Statement executed successfully.",
+    )
+}
+
+/// One row of `SHOW TRANSACTIONS` / `DESCRIBE TRANSACTION`.
+struct TransactionReport {
+    id: i64,
+    user: String,
+    session: i64,
+    name: String,
+    started_on: chrono::DateTime<chrono::Utc>,
+    state: &'static str,
+    /// `DESCRIBE TRANSACTION` only: `SHOW TRANSACTIONS` does not report it.
+    ended_on: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TransactionReport {
+    fn of(record: &TransactionRecord) -> Self {
+        Self {
+            id: record.id,
+            user: record.user.clone(),
+            session: record.session as i64,
+            name: record.name.clone(),
+            started_on: record.started_on,
+            state: record.state().as_str(),
+            ended_on: record.ended_on(),
+        }
+    }
+}
+
+/// `SHOW TRANSACTIONS` (`sql-reference/sql/show-transactions`).
+///
+/// A live account lists every session of the calling user, not just the one the
+/// statement runs in, so this reads the shared registry. The columns are the live
+/// column set, sent even with no rows: a client reads `cursor.description` before
+/// it fetches, and an empty `SHOW` with no columns breaks it.
+fn show_transactions(session: &Session) -> QueryResult {
+    let reports: Vec<TransactionReport> = session
+        .catalog_store()
+        .txn_registry()
+        .open()
+        .iter()
+        .filter(|record| record.user == session.user)
+        .map(|record| TransactionReport::of(record))
+        .collect();
+    transaction_report(StatementKind::Show, &reports, false)
+}
+
+/// One `SHOW TRANSACTIONS`/`DESCRIBE TRANSACTION` result.
+///
+/// The two statements share every column but the last: `SHOW` reports the
+/// transaction's `scope`, `DESCRIBE` reports when it ended. Both shapes are a
+/// live account's.
+fn transaction_report(
+    kind: StatementKind,
+    reports: &[TransactionReport],
+    with_ended_on: bool,
+) -> QueryResult {
+    use datafusion::arrow::array::Int64Array;
+
+    let mut columns = vec![
+        ResultColumn::from_arrow_verbatim("id", &DataType::Int64, true),
+        ResultColumn::from_arrow_verbatim("user", &DataType::Utf8, true),
+        ResultColumn::from_arrow_verbatim("session", &DataType::Int64, true),
+        ResultColumn::from_arrow_verbatim("name", &DataType::Utf8, true),
+        transaction_timestamp_column("started_on"),
+        ResultColumn::from_arrow_verbatim("state", &DataType::Utf8, true),
+    ];
+    let mut arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|report| report.id),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.user.as_str()),
+        )),
+        Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|report| report.session),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.name.as_str()),
+        )),
+        Arc::new(transaction_timestamp_array(
+            reports.iter().map(|report| Some(report.started_on)),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.state),
+        )),
+    ];
+    if with_ended_on {
+        columns.push(transaction_timestamp_column("ended_on"));
+        arrays.push(Arc::new(transaction_timestamp_array(
+            reports.iter().map(|report| report.ended_on),
+        )));
+    } else {
+        columns.push(ResultColumn::from_arrow_verbatim(
+            "scope",
+            &DataType::Int64,
+            true,
+        ));
+        // `scope` is 0 for an ordinary transaction on a live account.
+        arrays.push(Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|_| 0i64),
+        )));
+    }
+    let fields = columns
+        .iter()
+        .zip(arrays.iter())
+        .map(|(column, array)| Field::new(&column.name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let batches = if reports.is_empty() {
+        // An empty report keeps its columns and sends no batch, the way an
+        // empty `SHOW TABLES` does.
+        Vec::new()
+    } else {
+        vec![
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                .expect("transaction report batch is valid"),
+        ]
+    };
+    QueryResult::new(Uuid::new_v4().to_string(), kind, columns, batches)
+}
+
+/// A `TIMESTAMP_LTZ` column.
+///
+/// An LTZ and a TZ column share one arrow shape, so the wire type is named
+/// rather than derived from the type.
+fn transaction_timestamp_column(name: &str) -> ResultColumn {
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    let arrow = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    let mut column = ResultColumn::from_arrow_verbatim(name, &arrow, true);
+    column.wire_type = "timestamp_ltz".to_string();
+    column
+}
+
+fn transaction_timestamp_array(
+    values: impl Iterator<Item = Option<chrono::DateTime<chrono::Utc>>>,
+) -> datafusion::arrow::array::TimestampNanosecondArray {
+    let values = values.map(|value| value.map(|value| value.timestamp_nanos_opt().unwrap_or(0)));
+    datafusion::arrow::array::TimestampNanosecondArray::from_iter(values).with_timezone("UTC")
 }
 
 fn apply_params(

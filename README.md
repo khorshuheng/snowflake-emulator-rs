@@ -121,6 +121,13 @@ Implemented:
   and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`, `FUNCTIONS`
+- Transactions: `BEGIN`/`COMMIT`/`ROLLBACK` (and `BEGIN … NAME`), writes staged
+  in a per-session copy of the table so a rollback restores it exactly, DDL that
+  commits the transaction first, `AUTOCOMMIT` (including a statement opening one
+  implicitly), `TRANSACTION_ABORT_ON_ERROR`, `LOCK_TIMEOUT` and a waiting claim
+  per table, `CURRENT_TRANSACTION()`/`LAST_TRANSACTION()`, `SHOW TRANSACTIONS`,
+  `DESCRIBE TRANSACTION` and `SYSTEM$ABORT_TRANSACTION` — see
+  [docs/transactions.md](docs/transactions.md)
 - User-defined functions with a SQL handler — `CREATE [OR REPLACE] [SECURE] FUNCTION`
   (argument defaults, `RETURNS <type>` or `RETURNS TABLE (...)`), `DROP FUNCTION`,
   `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and

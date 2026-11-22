@@ -31,7 +31,7 @@ pub fn login_response(session: &Session) -> Value {
 /// hand a client a value it cannot parse.
 fn session_parameters(session: &Session) -> Value {
     let mut parameters = vec![
-        json!({"name": "AUTOCOMMIT", "value": true}),
+        json!({"name": "AUTOCOMMIT", "value": session.autocommit}),
         json!({"name": "TIMEZONE", "value": session.timezone}),
         json!({
             "name": "TIMESTAMP_TYPE_MAPPING",

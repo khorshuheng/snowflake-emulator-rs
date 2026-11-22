@@ -65,6 +65,26 @@ impl Harness {
         Arc::clone(self.engine.catalog())
     }
 
+    /// The session under test, for state a statement can set but not report.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The engine, for a test that drives a second session itself.
+    pub fn engine(&self) -> Arc<Engine> {
+        Arc::clone(&self.engine)
+    }
+
+    /// A second session on the same storage, as another connection would be.
+    pub fn second_session(&self) -> Session {
+        Session::new(
+            "second_token".to_string(),
+            self.catalog(),
+            &SnowflakeConfig::default(),
+        )
+        .expect("a second session")
+    }
+
     pub async fn exec(&mut self, sql: &str) -> QueryResult {
         self.try_exec(sql).await.unwrap_or_else(|error| {
             panic!("statement failed: {sql}\n  {error}");
@@ -138,6 +158,34 @@ pub fn rows(result: &QueryResult) -> Vec<Vec<String>> {
         }
     }
     rows
+}
+
+/// Run a statement on a session this module did not build, such as the second
+/// session an isolation test needs.
+pub async fn exec_on(engine: &Engine, session: &mut Session, sql: &str) -> QueryResult {
+    try_exec_on(engine, session, sql)
+        .await
+        .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"))
+}
+
+/// [`exec_on`] for a statement that is expected to fail.
+pub async fn try_exec_on(
+    engine: &Engine,
+    session: &mut Session,
+    sql: &str,
+) -> Result<QueryResult, EmulatorError> {
+    engine
+        .execute(
+            session,
+            ExecuteRequest {
+                sql,
+                bindings: None,
+                describe_only: false,
+                multi_statement_count: None,
+                timezone: None,
+            },
+        )
+        .await
 }
 
 pub fn column_names(result: &QueryResult) -> Vec<String> {

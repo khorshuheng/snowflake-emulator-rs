@@ -82,6 +82,17 @@ pub enum EmulatorError {
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,
+    /// `000624 (57014)`: a statement issued while the transaction is aborted.
+    /// A live account ignores everything — including `SELECT` and `SHOW` —
+    /// until a `ROLLBACK`, or a `COMMIT` that fails with its own error.
+    #[error(
+        "Your transaction was aborted. All statements will be ignored until you issue a COMMIT or \
+         a ROLLBACK."
+    )]
+    TransactionAborted,
+    /// `000670 (57014)`: `COMMIT` of a transaction that was already aborted.
+    #[error("COMMIT failed. Your transaction '{name}', id '{id}', was already aborted.")]
+    CommitAborted { name: String, id: i64 },
     #[error("Session token is invalid or expired.")]
     SessionExpired,
     #[error("Authentication required.")]
@@ -203,6 +214,7 @@ impl EmulatorError {
             | Self::InvalidTypeForParameter { .. }
             | Self::UnsupportedTryCast { .. } => "22023",
             Self::InvalidIdentifier(_) => "42000",
+            Self::TransactionAborted | Self::CommitAborted { .. } => "57014",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
             Self::SessionExpired => "08001",
@@ -262,6 +274,8 @@ impl EmulatorError {
             // Snowflake's "Function TRY_CAST cannot be used with arguments …".
             Self::UnsupportedTryCast { .. } => "001065",
             Self::InvalidIdentifier(_) => "001003",
+            Self::TransactionAborted => "000624",
+            Self::CommitAborted { .. } => "000670",
             Self::Parser(_) | Self::Sql(_) => "001003",
             Self::SessionExpired => "390112",
             Self::AuthenticationRequired => "390100",

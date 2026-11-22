@@ -159,7 +159,9 @@ old one.
 Every value is cast to its column's storage type, and every `NOT NULL`
 assignment is checked, **before the first write**, so a statement that would be
 rejected leaves the table untouched. The residual window is a writer/IO failure
-between the per-row commits, which the emulator has no transaction to roll back.
+between the per-row commits: outside a transaction there is nothing to roll back
+to, and inside one the rows are in a staged copy the failure leaves behind (see
+`transactions.md`).
 
 The single commit also means the statement is atomic: a value that fails its
 cast or a `NOT NULL` column is rejected before anything is written, and a writer
@@ -220,3 +222,6 @@ A restore-based undo is not a transaction: between a failed commit and the
 restore, a concurrent writer to the same table could see (or extend) the partial
 state, and its own commit would be undone with the table. A single-process
 emulator makes that window small, but it is not zero.
+
+Inside an explicit transaction the same undo runs against the session's staged
+copy (`transactions.md`), so the window is that session's alone.

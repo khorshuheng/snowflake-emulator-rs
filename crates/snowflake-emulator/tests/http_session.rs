@@ -403,3 +403,45 @@ async fn a_login_that_fails_after_creating_its_session_leaves_nothing_behind() {
     assert_eq!(value["success"], true);
     assert_eq!(server.state.sessions.count().await, 1);
 }
+
+/// The connector sends the parameters it was configured with in the login body,
+/// not as `ALTER SESSION` afterwards, so the login response has to report the
+/// value that was asked for — a client that requested `AUTOCOMMIT = FALSE` must
+/// not be told autocommit is on.
+#[tokio::test]
+async fn login_reports_the_autocommit_the_client_asked_for() {
+    let server = server(AuthConfig::default()).await;
+
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/session/v1/login-request",
+        None,
+        json!({
+            "data": {
+                "LOGIN_NAME": "someone",
+                "PASSWORD": "",
+                "SESSION_PARAMETERS": {"AUTOCOMMIT": "false"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(login_parameter(&value, "AUTOCOMMIT"), json!(false));
+
+    // Without the parameter the documented default applies.
+    let value = login(&server.app, "someone", "").await;
+    assert_eq!(login_parameter(&value, "AUTOCOMMIT"), json!(true));
+}
+
+/// One entry of the `parameters` list of a login response.
+fn login_parameter(response: &Value, name: &str) -> Value {
+    response["data"]["parameters"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no parameters in {response}"))
+        .iter()
+        .find(|parameter| parameter["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} parameter in {response}"))["value"]
+        .clone()
+}

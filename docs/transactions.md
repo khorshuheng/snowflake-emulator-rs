@@ -1,0 +1,124 @@
+# Transactions
+
+What Snowflake promises, what this emulator does today, and what it will have to
+do. The "measured" column is a live account, because several rules that matter
+are not in the documentation.
+
+## Status: transactions are enforced, the account-wide surface is not
+
+A transaction defers, hides, and undoes its writes — whether it was opened with
+`BEGIN` or implicitly by the first DML statement when `AUTOCOMMIT` is off.
+The first write to a table inside a transaction copies that table's Delta
+directory (hardlinking the files that are immutable once written) into a
+directory only the owning session resolves to; reads and later writes in that
+session go through the copy; `COMMIT` publishes each copy by swapping it with the
+table's directory, `ROLLBACK` (and the end of the session) deletes it.
+
+| | Behaviour |
+|---|---|
+| `BEGIN` / `COMMIT` / `ROLLBACK` | Real for an explicit transaction; answered with Snowflake's `status` row (`status`, TEXT) |
+| `BEGIN … NAME <name>` | Accepted and reported by `SHOW`/`DESCRIBE TRANSACTION`; the name is an identifier or a double-quoted identifier, upper-cased when unquoted, and a string literal is a syntax error |
+| `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` in a transaction | Staged: the session reads its own writes, no other session sees them, `ROLLBACK` restores the table exactly |
+| DDL in a transaction | Commits the transaction first, for the statement kinds a live account commits (see rule 8/9) |
+| `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` | The real ids, TEXT, `NULL` when there is nothing to name |
+| `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`), listing every session of the calling user — a live account does the same |
+| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, `rolled back`, or `aborted` with `ended_on`, for any transaction the emulator still remembers (the last 256); an id it does not know gets `001003 (42000) Invalid transaction <id>` |
+| `SYSTEM$ABORT_TRANSACTION(<id>)` | Marks the transaction aborted from any session of the same user: answers `Aborted transaction id: <id>`, or `Could not abort txn: <id>` when there was nothing to abort. The owning session then ignores statements (`000624`) until it rolls back or its `COMMIT` answers `000670` |
+| A failed statement in a transaction | Only that statement is undone; the transaction stays open and can still be committed |
+| End of session | Rolls back, leaving no staged copy behind |
+| `AT`/`BEFORE` inside a transaction | Read the staged copy; its history ends at the transaction's last statement |
+| `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
+| `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
+| `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
+| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement |
+| Two transactions claiming tables in opposite orders | The request that would close the cycle fails with a deadlock error; its statement is rolled back and its transaction stays open, which is Snowflake's victim rule. The wording of that error is the one thing here not measured |
+| `LOCK_TIMEOUT` | Seconds a statement waits for a claim, default 43200; `0` means do not wait at all |
+
+What that means in practice: `conn.rollback()`, an exception handler that rolls
+back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
+followed by a `commit()`/`rollback()`, aborting another session's transaction
+with `SYSTEM$ABORT_TRANSACTION`, and two transactions writing the same table one
+after the other all behave as they do on a live account.
+
+## Rules to implement
+
+`D` = documented in `sql-reference/transactions`, `sql/begin`, `sql/commit`,
+`sql/rollback`, `sql-reference/parameters#AUTOCOMMIT`;
+`M` = measured on a live account, because the documentation is silent.
+
+| # | Rule | Source |
+|---|---|---|
+| 1 | A transaction is atomic and belongs to one session; transactions never nest | D |
+| 2 | `BEGIN` while open is ignored (same id); `COMMIT`/`ROLLBACK` with none open is a no-op; both answer with a `status` row | D (rows: M) |
+| 3 | `BEGIN [WORK\|TRANSACTION] [NAME <name>]`, synonym `START TRANSACTION`; the default name is a UUID; an unquoted name is upper-cased, a double-quoted one is kept, a string literal is a syntax error | D (normalisation: M) |
+| 4 | `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` are TEXT; `NULL` when there is nothing to name; the id is epoch-millis × 10⁶ | D + M |
+| 5 | `AUTOCOMMIT` defaults to TRUE, is per session, and travels in the login body as `SESSION_PARAMETERS` | D + M |
+| 6 | With AUTOCOMMIT off, an implicit transaction starts on the first **DML**, not on a query, and a new one starts after each COMMIT/ROLLBACK | M |
+| 7 | `ALTER SESSION SET AUTOCOMMIT` commits an open transaction, even when the value is unchanged | D + M |
+| 8 | A DDL statement commits an open transaction — but a **no-op** DDL (`CREATE … IF NOT EXISTS` on an existing object) does not, and leaves the transaction open | D (`most DDL`) + M |
+| 9 | Which DDL commits is per statement: `CREATE/DROP/ALTER TABLE`, `CREATE/DROP VIEW`, `CREATE TEMPORARY TABLE`, `DROP STAGE`, `DROP SCHEMA` do; `CREATE STAGE`, `ALTER STAGE`, `CREATE FILE FORMAT`, `CREATE SCHEMA` do not | M |
+| 10 | `USE …`, `SET`, `ALTER SESSION SET <other>`, `SHOW`, `DESCRIBE`, `LIST`, `EXPLAIN` do not commit | M |
+| 11 | A failed statement undoes only its own changes; the transaction stays open and can still be committed | D + M |
+| 12 | `TRANSACTION_ABORT_ON_ERROR = TRUE`: a failed statement aborts the transaction, and every statement then fails `000624 (57014)` until COMMIT/ROLLBACK | D + M |
+| 13 | `SYSTEM$ABORT_TRANSACTION(<id>)` answers `Aborted transaction id: <id>`; the transaction then behaves as in 12; a finished transaction is untouched | D + M |
+| 14 | READ COMMITTED: a statement never sees another session's uncommitted rows and does see its own transaction's earlier statements | D + M |
+| 15 | End of session rolls back an open transaction | D |
+| 16 | `SHOW TRANSACTIONS` and `DESCRIBE TRANSACTION` report the same columns plus `ended_on` | D + M |
+| 17 | `TRUNCATE` is DML: a rollback restores the rows | D (DML list) + M |
+| 18 | `SHOW LOCKS`, `LOCK_TIMEOUT`: writers block each other; a deadlock victim's statement is rolled back and the transaction stays active | D |
+
+Stored procedures (and therefore scoped/autonomous transactions) are out of
+scope: the emulator has no `CALL`.
+
+## Roadmap
+
+1. **Wire surface** — done: status rows, `NAME`, the two context functions,
+   `SHOW`/`DESCRIBE TRANSACTION`, `AUTOCOMMIT` reporting.
+2. **Staging** — done: a session-private copy per table, published by swapping
+   directories on `COMMIT`, deleted on `ROLLBACK` and at the end of the session.
+3. **Implicit transactions** — done: `AUTOCOMMIT = FALSE`, the implicit `BEGIN`
+   on the first DML (a failed one included), the implicit commit when
+   `AUTOCOMMIT` is set, and `TRANSACTION_ABORT_ON_ERROR` with its `000624`/`000670`
+   lockout.
+4. **Abort and locking** — done: `TRANSACTION_ABORT_ON_ERROR` and
+   `SYSTEM$ABORT_TRANSACTION` are enforced, `SHOW`/`DESCRIBE TRANSACTION` read a
+   registry shared by every session, and a per-table claim makes a second writer
+   wait instead of failing one commit. `SHOW LOCKS` is not implemented.
+5. **Edges** — temporary tables inside a transaction (works, untested), a crash
+   between the two renames, `VACUUM` against a hardlinked copy.
+
+## Known divergences
+
+- `TRANSACTION_ABORT_ON_ERROR` aborts on any error, including one raised while
+  compiling the statement and one raised by a rewritten statement's undo; a live
+  account does the same for a compile error, but the undo path has no live
+  counterpart to compare against.
+- `ALTER SESSION UNSET AUTOCOMMIT` is treated as a value change and commits too.
+  Only `SET` is documented; `UNSET` was inferred.
+- A commit that touches several tables publishes them one at a time. Each publish
+  is undone if a later one fails, but a crash between two of them is not
+  recovered on start (the replaced directory is left as `<table>.sfemu-old-…`).
+- A DDL statement does not take the claim: `ALTER`/`DROP`/`CREATE OR REPLACE` on
+  a table another transaction has staged takes only the statement-scoped schema
+  lock, so the transaction's `COMMIT` fails instead of the DDL waiting. The
+  failure is reported (`… was written by another session`), not silent.
+- `LOCK_TIMEOUT` bounds the wait for a claim only; the statement-scoped schema
+  locks still wait indefinitely, as they did before.
+- The deadlock error's text and code are unverified — a live account cannot be
+  made to deadlock on demand, so only the behaviour (the later request fails, the
+  transaction stays open) follows the documented victim rule.
+- `AT`/`BEFORE`/`CHANGES` inside a transaction resolve against the staged copy,
+  so they can reach the versions before the transaction but not a version another
+  session committed after the copy was taken.
+- The registry keeps the last 256 transactions for `DESCRIBE TRANSACTION`; a live
+  account keeps them for hours. `SYSTEM$ABORT_TRANSACTION` can only reach a
+  transaction in this process, and aborting one whose session is mid-statement is
+  not attempted (the owning session notices at its next statement instead).
+- Publishing replaces the table's directory, so a crash between the two renames
+  leaves `<table>` missing and `<table>.sfemu-old-…` in its place; the swap also
+  needs a filesystem where a directory can be renamed over another (hardlinks and
+  renamed directories are both used).
+- `VACUUM` concurrent with a transaction that hardlinked the vacuumed files is
+  unsafe; Snowflake's `VACUUM` is not transactional either.
+- The statistics sidecar and `.sf_history` travel with the copy, so `SHOW TABLES`
+  inside a transaction reports the committed row count, not the staged one.
