@@ -37,6 +37,7 @@ mod semantic_view;
 pub mod session;
 mod set_operations;
 mod show_parameters;
+mod show_scope;
 mod stage;
 mod stage_file_format;
 mod stage_reader;
@@ -1711,9 +1712,22 @@ impl Engine {
                     vec![deleted],
                 ))
             }
-            Statement::ShowTables { show_options, .. } => {
-                let pattern = show_like_filter(show_options, "TABLES")?;
-                self.show_tables(session, pattern.as_deref()).await
+            Statement::ShowTables {
+                terse,
+                history,
+                extended,
+                full,
+                external,
+                show_options,
+            } => {
+                show_scope::reject_output_flags(
+                    &show_scope::TABLES, *terse, *extended, *full, *external,
+                )?;
+                show_scope::reject_history(*history)?;
+                // Boxed: the resolved scope and the per-table metadata give this
+                // branch a large future, and a debug build overflows the test
+                // thread's 2 MiB stack when it is inlined here.
+                Box::pin(self.show_tables(session, show_options)).await
             }
             Statement::ShowVariable { variable }
                 if variable
@@ -1754,13 +1768,29 @@ impl Engine {
                 }
                 Ok(show_parameters::result(session, None))
             }
-            Statement::ShowDatabases { show_options, .. } => {
-                let pattern = show_like_filter(show_options, "DATABASES")?;
-                self.show_databases(pattern.as_deref()).await
+            Statement::ShowDatabases {
+                terse,
+                history,
+                show_options,
+            } => {
+                show_scope::reject_output_flags(&show_scope::DATABASES, *terse, false, false, false)?;
+                show_scope::reject_history(*history)?;
+                // Boxed: the resolved scope and the per-table metadata give this
+                // branch a large future, and a debug build overflows the test
+                // thread's 2 MiB stack when it is inlined here.
+                Box::pin(self.show_databases(show_options)).await
             }
-            Statement::ShowSchemas { show_options, .. } => {
-                let pattern = show_like_filter(show_options, "SCHEMAS")?;
-                self.show_schemas(session, pattern.as_deref()).await
+            Statement::ShowSchemas {
+                terse,
+                history,
+                show_options,
+            } => {
+                show_scope::reject_output_flags(&show_scope::SCHEMAS, *terse, false, false, false)?;
+                show_scope::reject_history(*history)?;
+                // Boxed: the resolved scope and the per-table metadata give this
+                // branch a large future, and a debug build overflows the test
+                // thread's 2 MiB stack when it is inlined here.
+                Box::pin(self.show_schemas(session, show_options)).await
             }
             // Boxed, like `run_piece`: this match already holds the largest
             // future in the engine, and the session-variable arms push a debug
@@ -1768,7 +1798,12 @@ impl Engine {
             Statement::ShowVariables { filter, .. } => {
                 Box::pin(self.show_variables(session, filter.as_ref())).await
             }
-            Statement::ShowColumns { show_options, .. } => {
+            Statement::ShowColumns {
+                extended,
+                full,
+                show_options,
+            } => {
+                show_scope::reject_output_flags(&show_scope::COLUMNS, false, *extended, *full, false)?;
                 self.show_columns(session, show_options).await
             }
             Statement::ExplainTable { table_name, .. } => {
@@ -6832,58 +6867,107 @@ impl Engine {
         }
     }
 
+    /// `SHOW TABLES [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`.
+    ///
+    /// Rows are ordered lexicographically by database, schema and name: the
+    /// documented order, and what makes `LIMIT … FROM '<cursor>'` a stable page,
+    /// since the cursor compares against the object name.
     async fn show_tables(
         &self,
         session: &Session,
-        pattern: Option<&str>,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
     ) -> Result<QueryResult, EmulatorError> {
-        let mut tables = session
-            .temp()
-            .table_names(&session.database, &session.schema);
-        for name in self
-            .catalog
-            .table_names(&session.database, &session.schema)
-            .await
-        {
+        let policy = &show_scope::TABLES;
+        let filters = show_scope::filters(policy, options)?;
+        let scope = show_scope::resolve(self, session, options, policy).await?;
+
+        let databases = self.scoped_databases(&scope).await;
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for database in databases {
+            let schemas = self.scoped_schemas(&scope, &database).await;
+            for schema in schemas {
+                rows.extend(
+                    Box::pin(self.show_tables_in_namespace(session, &database, &schema, &filters))
+                        .await?,
+                );
+            }
+        }
+        rows.sort_by(|a, b| (&a[1], &a[2], &a[0]).cmp(&(&b[1], &b[2], &b[0])));
+        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
+        Ok(string_result(
+            StatementKind::Show,
+            &[
+                "name",
+                "database_name",
+                "schema_name",
+                "kind",
+                "comment",
+                "cluster_by",
+                "rows",
+                "bytes",
+                "retention_time",
+            ],
+            rows,
+        ))
+    }
+
+
+    /// The `SHOW TABLES` rows of one (database, schema).
+    ///
+    /// Split out of [`Self::show_tables`] and boxed by the caller: building a row
+    /// reads the table's properties and stats sidecar, and the resulting future
+    /// is large enough that inlining it into the statement dispatch overflows a
+    /// 2 MiB debug test thread.
+    async fn show_tables_in_namespace(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        filters: &show_scope::Filters,
+    ) -> Result<Vec<Vec<String>>, EmulatorError> {
+        let mut rows = Vec::new();
+        // A temporary table belongs to its session's namespace alone, so it is
+        // merged into that namespace's listing and no other.
+        let in_session = database.eq_ignore_ascii_case(&session.database)
+            && schema.eq_ignore_ascii_case(&session.schema);
+        let mut tables = Vec::new();
+        if in_session {
+            tables.extend(session.temp().table_names(database, schema));
+        }
+        for name in self.catalog.table_names(database, schema).await {
             if !tables.contains(&name) {
                 tables.push(name);
             }
         }
         // Snowflake lists views in SHOW TABLES too, with kind VIEW.
-        for view in self
-            .catalog
-            .view_definitions(&session.database, &session.schema)
-            .await
-        {
+        for view in self.catalog.view_definitions(database, schema).await {
             let name = crate::model::types::snowflake_name(&view.name).to_lowercase();
             if !tables.contains(&name) {
                 tables.push(name);
             }
         }
-        let mut rows = Vec::with_capacity(tables.len());
         for name in tables {
-            // A temporary table shadows a permanent one of the same name, so it
-            // is the one this session's `SHOW TABLES` has to describe.
-            let temporary = session
-                .temp()
-                .table_provider(&session.database, &session.schema, &name)
-                .await
-                .and_then(|provider| {
-                    (provider.as_ref() as &dyn Any)
-                        .downcast_ref::<SnowflakeTable>()
-                        .map(|table| (table.properties().clone(), table.path().to_path_buf()))
-                });
+            // A temporary table shadows a permanent one of the same name.
+            let temporary = if in_session {
+                session
+                    .temp()
+                    .table_provider(database, schema, &name)
+                    .await
+                    .and_then(|provider| {
+                        (provider.as_ref() as &dyn Any)
+                            .downcast_ref::<SnowflakeTable>()
+                            .map(|table| (table.properties().clone(), table.path().to_path_buf()))
+                    })
+            } else {
+                None
+            };
             let (properties, stats) = match temporary {
                 Some((properties, path)) => {
                     (Some(properties), self.catalog.stats_by_path(&path).await)
                 }
                 None => (
-                    self.catalog
-                        .table_properties(&session.database, &session.schema, &name)
-                        .await,
-                    self.catalog
-                        .table_stats(&session.database, &session.schema, &name)
-                        .await,
+                    self.catalog.table_properties(database, schema, &name).await,
+                    self.catalog.table_stats(database, schema, &name).await,
                 ),
             };
             // Anything registered outside the emulator's own table provider is a
@@ -6894,15 +6978,19 @@ impl Engine {
                 .unwrap_or("VIEW");
             let properties = properties.unwrap_or_default();
             let display = properties.display(&name);
-            // The filter matches the name this row reports, which for a quoted
-            // table is its case-sensitive spelling.
-            if !keeps_name(pattern, &display) {
+            if !keeps_name(filters.like.as_deref(), &display) {
+                continue;
+            }
+            if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &display) {
                 continue;
             }
             rows.push(vec![
                 display,
-                session.database.clone(),
-                session.schema.clone(),
+                // The catalog keys are lower-cased; Snowflake reports identifiers
+                // in their stored spelling, which for the metadata columns is the
+                // same upper-case form `SHOW DATABASES`/`SHOW SCHEMAS` use.
+                database.to_uppercase(),
+                schema.to_uppercase(),
                 kind.to_string(),
                 properties.comment.clone().unwrap_or_default(),
                 properties.cluster_by_display(),
@@ -6922,46 +7010,58 @@ impl Engine {
                     .unwrap_or_default(),
             ]);
         }
-        Ok(string_result(
-            StatementKind::Show,
-            &[
-                "name",
-                "database_name",
-                "schema_name",
-                "kind",
-                "comment",
-                "cluster_by",
-                "rows",
-                "bytes",
-                "retention_time",
-            ],
-            rows,
-        ))
+        Ok(rows)
     }
 
-    async fn show_databases(&self, pattern: Option<&str>) -> Result<QueryResult, EmulatorError> {
-        let databases = self.catalog.database_names().await;
-        let rows = databases
+    async fn show_databases(
+        &self,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    ) -> Result<QueryResult, EmulatorError> {
+        let policy = &show_scope::DATABASES;
+        let filters = show_scope::filters(policy, options)?;
+        if options.show_in.is_some() {
+            return Err(EmulatorError::Unsupported(
+                "SHOW DATABASES IN is not documented".to_string(),
+            ));
+        }
+        let mut rows = self
+            .catalog
+            .database_names()
+            .await
             .into_iter()
             .map(|name| name.to_uppercase())
-            .filter(|name| keeps_name(pattern, name))
+            .filter(|name| keeps_name(filters.like.as_deref(), name))
+            .filter(|name| show_scope::keeps_prefix(filters.starts_with.as_deref(), name))
             .map(|name| vec![name])
             .collect::<Vec<_>>();
+        rows.sort_by(|a, b| a[0].cmp(&b[0]));
+        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
         Ok(string_result(StatementKind::Show, &["name"], rows))
     }
 
     async fn show_schemas(
         &self,
         session: &Session,
-        pattern: Option<&str>,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
     ) -> Result<QueryResult, EmulatorError> {
-        let schemas = self.catalog.schema_names(&session.database).await;
-        let rows = schemas
-            .into_iter()
-            .map(|name| name.to_uppercase())
-            .filter(|name| keeps_name(pattern, name))
-            .map(|name| vec![name, session.database.clone()])
-            .collect::<Vec<_>>();
+        let policy = &show_scope::SCHEMAS;
+        let filters = show_scope::filters(policy, options)?;
+        let scope = show_scope::resolve(self, session, options, policy).await?;
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for database in self.scoped_databases(&scope).await {
+            for schema in self.scoped_schemas(&scope, &database).await {
+                let name = schema.to_uppercase();
+                if !keeps_name(filters.like.as_deref(), &name) {
+                    continue;
+                }
+                if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
+                    continue;
+                }
+                rows.push(vec![name, database.to_uppercase()]);
+            }
+        }
+        rows.sort_by(|a, b| (&a[1], &a[0]).cmp(&(&b[1], &b[0])));
+        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
         Ok(string_result(
             StatementKind::Show,
             &["name", "database_name"],
@@ -7018,6 +7118,10 @@ impl Engine {
                         Some(name) => resolve_schema_name(name, session)?,
                         None => (session.database.clone(), session.schema.clone()),
                     };
+                    // A schema that does not exist is an error, like the named
+                    // table above: zero rows would read as "no columns here".
+                    self.require_database(&database).await?;
+                    self.require_schema(&database, &schema).await?;
                     (vec![database], Some(schema), None)
                 }
                 Some(ShowStatementInParentType::Database) => {
@@ -7026,6 +7130,7 @@ impl Engine {
                         .as_ref()
                         .map(ast_helpers::last_ident_key)
                         .unwrap_or_else(|| session.database.clone());
+                    self.require_database(&database).await?;
                     (vec![database], None, None)
                 }
                 Some(ShowStatementInParentType::Account) => {
@@ -9715,22 +9820,14 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
     )
 }
 
-/// The `LIKE` pattern of a `SHOW`, or an error for a filter this emulator does
-/// not implement.
+/// The `LIKE` pattern of `SHOW COLUMNS`, tolerating the clauses live Snowflake
+/// ignores there.
 ///
 /// A filter that is silently dropped returns *everything*, which is the one
-/// outcome a pattern must never produce, so an unsupported spelling (`STARTS
-/// WITH`, `LIMIT`, `WHERE`, a suffix-position filter this dialect parses) is an
-/// error rather than a no-op.
-fn show_like_filter(
-    options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
-    what: &str,
-) -> Result<Option<String>, EmulatorError> {
-    show_like_filter_impl(options, what, false)
-}
-
-/// [`show_like_filter`], optionally tolerating the clauses live Snowflake
-/// ignores.
+/// outcome a pattern must never produce, so an unsupported spelling (`WHERE`, a
+/// suffix-position filter this dialect parses) is an error rather than a no-op.
+/// The scope and pagination clauses of the other `SHOW` statements live in
+/// [`show_scope`].
 ///
 /// `SHOW COLUMNS IN TABLE <t> STARTS WITH 'x'` and `… LIMIT n` return every
 /// column of the named table on a live account — the clauses filter *object*

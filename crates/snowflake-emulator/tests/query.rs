@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Harness, column_names, now_rfc3339, rows, tick};
+use common::{Harness, column_names, exec_on, now_rfc3339, rows, tick};
 
 #[tokio::test]
 async fn select_star_over_an_aliased_derived_table_uses_its_own_columns() {
@@ -2297,17 +2297,22 @@ async fn show_like_filters_by_name() {
         vec!["OTHER_STAGE_NAME"]
     );
 
+    // `STARTS WITH` is a case-sensitive prefix (`show-tables`, parameters), so
+    // the upper-case prefix matches and the lower-case one does not.
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES STARTS WITH 'SHOW'").await, 0),
+        vec!["SHOW_FILTER_A", "SHOW_FILTER_B"]
+    );
+    assert!(
+        names(&harness.exec("SHOW TABLES STARTS WITH 'show'").await, 0).is_empty(),
+        "STARTS WITH is case sensitive"
+    );
+
     // A filter that would be dropped must not return everything instead.
-    for (sql, expected) in [
-        (
-            "SHOW TABLES STARTS WITH 'SHOW'",
-            "Unsupported feature: SHOW TABLES STARTS WITH/LIMIT is not implemented",
-        ),
-        (
-            "SHOW TABLES WHERE name = 'SHOW_FILTER_A'",
-            "Unsupported feature: SHOW TABLES WHERE name = 'SHOW_FILTER_A' is not implemented",
-        ),
-    ] {
+    for (sql, expected) in [(
+        "SHOW TABLES WHERE name = 'SHOW_FILTER_A'",
+        "Unsupported feature: SHOW TABLES WHERE name = 'SHOW_FILTER_A' is not implemented",
+    )] {
         let text = harness
             .try_exec(sql)
             .await
@@ -2399,4 +2404,154 @@ async fn a_multibyte_character_at_a_scanner_offset_does_not_panic() {
     assert!(rows(&result).is_empty());
     let result = harness.exec("SHOW VARIABLES LIKE 'é%'").await;
     assert!(rows(&result).is_empty());
+}
+
+/// `SHOW … IN` must list the namespace it names. It used to answer the session
+/// schema's rows with a success status, which a client cannot tell apart from the
+/// right answer; a *missing* namespace is an error, while an existing empty one
+/// is the full header with zero rows.
+#[tokio::test]
+async fn show_in_resolves_the_named_scope() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE public_t (a INT)").await;
+    harness.exec("CREATE SCHEMA other").await;
+    harness.exec("CREATE TABLE other.other_t (a INT)").await;
+    harness.exec("CREATE SCHEMA empty_s").await;
+
+    let names = |result: &snowflake_emulator::model::result::QueryResult, index: usize| {
+        rows(result)
+            .into_iter()
+            .map(|row| row[index].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // `IN SCHEMA` names that schema, not the session's.
+    let scoped = harness.exec("SHOW TABLES IN SCHEMA other").await;
+    assert_eq!(names(&scoped, 0), vec!["OTHER_T"]);
+    assert_eq!(names(&scoped, 2), vec!["OTHER"], "schema_name reports the scope");
+    assert_eq!(names(&scoped, 1), vec!["EMULATOR_DB"], "database_name reports the database");
+
+    // A bare name is the documented shorthand for TABLES (`show-tables`).
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES IN other").await, 0),
+        vec!["OTHER_T"]
+    );
+
+    // An existing empty schema answers the full header with no rows, which is how
+    // a caller distinguishes it from the error below.
+    let empty = harness.exec("SHOW TABLES IN SCHEMA empty_s").await;
+    assert!(rows(&empty).is_empty());
+    assert_eq!(
+        column_names(&empty),
+        column_names(&harness.exec("SHOW TABLES").await)
+    );
+
+    // A namespace that does not exist is an error, not "nothing there".
+    for sql in [
+        "SHOW TABLES IN SCHEMA EMULATOR_DB.nosuch",
+        "SHOW TABLES IN DATABASE nosuch",
+        "SHOW SCHEMAS IN DATABASE nosuch",
+        "SHOW COLUMNS IN SCHEMA EMULATOR_DB.nosuch",
+        "SHOW COLUMNS IN DATABASE nosuch",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert!(error.contains("does not exist"), "{sql}: {error}");
+    }
+
+    // `SHOW SCHEMAS` defaults to the database, and `IN DATABASE` spans its schemas.
+    let schemas = harness.exec("SHOW SCHEMAS IN DATABASE EMULATOR_DB").await;
+    let listed = names(&schemas, 0);
+    for schema in ["PUBLIC", "OTHER", "EMPTY_S"] {
+        assert!(listed.iter().any(|name| name == schema), "{schema}: {listed:?}");
+    }
+}
+
+/// `LIMIT n [ FROM '<cursor>' ]` pages the lexicographically ordered rows; the
+/// cursor compares against the object name and is case sensitive.
+#[tokio::test]
+async fn show_limit_and_from_page_lexicographically() {
+    let mut harness = Harness::new().await;
+    for name in ["page_a", "page_b", "page_c"] {
+        harness.exec(&format!("CREATE TABLE {name} (i INT)")).await;
+    }
+    let names = |result: &snowflake_emulator::model::result::QueryResult| {
+        rows(result)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES LIKE 'PAGE_%' LIMIT 2").await),
+        vec!["PAGE_A", "PAGE_B"]
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW TABLES LIKE 'PAGE_%' LIMIT 5 FROM 'PAGE_A'").await),
+        vec!["PAGE_B", "PAGE_C"]
+    );
+    // `STARTS WITH 'PAGE_A' … FROM 'PAGE_B'` cannot match anything: the prefix
+    // ends before the cursor does.
+    assert!(
+        names(&harness.exec("SHOW TABLES STARTS WITH 'PAGE_A' LIMIT 5 FROM 'PAGE_B'").await)
+            .is_empty()
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW DATABASES LIMIT 1").await).len(),
+        1
+    );
+    // A LIMIT that is not a literal integer is an error, not a dropped clause.
+    assert!(harness.try_exec("SHOW TABLES LIMIT -1").await.is_err());
+}
+
+/// A flag the emulator cannot honour is rejected by name. Answering the full
+/// shape for `SHOW TERSE` is the silent divergence this replaces.
+#[tokio::test]
+async fn show_output_flags_are_rejected_by_name() {
+    let mut harness = Harness::new().await;
+    for sql in [
+        "SHOW TERSE TABLES",
+        "SHOW EXTENDED TABLES",
+        "SHOW FULL TABLES",
+        "SHOW TERSE SCHEMAS",
+        "SHOW TERSE DATABASES",
+        "SHOW FULL COLUMNS",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert!(error.contains("not implemented") || error.contains("not supported"), "{sql}: {error}");
+    }
+    // `HISTORY` adds nothing (no dropped object is retained) and is accepted.
+    assert!(harness.try_exec("SHOW TABLES HISTORY").await.is_ok());
+    // `SHOW DATABASES` documents no `IN` clause.
+    assert!(harness.try_exec("SHOW DATABASES IN DATABASE EMULATOR_DB").await.is_err());
+}
+
+/// A resolved scope still hides another session's temporary tables.
+#[tokio::test]
+async fn show_in_schema_hides_another_sessions_temporary_table() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE visible_t (a INT)").await;
+
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+    exec_on(&engine, &mut other, "CREATE TEMP TABLE hidden_t (a INT)").await;
+
+    let listed = rows(&harness.exec("SHOW TABLES IN SCHEMA PUBLIC").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(listed.iter().any(|name| name == "VISIBLE_T"), "{listed:?}");
+    assert!(
+        !listed.iter().any(|name| name == "HIDDEN_T"),
+        "another session's temporary table leaked into the listing: {listed:?}"
+    );
 }

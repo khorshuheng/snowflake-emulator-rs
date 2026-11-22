@@ -68,8 +68,17 @@ Implemented:
   `CREATE VIEW v (a, b)` column list. `SHOW TABLES`/`DATABASES`/`SCHEMAS`/`COLUMNS`/`STAGES`
   honour `LIKE '<pattern>'` (case-insensitive, `%`/`_`) against the command's
   identifying name column — `column_name` for `SHOW COLUMNS`, whose table is
-  chosen with `IN TABLE` — and reject `STARTS WITH`/`LIMIT`/`WHERE` instead of
-  silently returning every row. A variable keeps the type its expression produces, so `$v + 1` is
+  chosen with `IN TABLE`. The scope and pagination clauses follow each page's own
+  set: `SHOW TABLES`/`SCHEMAS` resolve `IN { ACCOUNT | DATABASE [<db>] |
+  SCHEMA [<schema>] }` (a bare `<schema>` name too), `SHOW COLUMNS` resolves its
+  `IN TABLE`/`VIEW`/`SCHEMA`/`DATABASE`/`ACCOUNT` scope and validates it, the
+  tables/schemas/databases pages page with `LIMIT <n> [ FROM '<name>' ]` and the
+  case-sensitive `STARTS WITH '<prefix>'`, and a scope that does not exist is an
+  error while an existing empty one answers the full header with no rows. A
+  clause the statement does not document, `SHOW TERSE`(whose `created_on` column
+  this emulator does not have) and `SHOW EXTENDED`/`FULL`/`EXTERNAL` are errors
+  naming the clause instead of being silently ignored.
+  A variable keeps the type its expression produces, so `$v + 1` is
   arithmetic on the value, and it lives exactly as long as its session; the
   documented name and 16 KB value limits apply, and an `IDENTIFIER()` argument is
   always resolved as a name, never as SQL. See
