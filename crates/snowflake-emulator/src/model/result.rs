@@ -39,6 +39,8 @@ pub enum StatementKind {
     CreateDatabase,
     CreateSchema,
     CreateStage,
+    CreateFileFormat,
+    DropFileFormat,
     CreateView,
     DropView,
     CreateFunction,
@@ -129,6 +131,8 @@ impl StatementKind {
             | Self::CreateDatabase
             | Self::CreateSchema
             | Self::CreateStage
+            | Self::CreateFileFormat
+            | Self::DropFileFormat
             | Self::CreateView
             | Self::DropView
             | Self::CreateFunction

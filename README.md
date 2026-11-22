@@ -169,6 +169,12 @@ Implemented:
   data directory survive; `RENAME`, `TAG`, `UNSET` and the external-stage
   parameters are rejected by name), `PUT`, `GET`, `LIST`, and `REMOVE`
   for named (`@stage`), user (`@~`), and table (`@%table`) stages
+- Named file formats: `CREATE [OR REPLACE] FILE FORMAT [IF NOT EXISTS] <name>
+  [TYPE = CSV | JSON | PARQUET] [options] [COMMENT = '...']`, `DROP FILE
+  FORMAT [IF EXISTS]`, `SHOW FILE FORMATS` (`LIKE`, `IN ACCOUNT`/`IN
+  DATABASE`/`IN SCHEMA`, including a bare schema name) and
+  `INFORMATION_SCHEMA.FILE_FORMATS`. Like `PUT`/`GET` and the function family,
+  these statements have no `sqlparser` grammar and must be the whole request
 - Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
   `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
   (SELECT ...)` transformations, and `COPY INTO <location>` unloads, for CSV,
@@ -197,8 +203,8 @@ Not implemented yet:
   into one change stream)
 - `SHOW STAGES IN SCHEMA`/`IN DATABASE` filters (the stage list is the session
   schema's)
-- Staged XML, Avro, and ORC files, named file format objects (`FILE_FORMAT =>
-  'format_name'`), and `COPY INTO ... PARTITION_BY`
+- Staged XML, Avro, and ORC files, the `format_options` column of `SHOW FILE
+  FORMATS`, `ALTER`/`DESCRIBE FILE FORMAT`, and `COPY INTO ... PARTITION_BY`
 - `PUT`/`GET` against remote clients: file transfer uses `locationType:
   LOCAL_FS`, so the emulator and the client must share a filesystem
 - `PUT`/`GET` through the SQL API (`/api/v2/statements` rejects them, as Snowflake
@@ -529,6 +535,19 @@ Behaviour worth knowing:
   the statement under `ABORT_STATEMENT`) unless
   `ERROR_ON_COLUMN_COUNT_MISMATCH=FALSE` asks for truncation. Only files whose
   name ends in the format's extension are loaded (`mycsv` is ignored).
+- A read resolves its file format in a fixed order: the inline `FILE_FORMAT`
+  options, then the format named by `FILE_FORMAT => 'name'` / `FORMAT_NAME =
+  'name'` (in a `COPY INTO` clause or a stage reference), then the stage's own
+  `FILE_FORMAT`, then - when nothing stated a `TYPE` - the staged files'
+  extensions. A location that mixes formats is an error naming the types found,
+  and a named format whose `TYPE` cannot read the files it was pointed at is an
+  error too, instead of a zero-row load. A named format's `TYPE` defaults to
+  `CSV`, as `CREATE FILE FORMAT` documents, so naming one always pins the type.
+  Snowflake documents `FORMAT_NAME` and `TYPE` as mutually exclusive and leaves
+  the combination undefined; the emulator resolves it by layering the inline
+  options over the named format's, which is also what the Python sibling does. A format's definition is a sidecar under the
+  schema (`.sfemu_file_formats/<name>/.sfemu_file_format.json`), so it survives a
+  restart, is dropped with its schema or database, and never appears as a table.
 - `FILE_FORMAT` understands `TYPE`, `SKIP_HEADER`, `FIELD_DELIMITER`,
   `RECORD_DELIMITER`, `FIELD_OPTIONALLY_ENCLOSED_BY`, `ESCAPE`,
   `ESCAPE_UNENCLOSED_FIELD`, `NULL_IF`, `EMPTY_FIELD_AS_NULL`, `TRIM_SPACE`,

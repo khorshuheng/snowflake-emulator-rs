@@ -17,6 +17,7 @@ pub mod dt_format;
 mod dt_rewrite;
 mod dt_semantics;
 mod dt_udf;
+mod file_format;
 mod flatten_rewrite;
 mod function_parse;
 mod insert_rewrite;
@@ -729,6 +730,24 @@ impl Engine {
                 .execute_function_command(session, command, request.sql)
                 .await;
         }
+        // `CREATE`/`DROP`/`SHOW FILE FORMATS` have no `sqlparser` grammar either.
+        if let Some(command) = file_format::classify(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    match command {
+                        file_format::FileFormatCommand::Create => StatementKind::CreateFileFormat,
+                        file_format::FileFormatCommand::Drop => StatementKind::DropFileFormat,
+                        file_format::FileFormatCommand::Show => StatementKind::Show,
+                        file_format::FileFormatCommand::Describe => StatementKind::Describe,
+                        file_format::FileFormatCommand::Alter => StatementKind::Unknown,
+                    },
+                ));
+            }
+            return self
+                .execute_file_format_command(session, command, request.sql)
+                .await;
+        }
         if !request.describe_only && semantic_view::is_create(request.sql) {
             semantic_view::create(&self.catalog, session, request.sql).await?;
             return Ok(QueryResult::status(
@@ -761,9 +780,12 @@ impl Engine {
         // `MERGE … THEN UPDATE ALL BY NAME` has no `sqlparser` grammar; the
         // marker it becomes is expanded once the merge's relations are known.
         let decoded = merge::rewrite_all_by_name(&decoded).unwrap_or(decoded);
-        let normalized_sql = normalize_date_time_sql(&stage_file_format::normalize_inline_options(
-            &select_rewrite::strip_limit_from_clause(&decoded),
-        ));
+        let normalized_sql =
+            normalize_date_time_sql(&stage_file_format::normalize_file_format_arrow(
+                &stage_file_format::normalize_inline_options(
+                    &select_rewrite::strip_limit_from_clause(&decoded),
+                ),
+            ));
         let (normalized, transient_schemas) =
             transient_rewrite::strip_transient_schema(&normalized_sql);
         // `ALTER TABLE … ADD COLUMN IF NOT EXISTS` and Snowflake's `SET`/`UNSET`

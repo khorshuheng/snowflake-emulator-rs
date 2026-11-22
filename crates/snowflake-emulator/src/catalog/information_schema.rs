@@ -30,10 +30,11 @@ pub enum InfoSchemaView {
     Databases,
     Functions,
     Stages,
+    FileFormats,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
@@ -41,6 +42,7 @@ impl InfoSchemaView {
         Self::Databases,
         Self::Functions,
         Self::Stages,
+        Self::FileFormats,
     ];
 
     pub fn name(self) -> &'static str {
@@ -52,6 +54,7 @@ impl InfoSchemaView {
             Self::Databases => "DATABASES",
             Self::Functions => "FUNCTIONS",
             Self::Stages => "STAGES",
+            Self::FileFormats => "FILE_FORMATS",
         }
     }
 
@@ -226,6 +229,33 @@ impl InfoSchemaView {
                 timestamp("CREATED"),
                 timestamp("LAST_ALTERED"),
             ],
+            // The documented column list of `INFORMATION_SCHEMA.FILE_FORMATS`; the
+            // option columns report the value the format is read with, defaults
+            // included, so a row describes the load rather than the clause.
+            Self::FileFormats => vec![
+                text("FILE_FORMAT_CATALOG"),
+                text("FILE_FORMAT_SCHEMA"),
+                text("FILE_FORMAT_NAME"),
+                text("FILE_FORMAT_OWNER"),
+                text("FILE_FORMAT_TYPE"),
+                text("RECORD_DELIMITER"),
+                text("FIELD_DELIMITER"),
+                number("SKIP_HEADER"),
+                text("DATE_FORMAT"),
+                text("TIME_FORMAT"),
+                text("TIMESTAMP_FORMAT"),
+                text("BINARY_FORMAT"),
+                text("ESCAPE"),
+                text("ESCAPE_UNENCLOSED_FIELD"),
+                text("TRIM_SPACE"),
+                text("FIELD_OPTIONALLY_ENCLOSED_BY"),
+                text("NULL_IF"),
+                text("COMPRESSION"),
+                text("ERROR_ON_COLUMN_COUNT_MISMATCH"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("COMMENT"),
+            ],
             Self::Databases => vec![
                 text("DATABASE_NAME"),
                 text("DATABASE_OWNER"),
@@ -306,6 +336,7 @@ impl InformationSchemaTable {
             InfoSchemaView::Databases => Ok(self.database_rows(snapshot)),
             InfoSchemaView::Functions => self.function_rows(snapshot).await,
             InfoSchemaView::Stages => self.stage_rows(snapshot).await,
+            InfoSchemaView::FileFormats => self.file_format_rows(snapshot).await,
         }
     }
 
@@ -353,7 +384,89 @@ impl InformationSchemaTable {
                             "EMULATOR_USER",
                             definition.comment.clone().unwrap_or_default(),
                             created.clone().unwrap_or(Value::Null),
+                            // `CREATE OR REPLACE` replaces the object, and no
+                            // `ALTER FILE FORMAT` exists yet, so the two stamps
+                            // are the creation time.
                             created.unwrap_or(Value::Null),
+                        ])
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `INFORMATION_SCHEMA.FILE_FORMATS`: the named file formats of every schema in
+    /// the database, read from the same sidecars `SHOW FILE FORMATS` lists.
+    async fn file_format_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for definition in catalog
+                    .file_format_definitions(&database.name, &schema.name)
+                    .await
+                {
+                    let format = &definition.format;
+                    let created = definition
+                        .created_on
+                        .map(|millis| Value::from(millis.saturating_mul(1000)));
+                    rows.push(
+                        json!([
+                            database.name.to_uppercase(),
+                            schema.name.to_uppercase(),
+                            definition.name.to_uppercase(),
+                            "EMULATOR_USER",
+                            format.file_type.as_str(),
+                            format.record_delimiter(),
+                            format.delimiter().to_string(),
+                            format.skip_header,
+                            format
+                                .date_format
+                                .clone()
+                                .unwrap_or_else(|| "AUTO".to_string()),
+                            format
+                                .time_format
+                                .clone()
+                                .unwrap_or_else(|| "AUTO".to_string()),
+                            format
+                                .timestamp_format
+                                .clone()
+                                .unwrap_or_else(|| "AUTO".to_string()),
+                            format.binary_format().to_string(),
+                            format.escape.clone().unwrap_or_default(),
+                            format
+                                .escape_unenclosed_field
+                                .clone()
+                                .unwrap_or_else(|| "\\".to_string()),
+                            option_bool(format.trim_space),
+                            format
+                                .field_optionally_enclosed_by
+                                .clone()
+                                .unwrap_or_else(|| "\"".to_string()),
+                            format.null_sequences().join(","),
+                            format
+                                .compression
+                                .clone()
+                                .unwrap_or_else(|| "AUTO".to_string()),
+                            option_bool(format.error_on_column_count_mismatch),
+                            created.clone().unwrap_or(Value::Null),
+                            created.unwrap_or(Value::Null),
+                            definition.comment.clone().unwrap_or_default(),
                         ])
                         .as_array()
                         .cloned()
@@ -698,6 +811,13 @@ fn boolean(name: &str) -> Field {
 
 fn yes_no(value: bool) -> Value {
     Value::from(if value { "YES" } else { "NO" })
+}
+
+/// How a file-format option reports its boolean: the option is declared `VARCHAR`
+/// and echoes the value it is read with (`true`/`false`), not the `YES`/`NO` of the
+/// object views.
+fn option_bool(value: bool) -> Value {
+    Value::from(if value { "true" } else { "false" })
 }
 
 fn timestamp(name: &str) -> Field {

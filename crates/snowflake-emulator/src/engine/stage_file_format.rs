@@ -7,19 +7,59 @@
 use datafusion::sql::sqlparser::ast::helpers::key_value_options::{
     KeyValueOptionKind, KeyValueOptions,
 };
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::text_scan::matching_paren;
-use crate::catalog::{StageFileFormat, StageFileType};
+use crate::catalog::{CatalogStore, ResolvedStage, StageFileFormat, StageFileType};
+use crate::engine::session::Session;
 use crate::engine::sql_value_string;
 use crate::error::EmulatorError;
 
-/// Apply `sqlparser`'s `FILE_FORMAT (...)` options on top of `base`.
-pub(crate) fn apply_options(
-    base: &StageFileFormat,
-    options: &KeyValueOptions,
-) -> Result<StageFileFormat, EmulatorError> {
-    let pairs = option_pairs(options)?;
-    apply_option_pairs(base, &pairs)
+/// One `NAME = value` option of a file format clause, with the value as written
+/// (never unescaped, never type-checked: the table decides both).
+pub(crate) type OptionPair = (String, String);
+
+/// Whether a key names a file format instead of one of its options.
+pub(crate) fn is_file_format_key(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("FILE_FORMAT")
+        || name.trim().eq_ignore_ascii_case("FORMAT_NAME")
+}
+
+/// Whether a key states the format's `TYPE`.
+pub(crate) fn is_type_key(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("TYPE") || name.eq_ignore_ascii_case("FORMAT_TYPE")
+}
+
+/// Split `FILE_FORMAT => 'name'` / `FORMAT_NAME = 'name'` from the options that
+/// override it.
+///
+/// A `COPY INTO` and a stage reference both reach this shape: the option list
+/// carries the name, and every other key in it is an inline override. Naming two
+/// different formats in one clause is rejected rather than resolved by order.
+pub(crate) fn take_named_format(
+    pairs: Vec<OptionPair>,
+) -> Result<(Option<String>, Vec<OptionPair>), EmulatorError> {
+    let mut named: Option<String> = None;
+    let mut inline = Vec::with_capacity(pairs.len());
+    for (name, value) in pairs {
+        if !is_file_format_key(&name) {
+            inline.push((name, value));
+            continue;
+        }
+        let candidate = value.trim().trim_matches('\'').to_string();
+        match &named {
+            Some(existing) if !existing.eq_ignore_ascii_case(&candidate) => {
+                return Err(EmulatorError::Sql(format!(
+                    "Conflicting file format names '{existing}' and '{candidate}' in one clause"
+                )));
+            }
+            Some(_) => {}
+            None => named = Some(candidate),
+        }
+    }
+    Ok((named, inline))
 }
 
 /// Flatten `FILE_FORMAT (...)` into `(NAME, value)` pairs, keeping repeated
@@ -49,12 +89,11 @@ pub(crate) fn option_pairs(
     Ok(pairs)
 }
 
-/// Convert the positional `(TYPE=CSV, SKIP_HEADER=1)` argument of a stage
-/// reference such as `FROM @stage (FILE_FORMAT => (...))`.
-pub(crate) fn apply_paren_option_expression(
-    base: &StageFileFormat,
+/// The `(NAME, value)` pairs of the positional `(TYPE=CSV, SKIP_HEADER=1)`
+/// argument of a stage reference such as `FROM @stage (FILE_FORMAT => (...))`.
+pub(crate) fn option_pairs_from_expression(
     expression: &datafusion::sql::sqlparser::ast::Expr,
-) -> Result<StageFileFormat, EmulatorError> {
+) -> Result<Vec<OptionPair>, EmulatorError> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr};
 
     // sqlparser parses `(A=1, B=2)` as a tuple and `(A=1)` as a nested
@@ -65,7 +104,7 @@ pub(crate) fn apply_paren_option_expression(
         Expr::BinaryOp { .. } => vec![expression],
         other => {
             return Err(EmulatorError::Unsupported(format!(
-                "stage FILE_FORMAT argument {other}; inline the file format options"
+                "stage FILE_FORMAT argument {other}; inline the file format options or name a stored format"
             )));
         }
     };
@@ -92,7 +131,7 @@ pub(crate) fn apply_paren_option_expression(
         };
         pairs.push((name.value.to_uppercase(), sql_value_text(right)?));
     }
-    apply_option_pairs(base, &pairs)
+    Ok(pairs)
 }
 
 fn sql_value_text(
@@ -135,9 +174,19 @@ pub(crate) fn apply_option_pairs(
         match name.as_str() {
             "TYPE" | "FORMAT_TYPE" => format.file_type = parse_file_type(&value)?,
             "SKIP_HEADER" => {
-                format.skip_header = value.trim().parse().map_err(|_| {
+                // The value is a `NUMBER`, and every surface that reports it
+                // (DESCRIBE STAGE, `INFORMATION_SCHEMA.FILE_FORMATS`) is an
+                // Int64, so a larger one would be stored and then reported as
+                // NULL. It is rejected where it is read instead.
+                let skip = value.trim().parse::<u64>().map_err(|_| {
                     EmulatorError::Sql(format!("invalid SKIP_HEADER value '{value}'"))
                 })?;
+                if skip > i64::MAX as u64 {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SKIP_HEADER value '{value}'"
+                    )));
+                }
+                format.skip_header = skip;
             }
             "FIELD_DELIMITER" => format.field_delimiter = Some(value),
             "RECORD_DELIMITER" => format.record_delimiter = Some(value),
@@ -177,11 +226,201 @@ pub(crate) fn apply_option_pairs(
 
 fn parse_file_type(value: &str) -> Result<StageFileType, EmulatorError> {
     StageFileType::parse(value).ok_or_else(|| {
-        EmulatorError::Unsupported(format!(
-            "stage file format TYPE={}",
-            value.trim().to_uppercase()
-        ))
+        EmulatorError::Unsupported(format!("file format TYPE={}", value.trim().to_uppercase()))
     })
+}
+
+/// The format a read of a stage uses, after the documented resolution order.
+#[derive(Debug, Clone)]
+pub(crate) struct StageReadFormat {
+    pub format: StageFileFormat,
+    /// The named format whose `TYPE` the read uses, when one did. Kept so a file
+    /// that the named format cannot read is reported against the object name
+    /// instead of surfacing as a parser error from the file reader.
+    pub named_type: Option<String>,
+    /// Whether any level stated a `TYPE`. When none did, the staged files'
+    /// extensions decide (see [`infer_file_type`]).
+    pub type_stated: bool,
+}
+
+/// Resolve the file format of a read, in the documented order: inline options,
+/// then the named format, then the stage's own default.
+///
+/// The fourth step - a file's extension deciding - only applies when none of the
+/// three stated a `TYPE`; the caller runs [`infer_file_type`] once it has the
+/// files. A named format always pins a type: its `TYPE` defaults to `CSV`, as
+/// `CREATE FILE FORMAT` documents, so it is a statement about the data even when
+/// the clause was omitted.
+///
+/// `base` and `type_stated` describe the level below the inline clause: the stage's
+/// stored default for a read, or [`StageFileFormat::default`] for a `CREATE STAGE`
+/// that is about to store the result.
+pub(crate) async fn read_format(
+    catalog: &Arc<CatalogStore>,
+    session: &Session,
+    base: &StageFileFormat,
+    base_type_stated: bool,
+    named: Option<&str>,
+    inline: &[OptionPair],
+) -> Result<StageReadFormat, EmulatorError> {
+    let mut type_stated = base_type_stated || inline.iter().any(|(name, _)| is_type_key(name));
+    let (base, named_type) = match named {
+        Some(name) => {
+            let (database, schema, format_name) = resolve_file_format_name(name, session)?;
+            let definition = catalog
+                .file_format_definition(&database, &schema, &format_name)
+                .await
+                .ok_or_else(|| {
+                    EmulatorError::Sql(format!(
+                        "File format '{database}.{schema}.{format_name}' does not exist or not \
+                         authorized."
+                    ))
+                })?;
+            type_stated = true;
+            (definition.format, Some(format_name))
+        }
+        None => (base.clone(), None),
+    };
+    Ok(StageReadFormat {
+        format: apply_option_pairs(&base, inline)?,
+        named_type,
+        type_stated,
+    })
+}
+
+/// Split `db.schema.name` / `schema.name` / `name` and fold the unquoted parts
+/// the way Snowflake folds identifiers.
+fn resolve_file_format_name(
+    name: &str,
+    session: &Session,
+) -> Result<(String, String, String), EmulatorError> {
+    let parts = name
+        .split('.')
+        .map(|part| part.trim().trim_matches('"'))
+        .collect::<Vec<_>>();
+    let (database, schema, format_name) = match parts.as_slice() {
+        [name] => (
+            session.database.clone(),
+            session.schema.clone(),
+            name.to_string(),
+        ),
+        [schema, name] => (
+            session.database.clone(),
+            schema.to_string(),
+            name.to_string(),
+        ),
+        [database, schema, name] => (database.to_string(), schema.to_string(), name.to_string()),
+        _ => {
+            return Err(EmulatorError::InvalidIdentifier(format!(
+                "file format name '{name}'"
+            )));
+        }
+    };
+    if format_name.is_empty() {
+        return Err(EmulatorError::InvalidIdentifier(format!(
+            "file format name '{name}'"
+        )));
+    }
+    Ok((
+        database.to_uppercase(),
+        schema.to_uppercase(),
+        format_name.to_uppercase(),
+    ))
+}
+
+/// Whether a staged file belongs to `format`'s type, honouring `FILE_EXTENSION`.
+pub(crate) fn format_matches_file(format: &StageFileFormat, name: &str) -> bool {
+    match format
+        .file_extension
+        .as_deref()
+        .map(|value| value.trim().to_lowercase())
+    {
+        Some(extension) => name.to_lowercase().ends_with(&format!(".{extension}")),
+        None => format.file_type.matches_file(name),
+    }
+}
+
+/// Decide the file type from the staged files' extensions.
+///
+/// This is the last step of the resolution order, reached only when neither the
+/// inline clause, the named format, nor the stage itself stated a `TYPE`. A
+/// location holding several formats cannot be read as one relation (a JSON record
+/// exposes `$1` while CSV exposes `$1`..`$n`), so it is an error that names the
+/// types found rather than a silent pick.
+pub(crate) fn infer_file_type(
+    stage: &ResolvedStage,
+    candidates: &[(String, PathBuf)],
+) -> Result<Option<StageFileType>, EmulatorError> {
+    let mut found: Vec<StageFileType> = Vec::new();
+    for (name, _) in candidates {
+        let file_type = StageFileType::ALL
+            .into_iter()
+            .find(|file_type| file_type.matches_file(name))
+            // An unknown extension reads as CSV, which is also the default a
+            // stage file format carries.
+            .unwrap_or(StageFileType::Csv);
+        if !found.contains(&file_type) {
+            found.push(file_type);
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found[0])),
+        _ => Err(EmulatorError::Sql(format!(
+            "Staged location '{}' mixes file formats ({}); read it with an explicit \
+             FILE_FORMAT => (TYPE = …) clause.",
+            stage.reference.display_name(),
+            found
+                .iter()
+                .map(|file_type| file_type.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Reject a named format whose `TYPE` cannot read the files it was pointed at.
+///
+/// A `COPY INTO` that names a `PARQUET` format and then reads `.csv` files loads
+/// nothing (or fails inside the reader with a message about the file bytes).
+/// Snowflake reports the mismatch, and so does this check. A location that holds
+/// no files at all is still a successful no-op load, as everywhere else, and an
+/// inline `TYPE` that overrides the named format is the caller's decision.
+pub(crate) fn check_named_format_files(
+    stage: &ResolvedStage,
+    read: &StageReadFormat,
+    candidates: &[(String, PathBuf)],
+    targets: &[(String, PathBuf)],
+) -> Result<(), EmulatorError> {
+    let Some(name) = &read.named_type else {
+        return Ok(());
+    };
+    let file_type = read.format.file_type;
+    for (file, _) in targets {
+        if !file_type.matches_file(file) {
+            return Err(EmulatorError::Sql(format!(
+                "File '{file}' is not a {} file; file format '{name}' is TYPE = {}.",
+                file_type.as_str(),
+                file_type.as_str()
+            )));
+        }
+    }
+    // The empty-load case is only the wrong-TYPE case when a file's own
+    // extension disagrees with the format; `FILE_EXTENSION` narrowing the
+    // selection is the caller's decision and keeps the documented empty load.
+    if targets.is_empty()
+        && candidates
+            .iter()
+            .any(|(file, _)| !file_type.matches_file(file))
+    {
+        return Err(EmulatorError::Sql(format!(
+            "Staged location '{}' holds no {} files; file format '{name}' is TYPE = {}.",
+            stage.reference.display_name(),
+            file_type.as_str(),
+            file_type.as_str()
+        )));
+    }
+    Ok(())
 }
 
 fn parse_bool(name: &str, value: &str) -> Result<bool, EmulatorError> {
@@ -237,6 +476,96 @@ pub(crate) fn unescape_option_value(raw: &str) -> String {
         }
     }
     output
+}
+
+/// Rewrite the `=>` form of a `COPY INTO` file-format clause as the `=` form.
+///
+/// Snowflake accepts `COPY INTO t FROM @s FILE_FORMAT => 'name'`, but `sqlparser`
+/// parses the clause as `FILE_FORMAT = (…)` only and rejects the arrow there. A
+/// stage reference is the opposite case - `FROM @s (FILE_FORMAT => …)` is the
+/// documented spelling and its `=>` belongs to the table-function grammar - so
+/// only a `FILE_FORMAT` outside every parenthesis is rewritten. A bare value
+/// becomes `(FORMAT_NAME = <value>)`, which is the same object reference.
+pub(crate) fn normalize_file_format_arrow(sql: &str) -> String {
+    // A case-insensitive scan without copying the statement: this pass runs on
+    // every request, and the uppercase copy it would otherwise make is an
+    // allocation the other pre-parse passes already pay for.
+    let needle = b"FILE_FORMAT";
+    if !sql
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+    {
+        return sql.to_string();
+    }
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut depth = 0usize;
+    while index < characters.len() {
+        if let Some(length) = literal_or_comment_length(&characters, index) {
+            output.extend(characters[index..index + length].iter());
+            index += length;
+            continue;
+        }
+        match characters[index] {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && starts_with_word(&characters, index, "FILE_FORMAT") {
+            let mut cursor = skip_space(&characters, index + "FILE_FORMAT".len());
+            if characters.get(cursor) == Some(&'=') {
+                cursor = skip_space(&characters, cursor + 1);
+                if characters.get(cursor) == Some(&'>') {
+                    cursor = skip_space(&characters, cursor + 1);
+                    if characters.get(cursor) == Some(&'(') {
+                        // `FILE_FORMAT => (TYPE=CSV …)` is the inline group.
+                        output.push_str("FILE_FORMAT = ");
+                        index = cursor;
+                        continue;
+                    }
+                    let end = value_end(&characters, cursor);
+                    let value: String = characters[cursor..end].iter().collect();
+                    output.push_str(&format!("FILE_FORMAT = (FORMAT_NAME = {value})"));
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        output.push(characters[index]);
+        index += 1;
+    }
+    output
+}
+
+/// Index just past one option value: a quoted run, or a bare `word.word` token.
+fn value_end(characters: &[char], start: usize) -> usize {
+    let mut index = start;
+    if let Some(quote) = characters
+        .get(index)
+        .copied()
+        .filter(|c| *c == '\'' || *c == '"')
+    {
+        index += 1;
+        while index < characters.len() {
+            if characters[index] == quote {
+                if characters.get(index + 1) == Some(&quote) {
+                    index += 2;
+                    continue;
+                }
+                return index + 1;
+            }
+            index += 1;
+        }
+        return characters.len();
+    }
+    while characters.get(index).is_some_and(|character| {
+        character.is_alphanumeric() || matches!(*character, '_' | '$' | '.' | '-')
+    }) {
+        index += 1;
+    }
+    index
 }
 
 /// Insert the commas Snowflake makes optional in inline stage options.

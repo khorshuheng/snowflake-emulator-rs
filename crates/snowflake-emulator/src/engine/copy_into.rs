@@ -405,13 +405,33 @@ impl Engine {
         copy_options: &KeyValueOptions,
     ) -> Result<QueryResult, EmulatorError> {
         let stage = self.resolve_stage(session, stage_reference).await?;
-        let format = stage_file_format::apply_options(&stage.file_format, file_format)?;
+        let (named, inline) =
+            stage_file_format::take_named_format(stage_file_format::option_pairs(file_format)?)?;
+        let read = stage_file_format::read_format(
+            &self.catalog,
+            session,
+            &stage.file_format,
+            stage.file_type_stated,
+            named.as_deref(),
+            &inline,
+        )
+        .await?;
+        let mut format = read.format.clone();
+        // The resolution order's last step: with nothing stating a `TYPE`, the
+        // files' extensions decide which reader loads them.
+        let candidates = crate::engine::stage::stage_candidates(&stage, files.as_deref(), pattern)?;
+        if !read.type_stated
+            && let Some(file_type) = stage_file_format::infer_file_type(&stage, &candidates)?
+        {
+            format.file_type = file_type;
+        }
         let (database, schema, table) = resolve_table_name(into, session)?;
         let provider = self
             .catalog
             .table_provider(&database, &schema, &table)
             .await?;
         let targets = copy_source_files(&stage, &format, files, pattern)?;
+        stage_file_format::check_named_format_files(&stage, &read, &candidates, &targets)?;
         if targets.is_empty() {
             // An existing stage with no matching files loads nothing, as in
             // Snowflake; a path that does not exist is an error.
@@ -685,7 +705,18 @@ impl Engine {
         copy_options: &KeyValueOptions,
     ) -> Result<QueryResult, EmulatorError> {
         let stage = self.resolve_stage(session, target).await?;
-        let mut format = stage_file_format::apply_options(&stage.file_format, file_format)?;
+        let (named, inline) =
+            stage_file_format::take_named_format(stage_file_format::option_pairs(file_format)?)?;
+        let read = stage_file_format::read_format(
+            &self.catalog,
+            session,
+            &stage.file_format,
+            stage.file_type_stated,
+            named.as_deref(),
+            &inline,
+        )
+        .await?;
+        let mut format = read.format;
         let single = option_bool(copy_options, "SINGLE")?.unwrap_or(false);
         let overwrite = option_bool(copy_options, "OVERWRITE")?.unwrap_or(false);
         let header = option_bool(copy_options, "HEADER")?.unwrap_or(true);

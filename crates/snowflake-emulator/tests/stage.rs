@@ -1741,3 +1741,495 @@ async fn alter_stage_rewrites_the_sidecar() {
         assert!(error.contains(clause), "{sql}: {error}");
     }
 }
+
+/// Named file formats: the object, its two listings, its errors, and the restart
+/// that proves the definition is a sidecar rather than memory.
+#[tokio::test]
+async fn file_format_objects_are_created_shown_and_dropped() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE FILE FORMAT csv_pipes TYPE = CSV SKIP_HEADER = 1 \
+             FIELD_DELIMITER = '|' COMMENT = 'pipes'",
+        )
+        .await;
+    harness
+        .exec("CREATE FILE FORMAT json_fmt TYPE = JSON STRIP_OUTER_ARRAY = TRUE")
+        .await;
+
+    let shown = harness.exec("SHOW FILE FORMATS").await;
+    assert_eq!(
+        column_names(&shown),
+        vec![
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "type",
+            "owner",
+            "comment",
+            "owner_role_type",
+        ]
+    );
+    let shown_rows = rows(&shown);
+    assert_eq!(shown_rows.len(), 2);
+    // `created_on` is a TIMESTAMP_LTZ: the session offset is part of the value.
+    assert!(
+        shown_rows[0][0].ends_with(" -0800") || shown_rows[0][0].ends_with(" -0700"),
+        "created_on should end with the session offset: {}",
+        shown_rows[0][0]
+    );
+    assert_eq!(shown_rows[0][1], "CSV_PIPES");
+    assert_eq!(shown_rows[0][2], "EMULATOR_DB");
+    assert_eq!(shown_rows[0][3], "PUBLIC");
+    assert_eq!(shown_rows[0][4], "CSV");
+    assert_eq!(shown_rows[0][6], "pipes");
+    assert_eq!(shown_rows[1][1], "JSON_FMT");
+    assert_eq!(shown_rows[1][4], "JSON");
+
+    // LIKE filters case-insensitively; a pattern with no match is still a header.
+    let filtered = harness.exec("SHOW FILE FORMATS LIKE 'csv%'").await;
+    assert_eq!(rows(&filtered).len(), 1);
+    let empty = harness.exec("SHOW FILE FORMATS LIKE 'nope%'").await;
+    assert!(rows(&empty).is_empty());
+    assert_eq!(column_names(&empty).len(), 8);
+
+    // INFORMATION_SCHEMA.FILE_FORMATS reports the options the format is read
+    // with, defaults included, not the ones the clause spelled out.
+    let described = rows(
+        &harness
+            .exec(
+                "SELECT file_format_name, file_format_type, skip_header, field_delimiter, \
+                 null_if, trim_space, comment FROM information_schema.file_formats \
+                 ORDER BY file_format_name",
+            )
+            .await,
+    );
+    assert_eq!(
+        described,
+        vec![
+            vec![
+                "CSV_PIPES".to_string(),
+                "CSV".to_string(),
+                "1".to_string(),
+                "|".to_string(),
+                "\\N".to_string(),
+                "false".to_string(),
+                "pipes".to_string(),
+            ],
+            vec![
+                "JSON_FMT".to_string(),
+                "JSON".to_string(),
+                "0".to_string(),
+                ",".to_string(),
+                "\\N".to_string(),
+                "false".to_string(),
+                String::new(),
+            ],
+        ]
+    );
+
+    // A second CREATE without OR REPLACE is an error naming the object.
+    let duplicate = harness
+        .try_exec("CREATE FILE FORMAT csv_pipes TYPE = CSV")
+        .await
+        .expect_err("duplicate format");
+    assert!(
+        duplicate.to_string().contains("CSV_PIPES' already exists"),
+        "{duplicate}"
+    );
+    // IF NOT EXISTS keeps the stored definition instead of replacing it.
+    harness
+        .exec("CREATE FILE FORMAT IF NOT EXISTS csv_pipes TYPE = JSON")
+        .await;
+    let kept = rows(
+        &harness
+            .exec("SELECT file_format_type FROM information_schema.file_formats WHERE file_format_name = 'CSV_PIPES'")
+            .await,
+    );
+    assert_eq!(kept, vec![vec!["CSV".to_string()]]);
+
+    // OR REPLACE swaps the whole definition, including a dropped COMMENT.
+    harness
+        .exec("CREATE OR REPLACE FILE FORMAT csv_pipes TYPE = CSV FIELD_DELIMITER = ';'")
+        .await;
+    let replaced = rows(
+        &harness
+            .exec(
+                "SELECT field_delimiter, comment FROM information_schema.file_formats \
+                 WHERE file_format_name = 'CSV_PIPES'",
+            )
+            .await,
+    );
+    assert_eq!(replaced, vec![vec![";".to_string(), String::new()]]);
+
+    // A format survives a restart, because the definition is a sidecar.
+    let mut harness = harness.restart().await;
+    let after_restart = harness.exec("SHOW FILE FORMATS LIKE 'json%'").await;
+    assert_eq!(rows(&after_restart).len(), 1);
+
+    harness.exec("DROP FILE FORMAT json_fmt").await;
+    let missing = harness
+        .try_exec("DROP FILE FORMAT json_fmt")
+        .await
+        .expect_err("second drop");
+    assert!(missing.to_string().contains("does not exist"), "{missing}");
+    harness.exec("DROP FILE FORMAT IF EXISTS json_fmt").await;
+    assert!(rows(&harness.exec("SHOW FILE FORMATS LIKE 'json%'").await).is_empty());
+
+    // The sidecar directory holding the formats is not a table.
+    assert!(
+        rows(&harness.exec("SHOW TABLES").await).is_empty(),
+        "the file-format sidecar directory must not be listed as a table"
+    );
+}
+
+/// `SHOW FILE FORMATS` scopes: the documented `IN` forms, a qualified schema, and
+/// the clauses the statement does not document.
+#[tokio::test]
+async fn show_file_formats_honours_scope_and_rejects_undocumented_clauses() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA other_s").await;
+    harness
+        .exec("CREATE FILE FORMAT public_fmt TYPE = CSV")
+        .await;
+    harness
+        .exec("CREATE FILE FORMAT other_s.other_fmt TYPE = JSON")
+        .await;
+
+    // Without IN the scope is the session database, as the docs describe for a
+    // database in use.
+    let database_scope = rows(&harness.exec("SHOW FILE FORMATS").await);
+    assert_eq!(
+        database_scope
+            .iter()
+            .map(|row| (row[3].clone(), row[1].clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("OTHER_S".to_string(), "OTHER_FMT".to_string()),
+            ("PUBLIC".to_string(), "PUBLIC_FMT".to_string()),
+        ]
+    );
+    let public = rows(&harness.exec("SHOW FILE FORMATS IN SCHEMA public").await);
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0][1], "PUBLIC_FMT");
+    // `IN SCHEMA db.schema` and a bare `IN <schema>` both resolve.
+    let qualified = rows(
+        &harness
+            .exec("SHOW FILE FORMATS IN SCHEMA emulator_db.other_s")
+            .await,
+    );
+    assert_eq!(qualified.len(), 1);
+    assert_eq!(qualified[0][1], "OTHER_FMT");
+    let bare = rows(&harness.exec("SHOW FILE FORMATS IN other_s").await);
+    assert_eq!(bare.len(), 1);
+    // ACCOUNT spans databases: the emulator has one, so the rows are the same.
+    let account = rows(&harness.exec("SHOW FILE FORMATS IN ACCOUNT").await);
+    assert_eq!(account.len(), 2);
+    // A scope that does not exist is an error, not an empty list.
+    let unknown = harness
+        .try_exec("SHOW FILE FORMATS IN SCHEMA no_such_schema")
+        .await
+        .expect_err("unknown schema");
+    assert!(unknown.to_string().contains("does not exist"), "{unknown}");
+    // A clause the statement does not document is named, never ignored.
+    let starts_with = harness
+        .try_exec("SHOW FILE FORMATS STARTS WITH 'a'")
+        .await
+        .expect_err("undocumented clause");
+    assert!(
+        starts_with.to_string().contains("STARTS WITH"),
+        "{starts_with}"
+    );
+    let terse = harness
+        .try_exec("SHOW TERSE FILE FORMATS")
+        .await
+        .expect_err("TERSE");
+    assert!(terse.to_string().contains("TERSE"), "{terse}");
+}
+
+/// A `COPY INTO` reads a stage with a named format, in both spellings, and
+/// reports a format whose `TYPE` cannot read the files.
+#[tokio::test]
+async fn named_file_format_resolves_in_copy_into() {
+    let mut harness = Harness::new().await;
+    // JSON rows land in a VARIANT column: CSV-style positional columns would cast
+    // the whole record as text.
+    harness.exec("CREATE TABLE employees (v VARIANT)").await;
+    harness.exec("CREATE STAGE json_stage").await;
+    let stage_dir = harness.stage_dir("json_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("records.json"),
+        "{\"name\":\"alpha\",\"n\":1}\n{\"name\":\"beta\",\"n\":2}\n",
+    )
+    .unwrap();
+
+    // `FORMAT_NAME = …` inside the inline clause.
+    harness
+        .exec(
+            "CREATE FILE FORMAT json_named TYPE = JSON FIELD_DELIMITER = ',' \
+             TRIM_SPACE = TRUE",
+        )
+        .await;
+    let copy = harness
+        .exec("COPY INTO employees FROM @json_stage FILE_FORMAT = (FORMAT_NAME = 'json_named')")
+        .await;
+    assert_eq!(rows(&copy).len(), 1);
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let loaded = rows(
+        &harness
+            .exec("SELECT v:name::VARCHAR, v:n::INT FROM employees ORDER BY 2")
+            .await,
+    );
+    assert_eq!(
+        loaded,
+        vec![
+            vec!["alpha".to_string(), "1".to_string()],
+            vec!["beta".to_string(), "2".to_string()],
+        ]
+    );
+
+    // The `FILE_FORMAT => 'name'` spelling Snowflake also accepts.
+    harness.exec("TRUNCATE TABLE employees").await;
+    let arrow = harness
+        .exec("COPY INTO employees FROM @json_stage FILE_FORMAT => 'json_named'")
+        .await;
+    assert_eq!(rows(&arrow)[0][1], "LOADED");
+
+    // An inline option overrides the named format's value.
+    harness
+        .exec("CREATE OR REPLACE FILE FORMAT json_spaced TYPE = JSON FILE_EXTENSION = 'json'")
+        .await;
+    let overridden = harness
+        .exec(
+            "COPY INTO employees FROM @json_stage \
+             FILE_FORMAT = (FORMAT_NAME = 'json_spaced' FILE_EXTENSION = 'ndjson')",
+        )
+        .await;
+    // The override changes the extension the files are matched by, so no file
+    // matches and the load is the documented empty one.
+    assert!(rows(&overridden).is_empty());
+
+    // An unknown name is an error naming the object, not a silent default.
+    let unknown = harness
+        .try_exec("COPY INTO employees FROM @json_stage FILE_FORMAT => 'no_such_fmt'")
+        .await
+        .expect_err("unknown format");
+    assert!(
+        unknown.to_string().contains("NO_SUCH_FMT")
+            && unknown.to_string().contains("does not exist"),
+        "{unknown}"
+    );
+
+    // A PARQUET format pointed at CSV files is an error, not a zero-row load.
+    harness
+        .exec("CREATE TABLE pairs (a VARCHAR(20), b VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE pairs_stage").await;
+    let pairs_dir = harness.stage_dir("pairs_stage");
+    std::fs::create_dir_all(&pairs_dir).unwrap();
+    write_csv(&pairs_dir.join("one.csv"), "x,y\n");
+    harness
+        .exec("CREATE FILE FORMAT parquet_named TYPE = PARQUET")
+        .await;
+    let wrong_type = harness
+        .try_exec("COPY INTO pairs FROM @pairs_stage FILE_FORMAT = (FORMAT_NAME = 'parquet_named')")
+        .await
+        .expect_err("wrong type");
+    assert!(
+        wrong_type.to_string().contains("PAIRS_STAGE")
+            && wrong_type.to_string().contains("no PARQUET files"),
+        "{wrong_type}"
+    );
+    // Naming the file explicitly is the same mismatch, one file at a time.
+    let named_file = harness
+        .try_exec(
+            "COPY INTO pairs FROM @pairs_stage FILES=('one.csv') \
+             FILE_FORMAT = (FORMAT_NAME = 'parquet_named')",
+        )
+        .await
+        .expect_err("wrong type for a named file");
+    assert!(
+        named_file.to_string().contains("is not a PARQUET file"),
+        "{named_file}"
+    );
+    // With the type pinned inline the named format is only a base, so the same
+    // files load.
+    let inline = harness
+        .exec(
+            "COPY INTO pairs FROM @pairs_stage \
+             FILE_FORMAT = (FORMAT_NAME = 'parquet_named' TYPE = CSV)",
+        )
+        .await;
+    assert_eq!(rows(&inline)[0][1], "LOADED");
+}
+
+/// A stage reference reads a stage with a named format, and a `CREATE STAGE`
+/// stated with `FORMAT_NAME` stores the resolved options.
+#[tokio::test]
+async fn named_file_format_resolves_in_stage_relations() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FILE FORMAT json_named TYPE = JSON")
+        .await;
+    harness.exec("CREATE STAGE records_stage").await;
+    let stage_dir = harness.stage_dir("records_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("records.json"),
+        "{\"name\":\"alpha\"}\n{\"name\":\"beta\"}\n",
+    )
+    .unwrap();
+
+    let named = harness
+        .exec("SELECT $1:name::VARCHAR AS name FROM @records_stage (FILE_FORMAT => 'json_named') ORDER BY name")
+        .await;
+    assert_eq!(
+        rows(&named),
+        vec![vec!["alpha".to_string()], vec!["beta".to_string()]]
+    );
+    // `FORMAT_NAME` is the documented alias of the argument.
+    let alias = harness
+        .exec("SELECT COUNT(*) AS c FROM @records_stage (FORMAT_NAME => 'json_named')")
+        .await;
+    assert_eq!(rows(&alias), vec![vec!["2".to_string()]]);
+
+    // A stage created with `FORMAT_NAME` carries the format's options.
+    harness
+        .exec("CREATE FILE FORMAT csv_named TYPE = CSV SKIP_HEADER = 1 FIELD_DELIMITER = ';'")
+        .await;
+    harness
+        .exec("CREATE STAGE copied_stage FILE_FORMAT = (FORMAT_NAME = 'csv_named')")
+        .await;
+    let described = rows(&harness.exec("DESCRIBE STAGE copied_stage").await);
+    let needle = "STAGE_FILE_FORMAT";
+    let rendered = described
+        .iter()
+        .map(|row| row.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains(needle), "{rendered}");
+    assert!(rendered.contains(';'), "{rendered}");
+}
+
+/// With nothing stating a `TYPE`, the staged files' extensions decide, and a
+/// location that mixes formats is an error instead of a silent pick.
+#[tokio::test]
+async fn file_type_is_inferred_from_extensions_when_nothing_states_one() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE inferred (name VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE inferred_stage").await;
+    let stage_dir = harness.stage_dir("inferred_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("records.json"), "{\"name\":\"alpha\"}\n").unwrap();
+
+    // Neither the stage nor the clause states a type: the `.json` extension does.
+    let copy = harness
+        .exec("COPY INTO inferred FROM @inferred_stage")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let loaded = rows(&harness.exec("SELECT $1:name::VARCHAR FROM inferred").await);
+    assert_eq!(loaded, vec![vec!["alpha".to_string()]]);
+
+    // A stage that stated CSV keeps pinning CSV, so the JSON file is not read.
+    harness
+        .exec("CREATE STAGE pinned_stage FILE_FORMAT = (TYPE = CSV)")
+        .await;
+    let pinned_dir = harness.stage_dir("pinned_stage");
+    std::fs::create_dir_all(&pinned_dir).unwrap();
+    std::fs::write(pinned_dir.join("records.json"), "{\"name\":\"alpha\"}\n").unwrap();
+    assert!(rows(&harness.exec("COPY INTO inferred FROM @pinned_stage").await).is_empty());
+
+    // Two formats in one location cannot be one relation.
+    harness.exec("CREATE STAGE mixed_stage").await;
+    let mixed_dir = harness.stage_dir("mixed_stage");
+    std::fs::create_dir_all(&mixed_dir).unwrap();
+    write_csv(&mixed_dir.join("a.csv"), "x\n");
+    std::fs::write(mixed_dir.join("b.json"), "{\"name\":\"beta\"}\n").unwrap();
+    let mixed = harness
+        .try_exec("COPY INTO inferred FROM @mixed_stage")
+        .await
+        .expect_err("mixed formats");
+    assert!(
+        mixed.to_string().contains("mixes file formats")
+            && mixed.to_string().contains("CSV")
+            && mixed.to_string().contains("JSON"),
+        "{mixed}"
+    );
+    // An explicit TYPE resolves the ambiguity.
+    let pinned = harness
+        .exec("COPY INTO inferred FROM @mixed_stage FILE_FORMAT = (TYPE = CSV)")
+        .await;
+    assert_eq!(rows(&pinned).len(), 1);
+}
+
+/// The file-format statements this module reads from text: what a request may
+/// look like, and what each unsupported form answers.
+#[tokio::test]
+async fn file_format_statements_are_read_from_text() {
+    let mut harness = Harness::new().await;
+    // A trailing semicolon is a statement terminator, not an option.
+    harness
+        .exec("CREATE FILE FORMAT semi_fmt TYPE = CSV SKIP_HEADER = 1;")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SHOW FILE FORMATS LIKE 'semi%'").await).len(),
+        1
+    );
+
+    // A batch that mixes it with anything else is rejected by name: the text
+    // scanner parses the whole request, as the function family does.
+    let batch = harness
+        .try_exec("CREATE FILE FORMAT batch_fmt TYPE = CSV; SELECT 1")
+        .await
+        .expect_err("batch");
+    assert!(
+        batch.to_string().contains("must be the only statement"),
+        "{batch}"
+    );
+
+    // Statements the module does not implement are named, not leaked from the
+    // parser; `APPLICATION` is a documented SHOW scope the emulator has no model
+    // for, so it must not be read as a schema name.
+    for (sql, needle) in [
+        ("DESCRIBE FILE FORMAT semi_fmt", "DESCRIBE FILE FORMAT"),
+        ("DESC FILE FORMAT semi_fmt", "DESCRIBE FILE FORMAT"),
+        (
+            "ALTER FILE FORMAT semi_fmt SET COMMENT = 'x'",
+            "ALTER FILE FORMAT",
+        ),
+        ("SHOW FILE FORMATS IN APPLICATION app1", "IN APPLICATION"),
+        ("CREATE FILE FORMAT avro_fmt TYPE = AVRO", "TYPE=AVRO"),
+        // A value no reporting surface can hold is rejected where it is read.
+        (
+            "CREATE FILE FORMAT huge_fmt TYPE = CSV SKIP_HEADER = 18446744073709551615",
+            "invalid SKIP_HEADER value",
+        ),
+    ] {
+        let error = harness.try_exec(sql).await.expect_err(sql).to_string();
+        assert!(error.contains(needle), "{sql}: {error}");
+    }
+
+    // A second argument on a stage reference is applied, not dropped: the type
+    // and the header skip both come from the same clause here.
+    harness.exec("CREATE STAGE two_option_stage").await;
+    let stage_dir = harness.stage_dir("two_option_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("d.csv"), "h1,h2\nv1,v2\n");
+    let selected = harness
+        .exec(
+            "SELECT $2::VARCHAR AS b FROM @two_option_stage \
+             (FILE_FORMAT => (TYPE=CSV), SKIP_HEADER => 1)",
+        )
+        .await;
+    assert_eq!(rows(&selected), vec![vec!["v2".to_string()]]);
+    // An argument that is not a file format option names itself.
+    let pattern = harness
+        .try_exec("SELECT $1 FROM @two_option_stage (PATTERN => 'x')")
+        .await
+        .expect_err("PATTERN is not a stage option");
+    assert!(pattern.to_string().contains("PATTERN"), "{pattern}");
+}

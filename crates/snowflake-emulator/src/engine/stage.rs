@@ -20,7 +20,7 @@ use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 
 use super::session::Session;
-use super::stage_file_format::apply_options;
+use super::stage_file_format::{format_matches_file, option_pairs, read_format, take_named_format};
 use super::{Engine, string_result};
 
 /// `PUT`/`GET`/`DESCRIBE STAGE` are not part of the bundled sqlparser grammar,
@@ -469,7 +469,7 @@ impl Engine {
             ));
         }
         let parts = object_name_text(name);
-        let (database, schema, stage_name) = split_stage_object_name(&parts, session)?;
+        let (database, schema, stage_name) = split_schema_object_name(&parts, session, "stage")?;
         if *if_not_exists
             && self
                 .catalog
@@ -482,11 +482,24 @@ impl Engine {
                 &format!("Stage area {stage_name} already exists."),
             ));
         }
-        let file_format = apply_options(&StageFileFormat::default(), file_format)?;
+        // `FILE_FORMAT = (FORMAT_NAME = 'fmt' TYPE = …)` is the same resolution a
+        // read performs, so a stage created this way stores the options it will be
+        // read with rather than a reference to the object.
+        let (named, inline) = take_named_format(option_pairs(file_format)?)?;
+        let read = read_format(
+            &self.catalog,
+            session,
+            &StageFileFormat::default(),
+            false,
+            named.as_deref(),
+            &inline,
+        )
+        .await?;
         let definition = StageDefinition {
             name: stage_name.clone(),
             url: stage_params.url.clone(),
-            file_format,
+            file_format: read.format,
+            file_type_stated: read.type_stated,
             comment: comment.clone(),
             created_on: Some(Utc::now().timestamp_millis()),
         };
@@ -508,7 +521,8 @@ impl Engine {
         let mut dropped = 0usize;
         for name in names {
             let parts = object_name_text(name);
-            let (database, schema, stage_name) = split_stage_object_name(&parts, session)?;
+            let (database, schema, stage_name) =
+                split_schema_object_name(&parts, session, "stage")?;
             let removed = self
                 .catalog
                 .drop_stage(&database, &schema, &stage_name)
@@ -641,10 +655,21 @@ impl Engine {
                     "ALTER STAGE … FILE_FORMAT did not parse".to_string(),
                 ));
             };
-            definition.file_format = crate::engine::stage_file_format::apply_options(
+            // A named format is expanded the same way a read expands it, so
+            // `ALTER STAGE … SET FILE_FORMAT = (FORMAT_NAME = 'x')` stores the
+            // options the stage will be read with.
+            let (named, inline) = take_named_format(option_pairs(&file_format)?)?;
+            let read = read_format(
+                &self.catalog,
+                session,
                 &StageFileFormat::default(),
-                &file_format,
-            )?;
+                false,
+                named.as_deref(),
+                &inline,
+            )
+            .await?;
+            definition.file_format = read.format;
+            definition.file_type_stated = read.type_stated;
         }
         if let Some(comment) = &command.comment {
             definition.comment = Some(comment.clone());
@@ -1004,9 +1029,12 @@ fn status_result(kind: StatementKind, message: &str) -> QueryResult {
     QueryResult::status(Uuid::new_v4().to_string(), kind, message)
 }
 
-fn split_stage_object_name(
+/// `db.schema.name` / `schema.name` / `name` as a validated (database, schema,
+/// name) triple; `kind` names the object in the path-validation message.
+pub(crate) fn split_schema_object_name(
     text: &str,
     session: &Session,
+    kind: &str,
 ) -> Result<(String, String, String), EmulatorError> {
     let parts = text
         .split('.')
@@ -1032,7 +1060,7 @@ fn split_stage_object_name(
     };
     validate_path_identifier("database", &resolved.0)?;
     validate_path_identifier("schema", &resolved.1)?;
-    validate_path_identifier("stage", &resolved.2)?;
+    validate_path_identifier(kind, &resolved.2)?;
     Ok(resolved)
 }
 
@@ -1169,16 +1197,9 @@ pub(crate) fn stage_files(
     format: &StageFileFormat,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
     let entries = staged_file_names(&stage.directory, None)?;
-    let extension = format
-        .file_extension
-        .as_deref()
-        .map(|value| value.trim().to_lowercase());
     let matched = entries
         .iter()
-        .filter(|(name, _)| match &extension {
-            Some(extension) => name.to_lowercase().ends_with(&format!(".{extension}")),
-            None => format.file_type.matches_file(name),
-        })
+        .filter(|(name, _)| format_matches_file(format, name))
         .cloned()
         .collect::<Vec<_>>();
     if matched.is_empty() && stage.directory.is_file() {
@@ -1192,6 +1213,30 @@ pub(crate) fn stage_files(
         return Ok(vec![(name, stage.directory.clone())]);
     }
     Ok(matched)
+}
+
+/// The files a read of `stage` would consider, before its file type narrows them.
+///
+/// `FILES = (...)` names files relative to the stage path, so those are the
+/// candidates; otherwise the location itself (honouring `PATTERN`) is. A name that
+/// does not exist is kept here so that the type inference sees the extension it
+/// was asked for, and [`super::copy_into`] reports the missing file once.
+pub(crate) fn stage_candidates(
+    stage: &ResolvedStage,
+    files: Option<&[String]>,
+    pattern: Option<&String>,
+) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
+    let Some(names) = files else {
+        return staged_file_names(&stage.directory, pattern.map(String::as_str));
+    };
+    Ok(names
+        .iter()
+        .map(|name| {
+            let relative = name.trim_matches('\'').trim_start_matches('/').to_string();
+            let path = stage.directory.join(&relative);
+            (relative, path)
+        })
+        .collect())
 }
 
 pub(crate) fn format_created_on(created_on: Option<i64>) -> String {

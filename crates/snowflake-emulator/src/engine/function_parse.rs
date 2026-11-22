@@ -718,14 +718,14 @@ fn is_word_char(character: char) -> bool {
     character.is_alphanumeric() || character == '_' || character == '$'
 }
 
-struct Scanner<'a> {
+pub(crate) struct Scanner<'a> {
     characters: Vec<char>,
     text: &'a str,
     index: usize,
 }
 
 impl<'a> Scanner<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         Self {
             characters: text.chars().collect(),
             text,
@@ -733,7 +733,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn rest(&self) -> &'a str {
+    pub(crate) fn rest(&self) -> &'a str {
         &self.text[byte_offset(&self.characters, self.index)..]
     }
 
@@ -748,7 +748,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Whitespace plus `--` and `/* */` comments.
-    fn skip_trivia(&mut self) {
+    pub(crate) fn skip_trivia(&mut self) {
         loop {
             self.skip_whitespace();
             match (
@@ -782,11 +782,31 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn at_keyword(&self, keyword: &str) -> bool {
+    pub(crate) fn at_keyword(&self, keyword: &str) -> bool {
         word_at(&self.characters, self.index, keyword)
     }
 
-    fn take_keyword(&mut self, keyword: &str) -> bool {
+    /// `true` when every keyword follows at the current position; the cursor
+    /// does not move.
+    pub(crate) fn at_keywords(&self, keywords: &[&str]) -> bool {
+        let mut index = self.index;
+        for keyword in keywords {
+            while self
+                .characters
+                .get(index)
+                .is_some_and(|character| character.is_whitespace())
+            {
+                index += 1;
+            }
+            if !word_at(&self.characters, index, keyword) {
+                return false;
+            }
+            index += keyword.chars().count();
+        }
+        true
+    }
+
+    pub(crate) fn take_keyword(&mut self, keyword: &str) -> bool {
         self.skip_whitespace();
         if !self.at_keyword(keyword) {
             return false;
@@ -795,7 +815,7 @@ impl<'a> Scanner<'a> {
         true
     }
 
-    fn take_keywords(&mut self, keywords: &[&str]) -> bool {
+    pub(crate) fn take_keywords(&mut self, keywords: &[&str]) -> bool {
         let start = self.index;
         for keyword in keywords {
             if !self.take_keyword(keyword) {
@@ -806,14 +826,30 @@ impl<'a> Scanner<'a> {
         true
     }
 
-    fn expect_keyword(&mut self, keyword: &str) -> Result<(), EmulatorError> {
+    pub(crate) fn expect_keyword(&mut self, keyword: &str) -> Result<(), EmulatorError> {
         if self.take_keyword(keyword) {
             return Ok(());
         }
         Err(self.unexpected(&format!("where {keyword} is required")))
     }
 
-    fn expect_char(&mut self, expected: char) -> Result<(), EmulatorError> {
+    pub(crate) fn expect_keywords(&mut self, keywords: &[&str]) -> Result<(), EmulatorError> {
+        for keyword in keywords {
+            self.expect_keyword(keyword)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_char(&mut self, expected: char) -> bool {
+        self.skip_whitespace();
+        if self.characters.get(self.index) == Some(&expected) {
+            self.index += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn expect_char(&mut self, expected: char) -> Result<(), EmulatorError> {
         self.skip_whitespace();
         if self.characters.get(self.index) == Some(&expected) {
             self.index += 1;
@@ -822,7 +858,7 @@ impl<'a> Scanner<'a> {
         Err(self.unexpected(&format!("where '{expected}' is required")))
     }
 
-    fn unexpected(&self, context: &str) -> EmulatorError {
+    pub(crate) fn unexpected(&self, context: &str) -> EmulatorError {
         let rest = self.rest().trim();
         let word: String = rest.chars().take(24).collect();
         if word.is_empty() {
@@ -835,7 +871,7 @@ impl<'a> Scanner<'a> {
     /// A bare or double-quoted identifier: bare ones fold to upper case as
     /// Snowflake folds them (a live `DESC FUNCTION` prints `(X NUMBER)` for a
     /// parameter declared `x`), quoted ones keep their case.
-    fn take_identifier(&mut self) -> Result<String, EmulatorError> {
+    pub(crate) fn take_identifier(&mut self) -> Result<String, EmulatorError> {
         self.skip_whitespace();
         if self.characters.get(self.index) == Some(&'"') {
             return self.take_quoted_identifier();
@@ -884,7 +920,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// A possibly qualified name (`f`, `schema.f`, `db.schema.f`).
-    fn take_object_name(&mut self) -> Result<ObjectName, EmulatorError> {
+    pub(crate) fn take_object_name(&mut self) -> Result<ObjectName, EmulatorError> {
         let mut parts = Vec::new();
         loop {
             self.skip_whitespace();
@@ -903,7 +939,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn take_optional_object_name(&mut self) -> Result<Vec<String>, EmulatorError> {
+    pub(crate) fn take_optional_object_name(&mut self) -> Result<Vec<String>, EmulatorError> {
         let saved = self.index;
         self.skip_whitespace();
         let Some(next) = self.characters.get(self.index) else {
@@ -939,7 +975,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The parenthesised text, without the parentheses.
-    fn take_group(&mut self) -> Result<String, EmulatorError> {
+    pub(crate) fn take_group(&mut self) -> Result<String, EmulatorError> {
         self.skip_whitespace();
         if self.characters.get(self.index) != Some(&'(') {
             return Err(self.unexpected("where '(' is required"));
@@ -1009,7 +1045,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// A property value: a quoted literal, or a bare word/number.
-    fn take_property_value(&mut self) -> Result<String, EmulatorError> {
+    pub(crate) fn take_property_value(&mut self) -> Result<String, EmulatorError> {
         self.skip_whitespace();
         match self.characters.get(self.index) {
             Some('\'') | Some('$') => self.take_string(),
@@ -1080,7 +1116,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Only whitespace, an optional `;` and comments may follow the body.
-    fn expect_end(&mut self, statement: &str) -> Result<(), EmulatorError> {
+    pub(crate) fn expect_end(&mut self, statement: &str) -> Result<(), EmulatorError> {
         self.skip_trivia();
         if self.characters.get(self.index) == Some(&';') {
             self.index += 1;
