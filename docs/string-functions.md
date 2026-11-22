@@ -930,12 +930,16 @@ Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
    is a valid position, a fractional one is an error (not truncated).
 3. Computed text columns still report `charLength: 0` (§7); only table columns
    carry a declared length.
-4. `ASCII` of a non-ASCII character returns the code point; the docs only state
-   the ASCII case.
-5. `INSERT` with an out-of-range position/length and `SPACE` with a negative
-   count raise errors — the docs specify the ranges but not the outcome.
-6. `CONCAT`/`||` reject non-string operands, per `functions/concat`
-   ("must be all strings, or all binary values").
+4. ~~`ASCII` of a non-ASCII character returns the code point~~ — fixed: live
+   answers the first *byte*'s code (`ASCII('é')` is 195), which is what this
+   returns; `UNICODE` keeps the code point (233).
+5. `INSERT` clamps like live for a position at or before the first character and
+   for a length past the end (measured matrix), but **not** for a *negative*
+   length with `pos ∈ {0,1}`: live answers `'X'` for
+   `INSERT('abc',1,-5,'X')` where this returns `'Xabc'`. `pos ≥ 2` matches, and a
+   negative length is not a documented input.
+6. ~~`CONCAT`/`||` reject non-string operands~~ — fixed: both cast their operands,
+   so `CONCAT('a',1)` is `'a1'` (live).
 7. Tagged dollar quotes (`$tag$…$tag$`) are accepted; Snowflake documents only
    `$$…$$`.
 8. A malformed unicode escape (`\u` with fewer than four hex digits) consumes
@@ -946,16 +950,18 @@ Five defects found by reviewing `a94e868..fcf4efe` with constructed inputs:
    refused.
 10. `LIKE ANY (subquery)` is left unrewritten — the planner rejects it rather
     than this layer expanding a subquery into an `OR` chain.
-11. `REGEXP_INSTR`/`REGEXP_SUBSTR` evaluate `position` as "start searching here",
-    so `^` still anchors to the beginning of the subject unless `m` is set.
+11. ~~`^` anchors to the beginning of the subject~~ — fixed: live anchors it at
+    the `position` argument (`REGEXP_INSTR('abc','^b',2)` is 2), so the search now
+    runs over the slice from `position`.
 12. `SPLIT`/`SPLIT_PART` require a constant separator in Snowflake; this
     implementation accepts a column separator too, and an omitted one is an error
     rather than a parse failure.
 13. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
     cannot see JSON `undefined` elements (the documented `ARRAY_CONSTRUCT(NULL)`
     deviation).
-14. `SPLIT_TO_TABLE.SEQ` is constant `1`: Snowflake reports the *input record's*
-    sequence, which the per-row unnest cannot see. `INDEX` is correct.
+14. ~~`SPLIT_TO_TABLE.SEQ` is constant `1`~~ — fixed: the rewrite adds a
+    `ROW_NUMBER() OVER ()` beside the unnest, so `SEQ` is the 1-based input
+    record's number (live: `1,1,2,2,2`).
 15. `SPLIT_TO_TABLE` requires its delimiter like Snowflake does; the rewriter
     leaves a call without one to the planner to reject.
 16. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit

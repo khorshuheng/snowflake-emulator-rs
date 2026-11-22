@@ -969,3 +969,86 @@ async fn variant_semantics_follow_a_live_account() {
         "2"
     );
 }
+
+/// The VARIANT ordering and text-conversion behaviour a live account pins, which
+/// the first cut of the sort key got wrong below 1 and in windows.
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_order_and_text_match_a_live_account() {
+    let mut h = ArrayHarness::new().await;
+    h.0.exec("CREATE TABLE ordered_numbers (v VARIANT)").await;
+    for value in ["0.15", "15", "1.5", "0.5", "-3", "0.0015"] {
+        h.0.exec(&format!(
+            "INSERT INTO ordered_numbers SELECT PARSE_JSON('{value}')"
+        ))
+        .await;
+    }
+
+    // Numeric order inside the NUMBER rank, with sub-1 values in their place:
+    // the exponent in the sort key is the digit count left of the point.
+    assert_eq!(
+        h.rows("SELECT TO_VARCHAR(v) FROM ordered_numbers ORDER BY v")
+            .await
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        ["-3", "0.0015", "0.15", "0.5", "1.5", "15"]
+    );
+    assert_eq!(
+        h.rows("SELECT TO_VARCHAR(v) FROM ordered_numbers ORDER BY v DESC")
+            .await
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        ["15", "1.5", "0.5", "0.15", "0.0015", "-3"]
+    );
+    // Comparisons use the same key.
+    for (sql, expected) in [
+        ("SELECT PARSE_JSON('0.15') < PARSE_JSON('15')", "true"),
+        ("SELECT PARSE_JSON('0.5') < PARSE_JSON('5')", "true"),
+        ("SELECT PARSE_JSON('0.15') < PARSE_JSON('0.0015')", "false"),
+        ("SELECT PARSE_JSON('-0.5') < PARSE_JSON('-0.15')", "true"),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+
+    // A window's and `WITHIN GROUP`'s ordering take the same key (DataFusion
+    // refuses a range frame over `Binary`, which is why the key is hex text).
+    assert_eq!(
+        h.rows("SELECT ROW_NUMBER() OVER (ORDER BY v) FROM ordered_numbers ORDER BY v")
+            .await
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "5", "6"]
+    );
+    assert_eq!(
+        h.value("SELECT TO_VARCHAR(ARRAY_AGG(v) WITHIN GROUP (ORDER BY v)) FROM ordered_numbers")
+            .await,
+        "[\"-3\",\"0.0015\",\"0.15\",\"0.5\",\"1.5\",\"15\"]"
+    );
+
+    // `TO_VARCHAR`/`TO_CHAR` of a VARIANT is the value's text, not the stored
+    // JSON: a JSON string loses its quotes and a JSON null is SQL NULL.
+    h.0.exec("CREATE TABLE variant_text (v VARIANT)").await;
+    h.0.exec(
+        "INSERT INTO variant_text SELECT PARSE_JSON(column1) \
+         FROM (VALUES ('\"a\"'), ('null'), ('0.15'), ('{\"k\":1}'))",
+    )
+    .await;
+    for sql in [
+        "SELECT TO_VARCHAR(v) FROM variant_text",
+        "SELECT TO_CHAR(v) FROM variant_text",
+        "SELECT v::VARCHAR FROM variant_text",
+    ] {
+        assert_eq!(
+            h.rows(sql).await,
+            vec![
+                vec!["a".to_string()],
+                vec![String::new()],
+                vec!["0.15".to_string()],
+                vec!["{\"k\":1}".to_string()],
+            ],
+            "{sql}"
+        );
+    }
+}

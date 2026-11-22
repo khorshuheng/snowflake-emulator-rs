@@ -126,11 +126,37 @@ impl VisitorMut for JsonVisitor<'_> {
             self.error = Some(error);
             return ControlFlow::Break(());
         }
+        // A window's or `WITHIN GROUP`'s ordering is the same VARIANT order as a
+        // top-level `ORDER BY`, so it takes the same key.
+        if let Expr::Function(function) = expr {
+            apply_sort_key_to_orderings(function, self.context);
+        }
         if let Some(rewritten) = rewrite_expr(expr, self.context) {
             *expr = rewritten;
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Wrap every variant expression in a function's own ordering clauses
+/// (`OVER (ORDER BY …)` and `WITHIN GROUP (ORDER BY …)`) with the sort key.
+fn apply_sort_key_to_orderings(
+    function: &mut datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) {
+    use datafusion::sql::sqlparser::ast::WindowType;
+
+    let wrap = |order_by: &mut Vec<datafusion::sql::sqlparser::ast::OrderByExpr>| {
+        for ordering in order_by {
+            if is_variant_expression(&ordering.expr, context) {
+                ordering.expr = json_udf_expr("sf_json_sort_key", vec![ordering.expr.clone()]);
+            }
+        }
+    };
+    if let Some(WindowType::WindowSpec(spec)) = &mut function.over {
+        wrap(&mut spec.order_by);
+    }
+    wrap(&mut function.within_group);
 }
 
 /// Rewrite every semi-structured access in `statement` in place.
@@ -260,6 +286,17 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 .last()
                 .and_then(|part| part.as_ident())
                 .map(|ident| ident.value.clone())?;
+            // `TO_VARCHAR(variant)` / `TO_CHAR(variant)` is the value's *text*
+            // form, which is what `variant::VARCHAR` gives: a JSON string loses
+            // its quotes and a JSON null is SQL NULL. Without this the string
+            // layer sees the stored document text and answers `"a"` / `null`.
+            if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "TO_VARCHAR" | "TO_CHAR" | "TO_TEXT"
+            ) && let Some(rewritten) = text_of_variant_argument(function, context)
+            {
+                return Some(rewritten);
+            }
             let elements = array_udf::element_args(&name)?;
             let mut function = function.clone();
             let args = match &mut function.args {
@@ -720,6 +757,33 @@ fn is_text_cast(data_type: &SqlDataType) -> bool {
 
 /// `true` when the expression is known to produce a semi-structured value:
 /// a declared column of one of the three types, or a JSON function.
+/// `TO_VARCHAR(variant[, format])` → the same call over `sf_json_text(variant)`.
+///
+/// A format model is kept in place: only the value argument becomes text.
+fn text_of_variant_argument(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) -> Option<Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = list.args.first()? else {
+        return None;
+    };
+    if !is_variant_expression(value, context) {
+        return None;
+    }
+    let mut rewritten = function.clone();
+    let FunctionArguments::List(list) = &mut rewritten.args else {
+        return None;
+    };
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = &mut list.args[0] else {
+        return None;
+    };
+    *value = json_udf_expr("sf_json_text", vec![value.clone()]);
+    Some(Expr::Function(rewritten))
+}
+
 /// `OBJECT_CONSTRUCT`'s key arguments must be `VARCHAR`.
 ///
 /// Live answers `002270 (22000) Function OBJECT_CONSTRUCT does not support

@@ -310,9 +310,12 @@ impl ScalarUDFImpl for JsonUdf {
             // all 38 digits; `Int64` would silently drop the top half.
             JsonFunction::AsInteger => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             JsonFunction::AsDouble | JsonFunction::AsReal => DataType::Float64,
-            // A byte string whose lexicographic order is Snowflake's VARIANT
-            // order, so it can be the sort/comparison key.
-            JsonFunction::JsonSortKey => DataType::Binary,
+            // Hex text whose lexicographic order is Snowflake's VARIANT order.
+            // Text rather than `Binary` because DataFusion refuses a *range*
+            // frame over `Binary` ("Cannot run range queries on datatype:
+            // Binary"), which a window's `ORDER BY` needs; hex preserves the
+            // byte order it encodes.
+            JsonFunction::JsonSortKey => DataType::Utf8,
             _ => DataType::Utf8,
         })
     }
@@ -698,15 +701,11 @@ impl ScalarUDFImpl for JsonUdf {
                 for row in 0..length {
                     output.push(parse_argument(&arrays[0], row).map(|value| json_sort_key(&value)));
                 }
-                let mut builder =
-                    datafusion::arrow::array::BinaryBuilder::with_capacity(length, length * 8);
-                for bytes in output {
-                    match bytes {
-                        Some(bytes) => builder.append_value(bytes),
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+                let values: Vec<Option<String>> = output
+                    .into_iter()
+                    .map(|bytes| bytes.map(hex::encode))
+                    .collect();
+                Ok(ColumnarValue::Array(Arc::new(StringArray::from(values))))
             }
             JsonFunction::ObjectInsert => {
                 let mut output = Vec::with_capacity(length);
@@ -1073,7 +1072,8 @@ fn integer_variant(value: Option<&Value>) -> Result<Option<i128>> {
 }
 
 /// The value of a VARIANT that holds a DOUBLE.
-/// A byte string whose lexicographic order is Snowflake's VARIANT order.
+/// A string whose lexicographic order is Snowflake's VARIANT order (encoded as
+/// hex, so the bytes stay text-comparable).
 ///
 /// Live ranks the types `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY <
 /// NULL_VALUE` (a JSON null sorts last, as its own type), compares numbers
@@ -1122,6 +1122,12 @@ fn encode_sort_key(value: &Value, key: &mut Vec<u8>) {
 /// Numeric order from bytes: sign class, then the decimal exponent, then the
 /// significant digits. Negative values invert the encoding, which reverses the
 /// order inside the class.
+///
+/// The exponent is the count of digits the value has to the left of its decimal
+/// point *within the significant digits*, which is `len(integer)` once the
+/// spelling's leading zeros are discounted: `15` → 2, `1.5` → 1, `0.15` → 0,
+/// `0.0015` → −2. Getting this wrong makes `0.15` compare equal to `15`, which
+/// is what a live account does not do.
 fn encode_number(text: &str, key: &mut Vec<u8>) {
     let (negative, body) = match text.strip_prefix('-') {
         Some(body) => (true, body),
@@ -1131,18 +1137,20 @@ fn encode_number(text: &str, key: &mut Vec<u8>) {
         Some((integer, fraction)) => (integer, fraction),
         None => (body, ""),
     };
-    let digits: String = format!("{integer}{fraction}");
-    let digits = digits.trim_start_matches('0');
-    let exponent = integer.len() as i32;
+    let spelled: String = format!("{integer}{fraction}");
+    let digits = spelled.trim_start_matches('0');
     if digits.is_empty() {
         // Zero, whatever its spelling.
         key.push(1);
         return;
     }
-    // The significant digits without their trailing zeros do not change the
-    // exponent, but they must not affect the comparison either.
+    // The digits the spelling spends on leading zeros (`0.0015` spends three:
+    // the `0` of the integer part and two in the fraction).
+    let leading_zeros = spelled.len() - digits.len();
+    let exponent = integer.len() as i32 - leading_zeros as i32;
+    // Significant digits only: a trailing zero carries no information and would
+    // otherwise split equal values (`1.50` and `1.5`).
     let digits = digits.trim_end_matches('0');
-    let exponent = exponent - (integer.trim_start_matches('0').len() as i32 - integer.len() as i32);
     let mut body = Vec::new();
     body.push(u8::from(negative));
     let biased = (exponent + 0x8000) as u16;

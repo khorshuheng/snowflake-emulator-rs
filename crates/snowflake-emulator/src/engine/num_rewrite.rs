@@ -170,16 +170,22 @@ impl VisitorMut for NumVisitor {
                 };
                 match num_semantics::positional_number(text) {
                     PositionalNumber::Value(positional) => *text = positional,
-                    // An exponent literal that no `NUMBER` can hold is a FLOAT
-                    // in Snowflake (`1e308`, `1e40`, `1.2e-39`).
+                    // A literal that no `NUMBER` can hold is a FLOAT in
+                    // Snowflake (`1e308`, `1e40`, `1.2e-39`, and a decimal with
+                    // more than 37 fractional digits). An *integer* literal
+                    // beyond 38 digits is the one case that errors.
                     PositionalNumber::Float => {
                         *expr = double_literal(text);
                     }
                     PositionalNumber::NotExponent => {
                         if num_semantics::literal_precision_scale(text).is_none() {
-                            return ControlFlow::Break(EmulatorError::IntegerLiteralOutOfRange(
-                                text.clone(),
-                            ));
+                            if text.contains('.') {
+                                *expr = double_literal(text);
+                            } else {
+                                return ControlFlow::Break(
+                                    EmulatorError::IntegerLiteralOutOfRange(literal_excerpt(text)),
+                                );
+                            }
                         }
                     }
                 }
@@ -187,6 +193,16 @@ impl VisitorMut for NumVisitor {
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// A bounded excerpt of a literal, for an error message that must not echo a
+/// 200 KB number back to the client.
+fn literal_excerpt(text: &str) -> String {
+    const LIMIT: usize = 64;
+    match text.char_indices().nth(LIMIT) {
+        Some((index, _)) => format!("{}… ({} digits)", &text[..index], text.len()),
+        None => text.to_string(),
     }
 }
 
@@ -811,11 +827,32 @@ mod tests {
                 "{sql} should have become a FLOAT"
             );
         }
-        // A plain 39-digit integer literal is out of range (001067/42601).
+        // A *decimal* that no NUMBER can hold is a FLOAT too: live answers
+        // `0.000…1` (38 fractional digits) with 1e-38 and a 41-digit decimal
+        // with a FLOAT, not an error.
+        for sql in [
+            format!("SELECT 0.{}1", "0".repeat(37)),
+            "SELECT 1234567890123456789012345678901234567890.5".to_string(),
+        ] {
+            assert!(
+                rewrite(&sql).contains("AS DOUBLE"),
+                "{sql} should have become a FLOAT"
+            );
+        }
+        // A plain 39-digit *integer* literal is out of range (001067/42601).
         let error = try_rewrite("SELECT 1234567890123456789012345678901234567890")
             .expect_err("out of range");
         assert_eq!(error.code(), "001067");
         assert_eq!(error.sql_state(), "42601");
+        // The message must not echo an arbitrarily long literal back.
+        let huge = "1".repeat(50_000);
+        let error = try_rewrite(&format!("SELECT {huge}")).expect_err("out of range");
+        assert!(
+            error.to_string().len() < 200,
+            "error message is {} bytes",
+            error.to_string().len()
+        );
+        assert!(error.to_string().contains('…'), "{}", error);
     }
 
     #[test]

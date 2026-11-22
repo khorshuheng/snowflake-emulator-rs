@@ -589,9 +589,15 @@ async fn non_coercible_set_operation_types_are_rejected() {
         .try_exec("SELECT i FROM mixed UNION SELECT s FROM mixed")
         .await
         .expect_err("'a' does not convert to a number");
-    let message = error.to_string().to_lowercase();
-    assert!(message.contains("cast"), "unexpected error {error}");
-    assert!(!message.contains("incompatible types"), "{error}");
+    // Live reports the conversion failure with the numeric-conversion error, not
+    // a cast message: `100038 (22018) Numeric value 'a' is not recognized`.
+    assert_eq!(error.code(), "100038", "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Numeric value 'a' is not recognized",
+        "{error}"
+    );
+    assert!(!error.to_string().contains("incompatible types"), "{error}");
 }
 
 #[tokio::test]

@@ -113,6 +113,17 @@ pub enum EmulatorError {
     Delta(deltalake::DeltaTableError),
 }
 
+/// The value in an Arrow "Cannot cast string '<value>' to value of Decimal128(…)"
+/// message, whatever prefix the optimizer added.
+fn unparseable_numeric(message: &str) -> Option<String> {
+    const PREFIX: &str = "Cannot cast string '";
+    const SUFFIX: &str = "' to value of Decimal128";
+    let start = message.find(PREFIX)? + PREFIX.len();
+    let rest = &message[start..];
+    let end = rest.rfind(SUFFIX)?;
+    Some(rest[..end].to_string())
+}
+
 /// Snowflake's message for a value that overflows its declared `VARCHAR(n)`.
 pub const TOO_LONG_MESSAGE: &str = "is too long and would be truncated";
 
@@ -290,6 +301,14 @@ impl From<DataFusionError> for EmulatorError {
     /// wrapper such as "Optimizer rule 'simplify_expressions' failed" — the
     /// wrapper alone tells a user nothing about, say, an unparseable cast.
     fn from(error: DataFusionError) -> Self {
+        // A string that is not a number is `100038 (22018) Numeric value '…' is
+        // not recognized`, however deep the cast failure was wrapped (a
+        // `simplify_expressions` fold reports Arrow's "Cannot cast string … to
+        // value of Decimal128(…)"). Live answers that for `'abc'::NUMBER(10,2)`
+        // and for an out-of-range exponent such as `'1e40'::NUMBER(38,0)`.
+        if let Some(text) = unparseable_numeric(&error.to_string()) {
+            return Self::InvalidNumber(text);
+        }
         match error {
             DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {
                 Ok(inner) => *inner,
@@ -461,5 +480,31 @@ mod tests {
         assert_eq!(error.code(), "100078");
         // Live reports the length error as `100078 (22000)`.
         assert_eq!(error.sql_state(), "22000");
+    }
+
+    /// A string that is not a number is `100038 (22018)`, whatever wrapper the
+    /// constant-folding optimizer put around Arrow's cast failure.
+    #[test]
+    fn an_unparseable_numeric_cast_reports_the_conversion_code() {
+        let error = EmulatorError::from(DataFusionError::Context(
+            "Execution error: Optimizer rule 'simplify_expressions' failed".to_string(),
+            Box::new(DataFusionError::ArrowError(
+                Box::new(ArrowError::CastError(
+                    "Cannot cast string '1e40' to value of Decimal128(38, 10) type".to_string(),
+                )),
+                None,
+            )),
+        ));
+        assert_eq!(error.code(), "100038", "{error}");
+        assert_eq!(error.sql_state(), "22018");
+        assert_eq!(error.to_string(), "Numeric value '1e40' is not recognized");
+        // A value that merely *looks* like the pattern is untouched.
+        assert_eq!(
+            EmulatorError::from(DataFusionError::Execution(
+                "Cannot cast column to value of Decimal128(38, 10) type".to_string()
+            ))
+            .code(),
+            "100132"
+        );
     }
 }

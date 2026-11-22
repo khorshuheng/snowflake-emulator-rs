@@ -765,7 +765,8 @@ Two cases the docs leave open, decided here and pinned by tests:
    text here; live's intra-rank object order does not follow the keys.
 3. `ORDER BY` of a **derived** variant expression (a `FLATTEN`/`SPLIT_TO_TABLE`
    column, or a subquery alias) keeps text order — the sort key is applied where
-   the column's declared type is visible.
+   the column's declared type is visible. A window's and `WITHIN GROUP`'s
+   ordering, and `<`/`>` between two variant expressions, do take the key.
 4. `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's `undefined` element
    has no JSON form. The difference is only observable in the rendered array
    text, and representing it would require a non-JSON storage form for every

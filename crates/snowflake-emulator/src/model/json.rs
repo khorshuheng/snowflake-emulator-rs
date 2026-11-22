@@ -63,7 +63,12 @@ pub fn parse_last_wins(text: &str) -> Result<Value, EmulatorError> {
 /// Canonical text form: compact, sorted keys, and Snowflake's number spelling.
 pub fn canonical(value: &Value) -> String {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-    canonicalise_numbers(&text)
+    // Most documents hold plain integers and decimals already in canonical form;
+    // only pay for a second buffer when a number actually changes.
+    match canonicalise_numbers(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
+    }
 }
 
 /// Rewrite every JSON number to Snowflake's canonical spelling.
@@ -73,14 +78,17 @@ pub fn canonical(value: &Value) -> String {
 /// no trailing fractional zeros, `-0` folded to `0`. String contents are left
 /// untouched (an escape can look like a number), so the scan tracks whether it is
 /// inside a string literal.
-pub fn canonicalise_numbers(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
+///
+/// Borrows the input when no number needs rewriting, which is the common case for
+/// a semi-structured value read back from storage.
+pub fn canonicalise_numbers(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut output: Option<String> = None;
+    let mut copied = 0usize;
     let mut inside_string = false;
     let mut escaped = false;
     let mut characters = text.char_indices().peekable();
     while let Some((index, character)) = characters.next() {
         if inside_string {
-            output.push(character);
             if escaped {
                 escaped = false;
             } else if character == '\\' {
@@ -92,7 +100,6 @@ pub fn canonicalise_numbers(text: &str) -> String {
         }
         if character == '"' {
             inside_string = true;
-            output.push(character);
             continue;
         }
         if character == '-' || character.is_ascii_digit() {
@@ -105,15 +112,55 @@ pub fn canonicalise_numbers(text: &str) -> String {
                 }
             }
             let end = characters.peek().map_or(text.len(), |(index, _)| *index);
-            output.push_str(&normalise_number(&text[start..end]));
-            continue;
+            let token = &text[start..end];
+            if number_needs_rewrite(token) {
+                let normalised = normalise_number(token);
+                if normalised != token {
+                    let buffer =
+                        output.get_or_insert_with(|| String::with_capacity(text.len() + 8));
+                    buffer.push_str(&text[copied..start]);
+                    buffer.push_str(&normalised);
+                    copied = end;
+                }
+            }
         }
-        output.push(character);
     }
-    output
+    match output {
+        None => std::borrow::Cow::Borrowed(text),
+        Some(mut buffer) => {
+            buffer.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buffer)
+        }
+    }
+}
+
+/// Whether a JSON number token can differ from its canonical spelling, so the
+/// scan can skip the allocation for the ordinary `42` / `0.15` case.
+fn number_needs_rewrite(token: &str) -> bool {
+    if token.contains(['e', 'E']) {
+        return true;
+    }
+    // `-0`, `-0.0`, `-0.000`: the sign of a zero is dropped.
+    if let Some(body) = token.strip_prefix('-')
+        && body.bytes().all(|byte| byte == b'0' || byte == b'.')
+    {
+        return true;
+    }
+    match token.split_once('.') {
+        // `1.` cannot appear in valid JSON, but an empty fraction still means a
+        // rewrite if it does.
+        Some((_, fraction)) => fraction.is_empty() || fraction.ends_with('0'),
+        // A plain integer is already canonical (`serde_json` cannot produce a
+        // leading zero, which JSON forbids).
+        None => false,
+    }
 }
 
 /// `-1.2300e2` → `-123`, `0.000` → `0`, `1e0` → `1`.
+///
+/// Every step is a slice or a scan, never a repeated removal from the middle of a
+/// buffer: a zero-padded number (`0.` followed by a million zeros) is ordinary
+/// JSON, and stripping it must stay linear.
 fn normalise_number(token: &str) -> String {
     let (negative, body) = match token.strip_prefix('-') {
         Some(body) => (true, body),
@@ -127,32 +174,36 @@ fn normalise_number(token: &str) -> String {
         Some((integer, fraction)) => (integer, fraction),
         None => (mantissa, ""),
     };
-    let digits = format!("{integer}{fraction}");
-    let mut digits: Vec<char> = digits.chars().collect();
-    let mut position = integer.chars().count() as i32 + exponent;
+    let spelled = format!("{integer}{fraction}");
     // Leading zeros carry no value.
-    while digits.first() == Some(&'0') {
-        digits.remove(0);
-        position -= 1;
-    }
+    let digits = spelled.trim_start_matches('0');
     if digits.is_empty() {
         return "0".to_string();
     }
+    let leading_zeros = spelled.len() - digits.len();
+    let position = integer.len() as i32 + exponent - leading_zeros as i32;
     // Trailing zeros move into the exponent.
-    while digits.last() == Some(&'0') {
-        digits.pop();
-    }
-    let digits: String = digits.into_iter().collect();
+    let digits = digits.trim_end_matches('0');
     // A hostile exponent (`1e999999999`) must not be materialised: such a value
     // is outside Snowflake's number range anyway, so the token is left as
-    // written and the size limit rejects it if it is genuinely too large.
-    const MAX_RENDERED_DIGITS: i32 = 4096;
-    if position.unsigned_abs() > MAX_RENDERED_DIGITS as u32
-        || digits.len() as i32 + position.saturating_abs() > MAX_RENDERED_DIGITS
-    {
+    // written and the size limit rejects it if it is genuinely too large. The
+    // measure is the *added* width, not the total: a zero-padded fraction is
+    // already as long as its canonical form, so it needs no guard. This runs
+    // before the output buffer exists, so nothing large is allocated first.
+    const MAX_ADDED_DIGITS: i64 = 4096;
+    let added = if position <= 0 {
+        -i64::from(position) - leading_zeros as i64
+    } else if position as usize > digits.len() {
+        i64::from(position) - digits.len() as i64
+    } else {
+        0
+    };
+    if added > MAX_ADDED_DIGITS {
         return token.to_string();
     }
-    let mut output = String::new();
+    let mut output = String::with_capacity(
+        usize::from(negative) + digits.len() + position.unsigned_abs() as usize + 2,
+    );
     if negative {
         output.push('-');
     }
@@ -161,9 +212,9 @@ fn normalise_number(token: &str) -> String {
         for _ in position..0 {
             output.push('0');
         }
-        output.push_str(&digits);
+        output.push_str(digits);
     } else if position as usize >= digits.len() {
-        output.push_str(&digits);
+        output.push_str(digits);
         for _ in digits.len()..position as usize {
             output.push('0');
         }
@@ -560,5 +611,61 @@ mod tests {
     fn text_value_strips_string_quotes() {
         assert_eq!(text_value(&parse("\"hello\"").unwrap()), "hello");
         assert_eq!(text_value(&parse("{\"a\":1}").unwrap()), "{\"a\":1}");
+    }
+
+    /// The canonical number spelling, which is what a live account prints
+    /// (`TO_VARCHAR(PARSE_JSON('1.0'))` is `1`).
+    #[test]
+    fn numbers_take_snowflake_canonical_form() {
+        for (input, canonical) in [
+            ("1.0", "1"),
+            ("1.00", "1"),
+            ("-0.0", "0"),
+            ("-0", "0"),
+            ("123.4500", "123.45"),
+            ("1e0", "1"),
+            ("1e2", "100"),
+            ("1.2300e2", "123"),
+            ("1.5e-3", "0.0015"),
+            ("0.0015", "0.0015"),
+            (
+                "123456789012345678901234567890",
+                "123456789012345678901234567890",
+            ),
+        ] {
+            assert_eq!(canonicalise_numbers(input), canonical, "{input}");
+        }
+        // A string keeps its contents, whatever they look like.
+        assert_eq!(
+            canonicalise_numbers(r#"{"a":"1.0","b":[1.0]}"#),
+            r#"{"a":"1.0","b":[1]}"#
+        );
+        // Nothing to rewrite borrows the input.
+        assert!(matches!(
+            canonicalise_numbers(r#"{"a":1,"b":[0.15,"x"]}"#),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A hostile exponent is left as written rather than materialised.
+        assert_eq!(canonicalise_numbers("1e999999999"), "1e999999999");
+    }
+
+    /// Stripping leading zeros must stay linear: a zero-padded number is
+    /// ordinary JSON, and a 20 000-digit one used to take a second per pass
+    /// because each zero was removed from the front of a buffer.
+    #[test]
+    fn zero_padded_numbers_are_canonicalised_in_linear_time() {
+        let zeros = "0".repeat(20_000);
+        let input = format!("0.{zeros}1");
+        let started = std::time::Instant::now();
+        let canonical = canonicalise_numbers(&input);
+        assert_eq!(canonical, input, "already canonical");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "canonicalising 20 000 zeros took {:?}",
+            started.elapsed()
+        );
+        // With a trailing zero the value does change, and still fits the guard.
+        let input = format!("0.{zeros}10");
+        assert_eq!(canonicalise_numbers(&input), format!("0.{zeros}1"));
     }
 }
