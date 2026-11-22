@@ -74,8 +74,14 @@ SET ( <var> [ , <var> … ] ) = ( <expr> [ , <expr> … ] )
 The parenthesised form evaluates **every** right-hand side before the first
 assignment — the documented example is `SET (min, max) = (50, 2 * $min)` leaving
 `max` at 80 — and a variable/value count mismatch is an error. `SET a = 1, b = 2`
-(MySQL's comma form) assigns the same way; `SET SESSION`/`SET LOCAL` are
-Postgres spellings and are rejected.
+is not the documented spelling: the dialect parses it as one assignment with two
+values, and the error points at `SET (a, b) = (1, 2)` rather than inventing a
+count rule. `SET SESSION`/`SET LOCAL` are Postgres spellings and are rejected.
+
+Two limits from the same page are enforced [docs]: a name is at most 256
+characters, `CURRENT` and `PUBLIC` are reserved, and a string or binary **value**
+is limited to 16 KB. A quoted name (`SET "Mixed Case"`) is refused: `$<name>` has
+no quoted form, so the variable could be defined but never read.
 
 `SET TIMEZONE = 'UTC'` sets the **parameter**, not a variable: Snowflake's own
 parameter examples use that spelling, and the emulator has always accepted it.
@@ -87,9 +93,13 @@ recognised from the statement text and becomes an internal "`SET` with no value"
 statement — the same shape the pipeline already uses for statements that have to
 be recognised before parsing (`RESAMPLE`, `CREATE SEMANTIC VIEW`, `CLAUSES`).
 
+Both text intercepts strip SQL comments first, so a client that prefixes a
+comment (`/* app */ SHOW VARIABLES`) or trails one (`UNSET x -- note`) is
+recognised; before that they fell through to the parser / DataFusion.
+
 `SHOW VARIABLES [ LIKE '<pattern>' ]` is in `sqlparser` only for MySQL and the
 generic dialect, so the filter is read from the text as well and the statement is
-built directly. The columns are the ones the docs' example prints —
+built directly. It returns at most 10 000 rows, the cap `SHOW` documents. The columns are the ones the docs' example prints —
 `session_id`, `created_on`, `updated_on`, `name`, `value`, `type`, `comment` —
 with `type` reusing the emulator's existing wire-type vocabulary (`fixed`,
 `text`, `boolean`, `date`, `time`, `timestamp_ntz`, …, the same strings
@@ -100,7 +110,11 @@ case-insensitive and supports `%`/`_`, as documented.
 ## 3. `$name`, `IDENTIFIER()`, `TABLE()`, `GETVARIABLE`
 
 All four are rewrites over the **parsed** statement, before the numeric rewrites
-and DataFusion [code] (`Engine::execute`, the loop over `statements`):
+and DataFusion, and **per statement** — `run_piece` rewrites a statement just
+before it runs, so a variable set by an earlier statement of the same request
+(`SET a = 1; SELECT $a`) is visible to the statements that follow it [code]
+[backed]. `COPY INTO … FROM (SELECT …)` is taken apart from the text before that
+loop, so its transform subquery is rewritten there instead [code].
 
 - `$name` is a value, so it must not be visible to the text-level rewrites that
   run before parsing. `SET v = '-- x'; SELECT $v` is a value that looks like a
@@ -118,6 +132,13 @@ and DataFusion [code] (`Engine::execute`, the loop over `statements`):
   part keeps its case, as documented for `IDENTIFIER('"my_table"')`
   [docs] `sql-reference/identifier-literal`. `TABLE(...)` in a `FROM` arrives as
   a table *function*, not a name, so it has its own small rewrite [backed].
+- Every part an `IDENTIFIER()` argument produces is resolved as a **quoted**
+  identifier. The statement is re-serialised before it is planned, so an
+  unquoted name carrying `--`, `;` or `)` used to become syntax: `DELETE FROM
+  IDENTIFIER('<table> --') WHERE …` dropped its filter and emptied the table,
+  and `SELECT … WHERE` returned every row. Quoting makes the text inert, and
+  resolution is unchanged because this engine resolves quoted identifiers like
+  any other name (including a qualified `IDENTIFIER('db.schema.table')`) [backed].
 - `GETVARIABLE('<NAME>')` becomes a text literal (or NULL) — the return type is
   VARCHAR, so a numeric variable comes back as its text [docs]
   `functions/getvariable` [backed].
@@ -137,6 +158,11 @@ the statement reported success), which is the worst of the two failure modes: a
 client believes a setting took effect. Snowflake rejects a name that is not a
 parameter; its exact message is not in the docs, so the emulator says what is
 true of *it* [open].
+
+The whole list is validated before any option is applied (`parameter_update`
+parses a value without touching the session, `apply_update` applies it), so
+`ALTER SESSION SET TIMEZONE = 'UTC', AUTOCOMMIT = FALSE` errors **without**
+changing the timezone [backed].
 
 Implemented parameters [code]: `TIMEZONE`, `TIMESTAMP_TYPE_MAPPING`,
 `ERROR_ON_NONDETERMINISTIC_UPDATE`, `ERROR_ON_NONDETERMINISTIC_MERGE`,
@@ -168,10 +194,11 @@ so a client caches what the session actually has — the connector renders
 | `SHOW PARAMETERS [IN SESSION]` | Not implemented (DataFusion's `SHOW [VARIABLE]` planning error). The values are visible through the login response and `INFORMATION_SCHEMA`-free `SHOW VARIABLES` only for *variables*. |
 | `SHOW VARIABLES` column names are upper-cased | Every `SHOW` in this emulator upper-cases its column names (`SHOW TABLES` reports `NAME`), and `tests/connector/test_core_compat.py` pins that. Snowflake returns SHOW output columns in lower case [docs], so `SELECT "value"` after `RESULT_SCAN` needs `"VALUE"` here. |
 | `SHOW VARIABLES` column types are all VARCHAR | The docs state the column *names* but not their types; declaring everything VARCHAR is what the driver can always parse. `session_id`/`created_on` are text, not NUMBER/TIMESTAMP_LTZ. |
+| A quoted variable name cannot be used | `SET "Mixed Case" = 5` is refused rather than stored: `$<name>` has no quoted form in this parser, so the variable would be unreachable. A qualified name (`SET <schema>.<name>`) is a schema variable, which is also refused. |
 | `SESSION_CONTEXT`, `SET_SESSION_CONTEXT`, `SYS_CONTEXT`, `SET_SYS_CONTEXT`, `SETVARIABLE` | Not implemented. `SETVARIABLE` would need to mutate the session from inside expression evaluation. |
 | Schema variables (`SET <schema>.<name> = …`) | Rejected with an explicit "not implemented". |
 | `ARRAY`, `OBJECT`, `GEOGRAPHY`, `GEOMETRY` variables | `SET` fails: the emulator can rebuild `VARIANT` (via `PARSE_JSON`) but has no literal form for the others. The error names the type. |
 | JDBC connection-string variables (`properties.put("$variable_1", …)`) | Not implemented; only the login body's `SESSION_PARAMETERS` is read. |
-| A `NULL` variable's `SHOW VARIABLES` row | `value` is empty and `type` is `text`. The docs do not say what Snowflake reports for a NULL variable [open]. |
-| Text length / name length | The name limit (256 characters) is enforced; the 16 KB string-value limit is enforced only where the emulator already enforces `VARCHAR` lengths. |
+| A `NULL` variable's `SHOW VARIABLES` row | `value` is empty and `type` is `null` (the value has no Snowflake type). The docs do not say what Snowflake reports for a NULL variable [open]. |
+| The 16 KB limit counts UTF-8 bytes, not characters | The docs say "16KB" without defining the unit; bytes is what a `VARCHAR` limit means here. The error text is the emulator's own [open]. |
 | Locking | `SET` evaluates its right-hand side with a `SELECT` that is not covered by the outer statement's lock plan (a `SET` statement locks nothing), so a concurrent `DROP` of a table a `SET` value reads can race. Statements that only read variables are unaffected. |

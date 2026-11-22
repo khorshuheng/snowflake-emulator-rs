@@ -1628,3 +1628,39 @@ async fn escape_unenclosed_field_is_honoured() {
         "{copied:?}"
     );
 }
+
+/// A session variable read by the `COPY INTO … FROM (SELECT …)` transform.
+///
+/// That statement is taken apart from the text before the engine's statement
+/// loop, so it needs its own substitution; without it the variable reached
+/// DataFusion as an unbound placeholder. `$1` stays a *stage column* here.
+#[tokio::test]
+async fn copy_into_from_query_reads_session_variables() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE var_copy_target (i INTEGER)")
+        .await;
+    harness
+        .exec("CREATE STAGE var_copy_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("var_copy_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "i\n1\n2\n3\n");
+    harness.exec("SET keep_from = 2").await;
+
+    let copy = harness
+        .exec(
+            "COPY INTO var_copy_target FROM \
+             (SELECT $1::INT FROM @var_copy_stage WHERE $1::INT >= $keep_from)",
+        )
+        .await;
+    assert_eq!(column_names(&copy)[0], "FILE");
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let loaded = harness
+        .exec("SELECT i FROM var_copy_target ORDER BY i")
+        .await;
+    assert_eq!(
+        rows(&loaded),
+        vec![vec!["2".to_string()], vec!["3".to_string()]]
+    );
+}

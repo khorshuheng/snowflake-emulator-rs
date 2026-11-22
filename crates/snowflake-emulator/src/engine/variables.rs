@@ -226,7 +226,8 @@ fn timestamp_text(seconds: i64, nanos: u32, offset: bool, format: &str) -> Optio
 /// Snowflake `SHOW VARIABLES` parses as a bare `SHOW VARIABLES` and loses the
 /// filter. Returns `None` when the text is not a `SHOW VARIABLES`.
 pub fn parse_show_variables(sql: &str) -> Result<Option<Option<String>>, EmulatorError> {
-    let text = sql.trim().trim_end_matches(';').trim();
+    let text = strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
     let Some(rest) = strip_keyword(text, "SHOW") else {
         return Ok(None);
     };
@@ -268,22 +269,96 @@ pub fn unset_statement(name: &str) -> Statement {
     Statement::Set(Set::SingleAssignment {
         scope: None,
         hivevar: false,
-        // The name is split like any identifier, so `UNSET <schema>.<name>` is
-        // rejected where a schema variable would be assigned rather than becoming
-        // a variable whose name contains a dot.
-        variable: ObjectName(
-            identifier_parts(name)
-                .unwrap_or_else(|_| vec![ObjectNamePart::Identifier(Ident::new(name))]),
-        ),
+        variable: ObjectName(unset_name_parts(name)),
         values: Vec::new(),
     })
+}
+
+/// Split an `UNSET` name into identifier parts.
+///
+/// Deliberately not [`identifier_parts`]: those idents are quoted because the
+/// statement they end up in is re-serialised, while a variable name is resolved
+/// from the AST and never from statement text. The dot still separates a
+/// `<schema>.<name>` spelling, so it is rejected where a schema variable would be
+/// assigned instead of becoming a variable whose name contains a dot — and a
+/// quoted name stays quoted, so it is rejected as one.
+fn unset_name_parts(name: &str) -> Vec<ObjectNamePart> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for character in name.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            '.' if !quoted => parts.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    parts.push(current);
+    parts
+        .into_iter()
+        .map(|part| {
+            let ident = match part
+                .strip_prefix('"')
+                .and_then(|part| part.strip_suffix('"'))
+            {
+                Some(inner) => Ident::with_quote('"', inner),
+                None => Ident::new(part),
+            };
+            ObjectNamePart::Identifier(ident)
+        })
+        .collect()
+}
+
+/// Remove SQL comments from statement text, leaving quoted content alone.
+///
+/// `UNSET` and `SHOW VARIABLES` are recognised from the text (this dialect has no
+/// grammar for either), so a client that prefixes a comment — `/* app */ SHOW
+/// VARIABLES` — would otherwise fall through to the parser and fail.
+fn strip_comments(sql: &str) -> String {
+    let mut output = String::with_capacity(sql.len());
+    let mut characters = sql.chars().peekable();
+    let mut quoted = false;
+    while let Some(character) = characters.next() {
+        match character {
+            // Single and double quotes are tracked with one flag: a doubled quote
+            // closes and immediately reopens, which leaves the state correct.
+            '\'' | '"' => {
+                quoted = !quoted;
+                output.push(character);
+            }
+            '-' if !quoted && characters.peek() == Some(&'-') => {
+                for character in characters.by_ref() {
+                    if character == '\n' {
+                        output.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if !quoted && characters.peek() == Some(&'*') => {
+                characters.next();
+                while let Some(character) = characters.next() {
+                    if character == '*' && characters.peek() == Some(&'/') {
+                        characters.next();
+                        break;
+                    }
+                }
+                output.push(' ');
+            }
+            _ => output.push(character),
+        }
+    }
+    output
 }
 
 /// `UNSET <name> [, <name> …]` → the names, or `None` when the text is not an
 /// `UNSET`. Accepts the qualified spelling so that
 /// `UNSET <schema>.<name>` can be rejected where it is used.
 pub fn parse_unset(sql: &str) -> Result<Option<Vec<String>>, EmulatorError> {
-    let text = sql.trim().trim_end_matches(';').trim();
+    let text = strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
     let Some(rest) = strip_keyword(text, "UNSET") else {
         return Ok(None);
     };
@@ -382,6 +457,41 @@ pub fn variable_name(placeholder: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+/// Check a variable name against the two limits `sql-reference/sql/set` states.
+pub fn check_variable_name(name: &str) -> Result<(), EmulatorError> {
+    // "The identifier (that is, name) for a SQL variable is limited to 256
+    // characters."
+    if name.chars().count() > 256 {
+        return Err(EmulatorError::Sql(format!(
+            "Invalid variable name: '{name}' is longer than 256 characters"
+        )));
+    }
+    // "Variable names such as CURRENT or PUBLIC are reserved for future use by
+    // Snowflake and cannot be used."
+    if matches!(name, "CURRENT" | "PUBLIC") {
+        return Err(EmulatorError::Sql(format!(
+            "Invalid variable name '{name}': reserved for future use by Snowflake"
+        )));
+    }
+    Ok(())
+}
+
+/// The 16 KB limit on a string or binary variable value
+/// (`sql-reference/sql/set`: "The size of string or binary variables is limited
+/// to 16KB").
+pub const MAX_VALUE_BYTES: usize = 16 * 1024;
+
+/// Reject a value larger than the documented limit.
+pub fn check_value_size(kind: &LiteralKind, text: &str) -> Result<(), EmulatorError> {
+    if matches!(kind, LiteralKind::Text | LiteralKind::Binary) && text.len() > MAX_VALUE_BYTES {
+        return Err(EmulatorError::Sql(format!(
+            "Session variable value is too long: {} bytes, the limit is {MAX_VALUE_BYTES}",
+            text.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Rewrite one parsed statement: resolve `IDENTIFIER()`/`TABLE()` name
@@ -707,7 +817,14 @@ fn identifier_parts(text: &str) -> Result<Vec<ObjectNamePart>, EmulatorError> {
                 .and_then(|part| part.strip_suffix('"'))
             {
                 Some(inner) => Ident::with_quote('"', inner.replace("\"\"", "\"")),
-                None => Ident::new(part),
+                // Quoted even when the text looks like a plain name. The value is
+                // a *name*, not SQL: the statement is re-serialised before it is
+                // planned (`Engine::execute_query`), so an unquoted identifier
+                // carrying `--` or `;` becomes syntax — `DELETE FROM
+                // IDENTIFIER('<table> --') WHERE …` drops the filter and empties
+                // the table. Resolution is unchanged, because this engine treats a
+                // quoted identifier like any other name.
+                None => Ident::with_quote('"', part),
             };
             Ok(ObjectNamePart::Identifier(ident))
         })
@@ -875,7 +992,9 @@ mod tests {
                 &variables(&[("name", LiteralKind::Text, "table1")]),
             )
             .expect(sql);
-            assert_eq!(statement.to_string(), "SELECT * FROM table1", "{sql}");
+            // Every part is quoted: the text is a name, and the statement is
+            // re-serialised before it is planned.
+            assert_eq!(statement.to_string(), "SELECT * FROM \"table1\"", "{sql}");
         }
     }
 
@@ -885,8 +1004,20 @@ mod tests {
         rewrite_statement(&mut statement, &Variables::new()).expect("rewrites");
         assert_eq!(
             statement.to_string(),
-            "CREATE TABLE db.schema.\"My Table\" (i INT)"
+            "CREATE TABLE \"db\".\"schema\".\"My Table\" (i INT)"
         );
+    }
+
+    #[test]
+    fn an_identifier_value_cannot_become_syntax() {
+        // The unquoted form rendered `SELECT * FROM t --` and the comment ate the
+        // rest of the statement, including a `WHERE` clause.
+        for text in ["t --", "t; DROP TABLE x", "t) JOIN y"] {
+            let mut statement = parse(&format!("SELECT * FROM IDENTIFIER('{text}')"));
+            rewrite_statement(&mut statement, &Variables::new()).expect("rewrites");
+            let rendered = statement.to_string();
+            assert_eq!(rendered, format!("SELECT * FROM \"{text}\""));
+        }
     }
 
     #[test]

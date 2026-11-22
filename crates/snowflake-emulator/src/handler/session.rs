@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::catalog::validate_path_identifier;
 use crate::dto::session::{login_response, token_response};
 use crate::handler::extract_token;
+use crate::service::session::SessionLease;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, Default)]
@@ -158,17 +159,28 @@ pub async fn login(
                 _ => continue,
             };
             if let Err(error) = session.apply_parameter(name, &value) {
-                return Json(json!({
-                    "success": false,
-                    "message": error.to_string(),
-                }));
+                return failed_login(&state, session, &error.to_string()).await;
             }
         }
     }
     if let Err(error) = session.rebuild_context() {
-        return Json(json!({"success": false, "message": error.to_string()}));
+        return failed_login(&state, session, &error.to_string()).await;
     }
     Json(login_response(&session))
+}
+
+/// Answer a login that failed after its session was created.
+///
+/// `Sessions::create` registers the session before returning it, and a lease has
+/// no `Drop` that unregisters, so returning without closing would leave a session
+/// nobody can reach holding a slot until the idle reaper takes it (4 hours at the
+/// default). A client retrying a bad `session_parameters` value must not be able
+/// to fill the store that way.
+async fn failed_login(state: &AppState, session: SessionLease, message: &str) -> Json<Value> {
+    let token = session.token.clone();
+    drop(session);
+    state.sessions.close(&token).await;
+    Json(json!({"success": false, "message": message}))
 }
 
 pub async fn close_session(

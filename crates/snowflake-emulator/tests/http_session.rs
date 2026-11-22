@@ -14,6 +14,7 @@ use tower::ServiceExt;
 struct Server {
     _dir: TempDir,
     app: Router,
+    state: AppState,
 }
 
 async fn server(auth: AuthConfig) -> Server {
@@ -25,7 +26,8 @@ async fn server(auth: AuthConfig) -> Server {
     let state = AppState::new(config).await.unwrap();
     Server {
         _dir: dir,
-        app: routes::router(state),
+        app: routes::router(state.clone()),
+        state,
     }
 }
 
@@ -375,4 +377,29 @@ async fn unauthenticated_queries_are_isolated_per_request() {
         message.contains("anon") || message.to_lowercase().contains("not found"),
         "unexpected error: {value}"
     );
+}
+
+#[tokio::test]
+async fn a_login_that_fails_after_creating_its_session_leaves_nothing_behind() {
+    let server = server(AuthConfig::default()).await;
+    assert_eq!(server.state.sessions.count().await, 0);
+
+    // An invalid value for a parameter the emulator implements fails the login
+    // *after* the session has been created and registered.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/session/v1/login-request",
+        None,
+        json!({"data": {"LOGIN_NAME": "someone", "SESSION_PARAMETERS": {"WEEK_START": "99"}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], false);
+    // The failed attempt must not hold a session slot until the idle reaper.
+    assert_eq!(server.state.sessions.count().await, 0);
+
+    let value = login(&server.app, "someone", "anything").await;
+    assert_eq!(value["success"], true);
+    assert_eq!(server.state.sessions.count().await, 1);
 }

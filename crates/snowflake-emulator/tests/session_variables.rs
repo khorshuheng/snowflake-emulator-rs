@@ -391,3 +391,173 @@ async fn unset_of_a_qualified_name_is_rejected_like_the_assignment() {
         "Unsupported feature: schema variables (`emulator_db.public.name`) are not implemented"
     );
 }
+
+#[tokio::test]
+async fn identifier_text_is_a_name_and_never_syntax() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE ident_target (i INTEGER)").await;
+    harness
+        .exec("INSERT INTO ident_target VALUES (1), (2)")
+        .await;
+    harness.exec("SET hostile = 'ident_target --'").await;
+    // `IDENTIFIER()` text is a *name*. Before quoting it was re-serialised as
+    // part of the statement, so the comment marker swallowed the `WHERE` and the
+    // query returned both rows instead of failing on a table that does not exist.
+    let text = error(
+        &mut harness,
+        "SELECT COUNT(*) FROM IDENTIFIER($hostile) WHERE i = 1",
+    )
+    .await;
+    assert!(text.contains("ident_target --"), "{text}");
+    // The literal spelling has the same rule.
+    assert!(
+        harness
+            .try_exec("SELECT COUNT(*) FROM IDENTIFIER('ident_target --') WHERE i = 1")
+            .await
+            .is_err()
+    );
+    // A filtered DELETE must not become an unfiltered one.
+    assert!(
+        harness
+            .try_exec("DELETE FROM IDENTIFIER($hostile) WHERE i = 1")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        value(&mut harness, "SELECT COUNT(*) FROM ident_target").await,
+        "2"
+    );
+    // Quoting does not change resolution: a plain name, a qualified name and a
+    // case-sensitive quoted name all still reach their object.
+    harness.exec("SET plain = 'IDENT_TARGET'").await;
+    assert_eq!(
+        value(&mut harness, "SELECT COUNT(*) FROM IDENTIFIER($plain)").await,
+        "2"
+    );
+    assert_eq!(
+        value(
+            &mut harness,
+            "SELECT COUNT(*) FROM IDENTIFIER('emulator_db.public.ident_target')"
+        )
+        .await,
+        "2"
+    );
+}
+
+#[tokio::test]
+async fn a_variable_set_earlier_in_the_request_is_visible_to_later_statements() {
+    let mut harness = Harness::new().await;
+    // A variable defined by an earlier statement of the *same* request has to be
+    // substitutable: the rewrite runs per statement, not once for the request.
+    let result = harness.exec("SET earlier = 41; SELECT $earlier + 1").await;
+    assert_eq!(rows(&result), vec![vec!["42".to_string()]]);
+    // A reference before the definition is still the documented error.
+    assert_eq!(
+        error(&mut harness, "SELECT $later + 1; SET later = 1").await,
+        "Session variable '$later' does not exist."
+    );
+}
+
+#[tokio::test]
+async fn alter_session_validates_the_whole_list_before_applying_any_of_it() {
+    let mut harness = Harness::new().await;
+    // `WEEK_START = 3` (Wednesday-first) moves 2024-01-01 into the previous week,
+    // so it is distinguishable from the default — unlike `WEEK_START = 1`, which
+    // happens to give the same week number as the default here.
+    let before = value(&mut harness, "SELECT WEEKOFYEAR('2024-01-01'::DATE)").await;
+    assert_eq!(before, "1");
+    let with_wednesday = "SELECT WEEKOFYEAR('2024-01-01'::DATE)";
+    assert_eq!(
+        error(
+            &mut harness,
+            "ALTER SESSION SET WEEK_START = 3, AUTOCOMMIT = FALSE"
+        )
+        .await,
+        "Unsupported feature: the session parameter AUTOCOMMIT is not implemented"
+    );
+    assert_eq!(value(&mut harness, with_wednesday).await, "1");
+    // An invalid value later in the list is the same.
+    assert!(
+        harness
+            .try_exec("ALTER SESSION SET WEEK_START = 3, TWO_DIGIT_CENTURY_START = 1")
+            .await
+            .is_err()
+    );
+    assert_eq!(value(&mut harness, with_wednesday).await, "1");
+    // `UNSET` is validated the same way.
+    harness.exec("ALTER SESSION SET WEEK_START = 3").await;
+    assert_eq!(value(&mut harness, with_wednesday).await, "52");
+    assert!(
+        harness
+            .try_exec("ALTER SESSION UNSET WEEK_START, AUTOCOMMIT")
+            .await
+            .is_err()
+    );
+    assert_eq!(value(&mut harness, with_wednesday).await, "52");
+}
+
+#[tokio::test]
+async fn a_comment_does_not_hide_unset_or_show_variables() {
+    let mut harness = Harness::new().await;
+    harness.exec("SET commented = 1").await;
+    // Both statements are recognised from the text, so a client that prefixes a
+    // comment used to fall through to the parser / DataFusion.
+    let shown = rows(
+        &harness
+            .exec("/* app */ SHOW VARIABLES LIKE 'COMMENT%'")
+            .await,
+    );
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0][3], "COMMENTED");
+    let shown = rows(
+        &harness
+            .exec("SHOW VARIABLES LIKE 'COMMENT%' -- trailing")
+            .await,
+    );
+    assert_eq!(shown.len(), 1);
+    harness.exec("/* app */ UNSET commented -- trailing").await;
+    assert!(rows(&harness.exec("SHOW VARIABLES").await).is_empty());
+}
+
+#[tokio::test]
+async fn a_quoted_variable_name_is_rejected_because_it_could_not_be_read() {
+    let mut harness = Harness::new().await;
+    // `$<name>` has no quoted form, so storing `MIXED CASE` would define a
+    // variable nothing can reference.
+    assert_eq!(
+        error(&mut harness, "SET \"Mixed Case\" = 5").await,
+        "Unsupported feature: quoted session variable names are not implemented: `\"Mixed Case\"` could not be referenced"
+    );
+    assert!(harness.try_exec("UNSET \"Mixed Case\"").await.is_err());
+}
+
+#[tokio::test]
+async fn the_comma_separated_set_points_at_the_documented_form() {
+    let mut harness = Harness::new().await;
+    assert_eq!(
+        error(&mut harness, "SET first = 1, second = 2").await,
+        "SET assigns one value per variable; use SET (a, b) = (1, 2) to assign several at once"
+    );
+}
+
+#[tokio::test]
+async fn documented_variable_limits_are_enforced() {
+    let mut harness = Harness::new().await;
+    // "The size of string or binary variables is limited to 16KB"
+    // (`sql-reference/sql/set`); this engine counts the UTF-8 bytes.
+    let big = "x".repeat(16 * 1024 + 1);
+    let text = error(&mut harness, &format!("SET big_value = '{big}'")).await;
+    assert!(text.contains("the limit is 16384"), "{text}");
+    let fits = "x".repeat(16 * 1024);
+    harness.exec(&format!("SET fits_value = '{fits}'")).await;
+    // "Variable names such as CURRENT or PUBLIC are reserved for future use by
+    // Snowflake and cannot be used."
+    assert_eq!(
+        error(&mut harness, "SET CURRENT = 1").await,
+        "Invalid variable name 'CURRENT': reserved for future use by Snowflake"
+    );
+    assert_eq!(
+        error(&mut harness, "SET PUBLIC = 1").await,
+        "Invalid variable name 'PUBLIC': reserved for future use by Snowflake"
+    );
+}

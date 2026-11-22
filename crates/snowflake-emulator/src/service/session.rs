@@ -255,6 +255,14 @@ impl SessionManager {
     }
 
     /// Close a session by session token or master token.
+    /// How many sessions are registered.
+    ///
+    /// A login that fails after `create` must leave nothing behind; the test for
+    /// that asserts this count instead of guessing from capacity behaviour.
+    pub async fn count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
     pub async fn close(&self, token: &str) -> bool {
         let entry = {
             let mut sessions = self.sessions.write().await;

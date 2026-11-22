@@ -25,6 +25,150 @@ fn format_family(name: &str) -> (bool, bool) {
 }
 use crate::model::types::TimestampTypeMapping;
 
+/// Validate a date/time format parameter value.
+///
+/// Shared by the setter and by `parameter_update`, so `ALTER SESSION SET …,
+/// DATE_OUTPUT_FORMAT = …` rejects a bad format before any earlier option is
+/// applied.
+fn check_date_time_format(
+    name: &str,
+    value: &str,
+    input: bool,
+) -> Result<(), crate::error::EmulatorError> {
+    let trimmed = value.trim();
+    if input && trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(());
+    }
+    let format = crate::engine::dt_format::Format::parse(trimmed).map_err(|error| {
+        crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}': {error}"))
+    })?;
+    // A format has to describe the value it formats: a `TIME` format without a
+    // time element renders an empty column for the whole session, which is worse
+    // than refusing the parameter.
+    let (needs_date, needs_time) = format_family(name);
+    if (needs_date && !format.has_date()) || (needs_time && !format.has_time()) {
+        let what = match (needs_date, needs_time) {
+            (true, true) => "a date and a time element",
+            (true, false) => "a date element",
+            _ => "a time element",
+        };
+        return Err(crate::error::EmulatorError::Sql(format!(
+            "Invalid {name} '{value}': needs {what}"
+        )));
+    }
+    Ok(())
+}
+
+/// A validated session-parameter assignment.
+///
+/// Validation (`parameter_update`) is separate from application
+/// (`Session::apply_update`) so a multi-option `ALTER SESSION` can reject the
+/// whole list before the first option takes effect.
+#[derive(Debug)]
+enum ParameterUpdate<'a> {
+    Timezone(&'a str),
+    TimestampTypeMapping(TimestampTypeMapping),
+    WeekStart(u8),
+    WeekOfYearPolicy(u8),
+    TwoDigitCenturyStart(i32),
+    ErrorOnNondeterministicMerge(bool),
+    ErrorOnNondeterministicUpdate(bool),
+    DateTimeFormat {
+        name: String,
+        value: &'a str,
+        input: bool,
+    },
+}
+
+/// Validate one `name = value` pair; `None` when `name` is not a parameter this
+/// emulator implements.
+///
+/// The values are parsed here, not in the setters, so validation can run without
+/// touching the session.
+fn parameter_update<'a>(
+    name: &str,
+    value: &'a str,
+) -> Result<Option<ParameterUpdate<'a>>, crate::error::EmulatorError> {
+    let name = name.to_uppercase();
+    let update = match name.as_str() {
+        "TIMEZONE" => ParameterUpdate::Timezone(value),
+        "TIMESTAMP_TYPE_MAPPING" => {
+            let mapping = TimestampTypeMapping::parse(value).ok_or_else(|| {
+                crate::error::EmulatorError::Sql(format!(
+                    "Invalid TIMESTAMP_TYPE_MAPPING '{value}'; expected TIMESTAMP_NTZ, TIMESTAMP_LTZ, or TIMESTAMP_TZ"
+                ))
+            })?;
+            ParameterUpdate::TimestampTypeMapping(mapping)
+        }
+        "ERROR_ON_NONDETERMINISTIC_UPDATE" => ParameterUpdate::ErrorOnNondeterministicUpdate(
+            parse_boolean("ERROR_ON_NONDETERMINISTIC_UPDATE", value)?,
+        ),
+        "ERROR_ON_NONDETERMINISTIC_MERGE" => ParameterUpdate::ErrorOnNondeterministicMerge(
+            parse_boolean("ERROR_ON_NONDETERMINISTIC_MERGE", value)?,
+        ),
+        "WEEK_START" => {
+            let start = parse_integer("WEEK_START", value, 0, 7, "an integer from 0 to 7")?;
+            ParameterUpdate::WeekStart(start as u8)
+        }
+        "WEEK_OF_YEAR_POLICY" => {
+            let policy = parse_integer("WEEK_OF_YEAR_POLICY", value, 0, 1, "0 or 1")?;
+            ParameterUpdate::WeekOfYearPolicy(policy as u8)
+        }
+        "TWO_DIGIT_CENTURY_START" => {
+            let start = parse_integer(
+                "TWO_DIGIT_CENTURY_START",
+                value,
+                1900,
+                2100,
+                "an integer from 1900 to 2100",
+            )?;
+            ParameterUpdate::TwoDigitCenturyStart(start as i32)
+        }
+        name if crate::engine::date_time_format_parameter(name).is_some() => {
+            let input = matches!(
+                crate::engine::date_time_format_parameter(name),
+                Some(crate::engine::DateTimeFormatKind::Input)
+            );
+            check_date_time_format(name, value, input)?;
+            ParameterUpdate::DateTimeFormat {
+                name: name.to_string(),
+                value,
+                input,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(update))
+}
+
+fn parse_boolean(name: &str, value: &str) -> Result<bool, crate::error::EmulatorError> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "TRUE" | "1" => Ok(true),
+        "FALSE" | "0" => Ok(false),
+        other => Err(crate::error::EmulatorError::Sql(format!(
+            "Invalid {name} '{other}'; expected TRUE or FALSE"
+        ))),
+    }
+}
+
+fn parse_integer(
+    name: &str,
+    value: &str,
+    minimum: i64,
+    maximum: i64,
+    expected: &str,
+) -> Result<i64, crate::error::EmulatorError> {
+    let parsed = value.trim().parse::<i64>().map_err(|_| {
+        crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}'; expected {expected}"))
+    })?;
+    if !(minimum..=maximum).contains(&parsed) {
+        return Err(crate::error::EmulatorError::Sql(format!(
+            "Invalid {name} '{value}'; expected {expected}"
+        )));
+    }
+    Ok(parsed)
+}
+
 pub struct Session {
     /// Current session token. Rotated by `POST /session/token-request`.
     pub token: String,
@@ -277,27 +421,8 @@ impl Session {
         value: &str,
         input: bool,
     ) -> Result<(), crate::error::EmulatorError> {
-        let trimmed = value.trim();
-        if !(input && trimmed.eq_ignore_ascii_case("auto")) {
-            let format = crate::engine::dt_format::Format::parse(trimmed).map_err(|error| {
-                crate::error::EmulatorError::Sql(format!("Invalid {name} '{value}': {error}"))
-            })?;
-            // A format has to describe the value it formats: a `TIME` format
-            // without a time element renders an empty column for the whole
-            // session, which is worse than refusing the parameter.
-            let (needs_date, needs_time) = format_family(name);
-            if (needs_date && !format.has_date()) || (needs_time && !format.has_time()) {
-                let what = match (needs_date, needs_time) {
-                    (true, true) => "a date and a time element",
-                    (true, false) => "a date element",
-                    _ => "a time element",
-                };
-                return Err(crate::error::EmulatorError::Sql(format!(
-                    "Invalid {name} '{value}': needs {what}"
-                )));
-            }
-        }
-        let value = trimmed.to_string();
+        check_date_time_format(name, value, input)?;
+        let value = value.trim().to_string();
         match name {
             "DATE_OUTPUT_FORMAT" => self.date_time.date_output = value,
             "TIME_OUTPUT_FORMAT" => self.date_time.time_output = value,
@@ -389,40 +514,76 @@ impl Session {
         name: &str,
         value: &str,
     ) -> Result<bool, crate::error::EmulatorError> {
-        let name = name.to_uppercase();
-        match name.as_str() {
-            "TIMEZONE" => self.set_timezone(value)?,
-            "TIMESTAMP_TYPE_MAPPING" => {
-                let mapping = TimestampTypeMapping::parse(value).ok_or_else(|| {
-                    crate::error::EmulatorError::Sql(format!(
-                        "Invalid TIMESTAMP_TYPE_MAPPING '{value}'; expected TIMESTAMP_NTZ, TIMESTAMP_LTZ, or TIMESTAMP_TZ"
-                    ))
-                })?;
-                self.set_timestamp_type_mapping(mapping)?;
+        match parameter_update(name, value)? {
+            Some(update) => {
+                self.apply_update(update)?;
+                Ok(true)
             }
-            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
-                self.set_error_on_nondeterministic_update(value)?
-            }
-            "WEEK_START" => self.set_week_start(value)?,
-            "WEEK_OF_YEAR_POLICY" => self.set_week_of_year_policy(value)?,
-            "ERROR_ON_NONDETERMINISTIC_MERGE" => self.set_error_on_nondeterministic_merge(value)?,
-            name if crate::engine::date_time_format_parameter(name).is_some() => {
-                let input = matches!(
-                    crate::engine::date_time_format_parameter(name),
-                    Some(crate::engine::DateTimeFormatKind::Input)
-                );
-                self.set_date_time_format(name, value, input)?;
-            }
-            "TWO_DIGIT_CENTURY_START" => self.set_two_digit_century_start(value)?,
-            _ => return Ok(false),
+            None => Ok(false),
         }
-        Ok(true)
+    }
+
+    /// Validate a parameter assignment without applying it.
+    ///
+    /// `ALTER SESSION SET a = 1, b = 2` has to reject an unknown name or an
+    /// invalid value *before* the first option takes effect, so the caller
+    /// validates the whole list and then applies it (or never applies it).
+    pub fn validate_parameter(
+        &self,
+        name: &str,
+        value: &str,
+    ) -> Result<bool, crate::error::EmulatorError> {
+        Ok(parameter_update(name, value)?.is_some())
+    }
+
+    /// Whether [`Self::reset_parameter`] can restore this name.
+    pub fn knows_parameter(name: &str) -> bool {
+        matches!(
+            name,
+            "TIMEZONE"
+                | "TIMESTAMP_TYPE_MAPPING"
+                | "ERROR_ON_NONDETERMINISTIC_UPDATE"
+                | "WEEK_START"
+                | "WEEK_OF_YEAR_POLICY"
+                | "ERROR_ON_NONDETERMINISTIC_MERGE"
+                | "TWO_DIGIT_CENTURY_START"
+        ) || crate::engine::date_time_format_parameter(name).is_some()
+    }
+
+    fn apply_update(
+        &mut self,
+        update: ParameterUpdate<'_>,
+    ) -> Result<(), crate::error::EmulatorError> {
+        match update {
+            ParameterUpdate::Timezone(value) => self.set_timezone(value)?,
+            ParameterUpdate::TimestampTypeMapping(mapping) => {
+                self.set_timestamp_type_mapping(mapping)?
+            }
+            ParameterUpdate::WeekStart(value) => self.week_start = value,
+            ParameterUpdate::WeekOfYearPolicy(value) => self.week_of_year_policy = value,
+            ParameterUpdate::TwoDigitCenturyStart(value) => {
+                self.date_time.two_digit_century_start = value
+            }
+            ParameterUpdate::ErrorOnNondeterministicMerge(value) => {
+                self.error_on_nondeterministic_merge = value
+            }
+            ParameterUpdate::ErrorOnNondeterministicUpdate(value) => {
+                self.error_on_nondeterministic_update = value
+            }
+            ParameterUpdate::DateTimeFormat { name, value, input } => {
+                self.set_date_time_format(&name, value, input)?
+            }
+        }
+        Ok(())
     }
 
     /// Restore one session parameter to its default; `Ok(false)` when the name
     /// is not a parameter this emulator implements.
     pub fn reset_parameter(&mut self, name: &str) -> Result<bool, crate::error::EmulatorError> {
         let name = name.to_uppercase();
+        if !Self::knows_parameter(&name) {
+            return Ok(false);
+        }
         match name.as_str() {
             "TIMEZONE" => {
                 let value = self.default_timezone.clone();
@@ -469,7 +630,8 @@ impl Session {
                 }
             }
             "TWO_DIGIT_CENTURY_START" => self.date_time.two_digit_century_start = 1970,
-            _ => return Ok(false),
+            // `knows_parameter` already rejected every other name.
+            _ => {}
         }
         Ok(true)
     }

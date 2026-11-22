@@ -66,8 +66,9 @@ use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
     CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
-    IdentityPropertyOrder, ObjectName, ObjectType, SchemaName, SelectItem, Set, SetExpr, SqlOption,
-    Statement, TableConstraint, TableFactor, Use, Value as SqlValue, VisitMut, VisitorMut,
+    IdentityPropertyOrder, ObjectName, ObjectNamePart, ObjectType, SchemaName, SelectItem, Set,
+    SetExpr, SqlOption, Statement, TableConstraint, TableFactor, Use, Value as SqlValue, VisitMut,
+    VisitorMut,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -525,6 +526,10 @@ impl Engine {
                     .await;
             }
             let mut query = copy.query.clone();
+            // The `(SELECT …)` source never reaches the statement loop below, so
+            // its `$<name>` references are substituted here. Without this a
+            // variable in the transform subquery failed as an unbound placeholder.
+            variables::rewrite_statement(&mut query, &session.variables)?;
             let stage_tables = stage_scan::attach(&self.catalog, session, &mut query).await?;
             let outcome = self
                 .copy_into_from_query(
@@ -670,20 +675,11 @@ impl Engine {
             }
             piece_ranges.push((start, statements.len(), None));
         }
-        // Session variables first: `$<name>` has to become its value before the
-        // numeric rewrites (they match literal syntax) or DataFusion (which would
-        // read `$name` as an unbound placeholder) see the statement.
-        for statement in statements.iter_mut() {
-            variables::rewrite_statement(statement, &session.variables)?;
-        }
-        // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
-        // cast targets, exponent literals, temporal cast targets, the numeric
-        // operators and the functions the planner has no signature for. Applied
-        // once here so every statement path (select, insert, update, CTAS,
-        // describe) sees it.
-        for statement in statements.iter_mut() {
-            num_rewrite::rewrite_statement(statement)?;
-        }
+        // The per-statement rewrites (session variables, then the numeric syntax
+        // DataFusion cannot plan) run in `run_piece`, one statement at a time: a
+        // variable can be defined by an earlier statement of the same request
+        // (`SET a = 1; SELECT $a`), so both passes have to happen just before the
+        // statement runs and not once for the whole request.
         if statements.is_empty() {
             return Ok(QueryResult::empty(
                 Uuid::new_v4().to_string(),
@@ -938,6 +934,16 @@ impl Engine {
             }
         }
         for (offset, statement) in statements.iter_mut().enumerate() {
+            // `$<name>` becomes its value here, not once for the whole request: a
+            // `SET` earlier in the same request has to be visible to the
+            // statements that follow it, exactly as it would be in two requests.
+            variables::rewrite_statement(statement, &session.variables)?;
+            // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
+            // cast targets, exponent literals, temporal cast targets, the numeric
+            // operators and the functions the planner has no signature for. Runs
+            // after the substitution, so a value the substitution inserts (a
+            // `TIMESTAMP_NTZ` cast, for example) is normalised like a written one.
+            num_rewrite::rewrite_statement(statement)?;
             let or_alter = or_alter_flags.get(offset).copied().unwrap_or(false);
             let clone_clause = clone_clauses
                 .get(offset)
@@ -1557,12 +1563,15 @@ impl Engine {
         set: bool,
         options: &KeyValueOptions,
     ) -> Result<QueryResult, EmulatorError> {
+        // Validate the whole list first, then apply it: `ALTER SESSION SET
+        // TIMEZONE = 'UTC', AUTOCOMMIT = FALSE` must not change the timezone and
+        // then fail. A parameter this emulator does not implement is an error
+        // rather than a silent no-op — Snowflake rejects a name that is not a
+        // parameter, and accepting `AUTOCOMMIT = FALSE` while doing nothing is
+        // worse than saying so.
+        let mut to_apply: Vec<(String, String)> = Vec::with_capacity(options.options.len());
         for option in &options.options {
             let name = option.option_name.to_uppercase();
-            // A parameter this emulator does not implement is an error rather
-            // than a silent no-op: Snowflake rejects a name that is not a
-            // parameter, and accepting `ALTER SESSION SET AUTOCOMMIT = FALSE`
-            // while doing nothing is worse than saying so.
             let known = if set {
                 let value = session_option_value(option).ok_or_else(|| {
                     EmulatorError::Sql(format!(
@@ -1570,14 +1579,33 @@ impl Engine {
                         option.option_name
                     ))
                 })?;
-                session.apply_parameter(&name, &value)?
+                session.validate_parameter(&name, &value)?
             } else {
-                session.reset_parameter(&name)?
+                Session::knows_parameter(&name)
             };
             if !known {
                 return Err(EmulatorError::Unsupported(format!(
                     "the session parameter {name} is not implemented"
                 )));
+            }
+            if set {
+                // `validate_parameter` only accepted a name that has a value.
+                if let Some(value) = session_option_value(option) {
+                    to_apply.push((name, value));
+                }
+            }
+        }
+        for (name, value) in &to_apply {
+            if !session.apply_parameter(name, value)? {
+                return Err(EmulatorError::Unsupported(format!(
+                    "the session parameter {name} is not implemented"
+                )));
+            }
+        }
+        if !set {
+            for option in &options.options {
+                let name = option.option_name.to_uppercase();
+                session.reset_parameter(&name)?;
             }
         }
         Ok(QueryResult::status(
@@ -1619,8 +1647,12 @@ impl Engine {
                     return Ok(status());
                 }
                 let [value] = values.as_slice() else {
+                    // `SET a = 1, b = 2` parses as one assignment with two values.
+                    // Snowflake documents only the parenthesised multi-assignment,
+                    // so point at it rather than reporting a value-count rule.
                     return Err(EmulatorError::Sql(
-                        "SET takes exactly one value per variable".to_string(),
+                        "SET assigns one value per variable; use SET (a, b) = (1, 2) to assign several at once"
+                            .to_string(),
                     ));
                 };
                 self.assign_variables(
@@ -1773,6 +1805,7 @@ impl Engine {
                 let text = variables::value_text(array.as_ref(), 0, &kind)?;
                 (kind, text)
             };
+            variables::check_value_size(&kind, &text)?;
             let (literal, type_name) = variables::literal_for(&kind, &text)?;
             evaluated.push((literal, text, type_name));
         }
@@ -1821,6 +1854,11 @@ impl Engine {
                 variable.type_name().to_string(),
                 String::new(),
             ]);
+            // `SHOW` returns "a maximum of ten thousand records"
+            // (`sql-reference/sql/show-variables`, usage notes).
+            if rows.len() == SHOW_ROW_LIMIT {
+                break;
+            }
         }
         Ok(string_result(
             StatementKind::Show,
@@ -7733,6 +7771,10 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
     )
 }
 
+/// "The command returns a maximum of ten thousand records" — the limit every
+/// `SHOW` shares (`sql-reference/sql/show-variables`, usage notes).
+const SHOW_ROW_LIMIT: usize = 10_000;
+
 fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) -> QueryResult {
     let fields = names
         .iter()
@@ -7853,14 +7895,18 @@ fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError>
             "schema variables (`{variable}`) are not implemented"
         )));
     }
-    let name = parts[0].to_uppercase();
-    // "The identifier (that is, name) for a SQL variable is limited to 256
-    // characters" (`sql-reference/sql/set`).
-    if name.chars().count() > 256 {
-        return Err(EmulatorError::Sql(format!(
-            "Invalid variable name: '{name}' is longer than 256 characters"
+    // `$<name>` cannot carry a quoted name (`$"Mixed Case"` is not a placeholder),
+    // so accepting `SET "Mixed Case" = 1` would define a variable nothing can
+    // read. Reject it instead of storing an unreachable one.
+    if variable.0.iter().any(
+        |part| matches!(part, ObjectNamePart::Identifier(ident) if ident.quote_style.is_some()),
+    ) {
+        return Err(EmulatorError::Unsupported(format!(
+            "quoted session variable names are not implemented: `{variable}` could not be referenced"
         )));
     }
+    let name = parts[0].to_uppercase();
+    variables::check_variable_name(&name)?;
     Ok(name)
 }
 

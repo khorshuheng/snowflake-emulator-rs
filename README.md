@@ -51,15 +51,18 @@ Implemented:
 - Session **variables** (`SET`, `SET (a, b) = (…, …)`, `UNSET`, `SHOW VARIABLES
   [LIKE …]`, `$name`, `GETVARIABLE(...)`, and `IDENTIFIER(...)`/`TABLE(...)` name
   arguments). A variable keeps the type its expression produces, so `$v + 1` is
-  arithmetic on the value, and it lives exactly as long as its session. See
+  arithmetic on the value, and it lives exactly as long as its session; the
+  documented name and 16 KB value limits apply, and an `IDENTIFIER()` argument is
+  always resolved as a name, never as SQL. See
   [docs/session-variables.md](docs/session-variables.md)
 - Session **parameters** from `ALTER SESSION SET`/`UNSET` (`TIMEZONE`,
   `TIMESTAMP_TYPE_MAPPING`, the `WEEK_*`, `TWO_DIGIT_CENTURY_START` and
   `ERROR_ON_NONDETERMINISTIC_*` settings, and the date/time input and output
   formats) and from the login request's `SESSION_PARAMETERS`, which clients send
   instead of `ALTER SESSION`. A parameter the emulator does not implement is an
-  error rather than a silent no-op, and the login response echoes the session's
-  live values so the driver caches the right ones
+  error rather than a silent no-op, the whole `ALTER SESSION` list is validated
+  before any option is applied, and the login response echoes the session's live
+  values so the driver caches the right ones
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
