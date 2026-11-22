@@ -174,16 +174,17 @@ async fn show_variables_filters_case_insensitively_and_lists_by_name() {
     let all = harness.exec("SHOW VARIABLES").await;
     assert_eq!(
         column_names(&all),
-        // Upper-cased like every other `SHOW` in this emulator (`SHOW TABLES`
-        // reports `NAME`, `DATABASE_NAME`); Snowflake returns them lower-case.
+        // Snowflake's own labels, lower-case: "the output column names for SHOW
+        // commands are in lowercase", which is why the doc example is
+        // `SELECT "value"` (`sql-reference/sql/show-variables`).
         vec![
-            "SESSION_ID",
-            "CREATED_ON",
-            "UPDATED_ON",
-            "NAME",
-            "VALUE",
-            "TYPE",
-            "COMMENT",
+            "session_id",
+            "created_on",
+            "updated_on",
+            "name",
+            "value",
+            "type",
+            "comment",
         ]
     );
     // The rows are in name order, as Snowflake's output is.

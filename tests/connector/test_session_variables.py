@@ -43,15 +43,17 @@ def test_show_variables_declares_a_type_the_driver_can_parse(connection):
     cursor = connection.cursor()
     cursor.execute("SET shown = 10")
     cursor.execute("SHOW VARIABLES LIKE 'SHOWN'")
+    # Snowflake's own lower-case labels: `SELECT "value"` (quoted) is the
+    # documented way to read one, and `dict(zip(...))`/pandas keys follow.
     names = [column.name for column in cursor.description]
     assert names == [
-        "SESSION_ID",
-        "CREATED_ON",
-        "UPDATED_ON",
-        "NAME",
-        "VALUE",
-        "TYPE",
-        "COMMENT",
+        "session_id",
+        "created_on",
+        "updated_on",
+        "name",
+        "value",
+        "type",
+        "comment",
     ]
     # Every column is declared VARCHAR (type code 2), so the driver hands back
     # strings rather than failing to parse one against a narrower type.
@@ -61,6 +63,18 @@ def test_show_variables_declares_a_type_the_driver_can_parse(connection):
     assert row[4] == "10"
     assert row[5] == "fixed"
     cursor.execute("UNSET shown")
+
+    # The payoff of the lower-case labels: a client that addresses the column by
+    # name finds it. With `VALUE` this row lookup silently returned None.
+    import snowflake.connector
+
+    dict_cursor = connection.cursor(snowflake.connector.DictCursor)
+    dict_cursor.execute("SET shown = 10")
+    dict_cursor.execute("SHOW VARIABLES LIKE 'SHOWN'")
+    by_name = dict_cursor.fetchone()
+    assert by_name["name"] == "SHOWN"
+    assert by_name["value"] == "10"
+    dict_cursor.execute("UNSET shown")
 
 
 def test_variables_are_private_to_their_session(connector_factory):

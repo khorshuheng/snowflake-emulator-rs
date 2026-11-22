@@ -50,7 +50,9 @@ Implemented:
   tree and dropped when the session ends, while `TRANSIENT` tables stay durable
 - Session **variables** (`SET`, `SET (a, b) = (…, …)`, `UNSET`, `SHOW VARIABLES
   [LIKE …]`, `$name`, `GETVARIABLE(...)`, and `IDENTIFIER(...)`/`TABLE(...)` name
-  arguments). A variable keeps the type its expression produces, so `$v + 1` is
+  arguments). `SHOW`/`DESCRIBE`/`COPY INTO`/`LIST` results and the `status` row use
+  Snowflake's lower-case labels (`value`, `file`, `status`), while a column the
+  user names keeps identifier casing (`SELECT 1 AS x` → `X`). A variable keeps the type its expression produces, so `$v + 1` is
   arithmetic on the value, and it lives exactly as long as its session; the
   documented name and 16 KB value limits apply, and an `IDENTIFIER()` argument is
   always resolved as a name, never as SQL. See

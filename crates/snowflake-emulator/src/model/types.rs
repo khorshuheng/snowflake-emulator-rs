@@ -712,8 +712,23 @@ pub struct ResultColumn {
 }
 
 impl ResultColumn {
+    /// A column the *user* named: an unquoted identifier is reported upper-case,
+    /// as Snowflake reports `SELECT 1 AS x` as `X`.
     pub fn from_arrow(name: &str, data_type: &DataType, nullable: bool) -> Self {
-        let name = snowflake_name(name);
+        Self::literal(&snowflake_name(name), data_type, nullable)
+    }
+
+    /// A column Snowflake names *itself*, reported verbatim.
+    ///
+    /// `SHOW`, `DESCRIBE`, `COPY INTO`, `LIST` and the statement-status row use
+    /// lower-case literal labels (`status`, `file`, `rows_parsed`,
+    /// `number of rows inserted`), not identifiers: the documented way to read a
+    /// `SHOW VARIABLES` column is `SELECT "value"` precisely because the label is
+    /// lower-case (`sql-reference/sql/show-variables`, usage notes). Running these
+    /// through [`snowflake_name`] would report `VALUE`, which name-addressed client
+    /// code (`DictCursor`, pandas labels, `description[i].name`) then misses.
+    pub fn literal(name: &str, data_type: &DataType, nullable: bool) -> Self {
+        let name = name.to_string();
         let (wire_type, precision, scale, length) = match data_type {
             DataType::Int8
             | DataType::Int16

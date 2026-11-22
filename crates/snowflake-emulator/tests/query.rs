@@ -2023,3 +2023,72 @@ async fn qualify_is_rejected_in_a_row_source_alias() {
         .await;
     assert_eq!(rows(&result).len(), 2);
 }
+
+/// Snowflake's own labels are lower-case; a column the user names keeps
+/// identifier casing.
+///
+/// The first rule is why `sql-reference/sql/show-variables` says to post-process a
+/// `SHOW` result with `SELECT "value"` — a quoted, lower-case name. Reporting
+/// `VALUE` instead breaks every client that addresses the column by name
+/// (`DictCursor` keys, pandas labels, `description[i].name`), while positional
+/// access hides the difference.
+#[tokio::test]
+async fn system_labels_are_lower_case_and_user_aliases_are_not() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE label_probe (i INTEGER)").await;
+    harness.exec("INSERT INTO label_probe VALUES (1)").await;
+
+    // Every label of every metadata result, not just the first column.
+    for sql in [
+        "SHOW TABLES",
+        "SHOW DATABASES",
+        "SHOW SCHEMAS",
+        "SHOW STAGES",
+        "DESCRIBE TABLE label_probe",
+    ] {
+        let names = column_names(&harness.exec(sql).await);
+        assert!(
+            names.iter().all(|name| name == &name.to_lowercase()),
+            "{sql}: {names:?} must be Snowflake's lower-case labels"
+        );
+    }
+    assert_eq!(
+        column_names(&harness.exec("SHOW DATABASES").await),
+        vec!["name"]
+    );
+    assert_eq!(
+        column_names(&harness.exec("DESCRIBE TABLE label_probe").await)[..4],
+        ["name", "type", "kind", "null?"]
+    );
+    // The statement-status row and the DML counts are labels too.
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("CREATE OR REPLACE TABLE label_status (i INTEGER)")
+                .await
+        ),
+        vec!["status"]
+    );
+    assert_eq!(
+        column_names(&harness.exec("INSERT INTO label_probe VALUES (2)").await),
+        vec!["number of rows inserted"]
+    );
+
+    // A column the user names is an identifier, so an unquoted alias is
+    // upper-cased exactly as Snowflake reports `SELECT 1 AS x` as `X`.
+    assert_eq!(
+        column_names(&harness.exec("SELECT i AS mixed FROM label_probe").await),
+        vec!["MIXED"]
+    );
+    // An Information Schema column is a real, upper-case column name — the
+    // opposite side of the rule, and the reason this change touches only the
+    // engine's own labels.
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("SELECT table_name FROM information_schema.tables")
+                .await
+        ),
+        vec!["TABLE_NAME"]
+    );
+}

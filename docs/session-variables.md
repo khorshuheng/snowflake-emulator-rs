@@ -99,8 +99,16 @@ recognised; before that they fell through to the parser / DataFusion.
 
 `SHOW VARIABLES [ LIKE '<pattern>' ]` is in `sqlparser` only for MySQL and the
 generic dialect, so the filter is read from the text as well and the statement is
-built directly. It returns at most 10 000 rows, the cap `SHOW` documents. The columns are the ones the docs' example prints —
-`session_id`, `created_on`, `updated_on`, `name`, `value`, `type`, `comment` —
+built directly. It returns at most 10 000 rows, the cap `SHOW` documents. The
+columns are the ones the docs' example prints — `session_id`, `created_on`,
+`updated_on`, `name`, `value`, `type`, `comment`, **in that lower-case spelling**:
+"the output column names for SHOW commands are in lowercase", which is why the
+page's post-processing example is `SELECT "value"` [docs]. Snowflake's own labels
+(SHOW, `DESCRIBE`, `COPY INTO`, `LIST`, the `status` row, the DML counts) are
+reported verbatim; only a column the *user* names goes through the identifier
+rule that upper-cases an unquoted alias. Reporting `VALUE` instead broke every
+name-addressed client (a `DictCursor` `row["value"]`, a pandas label,
+`description[i].name`) while positional access hid the difference [backed].
 with `type` reusing the emulator's existing wire-type vocabulary (`fixed`,
 `text`, `boolean`, `date`, `time`, `timestamp_ntz`, …, the same strings
 `ResultColumn` reports), and `created_on`/`updated_on` rendered as
@@ -192,7 +200,6 @@ so a client caches what the session actually has — the connector renders
 | Gap | Why / what happens |
 |---|---|
 | `SHOW PARAMETERS [IN SESSION]` | Not implemented (DataFusion's `SHOW [VARIABLE]` planning error). The values are visible through the login response and `INFORMATION_SCHEMA`-free `SHOW VARIABLES` only for *variables*. |
-| `SHOW VARIABLES` column names are upper-cased | Every `SHOW` in this emulator upper-cases its column names (`SHOW TABLES` reports `NAME`), and `tests/connector/test_core_compat.py` pins that. Snowflake returns SHOW output columns in lower case [docs], so `SELECT "value"` after `RESULT_SCAN` needs `"VALUE"` here. |
 | `SHOW VARIABLES` column types are all VARCHAR | The docs state the column *names* but not their types; declaring everything VARCHAR is what the driver can always parse. `session_id`/`created_on` are text, not NUMBER/TIMESTAMP_LTZ. |
 | A quoted variable name cannot be used | `SET "Mixed Case" = 5` is refused rather than stored: `$<name>` has no quoted form in this parser, so the variable would be unreachable. A qualified name (`SET <schema>.<name>`) is a schema variable, which is also refused. |
 | `SESSION_CONTEXT`, `SET_SESSION_CONTEXT`, `SYS_CONTEXT`, `SET_SYS_CONTEXT`, `SETVARIABLE` | Not implemented. `SETVARIABLE` would need to mutate the session from inside expression evaluation. |

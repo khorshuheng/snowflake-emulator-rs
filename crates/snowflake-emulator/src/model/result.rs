@@ -204,7 +204,9 @@ impl QueryResult {
         let array: ArrayRef = std::sync::Arc::new(StringArray::from(vec![message.to_string()]));
         let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![array])
             .expect("status batch is valid");
-        let column = ResultColumn::from_arrow("status", &DataType::Utf8, false);
+        // `status` is Snowflake's own label, lower-case (`sql-reference/sql/set`
+        // and every other statement-status example prints `| status |`).
+        let column = ResultColumn::literal("status", &DataType::Utf8, false);
         Self::new(handle, kind, vec![column], vec![batch])
     }
 

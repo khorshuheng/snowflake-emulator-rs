@@ -980,10 +980,12 @@ def test_empty_results_still_describe_their_columns(connection):
 
     cursor.execute("SHOW TABLES")
     assert cursor.fetchall() == []
+    # Snowflake labels `SHOW` output columns in lower case, which is why the docs
+    # post-process them with `SELECT "name"` (quoted) rather than `"NAME"`.
     assert [column.name for column in cursor.description][:3] == [
-        "NAME",
-        "DATABASE_NAME",
-        "SCHEMA_NAME",
+        "name",
+        "database_name",
+        "schema_name",
     ]
 
     # `USE` reports a status row, and the remaining statements with no columns

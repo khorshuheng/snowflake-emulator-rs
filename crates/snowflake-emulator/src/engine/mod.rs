@@ -7759,7 +7759,9 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
     let columns = names
         .iter()
         .zip(arrays.iter())
-        .map(|(name, array)| ResultColumn::from_arrow(name, array.data_type(), true))
+        // `SHOW`/`DESCRIBE` labels are Snowflake's own, lower-case, and are
+        // reported verbatim (`sql-reference/sql/show-variables`).
+        .map(|(name, array)| ResultColumn::literal(name, array.data_type(), true))
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .expect("show columns batch is valid");
@@ -7795,7 +7797,7 @@ fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) ->
     let batch = RecordBatch::try_new(schema, arrays).expect("string result batch is valid");
     let columns = names
         .iter()
-        .map(|name| ResultColumn::from_arrow(name, &DataType::Utf8, true))
+        .map(|name| ResultColumn::literal(name, &DataType::Utf8, true))
         .collect();
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, vec![batch])
 }
