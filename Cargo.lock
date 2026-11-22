@@ -1921,10 +1921,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotenv"
-version = "0.15.0"
+name = "dotenvy"
+version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77c90badedccf4105eca100756a0b1289e191f6fcbdadd3cee1d2f614f97da8f"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dtor"
@@ -3998,7 +3998,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "brotli",
- "bytes",
  "bzip2",
  "chrono",
  "chrono-tz",
@@ -4006,13 +4005,12 @@ dependencies = [
  "csv",
  "datafusion",
  "deltalake",
- "dotenv",
+ "dotenvy",
  "flate2",
  "futures",
  "glob",
  "hex",
  "md-5 0.10.6",
- "rand 0.9.5",
  "regex",
  "serde",
  "serde_json",

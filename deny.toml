@@ -1,0 +1,93 @@
+# What this workspace accepts from its dependency graph, and what it refuses.
+#
+# `cargo deny check` is not part of `make test`: the graph changes with a
+# `cargo update`, not with an edit, so this belongs to a dependency review. The
+# entries below are decisions, not silencing — each one says what would have to
+# change for it to be removable.
+
+[advisories]
+ignore = [
+    # ---------------------------------------------------------------------
+    # Known vulnerabilities. No fix is available inside the versions this
+    # workspace can use, and the affected code is not on the emulator's path.
+    # ---------------------------------------------------------------------
+    { id = "RUSTSEC-2026-0194", reason = """
+Quadratic tag check in quick-xml, reached only through object_store's XML
+responses. The patched version is quick-xml >= 0.41, but object_store 0.13.2
+(the version datafusion 55.3 and deltalake-core 1.1.4 both require, `^0.13.2`)
+depends on `quick-xml ^0.39`. Removing this needs object_store >= 0.14, which
+needs a datafusion and deltalake release that allows it: upstream, not here.
+Reachability: `deltalake-core 1.1.4` takes object_store with
+`default-features = true`, so the cloud code is compiled in and cannot be
+feature-gated off from here; but every Delta URL the emulator builds comes from
+`Url::from_file_path` (catalog/table.rs, catalog/mod.rs) and `--storage-path` is a
+filesystem path, so no configuration reaches the XML parser.
+""" },
+    { id = "RUSTSEC-2026-0195", reason = """
+Memory exhaustion from unbounded namespace declarations in quick-xml's
+`NsReader`, same crate, same constraint, same upstream fix (object_store 0.14 +
+datafusion/deltalake that allow it). Same reachability limit: only a cloud
+object-store location reaches the XML parser at all.
+""" },
+    # ---------------------------------------------------------------------
+    # Unmaintained crates with no drop-in replacement. `dotenv` was on this list
+    # and is gone: `dotenvy` is its maintained fork with the same API, so the
+    # workspace uses that instead of accepting the advisory.
+    # ---------------------------------------------------------------------
+    { id = "RUSTSEC-2026-0543", reason = """
+chrono is unmaintained. The date/time layer (dt_semantics, dt_format, dt_udf,
+tz_udf) is built on its NaiveDate/NaiveDateTime/TimeZone APIs and there is no
+drop-in alternative: `jiff` and `time` both mean re-implementing the Snowflake
+semantics on a different calendar type, which is a project, not a bump. Revisit
+when chrono 0.5 or a maintained fork lands.
+""" },
+    { id = "RUSTSEC-2026-0555", reason = """
+chrono-tz follows chrono: it is the tz database binding built on chrono's types,
+and the emulator's `ALTER SESSION SET TIMEZONE` support depends on it. Nothing to
+migrate to without replacing chrono first.
+""" },
+    { id = "RUSTSEC-2026-0542", reason = """
+humantime is unmaintained, pulled in transitively (config via its `humantime`
+support). Not called directly: dropping it means dropping the `config` crate's
+parsing, which is worth more than the advisory costs.
+""" },
+    { id = "RUSTSEC-2026-0173", reason = """
+proc-macro-error2 is unmaintained, transitively via a proc-macro in the
+dependency tree. Nothing the workspace can swap: the choice belongs to whatever
+crate pulls it in.
+""" },
+]
+
+[licenses]
+# Every licence that appears in the graph today. `cargo deny` checks the SPDX
+# expression on each crate, so an either/or licence passes if any side is listed.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+]
+
+[licenses.private]
+# This workspace's own crates carry no `license` field: it is not published, and
+# inventing a licence for the emulator's own code is the author's decision, not
+# the dependency reviewer's.
+ignore = true
+
+[bans]
+# Duplicate versions are reported, not refused: datafusion and deltalake pull
+# their own copies of shared crates, and holding `cargo update` hostage to that
+# is not useful. A new duplicate is visible in the review.
+multiple-versions = "warn"

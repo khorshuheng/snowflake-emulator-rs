@@ -13,7 +13,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() {
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
 
     let mut config = AppConfig::new().expect("error parsing configuration");
