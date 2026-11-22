@@ -1,6 +1,7 @@
 use datafusion::common::{ParamValues, ScalarValue};
 use serde_json::Value;
 
+use crate::catalog::parse_time_nanos;
 use crate::error::EmulatorError;
 
 const SEMI_STRUCTURED: [&str; 3] = ["VARIANT", "OBJECT", "ARRAY"];
@@ -177,35 +178,18 @@ fn date_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     Ok(ScalarValue::Utf8(Some(text)))
 }
 
+/// A typed time bind value: an integer of nanoseconds, or `HH:MM:SS[.fff]` text.
+/// The text half is [`parse_time_nanos`], which is also what a statement literal
+/// and a stored text value go through - one parser, so a fix lands once.
 fn time_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     if let Ok(nanoseconds) = text.parse::<i64>() {
         return Ok(ScalarValue::Time64Nanosecond(Some(nanoseconds)));
     }
-    if let Some(nanoseconds) = parse_time_text(&text) {
+    if let Some(nanoseconds) = parse_time_nanos(&text) {
         return Ok(ScalarValue::Time64Nanosecond(Some(nanoseconds)));
     }
     Ok(ScalarValue::Utf8(Some(text)))
-}
-
-/// `text` is padded to nine bytes below, so take nine **characters** there: a
-/// bind value is arbitrary text, and slicing a multibyte fraction at byte 9
-/// panicked.
-fn parse_time_text(value: &str) -> Option<i64> {
-    let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let parts = time.split(':').collect::<Vec<_>>();
-    if parts.len() != 3 {
-        return None;
-    }
-    let hours = parts[0].parse::<i64>().ok()?;
-    let minutes = parts[1].parse::<i64>().ok()?;
-    let seconds = parts[2].parse::<i64>().ok()?;
-    let mut text = fraction.to_string();
-    while text.len() < 9 {
-        text.push('0');
-    }
-    let nanos = text.chars().take(9).collect::<String>().parse::<i64>().ok()?;
-    Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
 }
 
 fn timestamp_scalar(value: &Value, with_timezone: bool) -> Result<ScalarValue, EmulatorError> {
@@ -400,20 +384,31 @@ fn is_identifier_part(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_time_text;
+    use super::{ScalarValue, Value, time_scalar};
+
+    fn time_of(value: Value) -> ScalarValue {
+        time_scalar(&value).expect("a bind value always converts")
+    }
 
     #[test]
-    fn a_time_text_fraction_is_taken_by_character() {
-        assert_eq!(parse_time_text("12:00:00.5"), Some(12 * 3600 * 1_000_000_000 + 500_000_000));
+    fn a_time_bind_value_takes_nine_fraction_characters() {
         assert_eq!(
-            parse_time_text("00:00:01.123456789123"),
-            Some(1_000_000_000 + 123_456_789),
+            time_of("12:00:00.5".into()),
+            ScalarValue::Time64Nanosecond(Some(12 * 3600 * 1_000_000_000 + 500_000_000))
+        );
+        assert_eq!(
+            time_of("00:00:01.123456789123".into()),
+            ScalarValue::Time64Nanosecond(Some(1_000_000_000 + 123_456_789)),
             "only the first nine digits are nanoseconds"
         );
-        // A bind value is arbitrary text: a multibyte fraction used to panic on
-        // the byte slice at index 9, and must answer "not a time" instead.
-        assert_eq!(parse_time_text("12:00:00.ééééé"), None);
-        assert_eq!(parse_time_text("12:00:00.é"), None);
-        assert_eq!(parse_time_text("é:00:00"), None);
+        // A bind value is arbitrary text: a multibyte fraction is not a time, and
+        // must not panic the request on a byte slice at index 9.
+        for not_a_time in ["12:00:00.ééééé", "12:00:00.é", "é:00:00"] {
+            assert_eq!(
+                time_of(not_a_time.into()),
+                ScalarValue::Utf8(Some(not_a_time.to_string())),
+                "{not_a_time}"
+            );
+        }
     }
 }

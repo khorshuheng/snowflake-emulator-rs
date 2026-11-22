@@ -549,6 +549,16 @@ fn time_assignment_expr(expr: Expr) -> DfResult<Expr> {
     Ok(expr)
 }
 
+/// The nanoseconds of a `TIME` text value: `HH:MM:SS` plus up to nine fraction
+/// digits.
+///
+/// `value` is arbitrary text - a statement literal, a bind value, a `COPY INTO`
+/// field - so the fraction is read as nine **characters**, never as nine bytes.
+/// Slicing the string at byte 9 panicked the request whenever a multibyte
+/// character straddled that offset (`'12:00:00.ééééé'`); fewer than nine
+/// fraction characters are right-padded with zeroes, more are truncated. The
+/// padded text is then parsed as an integer, so a non-digit fraction is still
+/// "not a time" rather than an error.
 pub(crate) fn parse_time_nanos(value: &str) -> Option<i64> {
     let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
     let parts = time.split(':').collect::<Vec<_>>();
@@ -558,11 +568,13 @@ pub(crate) fn parse_time_nanos(value: &str) -> Option<i64> {
     let hours = parts[0].parse::<i64>().ok()?;
     let minutes = parts[1].parse::<i64>().ok()?;
     let seconds = parts[2].parse::<i64>().ok()?;
-    let mut text = fraction.to_string();
-    while text.len() < 9 {
-        text.push('0');
-    }
-    let nanos = text[..9].parse::<i64>().ok()?;
+    let nanos = fraction
+        .chars()
+        .chain(std::iter::repeat('0'))
+        .take(9)
+        .collect::<String>()
+        .parse::<i64>()
+        .ok()?;
     Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
 }
 
@@ -1402,5 +1414,46 @@ impl ExecutionPlan for DeltaMutationExec {
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time_nanos;
+
+    /// A TIME value reaches this parser as arbitrary text (a literal, a bind
+    /// value, a `COPY INTO` field), so a multibyte fraction used to panic the
+    /// request at `text[..9]` - "end byte index 9 is not a char boundary".
+    #[test]
+    fn a_multibyte_fraction_is_not_a_time_instead_of_a_panic() {
+        for not_a_time in [
+            "12:00:00.ééééé",
+            "12:00:00.é",
+            "12:00:00.5é",
+            "é:00:00",
+            "12:00:'é':00",
+        ] {
+            assert_eq!(parse_time_nanos(not_a_time), None, "{not_a_time}");
+        }
+    }
+
+    #[test]
+    fn a_fraction_is_taken_by_character() {
+        assert_eq!(
+            parse_time_nanos("12:00:00.5"),
+            Some(12 * 3600 * 1_000_000_000 + 500_000_000)
+        );
+        assert_eq!(
+            parse_time_nanos("01:02:03.123456789987"),
+            Some((3600 + 2 * 60 + 3) * 1_000_000_000 + 123_456_789),
+            "only the first nine digits are nanoseconds"
+        );
+        assert_eq!(
+            parse_time_nanos("00:00:00.000000000000001"),
+            Some(0),
+            "a fraction below a nanosecond is zero, not an error"
+        );
+        // Whole seconds keep working, with and without a trailing fraction.
+        assert_eq!(parse_time_nanos("23:59:59"), Some(86_399 * 1_000_000_000));
     }
 }

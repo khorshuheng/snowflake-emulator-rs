@@ -1581,3 +1581,39 @@ async fn a_block_that_would_cross_the_range_is_refused() {
         "unexpected error: {error}"
     );
 }
+
+/// A bind value is arbitrary text and the `UPDATE` write path parses a TIME
+/// text value itself. The parser used to take the fraction as `text[..9]`, so a
+/// multibyte fraction straddling byte 9 panicked the request and dropped the
+/// connection instead of answering.
+#[tokio::test]
+async fn a_multibyte_time_bind_value_is_rejected_instead_of_panicking() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE OR REPLACE TABLE time_bind (x TIME)").await;
+    exec(&mut h, "INSERT INTO time_bind VALUES ('12:00:00')").await;
+
+    let bindings = serde_json::json!({
+        "1": { "type": "text", "value": "12:00:00.ééééé" }
+    });
+    let outcome = h
+        .try_exec_bound("UPDATE time_bind SET x = ?", &bindings)
+        .await;
+
+    // The statement is answered - a panic would have taken the connection down
+    // before any error could be returned.
+    let error = outcome
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("é") || error.contains("time") || error.contains("cast"),
+        "a bad TIME text must be rejected by name, got {error:?}"
+    );
+
+    // The rejection did not stop the session: a good value still writes.
+    exec(&mut h, "UPDATE time_bind SET x = '01:02:03.5'").await;
+    assert_eq!(
+        exec(&mut h, "SELECT x FROM time_bind").await,
+        vec![vec!["01:02:03.500".to_string()]]
+    );
+}
