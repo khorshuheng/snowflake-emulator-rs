@@ -7903,10 +7903,20 @@ fn declared_column(
     for option in &column.options {
         apply_column_option(&mut declared, &option.option)?;
     }
+    if declared.identity.is_some() && declared.default_sql.is_some() {
+        // `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only
+        // one can be specified for a column".
+        return Err(EmulatorError::Sql(format!(
+            "DEFAULT and AUTOINCREMENT are mutually exclusive for column '{}'",
+            declared.display_name()
+        )));
+    }
     if declared.identity.is_some()
         && !matches!(
             declared.snowflake_type,
-            SnowflakeType::Integer | SnowflakeType::Number { .. }
+            // `create-table`: "can be used only for columns with numeric data
+            // types, such as NUMBER, INT, FLOAT".
+            SnowflakeType::Integer | SnowflakeType::Number { .. } | SnowflakeType::Float
         )
     {
         return Err(EmulatorError::Unsupported(format!(
@@ -7961,9 +7971,11 @@ fn apply_column_option(
             column.references = Some(references);
         }
         ColumnOption::Identity(kind) => {
+            // An identity column is not implicitly `NOT NULL`: `show-columns`’
+            // documented output shows `N3_BIGINT BIGINT AUTOINCREMENT` with
+            // `null?` `true` and `"nullable":true`, and `create-table` never
+            // says otherwise. `NOT NULL` has to be spelled out.
             column.identity = Some(identity_from_kind(kind)?);
-            // Snowflake identity columns never hold NULL.
-            column.nullable = false;
         }
         ColumnOption::DialectSpecific(tokens) => {
             // Snowflake parses `COLLATE '<spec>'` into dialect-specific tokens.
@@ -8018,11 +8030,27 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
             IdentityPropertyFormatKind::FunctionCall(parameters)
             | IdentityPropertyFormatKind::StartAndIncrement(parameters) => parameters,
         };
-        if let Some(start) = integer_literal(&parameters.seed) {
-            identity.start = start;
-        }
-        if let Some(step) = integer_literal(&parameters.increment) {
-            identity.step = step;
+        // `create-sequence` defines both values as "any value that can be
+        // represented by a 64-bit two's complement integer", so anything else is
+        // refused rather than silently replaced by the default.
+        identity.start = integer_literal(&parameters.seed).ok_or_else(|| {
+            EmulatorError::Sql(format!(
+                "AUTOINCREMENT/IDENTITY START must be a 64-bit integer, got '{}'",
+                parameters.seed
+            ))
+        })?;
+        identity.step = integer_literal(&parameters.increment).ok_or_else(|| {
+            EmulatorError::Sql(format!(
+                "AUTOINCREMENT/IDENTITY INCREMENT must be a 64-bit integer, got '{}'",
+                parameters.increment
+            ))
+        })?;
+        // `create-sequence`: "any **non-zero** value"; a zero step would hand the
+        // same value to every row.
+        if identity.step == 0 {
+            return Err(EmulatorError::Sql(
+                "AUTOINCREMENT/IDENTITY INCREMENT must be non-zero".to_string(),
+            ));
         }
     }
     // Snowflake's default is NOORDER; only an explicit `ORDER` turns it on.

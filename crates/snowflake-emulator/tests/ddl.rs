@@ -1510,3 +1510,143 @@ async fn show_columns_filters_columns_and_ignores_name_only_clauses() {
         "unexpected error: {message}"
     );
 }
+
+/// `info-schema/columns` defines the identity fields: `IS_IDENTITY`, a `BY
+/// DEFAULT` generation, the clause's own `START`/`INCREMENT`, a `NO` cycle, and
+/// `IDENTITY_ORDERED` as `YES`/`NO` for `ORDER`/`NOORDER`. `IDENTITY_MAXIMUM` and
+/// `IDENTITY_MINIMUM` are "Not applicable for Snowflake".
+#[tokio::test]
+async fn information_schema_columns_reports_identity_metadata() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE ident_cols (\
+               ordered INT AUTOINCREMENT START 5 INCREMENT 2 ORDER, \
+               noorder INT IDENTITY, \
+               plain INT NOT NULL, \
+               with_default INT DEFAULT 7)",
+        )
+        .await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, IS_IDENTITY, \
+                     IDENTITY_GENERATION, IDENTITY_START, IDENTITY_INCREMENT, \
+                     IDENTITY_MAXIMUM, IDENTITY_MINIMUM, IDENTITY_CYCLE, IDENTITY_ORDERED \
+                     FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'IDENT_COLS' \
+                     ORDER BY ORDINAL_POSITION",
+                )
+                .await
+        ),
+        [
+            [
+                "ORDERED",
+                "YES",
+                "",
+                "YES",
+                "BY DEFAULT",
+                "5",
+                "2",
+                "",
+                "",
+                "NO",
+                "YES"
+            ],
+            [
+                "NOORDER",
+                "YES",
+                "",
+                "YES",
+                "BY DEFAULT",
+                "1",
+                "1",
+                "",
+                "",
+                "NO",
+                "NO"
+            ],
+            ["PLAIN", "NO", "", "NO", "", "", "", "", "", "", ""],
+            ["WITH_DEFAULT", "YES", "7", "NO", "", "", "", "", "", "", ""],
+        ]
+    );
+}
+
+/// `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only one
+/// can be specified for a column", the increment is "any non-zero value that can
+/// be represented by a 64-bit two's complement integer", and the clause is
+/// allowed on "numeric data types, such as NUMBER, INT, FLOAT".
+#[tokio::test]
+async fn autoincrement_declarations_are_validated() {
+    let mut harness = Harness::new().await;
+    for (sql, expected) in [
+        (
+            "CREATE TABLE v1 (id INT AUTOINCREMENT DEFAULT 1)",
+            "mutually exclusive",
+        ),
+        (
+            "CREATE TABLE v2 (id INT AUTOINCREMENT START 1 INCREMENT 0)",
+            "non-zero",
+        ),
+        (
+            "CREATE TABLE v3 (id INT AUTOINCREMENT START 1 INCREMENT 1.5)",
+            "64-bit integer",
+        ),
+        (
+            "CREATE TABLE v4 (id INT AUTOINCREMENT START 1.5 INCREMENT 1)",
+            "64-bit integer",
+        ),
+        (
+            "CREATE TABLE v5 (id VARCHAR AUTOINCREMENT)",
+            "requires a NUMBER column",
+        ),
+    ] {
+        let message = error_of(&mut harness, sql).await;
+        assert!(
+            message.contains(expected),
+            "unexpected error for `{sql}`: {message}"
+        );
+    }
+    // `FLOAT` is one of the documented numeric types.
+    harness
+        .exec("CREATE TABLE v6 (id FLOAT AUTOINCREMENT, v INT)")
+        .await;
+    harness.exec("INSERT INTO v6 (v) VALUES (1), (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM v6 ORDER BY v").await),
+        [["1.0"], ["2.0"]]
+    );
+}
+
+/// `show-columns`' documented output reports an `AUTOINCREMENT` column as
+/// nullable (`N3_BIGINT BIGINT AUTOINCREMENT` has `null?` `true` and
+/// `"nullable":true`), and `create-table` never says the clause implies `NOT
+/// NULL`, so the constraint has to be spelled out.
+#[tokio::test]
+async fn identity_columns_are_nullable_unless_declared_not_null() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE idn (id INT AUTOINCREMENT, pinned INT NOT NULL AUTOINCREMENT, v INT)")
+        .await;
+    let showed = rows(&harness.exec("SHOW COLUMNS IN TABLE idn").await);
+    assert_eq!(
+        showed[0][3],
+        r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#
+    );
+    assert_eq!(showed[0][4], "true");
+    assert_eq!(showed[1][4], "NOT_NULL");
+    let described = rows(&harness.exec("DESCRIBE TABLE idn").await);
+    assert_eq!(described[0][3], "Y");
+    assert_eq!(described[1][3], "N");
+
+    // An explicit NULL is stored as NULL; it does not take a generated value.
+    harness
+        .exec("CREATE TABLE idn_null (id INT AUTOINCREMENT, v INT)")
+        .await;
+    harness.exec("INSERT INTO idn_null VALUES (NULL, 1)").await;
+    harness.exec("INSERT INTO idn_null (v) VALUES (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM idn_null ORDER BY v").await),
+        [[""], ["1"]]
+    );
+}

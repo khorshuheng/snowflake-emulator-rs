@@ -875,55 +875,76 @@ fn column_row(
         _ => None,
     };
     let datetime_precision = column.snowflake_type.fractional_precision();
+    // `info-schema/columns`: the `IDENTITY_*` fields describe an
+    // `AUTOINCREMENT`/`IDENTITY` column and are NULL otherwise.
+    // `IDENTITY_GENERATION` only ever holds `BY DEFAULT` ("Snowflake only supports
+    // BY DEFAULT"), `IDENTITY_CYCLE` only `NO` ("only supports NO CYCLE"), and
+    // `IDENTITY_MAXIMUM`/`IDENTITY_MINIMUM` are "Not applicable for Snowflake",
+    // which is why the two fields between them stay NULL.
+    let identity = column.identity.as_ref();
+    // An `IDENTITY_*` field is NULL for a column without the clause: a constant
+    // field and one the clause supplies are the two shapes it takes.
+    let identity_const = |text: &str| {
+        if identity.is_some() {
+            Value::from(text)
+        } else {
+            Value::Null
+        }
+    };
+    let identity_value = |value: Option<String>| value.map_or(Value::Null, Value::from);
     json!([
-        database.name.to_uppercase(),
-        schema.name.to_uppercase(),
-        table.to_uppercase(),
-        column.name.to_uppercase(),
-        ordinal as i64,
-        Value::Null,
-        "YES",
-        column.snowflake_type.sql_type(),
-        length.map_or(Value::Null, Value::from),
-        length.map_or(Value::Null, Value::from),
-        precision.map_or(Value::Null, Value::from),
-        10,
-        scale,
-        datetime_precision.map_or(Value::Null, Value::from),
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        "NO",
-        "NO",
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        "COLUMN",
+        database.name.to_uppercase(), // 1 TABLE_CATALOG
+        schema.name.to_uppercase(),   // 2 TABLE_SCHEMA
+        table.to_uppercase(),         // 3 TABLE_NAME
+        column.name.to_uppercase(),   // 4 COLUMN_NAME
+        ordinal as i64,               // 5 ORDINAL_POSITION
+        // 6 COLUMN_DEFAULT: the declared `DEFAULT` expression. An auto-incremented
+        // column is not defaulted, so its clause appears only in `IDENTITY_*`.
+        column.default_sql.clone().map_or(Value::Null, Value::from),
+        if column.nullable { "YES" } else { "NO" }, // 7 IS_NULLABLE
+        column.snowflake_type.sql_type(),           // 8 DATA_TYPE
+        length.map_or(Value::Null, Value::from),    // 9 CHARACTER_MAXIMUM_LENGTH
+        length.map_or(Value::Null, Value::from),    // 10 CHARACTER_OCTET_LENGTH
+        precision.map_or(Value::Null, Value::from), // 11 NUMERIC_PRECISION
+        10,                                         // 12 NUMERIC_PRECISION_RADIX
+        scale,                                      // 13 NUMERIC_SCALE
+        datetime_precision.map_or(Value::Null, Value::from), // 14 DATETIME_PRECISION
+        Value::Null,                                // 15 INTERVAL_TYPE
+        Value::Null,                                // 16 INTERVAL_PRECISION
+        Value::Null,                                // 17 CHARACTER_SET_CATALOG
+        Value::Null,                                // 18 CHARACTER_SET_SCHEMA
+        Value::Null,                                // 19 CHARACTER_SET_NAME
+        Value::Null,                                // 20 COLLATION_CATALOG
+        Value::Null,                                // 21 COLLATION_SCHEMA
+        Value::Null,                                // 22 COLLATION_NAME
+        Value::Null,                                // 23 DOMAIN_CATALOG
+        Value::Null,                                // 24 DOMAIN_SCHEMA
+        Value::Null,                                // 25 DOMAIN_NAME
+        Value::Null,                                // 26 UDT_CATALOG
+        Value::Null,                                // 27 UDT_SCHEMA
+        Value::Null,                                // 28 UDT_NAME
+        Value::Null,                                // 29 SCOPE_CATALOG
+        Value::Null,                                // 30 SCOPE_SCHEMA
+        Value::Null,                                // 31 SCOPE_NAME
+        Value::Null,                                // 32 MAXIMUM_CARDINALITY
+        Value::Null,                                // 33 DTD_IDENTIFIER
+        "NO",                                       // 34 IS_SELF_REFERENCING
+        if identity.is_some() { "YES" } else { "NO" }, // 35 IS_IDENTITY
+        identity_const("BY DEFAULT"),               // 36 IDENTITY_GENERATION
+        identity_value(identity.map(|i| i.start.to_string())), // 37 IDENTITY_START
+        identity_value(identity.map(|i| i.step.to_string())), // 38 IDENTITY_INCREMENT
+        Value::Null,                                // 39 IDENTITY_MAXIMUM
+        Value::Null,                                // 40 IDENTITY_MINIMUM
+        identity_const("NO"),                       // 41 IDENTITY_CYCLE
+        // 42 IDENTITY_ORDERED: `YES` for `ORDER`, `NO` for `NOORDER`.
+        identity_value(
+            identity.map(|identity| { if identity.order { "YES" } else { "NO" }.to_string() })
+        ),
+        Value::Null, // 43 SCHEMA_EVOLUTION_RECORD
+        column.comment.clone().map_or(Value::Null, Value::from), // 44 COMMENT
+        Value::Null, // 45 DATA_TYPE_ALIAS
+        Value::Null, // 46 EXPRESSION
+        "COLUMN",    // 47 KIND
     ])
     .as_array()
     .cloned()
