@@ -497,11 +497,29 @@ missing, not a parser error and not silence:
 
 ## 9. Open questions
 
-1. **Correlated UDTF arguments.** P5 shipped the uncorrelated case and refuses
-   the correlated one by name (§5.8). Options to finish it: (a) keep the named
-   error; (b) execute the body per distinct argument tuple and join back — the
-   emulator can run its own statements, so this is feasible, but it is a
-   separate design with its own cost model.
+1. **Correlated UDTF arguments — deliberately not implemented yet.** P5 shipped
+   the uncorrelated case and refuses the correlated one by name (§5.8). The
+   escape that is *not* available is `flatten_rewrite`'s: `UNNEST` expands an
+   array in a projection, which does not generalize to an arbitrary SELECT body.
+
+   The shape that would work, and what it costs:
+
+   1. collect the outer row sources of the enclosing `Select` and run
+      `SELECT DISTINCT <arg exprs> FROM <those sources>` through the engine
+      (the emulator executes its own statements, so this is feasible);
+   2. for each distinct tuple, substitute it into the prepared body and emit
+      `SELECT <literals> AS k…, <declared columns>` from it;
+   3. replace the factor with the `UNION ALL` of those, and add
+      `t.k = a.x` to the enclosing join's `ON` (or to the `WHERE` for a comma
+      join), which is what makes the correlation a join key instead of a
+      cross product.
+
+   Step 1 is a full scan of the outer relation at rewrite time, step 3 mutates
+   the enclosing join, and the whole thing re-enters `execute` while the outer
+   statement holds its table locks. Each of those is a way to return a wrong
+   answer rather than an error, so it is a design of its own — not a flag on
+   what shipped. Until then the refusal names the argument that reads the outer
+   query, which is the behaviour a test pins.
 2. **The `sf_*` namespace.** Internal UDFs are user-callable today
    (`SELECT sf_str_substr('abcdef',1,2)` returns `'ab'`). Either reject a user
    function whose name starts with `sf_`, or let the user definition shadow the
