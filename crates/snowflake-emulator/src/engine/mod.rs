@@ -50,6 +50,7 @@ mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
 mod update_from;
+mod variables;
 mod window_rewrite;
 
 use std::any::Any;
@@ -608,6 +609,30 @@ impl Engine {
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
         for piece in &pieces {
             let start = statements.len();
+            // `UNSET <variable>` has no `sqlparser` grammar (Snowflake's `UNSET`
+            // drops a session variable, Postgres' resets a parameter), so it is
+            // recognised from the statement text and becomes the engine-internal
+            // "`SET` without a value" form.
+            if let Some(names) = variables::parse_unset(piece)? {
+                for name in names {
+                    statements.push(variables::unset_statement(&name));
+                    or_alter_flags.push(false);
+                    clone_clauses.push(None);
+                    add_columns.push(Vec::new());
+                }
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
+            // `SHOW VARIABLES LIKE '<pattern>'` is only in `sqlparser` for MySQL,
+            // so the filter is read from the text and the statement is built.
+            if let Some(pattern) = variables::parse_show_variables(piece)? {
+                statements.push(variables::show_variables_statement(pattern));
+                or_alter_flags.push(false);
+                clone_clauses.push(None);
+                add_columns.push(Vec::new());
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
             let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(piece) {
                 Some((rewritten, names)) => (rewritten, names),
                 None => (piece.clone(), Vec::new()),
@@ -644,6 +669,12 @@ impl Engine {
                 statements.push(statement);
             }
             piece_ranges.push((start, statements.len(), None));
+        }
+        // Session variables first: `$<name>` has to become its value before the
+        // numeric rewrites (they match literal syntax) or DataFusion (which would
+        // read `$name` as an unbound placeholder) see the statement.
+        for statement in statements.iter_mut() {
+            variables::rewrite_statement(statement, &session.variables)?;
         }
         // Context-free numeric syntax DataFusion cannot plan: `NUMBER(p,s)`
         // cast targets, exponent literals, temporal cast targets, the numeric
@@ -1304,6 +1335,12 @@ impl Engine {
             }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
+            // Boxed, like `run_piece`: this match already holds the largest
+            // future in the engine, and the session-variable arms push a debug
+            // build past the test thread's stack.
+            Statement::ShowVariables { filter, .. } => {
+                Box::pin(self.show_variables(session, filter.as_ref())).await
+            }
             Statement::ShowColumns { show_options, .. } => {
                 self.show_columns(session, show_options).await
             }
@@ -1322,7 +1359,7 @@ impl Engine {
                 self.execute_alter_session(session, *set, session_params)
                     .await
             }
-            Statement::Set(set) => self.execute_set(session, set).await,
+            Statement::Set(set) => Box::pin(self.execute_set(session, set, request)).await,
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(delete) => {
@@ -1522,16 +1559,25 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         for option in &options.options {
             let name = option.option_name.to_uppercase();
-            if set {
+            // A parameter this emulator does not implement is an error rather
+            // than a silent no-op: Snowflake rejects a name that is not a
+            // parameter, and accepting `ALTER SESSION SET AUTOCOMMIT = FALSE`
+            // while doing nothing is worse than saying so.
+            let known = if set {
                 let value = session_option_value(option).ok_or_else(|| {
                     EmulatorError::Sql(format!(
                         "ALTER SESSION SET {} requires a value",
                         option.option_name
                     ))
                 })?;
-                self.apply_session_parameter(session, &name, &value)?;
+                session.apply_parameter(&name, &value)?
             } else {
-                self.reset_session_parameter(session, &name)?;
+                session.reset_parameter(&name)?
+            };
+            if !known {
+                return Err(EmulatorError::Unsupported(format!(
+                    "the session parameter {name} is not implemented"
+                )));
             }
         }
         Ok(QueryResult::status(
@@ -1545,152 +1591,250 @@ impl Engine {
         &self,
         session: &mut Session,
         set: &Set,
+        request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        let status = || {
+            QueryResult::status(
+                Uuid::new_v4().to_string(),
+                StatementKind::Unknown,
+                "Statement executed successfully.",
+            )
+        };
         match set {
             Set::SingleAssignment {
-                variable, values, ..
+                scope,
+                hivevar,
+                variable,
+                values,
             } => {
-                let name = object_name_last(variable).to_uppercase();
-                let value = values.first().and_then(session_value_from_expr);
-                if let Some(value) = value
-                    && self.apply_session_parameter(session, &name, &value)?
-                {
-                    return Ok(QueryResult::status(
-                        Uuid::new_v4().to_string(),
-                        StatementKind::Unknown,
-                        "Statement executed successfully.",
-                    ));
+                if scope.is_some() || *hivevar {
+                    return Err(EmulatorError::Unsupported(format!(
+                        "SET statement is not supported: {set}"
+                    )));
                 }
+                // `SET <name>` with no value is the engine-internal form of
+                // `UNSET <name>` — see [`variables::unset_statement`].
+                if values.is_empty() {
+                    self.unset_variables(session, std::slice::from_ref(variable))?;
+                    return Ok(status());
+                }
+                let [value] = values.as_slice() else {
+                    return Err(EmulatorError::Sql(
+                        "SET takes exactly one value per variable".to_string(),
+                    ));
+                };
+                self.assign_variables(
+                    session,
+                    request,
+                    std::slice::from_ref(variable),
+                    std::slice::from_ref(value),
+                )
+                .await?;
+                Ok(status())
+            }
+            // `SET (min, max) = (40, 70)`
+            // (<https://docs.snowflake.com/en/sql-reference/sql/set>).
+            Set::ParenthesizedAssignments { variables, values } => {
+                if variables.len() != values.len() {
+                    return Err(EmulatorError::Sql(format!(
+                        "SET defines {} variable(s) but {} value(s) were given",
+                        variables.len(),
+                        values.len()
+                    )));
+                }
+                self.assign_variables(session, request, variables, values)
+                    .await?;
+                Ok(status())
+            }
+            // MySQL's comma-separated form; Snowflake documents the
+            // parenthesised one, and both assign the same way.
+            Set::MultipleAssignments { assignments } => {
+                let mut variables = Vec::with_capacity(assignments.len());
+                let mut values = Vec::with_capacity(assignments.len());
+                for assignment in assignments {
+                    if assignment.scope.is_some() {
+                        return Err(EmulatorError::Unsupported(format!(
+                            "SET statement is not supported: {set}"
+                        )));
+                    }
+                    variables.push(assignment.name.clone());
+                    values.push(assignment.value.clone());
+                }
+                self.assign_variables(session, request, &variables, &values)
+                    .await?;
+                Ok(status())
             }
             Set::SetTimeZone { value, .. } => {
-                if let Some(value) = session_value_from_expr(value) {
-                    session.set_timezone(&value)?;
-                    return Ok(QueryResult::status(
-                        Uuid::new_v4().to_string(),
-                        StatementKind::Unknown,
-                        "Statement executed successfully.",
-                    ));
-                }
-            }
-            _ => {}
-        }
-        Err(EmulatorError::Unsupported(format!(
-            "SET statement is not supported: {set}"
-        )))
-    }
-
-    fn apply_session_parameter(
-        &self,
-        session: &mut Session,
-        name: &str,
-        value: &str,
-    ) -> Result<bool, EmulatorError> {
-        match name {
-            "TIMEZONE" => {
-                session.set_timezone(value)?;
-                Ok(true)
-            }
-            "TIMESTAMP_TYPE_MAPPING" => {
-                let mapping = TimestampTypeMapping::parse(value).ok_or_else(|| {
-                    EmulatorError::Sql(format!(
-                        "Invalid TIMESTAMP_TYPE_MAPPING '{value}'; expected TIMESTAMP_NTZ, TIMESTAMP_LTZ, or TIMESTAMP_TZ"
-                    ))
+                let value = session_value_from_expr(value).ok_or_else(|| {
+                    EmulatorError::Sql("SET TIME ZONE expects a value".to_string())
                 })?;
-                session.set_timestamp_type_mapping(mapping)?;
-                Ok(true)
+                session.set_timezone(&value)?;
+                Ok(status())
             }
-            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
-                session.set_error_on_nondeterministic_update(value)?;
-                Ok(true)
-            }
-            "WEEK_START" => {
-                session.set_week_start(value)?;
-                Ok(true)
-            }
-            "WEEK_OF_YEAR_POLICY" => {
-                session.set_week_of_year_policy(value)?;
-                Ok(true)
-            }
-            "ERROR_ON_NONDETERMINISTIC_MERGE" => {
-                session.set_error_on_nondeterministic_merge(value)?;
-                Ok(true)
-            }
-            name if date_time_format_parameter(name).is_some() => {
-                let input = matches!(
-                    date_time_format_parameter(name),
-                    Some(DateTimeFormatKind::Input)
-                );
-                session.set_date_time_format(name, value, input)?;
-                Ok(true)
-            }
-            "TWO_DIGIT_CENTURY_START" => {
-                session.set_two_digit_century_start(value)?;
-                Ok(true)
-            }
-            _ => Ok(false),
+            _ => Err(EmulatorError::Unsupported(format!(
+                "SET statement is not supported: {set}"
+            ))),
         }
     }
 
-    fn reset_session_parameter(
+    /// Drop the variables `UNSET <name> [, …]` names.
+    fn unset_variables(
         &self,
         session: &mut Session,
-        name: &str,
+        variables: &[ObjectName],
     ) -> Result<(), EmulatorError> {
-        match name {
-            "TIMEZONE" => {
-                let value = session.default_timezone.clone();
-                session.set_timezone(&value)?;
-            }
-            "TIMESTAMP_TYPE_MAPPING" => {
-                session.set_timestamp_type_mapping(session.default_timestamp_type_mapping)?;
-            }
-            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
-                session.set_error_on_nondeterministic_update("FALSE")?;
-            }
-            "WEEK_START" => {
-                session.set_week_start("0")?;
-            }
-            "WEEK_OF_YEAR_POLICY" => {
-                session.set_week_of_year_policy("0")?;
-            }
-            "ERROR_ON_NONDETERMINISTIC_MERGE" => {
-                session.set_error_on_nondeterministic_merge("TRUE")?;
-            }
-            name if date_time_format_parameter(name).is_some() => {
-                let defaults = crate::engine::dt_format::DateTimeSettings::default();
-                let value = match name {
-                    "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
-                    "TIMESTAMP_TZ_OUTPUT_FORMAT" => defaults.timestamp_tz_output,
-                    other => Some(match other {
-                        "DATE_OUTPUT_FORMAT" => defaults.date_output,
-                        "TIME_OUTPUT_FORMAT" => defaults.time_output,
-                        "TIMESTAMP_OUTPUT_FORMAT" => defaults.timestamp_output,
-                        "TIMESTAMP_NTZ_OUTPUT_FORMAT" => {
-                            defaults.timestamp_ntz_output.unwrap_or_default()
-                        }
-                        "DATE_INPUT_FORMAT" => defaults.date_input,
-                        "TIME_INPUT_FORMAT" => defaults.time_input,
-                        _ => defaults.timestamp_input,
-                    }),
-                };
-                match value {
-                    Some(value) => session.set_date_time_format(name, &value, false)?,
-                    // `None` is the documented "not set" state.
-                    None => {
-                        if name == "TIMESTAMP_LTZ_OUTPUT_FORMAT" {
-                            session.date_time.timestamp_ltz_output = None;
-                        } else {
-                            session.date_time.timestamp_tz_output = None;
-                        }
-                    }
-                }
-            }
-            "TWO_DIGIT_CENTURY_START" => {
-                session.date_time.two_digit_century_start = 1970;
-            }
-            _ => {}
+        for variable in variables {
+            let name = session_variable_name(variable)?;
+            // `UNSET` of a name that was never set is a no-op, like `DROP … IF
+            // EXISTS`: the docs only say the variable is dropped.
+            session.variables.remove(&name);
         }
         Ok(())
+    }
+
+    /// `SET <name> = <expr>` (single, parenthesised, or comma-separated).
+    ///
+    /// A single assignment whose name is a session parameter keeps the parameter
+    /// meaning — `SET TIMEZONE = 'UTC'` is how Snowflake's own examples spell
+    /// `ALTER SESSION SET TIMEZONE`, and the two share one implementation here.
+    /// Every other name defines a SQL variable.
+    async fn assign_variables(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        variables: &[ObjectName],
+        values: &[SqlExpr],
+    ) -> Result<(), EmulatorError> {
+        let mut names = Vec::with_capacity(variables.len());
+        for variable in variables {
+            names.push(session_variable_name(variable)?);
+        }
+        if let ([name], [value]) = (names.as_slice(), values)
+            && let Some(raw) = session_value_from_expr(value)
+            && session.apply_parameter(name, &raw)?
+        {
+            return Ok(());
+        }
+        // "The value of the variable named max is set based on the old value of
+        // min": every right-hand side is evaluated before the first assignment.
+        let evaluated = self.evaluate_variables(session, request, values).await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (name, (literal, text, type_name)) in names.into_iter().zip(evaluated) {
+            match session.variables.get_mut(&name) {
+                Some(existing) => existing.set_value(literal, text, type_name, now),
+                None => {
+                    session.variables.insert(
+                        name,
+                        variables::Variable::new(literal, text, type_name, now),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate `SET` right-hand sides with one `SELECT`, so a variable takes
+    /// the type its expression produces (docs, `sql-reference/sql/set`).
+    async fn evaluate_variables(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        values: &[SqlExpr],
+    ) -> Result<Vec<(SqlExpr, String, String)>, EmulatorError> {
+        let projection = values
+            .iter()
+            .cloned()
+            .map(SelectItem::UnnamedExpr)
+            .collect::<Vec<_>>();
+        let query = variables::select_statement(projection);
+        let result = self
+            .execute_query(session, &query, StatementKind::Select, request)
+            .await?;
+        let batch = result
+            .batches
+            .first()
+            .ok_or_else(|| EmulatorError::Sql("SET did not produce a value".to_string()))?;
+        if batch.num_rows() != 1 {
+            return Err(EmulatorError::Sql(format!(
+                "SET expects a single value, got {} rows",
+                batch.num_rows()
+            )));
+        }
+        let mut evaluated = Vec::with_capacity(values.len());
+        for (index, column) in result.columns.iter().enumerate() {
+            let array = batch.column(index);
+            // `SELECT NULL` plans to a `Null` column. Arrow's `is_null` reports
+            // false for a `NullArray`, so the column type is what decides here.
+            let null = matches!(array.data_type(), DataType::Null) || array.is_null(0);
+            let (kind, text) = if null {
+                (variables::LiteralKind::Null, String::new())
+            } else {
+                let kind = variables::literal_kind(&column.wire_type)?;
+                let text = variables::value_text(array.as_ref(), 0, &kind)?;
+                (kind, text)
+            };
+            let (literal, type_name) = variables::literal_for(&kind, &text)?;
+            evaluated.push((literal, text, type_name));
+        }
+        Ok(evaluated)
+    }
+
+    /// `SHOW VARIABLES [ LIKE '<pattern>' ]` — the variables of this session,
+    /// by name (<https://docs.snowflake.com/en/sql-reference/sql/show-variables>).
+    async fn show_variables(
+        &self,
+        session: &Session,
+        filter: Option<&datafusion::sql::sqlparser::ast::ShowStatementFilter>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let pattern = match filter {
+            None => None,
+            Some(datafusion::sql::sqlparser::ast::ShowStatementFilter::Like(pattern)) => {
+                Some(pattern.clone())
+            }
+            Some(other) => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "SHOW VARIABLES {other} is not supported"
+                )));
+            }
+        };
+        let utc = chrono::DateTime::from_timestamp_millis;
+        let mut rows = Vec::with_capacity(session.variables.len());
+        for (name, variable) in &session.variables {
+            // "The filter uses case-insensitive pattern matching" (docs).
+            if let Some(pattern) = &pattern
+                && !str_semantics::like_match(name, pattern, None, true)
+            {
+                continue;
+            }
+            let created = utc(variable.created_on)
+                .map(|time| show_timestamp(time, &session.timezone))
+                .unwrap_or_default();
+            let updated = utc(variable.updated_on)
+                .map(|time| show_timestamp(time, &session.timezone))
+                .unwrap_or_default();
+            rows.push(vec![
+                session.session_id.to_string(),
+                created,
+                updated,
+                name.clone(),
+                variable.text().to_string(),
+                variable.type_name().to_string(),
+                String::new(),
+            ]);
+        }
+        Ok(string_result(
+            StatementKind::Show,
+            &[
+                "session_id",
+                "created_on",
+                "updated_on",
+                "name",
+                "value",
+                "type",
+                "comment",
+            ],
+            rows,
+        ))
     }
 
     async fn execute_use(
@@ -5697,12 +5841,12 @@ fn attach_tz_offsets(
 
 /// Which kind of date/time format parameter a name is, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DateTimeFormatKind {
+pub(crate) enum DateTimeFormatKind {
     Input,
     Output,
 }
 
-fn date_time_format_parameter(name: &str) -> Option<DateTimeFormatKind> {
+pub(crate) fn date_time_format_parameter(name: &str) -> Option<DateTimeFormatKind> {
     Some(match name {
         "DATE_OUTPUT_FORMAT"
         | "TIME_OUTPUT_FORMAT"
@@ -7695,6 +7839,39 @@ fn object_name_parts(name: &ObjectName) -> Vec<String> {
 
 fn object_name_last(name: &ObjectName) -> String {
     object_name_parts(name).last().cloned().unwrap_or_default()
+}
+
+/// The upper-cased name a `SET`/`UNSET` assignment targets.
+///
+/// An unqualified name is a session variable; a qualified one is a schema
+/// variable, which this emulator does not have
+/// (<https://docs.snowflake.com/en/sql-reference/session-variables>).
+fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError> {
+    let parts = object_name_parts(variable);
+    if parts.len() != 1 {
+        return Err(EmulatorError::Unsupported(format!(
+            "schema variables (`{variable}`) are not implemented"
+        )));
+    }
+    let name = parts[0].to_uppercase();
+    // "The identifier (that is, name) for a SQL variable is limited to 256
+    // characters" (`sql-reference/sql/set`).
+    if name.chars().count() > 256 {
+        return Err(EmulatorError::Sql(format!(
+            "Invalid variable name: '{name}' is longer than 256 characters"
+        )));
+    }
+    Ok(name)
+}
+
+/// The `created_on`/`updated_on` rendering `SHOW` output uses: a
+/// `TIMESTAMP_LTZ` wallclock in the session timezone, e.g.
+/// `2024-06-28 10:09:57.990 -0700` (`sql-reference/session-variables`).
+fn show_timestamp(time: chrono::DateTime<chrono::Utc>, timezone: &str) -> String {
+    let timezone = timezone.parse::<chrono_tz::Tz>().unwrap_or(chrono_tz::UTC);
+    time.with_timezone(&timezone)
+        .format("%Y-%m-%d %H:%M:%S%.3f %z")
+        .to_string()
 }
 
 /// `sf_str_check_length(value, limit)`: passes the value through, or raises

@@ -48,6 +48,18 @@ Implemented:
   `CREATE [TRANSIENT] DATABASE`, with the kind reported by `SHOW TABLES` and
   `INFORMATION_SCHEMA`; temporary tables are kept outside the permanent storage
   tree and dropped when the session ends, while `TRANSIENT` tables stay durable
+- Session **variables** (`SET`, `SET (a, b) = (…, …)`, `UNSET`, `SHOW VARIABLES
+  [LIKE …]`, `$name`, `GETVARIABLE(...)`, and `IDENTIFIER(...)`/`TABLE(...)` name
+  arguments). A variable keeps the type its expression produces, so `$v + 1` is
+  arithmetic on the value, and it lives exactly as long as its session. See
+  [docs/session-variables.md](docs/session-variables.md)
+- Session **parameters** from `ALTER SESSION SET`/`UNSET` (`TIMEZONE`,
+  `TIMESTAMP_TYPE_MAPPING`, the `WEEK_*`, `TWO_DIGIT_CENTURY_START` and
+  `ERROR_ON_NONDETERMINISTIC_*` settings, and the date/time input and output
+  formats) and from the login request's `SESSION_PARAMETERS`, which clients send
+  instead of `ALTER SESSION`. A parameter the emulator does not implement is an
+  error rather than a silent no-op, and the login response echoes the session's
+  live values so the driver caches the right ones
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
   is created, described, and selected as written
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
@@ -98,9 +110,9 @@ Implemented:
 
 Not implemented yet:
 
-- `SHOW` metadata beyond tables/databases/schemas/columns/stages, including
-  `SHOW PRIMARY KEYS`/`UNIQUE KEYS`/`IMPORTED KEYS` and the
-  `INFORMATION_SCHEMA` constraint views
+- `SHOW` metadata beyond tables/databases/schemas/columns/stages/variables,
+  including `SHOW PARAMETERS`, `SHOW PRIMARY KEYS`/`UNIQUE KEYS`/`IMPORTED KEYS`
+  and the `INFORMATION_SCHEMA` constraint views
 - `CREATE SCHEMA`/`DATABASE ... CLONE ... AT|BEFORE`, `UNDROP`, and
   `CREATE TABLE ... USING TEMPLATE`
 - `ALTER TABLE` actions with no emulator model: data metric functions, search
@@ -129,6 +141,11 @@ Not implemented yet:
   reach the same object, and two objects whose names differ only by case cannot
   coexist
 - User-defined functions, stored procedures, tasks, pipes
+- `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
+  variables (`SET <schema>.<name> = …`), and session variables of a type the
+  emulator has no literal form for (`ARRAY`, `OBJECT`, `GEOGRAPHY`,
+  `GEOMETRY` — `VARIANT` works). The gaps, each with its reason, are listed in
+  [docs/session-variables.md](docs/session-variables.md#5-known-gaps)
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured, date/time, string and
   aggregate families, and the Cortex AI aggregates (`AI_AGG`,
@@ -257,6 +274,15 @@ The emulator implements the Snowflake session model, not just an identifier:
 - Result, monitoring, and abort endpoints require the session token that owns
   the statement (results are bound to the stable master token, so a session-token
   renewal does not break retrieval).
+- Session parameters come from two places: `ALTER SESSION SET`/`UNSET` while the
+  session runs, and the login request's `SESSION_PARAMETERS` object, which is how
+  a client's `session_parameters={…}` (or JDBC/ODBC connection properties) arrive.
+  A name the emulator does not implement is ignored at login — clients send many
+  that only concern the client — while an unimplemented parameter in `ALTER
+  SESSION` is an error. The login response reports the session's live values, so
+  the driver's cached `TIMEZONE` matches the server. SQL variables (`SET ...`)
+  are separate from parameters and belong to one session; see
+  [docs/session-variables.md](docs/session-variables.md).
 - The SQL API (`/api/v2/statements`) is stateless like Snowflake's: every
   request runs in a fresh session, and the body's `database`, `schema`,
   `warehouse`, and `role` apply only to that request. Temporary tables do not
@@ -1043,6 +1069,11 @@ rewrites follow the documentation under `sql-reference/constructs`:
   checked, and a double-quoted `"qualify"` stays legal. A query with no window
   function in either place is still rejected, as documented.
 - `$<col_position>` reads the n-th column of the `FROM` clause.
+- `$<name>` reads a session variable (`SET <name> = <expr>`); the substitution
+  happens after parsing, so a variable's value is a value and never syntax, and
+  the value keeps the type its expression produced. `IDENTIFIER(<name>)` and
+  `TABLE(<name>)` use a variable as an object name, and `GETVARIABLE('<NAME>')`
+  reads one by name. See [docs/session-variables.md](docs/session-variables.md).
 - `SAMPLE`/`TABLESAMPLE` sample per row: a percentage is a hash predicate, and
   `n ROWS` orders by the same hash and takes `n`. `SEED` is deterministic per
   row; without it a fresh seed is drawn per execution. `SYSTEM`/`BLOCK` share

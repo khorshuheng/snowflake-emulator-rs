@@ -12,6 +12,7 @@ use crate::catalog::validate_path_identifier;
 use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
+use crate::engine::variables::Variables;
 
 /// Whether a format parameter must carry a date element, a time element, or both.
 fn format_family(name: &str) -> (bool, bool) {
@@ -55,6 +56,10 @@ pub struct Session {
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
+    /// SQL variables (`SET <name> = <expr>`), keyed by upper-cased name.
+    /// They live exactly as long as the session, as documented for
+    /// `sql-reference/session-variables`.
+    pub variables: Variables,
     /// Recent query results of this session, newest last. `RESULT_SCAN` and
     /// `AT/BEFORE(STATEMENT => …)` read them.
     recent: std::collections::VecDeque<crate::model::result::QueryResult>,
@@ -117,6 +122,7 @@ impl Session {
             default_timezone: timezone,
             default_timestamp_type_mapping: timestamp_type_mapping,
             context,
+            variables: Variables::new(),
             recent: std::collections::VecDeque::new(),
             catalog,
             temp,
@@ -368,6 +374,104 @@ impl Session {
         }
         self.week_of_year_policy = policy;
         Ok(())
+    }
+
+    /// Apply one session parameter; `Ok(false)` when the name is not a parameter
+    /// this emulator implements.
+    ///
+    /// Lives on the session rather than on the engine because the login request
+    /// carries the same parameters: a client that connects with
+    /// `session_parameters={"TIMEZONE": "UTC"}` expects the session it gets back
+    /// to be set up that way.
+    /// `<https://docs.snowflake.com/en/sql-reference/parameters>`
+    pub fn apply_parameter(
+        &mut self,
+        name: &str,
+        value: &str,
+    ) -> Result<bool, crate::error::EmulatorError> {
+        let name = name.to_uppercase();
+        match name.as_str() {
+            "TIMEZONE" => self.set_timezone(value)?,
+            "TIMESTAMP_TYPE_MAPPING" => {
+                let mapping = TimestampTypeMapping::parse(value).ok_or_else(|| {
+                    crate::error::EmulatorError::Sql(format!(
+                        "Invalid TIMESTAMP_TYPE_MAPPING '{value}'; expected TIMESTAMP_NTZ, TIMESTAMP_LTZ, or TIMESTAMP_TZ"
+                    ))
+                })?;
+                self.set_timestamp_type_mapping(mapping)?;
+            }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                self.set_error_on_nondeterministic_update(value)?
+            }
+            "WEEK_START" => self.set_week_start(value)?,
+            "WEEK_OF_YEAR_POLICY" => self.set_week_of_year_policy(value)?,
+            "ERROR_ON_NONDETERMINISTIC_MERGE" => self.set_error_on_nondeterministic_merge(value)?,
+            name if crate::engine::date_time_format_parameter(name).is_some() => {
+                let input = matches!(
+                    crate::engine::date_time_format_parameter(name),
+                    Some(crate::engine::DateTimeFormatKind::Input)
+                );
+                self.set_date_time_format(name, value, input)?;
+            }
+            "TWO_DIGIT_CENTURY_START" => self.set_two_digit_century_start(value)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Restore one session parameter to its default; `Ok(false)` when the name
+    /// is not a parameter this emulator implements.
+    pub fn reset_parameter(&mut self, name: &str) -> Result<bool, crate::error::EmulatorError> {
+        let name = name.to_uppercase();
+        match name.as_str() {
+            "TIMEZONE" => {
+                let value = self.default_timezone.clone();
+                self.set_timezone(&value)?;
+            }
+            "TIMESTAMP_TYPE_MAPPING" => {
+                self.set_timestamp_type_mapping(self.default_timestamp_type_mapping)?;
+            }
+            "ERROR_ON_NONDETERMINISTIC_UPDATE" => {
+                self.set_error_on_nondeterministic_update("FALSE")?;
+            }
+            "WEEK_START" => self.set_week_start("0")?,
+            "WEEK_OF_YEAR_POLICY" => self.set_week_of_year_policy("0")?,
+            "ERROR_ON_NONDETERMINISTIC_MERGE" => {
+                self.set_error_on_nondeterministic_merge("TRUE")?;
+            }
+            name if crate::engine::date_time_format_parameter(name).is_some() => {
+                let defaults = crate::engine::dt_format::DateTimeSettings::default();
+                let value = match name {
+                    "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
+                    "TIMESTAMP_TZ_OUTPUT_FORMAT" => defaults.timestamp_tz_output,
+                    other => Some(match other {
+                        "DATE_OUTPUT_FORMAT" => defaults.date_output,
+                        "TIME_OUTPUT_FORMAT" => defaults.time_output,
+                        "TIMESTAMP_OUTPUT_FORMAT" => defaults.timestamp_output,
+                        "TIMESTAMP_NTZ_OUTPUT_FORMAT" => {
+                            defaults.timestamp_ntz_output.unwrap_or_default()
+                        }
+                        "DATE_INPUT_FORMAT" => defaults.date_input,
+                        "TIME_INPUT_FORMAT" => defaults.time_input,
+                        _ => defaults.timestamp_input,
+                    }),
+                };
+                match value {
+                    Some(value) => self.set_date_time_format(name, &value, false)?,
+                    // `None` is the documented "not set" state.
+                    None => {
+                        if name == "TIMESTAMP_LTZ_OUTPUT_FORMAT" {
+                            self.date_time.timestamp_ltz_output = None;
+                        } else {
+                            self.date_time.timestamp_tz_output = None;
+                        }
+                    }
+                }
+            }
+            "TWO_DIGIT_CENTURY_START" => self.date_time.two_digit_century_start = 1970,
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 

@@ -138,6 +138,33 @@ pub async fn login(
         session.role = role.clone();
     }
     session.user = login_name;
+    // A client's session parameters arrive in the login body, not as
+    // `ALTER SESSION` statements: the Python connector sends its
+    // `session_parameters={…}` argument as `data.SESSION_PARAMETERS`.
+    //
+    // A name this emulator does not implement is ignored — clients send plenty we
+    // have no use for (`CLIENT_COMPILER`, `QUERY_TAG`, …) — but an invalid value
+    // for a parameter we do implement fails the login, as it does in Snowflake.
+    let parameters = login_data.and_then(|data| {
+        data.get("SESSION_PARAMETERS")
+            .or_else(|| data.get("sessionParameters"))
+    });
+    if let Some(Value::Object(parameters)) = parameters {
+        for (name, value) in parameters {
+            let value = match value {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number) => number.to_string(),
+                _ => continue,
+            };
+            if let Err(error) = session.apply_parameter(name, &value) {
+                return Json(json!({
+                    "success": false,
+                    "message": error.to_string(),
+                }));
+            }
+        }
+    }
     if let Err(error) = session.rebuild_context() {
         return Json(json!({"success": false, "message": error.to_string()}));
     }
