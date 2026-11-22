@@ -56,3 +56,29 @@ def test_transaction_context_functions_are_text_and_null(connection):
         "LAST_TRANSACTION()",
     ]
     assert cursor.fetchone() == (None, None)
+
+
+def test_connection_commit_and_rollback_discard_or_keep_the_writes(connection):
+    """`Connection.rollback()` and `commit()` reach the engine's transaction.
+
+    The engine-level cases in `tests/transactions.rs` cover what a transaction
+    does; this one covers the client's own handle on it, which is a different
+    code path in the driver (`ROLLBACK`/`COMMIT` as a connection method rather
+    than a statement).
+    """
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE txn_client (i INT)")
+
+    cursor.execute("BEGIN")
+    cursor.execute("INSERT INTO txn_client VALUES (1), (2)")
+    connection.rollback()
+    cursor.execute("SELECT COUNT(*) FROM txn_client")
+    assert cursor.fetchone() == (0,), "a rollback keeps nothing"
+
+    cursor.execute("BEGIN")
+    cursor.execute("INSERT INTO txn_client VALUES (3)")
+    cursor.execute("SELECT COUNT(*) FROM txn_client")
+    assert cursor.fetchone() == (1,), "a transaction reads its own writes"
+    connection.commit()
+    cursor.execute("SELECT i FROM txn_client")
+    assert cursor.fetchall() == [(3,)]

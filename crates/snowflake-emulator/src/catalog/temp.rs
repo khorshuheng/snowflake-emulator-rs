@@ -24,7 +24,7 @@ use crate::error::EmulatorError;
 use crate::model::types::DeclaredColumn;
 
 use super::{
-    CatalogStore, SnowflakeTable, TableProperties, copy_dir, create_delta_table,
+    CatalogStore, SnowflakeTable, TableProperties, TxnStore, copy_dir, create_delta_table,
     information_schema_provider, normalize, write_batches, write_schema_sidecar,
 };
 
@@ -346,6 +346,34 @@ impl TempStore {
         }
     }
 
+    /// The temporary catalog for a database, created if this session has none.
+    ///
+    /// The transaction overlay needs a stable catalog even when the session has
+    /// no temporary table yet: `register_table` (a merge's in-memory table, a
+    /// stage relation) must land in a provider that outlives the lookup.
+    pub fn database_or_create(&self, database: &str) -> Option<Arc<MemoryCatalogProvider>> {
+        let key = normalize(database);
+        if let Some(catalog) = self
+            .databases
+            .read()
+            .ok()
+            .and_then(|databases| databases.get(&key).cloned())
+        {
+            return Some(catalog);
+        }
+        let catalog = Arc::new(MemoryCatalogProvider::new());
+        self.databases
+            .write()
+            .ok()?
+            .insert(key, Arc::clone(&catalog));
+        Some(catalog)
+    }
+
+    /// The temporary schema provider for a database/schema, created if absent.
+    pub fn namespace(&self, database: &str, schema: &str) -> Option<Arc<dyn SchemaProvider>> {
+        self.ensure_schema(database, schema).ok()
+    }
+
     fn ensure_schema(
         &self,
         database: &str,
@@ -389,6 +417,7 @@ impl TempStore {
 pub struct SessionCatalogList {
     base: Arc<dyn CatalogProviderList>,
     temp: Arc<TempStore>,
+    txn: Arc<TxnStore>,
     catalog: Weak<CatalogStore>,
 }
 
@@ -396,11 +425,13 @@ impl SessionCatalogList {
     pub fn new(
         base: Arc<dyn CatalogProviderList>,
         temp: Arc<TempStore>,
+        txn: Arc<TxnStore>,
         catalog: Weak<CatalogStore>,
     ) -> Self {
         Self {
             base,
             temp,
+            txn,
             catalog,
         }
     }
@@ -422,14 +453,25 @@ impl CatalogProviderList for SessionCatalogList {
     fn catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
         let base = self.base.catalog(name);
         let temp = self.temp.database(name);
-        match (base, temp) {
-            (Some(base), Some(temp)) => Some(Arc::new(TempCatalog {
+        let overlay = |base: Arc<dyn CatalogProvider>, temp: Arc<MemoryCatalogProvider>| {
+            Arc::new(TempCatalog {
                 base,
                 temp,
                 store: Arc::clone(&self.temp),
+                txn: Arc::clone(&self.txn),
                 catalog: self.catalog.clone(),
                 name: name.to_string(),
-            })),
+            }) as Arc<dyn CatalogProvider>
+        };
+        match (base, temp) {
+            (Some(base), Some(temp)) => Some(overlay(base, temp)),
+            // A database with staged tables needs the overlay even when this
+            // session has no temporary table in it: without it the query plans
+            // against the tables other sessions read.
+            (Some(base), None) if self.txn.covers_database(name) => self
+                .temp
+                .database_or_create(name)
+                .map(|temp| overlay(base, temp)),
             (None, Some(temp)) => Some(temp as Arc<dyn CatalogProvider>),
             (base, _) => base,
         }
@@ -442,6 +484,9 @@ struct TempCatalog {
     base: Arc<dyn CatalogProvider>,
     temp: Arc<MemoryCatalogProvider>,
     store: Arc<TempStore>,
+    /// Staged tables of an open transaction, which shadow both `temp` and
+    /// `base` for this session only.
+    txn: Arc<TxnStore>,
     catalog: Weak<CatalogStore>,
     name: String,
 }
@@ -467,8 +512,24 @@ impl CatalogProvider for TempCatalog {
             let temp = Some(Arc::clone(&self.store));
             return information_schema_provider(&self.name, &catalog, temp).ok();
         }
+        let overlay = |base: Arc<dyn SchemaProvider>, temp: Arc<dyn SchemaProvider>| {
+            Arc::new(TempSchema {
+                base,
+                temp,
+                txn: Arc::clone(&self.txn),
+                database: self.name.clone(),
+                schema: name.to_string(),
+            }) as Arc<dyn SchemaProvider>
+        };
         match (self.base.schema(name), self.temp.schema(name)) {
-            (Some(base), Some(temp)) => Some(Arc::new(TempSchema { base, temp })),
+            (Some(base), Some(temp)) => Some(overlay(base, temp)),
+            // A staged table has to be visible even when this session has no
+            // temporary table in the schema: without the overlay the query would
+            // plan against the table other sessions read.
+            (Some(base), None) if !self.txn.table_names(&self.name, name).is_empty() => self
+                .store
+                .namespace(&self.name, name)
+                .map(|temp| overlay(base, temp)),
             // The temporary namespace may outlive the shared database/schema
             // (for example a namespace drop skipped because the session was
             // active). Keep the temporary schema visible in that case.
@@ -499,6 +560,9 @@ impl CatalogProvider for TempCatalog {
 struct TempSchema {
     base: Arc<dyn SchemaProvider>,
     temp: Arc<dyn SchemaProvider>,
+    txn: Arc<TxnStore>,
+    database: String,
+    schema: String,
 }
 
 #[async_trait]
@@ -510,10 +574,21 @@ impl SchemaProvider for TempSchema {
                 names.push(name);
             }
         }
+        for name in self.txn.table_names(&self.database, &self.schema) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         names
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        // A table staged by this session's open transaction shadows every other
+        // view of it: reads see the transaction's own writes, and a write lands
+        // in the staged copy instead of the table other sessions read.
+        if let Some(table) = self.txn.provider(&self.database, &self.schema, name) {
+            return Ok(Some(table));
+        }
         match self.temp.table(name).await? {
             Some(table) => Ok(Some(table)),
             None => self.base.table(name).await,

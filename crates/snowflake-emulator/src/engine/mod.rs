@@ -94,7 +94,7 @@ use crate::model::types::{
 use self::bindings::{
     DecodedBindings, decode_bindings, named_params, positional_params, rewrite_parameters,
 };
-use self::session::Session;
+use self::session::{Session, TransactionState};
 
 /// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
 ///
@@ -511,6 +511,21 @@ impl Engine {
             }
             return self.execute_text_stage_command(session, command).await;
         }
+        // `DESCRIBE TRANSACTION <id>` has no `sqlparser` shape. It is answered
+        // from the session's own transactions; an id this session never used is
+        // the error a live account gives for an id it does not know.
+        if let Some(id) = txn_rewrite::describe_transaction(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Describe,
+                ));
+            }
+            check_multi_statement_count(1, request.multi_statement_count)?;
+            let result = self.describe_transaction(session, id)?;
+            session.remember(&result);
+            return Ok(result);
+        }
         if select_rewrite::select_into_variable(request.sql) {
             return Err(EmulatorError::Unsupported(
                 "SELECT ... INTO is only valid inside Snowflake Scripting, which this emulator \
@@ -619,13 +634,9 @@ impl Engine {
         // One entry per request statement: the range of generated statements and
         // whether they came from a multi-table insert.
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
+        // Per statement, aligned with `statements`: the `NAME` of a `BEGIN`.
+        let mut transaction_names: Vec<Option<String>> = Vec::new();
         for piece in &pieces {
-            // `DESCRIBE TRANSACTION <id>` has no `sqlparser` shape, and with no
-            // transaction registry the only answer is the one a live account
-            // gives for an unknown id.
-            if let Some(id) = txn_rewrite::describe_transaction(piece) {
-                return Err(txn_rewrite::invalid_transaction(id));
-            }
             let start = statements.len();
             let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(piece) {
                 Some((rewritten, names)) => (rewritten, names),
@@ -633,14 +644,19 @@ impl Engine {
             };
             let piece = ddl_rewrite::rewrite_alter_set(&piece).unwrap_or(piece);
             // `BEGIN … NAME <name>`: the clause is not part of the statement that
-            // runs, and a name Snowflake would reject is rejected here.
-            let piece = txn_rewrite::strip_transaction_name(&piece)?.unwrap_or(piece);
+            // runs, and a name Snowflake would reject is rejected here. A named
+            // `BEGIN` is never split, so the name belongs to the piece.
+            let (piece, transaction_name) = match txn_rewrite::strip_transaction_name(&piece)? {
+                Some(named) => (named.sql, Some(named.name)),
+                None => (piece, None),
+            };
             if let Some(split) = dml_rewrite::split(&piece)? {
                 let kind = Some(split.kind);
                 statements.extend(split.statements);
                 or_alter_flags.resize(statements.len(), false);
                 clone_clauses.resize(statements.len(), None);
                 add_columns.resize(statements.len(), Vec::new());
+                transaction_names.resize(statements.len(), None);
                 piece_ranges.push((start, statements.len(), kind));
                 continue;
             }
@@ -663,6 +679,11 @@ impl Engine {
                 or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
                 clone_clauses.push(clones.get(index).cloned().flatten());
                 add_columns.push(names.get(index).cloned().unwrap_or_default());
+                transaction_names.push(if index == 0 {
+                    transaction_name.clone()
+                } else {
+                    None
+                });
                 statements.push(statement);
             }
             piece_ranges.push((start, statements.len(), None));
@@ -695,6 +716,21 @@ impl Engine {
 
         let mut results: Vec<QueryResult> = Vec::with_capacity(statements.len());
         for (start, end, kind) in piece_ranges.iter().copied() {
+            if !request.describe_only && session.in_transaction() {
+                // A DDL statement commits the open transaction before it runs.
+                // The set of statements that do this is measured, not guessed:
+                // see `commits_transaction`.
+                if self
+                    .commits_transaction(session, &statements[start..end])
+                    .await?
+                {
+                    session.commit_transaction().await?;
+                }
+                // A DML statement writes to a copy of every table it targets, so
+                // the copy has to exist before the statement is planned.
+                self.stage_statement_targets(session, &statements[start..end])
+                    .await?;
+            }
             // A rewritten statement can touch several tables or commit more than
             // once, so the versions of its targets are captured first: a failure
             // that cannot be avoided (a writer error between two commits) is
@@ -720,6 +756,7 @@ impl Engine {
                 &or_alter_flags[start..end],
                 &clone_clauses[start..end],
                 &add_columns[start..end],
+                &transaction_names[start..end],
                 &request,
                 &transient_schemas,
                 kind,
@@ -868,6 +905,7 @@ impl Engine {
         or_alter: bool,
         clone_clause: Option<&str>,
         add_column_if_not_exists: &[String],
+        transaction_name: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         if or_alter
             && !request.describe_only
@@ -887,6 +925,7 @@ impl Engine {
             transient_schemas,
             clone_clause,
             add_column_if_not_exists,
+            transaction_name,
         ))
         .await;
         stage_tables.cleanup(session);
@@ -902,6 +941,7 @@ impl Engine {
         or_alter_flags: &[bool],
         clone_clauses: &[Option<String>],
         add_columns: &[Vec<String>],
+        transaction_names: &[Option<String>],
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
         kind: Option<dml_rewrite::SplitKind>,
@@ -934,6 +974,9 @@ impl Engine {
                 .get(offset)
                 .and_then(|clause| clause.as_deref());
             let add_column = add_columns.get(offset).map(Vec::as_slice).unwrap_or(&[]);
+            let transaction_name = transaction_names
+                .get(offset)
+                .and_then(|name| name.as_deref());
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {
@@ -947,6 +990,7 @@ impl Engine {
                 or_alter,
                 clone_clause,
                 add_column,
+                transaction_name,
             ))
             .await?;
             results.push(result);
@@ -955,6 +999,141 @@ impl Engine {
     }
 
     /// The current Delta version of every table a statement writes to.
+    /// `DESCRIBE TRANSACTION <id>` (`sql-reference/sql/desc-transaction`).
+    ///
+    /// Answers for the session's open transaction and for the last one it ended;
+    /// any other id is the error a live account gives. Until cross-session
+    /// registry exists those are the only ids this session can know about.
+    fn describe_transaction(
+        &self,
+        session: &Session,
+        id: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed: i64 = id
+            .parse()
+            .map_err(|_| txn_rewrite::invalid_transaction(id))?;
+        let report = if let Some(transaction) = session.transaction() {
+            (transaction.id == parsed).then(|| TransactionReport {
+                id: transaction.id,
+                user: session.user.clone(),
+                session: session.session_id as i64,
+                name: transaction.name.clone(),
+                started_on: transaction.started_on,
+                state: TransactionState::Running.as_str(),
+                ended_on: None,
+            })
+        } else {
+            None
+        };
+        let report = report.or_else(|| {
+            session
+                .last_transaction()
+                .filter(|transaction| transaction.id == parsed)
+                .map(|transaction| TransactionReport {
+                    id: transaction.id,
+                    user: session.user.clone(),
+                    session: session.session_id as i64,
+                    name: transaction.name.clone(),
+                    started_on: transaction.started_on,
+                    state: transaction.state.as_str(),
+                    ended_on: Some(transaction.ended_on),
+                })
+        });
+        let Some(report) = report else {
+            return Err(txn_rewrite::invalid_transaction(id));
+        };
+        Ok(transaction_report(StatementKind::Describe, &[report], true))
+    }
+
+    /// Whether one of these statements commits the open transaction.
+    ///
+    /// Snowflake documents "most DDL" (`sql-reference/transactions`); the set here
+    /// is what a live account does, recorded in `docs/transactions.md`. Creating a
+    /// namespace or a stage does not commit, and a `CREATE … IF NOT EXISTS` that
+    /// finds the object already present is a no-op that does not commit either.
+    async fn commits_transaction(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Result<bool, EmulatorError> {
+        for statement in statements {
+            let commits = match statement {
+                Statement::AlterTable(_) => true,
+                Statement::Drop { object_type, .. } => matches!(
+                    object_type,
+                    ObjectType::Table
+                        | ObjectType::View
+                        | ObjectType::Stage
+                        | ObjectType::Schema
+                        | ObjectType::Database
+                ),
+                Statement::CreateTable(create) => {
+                    !create.if_not_exists || !self.create_table_is_noop(session, create).await
+                }
+                Statement::CreateView(create) => {
+                    !create.if_not_exists || !self.view_exists(session, &create.name).await
+                }
+                _ => false,
+            };
+            if commits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A `CREATE TABLE … IF NOT EXISTS` whose table is already there does
+    /// nothing, so it does not commit an open transaction.
+    async fn create_table_is_noop(
+        &self,
+        session: &Session,
+        create: &datafusion::sql::sqlparser::ast::CreateTable,
+    ) -> bool {
+        if create.or_replace {
+            return false;
+        }
+        let Ok((database, schema, table)) = resolve_table_name(&create.name, session) else {
+            return false;
+        };
+        self.table_exists(session, &database, &schema, &table).await
+    }
+
+    async fn view_exists(&self, session: &Session, name: &ObjectName) -> bool {
+        let Ok((database, schema, view)) = resolve_table_name(name, session) else {
+            return false;
+        };
+        self.catalog
+            .view_definitions(&database, &schema)
+            .await
+            .iter()
+            .any(|definition| definition.name.eq_ignore_ascii_case(&view))
+    }
+
+    /// Copy every table these statements write to, before they run.
+    ///
+    /// A statement inside a transaction must resolve its target to this
+    /// session's staged copy, and that has to be true before the statement is
+    /// planned, not when the write executes.
+    async fn stage_statement_targets(
+        &self,
+        session: &Session,
+        statements: &[Statement],
+    ) -> Result<(), EmulatorError> {
+        for statement in statements {
+            for name in statement_write_targets(statement) {
+                let (database, schema, table) = resolve_table_name(&name, session)?;
+                match session.stage_table(&database, &schema, &table).await {
+                    Ok(()) => {}
+                    // A target that does not exist is the statement's error to
+                    // report, not the staging's.
+                    Err(EmulatorError::ObjectNotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn capture_versions(
         &self,
         session: &Session,
@@ -1068,6 +1247,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let deleted =
@@ -1083,6 +1263,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let deleted = self
@@ -1104,6 +1285,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 let inserted = Box::pin(self.run_statement(
@@ -1114,6 +1296,7 @@ impl Engine {
                     false,
                     None,
                     &[],
+                    None,
                 ))
                 .await?;
                 Ok(Some((deleted, inserted)))
@@ -1199,6 +1382,7 @@ impl Engine {
         transient_schemas: &std::collections::HashSet<String>,
         clone_clause: Option<&str>,
         add_column_if_not_exists: &[String],
+        transaction_name: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
         // `INTERSECT` and `MINUS`/`EXCEPT` take no `ALL` or `BY NAME` in
         // Snowflake's grammar (`sql-reference/operators-query`); DataFusion
@@ -1329,7 +1513,7 @@ impl Engine {
                     .first()
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("TRANSACTIONS")) =>
             {
-                Ok(show_transactions())
+                Ok(show_transactions(session))
             }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
@@ -1339,13 +1523,21 @@ impl Engine {
             Statement::ExplainTable { table_name, .. } => {
                 self.describe_table(session, table_name).await
             }
-            Statement::StartTransaction { .. }
-            | Statement::Commit { .. }
-            | Statement::Rollback { .. } => Ok(QueryResult::status(
-                Uuid::new_v4().to_string(),
-                kind,
-                "Statement executed successfully.",
-            )),
+            // A `BEGIN` while a transaction is open is ignored (the open one
+            // continues, id and name unchanged); `COMMIT`/`ROLLBACK` with none
+            // open are no-ops. All three answer with the same `status` row.
+            Statement::StartTransaction { .. } => {
+                session.begin_transaction(transaction_name.map(str::to_string));
+                Ok(tcl_result(kind))
+            }
+            Statement::Commit { .. } => {
+                session.commit_transaction().await?;
+                Ok(tcl_result(kind))
+            }
+            Statement::Rollback { .. } => {
+                session.rollback_transaction();
+                Ok(tcl_result(kind))
+            }
             Statement::AlterSession {
                 set,
                 session_params,
@@ -2455,10 +2647,9 @@ impl Engine {
         table: &str,
     ) -> bool {
         if session
-            .temp()
             .table_provider(database, schema, table)
             .await
-            .is_some()
+            .is_ok()
         {
             return true;
         }
@@ -2484,14 +2675,7 @@ impl Engine {
         schema: &str,
         table: &str,
     ) -> Option<Arc<dyn datafusion::datasource::TableProvider>> {
-        match session.temp().table_provider(database, schema, table).await {
-            Some(provider) => Some(provider),
-            None => {
-                self.catalog
-                    .lookup_table_provider(database, schema, table)
-                    .await
-            }
-        }
+        session.table_provider(database, schema, table).await.ok()
     }
 
     async fn table_provider(
@@ -2501,10 +2685,7 @@ impl Engine {
         schema: &str,
         table: &str,
     ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, EmulatorError> {
-        if let Some(provider) = session.temp().table_provider(database, schema, table).await {
-            return Ok(provider);
-        }
-        self.catalog.table_provider(database, schema, table).await
+        session.table_provider(database, schema, table).await
     }
 
     async fn create_table_target(
@@ -6961,6 +7142,31 @@ fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorErr
 }
 
 /// The tables a statement writes to.
+/// Tables a statement writes to, as the transaction staging needs them.
+///
+/// `statement_targets` covers what a rewrite can commit more than once; a
+/// transaction has to stage the target of every DML statement, including the
+/// single-commit ones.
+fn statement_write_targets(statement: &Statement) -> Vec<ObjectName> {
+    use datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind;
+
+    match statement {
+        Statement::Update(update) => match &update.table.relation {
+            TableFactor::Table { name, .. } => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::Merge(merge) => match &merge.table {
+            TableFactor::Table { name, .. } => vec![name.clone()],
+            _ => Vec::new(),
+        },
+        Statement::CopyIntoSnowflake { kind, into, .. } => match kind {
+            CopyIntoSnowflakeKind::Table => vec![into.clone()],
+            _ => Vec::new(),
+        },
+        other => statement_targets(other),
+    }
+}
+
 fn statement_targets(statement: &Statement) -> Vec<ObjectName> {
     use datafusion::sql::sqlparser::ast::{FromTable, TableFactor, TableObject};
     match statement {
@@ -8109,36 +8315,143 @@ fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) ->
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, vec![batch])
 }
 
+/// The one-row `status` result every TCL statement answers with.
+fn tcl_result(kind: StatementKind) -> QueryResult {
+    QueryResult::status(
+        Uuid::new_v4().to_string(),
+        kind,
+        "Statement executed successfully.",
+    )
+}
+
+/// One row of `SHOW TRANSACTIONS` / `DESCRIBE TRANSACTION`.
+struct TransactionReport {
+    id: i64,
+    user: String,
+    session: i64,
+    name: String,
+    started_on: chrono::DateTime<chrono::Utc>,
+    state: &'static str,
+    /// `DESCRIBE TRANSACTION` only: `SHOW TRANSACTIONS` does not report it.
+    ended_on: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// `SHOW TRANSACTIONS` (`sql-reference/sql/show-transactions`).
 ///
-/// The columns and their types are the ones a live account reports. There are no
-/// rows because this emulator does not track transactions yet; the schema is
-/// still sent, because a client reads `cursor.description` before it fetches and
-/// an empty `SHOW` with no columns breaks it.
-fn show_transactions() -> QueryResult {
-    use datafusion::arrow::datatypes::TimeUnit;
+/// A live account lists the transactions of the calling user; this emulator has
+/// no cross-session registry yet, so the session's own open transaction is the
+/// one it can report truthfully. The columns are the live column set, sent even
+/// with no rows: a client reads `cursor.description` before it fetches, and an
+/// empty `SHOW` with no columns breaks it.
+fn show_transactions(session: &Session) -> QueryResult {
+    let reports: Vec<TransactionReport> = session
+        .transaction()
+        .map(|transaction| TransactionReport {
+            id: transaction.id,
+            user: session.user.clone(),
+            session: session.session_id as i64,
+            name: transaction.name.clone(),
+            started_on: transaction.started_on,
+            state: TransactionState::Running.as_str(),
+            ended_on: None,
+        })
+        .into_iter()
+        .collect();
+    transaction_report(StatementKind::Show, &reports, false)
+}
 
-    // `started_on` is `TIMESTAMP_LTZ` on a live account (Snowflake type code 6).
-    // An LTZ and a TZ column share one arrow shape, so the wire type is named
-    // rather than derived.
-    let started_on = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-    let mut started_on = ResultColumn::from_arrow_verbatim("started_on", &started_on, true);
-    started_on.wire_type = "timestamp_ltz".to_string();
-    let columns = vec![
+/// One `SHOW TRANSACTIONS`/`DESCRIBE TRANSACTION` result.
+///
+/// The two statements share every column but the last: `SHOW` reports the
+/// transaction's `scope`, `DESCRIBE` reports when it ended. Both shapes are a
+/// live account's.
+fn transaction_report(
+    kind: StatementKind,
+    reports: &[TransactionReport],
+    with_ended_on: bool,
+) -> QueryResult {
+    use datafusion::arrow::array::Int64Array;
+
+    let mut columns = vec![
         ResultColumn::from_arrow_verbatim("id", &DataType::Int64, true),
         ResultColumn::from_arrow_verbatim("user", &DataType::Utf8, true),
         ResultColumn::from_arrow_verbatim("session", &DataType::Int64, true),
         ResultColumn::from_arrow_verbatim("name", &DataType::Utf8, true),
-        started_on,
+        transaction_timestamp_column("started_on"),
         ResultColumn::from_arrow_verbatim("state", &DataType::Utf8, true),
-        ResultColumn::from_arrow_verbatim("scope", &DataType::Int64, true),
     ];
-    QueryResult::new(
-        Uuid::new_v4().to_string(),
-        StatementKind::Show,
-        columns,
-        Vec::new(),
-    )
+    let mut arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|report| report.id),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.user.as_str()),
+        )),
+        Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|report| report.session),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.name.as_str()),
+        )),
+        Arc::new(transaction_timestamp_array(
+            reports.iter().map(|report| Some(report.started_on)),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            reports.iter().map(|report| report.state),
+        )),
+    ];
+    if with_ended_on {
+        columns.push(transaction_timestamp_column("ended_on"));
+        arrays.push(Arc::new(transaction_timestamp_array(
+            reports.iter().map(|report| report.ended_on),
+        )));
+    } else {
+        columns.push(ResultColumn::from_arrow_verbatim(
+            "scope",
+            &DataType::Int64,
+            true,
+        ));
+        // `scope` is 0 for an ordinary transaction on a live account.
+        arrays.push(Arc::new(Int64Array::from_iter_values(
+            reports.iter().map(|_| 0i64),
+        )));
+    }
+    let fields = columns
+        .iter()
+        .zip(arrays.iter())
+        .map(|(column, array)| Field::new(&column.name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let batches = if reports.is_empty() {
+        // An empty report keeps its columns and sends no batch, the way an
+        // empty `SHOW TABLES` does.
+        Vec::new()
+    } else {
+        vec![
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                .expect("transaction report batch is valid"),
+        ]
+    };
+    QueryResult::new(Uuid::new_v4().to_string(), kind, columns, batches)
+}
+
+/// A `TIMESTAMP_LTZ` column.
+///
+/// An LTZ and a TZ column share one arrow shape, so the wire type is named
+/// rather than derived from the type.
+fn transaction_timestamp_column(name: &str) -> ResultColumn {
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    let arrow = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    let mut column = ResultColumn::from_arrow_verbatim(name, &arrow, true);
+    column.wire_type = "timestamp_ltz".to_string();
+    column
+}
+
+fn transaction_timestamp_array(
+    values: impl Iterator<Item = Option<chrono::DateTime<chrono::Utc>>>,
+) -> datafusion::arrow::array::TimestampNanosecondArray {
+    let values = values.map(|value| value.map(|value| value.timestamp_nanos_opt().unwrap_or(0)));
+    datafusion::arrow::array::TimestampNanosecondArray::from_iter(values).with_timezone("UTC")
 }
 
 fn apply_params(

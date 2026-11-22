@@ -22,6 +22,7 @@ mod semantic_view;
 mod stage;
 mod table;
 mod temp;
+mod txn;
 mod view;
 
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
@@ -37,6 +38,7 @@ pub use table::SnowflakeTable;
 // the two layers cannot disagree about it.
 pub(crate) use table::parse_time_nanos;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
+pub use txn::{TXN_ROOT, TxnStore};
 pub use view::{VIEW_SIDECAR, ViewDefinition};
 
 #[derive(Debug, Clone)]
@@ -63,7 +65,7 @@ pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
 
 /// Highest `NNNNN.json` commit in the transaction log; a directory scan, used to
 /// decide whether a statistics sidecar is current.
-fn latest_log_version(path: &Path) -> Option<u64> {
+pub(crate) fn latest_log_version(path: &Path) -> Option<u64> {
     let mut latest = None;
     for entry in std::fs::read_dir(path.join("_delta_log")).ok()? {
         let name = entry.ok()?.file_name();
@@ -553,6 +555,9 @@ impl CatalogStore {
     pub async fn open(root: PathBuf) -> Result<Self, EmulatorError> {
         std::fs::create_dir_all(&root)?;
         temp::purge(&root);
+        // Staged tables belong to a session that no longer exists after a
+        // restart; a directory left behind is never picked up again.
+        txn::purge(&root);
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let store = Self {
             root: Arc::new(root),

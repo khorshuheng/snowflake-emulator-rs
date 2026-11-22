@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
@@ -9,7 +10,9 @@ use datafusion::prelude::SessionConfig;
 use uuid::Uuid;
 
 use crate::catalog::validate_path_identifier;
-use crate::catalog::{CatalogStore, SessionCatalogList, TEMP_ROOT, TempStore};
+use crate::catalog::{
+    CatalogStore, SessionCatalogList, SnowflakeTable, TEMP_ROOT, TXN_ROOT, TempStore, TxnStore,
+};
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
 
@@ -23,6 +26,82 @@ fn format_family(name: &str) -> (bool, bool) {
     }
 }
 use crate::model::types::TimestampTypeMapping;
+
+/// An open transaction.
+///
+/// Snowflake ids are `epoch_millis * 1_000_000`, a signed 64-bit integer: a live
+/// account reports `1795327919291000000` for a transaction that started at
+/// `1795327919291` ms.
+#[derive(Debug, Clone)]
+pub struct Transaction {
+    pub id: i64,
+    pub name: String,
+    pub started_on: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a transaction ended, in the words `SHOW`/`DESCRIBE TRANSACTION` use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionState {
+    Running,
+    Committed,
+    RolledBack,
+}
+
+impl TransactionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Committed => "committed",
+            Self::RolledBack => "rolled back",
+        }
+    }
+}
+
+/// The last transaction this session ended, for `LAST_TRANSACTION()` and
+/// `DESCRIBE TRANSACTION`.
+#[derive(Debug, Clone)]
+pub struct EndedTransaction {
+    pub id: i64,
+    pub name: String,
+    pub started_on: chrono::DateTime<chrono::Utc>,
+    pub ended_on: chrono::DateTime<chrono::Utc>,
+    pub state: TransactionState,
+}
+
+/// The ids the transaction context functions report.
+///
+/// The session context is built once and a transaction starts afterwards, so the
+/// functions read this shared state instead of being registered per transaction.
+/// `0` means "no id", which is what the functions report as `NULL`.
+#[derive(Debug, Default)]
+pub struct TransactionIds {
+    current: AtomicI64,
+    last: AtomicI64,
+}
+
+impl TransactionIds {
+    pub fn current(&self) -> Option<i64> {
+        match self.current.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    pub fn last(&self) -> Option<i64> {
+        match self.last.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    fn set(&self, current: Option<i64>) {
+        self.current.store(current.unwrap_or(0), Ordering::Release);
+    }
+
+    fn remember(&self, id: i64) {
+        self.last.store(id, Ordering::Release);
+    }
+}
 
 pub struct Session {
     /// Current session token. Rotated by `POST /session/token-request`.
@@ -52,10 +131,19 @@ pub struct Session {
     /// `ERROR_ON_NONDETERMINISTIC_UPDATE`: an `UPDATE … FROM` that matches more
     /// than one source row raises an error instead of updating one of them.
     pub error_on_nondeterministic_update: bool,
-    /// `AUTOCOMMIT` (default `TRUE`). Recorded, and reported back to the client,
-    /// but the engine does not yet defer commits to a transaction; see
-    /// `docs/transactions.md`.
+    /// `AUTOCOMMIT` (default `TRUE`). Recorded and reported back to the client;
+    /// every statement still opens and commits its own transaction until the
+    /// implicit-transaction rules land (see `docs/transactions.md`).
     pub autocommit: bool,
+    /// The open transaction, if any.
+    transaction: Option<Transaction>,
+    /// The last transaction this session committed or rolled back.
+    last_transaction: Option<EndedTransaction>,
+    /// Writes staged by the open transaction. Always present, empty between
+    /// transactions, and read by the catalog overlay on every table lookup.
+    txn: Arc<TxnStore>,
+    /// Ids reported by `CURRENT_TRANSACTION()`/`LAST_TRANSACTION()`.
+    txn_ids: Arc<TransactionIds>,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -90,9 +178,17 @@ impl Session {
             catalog.root().join(TEMP_ROOT).join(identity.to_string()),
         ));
         catalog.register_temp_store(&temp);
+        // Staged transaction writes live beside the temporary tables, keyed by
+        // the same server-minted identity.
+        let txn = Arc::new(TxnStore::new(
+            catalog.root().join(TXN_ROOT).join(identity.to_string()),
+        ));
+        let txn_ids = Arc::new(TransactionIds::default());
         let context = build_context(
             &catalog,
             &temp,
+            &txn,
+            &txn_ids,
             &database,
             &schema,
             "EMULATOR_USER",
@@ -111,6 +207,10 @@ impl Session {
             date_time: DateTimeSettings::default(),
             error_on_nondeterministic_update: false,
             autocommit: true,
+            transaction: None,
+            last_transaction: None,
+            txn,
+            txn_ids,
             database,
             schema,
             warehouse,
@@ -164,7 +264,8 @@ impl Session {
         &self.temp
     }
 
-    /// Resolve a table the way the session sees it: a temporary table shadows a
+    /// Resolve a table the way the session sees it: a table staged by the open
+    /// transaction shadows everything, then a temporary table shadows a
     /// permanent one with the same name.
     pub async fn table_provider(
         &self,
@@ -172,6 +273,9 @@ impl Session {
         schema: &str,
         table: &str,
     ) -> Result<Arc<dyn datafusion::datasource::TableProvider>, crate::error::EmulatorError> {
+        if let Some(provider) = self.txn.provider(database, schema, table) {
+            return Ok(provider);
+        }
         match self.temp.table_provider(database, schema, table).await {
             Some(provider) => Ok(provider),
             None => self.catalog.table_provider(database, schema, table).await,
@@ -181,6 +285,104 @@ impl Session {
     /// Drop every temporary table of this session.
     pub fn drop_temp_tables(&self) {
         self.temp.drop_all();
+    }
+
+    /// The open transaction, if any.
+    pub fn transaction(&self) -> Option<&Transaction> {
+        self.transaction.as_ref()
+    }
+
+    /// The last transaction this session ended.
+    pub fn last_transaction(&self) -> Option<&EndedTransaction> {
+        self.last_transaction.as_ref()
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    /// Start a transaction.
+    ///
+    /// A `BEGIN` while one is open is ignored, as Snowflake documents: the open
+    /// transaction continues and its id and name are unchanged. Returns whether
+    /// a transaction was started.
+    pub fn begin_transaction(&mut self, name: Option<String>) -> bool {
+        if self.transaction.is_some() {
+            return false;
+        }
+        let started_on = chrono::Utc::now();
+        // Snowflake sends `epoch_millis * 1_000_000`, e.g. 1795327919820000000
+        // for a transaction that started at 1795327919820 ms.
+        let id = started_on.timestamp_millis().saturating_mul(1_000_000);
+        self.transaction = Some(Transaction {
+            id,
+            name: name.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            started_on,
+        });
+        self.txn_ids.set(Some(id));
+        true
+    }
+
+    /// Publish the open transaction's staged writes.
+    ///
+    /// A failure leaves the transaction open: the staged copies are still there
+    /// (a failed publish is undone), so the statement that failed to commit can
+    /// be retried or rolled back.
+    pub async fn commit_transaction(&mut self) -> Result<(), crate::error::EmulatorError> {
+        if self.transaction.is_none() {
+            return Ok(());
+        }
+        self.txn.commit().await?;
+        self.end_transaction(TransactionState::Committed);
+        Ok(())
+    }
+
+    /// Discard the open transaction's staged writes.
+    pub fn rollback_transaction(&mut self) {
+        if self.transaction.is_none() {
+            return;
+        }
+        self.txn.rollback();
+        self.end_transaction(TransactionState::RolledBack);
+    }
+
+    fn end_transaction(&mut self, state: TransactionState) {
+        let Some(transaction) = self.transaction.take() else {
+            return;
+        };
+        self.txn_ids.set(None);
+        self.txn_ids.remember(transaction.id);
+        self.last_transaction = Some(EndedTransaction {
+            id: transaction.id,
+            name: transaction.name,
+            started_on: transaction.started_on,
+            ended_on: chrono::Utc::now(),
+            state,
+        });
+    }
+
+    /// Stage a table for the open transaction, before a statement writes it.
+    ///
+    /// Copying here, rather than at the write, is what makes the statement plan
+    /// against the copy: the session's catalog and every provider lookup resolve
+    /// to it from now on. A target that is not a plain table (a view, a stage
+    /// relation) is left alone; the statement reports its own error.
+    pub async fn stage_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<(), crate::error::EmulatorError> {
+        if self.transaction.is_none() || self.txn.provider(database, schema, table).is_some() {
+            return Ok(());
+        }
+        let provider = self.table_provider(database, schema, table).await?;
+        let Some(source) =
+            (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(());
+        };
+        self.txn.stage(database, schema, table, source).await
     }
 
     /// Mark the session as active, used by idle-expiry.
@@ -197,6 +399,8 @@ impl Session {
         self.context = build_context(
             &self.catalog,
             &self.temp,
+            &self.txn,
+            &self.txn_ids,
             &self.database,
             &self.schema,
             &self.user,
@@ -413,6 +617,8 @@ impl Drop for Session {
 fn build_context(
     catalog: &Arc<CatalogStore>,
     temp: &Arc<TempStore>,
+    txn: &Arc<TxnStore>,
+    txn_ids: &Arc<TransactionIds>,
     database: &str,
     schema: &str,
     user: &str,
@@ -434,6 +640,7 @@ fn build_context(
         Arc::new(SessionCatalogList::new(
             catalog.catalog_list(),
             Arc::clone(temp),
+            Arc::clone(txn),
             Arc::downgrade(catalog),
         ));
     let state = SessionStateBuilder::new_with_default_features()
@@ -448,11 +655,9 @@ fn build_context(
     register_constant(&context, "current_role", role);
     register_constant(&context, "current_warehouse", warehouse);
     // A live account reports both as `TEXT`, and `NULL` when there is no
-    // transaction to name. The engine does not track transactions yet, so the
-    // value is always `NULL` — which is also what a session outside a
-    // transaction reports.
-    register_null_text_function(&context, "current_transaction");
-    register_null_text_function(&context, "last_transaction");
+    // transaction to name.
+    register_transaction_id(&context, "current_transaction", Arc::clone(txn_ids), false);
+    register_transaction_id(&context, "last_transaction", Arc::clone(txn_ids), true);
     for udf in crate::engine::agg_sketch::udfs() {
         context.register_udf(udf);
     }
@@ -550,17 +755,28 @@ fn register_constant(context: &SessionContext, name: &str, value: &str) {
     context.register_udf(function);
 }
 
-/// A zero-argument context function that always reports `NULL`.
+/// `CURRENT_TRANSACTION()` (`last = false`) or `LAST_TRANSACTION()`.
 ///
-/// Snowflake types `CURRENT_TRANSACTION()` and `LAST_TRANSACTION()` as `TEXT`;
-/// they answer `NULL` when there is no transaction to name.
-fn register_null_text_function(context: &SessionContext, name: &str) {
+/// Snowflake types both as `TEXT` and answers `NULL` when there is no
+/// transaction to name. The id is read from shared state when the function runs,
+/// because the session context is built before any transaction starts.
+fn register_transaction_id(
+    context: &SessionContext,
+    name: &str,
+    ids: Arc<TransactionIds>,
+    last: bool,
+) {
     let function = create_udf(
         name,
         Vec::new(),
         DataType::Utf8,
         Volatility::Stable,
-        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))),
+        Arc::new(move |_| {
+            let id = if last { ids.last() } else { ids.current() };
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(
+                id.map(|id| id.to_string()),
+            )))
+        }),
     );
     context.register_udf(function);
 }

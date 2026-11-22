@@ -4,28 +4,37 @@ What Snowflake promises, what this emulator does today, and what it will have to
 do. The "measured" column is a live account, because several rules that matter
 are not in the documentation.
 
-## Status: the surface is implemented, the semantics are not
+## Status: explicit transactions are real, `AUTOCOMMIT` is not
 
-A transaction is recorded as accepted and reported back truthfully; it does not
-defer, hide, or undo anything. Concretely:
+An explicit `BEGIN … COMMIT/ROLLBACK` now defers, hides, and undoes its writes.
+The first write to a table inside a transaction copies that table's Delta
+directory (hardlinking the files that are immutable once written) into a
+directory only the owning session resolves to; reads and later writes in that
+session go through the copy; `COMMIT` publishes each copy by swapping it with the
+table's directory, `ROLLBACK` (and the end of the session) deletes it.
 
 | | Behaviour |
 |---|---|
-| `BEGIN` / `COMMIT` / `ROLLBACK` | Accepted, answered with Snowflake's `status` row (`status`, TEXT, `Statement executed successfully.`) |
-| `BEGIN … NAME <name>` | Accepted; the name is validated (identifier or double-quoted, upper-cased when unquoted) and then dropped |
-| `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` | Registered, typed TEXT, always `NULL` — which is also what a live session outside a transaction reports |
-| `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`) with no rows |
-| `DESCRIBE TRANSACTION <id>` | `001003 (42000) SQL compilation error: Invalid transaction <id>`, as a live account answers for an id it does not know |
-| `AUTOCOMMIT` | Stored per session, applied from the login body and `ALTER SESSION`, reported in the login response; **not enforced** |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | Real for an explicit transaction; answered with Snowflake's `status` row (`status`, TEXT) |
+| `BEGIN … NAME <name>` | Accepted and reported by `SHOW`/`DESCRIBE TRANSACTION`; the name is an identifier or a double-quoted identifier, upper-cased when unquoted, and a string literal is a syntax error |
+| `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` in a transaction | Staged: the session reads its own writes, no other session sees them, `ROLLBACK` restores the table exactly |
+| DDL in a transaction | Commits the transaction first, for the statement kinds a live account commits (see rule 8/9) |
+| `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` | The real ids, TEXT, `NULL` when there is nothing to name |
+| `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`); this emulator has no cross-session registry yet, so it lists the session's own transaction |
+| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, or `rolled back` with `ended_on` for the session's current and last transaction; any other id gets `001003 (42000) Invalid transaction <id>` |
+| A failed statement in a transaction | Only that statement is undone; the transaction stays open and can still be committed |
+| End of session | Rolls back, leaving no staged copy behind |
+| `AT`/`BEFORE` inside a transaction | Read the staged copy; its history ends at the transaction's last statement |
+| `AUTOCOMMIT = FALSE` | **Not enforced**: every statement still commits on its own, so no implicit transaction starts |
 | `TRANSACTION_ABORT_ON_ERROR` | Accepted, ignored |
+| `SYSTEM$ABORT_TRANSACTION` | Not implemented |
+| Concurrent writers to one table | A commit whose table moved since the copy was taken fails instead of overwriting; Snowflake would have blocked the second writer at the statement |
 
-**Every statement still commits on its own.** A `ROLLBACK` after an `INSERT`,
-an `UPDATE`, a `TRUNCATE`, or a `MERGE` keeps that statement's changes, a
-`COMMIT` is a formality, and an uncommitted row is visible to other sessions.
-Turning `AUTOCOMMIT` off logs a warning and changes nothing else. Code that
-depends on rollback — an exception handler, a test fixture, `with connection:`
-— will silently keep partial work. Do not use the emulator to validate
-transaction behaviour yet.
+What that means in practice: `conn.rollback()` and an exception handler that
+rolls back now work, as does a test fixture that wraps a case in
+`BEGIN … ROLLBACK`. What does not work is turning `AUTOCOMMIT` off and expecting
+statements to accumulate — they still commit one at a time, and the emulator logs
+a warning when the parameter is set to `FALSE`.
 
 ## Rules to implement
 
@@ -38,7 +47,7 @@ transaction behaviour yet.
 | 1 | A transaction is atomic and belongs to one session; transactions never nest | D |
 | 2 | `BEGIN` while open is ignored (same id); `COMMIT`/`ROLLBACK` with none open is a no-op; both answer with a `status` row | D (rows: M) |
 | 3 | `BEGIN [WORK\|TRANSACTION] [NAME <name>]`, synonym `START TRANSACTION`; the default name is a UUID; an unquoted name is upper-cased, a double-quoted one is kept, a string literal is a syntax error | D (normalisation: M) |
-| 4 | `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` are TEXT; `NULL` when there is nothing to name; the id is epoch-millis × 10⁷ | D + M |
+| 4 | `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` are TEXT; `NULL` when there is nothing to name; the id is epoch-millis × 10⁶ | D + M |
 | 5 | `AUTOCOMMIT` defaults to TRUE, is per session, and travels in the login body as `SESSION_PARAMETERS` | D + M |
 | 6 | With AUTOCOMMIT off, an implicit transaction starts on the first **DML**, not on a query, and a new one starts after each COMMIT/ROLLBACK | M |
 | 7 | `ALTER SESSION SET AUTOCOMMIT` commits an open transaction, even when the value is unchanged | D + M |
@@ -61,30 +70,36 @@ scope: the emulator has no `CALL`.
 
 1. **Wire surface** — done: status rows, `NAME`, the two context functions,
    `SHOW`/`DESCRIBE TRANSACTION`, `AUTOCOMMIT` reporting.
-2. **Staging** — a transaction writes to a session-private copy of each table it
-   touches (hardlink copy of the Delta directory), reads through that copy, and
-   publishes it on COMMIT by swapping directories; ROLLBACK deletes it. This is
-   what makes 1, 2, 11, 14, 15 and 17 real. `CatalogStore::prepare_clone` is the
-   existing precedent for copy-then-rename.
-3. **Autocommit and flush** — rules 5–10, including the per-statement commit
-   table and the no-op DDL exception.
-4. **Abort and locking** — rules 12, 13, 18: a session registry for
-   `SHOW`/`DESCRIBE`/`SYSTEM$ABORT_TRANSACTION`, and a per-table write owner so
-   two transactions cannot both publish.
-5. **Edges** — temporary tables, `AT`/`BEFORE`/`CHANGES` inside a transaction,
-   statistics sidecars after a swap, stale copies after a crash.
+2. **Staging** — done: a session-private copy per table, published by swapping
+   directories on `COMMIT`, deleted on `ROLLBACK` and at the end of the session.
+3. **Implicit transactions** — not started: `AUTOCOMMIT = FALSE`, the implicit
+   `BEGIN` on the first DML, the implicit commit when `AUTOCOMMIT` is set, and
+   `TRANSACTION_ABORT_ON_ERROR`.
+4. **Abort and locking** — not started: a session registry for account-wide
+   `SHOW TRANSACTIONS`, `SYSTEM$ABORT_TRANSACTION` and its `000624` lockout, and
+   a per-table write hold so two transactions cannot both publish.
+5. **Edges** — temporary tables inside a transaction (works, untested), a crash
+   between the two renames, `VACUUM` against a hardlinked copy.
 
-## Known divergences to declare when the staging lands
+## Known divergences
 
-- All writers will serialize per table; Snowflake does not block `INSERT`/`COPY`
-  behind `UPDATE`/`DELETE`/`MERGE` locks.
-- A transaction that touches several tables commits them one at a time, so a
-  failure between two publications is not atomic. This is the same window
-  `dml.md` describes for restore-based undo.
-- `AT`/`BEFORE`/`CHANGES` inside a transaction will resolve against the
-  committed table, not the staged copy.
-- The commit is a directory rename, so a crash between the two renames leaves a
-  `*.trash` directory to recover on start, and the swap is not portable to
-  systems where a directory cannot be renamed over another.
+- `AUTOCOMMIT = FALSE` is recorded and reported but not enforced, so an implicit
+  transaction never starts and no statement waits for a `COMMIT`.
+- A commit that touches several tables publishes them one at a time. Each publish
+  is undone if a later one fails, but a crash between two of them is not
+  recovered on start (the replaced directory is left as `<table>.sfemu-old-…`).
+- A table written by another session while a transaction held its copy makes the
+  `COMMIT` fail rather than block the second writer at its statement.
+- `AT`/`BEFORE`/`CHANGES` inside a transaction resolve against the staged copy,
+  so they can reach the versions before the transaction but not a version another
+  session committed after the copy was taken.
+- `SHOW TRANSACTIONS`, `DESCRIBE TRANSACTION`, and `SYSTEM$ABORT_TRANSACTION` see
+  only the calling session's transactions until the shared registry exists.
+- Publishing replaces the table's directory, so a crash between the two renames
+  leaves `<table>` missing and `<table>.sfemu-old-…` in its place; the swap also
+  needs a filesystem where a directory can be renamed over another (hardlinks and
+  renamed directories are both used).
 - `VACUUM` concurrent with a transaction that hardlinked the vacuumed files is
   unsafe; Snowflake's `VACUUM` is not transactional either.
+- The statistics sidecar and `.sf_history` travel with the copy, so `SHOW TABLES`
+  inside a transaction reports the committed row count, not the staged one.

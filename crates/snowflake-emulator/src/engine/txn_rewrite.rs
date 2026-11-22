@@ -17,11 +17,20 @@
 
 use crate::error::EmulatorError;
 
-/// A statement whose Snowflake-only `NAME` clause was removed.
+/// A statement whose Snowflake-only `NAME` clause was removed, with the name.
+#[derive(Debug)]
+pub struct NamedTransaction {
+    /// The statement to parse, without the `NAME` clause.
+    pub sql: String,
+    /// The name Snowflake would report, already normalised.
+    pub name: String,
+}
+
+/// Strip a `BEGIN`'s `NAME` clause.
 ///
-/// Returns `None` when the statement is not a `BEGIN`/`START TRANSACTION`, so
-/// the caller can keep the original text.
-pub fn strip_transaction_name(sql: &str) -> Result<Option<String>, EmulatorError> {
+/// Returns `None` when the statement is not a `BEGIN`/`START TRANSACTION` with a
+/// name, so the caller can keep the original text.
+pub fn strip_transaction_name(sql: &str) -> Result<Option<NamedTransaction>, EmulatorError> {
     let mut scan = Scanner::new(sql);
     scan.skip_trivia();
     let Some((_, first)) = scan.keyword() else {
@@ -55,7 +64,7 @@ pub fn strip_transaction_name(sql: &str) -> Result<Option<String>, EmulatorError
         return Ok(None);
     }
     scan.skip_trivia();
-    scan.name()?;
+    let name = scan.name()?;
     let name_end = scan.at;
     scan.skip_trivia();
     if !scan.at_end() && scan.rest().trim() != ";" {
@@ -63,11 +72,14 @@ pub fn strip_transaction_name(sql: &str) -> Result<Option<String>, EmulatorError
     }
     // `BEGIN NAME foo;` becomes `BEGIN;`: the terminator is kept, the clause is
     // not part of the statement any more.
-    Ok(Some(format!(
-        "{}{}",
-        sql[..clause_start].trim_end(),
-        sql[name_end..].trim_start()
-    )))
+    Ok(Some(NamedTransaction {
+        sql: format!(
+            "{}{}",
+            sql[..clause_start].trim_end(),
+            sql[name_end..].trim_start()
+        ),
+        name,
+    }))
 }
 
 /// The transaction id of a `DESCRIBE TRANSACTION <id>` statement.
@@ -265,20 +277,32 @@ mod tests {
 
     #[test]
     fn a_name_clause_is_removed_and_the_terminator_kept() {
-        for (sql, expected) in [
-            ("BEGIN NAME foo", "BEGIN"),
-            ("BEGIN NAME foo;", "BEGIN;"),
-            ("BEGIN WORK NAME foo", "BEGIN WORK"),
-            ("BEGIN TRANSACTION NAME foo", "BEGIN TRANSACTION"),
-            ("START TRANSACTION NAME foo", "START TRANSACTION"),
-            ("begin name \"Qux Quux\"", "begin"),
+        for (sql, expected, name) in [
+            ("BEGIN NAME foo", "BEGIN", "FOO"),
+            ("BEGIN NAME foo;", "BEGIN;", "FOO"),
+            ("BEGIN WORK NAME foo", "BEGIN WORK", "FOO"),
+            ("BEGIN TRANSACTION NAME foo", "BEGIN TRANSACTION", "FOO"),
+            ("START TRANSACTION NAME foo", "START TRANSACTION", "FOO"),
+            ("begin name \"Qux Quux\"", "begin", "Qux Quux"),
         ] {
-            assert_eq!(
-                strip_transaction_name(sql).unwrap().as_deref(),
-                Some(expected),
-                "{sql}"
-            );
+            let rewritten = strip_transaction_name(sql).unwrap().expect(sql);
+            assert_eq!(rewritten.sql, expected, "{sql}");
+            assert_eq!(rewritten.name, name, "{sql}");
         }
+    }
+
+    #[test]
+    fn an_unquoted_name_is_upper_cased_and_a_quoted_one_kept() {
+        let unquoted = strip_transaction_name("BEGIN NAME foo").unwrap().unwrap();
+        assert_eq!(unquoted.name, "FOO");
+        let quoted = strip_transaction_name("BEGIN NAME \"Qux Quux\"")
+            .unwrap()
+            .unwrap();
+        assert_eq!(quoted.name, "Qux Quux");
+        let escaped = strip_transaction_name("BEGIN NAME \"a\"\"b\"")
+            .unwrap()
+            .unwrap();
+        assert_eq!(escaped.name, "a\"b");
     }
 
     #[test]
@@ -291,7 +315,7 @@ mod tests {
             "COMMIT",
             "DESCRIBE TABLE t",
         ] {
-            assert_eq!(strip_transaction_name(sql).unwrap(), None, "{sql}");
+            assert!(strip_transaction_name(sql).unwrap().is_none(), "{sql}");
         }
     }
 
