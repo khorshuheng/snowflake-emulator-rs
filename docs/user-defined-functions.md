@@ -71,12 +71,17 @@ tasks, pipes" as not implemented.
 | `CREATE FUNCTION f(x NUMBER, …)` a second signature | stored as an overload beside the first |
 | `CREATE OR REPLACE FUNCTION …` | replaces that signature's body |
 | `DROP FUNCTION f(NUMBER)` / `IF EXISTS` | removes one overload / succeeds quietly |
-| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 20 documented columns, user functions only |
+| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 20 documented columns, user functions only; the default scope is the database, as the page states |
 | `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §9.3) |
 | `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows |
 | `CREATE FUNCTION … LANGUAGE JAVA\|SCALA\|PYTHON\|JAVASCRIPT` | `Java UDFs are not supported by this emulator; only a SQL handler is` |
 | `CREATE [AGGREGATE\|EXTERNAL\|TEMP] FUNCTION …` | rejected by name (§7) |
 | `MEMOIZABLE`, `STRICT` / `RETURNS NULL ON NULL INPUT` | rejected with the reason (§5.4, §5.5) |
+| a trailing `--`/`/* */` comment after the body | accepted (trailing SQL is not) |
+| `SHOW … IN DATABASE\|SCHEMA <missing>` | `does not exist or not authorized` |
+| `CREATE FUNCTION "MixedCase" …` | stored and reported as `MixedCase`; either spelling resolves |
+| `CREATE TABLE ".sfemu_functions" …` | rejected: a leading `.` is reserved for the emulator's own per-schema state |
+| `DROP SCHEMA` / `DROP DATABASE` | forgets the schema's functions, views and semantic views with its stages |
 | `SELECT f(1)` | still `Invalid function 'f'` — P4 |
 | `ALTER FUNCTION`, `COMMENT ON FUNCTION`, `INFORMATION_SCHEMA.FUNCTIONS` | still unimplemented (`Unsupported` / not found) |
 
@@ -315,7 +320,15 @@ DML/DDL-inside-a-body rejection, and the dynamic-SQL rejection.
 **P3 — DDL and metadata.** ◐ `DROP`/`SHOW USER FUNCTIONS`/`SHOW FUNCTIONS`/
 `DESCRIBE FUNCTION`/`CREATE OR ALTER` and the `StatementKind` entries are in;
 `ALTER FUNCTION`, `COMMENT ON FUNCTION` and `INFORMATION_SCHEMA.FUNCTIONS` +
-`PARAMETERS` are not. `SHOW FUNCTIONS` is emulator output — it has to be, because
+`PARAMETERS` are not. A review of this phase fixed five things it exposed:
+`DROP SCHEMA`/`DROP DATABASE` forget functions, views and semantic views with
+their stages (a dropped function used to answer `SHOW`/`DESCRIBE` and was
+written back to disk by the next create); dot-prefixed object names are rejected
+so a table cannot claim the function store; a trailing comment no longer makes
+`CREATE FUNCTION` "a second statement"; the sidecar read-modify-write is
+serialized per function name and written through a temporary file with a
+rename; and a describe-only request answers with an empty result instead of a
+parser error. `SHOW FUNCTIONS` is emulator output — it has to be, because
 DataFusion's version reads `information_schema.parameters` and reports the wrong
 shape anyway.
 
@@ -374,6 +387,22 @@ missing, not a parser error and not silence:
 - **`SHOW FUNCTIONS` lists user functions only**, with `is_builtin = 'N'`; the
   emulator has no authoritative list of the built-ins it exposes
   [open] — see §9 entry 3.
+- **The signature key keeps the declared type in full.** A function declared
+  `f(NUMBER(10,2))` is *not* found by `DESCRIBE FUNCTION f(NUMBER)`, even though
+  `udf-sql-limitations` says SQL UDFs ignore NUMBER precision/scale and VARCHAR
+  length when values are passed. Those are different questions — the page
+  constrains values, not the identity of the overload — and it only demonstrates
+  the defaulting case (`DESC FUNCTION multiply(number, number)` matching
+  `NUMBER(38,0)`). `INT` and `NUMBER` do collapse onto one signature, because
+  the emulator renders both as `NUMBER(38,0)`. [open] — if a page turns up that
+  says constraints are ignored for identity too, the key should strip them.
+- **A leading `.` is reserved for object names.** Function sidecars live in
+  `<database>/<schema>/.sfemu_functions/<name>/`, beside the tables, so any
+  object name starting with `.` would share that directory — a table named
+  `.sfemu_functions` had `DROP TABLE` delete every function definition in the
+  schema. `validate_path_identifier` rejects dot-prefixed database, schema,
+  table, stage and user names. Snowflake has no such rule; the namespace is the
+  emulator's.
 
 ## 9. Open questions
 
@@ -394,8 +423,10 @@ missing, not a parser error and not silence:
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do. Fourteen engine-level cases are in place for P1–P3; the
-call-site cases land with P4:
+as the other suites do. Twenty-two engine-level cases are in place for P1–P3,
+including the state-lifecycle ones the review asked for (dropped schema, reserved
+dot-name, trailing comment, database-scope default, missing namespace, quoted
+name, `INT` ≡ `NUMBER`); the call-site cases land with P4:
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

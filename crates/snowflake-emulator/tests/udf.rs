@@ -375,3 +375,168 @@ async fn the_error_for_a_missing_function_names_the_signature() {
         Err(EmulatorError::ObjectNotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn a_dropped_schema_takes_its_functions_with_it() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA doomed").await;
+    harness
+        .exec("CREATE FUNCTION doomed.old(x NUMBER) RETURNS NUMBER AS 'old body'")
+        .await;
+    harness.exec("DROP SCHEMA doomed").await;
+    // The definition must be gone from the catalog, not only from disk: a stale
+    // entry used to answer SHOW/DESCRIBE and was written back by the next create.
+    harness.exec("CREATE SCHEMA doomed").await;
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA doomed").await).is_empty());
+    assert!(
+        error(&mut harness, "DESCRIBE FUNCTION doomed.old(NUMBER)")
+            .await
+            .contains("does not exist")
+    );
+    harness
+        .exec("CREATE FUNCTION doomed.fresh(x NUMBER) RETURNS NUMBER AS 'new body'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA doomed").await);
+    assert_eq!(
+        listed.len(),
+        1,
+        "the dropped overload must not come back: {listed:?}"
+    );
+
+    // And nothing of the dropped overload is left in storage either.
+    let mut harness = harness.restart().await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA doomed").await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0][1], "FRESH");
+}
+
+#[tokio::test]
+async fn a_table_cannot_claim_the_function_store() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION kept(x NUMBER) RETURNS NUMBER AS 'x'")
+        .await;
+    // `.sfemu_functions` is where the definitions live; a table of that name
+    // shared the directory and its DROP deleted every function sidecar.
+    let message = error(&mut harness, "CREATE TABLE \".sfemu_functions\" (a INT)").await;
+    assert!(
+        message.contains("cannot be used as a path component"),
+        "{message}"
+    );
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION kept(NUMBER)").await[3].1,
+        "x"
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_comment_does_not_end_the_statement() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION commented() RETURNS NUMBER AS '1'  -- note")
+        .await;
+    harness
+        .exec("CREATE FUNCTION commented2() RETURNS NUMBER AS '1' /* note */ ;")
+        .await;
+    assert_eq!(rows(&harness.exec("SHOW USER FUNCTIONS").await).len(), 2);
+    assert!(
+        error(
+            &mut harness,
+            "CREATE FUNCTION f() RETURNS NUMBER AS '1'; SELECT 1"
+        )
+        .await
+        .contains("only statement")
+    );
+}
+
+#[tokio::test]
+async fn show_defaults_to_the_database_scope() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA elsewhere").await;
+    harness
+        .exec("CREATE FUNCTION elsewhere.visible() RETURNS NUMBER AS '1'")
+        .await;
+    // The page: with a database in use the default is the database, so a
+    // function in another schema of it is listed.
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0][1], "VISIBLE");
+    // `IN SCHEMA` narrows to one schema.
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA public").await).is_empty());
+}
+
+#[tokio::test]
+async fn a_named_namespace_must_exist() {
+    let mut harness = Harness::new().await;
+    for (sql, expected) in [
+        ("SHOW USER FUNCTIONS IN DATABASE no_such_db", "NO_SUCH_DB"),
+        (
+            "SHOW USER FUNCTIONS IN SCHEMA no_such_schema",
+            "NO_SUCH_SCHEMA",
+        ),
+        (
+            "SHOW USER FUNCTIONS IN SCHEMA no_such_db.public",
+            "NO_SUCH_DB",
+        ),
+    ] {
+        let message = error(&mut harness, sql).await;
+        assert!(
+            message.contains(expected),
+            "{sql}: expected the missing namespace in '{message}'"
+        );
+    }
+    // The session's own namespace is not "named", so it must not be validated
+    // into an error.
+    harness.exec("SHOW USER FUNCTIONS").await;
+}
+
+#[tokio::test]
+async fn quoted_function_names_keep_their_case() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION \"MixedCase\"(x NUMBER) RETURNS NUMBER AS 'x'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][1], "MixedCase", "the display name keeps its case");
+    // Both spellings resolve, because the storage key is lower-cased.
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION \"MixedCase\"(NUMBER)").await[3].1,
+        "x"
+    );
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION mixedcase(NUMBER)").await[3].1,
+        "x"
+    );
+}
+
+#[tokio::test]
+async fn int_and_number_are_one_signature() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION same(x INT) RETURNS NUMBER AS '1'")
+        .await;
+    // INT renders as NUMBER(38,0), so this is the same signature.
+    let message = error(
+        &mut harness,
+        "CREATE FUNCTION same(x NUMBER) RETURNS NUMBER AS '2'",
+    )
+    .await;
+    assert!(message.contains("already exists"), "{message}");
+    assert_eq!(rows(&harness.exec("SHOW USER FUNCTIONS").await).len(), 1);
+}
+
+#[tokio::test]
+async fn describe_reports_a_table_return() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE FUNCTION tf(x NUMBER) RETURNS TABLE (seq NUMBER, value VARCHAR) AS 'SELECT 1'",
+        )
+        .await;
+    let properties = describe(&mut harness, "DESCRIBE FUNCTION tf(NUMBER)").await;
+    assert_eq!(
+        properties[1].1,
+        "TABLE (seq NUMBER(38,0), value VARCHAR(16777216))"
+    );
+}

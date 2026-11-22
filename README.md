@@ -83,6 +83,12 @@ Implemented:
   and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
   `VIEWS`, `DATABASES`
+- User-defined functions with a SQL handler — `CREATE [OR REPLACE] [SECURE] FUNCTION`
+  (argument defaults, `RETURNS <type>` or `RETURNS TABLE (...)`), `DROP FUNCTION`,
+  `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and
+  reported with Snowflake's columns. Calling one is not implemented yet, and
+  the other handler languages and external functions are rejected by name;
+  see [docs/user-defined-functions.md](docs/user-defined-functions.md)
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
   for named (`@stage`), user (`@~`), and table (`@%table`) stages
 - Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
@@ -94,7 +100,8 @@ Implemented:
   `data_type` JSON payload and a BOOLEAN `null?` column
 - Optional basic authentication: `login-request` credentials, session-token
   validation on the wire endpoints, and a static SQL API bearer token. Identifiers
-  that would escape their storage path component are rejected.
+  that would escape their storage path component, and identifiers starting with
+  `.` (where the emulator keeps its own per-schema state), are rejected.
 
 Not implemented yet:
 
@@ -128,7 +135,9 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- User-defined functions, stored procedures, tasks, pipes
+- Calling a user-defined function (the definition is stored, listed and
+  described; a call is still `Invalid function`), stored procedures, `CALL`,
+  tasks and pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured, date/time, string and
   aggregate families, and the Cortex AI aggregates (`AI_AGG`,

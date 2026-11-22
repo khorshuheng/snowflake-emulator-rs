@@ -162,12 +162,17 @@ impl FunctionDefinition {
         serde_json::from_str(&contents).unwrap_or_default()
     }
 
+    /// Rewrite the overload list of one function name.
+    ///
+    /// The write goes to a temporary file in the same directory and is then
+    /// renamed over the sidecar: a crash mid-write leaves the previous list
+    /// intact, where a direct `fs::write` would leave invalid JSON and lose
+    /// every overload of that name ([`Self::read_all`] treats it as empty).
     pub fn write_all(path: &Path, definitions: &[Self]) -> Result<(), EmulatorError> {
         std::fs::create_dir_all(path)?;
-        std::fs::write(
-            path.join(FUNCTION_SIDECAR),
-            serde_json::to_vec_pretty(definitions)?,
-        )?;
+        let temporary = path.join(format!("{FUNCTION_SIDECAR}.tmp"));
+        std::fs::write(&temporary, serde_json::to_vec_pretty(definitions)?)?;
+        std::fs::rename(&temporary, path.join(FUNCTION_SIDECAR))?;
         Ok(())
     }
 }
@@ -270,6 +275,34 @@ mod tests {
             definition.qualified_signature(),
             "f(a NUMBER(38,0), b VARCHAR)"
         );
+    }
+
+    #[test]
+    fn writing_leaves_one_sidecar_and_no_temporary() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("f");
+        let first = definition("f", &["NUMBER(38,0)"]);
+        let second = definition("f", &["VARCHAR"]);
+        FunctionDefinition::write_all(&path, std::slice::from_ref(&first))
+            .expect("the first write");
+        FunctionDefinition::write_all(&path, &[first.clone(), second.clone()])
+            .expect("the rewrite");
+        let entries = std::fs::read_dir(&path)
+            .expect("the directory is readable")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![FUNCTION_SIDECAR.to_string()],
+            "no .tmp survives"
+        );
+        assert_eq!(FunctionDefinition::read_all(&path), vec![first, second]);
     }
 
     #[test]

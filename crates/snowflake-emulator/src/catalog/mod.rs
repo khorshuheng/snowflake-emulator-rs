@@ -831,20 +831,45 @@ impl CatalogStore {
             .join(normalize(name))
     }
 
-    /// Store (or replace) one overload of a function.
+    /// Lock key for the sidecar of one function name.
     ///
-    /// The sidecar is per name and holds every overload, so the list is read,
-    /// filtered by signature, and written back.
+    /// The file holds every overload of that name, so its read-modify-write has
+    /// to be serialized across sessions — two concurrent creates of different
+    /// signatures would otherwise each write a list missing the other.
+    fn function_lock_key(database: &str, schema: &str, name: &str) -> String {
+        format!(
+            "f:{}.{}.{}",
+            normalize(database),
+            normalize(schema),
+            normalize(name)
+        )
+    }
+
+    /// Store one overload of a function, or report that the signature exists.
+    ///
+    /// `replace = false` is a real "create if absent": the existence check and
+    /// the write both happen under the per-name lock, so two sessions cannot
+    /// both see an absent signature.
     pub async fn define_function(
         &self,
         database: &str,
         schema: &str,
         definition: FunctionDefinition,
-    ) -> Result<(), EmulatorError> {
+        replace: bool,
+    ) -> Result<bool, EmulatorError> {
         let signature = definition.signature_key();
+        let lock = self.named_lock(Self::function_lock_key(database, schema, &definition.name));
+        let _guard = lock.write().await;
         let mut overloads = self
             .function_overloads(database, schema, &definition.name)
             .await;
+        if !replace
+            && overloads
+                .iter()
+                .any(|existing| existing.signature_key() == signature)
+        {
+            return Ok(false);
+        }
         overloads.retain(|existing| existing.signature_key() != signature);
         overloads.push(definition.clone());
         FunctionDefinition::write_all(
@@ -857,7 +882,7 @@ impl CatalogStore {
             .entry(Self::view_key(database, schema))
             .or_default()
             .insert(signature, definition);
-        Ok(())
+        Ok(true)
     }
 
     /// A function by name and argument types (`f(number(38,0))`).
@@ -917,7 +942,15 @@ impl CatalogStore {
     }
 
     /// Remove one overload. `true` when it existed.
-    pub async fn drop_function(&self, database: &str, schema: &str, signature: &str) -> bool {
+    pub async fn drop_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+    ) -> bool {
+        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
+        let _guard = lock.write().await;
         let (definition, remaining) = {
             let mut all = self.functions.write().await;
             let Some(functions) = all.get_mut(&Self::view_key(database, schema)) else {
@@ -940,6 +973,35 @@ impl CatalogStore {
             let _ = FunctionDefinition::write_all(&directory, &remaining);
         }
         true
+    }
+
+    /// Forget the view, semantic-view and function state of a schema.
+    ///
+    /// `DROP SCHEMA` already forgets the schema's stages; these three maps are
+    /// catalog state of the same kind. Left behind, a dropped function still
+    /// answered `SHOW`/`DESCRIBE` from memory, and the next `CREATE FUNCTION` of
+    /// that name wrote it back to disk from the stale entry.
+    async fn forget_schema_objects(&self, database: &str, schema: &str) {
+        let key = Self::view_key(database, schema);
+        self.views.write().await.remove(&key);
+        self.semantic_views.write().await.remove(&key);
+        self.functions.write().await.remove(&key);
+    }
+
+    async fn forget_database_objects(&self, database: &str) {
+        let prefix = format!("{}.", normalize(database));
+        self.views
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.semantic_views
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.functions
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     async fn load_functions(&self) -> Result<(), EmulatorError> {
@@ -2658,6 +2720,7 @@ impl CatalogStore {
                 .await
                 .remove(&(key, normalize(schema)));
             self.forget_schema_stages(database, schema).await;
+            self.forget_schema_objects(database, schema).await;
             let path = self.database_path(database).join(normalize(schema));
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -2678,6 +2741,7 @@ impl CatalogStore {
                 .await
                 .retain(|(database, _)| database != &key);
             self.forget_database_stages(database).await;
+            self.forget_database_objects(database).await;
             let path = self.root.join(&key);
             if path.exists() {
                 std::fs::remove_dir_all(path)?;
@@ -2752,10 +2816,16 @@ pub fn normalize(identifier: &str) -> String {
 /// Identifiers become filesystem path components (`<database>/<schema>/<table>`,
 /// stage directories, user stage roots). Reject anything that could escape its
 /// component instead of letting `Path::join` interpret it.
+///
+/// A leading `.` is rejected as well: the emulator keeps its own state in
+/// dot-named entries inside those directories (`.sfemu_stats.json`,
+/// `.sfemu_view.json`, `.sfemu_functions/`, the transient markers), and a table
+/// or schema named `.sfemu_functions` would share the directory with the
+/// function store — `DROP TABLE` would then delete every function definition in
+/// the schema.
 pub fn validate_path_identifier(kind: &str, identifier: &str) -> Result<(), EmulatorError> {
     let invalid = identifier.is_empty()
-        || identifier == "."
-        || identifier == ".."
+        || identifier.starts_with('.')
         || identifier.contains('/')
         || identifier.contains('\\')
         || identifier.contains('\0');

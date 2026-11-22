@@ -144,9 +144,39 @@ pub(crate) struct ParsedShowFunctions {
     pub(crate) scope: FunctionScope,
 }
 
+impl ParsedShowFunctions {
+    /// Whether the statement named a database, so the caller can tell a named
+    /// namespace that must exist from the session's own.
+    pub(crate) fn names_database(&self) -> bool {
+        match &self.scope {
+            FunctionScope::Schema { database, .. } => database.is_some(),
+            FunctionScope::Database { database } => database.is_some(),
+            FunctionScope::Account => false,
+        }
+    }
+
+    /// Whether the statement named a schema.
+    pub(crate) fn names_schema(&self) -> bool {
+        matches!(
+            &self.scope,
+            FunctionScope::Schema {
+                schema: Some(_),
+                ..
+            }
+        )
+    }
+}
+
 /// Which function statement `sql` is, if any.
+///
+/// The leading word is checked before a [`Scanner`] exists, because this runs on
+/// *every* statement and a scanner allocates a `Vec<char>` of the whole text —
+/// the same reason `stage::parse_text_command` only tokenizes a `PUT`/`GET`.
 pub(crate) fn classify(sql: &str) -> Option<FunctionCommand> {
     let text = strip_leading_comments(sql).trim_start();
+    if !starts_with_function_head(text) {
+        return None;
+    }
     let mut scanner = Scanner::new(text);
     if scanner.take_keyword("SHOW") {
         if scanner.take_keyword("USER") {
@@ -175,6 +205,17 @@ pub(crate) fn classify(sql: &str) -> Option<FunctionCommand> {
     scanner
         .take_keyword("FUNCTION")
         .then_some(FunctionCommand::Create)
+}
+
+fn starts_with_function_head(text: &str) -> bool {
+    let head = text
+        .chars()
+        .take_while(|character| !character.is_whitespace())
+        .collect::<String>();
+    matches!(
+        head.to_uppercase().as_str(),
+        "CREATE" | "DROP" | "SHOW" | "DESC" | "DESCRIBE"
+    )
 }
 
 fn take_modifiers(scanner: &mut Scanner<'_>) -> Modifiers {
@@ -435,10 +476,9 @@ pub(crate) fn parse_show(sql: &str) -> Result<ParsedShowFunctions, EmulatorError
             return Err(scanner.unexpected("in SHOW FUNCTIONS"));
         }
     } else {
-        FunctionScope::Schema {
-            database: None,
-            schema: None,
-        }
+        // `show-user-functions`: with a database in use, the default scope is
+        // the database, "the same effect as specifying IN DATABASE".
+        FunctionScope::Database { database: None }
     };
     scanner.expect_end("SHOW FUNCTIONS")?;
     Ok(ParsedShowFunctions { like, scope })
@@ -572,6 +612,41 @@ impl<'a> Scanner<'a> {
             .is_some_and(|character| character.is_whitespace())
         {
             self.index += 1;
+        }
+    }
+
+    /// Whitespace plus `--` and `/* */` comments.
+    fn skip_trivia(&mut self) {
+        loop {
+            self.skip_whitespace();
+            match (
+                self.characters.get(self.index),
+                self.characters.get(self.index + 1),
+            ) {
+                (Some('-'), Some('-')) => {
+                    self.index += 2;
+                    while self
+                        .characters
+                        .get(self.index)
+                        .is_some_and(|character| *character != '\n')
+                    {
+                        self.index += 1;
+                    }
+                }
+                (Some('/'), Some('*')) => {
+                    self.index += 2;
+                    while self.index < self.characters.len() {
+                        if self.characters.get(self.index) == Some(&'*')
+                            && self.characters.get(self.index + 1) == Some(&'/')
+                        {
+                            self.index += 2;
+                            break;
+                        }
+                        self.index += 1;
+                    }
+                }
+                _ => return,
+            }
         }
     }
 
@@ -835,11 +910,12 @@ impl<'a> Scanner<'a> {
         Err(EmulatorError::Sql("unterminated function body".to_string()))
     }
 
+    /// Only whitespace, an optional `;` and comments may follow the body.
     fn expect_end(&mut self, statement: &str) -> Result<(), EmulatorError> {
-        self.skip_whitespace();
+        self.skip_trivia();
         if self.characters.get(self.index) == Some(&';') {
             self.index += 1;
-            self.skip_whitespace();
+            self.skip_trivia();
         }
         if self.index >= self.characters.len() {
             return Ok(());
@@ -1047,6 +1123,18 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_comment_is_not_a_second_statement() {
+        let commented = create("CREATE FUNCTION f() RETURNS NUMBER AS '1'  -- note");
+        assert_eq!(commented.body, "1");
+        let block = create("CREATE FUNCTION f() RETURNS NUMBER AS '1' /* note */ ;");
+        assert_eq!(block.body, "1");
+        // Real trailing SQL still fails.
+        let error = parse_create("CREATE FUNCTION f() RETURNS NUMBER AS '1'; SELECT 1")
+            .expect_err("one statement per request");
+        assert!(error.to_string().contains("only statement"));
+    }
+
+    #[test]
     fn rejects_a_trailing_statement() {
         let error = parse_create("CREATE FUNCTION f() RETURNS NUMBER AS '1'; SELECT 1")
             .expect_err("one statement per request");
@@ -1093,12 +1181,10 @@ mod tests {
                 schema: Some("s".to_string())
             }
         );
+        // The page's default scope is the database, not the current schema.
         assert_eq!(
             parse_show("SHOW FUNCTIONS").expect("parses").scope,
-            FunctionScope::Schema {
-                database: None,
-                schema: None
-            }
+            FunctionScope::Database { database: None }
         );
         assert_eq!(
             parse_show("SHOW FUNCTIONS IN ACCOUNT")

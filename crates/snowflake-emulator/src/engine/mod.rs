@@ -562,9 +562,13 @@ impl Engine {
         // handled from the statement text.
         // `CREATE`/`DROP`/`SHOW`/`DESCRIBE FUNCTION` have no `sqlparser` grammar
         // for the Snowflake dialect, so they are handled from the statement text.
-        if !request.describe_only
-            && let Some(command) = function_parse::classify(request.sql)
-        {
+        if let Some(command) = function_parse::classify(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    function_kind(command),
+                ));
+            }
             return self
                 .execute_function_command(session, command, request.sql)
                 .await;
@@ -1555,7 +1559,7 @@ impl Engine {
         sql: &str,
     ) -> Result<QueryResult, EmulatorError> {
         let parsed = function_parse::parse_create(sql)?;
-        let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
+        let (database, schema, _) = resolve_table_name(&parsed.name, session)?;
         self.require_namespace(&database, &schema).await?;
         let returns = match parsed.returns {
             function_parse::ParsedReturn::Scalar(data_type) => FunctionReturn::Scalar {
@@ -1572,7 +1576,10 @@ impl Engine {
             },
         };
         let definition = FunctionDefinition {
-            name: snowflake_name(&name),
+            // The storage key is lower-cased; the display name follows the
+            // identifier rules, so `"MixedCase"` stays mixed case while an
+            // unquoted `addone` folds to `ADDONE`.
+            name: crate::model::ident::display_object_last(&parsed.name),
             arguments: parsed
                 .arguments
                 .iter()
@@ -1588,13 +1595,12 @@ impl Engine {
             comment: parsed.comment,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
         };
-        let signature = definition.signature_key();
-        let existing = self
+        let replaced = parsed.or_replace || parsed.or_alter;
+        let created = self
             .catalog
-            .function_definition(&database, &schema, &signature)
-            .await
-            .is_some();
-        if existing && !parsed.or_replace && !parsed.or_alter {
+            .define_function(&database, &schema, definition.clone(), replaced)
+            .await?;
+        if !created {
             if parsed.if_not_exists {
                 return Ok(QueryResult::status(
                     Uuid::new_v4().to_string(),
@@ -1610,9 +1616,6 @@ impl Engine {
                 definition.qualified_signature()
             )));
         }
-        self.catalog
-            .define_function(&database, &schema, definition.clone())
-            .await?;
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::CreateFunction,
@@ -1630,7 +1633,7 @@ impl Engine {
         let signature = crate::catalog::parsed_signature_key(&name, &parsed.arguments);
         if !self
             .catalog
-            .drop_function(&database, &schema, &signature)
+            .drop_function(&database, &schema, &name, &signature)
             .await
             && !parsed.if_exists
         {
@@ -1642,7 +1645,7 @@ impl Engine {
                 .join(", ");
             return Err(EmulatorError::ObjectNotFound(format!(
                 "{}({arguments})",
-                snowflake_name(&name)
+                crate::model::ident::display_object_last(&parsed.name)
             )));
         }
         Ok(QueryResult::status(
@@ -1668,10 +1671,21 @@ impl Engine {
             function_parse::FunctionScope::Schema { database, schema } => {
                 let database = database.clone().unwrap_or_else(|| session.database.clone());
                 let schema = schema.clone().unwrap_or_else(|| session.schema.clone());
+                // A namespace the statement named but that does not exist is an
+                // error in Snowflake, not an empty listing.
+                if parsed.names_database() {
+                    self.require_database(&database).await?;
+                }
+                if parsed.names_schema() {
+                    self.require_schema(&database, &schema).await?;
+                }
                 vec![(database, schema)]
             }
             function_parse::FunctionScope::Database { database } => {
                 let database = database.clone().unwrap_or_else(|| session.database.clone());
+                if parsed.names_database() {
+                    self.require_database(&database).await?;
+                }
                 self.catalog
                     .schema_names(&database)
                     .await
@@ -1761,6 +1775,36 @@ impl Engine {
         ))
     }
 
+    async fn require_database(&self, database: &str) -> Result<(), EmulatorError> {
+        let exists = self
+            .catalog
+            .database_names()
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(database));
+        if exists {
+            return Ok(());
+        }
+        Err(EmulatorError::ObjectNotFound(database.to_uppercase()))
+    }
+
+    async fn require_schema(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
+        let exists = self
+            .catalog
+            .schema_names(database)
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(schema));
+        if exists {
+            return Ok(());
+        }
+        Err(EmulatorError::ObjectNotFound(format!(
+            "{}.{}",
+            database.to_uppercase(),
+            schema.to_uppercase()
+        )))
+    }
+
     async fn describe_function(
         &self,
         session: &Session,
@@ -1782,7 +1826,7 @@ impl Engine {
                 .join(", ");
             return Err(EmulatorError::ObjectNotFound(format!(
                 "{}({arguments})",
-                snowflake_name(&name)
+                crate::model::ident::display_object_last(&parsed.name)
             )));
         };
         let rows = vec![
@@ -7960,6 +8004,18 @@ fn resolve_schema_name(
     crate::catalog::validate_path_identifier("database", &resolved.0)?;
     crate::catalog::validate_path_identifier("schema", &resolved.1)?;
     Ok(resolved)
+}
+
+/// The statement kind of a function command, for a describe-only request.
+fn function_kind(command: function_parse::FunctionCommand) -> StatementKind {
+    match command {
+        function_parse::FunctionCommand::Create => StatementKind::CreateFunction,
+        function_parse::FunctionCommand::Drop => StatementKind::DropFunction,
+        function_parse::FunctionCommand::Show | function_parse::FunctionCommand::ShowUser => {
+            StatementKind::ShowFunctions
+        }
+        function_parse::FunctionCommand::Describe => StatementKind::DescribeFunction,
+    }
 }
 
 /// `sf_str_check_length(value, limit)`: passes the value through, or raises
