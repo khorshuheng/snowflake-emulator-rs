@@ -11,6 +11,8 @@ pub enum EmulatorError {
     ObjectNotFound(String),
     #[error("Object '{0}' already exists.")]
     ObjectExists(String),
+    #[error("Declared return type '{declared}' is incompatible with actual return type '{actual}'")]
+    FunctionReturnType { declared: String, actual: String },
     #[error("Table '{0}' already exists.")]
     TableExists(String),
     #[error("Stage '{0}' already exists.")]
@@ -132,6 +134,7 @@ impl EmulatorError {
         match self {
             Self::ObjectNotFound(_) => "42S02",
             Self::ObjectExists(_) => "42S01",
+            Self::FunctionReturnType { .. } => "42601",
             Self::TextTooLong { .. } => "22001",
             Self::DataFusion(error) if is_too_long(error) => "22001",
             Self::TableExists(_) => "42S01",
@@ -166,6 +169,7 @@ impl EmulatorError {
         match self {
             Self::ObjectNotFound(_) => "002003",
             Self::ObjectExists(_) => "002002",
+            Self::FunctionReturnType { .. } => "090207",
             // Snowflake's "String is too long and would be truncated" code.
             Self::TextTooLong { .. } => "100078",
             // The limit is enforced inside a UDF, so the error arrives wrapped in

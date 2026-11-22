@@ -237,7 +237,8 @@ allowed at the point of resolution: the docs' own example is
 `NUMBER(38,0), NUMBER(38,0)` [docs `desc-function`], and a live account accepts
 `NUMBER`, `NUMBER(10,2)` and `NUMBER(38,0)` interchangeably in that position
 [live]. The key is therefore built from [`SnowflakeType::signature_type`], which
-renders `NUMBER`/`VARCHAR`/`BINARY` without their constraints.
+renders `NUMBER`/`VARCHAR`/`BINARY`/`TIME`/`TIMESTAMP_*` without their
+precision, scale or length.
 
 Resolution algorithm (P4):
 
@@ -429,12 +430,18 @@ missing, not a parser error and not silence:
 
 ## 8. Deliberate deviations
 
-- **Bodies are late-bound where Snowflake is early-bound.** Snowflake compiles a
-  body at `CREATE` and rejects a return type that does not match it
+- **The return-type check is best effort, and only at `CREATE`.** Snowflake
+  refuses a body whose type family does not match the declaration
   (`090207 Declared return type 'VARCHAR(3)' is incompatible with actual return
-  type 'NUMBER(38,0)'` [live]); here the body is resolved at call time, so both
-  `CREATE FUNCTION f() RETURNS NUMBER AS 'no_such_column'` and a mismatched
-  return type are accepted and the call reports what the body actually is. This matches the existing view behaviour, which is
+  type 'NUMBER(38,0)'` [live]), and the emulator now does the same: the body is
+  planned once at `CREATE` with each argument replaced by
+  `CAST(NULL AS <declared type>)`, and a family mismatch — number against text,
+  boolean against number — is refused with the same message and code. What it
+  cannot see is a body the planner cannot resolve yet (a view or table created
+  later); that CREATE is accepted and the call fails, or, where the body does
+  resolve, returns the body's value, because nothing re-checks the declaration at
+  call time. `CREATE FUNCTION f() RETURNS NUMBER AS 'no_such_column'` is still
+  accepted, since no plan can be made. This matches the existing view behaviour, which is
   likewise late-bound for columns (verified: `CREATE VIEW v AS SELECT
   nosuchcol FROM t` succeeds, `SELECT * FROM v` fails) while unknown *tables*
   are rejected at create. Recorded as a deviation rather than fixed, because
@@ -510,7 +517,7 @@ missing, not a parser error and not silence:
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do. Forty-seven engine-level cases are in place for P1–P5,
+as the other suites do. Fifty-four engine-level cases are in place for P1–P5,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
 dot-name, trailing comment, current-schema default, missing namespace, quoted
 name), the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
@@ -523,7 +530,9 @@ function shadowing at the call site, calls in `INSERT`/`UPDATE`/`DELETE`/`MERGE`
 the recursion error, and the table function (a `TABLE(…)` call, the
 `f(…)` form with an alias, the declared columns, a caller's column aliases, a
 `UNION` body, a scalar function in table position, the column-count mismatch and
-the correlated-argument refusal):
+the correlated-argument refusal), `ALTER`/`COMMENT ON`, the information-schema
+row, and the return-type check (a mismatched family refused, the compatible
+cases accepted, and a body the planner cannot see yet accepted):
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

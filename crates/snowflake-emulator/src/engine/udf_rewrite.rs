@@ -1234,6 +1234,136 @@ impl VisitorMut for TableQualifier<'_> {
     }
 }
 
+/// Check the declared `RETURNS` type against what the body actually produces.
+///
+/// A live account does this at `CREATE` and refuses the statement:
+/// `090207 Declared return type 'VARCHAR(134217728)' is incompatible with actual
+/// return type 'NUMBER(38,0)'`. The body is planned once here with each argument
+/// replaced by `CAST(NULL AS <declared type>)`, so the check sees the same names
+/// and casts the call site would; anything the planner cannot resolve — a view
+/// the emulator expands later, a table that does not exist yet — skips the check
+/// rather than rejecting a body that may well work at call time.
+pub(crate) async fn validate_return_type(
+    session: &Session,
+    definition: &FunctionDefinition,
+    database: &str,
+    schema: &str,
+) -> Result<(), EmulatorError> {
+    let declared = match &definition.returns {
+        FunctionReturn::Scalar { data_type } => vec![data_type.clone()],
+        FunctionReturn::Table { columns } => columns
+            .iter()
+            .map(|column| column.data_type.clone())
+            .collect(),
+    };
+    let Some(actual) = planned_types(session, definition, database, schema).await else {
+        return Ok(());
+    };
+    if actual.len() != declared.len() {
+        return Ok(());
+    }
+    for (declared, actual) in declared.iter().zip(actual) {
+        let Some(declared_type) = crate::catalog::parse_type_text_public(declared) else {
+            continue;
+        };
+        if !compatible_types(&declared_type, &actual) {
+            return Err(EmulatorError::FunctionReturnType {
+                declared: declared.clone(),
+                actual: actual.sql_type(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The types the planner gives the body's output columns, when it can plan it.
+async fn planned_types(
+    session: &Session,
+    definition: &FunctionDefinition,
+    database: &str,
+    schema: &str,
+) -> Option<Vec<SnowflakeType>> {
+    let mut body = match &definition.returns {
+        FunctionReturn::Scalar { .. } => {
+            let mut body = body_expression(definition).ok()?;
+            // Each argument becomes `CAST(NULL AS <declared type>)`, so the plan
+            // sees the types a call would supply without needing a call.
+            let bindings = definition
+                .arguments
+                .iter()
+                .map(|argument| {
+                    let null = parse_expression(&format!("CAST(NULL AS {})", argument.data_type))
+                        .unwrap_or_else(|_| Expr::Value(Value::Null.into()));
+                    (argument.name.to_lowercase(), null)
+                })
+                .collect::<HashMap<_, _>>();
+            substitute(&mut body, &bindings);
+            pin_current_namespace(&mut body, database, schema);
+            qualify_tables(&mut body, database, schema);
+            format!("SELECT {body}")
+        }
+        FunctionReturn::Table { .. } => {
+            let mut query = body_query(definition).ok()?;
+            pin_current_namespace(&mut query, database, schema);
+            qualify_tables(&mut query, database, schema);
+            query.to_string()
+        }
+    };
+    if !body.starts_with("SELECT") {
+        body = format!("SELECT {body}");
+    }
+    // The probe goes through the same rewrites a statement gets before planning
+    // (`NUMBER(p,s)` cast targets, the string and date function families, the
+    // TIMESTAMP_NTZ casts), so the argument types are the ones a call would pass
+    // rather than a looser Arrow approximation.
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &body).ok()?;
+    let statement = statements.first_mut()?;
+    super::num_rewrite::rewrite_statement(statement).ok()?;
+    crate::model::ident::lowercase_quoted_identifiers(statement);
+    super::str_rewrite::rewrite_statement(statement);
+    super::dt_rewrite::rewrite_statement(statement, &super::dt_context(session)).ok()?;
+    super::cast_rewrite::rewrite_statement(statement);
+    let frame = session.context.sql(&statement.to_string()).await.ok()?;
+    Some(
+        frame
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| crate::model::types::snowflake_type_for_arrow(field.data_type()))
+            .collect(),
+    )
+}
+
+/// The declared type as a class, so a body whose family differs is refused while
+/// a different precision of the same family is not.
+fn compatible_types(declared: &SnowflakeType, actual: &SnowflakeType) -> bool {
+    use SnowflakeType::*;
+    // The emulator stores the semi-structured types as text, so a planned `Utf8`
+    // cannot be told apart from a `VARIANT` body.
+    if matches!(declared, Variant | Object | Array) {
+        return matches!(
+            actual,
+            Variant | Object | Array | Text { .. } | Geography | Geometry
+        );
+    }
+    if matches!(declared, Geography | Geometry) && matches!(actual, Text { .. }) {
+        return true;
+    }
+    class(declared) == class(actual)
+}
+
+fn class(data_type: &SnowflakeType) -> u8 {
+    use SnowflakeType::*;
+    match data_type {
+        Number { .. } | Integer | Float => 0,
+        Text { .. } => 1,
+        Binary { .. } => 2,
+        Boolean => 3,
+        Date | Time { .. } | TimestampNtz { .. } | TimestampLtz { .. } | TimestampTz { .. } => 4,
+        Variant | Object | Array | Geography | Geometry => 5,
+    }
+}
+
 /// The `RETURNS` clause, for callers that want the declaration shape.
 pub(crate) fn returns_table(definition: &FunctionDefinition) -> bool {
     matches!(definition.returns, FunctionReturn::Table { .. })

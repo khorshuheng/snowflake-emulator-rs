@@ -325,6 +325,17 @@ mod tests {
             definition("f", &["BINARY(10)"]).signature_key(),
             definition("f", &["BINARY(8388608)"]).signature_key()
         );
+        // Verified on a live account: `TIMESTAMP_NTZ(3)` and `(9)` are one
+        // signature ("Object 'TS3(X TIMESTAMP_NTZ):NUMBER(38,0)' already
+        // exists"), and `DESC FUNCTION` prints `(X TIME)` for `TIME(3)`.
+        assert_eq!(
+            definition("f", &["TIMESTAMP_NTZ(3)"]).signature_key(),
+            definition("f", &["TIMESTAMP_NTZ(9)"]).signature_key()
+        );
+        assert_eq!(
+            definition("f", &["TIME(3)"]).signature_key(),
+            definition("f", &["TIME(9)"]).signature_key()
+        );
         // A different number of arguments, or a different base type, is a
         // different signature.
         assert_ne!(

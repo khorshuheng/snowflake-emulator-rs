@@ -1198,3 +1198,87 @@ async fn an_expression_body_may_read_a_view() {
         vec![vec!["6".to_string()]]
     );
 }
+
+#[tokio::test]
+async fn a_body_whose_type_family_differs_from_the_declaration_is_refused() {
+    let mut harness = Harness::new().await;
+    // A live account: "Declared return type 'VARCHAR(134217728)' is incompatible
+    // with actual return type 'NUMBER(1,0)'", code 090207, at CREATE.
+    for (sql, declared, actual) in [
+        (
+            "CREATE FUNCTION bad(x NUMBER) RETURNS VARCHAR AS '1'",
+            "VARCHAR",
+            "NUMBER",
+        ),
+        (
+            "CREATE FUNCTION bad(x NUMBER) RETURNS NUMBER AS '''1'''",
+            "NUMBER",
+            "VARCHAR",
+        ),
+        (
+            "CREATE FUNCTION bad(x NUMBER) RETURNS BOOLEAN AS '1'",
+            "BOOLEAN",
+            "NUMBER",
+        ),
+        (
+            "CREATE FUNCTION bad(x NUMBER) RETURNS VARCHAR AS 'x'",
+            "VARCHAR",
+            "NUMBER",
+        ),
+    ] {
+        let message = error(&mut harness, sql).await;
+        assert!(
+            message.contains("incompatible with actual return type"),
+            "{sql}\n  {message}"
+        );
+        assert!(
+            message.contains(declared),
+            "{sql}: expected the declared type in '{message}'"
+        );
+        assert!(
+            message.contains(actual),
+            "{sql}: expected the body's type in '{message}'"
+        );
+    }
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS").await).is_empty());
+
+    // The compatible cases still create: same family, explicit casts, and a
+    // semi-structured declaration (the emulator stores those as text, so it
+    // cannot tell them apart from a VARCHAR body).
+    for sql in [
+        "CREATE FUNCTION ok1(x NUMBER) RETURNS NUMBER AS 'x'",
+        "CREATE FUNCTION ok2(x NUMBER) RETURNS NUMBER(10,2) AS 'x + 0.5'",
+        "CREATE FUNCTION ok3(x NUMBER) RETURNS VARCHAR AS '''abc'''",
+        "CREATE FUNCTION ok4(x NUMBER) RETURNS NUMBER AS 'to_number(''1'')'",
+        "CREATE FUNCTION ok5(x NUMBER) RETURNS VARCHAR AS 'to_varchar(x)'",
+        "CREATE FUNCTION ok6(x NUMBER) RETURNS VARIANT AS 'to_variant(x)'",
+    ] {
+        harness.try_exec(sql).await.unwrap_or_else(|error| {
+            panic!("{sql} should create:\n  {error}");
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_body_the_planner_cannot_resolve_skips_the_return_type_check() {
+    let mut harness = Harness::new().await;
+    // The view does not exist yet, so the check cannot plan the body; the
+    // definition is accepted and the call reports what is missing (the
+    // late-binding deviation, §8).
+    harness
+        .exec("CREATE FUNCTION later() RETURNS VARCHAR AS 'SELECT b FROM later_view'")
+        .await;
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS").await).len() == 1);
+    harness.exec("CREATE TABLE base (a NUMBER)").await;
+    harness.exec("INSERT INTO base VALUES (1)").await;
+    harness
+        .exec("CREATE VIEW later_view AS SELECT a AS b FROM base")
+        .await;
+    // Nothing re-checks the declaration at call time — no cast is applied, as
+    // §5.7 records — so the call returns the body's value even though the
+    // declared type differs. Snowflake would have refused the CREATE.
+    assert_eq!(
+        rows(&harness.exec("SELECT later() AS v").await),
+        vec![vec!["1".to_string()]]
+    );
+}

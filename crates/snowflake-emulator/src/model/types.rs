@@ -377,6 +377,10 @@ impl SnowflakeType {
             Self::Number { .. } | Self::Integer => "NUMBER".to_string(),
             Self::Text { .. } => "VARCHAR".to_string(),
             Self::Binary { .. } => "BINARY".to_string(),
+            Self::Time { .. } => "TIME".to_string(),
+            Self::TimestampNtz { .. } => "TIMESTAMP_NTZ".to_string(),
+            Self::TimestampLtz { .. } => "TIMESTAMP_LTZ".to_string(),
+            Self::TimestampTz { .. } => "TIMESTAMP_TZ".to_string(),
             other => other.sql_type(),
         }
     }

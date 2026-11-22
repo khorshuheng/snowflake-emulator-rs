@@ -1620,6 +1620,9 @@ impl Engine {
             comment: parsed.comment,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
         };
+        // A live account refuses a body whose type family does not match the
+        // declaration (`090207`), and does it at CREATE.
+        udf_rewrite::validate_return_type(session, &definition, &database, &schema).await?;
         let replaced = parsed.or_replace || parsed.or_alter;
         let created = if parsed.temporary {
             // `TEMP FUNCTION` is session-scoped: it lives in the session's
