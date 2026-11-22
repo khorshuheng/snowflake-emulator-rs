@@ -559,15 +559,34 @@ fn time_assignment_expr(expr: Expr) -> DfResult<Expr> {
 /// fraction characters are right-padded with zeroes, more are truncated. The
 /// padded text is then parsed as an integer, so a non-digit fraction is still
 /// "not a time" rather than an error.
+/// The nanoseconds of a `TIME` text value: `HH:MM:SS` plus up to nine fraction
+/// digits.
+///
+/// `value` is arbitrary text - a statement literal, a bind value, a `COPY INTO`
+/// field - so the fraction is read as nine **characters**, never as nine bytes.
+/// Slicing the string at byte 9 panicked the request whenever a multibyte
+/// character straddled that offset (`'12:00:00.ééééé'`); fewer than nine
+/// fraction characters are right-padded with zeroes, more are truncated. The
+/// padded text is then parsed as an integer, so a non-digit fraction is still
+/// "not a time" rather than an error.
+///
+/// A component outside the documented range (`00:00:00`..`23:59:59.999999999`)
+/// is not a time either. Rejecting it here is also what keeps the arithmetic
+/// below inside `i64`: with the components parsed as `i64` instead, a literal
+/// such as `9223372036854775807:00:00` overflowed the multiply and panicked the
+/// request.
 pub(crate) fn parse_time_nanos(value: &str) -> Option<i64> {
     let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
     let parts = time.split(':').collect::<Vec<_>>();
     if parts.len() != 3 {
         return None;
     }
-    let hours = parts[0].parse::<i64>().ok()?;
-    let minutes = parts[1].parse::<i64>().ok()?;
-    let seconds = parts[2].parse::<i64>().ok()?;
+    let hours = parts[0].parse::<u32>().ok()?;
+    let minutes = parts[1].parse::<u32>().ok()?;
+    let seconds = parts[2].parse::<u32>().ok()?;
+    if hours > 23 || minutes > 59 || seconds > 59 {
+        return None;
+    }
     let nanos = fraction
         .chars()
         .chain(std::iter::repeat('0'))
@@ -575,7 +594,10 @@ pub(crate) fn parse_time_nanos(value: &str) -> Option<i64> {
         .collect::<String>()
         .parse::<i64>()
         .ok()?;
-    Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
+    Some(
+        (i64::from(hours) * 3600 + i64::from(minutes) * 60 + i64::from(seconds)) * 1_000_000_000
+            + nanos,
+    )
 }
 
 /// Commit timestamps, newest version first.
@@ -1435,6 +1457,37 @@ mod tests {
         ] {
             assert_eq!(parse_time_nanos(not_a_time), None, "{not_a_time}");
         }
+    }
+
+    /// Snowflake documents that all TIME values lie in
+    /// `00:00:00`..`23:59:59.999999999`. A component outside it used to be
+    /// accepted and renormalized (`99:99:99` answered `04:40:39`, `12:00:-1`
+    /// answered `11:59:59`), and a component that parses as `i64` but overflows
+    /// the multiply panicked the request instead of answering "not a time".
+    #[test]
+    fn an_out_of_range_component_is_not_a_time_instead_of_a_panic() {
+        for not_a_time in [
+            "24:00:00",
+            "00:60:00",
+            "00:00:60",
+            "99:99:99",
+            "-1:00:00",
+            "12:-1:00",
+            "12:00:-1",
+            "-9223372036854775808:00:00",
+            "9223372036854775807:00:00",
+            "4503599627370496:00:00",
+            "12:9223372036854775807:00",
+            "12:00:9223372036854775807",
+        ] {
+            assert_eq!(parse_time_nanos(not_a_time), None, "{not_a_time}");
+        }
+        // The documented edges are values, not errors.
+        assert_eq!(
+            parse_time_nanos("23:59:59.999999999"),
+            Some(86_399 * 1_000_000_000 + 999_999_999)
+        );
+        assert_eq!(parse_time_nanos("00:00:00"), Some(0));
     }
 
     #[test]

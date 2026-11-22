@@ -1617,3 +1617,42 @@ async fn a_multibyte_time_bind_value_is_rejected_instead_of_panicking() {
         vec![vec!["01:02:03.500".to_string()]]
     );
 }
+
+/// The same parser owns TIMEs from a literal, a bind value and a stored value,
+/// so a text bind used to reach unchecked `i64` arithmetic: a component outside
+/// the documented range overflowed the multiply and panicked the request, and
+/// `99:99:99` was accepted where the literal path rejects it.
+#[tokio::test]
+async fn a_time_bind_value_outside_the_documented_range_is_rejected() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE OR REPLACE TABLE time_range (x TIME)").await;
+    exec(&mut h, "INSERT INTO time_range VALUES ('12:00:00')").await;
+
+    for out_of_range in [
+        "9223372036854775807:00:00",
+        "4503599627370496:00:00",
+        "12:9223372036854775807:00",
+        "99:99:99",
+        "24:00:00",
+        "-1:00:00",
+        "12:00:-1",
+    ] {
+        let bindings = serde_json::json!({ "1": { "type": "text", "value": out_of_range } });
+        let error = h
+            .try_exec_bound("UPDATE time_range SET x = ?", &bindings)
+            .await
+            .expect_err("an out-of-range TIME is rejected, not stored");
+        assert!(
+            error.to_string().contains("Time64") || error.to_string().contains("time"),
+            "{out_of_range}: unexpected error {error}"
+        );
+    }
+
+    // The documented edges of the range are values, not errors.
+    for in_range in ["00:00:00", "23:59:59.999999999"] {
+        let bindings = serde_json::json!({ "1": { "type": "text", "value": in_range } });
+        h.try_exec_bound("UPDATE time_range SET x = ?", &bindings)
+            .await
+            .unwrap_or_else(|error| panic!("{in_range} must be a TIME: {error}"));
+    }
+}
