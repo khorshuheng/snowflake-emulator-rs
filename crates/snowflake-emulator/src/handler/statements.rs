@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::dto::statements::{ErrorResponse, StatementRequest, StatementResponse};
 use crate::engine::ExecuteRequest;
+use crate::engine::dt_format::BinaryOutput;
 use crate::handler::sql_api_authorized;
 use crate::state::AppState;
 
@@ -65,13 +66,28 @@ pub async fn submit_statement(
         return error_status(error.to_string(), error.sql_state(), error.code());
     }
 
-    let (multi_statement_count, timezone) = request_parameters(body.parameters.as_ref());
+    let parameters = match request_parameters(body.parameters.as_ref()) {
+        Ok(parameters) => parameters,
+        Err(message) => return parameter_error(message),
+    };
+    // The request formats are applied to this request's session, which is
+    // discarded when the request finishes: the next request without them renders
+    // the documented defaults again. The picture itself is validated by the same
+    // engine `ALTER SESSION SET` uses.
+    for (name, value) in &parameters.date_time {
+        if let Err(error) = session.set_date_time_format(name, value, false) {
+            return parameter_error(error.to_string());
+        }
+    }
+    if let Some(binary_output) = parameters.binary_output {
+        session.date_time.binary_output = binary_output;
+    }
     let request = ExecuteRequest {
         sql: &body.statement,
         bindings: body.bindings.as_ref(),
         describe_only: false,
-        multi_statement_count,
-        timezone,
+        multi_statement_count: parameters.multi_statement_count,
+        timezone: parameters.timezone.clone(),
     };
     let outcome = state.engine.execute(&mut session, request).await;
     session.touch();
@@ -182,25 +198,106 @@ fn error_status(message: String, sql_state: &str, code: &str) -> Response {
         .into_response()
 }
 
-fn request_parameters(parameters: Option<&Value>) -> (Option<usize>, Option<String>) {
+/// A `parameters` entry the emulator cannot honour.
+///
+/// Snowflake answers an invalid parameter with SQL state `22023`; the message
+/// names the parameter, so a client never has to guess which one it got wrong.
+fn parameter_error(message: String) -> Response {
+    error_status(message, "22023", "100177")
+}
+
+fn request_parameters(parameters: Option<&Value>) -> Result<RequestParameters, String> {
     let Some(Value::Object(parameters)) = parameters else {
-        return (None, None);
+        return Ok(RequestParameters::default());
     };
-    let mut count = None;
-    let mut timezone = None;
+    let mut decoded = RequestParameters::default();
     for (key, value) in parameters {
-        match key.to_uppercase().as_str() {
+        let name = key.to_uppercase();
+        match name.as_str() {
             "MULTI_STATEMENT_COUNT" => {
-                count = value
-                    .as_u64()
-                    .map(|value| value as usize)
-                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()));
+                decoded.multi_statement_count = Some(multi_statement_count(value)?);
             }
             "TIMEZONE" => {
-                timezone = value.as_str().map(str::to_string);
+                let timezone = value.as_str().ok_or_else(|| {
+                    format!("TIMEZONE must be a string, got {}", type_name(value))
+                })?;
+                // A zone the emulator cannot resolve would fall back to UTC and
+                // render a different wallclock than the caller asked for, so it
+                // is refused by name instead.
+                timezone.parse::<chrono_tz::Tz>().map_err(|_| {
+                    format!("Invalid TIMEZONE '{timezone}'. The value must be a time zone name such as America/Los_Angeles.")
+                })?;
+                decoded.timezone = Some(timezone.to_string());
             }
+            "BINARY_OUTPUT_FORMAT" => {
+                let setting = value.as_str().ok_or_else(|| {
+                    format!(
+                        "BINARY_OUTPUT_FORMAT must be a string, got {}",
+                        type_name(value)
+                    )
+                })?;
+                decoded.binary_output = Some(BinaryOutput::parse(setting).ok_or_else(|| {
+                    format!(
+                        "Invalid BINARY_OUTPUT_FORMAT '{setting}'. The value must be HEX or BASE64."
+                    )
+                })?);
+            }
+            // Every other date/time format parameter is a picture, validated by
+            // the same engine `ALTER SESSION SET` drives - a request and a
+            // session must not render one value two ways.
+            name if crate::engine::date_time_format_parameter(name).is_some() => {
+                let setting = value
+                    .as_str()
+                    .ok_or_else(|| format!("{name} must be a string, got {}", type_name(value)))?;
+                decoded
+                    .date_time
+                    .push((name.to_string(), setting.to_string()));
+            }
+            // A parameter this emulator does not implement is ignored, the way
+            // an unimplemented client parameter is ignored at login: clients
+            // send many that only concern the client.
             _ => {}
         }
     }
-    (count, timezone)
+    Ok(decoded)
+}
+
+/// The parameters a SQL API request may carry, decoded and validated.
+#[derive(Debug, Default)]
+struct RequestParameters {
+    multi_statement_count: Option<usize>,
+    timezone: Option<String>,
+    date_time: Vec<(String, String)>,
+    binary_output: Option<BinaryOutput>,
+}
+
+/// `MULTI_STATEMENT_COUNT` must be a non-negative integer, as a JSON number or
+/// a numeric string.
+fn multi_statement_count(value: &Value) -> Result<usize, String> {
+    match value {
+        Value::Number(number) => number.as_u64().map(|count| count as usize).ok_or_else(|| {
+            format!("MULTI_STATEMENT_COUNT must be a non-negative integer, got {number}")
+        }),
+        Value::String(text) => text.trim().parse::<usize>().map_err(|_| {
+            format!(
+                "Invalid MULTI_STATEMENT_COUNT '{text}'. The value must be a non-negative integer."
+            )
+        }),
+        other => Err(format!(
+            "MULTI_STATEMENT_COUNT must be a non-negative integer, got {}",
+            type_name(other)
+        )),
+    }
+}
+
+/// The JSON type of a parameter value, for an error that names what arrived.
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }

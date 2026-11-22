@@ -731,6 +731,41 @@ pub const DATE_OUTPUT_FORMAT: &str = "YYYY-MM-DD";
 pub const TIME_OUTPUT_FORMAT: &str = "HH24:MI:SS";
 pub const TIMESTAMP_OUTPUT_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM";
 pub const TIMESTAMP_NTZ_OUTPUT_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.FF3";
+pub const BINARY_OUTPUT_FORMAT: &str = "HEX";
+
+/// How a BINARY value is rendered in the text rowset.
+///
+/// `sql-reference/parameters` lists exactly two values - `HEX` and `BASE64` -
+/// with `HEX` as the default. (`UTF-8` belongs to `BINARY_INPUT_FORMAT`, not to
+/// this parameter.)
+///
+/// The SQL API renders binary cells through this; the driver wire keeps its own
+/// hexadecimal rendering, because a driver reads typed values and never the text
+/// rowset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BinaryOutput {
+    #[default]
+    Hex,
+    Base64,
+}
+
+impl BinaryOutput {
+    /// Parse a `BINARY_OUTPUT_FORMAT` value; `None` is an unsupported setting.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "HEX" => Some(Self::Hex),
+            "BASE64" => Some(Self::Base64),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Base64 => "BASE64",
+        }
+    }
+}
 
 /// The session's date/time format parameters.
 ///
@@ -750,6 +785,10 @@ pub struct DateTimeSettings {
     pub time_input: String,
     pub timestamp_input: String,
     pub two_digit_century_start: i32,
+    /// `BINARY_OUTPUT_FORMAT`, which the SQL API sets per request. It travels
+    /// with the rest of the render settings because a result renders once, from
+    /// one snapshot of this struct.
+    pub binary_output: BinaryOutput,
 }
 
 impl Default for DateTimeSettings {
@@ -765,6 +804,7 @@ impl Default for DateTimeSettings {
             time_input: "AUTO".to_string(),
             timestamp_input: "AUTO".to_string(),
             two_digit_century_start: 1970,
+            binary_output: BinaryOutput::default(),
         }
     }
 }

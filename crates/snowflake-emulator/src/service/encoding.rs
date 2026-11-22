@@ -18,7 +18,7 @@ use crate::catalog::parse_time_nanos;
 use crate::error::EmulatorError;
 use chrono::Offset as _;
 
-use crate::engine::dt_format::{DateTimeSettings, Format};
+use crate::engine::dt_format::{BinaryOutput, DateTimeSettings, Format};
 use crate::model::result::QueryResult;
 use crate::model::types::ResultColumn;
 
@@ -583,16 +583,27 @@ fn string_opt(array: &ArrayRef, row: usize) -> Option<&str> {
 }
 
 fn binary_hex(array: &ArrayRef, row: usize) -> String {
-    if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
-        return hex::encode_upper(values.value(row));
+    binary_text(array, row, BinaryOutput::Hex)
+}
+
+/// A binary cell in the text rowset, in the requested `BINARY_OUTPUT_FORMAT`.
+///
+/// `HEX` and `BASE64` are the only documented values; a column that is not a
+/// binary array falls back to its text rendering, as `HEX` always did.
+fn binary_text(array: &ArrayRef, row: usize, format: BinaryOutput) -> String {
+    let bytes = if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
+        values.value(row)
+    } else if let Some(values) = array.as_any().downcast_ref::<BinaryViewArray>() {
+        values.value(row)
+    } else if let Some(values) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        values.value(row)
+    } else {
+        return string_value(array, row);
+    };
+    match format {
+        BinaryOutput::Hex => hex::encode_upper(bytes),
+        BinaryOutput::Base64 => base64::engine::general_purpose::STANDARD.encode(bytes),
     }
-    if let Some(values) = array.as_any().downcast_ref::<BinaryViewArray>() {
-        return hex::encode_upper(values.value(row));
-    }
-    if let Some(values) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-        return hex::encode_upper(values.value(row));
-    }
-    string_value(array, row)
 }
 
 fn string_value(array: &ArrayRef, row: usize) -> String {
@@ -618,6 +629,7 @@ struct RenderFormats {
     timestamp_ntz: Format,
     timestamp_ltz: Format,
     timestamp_tz: Format,
+    binary: BinaryOutput,
 }
 
 impl RenderFormats {
@@ -650,6 +662,7 @@ impl RenderFormats {
                 settings.timestamp_output("timestamp_tz"),
                 crate::engine::dt_format::TIMESTAMP_OUTPUT_FORMAT,
             ),
+            binary: settings.binary_output,
         }
     }
 
@@ -733,7 +746,7 @@ fn sql_api_cell(
                 formats.for_wire_type(&column.wire_type)
             ))
         }
-        "binary" => json!(binary_hex(array, row)),
+        "binary" => json!(binary_text(array, row, formats.binary)),
         "variant" | "object" | "array" => {
             let text = string_value(array, row);
             serde_json::from_str(&text).unwrap_or(Value::String(text))

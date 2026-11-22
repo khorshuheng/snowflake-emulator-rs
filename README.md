@@ -359,6 +359,36 @@ Authentication is intentionally minimal: there are no roles or privileges, and
 OAuth/key-pair JWTs are not validated. Env overrides use a double underscore
 after the prefix, e.g. `SNOWFLAKE_EMULATOR__AUTH__USERNAME`.
 
+### SQL API request parameters
+
+A `POST /api/v2/statements` body may carry a `parameters` object. It applies to
+that request only - the SQL API session is discarded when the response is sent,
+so the next request without it renders the defaults again. A name the emulator
+does not implement is ignored (clients send many that only concern the client);
+a value it cannot honour is a `422` naming the parameter, with SQL state `22023`
+and code `100177`. The formats are parsed by the same picture engine
+`ALTER SESSION SET` drives, so a per-request picture and a session picture render
+one value the same way.
+
+| Parameter | Effect | Default |
+| --- | --- | --- |
+| `MULTI_STATEMENT_COUNT` | Number of statements the request may carry; `0` accepts any number | unset (any number) |
+| `TIMEZONE` | Zone used to execute the statement | the session's `TIMEZONE` (`America/Los_Angeles`) |
+| `DATE_OUTPUT_FORMAT` | Picture for `DATE` cells in `data[]` | `YYYY-MM-DD` |
+| `TIME_OUTPUT_FORMAT` | Picture for `TIME` cells | `HH24:MI:SS` |
+| `TIMESTAMP_OUTPUT_FORMAT` | Fallback picture for `TIMESTAMP_*` cells | `YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` |
+| `TIMESTAMP_LTZ_OUTPUT_FORMAT` | Picture for `TIMESTAMP_LTZ` only | unset (falls back to `TIMESTAMP_OUTPUT_FORMAT`) |
+| `TIMESTAMP_NTZ_OUTPUT_FORMAT` | Picture for `TIMESTAMP_NTZ` only | `YYYY-MM-DD HH24:MI:SS.FF3` |
+| `TIMESTAMP_TZ_OUTPUT_FORMAT` | Picture for `TIMESTAMP_TZ` only | unset (falls back to `TIMESTAMP_OUTPUT_FORMAT`) |
+| `BINARY_OUTPUT_FORMAT` | `HEX` or `BASE64` for `BINARY` cells | `HEX` |
+
+Only `data[]` changes: `resultSetMetaData.rowType` keeps the declared wire type,
+so a client that parses by position sees the same columns. A picture the parser
+cannot express (`QQ`), a value that is not a string, `BINARY_OUTPUT_FORMAT` other
+than `HEX`/`BASE64`, an unknown `TIMEZONE`, or a negative
+`MULTI_STATEMENT_COUNT` fails the request instead of silently answering with the
+default picture.
+
 ## Storage
 
 Each table lives at:

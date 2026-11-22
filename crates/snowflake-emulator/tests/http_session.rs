@@ -445,3 +445,288 @@ fn login_parameter(response: &Value, name: &str) -> Value {
         .unwrap_or_else(|| panic!("no {name} parameter in {response}"))["value"]
         .clone()
 }
+
+/// The `parameters` object is per request: the SQL API session is thrown away,
+/// so a format applies to this response only. Before this, every parameter
+/// except `MULTI_STATEMENT_COUNT`/`TIMEZONE` was silently ignored and the caller
+/// got ISO text (or hex binary) back with no error.
+#[tokio::test]
+async fn request_parameters_render_values_without_changing_row_types() {
+    let server = server(AuthConfig::default()).await;
+
+    // The default rendering, which the reformatted requests below are checked
+    // against: a shape assertion alone would pass for a wrong wallclock.
+    let (status, default_date) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "SELECT CURRENT_DATE() AS d"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let iso = default_date["data"][0][0].as_str().unwrap().to_string();
+    assert_eq!(iso.len(), 10, "YYYY-MM-DD");
+
+    let (status, response) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CURRENT_DATE() AS d",
+            "parameters": {"DATE_OUTPUT_FORMAT": "DD.MM.YYYY"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (year, month, day) = (&iso[0..4], &iso[5..7], &iso[8..10]);
+    assert_eq!(
+        response["data"][0][0].as_str().unwrap(),
+        format!("{day}.{month}.{year}"),
+        "the same day, in the requested picture"
+    );
+    // Only `data[]` changes: the row type stays the declared `date`.
+    assert_eq!(response["resultSetMetaData"]["rowType"][0]["type"], "date");
+    assert_eq!(
+        default_date["resultSetMetaData"]["rowType"][0]["type"],
+        "date"
+    );
+
+    // A `TIME` picture with nine fraction digits, and `FF0` truncating a
+    // timestamp's fraction: the fraction element is the part a client notices.
+    let (status, response) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT TO_TIME('12:34:56.987654321') AS t",
+            "parameters": {"TIME_OUTPUT_FORMAT": "HH24:MI:SS.FF9"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["data"][0][0], "12:34:56.987654321");
+
+    let (status, response) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CAST('2024-03-04 05:06:07.123' AS TIMESTAMP_NTZ) AS ts",
+            "parameters": {"TIMESTAMP_NTZ_OUTPUT_FORMAT": "YYYY/MM/DD HH24:MI:SS.FF0"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["data"][0][0], "2024/03/04 05:06:07");
+
+    // `TIMESTAMP_OUTPUT_FORMAT` is the fallback for the types that have no
+    // picture of their own: `TIMESTAMP_LTZ` has none by default, `TIMESTAMP_NTZ`
+    // has its own default, which wins - the same fallback `ALTER SESSION` uses.
+    let (status, response) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CAST('2024-03-04 05:06:07.123' AS TIMESTAMP_LTZ) AS ts",
+            "parameters": {"TIMESTAMP_OUTPUT_FORMAT": "YYYY/MM/DD HH24:MI:SS.FF0"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["data"][0][0], "2024/03/04 05:06:07");
+
+    // `BINARY_OUTPUT_FORMAT` is a request parameter too; `HEX` stays the default.
+    let (status, _) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "CREATE OR REPLACE TABLE bin_params (b BINARY)"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "INSERT INTO bin_params VALUES (TO_BINARY('AB', 'HEX'))"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, hex) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "SELECT b FROM bin_params"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hex["data"][0][0], "AB");
+    let (status, base64) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT b FROM bin_params",
+            "parameters": {"BINARY_OUTPUT_FORMAT": "BASE64"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(base64["data"][0][0], "qw==");
+    assert_eq!(
+        base64["resultSetMetaData"]["rowType"][0]["type"], "binary",
+        "the row type does not follow the picture"
+    );
+}
+
+/// A parameter must not outlive its request, and two requests in flight at once
+/// must not observe each other's pictures.
+#[tokio::test]
+async fn request_parameters_are_scoped_to_their_request() {
+    let server = server(AuthConfig::default()).await;
+    let statement = json!({"statement": "SELECT CURRENT_DATE() AS d"});
+
+    let (_, default_response) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        statement.clone(),
+    )
+    .await;
+    let iso = default_response["data"][0][0].as_str().unwrap().to_string();
+
+    let with_picture = |picture: &str| {
+        json!({
+            "statement": "SELECT CURRENT_DATE() AS d",
+            "parameters": {"DATE_OUTPUT_FORMAT": picture}
+        })
+    };
+    let dotted = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        with_picture("DD.MM.YYYY"),
+    );
+    let compact = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        with_picture("YYYYMMDD"),
+    );
+    let ((_, dotted), (_, compact)) = tokio::join!(dotted, compact);
+    let (year, month, day) = (&iso[0..4], &iso[5..7], &iso[8..10]);
+    assert_eq!(
+        dotted["data"][0][0].as_str().unwrap(),
+        format!("{day}.{month}.{year}")
+    );
+    assert_eq!(
+        compact["data"][0][0].as_str().unwrap(),
+        format!("{year}{month}{day}")
+    );
+
+    // The next request without the parameter is back on the documented default.
+    let (_, after) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        statement,
+    )
+    .await;
+    assert_eq!(after["data"][0][0].as_str().unwrap(), iso);
+}
+
+/// A parameter the emulator cannot honour fails the request by name: returning
+/// text Snowflake never produces (or a silently defaulted picture) is worse than
+/// an error the caller can act on.
+#[tokio::test]
+async fn an_unusable_request_parameter_is_rejected_by_name() {
+    let server = server(AuthConfig::default()).await;
+    let cases = [
+        (json!({"DATE_OUTPUT_FORMAT": 7}), "DATE_OUTPUT_FORMAT"),
+        (json!({"DATE_OUTPUT_FORMAT": "QQ"}), "DATE_OUTPUT_FORMAT"),
+        (json!({"DATE_OUTPUT_FORMAT": ""}), "DATE_OUTPUT_FORMAT"),
+        (
+            json!({"TIME_OUTPUT_FORMAT": "YYYY-MM-DD"}),
+            "TIME_OUTPUT_FORMAT",
+        ),
+        (
+            json!({"BINARY_OUTPUT_FORMAT": "OCTAL"}),
+            "BINARY_OUTPUT_FORMAT",
+        ),
+        (json!({"TIMEZONE": "Not/AZone"}), "TIMEZONE"),
+        (
+            json!({"MULTI_STATEMENT_COUNT": -1}),
+            "MULTI_STATEMENT_COUNT",
+        ),
+        (
+            json!({"MULTI_STATEMENT_COUNT": 1.5}),
+            "MULTI_STATEMENT_COUNT",
+        ),
+    ];
+    for (parameters, name) in cases {
+        let (status, value) = call(
+            &server.app,
+            Method::POST,
+            "/api/v2/statements",
+            None,
+            json!({"statement": "SELECT CURRENT_DATE() AS d", "parameters": parameters}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{parameters}");
+        let message = value["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(name),
+            "the error must name {name}, got {message:?}"
+        );
+        assert_eq!(value["sqlState"], "22023");
+        assert_eq!(value["code"], "100177");
+    }
+
+    // An unimplemented parameter is still ignored: clients send many that only
+    // concern the client, and rejecting them would break every driver.
+    let (status, _) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT 1 AS one",
+            "parameters": {"QUERY_TAG": "a-tag", "UNKNOWN_PARAMETER": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A documented value still works in a different casing, as Snowflake folds it.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CURRENT_DATE() AS d",
+            "parameters": {"date_output_format": "DD-MON-YYYY"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["resultSetMetaData"]["rowType"][0]["type"], "date");
+    assert!(
+        value["data"][0][0].as_str().unwrap().contains('-'),
+        "{} is a DD-MON-YYYY day",
+        value["data"][0][0]
+    );
+}
