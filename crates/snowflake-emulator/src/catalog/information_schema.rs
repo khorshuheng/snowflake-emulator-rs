@@ -29,16 +29,18 @@ pub enum InfoSchemaView {
     Views,
     Databases,
     Functions,
+    Stages,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
         Self::Views,
         Self::Databases,
         Self::Functions,
+        Self::Stages,
     ];
 
     pub fn name(self) -> &'static str {
@@ -49,6 +51,7 @@ impl InfoSchemaView {
             Self::Views => "VIEWS",
             Self::Databases => "DATABASES",
             Self::Functions => "FUNCTIONS",
+            Self::Stages => "STAGES",
         }
     }
 
@@ -211,6 +214,18 @@ impl InfoSchemaView {
                 text("IS_AGGREGATE"),
                 text("ARTIFACT_REPOSITORY"),
             ],
+            Self::Stages => vec![
+                text("STAGE_CATALOG"),
+                text("STAGE_SCHEMA"),
+                text("STAGE_NAME"),
+                text("STAGE_URL"),
+                text("STAGE_REGION"),
+                text("STAGE_TYPE"),
+                text("STAGE_OWNER"),
+                text("COMMENT"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+            ],
             Self::Databases => vec![
                 text("DATABASE_NAME"),
                 text("DATABASE_OWNER"),
@@ -290,7 +305,64 @@ impl InformationSchemaTable {
             InfoSchemaView::Views => Ok(self.view_rows(snapshot)),
             InfoSchemaView::Databases => Ok(self.database_rows(snapshot)),
             InfoSchemaView::Functions => self.function_rows(snapshot).await,
+            InfoSchemaView::Stages => self.stage_rows(snapshot).await,
         }
+    }
+
+    /// `INFORMATION_SCHEMA.STAGES`: the stage sidecars, one row per stage.
+    ///
+    /// The stage list is the same source `SHOW STAGES` reads, so the two surfaces
+    /// cannot disagree. `STAGE_REGION` is NULL and `STAGE_TYPE` is
+    /// `Internal Named` because the emulator only models internal named stages;
+    /// `LAST_ALTERED` reports the creation time until `ALTER STAGE` records one
+    /// (T8).
+    async fn stage_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for name in catalog.stage_names(&database.name, &schema.name).await {
+                    let Some(definition) = catalog
+                        .stage_definition(&database.name, &schema.name, &name)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let created = definition
+                        .created_on
+                        .map(|millis| Value::from(millis.saturating_mul(1000)));
+                    rows.push(
+                        json!([
+                            database.name.to_uppercase(),
+                            schema.name.to_uppercase(),
+                            name,
+                            definition.url.clone().unwrap_or_default(),
+                            Value::Null,
+                            "Internal Named",
+                            "EMULATOR_USER",
+                            definition.comment.clone().unwrap_or_default(),
+                            created.clone().unwrap_or(Value::Null),
+                            created.unwrap_or(Value::Null),
+                        ])
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// Delta statistics, through the catalog's cache when it is available.

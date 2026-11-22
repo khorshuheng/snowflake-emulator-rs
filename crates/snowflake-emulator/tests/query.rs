@@ -2716,3 +2716,59 @@ async fn show_metadata_survives_quoted_names_and_comments() {
         "created_on should end with the session offset: {created_on}"
     );
 }
+
+/// `INFORMATION_SCHEMA.STAGES` and `DESCRIBE TABLE <view>` complete the metadata
+/// family: the stage view reads the same sidecars `SHOW STAGES` reads, and a view
+/// is describable through its planned body.
+#[tokio::test]
+async fn information_schema_stages_and_describe_view() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE d_src (a INT, b INT)").await;
+    harness.exec("CREATE STAGE stage_one COMMENT = 'first'").await;
+    harness.exec("CREATE SCHEMA other_s").await;
+    harness.exec("CREATE STAGE other_s.stage_two").await;
+
+    let stages = harness
+        .exec("SELECT stage_name, stage_schema, stage_type, comment FROM information_schema.stages ORDER BY stage_name")
+        .await;
+    assert_eq!(
+        rows(&stages),
+        vec![
+            vec!["STAGE_ONE".to_string(), "PUBLIC".to_string(), "Internal Named".to_string(), "first".to_string()],
+            vec!["STAGE_TWO".to_string(), "OTHER_S".to_string(), "Internal Named".to_string(), String::new()],
+        ]
+    );
+    // The same rows `SHOW STAGES` reports for the session schema.
+    assert_eq!(
+        rows(&harness.exec("SHOW STAGES").await)
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect::<Vec<_>>(),
+        vec!["STAGE_ONE"]
+    );
+
+    // A view is describable: the documented 13 columns, kind COLUMN.
+    harness
+        .exec("CREATE VIEW d_view (first, second) AS SELECT a, b FROM d_src")
+        .await;
+    let described = harness.exec("DESCRIBE TABLE d_view").await;
+    assert_eq!(
+        column_names(&described),
+        vec![
+            "name", "type", "kind", "null?", "default", "primary key", "unique key", "check",
+            "expression", "comment", "policy name", "privacy domain", "write default",
+        ]
+    );
+    let rows = rows(&described);
+    assert_eq!(rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(), vec!["FIRST", "SECOND"]);
+    assert_eq!(rows[0][1], "NUMBER(38,0)");
+    assert_eq!(rows[0][2], "COLUMN");
+    // An invalid view is still reported as invalid, not as a planner message.
+    harness.exec("DROP TABLE d_src").await;
+    let error = harness
+        .try_exec("DESCRIBE TABLE d_view")
+        .await
+        .expect_err("invalid view")
+        .to_string();
+    assert!(error.contains("is invalid"), "{error}");
+}

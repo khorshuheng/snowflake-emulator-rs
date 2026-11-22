@@ -7428,12 +7428,81 @@ impl Engine {
         Ok(show_columns_result(rows))
     }
 
+    /// `DESCRIBE TABLE <view>`: the view's output columns in the DESCRIBE shape.
+    ///
+    /// `kind` is `COLUMN` and every column is nullable, which is what the
+    /// emulator can say about a planned view body.
+    async fn describe_view(
+        &self,
+        session: &Session,
+        view: &crate::catalog::ViewDefinition,
+    ) -> Result<QueryResult, EmulatorError> {
+        use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
+
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
+        let mut statement = statements.pop().ok_or_else(|| {
+            EmulatorError::Sql("DESCRIBE: the view definition did not parse".to_string())
+        })?;
+        let (columns, _) = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
+            Ok(columns) => columns,
+            Err(_) => {
+                return Err(EmulatorError::Sql(format!(
+                    "View '{}' is invalid.",
+                    view.name.to_uppercase()
+                )))
+            }
+        };
+        let rows = columns
+            .into_iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let name = if view.columns_declared {
+                    view.column_display
+                        .get(index)
+                        .filter(|display| !display.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| column.name.clone())
+                } else {
+                    column.name.clone()
+                };
+                let snowflake_type = crate::model::types::SnowflakeType::from_result_column(&column);
+                DescribeColumnRow {
+                    name,
+                    sql_type: snowflake_type.sql_type(),
+                    kind: "COLUMN".to_string(),
+                    nullable: "Y".to_string(),
+                    default: None,
+                    primary_key: "N".to_string(),
+                    unique: "N".to_string(),
+                    check: None,
+                    expression: None,
+                    comment: None,
+                    policy_name: None,
+                    privacy_domain: None,
+                    write_default: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(describe_result(rows))
+    }
+
     async fn describe_table(
         &self,
         session: &Session,
         table_name: &ObjectName,
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(table_name, session)?;
+        // A view has no declared columns: its shape is what its body produces, so
+        // it is planned the way `SHOW COLUMNS IN VIEW` plans it. The sidecar is
+        // checked first because the table lookup answers "does not exist" for a
+        // view, and a table and a view cannot share a name.
+        if let Some(definition) = self
+            .catalog
+            .view_definition(&database, &schema, &table)
+            .await
+        {
+            return Box::pin(self.describe_view(session, &definition)).await;
+        }
         let provider = self
             .table_provider(session, &database, &schema, &table)
             .await?;
