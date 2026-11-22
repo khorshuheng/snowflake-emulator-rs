@@ -193,11 +193,17 @@ pub fn select_into_variable(sql: &str) -> bool {
 /// (<https://docs.snowflake.com/en/sql-reference/constructs/limit>). The emulator
 /// keeps every result in memory, so the resumption clause carries no
 /// information and is removed before parsing (sqlparser does not accept it).
+///
+/// A `SHOW` statement's `FROM` is **not** that clause: `SHOW … LIMIT n FROM
+/// '<name>'` is the documented pagination cursor (`sql-reference/sql/show-tables`)
+/// and has to reach the parser, so a statement whose head is `SHOW` is left alone.
 pub fn strip_limit_from_clause(sql: &str) -> String {
     let characters: Vec<char> = sql.chars().collect();
     let mut output = String::with_capacity(sql.len());
     let mut index = 0;
     let mut quote: Option<char> = None;
+    // Start of the statement being scanned, so `SHOW` is decided per statement.
+    let mut statement_start = 0;
     while index < characters.len() {
         let character = characters[index];
         if let Some(open) = quote {
@@ -214,8 +220,16 @@ pub fn strip_limit_from_clause(sql: &str) -> String {
             index += 1;
             continue;
         }
+        if character == ';' {
+            output.push(character);
+            index += 1;
+            statement_start = index;
+            continue;
+        }
         let rest = &characters[index..];
-        if starts_with_word(rest, "limit") {
+        if starts_with_word(rest, "limit")
+            && !statement_is_show(&characters[statement_start..index])
+        {
             // Copy `LIMIT <count>` then drop an immediately following
             // `FROM '<query_id>'`.
             let mut cursor = index + "limit".len();
@@ -250,6 +264,17 @@ pub fn strip_limit_from_clause(sql: &str) -> String {
         index += 1;
     }
     output
+}
+
+/// Whether the statement text before `index` is a `SHOW` statement.
+fn statement_is_show(prefix: &[char]) -> bool {
+    let text: String = prefix.iter().collect();
+    let text = text.trim_start();
+    let head: String = text
+        .chars()
+        .take_while(|character| character.is_ascii_alphabetic())
+        .collect();
+    head.eq_ignore_ascii_case("show")
 }
 
 fn starts_with_word(characters: &[char], word: &str) -> bool {
