@@ -7,6 +7,7 @@
 //! the `sf_` prefixed entries are internal helpers emitted by
 //! [`crate::engine::json_rewrite`].
 
+use super::scalars::is_text;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
@@ -1236,13 +1237,6 @@ fn native_value(array: &ArrayRef, row: usize) -> Option<Value> {
             Some(json::try_parse(&text).unwrap_or(Value::String(text)))
         }
     }
-}
-
-fn is_text(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
 }
 
 fn text_at(array: &ArrayRef, row: usize) -> Option<String> {

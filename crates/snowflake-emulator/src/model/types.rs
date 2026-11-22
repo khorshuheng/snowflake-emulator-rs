@@ -16,6 +16,15 @@ pub const HIDDEN_OFFSET_PREFIX: &str = "__sf_offset_";
 /// removed from the result before it is returned to the client.
 pub const HIDDEN_PREFIX: &str = "__sf_";
 
+/// Whether a declared type is one of the three semi-structured types, which the
+/// engine stores and compares by their JSON text rather than by a scalar value.
+pub fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
+    matches!(
+        snowflake_type,
+        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+    )
+}
+
 pub fn is_hidden_column(name: &str) -> bool {
     name.starts_with(HIDDEN_PREFIX)
 }

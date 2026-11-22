@@ -27,6 +27,7 @@ mod num_udf;
 mod query_names;
 mod resample;
 mod sample_udf;
+mod scalars;
 mod select_rewrite;
 mod semantic_view;
 pub mod session;
@@ -3681,7 +3682,9 @@ impl Engine {
                 provider_table
                     .columns()
                     .iter()
-                    .filter(|column| is_semi_structured(&column.snowflake_type))
+                    .filter(|column| {
+                        crate::model::types::is_semi_structured(&column.snowflake_type)
+                    })
                     .map(|column| column.name.clone()),
             );
         }
@@ -5774,13 +5777,6 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
         }
         _ => None,
     }
-}
-
-fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
-    matches!(
-        snowflake_type,
-        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
-    )
 }
 
 fn is_text_arrow_type(data_type: &DataType) -> bool {

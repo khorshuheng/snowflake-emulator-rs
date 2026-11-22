@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
 use super::ast_helpers::last_ident_key;
+use crate::model::types::is_semi_structured;
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
@@ -508,13 +509,6 @@ fn rewrite_variant_source(body: &mut SetExpr, shapes: &[Option<SnowflakeType>]) 
         SetExpr::Query(query) => rewrite_variant_source(&mut query.body, shapes),
         _ => {}
     }
-}
-
-fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
-    matches!(
-        snowflake_type,
-        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
-    )
 }
 
 fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
