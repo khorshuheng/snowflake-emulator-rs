@@ -52,6 +52,10 @@ pub struct Session {
     /// `ERROR_ON_NONDETERMINISTIC_UPDATE`: an `UPDATE … FROM` that matches more
     /// than one source row raises an error instead of updating one of them.
     pub error_on_nondeterministic_update: bool,
+    /// `AUTOCOMMIT` (default `TRUE`). Recorded, and reported back to the client,
+    /// but the engine does not yet defer commits to a transaction; see
+    /// `docs/transactions.md`.
+    pub autocommit: bool,
     pub default_timezone: String,
     pub default_timestamp_type_mapping: TimestampTypeMapping,
     pub context: SessionContext,
@@ -106,6 +110,7 @@ impl Session {
             error_on_nondeterministic_merge: true,
             date_time: DateTimeSettings::default(),
             error_on_nondeterministic_update: false,
+            autocommit: true,
             database,
             schema,
             warehouse,
@@ -245,6 +250,31 @@ impl Session {
             )));
         };
         self.error_on_nondeterministic_update = flag;
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET AUTOCOMMIT = <boolean>`.
+    pub fn set_autocommit(&mut self, value: &str) -> Result<(), crate::error::EmulatorError> {
+        let value = value.trim();
+        let flag = if value.eq_ignore_ascii_case("true") || value == "1" {
+            true
+        } else if value.eq_ignore_ascii_case("false") || value == "0" {
+            false
+        } else {
+            return Err(crate::error::EmulatorError::InvalidBoolean(
+                value.to_string(),
+            ));
+        };
+        // The value is recorded so the client is told what it asked for, but the
+        // engine still commits every statement on its own until it has a
+        // transaction to defer or roll back (docs/transactions.md).
+        if self.autocommit && !flag {
+            tracing::warn!(
+                "AUTOCOMMIT=FALSE is recorded but not enforced: transactions are not implemented \
+                 yet, so every statement commits on its own"
+            );
+        }
+        self.autocommit = flag;
         Ok(())
     }
 
@@ -417,6 +447,12 @@ fn build_context(
     register_constant(&context, "current_user", user);
     register_constant(&context, "current_role", role);
     register_constant(&context, "current_warehouse", warehouse);
+    // A live account reports both as `TEXT`, and `NULL` when there is no
+    // transaction to name. The engine does not track transactions yet, so the
+    // value is always `NULL` — which is also what a session outside a
+    // transaction reports.
+    register_null_text_function(&context, "current_transaction");
+    register_null_text_function(&context, "last_transaction");
     for udf in crate::engine::agg_sketch::udfs() {
         context.register_udf(udf);
     }
@@ -510,6 +546,21 @@ fn register_constant(context: &SessionContext, name: &str, value: &str) {
                 value.clone(),
             ))))
         }),
+    );
+    context.register_udf(function);
+}
+
+/// A zero-argument context function that always reports `NULL`.
+///
+/// Snowflake types `CURRENT_TRANSACTION()` and `LAST_TRANSACTION()` as `TEXT`;
+/// they answer `NULL` when there is no transaction to name.
+fn register_null_text_function(context: &SessionContext, name: &str) {
+    let function = create_udf(
+        name,
+        Vec::new(),
+        DataType::Utf8,
+        Volatility::Stable,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))),
     );
     context.register_udf(function);
 }

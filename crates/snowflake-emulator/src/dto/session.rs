@@ -18,7 +18,7 @@ pub fn login_response(session: &Session) -> Value {
                 "roleName": session.role,
             },
             "parameters": [
-                {"name": "AUTOCOMMIT", "value": true},
+                {"name": "AUTOCOMMIT", "value": session.autocommit},
                 {"name": "TIMEZONE", "value": session.timezone},
                 {"name": "CLIENT_PREFETCH_THREADS", "value": 4},
                 {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0}

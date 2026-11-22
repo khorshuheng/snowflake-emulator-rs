@@ -200,11 +200,13 @@ impl QueryResult {
     }
 
     pub fn status(handle: String, kind: StatementKind, message: &str) -> Self {
-        let schema = Schema::new(vec![Field::new("status", DataType::Utf8, false)]);
+        // Snowflake's own status column is lower-case and nullable; `status` is
+        // the name a client sees, not an unquoted identifier to normalise.
+        let schema = Schema::new(vec![Field::new("status", DataType::Utf8, true)]);
         let array: ArrayRef = std::sync::Arc::new(StringArray::from(vec![message.to_string()]));
         let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![array])
             .expect("status batch is valid");
-        let column = ResultColumn::from_arrow("status", &DataType::Utf8, false);
+        let column = ResultColumn::from_arrow_verbatim("status", &DataType::Utf8, true);
         Self::new(handle, kind, vec![column], vec![batch])
     }
 

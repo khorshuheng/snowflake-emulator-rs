@@ -65,6 +65,11 @@ impl Harness {
         Arc::clone(self.engine.catalog())
     }
 
+    /// The session under test, for state a statement can set but not report.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
     pub async fn exec(&mut self, sql: &str) -> QueryResult {
         self.try_exec(sql).await.unwrap_or_else(|error| {
             panic!("statement failed: {sql}\n  {error}");

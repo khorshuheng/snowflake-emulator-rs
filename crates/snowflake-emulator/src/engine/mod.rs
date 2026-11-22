@@ -51,6 +51,7 @@ mod str_udf;
 mod text_scan;
 mod time_travel;
 mod transient_rewrite;
+mod txn_rewrite;
 pub(crate) mod type_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -619,12 +620,21 @@ impl Engine {
         // whether they came from a multi-table insert.
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
         for piece in &pieces {
+            // `DESCRIBE TRANSACTION <id>` has no `sqlparser` shape, and with no
+            // transaction registry the only answer is the one a live account
+            // gives for an unknown id.
+            if let Some(id) = txn_rewrite::describe_transaction(piece) {
+                return Err(txn_rewrite::invalid_transaction(id));
+            }
             let start = statements.len();
             let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(piece) {
                 Some((rewritten, names)) => (rewritten, names),
                 None => (piece.clone(), Vec::new()),
             };
             let piece = ddl_rewrite::rewrite_alter_set(&piece).unwrap_or(piece);
+            // `BEGIN … NAME <name>`: the clause is not part of the statement that
+            // runs, and a name Snowflake would reject is rejected here.
+            let piece = txn_rewrite::strip_transaction_name(&piece)?.unwrap_or(piece);
             if let Some(split) = dml_rewrite::split(&piece)? {
                 let kind = Some(split.kind);
                 statements.extend(split.statements);
@@ -1314,6 +1324,13 @@ impl Engine {
             {
                 self.show_stages(session).await
             }
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("TRANSACTIONS")) =>
+            {
+                Ok(show_transactions())
+            }
             Statement::ShowDatabases { .. } => self.show_databases().await,
             Statement::ShowSchemas { .. } => self.show_schemas(session).await,
             Statement::ShowColumns { show_options, .. } => {
@@ -1324,9 +1341,11 @@ impl Engine {
             }
             Statement::StartTransaction { .. }
             | Statement::Commit { .. }
-            | Statement::Rollback { .. } => {
-                Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind))
-            }
+            | Statement::Rollback { .. } => Ok(QueryResult::status(
+                Uuid::new_v4().to_string(),
+                kind,
+                "Statement executed successfully.",
+            )),
             Statement::AlterSession {
                 set,
                 session_params,
@@ -1603,6 +1622,10 @@ impl Engine {
         value: &str,
     ) -> Result<bool, EmulatorError> {
         match name {
+            "AUTOCOMMIT" => {
+                session.set_autocommit(value)?;
+                Ok(true)
+            }
             "TIMEZONE" => {
                 session.set_timezone(value)?;
                 Ok(true)
@@ -1654,6 +1677,9 @@ impl Engine {
         name: &str,
     ) -> Result<(), EmulatorError> {
         match name {
+            "AUTOCOMMIT" => {
+                session.set_autocommit("TRUE")?;
+            }
             "TIMEZONE" => {
                 let value = session.default_timezone.clone();
                 session.set_timezone(&value)?;
@@ -8081,6 +8107,38 @@ fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) ->
         .map(|name| ResultColumn::from_arrow_verbatim(name, &DataType::Utf8, true))
         .collect();
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, vec![batch])
+}
+
+/// `SHOW TRANSACTIONS` (`sql-reference/sql/show-transactions`).
+///
+/// The columns and their types are the ones a live account reports. There are no
+/// rows because this emulator does not track transactions yet; the schema is
+/// still sent, because a client reads `cursor.description` before it fetches and
+/// an empty `SHOW` with no columns breaks it.
+fn show_transactions() -> QueryResult {
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    // `started_on` is `TIMESTAMP_LTZ` on a live account (Snowflake type code 6).
+    // An LTZ and a TZ column share one arrow shape, so the wire type is named
+    // rather than derived.
+    let started_on = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    let mut started_on = ResultColumn::from_arrow_verbatim("started_on", &started_on, true);
+    started_on.wire_type = "timestamp_ltz".to_string();
+    let columns = vec![
+        ResultColumn::from_arrow_verbatim("id", &DataType::Int64, true),
+        ResultColumn::from_arrow_verbatim("user", &DataType::Utf8, true),
+        ResultColumn::from_arrow_verbatim("session", &DataType::Int64, true),
+        ResultColumn::from_arrow_verbatim("name", &DataType::Utf8, true),
+        started_on,
+        ResultColumn::from_arrow_verbatim("state", &DataType::Utf8, true),
+        ResultColumn::from_arrow_verbatim("scope", &DataType::Int64, true),
+    ];
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Show,
+        columns,
+        Vec::new(),
+    )
 }
 
 fn apply_params(
