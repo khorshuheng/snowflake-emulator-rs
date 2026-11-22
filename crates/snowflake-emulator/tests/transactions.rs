@@ -1312,3 +1312,192 @@ async fn an_interrupted_commit_is_recovered_on_start() {
     assert!(!parked.exists(), "the parked directory was moved back");
     assert!(!stale.exists(), "a stale copy was removed");
 }
+
+#[tokio::test]
+async fn show_locks_reports_the_holder_and_the_waiter() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut waiter = harness.second_session();
+
+    let empty = harness.exec("SHOW LOCKS").await;
+    assert_eq!(
+        column_names(&empty),
+        vec![
+            "resource",
+            "type",
+            "transaction",
+            "transaction_started_on",
+            "status",
+            "acquired_on",
+            "query_id"
+        ]
+    );
+    assert!(empty.batches.is_empty(), "nothing is locked");
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+    exec_on(&engine, &mut waiter, "BEGIN").await;
+    // Leaves the statement suspended in `hold`, so the wait is registered.
+    let mut blocked = Box::pin(exec_on(&engine, &mut waiter, "INSERT INTO t VALUES (2)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut blocked)
+            .await
+            .is_err(),
+        "the second statement waits"
+    );
+
+    let locks = rows(&harness.exec("SHOW LOCKS").await);
+    let statuses: Vec<(String, String)> = locks
+        .iter()
+        .map(|row| (row[0].clone(), row[4].clone()))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            ("EMULATOR_DB.PUBLIC.T".to_string(), "HOLDING".to_string()),
+            ("EMULATOR_DB.PUBLIC.T".to_string(), "WAITING".to_string()),
+        ],
+        "one holder and one waiter on the same table"
+    );
+    assert!(locks.iter().all(|row| row[1] == "PARTITIONS"));
+    // The waiter has not acquired anything yet.
+    assert_eq!(locks[1][5], "");
+
+    drop(blocked);
+    exec_on(&engine, &mut holder, "ROLLBACK").await;
+    exec_on(&engine, &mut waiter, "ROLLBACK").await;
+    assert!(harness.exec("SHOW LOCKS").await.batches.is_empty());
+}
+
+#[tokio::test]
+async fn a_ddl_statement_waits_for_a_transaction() {
+    // A schema rewrite takes the table's claim, so it waits for a transaction
+    // that has the table staged instead of making that transaction's commit fail.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut altering = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+
+    let mut blocked = Box::pin(exec_on(
+        &engine,
+        &mut altering,
+        "ALTER TABLE t ADD COLUMN j INT",
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut blocked)
+            .await
+            .is_err(),
+        "the DDL waits for the transaction"
+    );
+
+    exec_on(&engine, &mut holder, "COMMIT").await;
+    tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the DDL proceeds once the transaction ends");
+
+    harness.exec("INSERT INTO t (i, j) VALUES (2, 3)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i, j FROM t ORDER BY i").await),
+        vec![
+            vec!["1".to_string(), "".to_string()],
+            vec!["2".to_string(), "3".to_string()]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_no_op_ddl_commits_the_open_transaction() {
+    // Measured: a `DROP … IF EXISTS` of a missing table and an
+    // `ADD COLUMN IF NOT EXISTS` of an existing column both commit, even though
+    // they change nothing. Only `CREATE … IF NOT EXISTS` does not.
+    let mut harness = Harness::new().await;
+    for statement in [
+        "DROP TABLE IF EXISTS missing_table",
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS i INT",
+    ] {
+        table(&mut harness).await;
+        harness.exec("BEGIN").await;
+        harness.exec("INSERT INTO t VALUES (1)").await;
+        harness.exec(statement).await;
+        harness.exec("ROLLBACK").await;
+        assert_eq!(
+            values(&mut harness).await,
+            vec!["1".to_string()],
+            "{statement} committed the transaction"
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_autocommit_commits_like_alter_session_does() {
+    // `SET AUTOCOMMIT` reaches the same parameter here, so it must not become the
+    // one spelling that keeps uncommitted work.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+    harness.exec("SET AUTOCOMMIT = FALSE").await;
+    assert_eq!(current_transaction(&mut harness).await, None);
+    assert_eq!(values(&mut harness).await, vec!["1".to_string()]);
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = TRUE").await;
+}
+
+#[tokio::test]
+async fn show_parameters_reports_the_transaction_parameters() {
+    let mut harness = Harness::new().await;
+
+    let all = harness.exec("SHOW PARAMETERS").await;
+    assert_eq!(
+        column_names(&all),
+        vec!["key", "value", "default", "level", "description", "type"]
+    );
+    let keys: Vec<String> = rows(&all).into_iter().map(|row| row[0].clone()).collect();
+    for key in [
+        "AUTOCOMMIT",
+        "LOCK_TIMEOUT",
+        "TRANSACTION_ABORT_ON_ERROR",
+        "TIMEZONE",
+    ] {
+        assert!(keys.contains(&key.to_string()), "{key} is missing");
+    }
+
+    // The documented defaults, and no level while nothing is overridden.
+    let autocommit = rows(&harness.exec("SHOW PARAMETERS LIKE 'AUTOCOMMIT'").await);
+    assert_eq!(autocommit.len(), 1);
+    assert_eq!(autocommit[0][1], "true", "value");
+    assert_eq!(autocommit[0][2], "true", "default");
+    assert_eq!(autocommit[0][3], "", "level");
+    assert_eq!(autocommit[0][5], "BOOLEAN", "type");
+
+    // A session value that differs from the default is reported as such.
+    harness.exec("ALTER SESSION SET AUTOCOMMIT = FALSE").await;
+    harness.exec("ALTER SESSION SET LOCK_TIMEOUT = 60").await;
+    let autocommit = rows(&harness.exec("SHOW PARAMETERS LIKE 'AUTOCOMMIT'").await);
+    assert_eq!(autocommit[0][1], "false");
+    assert_eq!(autocommit[0][3], "SESSION");
+    let lock = rows(&harness.exec("SHOW PARAMETERS LIKE 'LOCK_TIMEOUT'").await);
+    assert_eq!(lock[0][1], "60");
+    assert_eq!(lock[0][2], "43200");
+    assert_eq!(lock[0][5], "NUMBER");
+
+    // Wildcards, and a pattern that matches nothing.
+    let matching = rows(&harness.exec("SHOW PARAMETERS LIKE '%TRANSACTION%'").await);
+    assert!(
+        matching
+            .iter()
+            .any(|row| row[0] == "TRANSACTION_ABORT_ON_ERROR")
+    );
+    assert!(
+        harness
+            .exec("SHOW PARAMETERS LIKE 'NO_SUCH_%'")
+            .await
+            .batches
+            .is_empty()
+    );
+}

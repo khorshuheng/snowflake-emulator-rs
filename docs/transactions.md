@@ -30,9 +30,11 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
 | `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
 | `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
-| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement. A temporary table's claim is keyed by the session's temporary namespace, so it never meets a permanent table of the same name. A statement abandoned while it waits takes its place in the wait-for graph with it |
+| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement. A DDL statement that rewrites a table (`ALTER`, `DROP`, `CREATE OR REPLACE`) takes the claim too, so it waits rather than making the transaction's commit fail. A temporary table's claim is keyed by the session's temporary namespace, so it never meets a permanent table of the same name. A statement abandoned while it waits takes its place in the wait-for graph with it |
+| `SHOW LOCKS` | The live column set (`resource, type, transaction, transaction_started_on, status, acquired_on, query_id`), listing the claims of transactions and the transactions waiting for them. A statement outside a transaction holds its claim under an id that is not a transaction, so it is not listed — its wait shows from the holder's side |
+| `SHOW PARAMETERS [LIKE …]` | The parameters this emulator honours, with a live account's columns (`key, value, default, level, description, type`); `level` is empty until the session value differs from the default, then `SESSION` |
 | Two transactions claiming tables in opposite orders | The request that would close the cycle fails with a deadlock error; its statement is rolled back and its transaction stays open, which is Snowflake's victim rule. The wording of that error is the one thing here not measured |
-| `LOCK_TIMEOUT` | Seconds a statement waits for a claim, default 43200; `0` means do not wait at all, and a value with no representable deadline waits without one (the parameter is documented as "0 to any integer, no limit") |
+| `LOCK_TIMEOUT` | Seconds a statement waits for each lock attempt — a claim or a statement-scoped schema lock — default 43200; `0` means do not wait at all, and a value with no representable deadline waits without one (the parameter is documented as "0 to any integer, no limit") |
 
 What that means in practice: `conn.rollback()`, an exception handler that rolls
 back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
@@ -82,10 +84,13 @@ scope: the emulator has no `CALL`.
    lockout.
 4. **Abort and locking** — done: `TRANSACTION_ABORT_ON_ERROR` and
    `SYSTEM$ABORT_TRANSACTION` are enforced, `SHOW`/`DESCRIBE TRANSACTION` read a
-   registry shared by every session, and a per-table claim makes a second writer
-   wait instead of failing one commit. `SHOW LOCKS` is not implemented.
-5. **Edges** — temporary tables inside a transaction (works, untested), a crash
-   between the two renames, `VACUUM` against a hardlinked copy.
+   registry shared by every session, a per-table claim makes a second writer wait
+   instead of failing one commit, and `SHOW LOCKS` reports the holders and the
+   waiters.
+5. **Edges** — done: temporary tables inside a transaction are tested, and a crash
+   between the two renames is recovered on the next start. If a `VACUUM` statement
+   is ever added it must skip files a staged copy has hardlinked (the emulator has
+   no such statement today).
 
 ## Known divergences
 
@@ -100,12 +105,22 @@ scope: the emulator has no `CALL`.
   the table missing with its data in `<table>.sfemu-old-…`; the next start moves
   it back (and deletes a parked copy whose table is present), so the window
   costs a `SHOW TABLES`-visible absence, not data.
-- A DDL statement does not take the claim: `ALTER`/`DROP`/`CREATE OR REPLACE` on
-  a table another transaction has staged takes only the statement-scoped schema
-  lock, so the transaction's `COMMIT` fails instead of the DDL waiting. The
-  failure is reported (`… was written by another session`), not silent.
-- `LOCK_TIMEOUT` bounds the wait for a claim only; the statement-scoped schema
-  locks still wait indefinitely, as they did before.
+- Which DDL commits the open transaction is measured except for `CREATE
+  DATABASE`, which the test account has no privilege to run: it is treated like
+  `CREATE SCHEMA` (no commit), and that cell is inferred rather than verified.
+  Both measured no-ops — `DROP … IF EXISTS` of a missing table and
+  `ADD COLUMN IF NOT EXISTS` of an existing column — do commit, as the
+  implementation had it.
+- `SET AUTOCOMMIT = <value>` reaches the same parameter as `ALTER SESSION SET
+  AUTOCOMMIT` here (a live account's `SET` would create a variable instead), so it
+  commits an open transaction exactly as `ALTER SESSION` does. `SHOW PARAMETERS`
+  still reports it, because this emulator has no session variables of its own.
+- `DESCRIBE TRANSACTION` answers for any remembered id, whichever user started
+  the transaction: there is no privilege model to restrict it with.
+- A table lock held or waited for by a statement outside a transaction is not
+  listed by `SHOW LOCKS`, because such a statement is not a transaction here —
+  Snowflake runs every statement in one. The pair is still visible from the
+  transaction's side.
 - The deadlock error's text and code are unverified — a live account cannot be
   made to deadlock on demand, so only the behaviour (the later request fails, the
   transaction stays open) follows the documented victim rule.
@@ -119,7 +134,8 @@ scope: the emulator has no `CALL`.
 - Publishing replaces the table's directory, so the swap needs a filesystem where
   a directory can be renamed and where hardlinks are available (a filesystem
   without hardlinks falls back to copying the data files).
-- `VACUUM` concurrent with a transaction that hardlinked the vacuumed files is
-  unsafe; Snowflake's `VACUUM` is not transactional either.
+- If a `VACUUM` statement is added, it must skip the files a staged copy has
+  hardlinked: deleting them would break the copy. No `VACUUM` statement exists
+  today.
 - The statistics sidecar and `.sf_history` travel with the copy, so `SHOW TABLES`
   inside a transaction reports the committed row count, not the staged one.

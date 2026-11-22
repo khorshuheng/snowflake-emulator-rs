@@ -44,8 +44,8 @@ pub use table::SnowflakeTable;
 pub(crate) use table::parse_time_nanos;
 pub use temp::{SessionCatalogList, TEMP_ROOT, TempStore};
 pub use txn::{
-    TXN_ROOT, TableKey, TransactionRecord, TransactionState, TxnHold, TxnRegistry, TxnStore,
-    next_transaction_id, table_key,
+    LockRow, TXN_ROOT, TableKey, TransactionRecord, TransactionState, TxnHold, TxnRegistry,
+    TxnStore, next_transaction_id, table_key,
 };
 pub use view::{VIEW_SIDECAR, ViewDefinition};
 
