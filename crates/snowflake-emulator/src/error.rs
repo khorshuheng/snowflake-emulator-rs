@@ -39,6 +39,18 @@ pub enum EmulatorError {
     InvalidBoolean(String),
     #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
     InvalidArgumentTypes { function: String, types: String },
+    /// `functions/object_construct`: a key argument that is not a VARIANT.
+    #[error(
+        "SQL compilation error: Function {function} does not support {data_type} argument type for keys"
+    )]
+    InvalidKeyType { function: String, data_type: String },
+    /// `functions/object_construct`: the same key twice in one call.
+    #[error("SQL compilation error: Duplicate field key '{0}'")]
+    DuplicateFieldKey(String),
+    /// A semi-structured constructor inside `INSERT … VALUES`, which Snowflake
+    /// only allows in an `INSERT … SELECT`.
+    #[error("SQL compilation error: Invalid expression [{0}] in VALUES clause")]
+    InvalidValueExpression(String),
     #[error("SQL compilation error: Invalid data type [{data_type}] for predicate [{expression}]")]
     InvalidPredicate {
         data_type: String,
@@ -177,6 +189,9 @@ impl EmulatorError {
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
             Self::InvalidArgumentTypes { .. } => "42P13",
+            Self::InvalidKeyType { .. }
+            | Self::DuplicateFieldKey(_)
+            | Self::InvalidValueExpression(_) => "22000",
             Self::InvalidPredicate { .. } => "22000",
             Self::CannotConvertParameter { .. }
             | Self::InvalidTypeForParameter { .. }
@@ -228,6 +243,10 @@ impl EmulatorError {
             Self::InvalidArgumentTypes { .. } => "001044",
             // Snowflake's "Invalid data type … for predicate …".
             Self::InvalidPredicate { .. } => "002034",
+            // Snowflake's semi-structured constructor errors.
+            Self::InvalidKeyType { .. } => "002270",
+            Self::DuplicateFieldKey(_) => "100103",
+            Self::InvalidValueExpression(_) => "002014",
             // Snowflake's "Can not convert parameter … into expected type …".
             Self::CannotConvertParameter { .. } => "001038",
             // Snowflake's "invalid type … for parameter …".
@@ -273,6 +292,9 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::InvalidNumber(_)
                     | Self::InvalidBoolean(_)
                     | Self::InvalidArgumentTypes { .. }
+                    | Self::InvalidKeyType { .. }
+                    | Self::DuplicateFieldKey(_)
+                    | Self::InvalidValueExpression(_)
                     | Self::InvalidPredicate { .. }
                     | Self::CannotConvertParameter { .. }
                     | Self::InvalidTypeForParameter { .. }

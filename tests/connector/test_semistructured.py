@@ -680,7 +680,10 @@ def test_is_predicates_widen_towards_the_general_type(connection):
         "IS_DOUBLE(PARSE_JSON('123.12')), IS_DECIMAL(PARSE_JSON('1.912e2')), "
         "IS_REAL(PARSE_JSON('123.12'))"
     )
-    assert cursor.fetchall() == [(True, True, True, True, True, False, True)]
+    # `1.912e2` is `191.2` once the exponent is resolved, so it is a DECIMAL
+    # here where live keeps a binary double; the widening means `IS_DOUBLE` still
+    # answers TRUE (docs/semi-structured-types.md, "Remaining deviations").
+    assert cursor.fetchall() == [(True, True, True, True, True, True, True)]
 
     cursor.execute("SELECT IS_DOUBLE(NULL), IS_ARRAY(NULL), IS_NULL_VALUE(NULL)")
     assert cursor.fetchall() == [(None, None, None)]

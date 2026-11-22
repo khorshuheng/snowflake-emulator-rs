@@ -664,6 +664,28 @@ impl BoolVisitor<'_> {
                 |ident| self.column_label(&ident.value),
             ),
             Expr::Cast { data_type, .. } => sql_type_label(data_type),
+            // A call that produces a semi-structured value is typed by the
+            // family that owns it, so `WHERE PARSE_JSON('true')` reports
+            // `[VARIANT]` like a column would.
+            Expr::Function(function) => function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .and_then(|ident| {
+                    super::json_udf::function_type(&ident.value)
+                        .or_else(|| super::array_udf::function_type(&ident.value))
+                })
+                .filter(|snowflake_type| {
+                    matches!(
+                        snowflake_type,
+                        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+                    )
+                })
+                .map_or_else(
+                    || "UNKNOWN".to_string(),
+                    |snowflake_type| snowflake_type.sql_type(),
+                ),
             Expr::UnaryOp {
                 op: UnaryOperator::Plus | UnaryOperator::Minus,
                 expr,
@@ -742,11 +764,25 @@ impl BoolVisitor<'_> {
     }
 
     fn check_predicate(&mut self, predicate: &Expr) {
-        if self.error.is_some() || self.is_boolean(predicate) || !self.is_coercible(predicate) {
+        if self.error.is_some() || self.is_boolean(predicate) {
+            return;
+        }
+        // A bare `NULL` is a valid predicate (live: `WHERE NULL` returns no
+        // rows, while `WHERE CAST(NULL AS VARIANT)` is a type error), so only a
+        // *typed* non-boolean value is rejected.
+        if is_null_literal(predicate) {
+            return;
+        }
+        // Anything whose declared type is known is rejected — live reports
+        // `Invalid data type [VARIANT] for predicate [V]` for a semi-structured
+        // column, `[DATE]`, `[NUMBER(10,2)]`, … — while an expression this layer
+        // cannot type is left for the planner to name.
+        let data_type = self.type_label(predicate);
+        if data_type == "UNKNOWN" {
             return;
         }
         self.error = Some(EmulatorError::InvalidPredicate {
-            data_type: self.type_label(predicate),
+            data_type,
             expression: predicate.to_string(),
         });
     }
@@ -898,7 +934,7 @@ fn predicate_function(name: &str) -> bool {
 
 /// `NUMBER(p,s)` for a numeric literal, or a bare `NUMBER` when the text is not
 /// a plain positional number.
-fn number_label(text: &str) -> String {
+pub(crate) fn number_label(text: &str) -> String {
     use super::num_semantics::{PositionalNumber, literal_precision_scale, positional_number};
     let positional = match positional_number(text) {
         PositionalNumber::NotExponent => text.to_string(),
@@ -967,6 +1003,15 @@ fn is_float_type(data_type: &SqlDataType) -> bool {
                 "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL"
             )
         }),
+        _ => false,
+    }
+}
+
+/// A bare `NULL`, possibly parenthesised.
+fn is_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => matches!(value.value, Value::Null),
+        Expr::Nested(inner) => is_null_literal(inner),
         _ => false,
     }
 }

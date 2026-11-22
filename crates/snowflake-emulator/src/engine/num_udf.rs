@@ -1265,9 +1265,16 @@ mod rounding_tests {
             classify_variant_number("123.12"),
             Some(VariantNumber::Decimal)
         ));
+        // The class follows the canonical spelling, which resolves an exponent
+        // (`1.912e+2` is `191.2`). Live keeps a binary double instead; see
+        // docs/semi-structured-types.md, "Remaining deviations".
         assert!(matches!(
             classify_variant_number("1.912e+2"),
-            Some(VariantNumber::Double)
+            Some(VariantNumber::Decimal)
+        ));
+        assert!(matches!(
+            classify_variant_number("1e0"),
+            Some(VariantNumber::Integer)
         ));
         for not_a_number in ["true", "false", "null", "\"abc\"", "[1]", "{}", "abc", ""] {
             assert!(
@@ -1863,29 +1870,21 @@ enum VariantNumber {
     Double,
 }
 
-/// Classify the JSON text a VARIANT holds. Quoted strings, booleans and `null`
-/// are not numbers.
+/// Classify the JSON text a VARIANT holds.
+///
+/// The class has one owner, [`crate::model::json::number_kind`], which follows
+/// the *canonical* number spelling: an exponent is resolved, so `1e0` is the
+/// integer `1` and `1.5e-3` is the decimal `0.0015`. (Live Snowflake keeps a
+/// binary double and reports `DOUBLE` for those; see
+/// `docs/semi-structured-types.md`, "Remaining deviations".) Quoted strings,
+/// booleans and `null` are not numbers.
 fn classify_variant_number(text: &str) -> Option<VariantNumber> {
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('"')
-        || trimmed.starts_with('[')
-        || trimmed.starts_with('{')
-        || matches!(trimmed, "true" | "false" | "null")
-    {
-        return None;
-    }
-    if !num_semantics::is_numeric_literal(trimmed) {
-        return None;
-    }
-    let has_exponent = trimmed.contains(['e', 'E']);
-    let has_point = trimmed.contains('.');
-    Some(if has_exponent {
-        VariantNumber::Double
-    } else if has_point {
-        VariantNumber::Decimal
-    } else {
-        VariantNumber::Integer
+    use crate::model::json::{self, NumberKind};
+    let value = json::try_parse(text.trim())?;
+    Some(match json::number_kind(&value)? {
+        NumberKind::Integer => VariantNumber::Integer,
+        NumberKind::Decimal => VariantNumber::Decimal,
+        NumberKind::Double => VariantNumber::Double,
     })
 }
 

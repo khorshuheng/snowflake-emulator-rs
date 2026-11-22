@@ -1786,7 +1786,9 @@ mod tests {
                 vec![text(vec![Some("[1,1.0,2]")]), text(vec![Some("[1.00]")]),]
             )
             .as_deref(),
-            Some("[1.0,2]")
+            // Numbers render canonically (`1.0` prints `1`), so the survivor is
+            // spelled the way live spells it.
+            Some("[1,2]")
         );
         assert_eq!(
             one(
@@ -2359,7 +2361,7 @@ mod tests {
         accumulator.merge_state("[]").expect("empty state merges");
         accumulator.merge_state("[1.0,2.0]").expect("values merge");
         let value = accumulator.evaluate().expect("evaluates");
-        assert_eq!(value, ScalarValue::Utf8(Some("[1.0,2.0]".to_string())));
+        assert_eq!(value, ScalarValue::Utf8(Some("[1,2]".to_string())));
     }
 
     #[test]

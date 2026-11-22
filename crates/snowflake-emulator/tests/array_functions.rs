@@ -316,7 +316,8 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
             "SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0,2.0) a UNION ALL SELECT ARRAY_CONSTRUCT(3.0,4.0))"
         )
         .await,
-        "[4.0,6.0]"
+        // Numbers render canonically (`1.0` is `1`).
+        "[4,6]"
     );
     // GROUP BY, and the window form Snowflake documents.
     let grouped = h
@@ -460,12 +461,14 @@ async fn array_sum_ignores_null_array_rows_across_partitions() {
     assert_eq!(
         h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0) a UNION ALL SELECT NULL)")
             .await,
-        "[1.0]"
+        // `1.0` renders as `1`, its canonical spelling.
+        "[1]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0,2.0) a UNION ALL SELECT NULL UNION ALL SELECT ARRAY_CONSTRUCT(3.0,4.0))")
             .await,
-        "[4.0,6.0]"
+        // Numbers render canonically (`1.0` is `1`).
+        "[4,6]"
     );
     // A group with no array value at all stays NULL.
     assert_eq!(
@@ -702,32 +705,48 @@ async fn object_keys_are_read_as_values() {
     let mut h = ArrayHarness::new().await;
     for (sql, expected) in [
         ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\"k\":1}"),
-        // A SQL number key is coerced to its text, as Snowflake does.
-        ("SELECT OBJECT_CONSTRUCT(1, 'x')", "{\"1\":\"x\"}"),
-        // A variant string key loses its quotes.
+        // `OBJECT_CONSTRUCT` takes VARCHAR keys only; a variant key is a compile
+        // error (live `002270`), so a cast is the documented way to use one.
         (
-            "SELECT OBJECT_CONSTRUCT(v:k, 1) FROM (SELECT PARSE_JSON('{\"k\":\"role\"}') v)",
-            "{\"role\":1}",
-        ),
-        // A variant NULL key drops the pair; a variant number key is coerced.
-        (
-            "SELECT OBJECT_CONSTRUCT(v:nil, 1) FROM (SELECT PARSE_JSON('{\"nil\":null}') v)",
-            "{}",
-        ),
-        (
-            "SELECT OBJECT_CONSTRUCT(v:n, 1) FROM (SELECT PARSE_JSON('{\"n\":7}') v)",
+            "SELECT OBJECT_CONSTRUCT(v:k::VARCHAR, 1) FROM (SELECT PARSE_JSON('{\"k\":7}') v)",
             "{\"7\":1}",
         ),
+        // A text column is a fine key.
+        (
+            "SELECT OBJECT_CONSTRUCT(column1, 1) FROM (VALUES ('a'))",
+            "{\"a\":1}",
+        ),
+        // `OBJECT_INSERT` *does* coerce its key, unlike the constructor.
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), v:k, 2) FROM (SELECT PARSE_JSON('{\"k\":\"b\"}') v)",
             "{\"a\":1,\"b\":2}",
         ),
         (
-            "SELECT OBJECT_KEYS(OBJECT_CONSTRUCT(v:k, 1)) FROM (SELECT PARSE_JSON('{\"k\":\"role\"}') v)",
-            "[\"role\"]",
+            "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 1, 2)",
+            "{\"1\":2,\"a\":1}",
         ),
+        ("SELECT OBJECT_KEYS(OBJECT_CONSTRUCT('k', 1))", "[\"k\"]"),
     ] {
         assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+
+    // Live: `Function OBJECT_CONSTRUCT does not support NUMBER(1,0) argument
+    // type for keys`, and the same for a VARIANT key.
+    for sql in [
+        "SELECT OBJECT_CONSTRUCT(1, 'x')",
+        "SELECT OBJECT_CONSTRUCT(v:k, 1) FROM (SELECT PARSE_JSON('{\"k\":\"role\"}') v)",
+        "SELECT OBJECT_CONSTRUCT(v:nil, 1) FROM (SELECT PARSE_JSON('{\"nil\":null}') v)",
+        "SELECT OBJECT_CONSTRUCT(v:n, 1) FROM (SELECT PARSE_JSON('{\"n\":7}') v)",
+    ] {
+        let error =
+            h.0.try_exec(sql)
+                .await
+                .expect_err(&format!("{sql} should be rejected"))
+                .to_string();
+        assert!(
+            error.contains("does not support") && error.contains("argument type for keys"),
+            "{sql}: unexpected error {error}"
+        );
     }
 }
 
@@ -837,5 +856,116 @@ async fn ctas_keeps_columns_after_a_timestamp_tz() {
             "7".to_string(),
             "2024-01-02 03:04:05.000 +0200".to_string()
         ]]
+    );
+}
+
+/// The VARIANT semantics a live Snowflake account pins, which the emulator
+/// previously got wrong in both directions (accepting what live rejects, and
+/// ordering by text).
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_semantics_follow_a_live_account() {
+    let mut h = ArrayHarness::new().await;
+
+    // A repeated key is an error, not a last-wins overwrite.
+    let error =
+        h.0.try_exec("SELECT OBJECT_CONSTRUCT('a', 1, 'a', 2)")
+            .await
+            .expect_err("duplicate key");
+    assert_eq!(error.code(), "100103");
+    assert!(error.to_string().contains("Duplicate field key 'a'"));
+
+    // `||` concatenates the *text* form, and JSON null makes it NULL.
+    assert_eq!(h.value("SELECT PARSE_JSON('\"a\"') || 'b'").await, "ab");
+    assert_eq!(h.value("SELECT PARSE_JSON('1.5') || 'b'").await, "1.5b");
+    assert_eq!(h.value("SELECT PARSE_JSON('true') || 'b'").await, "trueb");
+    assert_eq!(h.value("SELECT PARSE_JSON('null') || 'b'").await, "");
+    assert_eq!(
+        h.value("SELECT PARSE_JSON('{\"k\":1}') || 'b'").await,
+        "{\"k\":1}b"
+    );
+
+    // Arithmetic reads the value as a number.
+    // A FLOAT operand, so the value renders as a float (live: `2.0`).
+    assert_eq!(h.value("SELECT PARSE_JSON('1') + 1").await, "2.0");
+    assert_eq!(h.wire_type("SELECT PARSE_JSON('1') + 1").await, "real");
+
+    // A semi-structured value is not a predicate; a bare NULL still is.
+    for (sql, expected) in [
+        ("SELECT 1 WHERE PARSE_JSON('true')", "VARIANT"),
+        ("SELECT 1 WHERE ARRAY_CONSTRUCT(1)", "ARRAY"),
+        ("SELECT 1 WHERE OBJECT_CONSTRUCT('a', 1)", "OBJECT"),
+    ] {
+        let error = h.0.try_exec(sql).await.expect_err(sql);
+        assert_eq!(error.code(), "002034", "{sql}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Invalid data type [{expected}]")),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(h.rows("SELECT 1 WHERE NULL").await.len(), 0);
+
+    // A constructor in a VALUES clause is `002014`; in an `INSERT … SELECT` it
+    // is fine.
+    h.0.exec("CREATE TABLE values_target (v VARIANT, s VARCHAR)")
+        .await;
+    for sql in [
+        "INSERT INTO values_target VALUES (PARSE_JSON('1'))",
+        "INSERT INTO values_target VALUES (TO_VARIANT(1))",
+        "INSERT INTO values_target VALUES (OBJECT_CONSTRUCT('a', 1))",
+        "INSERT INTO values_target VALUES ('1', PARSE_JSON('\"a\"'))",
+    ] {
+        let error = h.0.try_exec(sql).await.expect_err(sql);
+        assert_eq!(error.code(), "002014", "{sql}");
+        assert!(
+            error.to_string().contains("in VALUES clause"),
+            "{sql}: {error}"
+        );
+    }
+    h.0.exec("INSERT INTO values_target (v) SELECT PARSE_JSON('1')")
+        .await;
+    h.0.exec("INSERT INTO values_target VALUES ('{\"a\":1}', 'x')")
+        .await;
+
+    // Ordering is by type rank, then numerically inside a rank; equality and
+    // `DISTINCT` compare values, so `1` and `1.0` are the same value.
+    h.0.exec("CREATE TABLE ordered (v VARIANT)").await;
+    for value in ["null", "true", "2", "\"a\"", "[1]", "{\"k\":1}"] {
+        h.0.exec(&format!("INSERT INTO ordered SELECT PARSE_JSON('{value}')"))
+            .await;
+    }
+    assert_eq!(
+        h.rows("SELECT TYPEOF(v) FROM ordered ORDER BY v")
+            .await
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        [
+            "BOOLEAN",
+            "INTEGER",
+            "VARCHAR",
+            "OBJECT",
+            "ARRAY",
+            "NULL_VALUE"
+        ]
+    );
+    assert_eq!(
+        h.rows("SELECT TO_VARCHAR(v) FROM ordered WHERE TYPEOF(v) = 'INTEGER'")
+            .await[0][0],
+        "2"
+    );
+
+    assert_eq!(
+        h.value("SELECT PARSE_JSON('1') = PARSE_JSON('1.0')").await,
+        "true"
+    );
+    assert_eq!(
+        h.value(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT v FROM (SELECT PARSE_JSON('1') v \
+             UNION ALL SELECT PARSE_JSON('1.0') UNION ALL SELECT PARSE_JSON('\"1\"')))"
+        )
+        .await,
+        "2"
     );
 }

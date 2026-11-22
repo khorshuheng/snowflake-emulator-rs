@@ -84,6 +84,21 @@ impl VisitorMut for JsonVisitor<'_> {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        // `ORDER BY v` sorts by Snowflake's VARIANT order, which the sort key
+        // encodes; the plain text order would put `[1]` before `{"k":1}` and
+        // `10` before `2`.
+        for ordering in query.order_by.iter_mut() {
+            if let datafusion::sql::sqlparser::ast::OrderByKind::Expressions(expressions) =
+                &mut ordering.kind
+            {
+                for expression in expressions {
+                    if is_variant_expression(&expression.expr, self.context) {
+                        expression.expr =
+                            json_udf_expr("sf_json_sort_key", vec![expression.expr.clone()]);
+                    }
+                }
+            }
+        }
         self.names.leave(query.body.as_mut());
         ControlFlow::Continue(())
     }
@@ -93,6 +108,21 @@ impl VisitorMut for JsonVisitor<'_> {
             return ControlFlow::Break(());
         }
         if let Some(error) = distinct_order_error(expr) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
+        // A key argument has to be text, and the type is only visible before the
+        // values are wrapped; live rejects a number or a semi-structured value
+        // rather than coercing it (`002270`).
+        if let Expr::Function(function) = expr
+            && let Some(name) = function
+                .name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.clone())
+            && let Err(error) = check_key_argument_types(&name, function, self.context)
+        {
             self.error = Some(error);
             return ControlFlow::Break(());
         }
@@ -352,34 +382,76 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             | BinaryOperator::GtEq
             | BinaryOperator::Lt
             | BinaryOperator::LtEq => {
-                let (left_variant, right_variant) = (
-                    is_variant_expression(left, context),
-                    is_variant_expression(right, context),
-                );
-                if left_variant == right_variant {
+                let left_variant = is_variant_expression(left, context);
+                let right_variant = is_variant_expression(right, context);
+                if !left_variant && !right_variant {
                     return None;
                 }
-                let (variant_side, other) = if left_variant {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                let Expr::Value(value) = other.as_ref() else {
-                    return None;
-                };
-                let Value::SingleQuotedString(text) = &value.value else {
-                    return None;
-                };
-                let wrapped = json_udf_expr("to_variant", vec![string_literal(text)]);
-                let (new_left, new_right) = if left_variant {
-                    (variant_side.clone(), Box::new(wrapped))
-                } else {
-                    (Box::new(wrapped), variant_side.clone())
+                // Ordering is Snowflake's VARIANT order: type rank first
+                // (`BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY < NULL`), then
+                // the value — numbers numerically, strings by code point. The
+                // sort key encodes exactly that, and a plain SQL operand is
+                // represented as JSON first so it lands in its own rank.
+                let key = |expr: &Expr, variant: bool| {
+                    let document = if variant {
+                        expr.clone()
+                    } else {
+                        json_udf_expr("to_variant", vec![expr.clone()])
+                    };
+                    json_udf_expr("sf_json_sort_key", vec![document])
                 };
                 Some(Expr::BinaryOp {
-                    left: new_left,
+                    left: Box::new(key(left, left_variant)),
                     op: op.clone(),
-                    right: new_right,
+                    right: Box::new(key(right, right_variant)),
+                })
+            }
+            // `v || 'b'` concatenates the value's *text* form, not its JSON
+            // encoding: a JSON string loses its quotes, a JSON null makes the
+            // whole concatenation NULL (live: `PARSE_JSON('"a"') || 'b'` is
+            // `ab`, `PARSE_JSON('null') || 'b'` is NULL).
+            BinaryOperator::StringConcat => {
+                let left_variant = is_variant_expression(left, context);
+                let right_variant = is_variant_expression(right, context);
+                if !left_variant && !right_variant {
+                    return None;
+                }
+                let text = |expr: &Expr, variant: bool| {
+                    if variant {
+                        json_udf_expr("sf_json_text", vec![expr.clone()])
+                    } else {
+                        expr.clone()
+                    }
+                };
+                Some(Expr::BinaryOp {
+                    left: Box::new(text(left, left_variant)),
+                    op: op.clone(),
+                    right: Box::new(text(right, right_variant)),
+                })
+            }
+            // Arithmetic reads a VARIANT value as a number: live answers
+            // `PARSE_JSON('1') + 1` with FLOAT 2.
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo => {
+                let left_variant = is_variant_expression(left, context);
+                let right_variant = is_variant_expression(right, context);
+                if !left_variant && !right_variant {
+                    return None;
+                }
+                let numeric = |expr: &Expr, variant: bool| {
+                    if variant {
+                        json_udf_expr("sf_cast_double", vec![expr.clone()])
+                    } else {
+                        expr.clone()
+                    }
+                };
+                Some(Expr::BinaryOp {
+                    left: Box::new(numeric(left, left_variant)),
+                    op: op.clone(),
+                    right: Box::new(numeric(right, right_variant)),
                 })
             }
             _ => None,
@@ -648,6 +720,74 @@ fn is_text_cast(data_type: &SqlDataType) -> bool {
 
 /// `true` when the expression is known to produce a semi-structured value:
 /// a declared column of one of the three types, or a JSON function.
+/// `OBJECT_CONSTRUCT`'s key arguments must be `VARCHAR`.
+///
+/// Live answers `002270 (22000) Function OBJECT_CONSTRUCT does not support
+/// NUMBER(1,0) argument type for keys` (and the same for VARIANT) instead of
+/// coercing, so the keys are checked before the values are wrapped.
+fn check_key_argument_types(
+    name: &str,
+    function: &datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) -> Result<(), EmulatorError> {
+    if !name.eq_ignore_ascii_case("object_construct")
+        && !name.eq_ignore_ascii_case("object_construct_keep_null")
+    {
+        return Ok(());
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return Ok(());
+    };
+    for (position, argument) in list.args.iter().enumerate() {
+        // Key, value, key, value …
+        if position % 2 == 1 {
+            continue;
+        }
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = argument else {
+            continue;
+        };
+        let Some(label) = non_text_key_label(expr, context) else {
+            continue;
+        };
+        return Err(EmulatorError::InvalidKeyType {
+            function: name.to_uppercase(),
+            data_type: label,
+        });
+    }
+    Ok(())
+}
+
+/// The type label of a key argument that cannot be a `VARCHAR`.
+fn non_text_key_label(expr: &Expr, context: &JsonContext) -> Option<String> {
+    match expr {
+        Expr::Nested(inner) => non_text_key_label(inner, context),
+        Expr::Value(value) => match &value.value {
+            Value::Number(text, _) => Some(super::bool_rewrite::number_label(text)),
+            Value::Boolean(_) => Some("BOOLEAN".to_string()),
+            _ => None,
+        },
+        // A semi-structured value is not a key, whatever it holds.
+        other if is_variant_expression(other, context) => Some("VARIANT".to_string()),
+        Expr::Cast { data_type, .. } => match data_type {
+            datafusion::sql::sqlparser::ast::DataType::Custom(name, _)
+                if name.0.last().is_some_and(|part| {
+                    part.as_ident().is_some_and(|ident| {
+                        ident.value.eq_ignore_ascii_case("NUMBER")
+                            || ident.value.eq_ignore_ascii_case("DECIMAL")
+                            || ident.value.eq_ignore_ascii_case("NUMERIC")
+                            || ident.value.eq_ignore_ascii_case("INTEGER")
+                            || ident.value.eq_ignore_ascii_case("INT")
+                    })
+                }) =>
+            {
+                Some("NUMBER".to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
     match expr {
         Expr::Nested(inner) => is_variant_expression(inner, context),

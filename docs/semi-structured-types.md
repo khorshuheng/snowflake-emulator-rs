@@ -358,10 +358,15 @@ keys via `OBJECT_CONSTRUCT` are undocumented [open].
   TO_VARIANT('{"PI":3.14}')` is `False`.
 - JSON null compares equal to itself.
 - `ORDER BY` on a VARIANT expression is used throughout the docs.
-- `GROUP BY` / `DISTINCT` / `<` / `>` on VARIANT: no documented rule [open].
-  With text storage this degrades to text comparison — acceptable, but the
-  canonicaliser (§9 Phase 1) must run at write time so equal documents compare
-  equal.
+- `GROUP BY` / `DISTINCT` / `<` / `>` on VARIANT: a live account compares
+  *values*. `1`, `1.0` and `1e0` are one value while `"1"` and `true` are
+  others, and ordering is by type rank — `BOOLEAN < NUMBER < VARCHAR < OBJECT <
+  ARRAY < NULL_VALUE` — then numerically inside `NUMBER` (`1.5 < 2 < 10`) and by
+  code point inside `VARCHAR`; arrays compare element by element, so `[1] <
+  [1,2]`. Equality/grouping follow the canonical number spelling (§7 numbers)
+  and `ORDER BY`/`<`/`>` go through `sf_json_sort_key`. `ARRAY_MAX`/`ARRAY_MIN`
+  rank mixed element types the same way (live answers
+  `ARRAY_MAX(ARRAY_CONSTRUCT(1,'a'))` with `"a"`).
 
 ### `TYPEOF` strings [docs: `functions/typeof#examples`]
 
@@ -641,23 +646,38 @@ independently.
 
 ---
 
-## 13. Remaining open questions
+## 13. Open questions, as answered by a live account
 
-1. **`SHOW COLUMNS.data_type`** shape for these types — undocumented; pick
-   `{"type":"VARIANT","nullable":true}` and note it.
-2. **`FLATTEN` with NULL `INPUT`** — zero rows or one all-NULL row? Pick zero rows
-   (matches the empty-array default) and document.
-3. **`THIS` for a zero-row expansion of an empty object** — docs contradict
-   themselves (`NULL` vs `[]`). Pick consistency with the empty-array example.
-4. **Exact SQL types of `SEQ/KEY/PATH/INDEX/VALUE/THIS`** — undocumented; the
-   Arrow/`rowType` values chosen here define `cursor.description`. Proposal:
-   `SEQ`/`INDEX` fixed(38,0), `KEY`/`PATH` text, `VALUE`/`THIS` variant.
-5. **`GROUP BY` / `DISTINCT` / `<` / `>` on VARIANT** — pick text comparison after
-   canonicalisation and document.
-6. **Duplicate keys in `OBJECT_CONSTRUCT`** — undocumented; pick "last wins"
-   (consistent with `PARSE_JSON` `'d'`).
-7. **`TO_VARIANT` inside `INSERT … VALUES`** — Snowflake restricts it; decide
-   whether to emulate the restriction or accept it.
+Every item below was open when this document was written; each is now settled by
+probing a live Snowflake account, not by reading the pages.
+
+1. **`SHOW COLUMNS.data_type`** — `{"type":"VARIANT","nullable":true}` (and the
+   same shape for `OBJECT`/`ARRAY`), with `SHOW COLUMNS`' 13-column payload and
+   lower-case names. Implemented; see `docs/logical-types.md` §6 for the
+   sibling `SYSTEM$TYPEOF` spellings.
+2. **`FLATTEN(NULL)`** — zero rows. Implemented.
+3. **`THIS` for an empty object** — zero rows, like an empty array. Implemented.
+4. **`SEQ/KEY/PATH/INDEX/VALUE/THIS` types** — `NUMBER(38,0)`, `VARCHAR`,
+   `VARCHAR`, `NUMBER(38,0)`, `VARIANT`, `VARIANT`. Implemented.
+5. **`GROUP BY`/`DISTINCT`/`<`/`>` on VARIANT** — *value* comparison, not text:
+   `1`, `1.0` and `1e0` are one value, `"1"` and `true` are others, ordering is by
+   type rank `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY < NULL_VALUE` and then
+   numerically inside `NUMBER` (`1.5 < 2 < 10`). Implemented through `json::
+   canonical`'s number spelling (equality/grouping) and the `sf_json_sort_key`
+   comparison key (`ORDER BY`, `<`/`>`; the key applies where the column's
+   variant-ness is known — a table or stage column, not an arbitrary derived
+   expression).
+6. **Duplicate keys in `OBJECT_CONSTRUCT`** — an error, `100103 (22000) Duplicate
+   field key 'a'`, not last-wins (that is only `PARSE_JSON(…, 'd')`).
+7. **`TO_VARIANT` inside `INSERT … VALUES`** — rejected: `002014 (22000) Invalid
+   expression […] in VALUES clause`, as are `PARSE_JSON` and (for a
+   semi-structured target) `OBJECT_CONSTRUCT`/`ARRAY_CONSTRUCT`; the
+   `INSERT … SELECT` form is the documented way in.
+
+Two more behaviours the same probes settled, which the pages leave implicit:
+`OBJECT_CONSTRUCT` takes `VARCHAR` keys only (`002270` for a number or a variant
+key, rather than coercing), and a semi-structured value is not a predicate
+(`002034`), while a bare `NULL` still is.
 
 ---
 
@@ -733,33 +753,43 @@ Two cases the docs leave open, decided here and pinned by tests:
 
 ### Remaining deviations
 
-1. `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's `undefined` element
+1. **Numbers are held in Snowflake's canonical spelling**, so `1.0` renders `1`
+   and `123.4500` renders `123.45` (live-matched), but an exponent spelling is
+   resolved too: live keeps a binary double for `1e0`/`1.912e2`, reports
+   `DOUBLE` and renders `1.000000000000000e+00`, while this store keeps the exact
+   decimal (`1`, `191.2`) and therefore reports `INTEGER`/`DECIMAL`. `IS_DOUBLE`
+   stays true for those (the predicates widen), `IS_DECIMAL` says true where live
+   says false, and `TO_VARCHAR` gives the canonical decimal. A text-only store
+   cannot carry both the value and the double-ness bit.
+2. A `VARIANT` **object compared with another object** orders by its canonical
+   text here; live's intra-rank object order does not follow the keys.
+3. `ORDER BY` of a **derived** variant expression (a `FLATTEN`/`SPLIT_TO_TABLE`
+   column, or a subquery alias) keeps text order — the sort key is applied where
+   the column's declared type is visible.
+4. `ARRAY_CONSTRUCT(NULL)` stores JSON `null`; Snowflake's `undefined` element
    has no JSON form. The difference is only observable in the rendered array
    text, and representing it would require a non-JSON storage form for every
    array value, so it is deliberately not modelled. Consequences: `ARRAY_MIN`/
    `ARRAY_MAX`/`ARRAY_SUM` ignore JSON null elements (Snowflake compares JSON
    nulls), and `ARRAY_INSERT` pads with JSON null where Snowflake uses
    `undefined`.
-2. `FLATTEN` with SQL NULL input yields no rows — the docs do not specify it.
-3. DataFusion requires unique projection expression names, so the same expression
+5. `FLATTEN` with SQL NULL input yields no rows — the docs do not specify it.
+6. DataFusion requires unique projection expression names, so the same expression
    cannot be selected twice without aliases (this also applies to `SELECT 1, 1`).
-4. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
+7. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
    `ARRAY_CONSTRUCT_STRUCTURED` returns a semi-structured array and `ARRAY_SUM`
    accepts any numeric array rather than requiring `ARRAY(FLOAT)`.
-5. `BITMAP_TO_ARRAY`/`BITMAP_COUNT`/`BITMAP_AND`/`BITMAP_OR` read a payload whose
+8. `BITMAP_TO_ARRAY`/`BITMAP_COUNT`/`BITMAP_AND`/`BITMAP_OR` read a payload whose
    layout is an implementation detail of the bitmap functions
    (`docs/aggregate-functions.md`), not Snowflake's internal bytes.
-6. `ARRAY_MAX`/`ARRAY_MIN` order mixed element types by Snowflake's VARIANT
-   type ranking (NULL < BOOLEAN < NUMBER < VARCHAR < ARRAY < OBJECT) instead of
-   raising the way Snowflake does for incomparable types.
-7. Array results are bounded at 10 M elements (`MAX_ELEMENTS` in
+9. Array results are bounded at 10 M elements (`MAX_ELEMENTS` in
    `engine/array_udf.rs`). `ARRAY_REPEAT`, `ARRAY_INSERT` padding and
    `ARRAY_GENERATE_RANGE` raise rather than build more: the 128 MB value check
    happens on the finished value, which is too late — the allocation failure
    aborts the process instead of returning a SQL error. `ARRAY_SUM` over a group
    whose arrays are all empty returns NULL, and `ARRAY_GENERATE_RANGE` values are
    computed in `i128` so `i64` edges cannot overflow.
-8. `CREATE TABLE AS SELECT` re-enters the planner from text; it runs the same
+10. `CREATE TABLE AS SELECT` re-enters the planner from text; it runs the same
    rewrite chain as `SELECT` (row sources, semi-structured, string, date/time,
    casts), so array literals, `to_variant` wrapping, `::VARIANT` and `v:name`
    behave the same there. The hidden `TIMESTAMP_TZ` offset columns it re-attaches

@@ -613,6 +613,8 @@ const IS_TYPE_FAMILY_CASES: &[(&str, &str)] = &[
     ("SELECT IS_NUMBER(PARSE_JSON('1'))", "true"),
     ("SELECT IS_INTEGER(PARSE_JSON('1'))", "true"),
     ("SELECT IS_INTEGER(PARSE_JSON('1.5'))", "false"),
+    // The predicates widen (an INTEGER is also a DECIMAL and a DOUBLE), so a
+    // canonical `DECIMAL` still counts as a double here, as it does live.
     ("SELECT IS_DOUBLE(PARSE_JSON('1.5e-3'))", "true"),
     ("SELECT IS_BOOLEAN(PARSE_JSON('true'))", "true"),
     ("SELECT IS_OBJECT(PARSE_JSON('{\"a\":1}'))", "true"),

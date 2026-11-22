@@ -23,6 +23,7 @@ use datafusion::logical_expr::{
 };
 use serde_json::{Map, Value};
 
+use crate::error::EmulatorError;
 use crate::model::json;
 
 static VARIADIC: LazyLock<Signature> =
@@ -78,6 +79,7 @@ pub enum JsonFunction {
     JsonGet,
     JsonText,
     JsonCanonical,
+    JsonSortKey,
     AssertObject,
     AssertArray,
     FlattenList,
@@ -137,6 +139,7 @@ impl JsonFunction {
             Self::JsonGet => "sf_json_get",
             Self::JsonText => "sf_json_text",
             Self::JsonCanonical => "sf_json_canon",
+            Self::JsonSortKey => "sf_json_sort_key",
             Self::AssertObject => "sf_json_object",
             Self::AssertArray => "sf_json_array",
             Self::FlattenList => "sf_flatten_list",
@@ -307,6 +310,9 @@ impl ScalarUDFImpl for JsonUdf {
             // all 38 digits; `Int64` would silently drop the top half.
             JsonFunction::AsInteger => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             JsonFunction::AsDouble | JsonFunction::AsReal => DataType::Float64,
+            // A byte string whose lexicographic order is Snowflake's VARIANT
+            // order, so it can be the sort/comparison key.
+            JsonFunction::JsonSortKey => DataType::Binary,
             _ => DataType::Utf8,
         })
     }
@@ -431,6 +437,29 @@ impl ScalarUDFImpl for JsonUdf {
             }
             JsonFunction::ObjectConstruct | JsonFunction::ObjectConstructKeepNull => {
                 let keep_null = self.function == JsonFunction::ObjectConstructKeepNull;
+                // Live rejects a key that is not `VARCHAR` outright rather than
+                // coercing it (`002270`), and a repeated key is an error rather
+                // than a last-wins overwrite (`100103`).
+                for index in (0..arrays.len()).step_by(2) {
+                    let data_type = arrays[index].data_type();
+                    if !matches!(
+                        data_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+                    ) {
+                        return Err(EmulatorError::InvalidKeyType {
+                            // Snowflake spells the function the user called.
+                            function: if keep_null {
+                                "OBJECT_CONSTRUCT_KEEP_NULL"
+                            } else {
+                                "OBJECT_CONSTRUCT"
+                            }
+                            .to_string(),
+                            data_type: crate::model::types::snowflake_type_for_arrow(data_type)
+                                .sql_type(),
+                        }
+                        .into());
+                    }
+                }
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     let mut map = Map::new();
@@ -439,6 +468,9 @@ impl ScalarUDFImpl for JsonUdf {
                         let key = key_argument(&arrays[index], row);
                         let value = &arrays[index + 1];
                         if let Some(key) = key {
+                            if map.contains_key(&key) && !is_null_argument(value, row) {
+                                return Err(EmulatorError::DuplicateFieldKey(key).into());
+                            }
                             if is_null_argument(value, row) {
                                 // OBJECT_CONSTRUCT drops a SQL-NULL value;
                                 // OBJECT_CONSTRUCT_KEEP_NULL keeps the pair with
@@ -660,6 +692,21 @@ impl ScalarUDFImpl for JsonUdf {
                     }));
                 }
                 Ok(text_array(output))
+            }
+            JsonFunction::JsonSortKey => {
+                let mut output: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
+                for row in 0..length {
+                    output.push(parse_argument(&arrays[0], row).map(|value| json_sort_key(&value)));
+                }
+                let mut builder =
+                    datafusion::arrow::array::BinaryBuilder::with_capacity(length, length * 8);
+                for bytes in output {
+                    match bytes {
+                        Some(bytes) => builder.append_value(bytes),
+                        None => builder.append_null(),
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
             }
             JsonFunction::ObjectInsert => {
                 let mut output = Vec::with_capacity(length);
@@ -1026,10 +1073,104 @@ fn integer_variant(value: Option<&Value>) -> Result<Option<i128>> {
 }
 
 /// The value of a VARIANT that holds a DOUBLE.
+/// A byte string whose lexicographic order is Snowflake's VARIANT order.
+///
+/// Live ranks the types `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY <
+/// NULL_VALUE` (a JSON null sorts last, as its own type), compares numbers
+/// numerically and strings by code point, and compares arrays element by
+/// element — `[1] < [1,2]` because the shorter one is a prefix. Objects compare
+/// by their canonical text here; live's intra-object order does not follow the
+/// keys, which is documented.
+pub(crate) fn json_sort_key(value: &Value) -> Vec<u8> {
+    let mut key = Vec::new();
+    encode_sort_key(value, &mut key);
+    key
+}
+
+fn encode_sort_key(value: &Value, key: &mut Vec<u8>) {
+    match value {
+        Value::Bool(item) => {
+            key.push(1);
+            key.push(u8::from(*item));
+        }
+        Value::Number(number) => {
+            key.push(2);
+            encode_number(&number.to_string(), key);
+        }
+        Value::String(text) => {
+            key.push(3);
+            key.extend_from_slice(text.as_bytes());
+            key.push(0);
+        }
+        Value::Object(map) => {
+            key.push(4);
+            key.extend_from_slice(json::canonical(value).as_bytes());
+            key.push(0);
+            let _ = map;
+        }
+        Value::Array(items) => {
+            key.push(5);
+            for item in items {
+                encode_sort_key(item, key);
+            }
+            key.push(0);
+        }
+        Value::Null => key.push(6),
+    }
+}
+
+/// Numeric order from bytes: sign class, then the decimal exponent, then the
+/// significant digits. Negative values invert the encoding, which reverses the
+/// order inside the class.
+fn encode_number(text: &str, key: &mut Vec<u8>) {
+    let (negative, body) = match text.strip_prefix('-') {
+        Some(body) => (true, body),
+        None => (false, text),
+    };
+    let (integer, fraction) = match body.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (body, ""),
+    };
+    let digits: String = format!("{integer}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    let exponent = integer.len() as i32;
+    if digits.is_empty() {
+        // Zero, whatever its spelling.
+        key.push(1);
+        return;
+    }
+    // The significant digits without their trailing zeros do not change the
+    // exponent, but they must not affect the comparison either.
+    let digits = digits.trim_end_matches('0');
+    let exponent = exponent - (integer.trim_start_matches('0').len() as i32 - integer.len() as i32);
+    let mut body = Vec::new();
+    body.push(u8::from(negative));
+    let biased = (exponent + 0x8000) as u16;
+    body.extend_from_slice(&biased.to_be_bytes());
+    body.extend_from_slice(digits.as_bytes());
+    body.push(0);
+    if negative {
+        // Invert so a larger magnitude sorts first among negatives.
+        body[0] = 0;
+        for byte in body.iter_mut().skip(1) {
+            *byte = 0xFF - *byte;
+        }
+    } else {
+        body[0] = 2;
+    }
+    key.extend_from_slice(&body);
+}
+
+/// `AS_DOUBLE` reads a DECIMAL or a DOUBLE, but not an exact INTEGER: live
+/// answers `AS_DOUBLE(PARSE_JSON('3.21'))` with 3.21 and
+/// `AS_DOUBLE(PARSE_JSON('15'))` with NULL.
 fn double_variant(value: &Value) -> Option<f64> {
-    (json::number_kind(value) == Some(json::NumberKind::Double))
-        .then(|| value.as_f64())
-        .flatten()
+    matches!(
+        json::number_kind(value),
+        Some(json::NumberKind::Decimal | json::NumberKind::Double)
+    )
+    .then(|| value.as_f64())
+    .flatten()
 }
 
 /// `CHECK_JSON`: NULL when the document is valid JSON (or the input is SQL NULL),
@@ -1676,6 +1817,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::JsonGet,
         JsonFunction::JsonText,
         JsonFunction::JsonCanonical,
+        JsonFunction::JsonSortKey,
         JsonFunction::AssertObject,
         JsonFunction::AssertArray,
         JsonFunction::FlattenList,

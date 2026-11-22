@@ -4575,6 +4575,9 @@ impl Engine {
             insert.source.as_ref().map(|source| source.body.as_ref()),
             Some(SetExpr::Values(_))
         );
+        // Before the insert rewrites, which wrap values in internal
+        // `sf_json_*` calls of their own.
+        self.reject_values_semi_structured(session, insert).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
         let binary_rewritten =
@@ -5114,6 +5117,81 @@ impl Engine {
     /// `insert_into`, which never sees `catalog::write_batches`, so the declared
     /// length limit has to be enforced on the value expression. Snowflake raises
     /// error 100078 instead of truncating.
+    /// Refuse a semi-structured constructor in an `INSERT … VALUES` clause.
+    ///
+    /// Snowflake allows these in the *source* of an `INSERT … SELECT` but not as
+    /// a VALUES expression: `INSERT INTO t VALUES (PARSE_JSON('1'))` is
+    /// `002014 (22000) Invalid expression [PARSE_JSON('1')] in VALUES clause`.
+    /// `PARSE_JSON`/`TO_VARIANT` are rejected wherever they appear; the other
+    /// constructors (`OBJECT_CONSTRUCT`, `ARRAY_CONSTRUCT`, …) only when the
+    /// target column is semi-structured, because into a `VARCHAR` Snowflake
+    /// reports its type mismatch instead.
+    async fn reject_values_semi_structured(
+        &self,
+        session: &Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<(), EmulatorError> {
+        use datafusion::sql::sqlparser::ast::TableObject;
+
+        let Some(source) = &insert.source else {
+            return Ok(());
+        };
+        let SetExpr::Values(values) = source.body.as_ref() else {
+            return Ok(());
+        };
+        if values.rows.is_empty() {
+            return Ok(());
+        }
+
+        // Which target columns are semi-structured, in VALUES order.
+        let mut semi_structured: Vec<bool> = Vec::new();
+        if let TableObject::TableName(name) = &insert.table
+            && let Ok((database, schema, table)) = resolve_table_name(name, session)
+            && let Some(provider) = self
+                .catalog
+                .lookup_table_provider(&database, &schema, &table)
+                .await
+            && let Some(provider_table) =
+                (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        {
+            let declared = provider_table.columns();
+            let order: Vec<usize> = if insert.columns.is_empty() {
+                (0..declared.len()).collect()
+            } else {
+                insert
+                    .columns
+                    .iter()
+                    .filter_map(|name| {
+                        let column = ast_helpers::last_ident_key(name);
+                        declared
+                            .iter()
+                            .position(|declared| declared.name.eq_ignore_ascii_case(&column))
+                    })
+                    .collect()
+            };
+            semi_structured = order
+                .iter()
+                .map(|index| {
+                    matches!(
+                        declared[*index].snowflake_type,
+                        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+                    )
+                })
+                .collect();
+        }
+
+        for row in &values.rows {
+            for (position, value) in row.iter().enumerate() {
+                let target_is_semi_structured =
+                    semi_structured.get(position).copied().unwrap_or(false);
+                if has_values_forbidden_call(value, target_is_semi_structured) {
+                    return Err(EmulatorError::InvalidValueExpression(value.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn guard_insert_text_lengths(
         &self,
         session: &Session,
@@ -6486,6 +6564,54 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
         }
         _ => None,
     }
+}
+
+/// Does this VALUES expression call a function that yields a semi-structured
+/// value?
+///
+/// `unsupported_anywhere` is set for the functions live rejects even into a
+/// `VARCHAR` (`PARSE_JSON`, `TO_VARIANT`); the other constructors are rejected
+/// only by a semi-structured target column.
+fn has_values_forbidden_call(expr: &SqlExpr, unsupported_anywhere: bool) -> bool {
+    use datafusion::sql::sqlparser::ast::visit_expressions;
+    let mut found = false;
+    let _ = visit_expressions(expr, |expr| {
+        let SqlExpr::Function(function) = expr else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        let Some(name) = function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .map(|ident| ident.value.to_ascii_lowercase())
+        else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        // The insert rewrites add their own `sf_json_*` calls; only the user's
+        // spelling is checked.
+        if name.starts_with("sf_") {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if matches!(
+            name.as_str(),
+            "parse_json" | "try_parse_json" | "to_variant" | "as_variant"
+        ) || (unsupported_anywhere
+            && json_udf::function_type(&name)
+                .or_else(|| array_udf::function_type(&name))
+                .is_some_and(|snowflake_type| {
+                    matches!(
+                        snowflake_type,
+                        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+                    )
+                }))
+        {
+            found = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
 }
 
 /// The stored integer form of a constant expression and its scale, which is what

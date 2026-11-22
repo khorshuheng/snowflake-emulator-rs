@@ -60,9 +60,120 @@ pub fn parse_last_wins(text: &str) -> Result<Value, EmulatorError> {
     serde_json::from_str(text).map_err(|error| json_error(&error.to_string()))
 }
 
-/// Canonical text form: compact, sorted keys.
+/// Canonical text form: compact, sorted keys, and Snowflake's number spelling.
 pub fn canonical(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    canonicalise_numbers(&text)
+}
+
+/// Rewrite every JSON number to Snowflake's canonical spelling.
+///
+/// A live account prints `1.0` as `1`, `123.4500` as `123.45` and `1.2300e2` as
+/// `123`, so numbers are held in their shortest plain-decimal form: no exponent,
+/// no trailing fractional zeros, `-0` folded to `0`. String contents are left
+/// untouched (an escape can look like a number), so the scan tracks whether it is
+/// inside a string literal.
+pub fn canonicalise_numbers(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut inside_string = false;
+    let mut escaped = false;
+    let mut characters = text.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        if inside_string {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                inside_string = false;
+            }
+            continue;
+        }
+        if character == '"' {
+            inside_string = true;
+            output.push(character);
+            continue;
+        }
+        if character == '-' || character.is_ascii_digit() {
+            let start = index;
+            while let Some((_, next)) = characters.peek() {
+                if next.is_ascii_digit() || matches!(next, '.' | 'e' | 'E' | '+' | '-') {
+                    characters.next();
+                } else {
+                    break;
+                }
+            }
+            let end = characters.peek().map_or(text.len(), |(index, _)| *index);
+            output.push_str(&normalise_number(&text[start..end]));
+            continue;
+        }
+        output.push(character);
+    }
+    output
+}
+
+/// `-1.2300e2` → `-123`, `0.000` → `0`, `1e0` → `1`.
+fn normalise_number(token: &str) -> String {
+    let (negative, body) = match token.strip_prefix('-') {
+        Some(body) => (true, body),
+        None => (false, token),
+    };
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().unwrap_or(0)),
+        None => (body, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    let digits = format!("{integer}{fraction}");
+    let mut digits: Vec<char> = digits.chars().collect();
+    let mut position = integer.chars().count() as i32 + exponent;
+    // Leading zeros carry no value.
+    while digits.first() == Some(&'0') {
+        digits.remove(0);
+        position -= 1;
+    }
+    if digits.is_empty() {
+        return "0".to_string();
+    }
+    // Trailing zeros move into the exponent.
+    while digits.last() == Some(&'0') {
+        digits.pop();
+    }
+    let digits: String = digits.into_iter().collect();
+    // A hostile exponent (`1e999999999`) must not be materialised: such a value
+    // is outside Snowflake's number range anyway, so the token is left as
+    // written and the size limit rejects it if it is genuinely too large.
+    const MAX_RENDERED_DIGITS: i32 = 4096;
+    if position.unsigned_abs() > MAX_RENDERED_DIGITS as u32
+        || digits.len() as i32 + position.saturating_abs() > MAX_RENDERED_DIGITS
+    {
+        return token.to_string();
+    }
+    let mut output = String::new();
+    if negative {
+        output.push('-');
+    }
+    if position <= 0 {
+        output.push_str("0.");
+        for _ in position..0 {
+            output.push('0');
+        }
+        output.push_str(&digits);
+    } else if position as usize >= digits.len() {
+        output.push_str(&digits);
+        for _ in digits.len()..position as usize {
+            output.push('0');
+        }
+    } else {
+        let split = position as usize;
+        output.push_str(&digits[..split]);
+        output.push('.');
+        output.push_str(&digits[split..]);
+    }
+    output
 }
 
 /// Canonical text form, enforcing Snowflake's per-value size limit.
@@ -91,17 +202,19 @@ pub fn canonical_document(text: &str) -> Result<Option<String>, EmulatorError> {
     Ok(Some(canonical(&value)))
 }
 
-/// Storage class of a JSON number, following Snowflake's rules: scientific
-/// notation is a DOUBLE, a fractional part is a DECIMAL, otherwise INTEGER.
+/// Storage class of a JSON number: a fraction is a DECIMAL, otherwise INTEGER.
+///
+/// A live account classifies `1e0`/`1.912e2` as `DOUBLE` because it keeps the
+/// binary-double representation; this store keeps the *canonical decimal* text
+/// (`1`, `191.2`), so the class follows that shape and `DOUBLE` is never
+/// reported. See `docs/semi-structured-types.md`, "Remaining deviations".
 pub fn number_kind(value: &Value) -> Option<NumberKind> {
     let Value::Number(number) = value else {
         return None;
     };
-    let text = number.to_string();
-    let has_exponent = text.contains('e') || text.contains('E');
-    if has_exponent {
-        return Some(NumberKind::Double);
-    }
+    // The canonical spelling, so `1.0` (which renders as `1`) is INTEGER and
+    // `1.5e-3` (which renders as `0.0015`) is DECIMAL.
+    let text = normalise_number(&number.to_string());
     if text.contains('.') {
         return Some(NumberKind::Decimal);
     }
@@ -427,7 +540,10 @@ mod tests {
         assert_eq!(type_name(&parse("true").unwrap()), "BOOLEAN");
         assert_eq!(type_name(&parse("-17").unwrap()), "INTEGER");
         assert_eq!(type_name(&parse("123.12").unwrap()), "DECIMAL");
-        assert_eq!(type_name(&parse("1.912e2").unwrap()), "DOUBLE");
+        // An exponent spelling is resolved to its canonical decimal (live keeps
+        // a binary double and therefore reports DOUBLE — documented deviation).
+        assert_eq!(type_name(&parse("1.912e2").unwrap()), "DECIMAL");
+        assert_eq!(type_name(&parse("1.0").unwrap()), "INTEGER");
         assert_eq!(type_name(&parse("\"x\"").unwrap()), "VARCHAR");
         assert_eq!(type_name(&parse("[]").unwrap()), "ARRAY");
         assert_eq!(type_name(&parse("{}").unwrap()), "OBJECT");
