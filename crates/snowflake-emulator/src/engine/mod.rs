@@ -36,6 +36,7 @@ mod select_rewrite;
 mod semantic_view;
 pub mod session;
 mod set_operations;
+mod show_parameters;
 mod stage;
 mod stage_file_format;
 mod stage_reader;
@@ -269,12 +270,16 @@ impl Engine {
         }
         let mut read = Vec::new();
         let mut write = Vec::new();
+        // `LOCK_TIMEOUT` applies "separately to each lock attempt"
+        // (`sql-reference/parameters#LOCK_TIMEOUT`), so every acquisition gets its
+        // own deadline rather than sharing the claims' budget.
+        let attempt = std::time::Duration::from_secs(session.lock_timeout);
         for key in plan.keys {
             let lock = self.catalog.named_lock(key.clone());
             if plan.write.contains(&key) {
-                write.push(lock.write_owned().await);
+                write.push(bounded_lock(attempt, &key, lock.write_owned()).await?);
             } else {
-                read.push(lock.read_owned().await);
+                read.push(bounded_lock(attempt, &key, lock.read_owned()).await?);
             }
         }
         Ok(TableLocks::Held {
@@ -299,6 +304,9 @@ impl Engine {
             let key = format!("t:{database}.{schema}.{table}");
             if write.contains(&key) {
                 plan.write(key);
+                // A schema rewrite waits for a transaction's claim like any other
+                // writer, instead of letting the transaction's commit fail later.
+                plan.hold(crate::catalog::table_key(&database, &schema, &table));
             } else {
                 plan.read(key);
             }
@@ -572,6 +580,20 @@ impl Engine {
                 ));
             }
             return self.execute_text_stage_command(session, command).await;
+        }
+        // `SHOW PARAMETERS` keeps its `LIKE` filter only in the text; a batch
+        // cannot be answered correctly, so the filter's presence is checked here.
+        if let Some(pattern) = show_parameters::pattern(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::Show,
+                ));
+            }
+            check_multi_statement_count(1, request.multi_statement_count)?;
+            let result = show_parameters::result(session, pattern.as_deref());
+            session.remember(&result);
+            return Ok(result);
         }
         // `DESCRIBE TRANSACTION <id>` has no `sqlparser` shape. It is answered
         // from the session's own transactions; an id this session never used is
@@ -1709,6 +1731,28 @@ impl Engine {
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("TRANSACTIONS")) =>
             {
                 Ok(show_transactions(session))
+            }
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("LOCKS")) =>
+            {
+                Ok(show_locks(session))
+            }
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("PARAMETERS")) =>
+            {
+                // A `LIKE` filter inside a batch loses its pattern in the parse,
+                // so answering it with every parameter would be a wrong answer.
+                if variable.len() > 1 {
+                    return Err(EmulatorError::Unsupported(
+                        "SHOW PARAMETERS LIKE is only supported as a statement of its own"
+                            .to_string(),
+                    ));
+                }
+                Ok(show_parameters::result(session, None))
             }
             Statement::ShowDatabases { show_options, .. } => {
                 let pattern = show_like_filter(show_options, "DATABASES")?;
@@ -8409,6 +8453,29 @@ fn with_undo_failure(error: EmulatorError, failures: Vec<String>) -> EmulatorErr
 }
 
 /// The tables a statement writes to.
+/// Await one statement-scoped lock, bounded by `LOCK_TIMEOUT`.
+///
+/// A timeout the clock cannot represent means no deadline rather than a panic in
+/// the instant arithmetic (the parameter is documented as "0 to any integer, no
+/// limit").
+async fn bounded_lock<Guard>(
+    timeout: std::time::Duration,
+    key: &str,
+    attempt: impl std::future::Future<Output = Guard>,
+) -> Result<Guard, EmulatorError> {
+    match tokio::time::Instant::now().checked_add(timeout) {
+        Some(deadline) => tokio::time::timeout_at(deadline, attempt)
+            .await
+            .map_err(|_| {
+                EmulatorError::Sql(format!(
+                    "Lock timeout on {key} after {} seconds",
+                    timeout.as_secs()
+                ))
+            }),
+        None => Ok(attempt.await),
+    }
+}
+
 /// Whether a statement is DML, and therefore opens a transaction when
 /// `AUTOCOMMIT` is off.
 ///
@@ -9767,6 +9834,69 @@ fn transaction_report(
         ]
     };
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, batches)
+}
+
+/// `SHOW LOCKS` (`sql-reference/sql/show-locks`).
+///
+/// The columns, the resource spelling and the `HOLDING`/`WAITING` pair are a live
+/// account's. Only transactions appear: a statement outside one claims a table
+/// under an id that is not a transaction, and it is reported from the waiting
+/// transaction's side.
+fn show_locks(session: &Session) -> QueryResult {
+    use datafusion::arrow::array::Int64Array;
+
+    let rows = session.catalog_store().txn_registry().locks();
+    let columns = vec![
+        ResultColumn::from_arrow_verbatim("resource", &DataType::Utf8, true),
+        ResultColumn::from_arrow_verbatim("type", &DataType::Utf8, true),
+        ResultColumn::from_arrow_verbatim("transaction", &DataType::Int64, true),
+        transaction_timestamp_column("transaction_started_on"),
+        ResultColumn::from_arrow_verbatim("status", &DataType::Utf8, true),
+        transaction_timestamp_column("acquired_on"),
+        ResultColumn::from_arrow_verbatim("query_id", &DataType::Utf8, true),
+    ];
+    let batches = if rows.is_empty() {
+        Vec::new()
+    } else {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|row| row.resource.as_str()),
+            )),
+            // Standard tables take a partition-range lock on a live account.
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|_| "PARTITIONS"),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|row| row.transaction),
+            )),
+            Arc::new(transaction_timestamp_array(
+                rows.iter().map(|row| Some(row.started_on)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|row| row.status),
+            )),
+            Arc::new(transaction_timestamp_array(
+                rows.iter().map(|row| row.acquired_on),
+            )),
+            // This emulator does not track the statement that took a claim.
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|_| ""))),
+        ];
+        let fields = columns
+            .iter()
+            .zip(arrays.iter())
+            .map(|(column, array)| Field::new(&column.name, array.data_type().clone(), true))
+            .collect::<Vec<_>>();
+        vec![
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                .expect("show locks batch is valid"),
+        ]
+    };
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Show,
+        columns,
+        batches,
+    )
 }
 
 /// A `TIMESTAMP_LTZ` column.

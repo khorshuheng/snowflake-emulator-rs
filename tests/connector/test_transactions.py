@@ -156,3 +156,52 @@ def test_another_connection_sees_and_aborts_the_transaction(connector_factory):
 
     victim_cursor.execute("SELECT COUNT(*) FROM txn_abort")
     assert victim_cursor.fetchone() == (0,), "the aborted transaction published nothing"
+
+
+def test_show_locks_and_show_parameters_carry_their_declared_types(connection):
+    """The two monitoring statements, as the driver parses them.
+
+    Only the driver can check the declared types: `SHOW LOCKS` reports the
+    transaction as a NUMBER and the two times as `TIMESTAMP_LTZ`, and
+    `SHOW PARAMETERS` is all TEXT — a wrong declaration is invisible in-process.
+    """
+    import datetime
+
+    cursor = connection.cursor()
+    cursor.execute("SHOW LOCKS")
+    assert [(column.name, column.type_code) for column in cursor.description] == [
+        ("resource", 2),
+        ("type", 2),
+        ("transaction", 0),
+        ("transaction_started_on", 6),
+        ("status", 2),
+        ("acquired_on", 6),
+        ("query_id", 2),
+    ]
+    assert cursor.fetchall() == []
+
+    cursor.execute("SHOW PARAMETERS LIKE 'LOCK_TIMEOUT'")
+    assert [(column.name, column.type_code) for column in cursor.description] == [
+        ("key", 2),
+        ("value", 2),
+        ("default", 2),
+        ("level", 2),
+        ("description", 2),
+        ("type", 2),
+    ]
+    key, value, default, level, _description, kind = cursor.fetchone()
+    assert (key, value, default, level, kind) == ("LOCK_TIMEOUT", "43200", "43200", "", "NUMBER")
+
+    # A lock held by a transaction is reported with its start time as LTZ.
+    cursor.execute("CREATE OR REPLACE TABLE lock_view (i INT)")
+    cursor.execute("BEGIN")
+    cursor.execute("INSERT INTO lock_view VALUES (1)")
+    cursor.execute("SHOW LOCKS")
+    rows = cursor.fetchall()
+    holder = next(row for row in rows if row[4] == "HOLDING")
+    assert holder[0] == "EMULATOR_DB.PUBLIC.LOCK_VIEW"
+    assert holder[1] == "PARTITIONS"
+    assert isinstance(holder[2], int)
+    assert holder[3].tzinfo is not None, "transaction_started_on is TIMESTAMP_LTZ"
+    assert isinstance(holder[5], datetime.datetime)
+    cursor.execute("ROLLBACK")

@@ -328,6 +328,23 @@ pub fn purge(root: &Path) {
     }
 }
 
+/// One row of `SHOW LOCKS`.
+pub struct LockRow {
+    pub resource: String,
+    pub transaction: i64,
+    pub started_on: chrono::DateTime<chrono::Utc>,
+    /// `HOLDING` or `WAITING`.
+    pub status: &'static str,
+    /// `NULL` for a waiter.
+    pub acquired_on: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// How a claimed table is named in `SHOW LOCKS`: a live account reports the
+/// qualified name in capitals, e.g. `DB.SCHEMA.TABLE`.
+fn lock_resource(key: &TableKey) -> String {
+    format!("{}.{}.{}", key.0, key.1, key.2).to_uppercase()
+}
+
 /// The key a table is staged and claimed under.
 ///
 /// Both the staging map and the per-table claims use it, so a claim taken for
@@ -663,7 +680,7 @@ fn closes_cycle(held: &HeldTables, requester: i64, holder: i64) -> bool {
         let Some(next) = held.waiting.get(&owner) else {
             return false;
         };
-        current = held.holds.get(next).copied();
+        current = held.holds.get(next).map(|held| held.owner);
         steps += 1;
         if steps > held.holds.len() + held.waiting.len() {
             return false;
@@ -684,12 +701,18 @@ pub type TableKey = (String, String, String);
 /// The tables that are held, and what is waiting for what.
 #[derive(Debug, Default)]
 struct HeldTables {
-    /// Table → the owner holding it. An owner is a transaction id, or a negative
-    /// id belonging to one autocommit statement.
-    holds: HashMap<TableKey, i64>,
+    /// Table → who holds it and since when. An owner is a transaction id, or a
+    /// negative id belonging to one autocommit statement.
+    holds: HashMap<TableKey, Held>,
     /// Owner → the table it is waiting for. The wait-for graph; a cycle in it is
     /// a deadlock.
     waiting: HashMap<i64, TableKey>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    owner: i64,
+    acquired_on: chrono::DateTime<chrono::Utc>,
 }
 
 /// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION`,
@@ -755,9 +778,15 @@ impl TxnRegistry {
             let seen = *self.released.borrow();
             {
                 let mut held = self.held.lock().expect("table holds are not poisoned");
-                match held.holds.get(&key).copied() {
+                match held.holds.get(&key).map(|held| held.owner) {
                     None => {
-                        held.holds.insert(key.clone(), owner);
+                        held.holds.insert(
+                            key.clone(),
+                            Held {
+                                owner,
+                                acquired_on: chrono::Utc::now(),
+                            },
+                        );
                         held.waiting.remove(&owner);
                         return Ok(TxnHold {
                             registry: Arc::clone(self),
@@ -823,6 +852,49 @@ impl TxnRegistry {
             .holds
             .remove(key);
         self.released.send_modify(|value| *value += 1);
+    }
+
+    /// The table locks of this emulator, for `SHOW LOCKS`.
+    ///
+    /// Only claims and waits of a *transaction* are reported: a statement
+    /// outside one owns its claim under an id that is not a transaction, and a
+    /// live account lists blocking pairs of transactions. The columns and their
+    /// values are a live account's, except `query_id`, which this emulator does
+    /// not track per claim.
+    pub fn locks(&self) -> Vec<LockRow> {
+        let held = self.held.lock().expect("table holds are not poisoned");
+        let mut rows = Vec::new();
+        for (key, hold) in &held.holds {
+            let Some(record) = self.by_id(hold.owner) else {
+                continue;
+            };
+            rows.push(LockRow {
+                resource: lock_resource(key),
+                transaction: record.id,
+                started_on: record.started_on,
+                status: "HOLDING",
+                acquired_on: Some(hold.acquired_on),
+            });
+        }
+        for (owner, key) in &held.waiting {
+            let Some(record) = self.by_id(*owner) else {
+                continue;
+            };
+            rows.push(LockRow {
+                resource: lock_resource(key),
+                transaction: record.id,
+                started_on: record.started_on,
+                status: "WAITING",
+                acquired_on: None,
+            });
+        }
+        rows.sort_by(|left, right| {
+            left.resource
+                .cmp(&right.resource)
+                .then_with(|| left.status.cmp(right.status))
+                .then_with(|| left.transaction.cmp(&right.transaction))
+        });
+        rows
     }
 
     pub fn register(&self, record: Arc<TransactionRecord>) {
