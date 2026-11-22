@@ -3326,16 +3326,19 @@ fn column_types_from_table(table: &DeltaTable) -> Option<Vec<DeclaredColumn>> {
     decode_column_types(encoded)
 }
 
+/// Recover a declared type from the text the sidecar stores.
+///
+/// The type grammar is parsed on its own, not through a wrapping
+/// `CREATE TABLE t (c <type>)` statement: the statement grammar pulls in
+/// `parse_create_table`, whose debug-build frames are ~230 KB on their own, and
+/// this runs once per column every time a sidecar is read.
 fn parse_sql_type(sql_type: &str) -> Option<SnowflakeType> {
     let dialect = datafusion::sql::sqlparser::dialect::SnowflakeDialect {};
-    let sql = format!("CREATE TABLE t (c {sql_type})");
-    let statements = datafusion::sql::sqlparser::parser::Parser::parse_sql(&dialect, &sql).ok()?;
-    let datafusion::sql::sqlparser::ast::Statement::CreateTable(create) = statements.first()?
-    else {
-        return None;
-    };
-    let column = create.columns.first()?;
-    SnowflakeType::from_sql(&column.data_type).ok()
+    let mut parser = datafusion::sql::sqlparser::parser::Parser::new(&dialect)
+        .try_with_sql(sql_type)
+        .ok()?;
+    let data_type = parser.parse_data_type().ok()?;
+    SnowflakeType::from_sql(&data_type).ok()
 }
 
 #[cfg(test)]

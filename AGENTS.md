@@ -2,14 +2,23 @@
 
 ## Tests: Rust or Python
 
-**Run the suites through `make`, not the bare tools**: `make test` (Rust, via
-cargo-nextest: 686 tests in ~3.4 s) and `make test-python` (connector, via
-pytest-xdist). Plain `cargo test` runs the twelve test binaries one after another
-and pays each one's slowest test in turn, ~2 s more for the same result; plain
-`pytest` picks `-n auto`, which oversubscribes above a handful of cores. Cargo
-cannot be pointed at nextest for `cargo test` itself — a `[alias] test` is
-shadowed by the built-in and only earns a warning on every invocation — so the
-make targets are the default, and `make setup-nextest` covers a fresh machine.
+**Run the Rust suite as `make test` (cargo-nextest), never as `cargo test`.**
+`make test-python` is the connector suite (pytest-xdist). `make test` schedules
+individual tests across the sixteen integration binaries; `cargo test` runs one
+binary after another and pays each one's slowest test in turn, ~8 s against ~4 s
+for the same result. Cargo cannot be pointed at nextest for `cargo test` itself —
+a `[alias] test` is shadowed by the built-in and only earns a warning on every
+invocation — so the make targets are the default, and `make setup-nextest` covers
+a fresh machine. Plain `pytest` picks `-n auto`, which oversubscribes above a
+handful of cores.
+
+`cargo test` also used to abort on the default 2 MiB test stack, which is why
+`make test` exported `RUST_MIN_STACK=32MB`; that is fixed (see `Cargo.toml`'s dev
+profile and the README's Tests section), so both runners now pass — nextest is
+the default for speed, not for stack. Both use the same 2 MiB default stack, so
+if a change starts overflowing, `RUST_MIN_STACK=1048576 make test` reports it:
+the suite is green at half the default, and a failure at 1 MiB means a statement
+chain grew, not that the machine is unlucky.
 
 Two suites cover the emulator, and they answer different questions. Put a test
 where it can fail for the right reason.
@@ -28,8 +37,8 @@ about a millisecond. This is where SQL behaviour belongs:
 - Anything table-driven: a new expected value is one line in a `&[(&str, &str)]`
   table (`tests/functions.rs`, `tests/scenarios.rs`).
 
-Measured: the whole Rust suite is 686 tests, ~3.4 s under `cargo-nextest` (`make test`)
-and 5.3 s under plain `cargo test --all-targets`, one test excluded
+Measured: the whole Rust suite is ~1015 tests, ~4 s under `cargo-nextest` (`make test`)
+and ~8 s under plain `cargo test --all-targets`, one test excluded
 (`time_travel_offset_counts_seconds_back` deliberately waits a second because
 `OFFSET` is expressed in whole seconds).
 

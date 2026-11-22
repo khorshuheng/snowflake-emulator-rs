@@ -1235,28 +1235,41 @@ rewrites follow the documentation under `sql-reference/constructs`:
 
 ## Tests
 
-Rust-side (engine in-process, 686 tests in ~3.4 s):
+Rust-side (engine in-process, ~1015 tests in ~4 s):
 
 ```bash
 make setup-nextest   # once per machine; `pacman -S cargo-nextest` is quicker
-make test            # cargo-nextest, with RUST_MIN_STACK (see below)
+make test            # cargo-nextest
 cargo test --all-targets
 ```
 
 `make test` runs the suite under [cargo-nextest](https://nexte.st), which
-schedules individual tests across the ten integration binaries instead of running
-one binary after another: 3.4 s against 5.3 s, because `cargo test` pays each
-binary's slowest test in turn. Neither runner sees a doctest here — every fence in
-the source is tagged `sql` — so nothing moved out of the suite, and
+schedules individual tests across the sixteen integration binaries instead of
+running one binary after another: ~4 s against ~8 s, because `cargo test` pays
+each binary's slowest test in turn. Neither runner sees a doctest here — every
+fence in the source is tagged `sql` — so nothing moved out of the suite, and
 `cargo test --all-targets` remains the plain-runner reference.
 
-`make test` sets `RUST_MIN_STACK` to 32 MB (the variable takes bytes, not `32M`).
-A test thread gets the default 2 MiB
-stack, and in a debug build the deepest DDL statement needs slightly more than
-that inside DataFusion's planner, so `tests/ddl` aborts on the default alone. The
-demand is ~2.0-2.5 MB (it passes at 2.5 MB and fails at 2 MiB, deterministically);
-32 MB is headroom. Nothing else in the suite is close, and the server's own
-runtime is unaffected.
+Both runners give a test thread the default 2 MiB stack, and the suite fits in
+it: `make test` no longer sets `RUST_MIN_STACK`. It used to, because in a debug
+build a `MERGE` or an `ALTER TABLE` chain reached ~2.0 MB of planner and engine
+frames; three things took that apart. `parse_sql_type` recovers a column's type
+directly instead of parsing a wrapping `CREATE TABLE t (c …)` statement (it ran
+once per column on every sidecar read, and the statement grammar's frames were
+~400 KB). `Engine::execute` boxes its future, so a caller no longer embeds the
+statement chain's state machine per call site (that alone was ~800 KB of a test
+function's frame). And the dev profile compiles this crate at `opt-level = 1`
+(`Cargo.toml`), which halves what is left; see its comment for the measurements
+and for the dependency-wide variant that was measured and not taken. The suite is
+green at half the default stack, so `RUST_MIN_STACK=1048576 make test` is the
+quickest way to tell a stack regression from an ordinary failure.
+
+The remaining stack goes to DataFusion's planner, which recurses once per
+nesting level of the query: unoptimized, ~12 levels of `SELECT * FROM (…)` were
+enough to abort a 2 MiB worker (which is what the debug-built server runs on),
+and the profile above roughly doubles that ceiling. Nothing in the suite nests
+that deep; a query past the parser's own limit (~24 levels) is refused with
+`recursion limit exceeded` before any planning happens.
 
 Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 `pyproject.toml` declares the dev group and `uv.lock` pins it.

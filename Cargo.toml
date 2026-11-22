@@ -38,3 +38,29 @@ float_cmp_const = "deny"
 # it. Line tables keep `panic!` file:line in backtraces at a fraction of the
 # size; variable values in a backtrace are the only thing given up.
 debug = "line-tables-only"
+
+# A `cargo test` thread gets a 2 MiB stack, and in a debug build a `MERGE` or an
+# `ALTER TABLE` chain reached ~2.0 MB of it: the suite aborted with a stack
+# overflow unless `RUST_MIN_STACK` raised the limit. `opt-level = 1` for this
+# crate alone (dependencies stay at 0, so their frames are unchanged) keeps the
+# debug info and line tables while dropping the worst case to ~0.8 MB, which is
+# why `make test` no longer sets `RUST_MIN_STACK`: the suite is green on the
+# default stack, and still green at half of one. Measured cost on this checkout:
+# touch-and-rebuild 34.9 s against 34.6 s at `opt-level = 0` (the test binaries'
+# link step dominates either way), plus a one-off ~5 min rebuild when the profile
+# itself changes.
+#
+# What is left is DataFusion's planner, which recurses once per nesting level of
+# the query: unoptimized, one level of `SELECT * FROM (…)` costs ~170 KB of
+# planner frames, so ~12 levels aborted a 2 MiB worker — which is what the
+# debug-built server runs a statement on, not just a test thread. This profile
+# roughly doubles that ceiling; the parser refuses ~24 levels of nesting before
+# planning starts. Compiling the dependencies at 1 as well would take the worst
+# case to ~430 KB and cut the suite's wall time roughly in half (2.0 s against
+# 4.1 s), at the cost of an 8 min cold build and no variables in dependency
+# frames.
+[profile.dev.package.snowflake-emulator]
+opt-level = 1
+
+[profile.test.package.snowflake-emulator]
+opt-level = 1
