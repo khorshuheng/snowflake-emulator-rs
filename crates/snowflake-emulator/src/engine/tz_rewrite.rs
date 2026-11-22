@@ -12,6 +12,7 @@ use datafusion::sql::sqlparser::ast::{
     WildcardAdditionalOptions,
 };
 
+use super::ast_helpers::function_expr;
 use crate::engine::tz_udf;
 use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
@@ -353,21 +354,21 @@ fn rewrite_expr(expr: &Expr, context: &TzContext) -> Option<Expr> {
             }
             if is_ntz(data_type) {
                 let parts = tz_parts(context, inner)?;
-                return Some(tz_udf::function_expr(
+                return Some(function_expr(
                     "sf_tz_to_ntz",
                     vec![parts.instant, parts.offset],
                 ));
             }
             if is_date(data_type) {
                 let parts = tz_parts(context, inner)?;
-                return Some(tz_udf::function_expr(
+                return Some(function_expr(
                     "sf_tz_to_date",
                     vec![parts.instant, parts.offset],
                 ));
             }
             if is_varchar(data_type) {
                 let parts = tz_parts(context, inner)?;
-                return Some(tz_udf::function_expr(
+                return Some(function_expr(
                     "sf_tz_to_char",
                     vec![parts.instant, parts.offset, Expr::Value(Value::Null.into())],
                 ));
@@ -405,7 +406,7 @@ fn rewrite_interval(
     if matches!(op, BinaryOperator::Minus) {
         amount = negate_amount(amount);
     }
-    Some(tz_udf::function_expr(
+    Some(function_expr(
         "sf_tz_dateadd",
         vec![
             parts.instant,
@@ -427,7 +428,7 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
             } else {
                 "sf_tz_timezone_minute"
             };
-            Some(tz_udf::function_expr(udf, vec![parts.offset]))
+            Some(function_expr(udf, vec![parts.offset]))
         }
         "DATE_PART" => {
             let args = function_args(function);
@@ -441,7 +442,7 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
             let part = string_literal(args.first()?)?;
             let inner = args.get(1)?;
             let parts = tz_parts(context, inner)?;
-            Some(tz_udf::function_expr(
+            Some(function_expr(
                 "sf_tz_date_trunc",
                 vec![
                     parts.instant,
@@ -456,7 +457,7 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
             let amount = args.get(1)?;
             let inner = args.get(2)?;
             let parts = tz_parts(context, inner)?;
-            Some(tz_udf::function_expr(
+            Some(function_expr(
                 "sf_tz_dateadd",
                 vec![
                     parts.instant,
@@ -473,7 +474,7 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
             let right = args.get(2)?;
             let left = tz_parts(context, left)?;
             let right = tz_parts(context, right)?;
-            Some(tz_udf::function_expr(
+            Some(function_expr(
                 "sf_tz_datediff",
                 vec![
                     Expr::Value(Value::SingleQuotedString(part).into()),
@@ -524,7 +525,7 @@ fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
                 Some(expr) => (*expr).clone(),
                 None => Expr::Value(Value::Null.into()),
             };
-            Some(tz_udf::function_expr(
+            Some(function_expr(
                 "sf_tz_to_char",
                 vec![parts.instant, parts.offset, format],
             ))
@@ -639,7 +640,7 @@ fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
                 amount = negate_amount(amount);
             }
             Some(TzParts {
-                instant: tz_udf::function_expr(
+                instant: function_expr(
                     "sf_tz_dateadd",
                     vec![
                         parts.instant,
@@ -697,7 +698,7 @@ fn tz_parts_coalesce(context: &TzContext, args: &[&Expr]) -> Option<TzParts> {
     if parts.is_empty() {
         return None;
     }
-    let instant = tz_udf::function_expr(
+    let instant = function_expr(
         "COALESCE",
         parts.iter().map(|part| part.instant.clone()).collect(),
     );
@@ -822,7 +823,7 @@ fn qualified_expr(qualifier: Option<&str>, column: &str) -> Expr {
 }
 
 fn aggregate_expr(name: &str, argument: Expr) -> Expr {
-    tz_udf::function_expr(name, vec![argument])
+    function_expr(name, vec![argument])
 }
 
 /// Build `MIN(<offset-expression>)`, preserving a window, filter, DISTINCT, or
@@ -867,7 +868,7 @@ fn rewrite_wallclock_call(
                 if offset.is_none() {
                     offset = Some(parts.offset.clone());
                 }
-                converted.push(tz_udf::function_expr(
+                converted.push(function_expr(
                     "sf_tz_to_ntz",
                     vec![parts.instant, parts.offset],
                 ));
@@ -894,7 +895,7 @@ fn rewrite_wallclock_call(
             // The function returned a wallclock; the TZ value needs the instant
             // back (`wallclock - offset`) plus the offset it came with.
             let offset = offset?;
-            let instant = tz_udf::function_expr("sf_tz_to_instant", vec![call, offset.clone()]);
+            let instant = function_expr("sf_tz_to_instant", vec![call, offset.clone()]);
             Some(tz_from_parts(instant, offset))
         }
         Wallclock::Plain => Some(call),
@@ -902,7 +903,7 @@ fn rewrite_wallclock_call(
 }
 
 fn tz_from_parts(instant: Expr, offset: Expr) -> Expr {
-    tz_udf::function_expr("sf_tz_from_parts", vec![instant, offset])
+    function_expr("sf_tz_from_parts", vec![instant, offset])
 }
 
 fn literal_parts(expr: &Expr, context: &TzContext) -> Option<(Expr, Expr)> {
@@ -977,7 +978,7 @@ fn cast_to_ntz(expr: Expr) -> Expr {
 }
 
 fn ntz_offset(value: Expr, context: &TzContext) -> Expr {
-    tz_udf::function_expr(
+    function_expr(
         "sf_tz_ntz_offset",
         vec![
             value,

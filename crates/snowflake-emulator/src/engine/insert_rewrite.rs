@@ -302,7 +302,7 @@ fn rewrite_binary_projection(select: &mut Select, positions: &[usize], rewritten
 }
 
 fn binary_hex_expr(expr: Expr) -> Expr {
-    crate::engine::tz_udf::function_expr("sf_binary_from_hex", vec![expr])
+    super::ast_helpers::function_expr("sf_binary_from_hex", vec![expr])
 }
 
 /// Canonicalise values written into semi-structured columns.
@@ -522,7 +522,7 @@ fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
         SnowflakeType::Array => "sf_json_array",
         _ => "sf_json_canon",
     };
-    crate::engine::tz_udf::function_expr(name, vec![expr])
+    super::ast_helpers::function_expr(name, vec![expr])
 }
 
 pub async fn rewrite_update_tz(

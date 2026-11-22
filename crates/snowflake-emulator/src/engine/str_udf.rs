@@ -1350,33 +1350,6 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
     }
 }
 
-pub fn function_expr(
-    name: &str,
-    args: Vec<datafusion::sql::sqlparser::ast::Expr>,
-) -> datafusion::sql::sqlparser::ast::Expr {
-    use datafusion::sql::sqlparser::ast::{
-        Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-        ObjectName,
-    };
-    datafusion::sql::sqlparser::ast::Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(name)]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: args
-                .into_iter()
-                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
-                .collect(),
-            clauses: Vec::new(),
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: Vec::new(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field};

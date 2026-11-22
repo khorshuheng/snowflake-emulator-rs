@@ -679,7 +679,7 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
 }
 
 fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {
-    crate::engine::tz_udf::function_expr(name, args)
+    super::ast_helpers::function_expr(name, args)
 }
 
 /// Wrap a SQL-typed element argument in `to_variant` so the array function

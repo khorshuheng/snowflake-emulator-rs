@@ -21,8 +21,9 @@ use datafusion::sql::sqlparser::ast::{
     Query, Statement, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
+use super::ast_helpers::function_expr;
 use super::query_names::{apply_projection_names, projection_names};
-use super::str_udf::{StrFunction, function_expr};
+use super::str_udf::StrFunction;
 
 pub fn rewrite_statement(statement: &mut Statement) {
     let mut visitor = StrVisitor::default();

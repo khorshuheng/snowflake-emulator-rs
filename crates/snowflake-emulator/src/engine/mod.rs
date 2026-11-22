@@ -3,6 +3,7 @@ mod agg_sketch;
 mod agg_udf;
 mod agg_wildcard;
 mod array_udf;
+mod ast_helpers;
 pub mod bindings;
 mod bitmap;
 mod cast_rewrite;
@@ -7699,7 +7700,7 @@ fn object_name_last(name: &ObjectName) -> String {
 /// `sf_str_check_length(value, limit)`: passes the value through, or raises
 /// Snowflake's "String … is too long" error (100078).
 fn length_guard(value: SqlExpr, limit: i64) -> SqlExpr {
-    str_udf::function_expr(
+    ast_helpers::function_expr(
         "sf_str_check_length",
         vec![
             value,

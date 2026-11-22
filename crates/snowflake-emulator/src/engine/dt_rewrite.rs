@@ -20,6 +20,7 @@
 //! The single exception is 2-argument `CONVERT_TIMEZONE`, which *produces* a
 //! TZ value and is handed to `tz_rewrite` as an instant/offset pair.
 
+use super::ast_helpers;
 use std::ops::ControlFlow;
 
 use chrono_tz::Tz;
@@ -820,28 +821,10 @@ fn plain_args(function: &Function) -> Option<Vec<Expr>> {
         .collect()
 }
 
+/// `DtFunction`-typed convenience over [`ast_helpers::function_expr`]; the
+/// construction itself lives in one place.
 fn function_expr(function: DtFunction, args: Vec<Expr>) -> Expr {
-    use datafusion::sql::sqlparser::ast::{
-        Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-        ObjectName,
-    };
-    Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(function.name())]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: args
-                .into_iter()
-                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
-                .collect(),
-            clauses: Vec::new(),
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: Vec::new(),
-    })
+    ast_helpers::function_expr(function.name(), args)
 }
 
 fn string_literal(value: &str) -> Expr {

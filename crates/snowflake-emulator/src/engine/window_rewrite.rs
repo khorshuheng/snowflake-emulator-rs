@@ -245,7 +245,7 @@ fn contains_window_function(expr: &Expr) -> bool {
 }
 
 fn row_number_over_nothing() -> Expr {
-    let mut function = match super::str_udf::function_expr("ROW_NUMBER", Vec::new()) {
+    let mut function = match super::ast_helpers::function_expr("ROW_NUMBER", Vec::new()) {
         Expr::Function(function) => function,
         other => return other,
     };

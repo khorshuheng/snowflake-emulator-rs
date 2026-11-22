@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use super::ast_helpers::function_expr;
 use chrono::{DateTime, Datelike, Days, Duration, Months, Offset, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Date32Array, Int32Array, Int64Array, StringArray,
@@ -634,31 +635,4 @@ pub fn tz_extract_expr(
             ),
         ],
     )
-}
-
-pub fn function_expr(
-    name: &str,
-    args: Vec<datafusion::sql::sqlparser::ast::Expr>,
-) -> datafusion::sql::sqlparser::ast::Expr {
-    use datafusion::sql::sqlparser::ast::{
-        Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-        ObjectName,
-    };
-    datafusion::sql::sqlparser::ast::Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(name)]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: args
-                .into_iter()
-                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
-                .collect(),
-            clauses: Vec::new(),
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: Vec::new(),
-    })
 }

@@ -31,7 +31,7 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
-use crate::engine::tz_udf::function_expr;
+use super::ast_helpers::function_expr;
 
 /// How the generated struct fields map onto Snowflake's output columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

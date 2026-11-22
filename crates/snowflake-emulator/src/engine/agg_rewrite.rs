@@ -30,8 +30,8 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::error::EmulatorError;
 
+use super::ast_helpers::function_expr;
 use super::query_names::{apply_projection_names, projection_names};
-use super::str_udf::function_expr;
 
 pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     let mut visitor = AggVisitor::default();
