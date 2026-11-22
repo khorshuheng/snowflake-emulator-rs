@@ -376,14 +376,20 @@ pub fn parse_unset(sql: &str) -> Result<Option<Vec<String>>, EmulatorError> {
 
 /// Case-insensitive keyword strip that leaves identifiers such as `UNSETTING`
 /// alone.
+///
+/// Compares **bytes**, never a byte slice of the `&str`: statement text is
+/// arbitrary UTF-8, so a multibyte character can straddle the keyword length
+/// (`SHOé` splits at 4) and slicing there panics. A prefix that compares equal to
+/// an ASCII keyword is ASCII by construction - a UTF-8 continuation byte is
+/// always >= 0x80, never an ASCII letter - which is what makes the slice below a
+/// char boundary.
 pub(crate) fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    if text.len() < keyword.len() {
+    debug_assert!(keyword.is_ascii(), "keyword must be ASCII: {keyword}");
+    let head = text.as_bytes().get(..keyword.len())?;
+    if !head.eq_ignore_ascii_case(keyword.as_bytes()) {
         return None;
     }
-    let (head, rest) = text.split_at(keyword.len());
-    if !head.eq_ignore_ascii_case(keyword) {
-        return None;
-    }
+    let rest = &text[keyword.len()..];
     if rest.starts_with(|character: char| character.is_alphanumeric() || character == '_') {
         return None;
     }
@@ -932,6 +938,17 @@ fn undefined(name: &str) -> EmulatorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `strip_keyword` is reached with the whole statement text, so a multibyte
+    /// character may sit at any offset - including the keyword's byte length.
+    #[test]
+    fn strip_keyword_never_slices_mid_character() {
+        assert_eq!(strip_keyword("SHOé", "SHOW"), None);
+        assert_eq!(strip_keyword("é", "SHOW"), None);
+        assert_eq!(strip_keyword("SHOWé", "SHOW"), None);
+        assert_eq!(strip_keyword("SHOW TABLES", "SHOW"), Some("TABLES"));
+        assert_eq!(strip_keyword("show \u{feff}", "SHOW"), Some("\u{feff}"));
+    }
 
     fn parse(sql: &str) -> Statement {
         let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("parses");

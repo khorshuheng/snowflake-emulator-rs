@@ -188,6 +188,9 @@ fn time_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     Ok(ScalarValue::Utf8(Some(text)))
 }
 
+/// `text` is padded to nine bytes below, so take nine **characters** there: a
+/// bind value is arbitrary text, and slicing a multibyte fraction at byte 9
+/// panicked.
 fn parse_time_text(value: &str) -> Option<i64> {
     let (time, fraction) = value.split_once('.').unwrap_or((value, ""));
     let parts = time.split(':').collect::<Vec<_>>();
@@ -201,7 +204,7 @@ fn parse_time_text(value: &str) -> Option<i64> {
     while text.len() < 9 {
         text.push('0');
     }
-    let nanos = text[..9].parse::<i64>().ok()?;
+    let nanos = text.chars().take(9).collect::<String>().parse::<i64>().ok()?;
     Some(((hours * 3600 + minutes * 60 + seconds) * 1_000_000_000) + nanos)
 }
 
@@ -393,4 +396,24 @@ fn is_identifier_start(character: char) -> bool {
 
 fn is_identifier_part(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time_text;
+
+    #[test]
+    fn a_time_text_fraction_is_taken_by_character() {
+        assert_eq!(parse_time_text("12:00:00.5"), Some(12 * 3600 * 1_000_000_000 + 500_000_000));
+        assert_eq!(
+            parse_time_text("00:00:01.123456789123"),
+            Some(1_000_000_000 + 123_456_789),
+            "only the first nine digits are nanoseconds"
+        );
+        // A bind value is arbitrary text: a multibyte fraction used to panic on
+        // the byte slice at index 9, and must answer "not a time" instead.
+        assert_eq!(parse_time_text("12:00:00.ééééé"), None);
+        assert_eq!(parse_time_text("12:00:00.é"), None);
+        assert_eq!(parse_time_text("é:00:00"), None);
+    }
 }
