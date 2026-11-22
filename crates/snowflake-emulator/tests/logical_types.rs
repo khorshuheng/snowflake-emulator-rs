@@ -22,7 +22,7 @@
 
 mod common;
 
-use common::{Harness, rows};
+use common::{Harness, column_names, rows};
 
 /// Assert every `(sql, expected)` case, where `expected` is one row of values.
 async fn check(harness: &mut Harness, cases: &[(&str, &[&str])]) {
@@ -533,6 +533,10 @@ async fn predicates_case_and_iff_are_not_coercion_sites() {
             ("SELECT 1 WHERE 1 = 1", &["1"]),
             ("SELECT b FROM flags WHERE b", &["true"]),
             ("SELECT CASE WHEN 1 = 1 THEN 'a' ELSE 'b' END", &["a"]),
+            // A *simple* CASE compares values, so its WHEN parts are not
+            // predicates and must not be coerced or rejected.
+            ("SELECT CASE 1 WHEN 1 THEN 'a' ELSE 'b' END", &["a"]),
+            ("SELECT CASE 'x' WHEN 'x' THEN 'a' ELSE 'b' END", &["a"]),
             ("SELECT IFF(1 = 1, 1, 2)", &["1"]),
             // `COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN.
             (
@@ -638,6 +642,107 @@ async fn boolean_surface_round_trips_through_the_catalog() {
         )],
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_simple_case_compares_values_instead_of_conditions() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE mixed (b BOOLEAN, n NUMBER, s VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO mixed VALUES (TRUE, 1, 'x'), (FALSE, 0, 'y')")
+        .await;
+    check_rows(
+        &mut harness,
+        &[
+            (
+                "SELECT CASE n WHEN 1 THEN 'one' ELSE 'other' END FROM mixed ORDER BY n",
+                &[&["other"], &["one"]],
+            ),
+            (
+                "SELECT CASE s WHEN 'x' THEN 'hit' ELSE 'miss' END FROM mixed ORDER BY n",
+                &[&["miss"], &["hit"]],
+            ),
+            (
+                "SELECT CASE b WHEN TRUE THEN 't' ELSE 'f' END FROM mixed ORDER BY n",
+                &[&["f"], &["t"]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cast_projection_is_named_after_its_own_text() {
+    let mut harness = Harness::new().await;
+    // Two spellings of the same cast plan to the same DataFusion expression, so
+    // without the name they collide ("Projections require unique expression
+    // names"). Snowflake names each column after its text, and so does this.
+    let result = harness
+        .exec("SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["CAST(true AS VARCHAR)", "true::VARCHAR"]
+    );
+    assert_eq!(rows(&result), vec![vec!["true", "true"]]);
+    // A cast with an alias keeps the alias.
+    let result = harness.exec("SELECT CAST(1 AS INTEGER) AS x").await;
+    assert_eq!(column_names(&result), vec!["X"]);
+}
+
+#[tokio::test]
+async fn not_cannot_follow_the_concat_operator() {
+    let mut harness = Harness::new().await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT 'A' || TRUE", &["Atrue"]),
+            // Parenthesised, `NOT` is a value; the probe covered only the bare
+            // form, so only that form is rejected.
+            ("SELECT 'A' || (NOT TRUE)", &["Afalse"]),
+        ],
+    )
+    .await;
+    check_errors(
+        &mut harness,
+        &[(
+            "SELECT 'A' || NOT TRUE",
+            // Snowflake: `001003 (42000) … syntax error … unexpected 'NOT'`.
+            "001003",
+            "syntax error line 1 unexpected 'NOT'",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn update_and_delete_predicates_are_checked_too() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN, n NUMBER)")
+        .await;
+    harness.exec("INSERT INTO flags VALUES (TRUE, 1)").await;
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "UPDATE flags SET n = 2 WHERE 1",
+                "002034",
+                "Invalid data type [NUMBER(1,0)] for predicate [1]",
+            ),
+            (
+                "DELETE FROM flags WHERE 'true'",
+                "002034",
+                "Invalid data type [VARCHAR(4)] for predicate",
+            ),
+        ],
+    )
+    .await;
+    // A real predicate still works.
+    let result = harness.exec("UPDATE flags SET n = 2 WHERE n = 1").await;
+    assert_eq!(rows(&result)[0][0], "1");
 }
 
 #[tokio::test]

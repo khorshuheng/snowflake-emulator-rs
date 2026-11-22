@@ -24,7 +24,8 @@
 //! | written | reported | Snowflake |
 //! |---|---|---|
 //! | `SELECT v + 1` | `t.v + Int64(1)` | `V + 1` |
-//! | `SELECT CAST(v AS INTEGER)` | `T.V` | `CAST(V AS INTEGER)` |
+//! | `SELECT CAST(v AS INTEGER)` | `T.V` | `CAST(V AS INTEGER)` — **named**
+//!   (see [`name_cast_projections`]) |
 //! | `SELECT UPPER(g)` | `UPPER(T.G)` | `UPPER(G)` |
 //! | `SELECT PARSE_JSON('{}')` | `parse_json(Utf8("{}"))` | `PARSE_JSON('{}')` |
 //!
@@ -33,8 +34,14 @@
 //! means aliasing *every* unaliased expression rather than only the rewritten
 //! ones, which renames every such column, so it is left as a deliberate change
 //! rather than a side effect of a bug fix.
+//!
+//! The one exception is a projection that *is* a cast: two spellings of the same
+//! cast plan to one expression name, and DataFusion refuses the projection list
+//! ("Projections require unique expression names"). [`name_cast_projections`]
+//! names those after their text, which is both the fix and Snowflake's own
+//! rule.
 
-use datafusion::sql::sqlparser::ast::{Ident, SelectItem, SetExpr};
+use datafusion::sql::sqlparser::ast::{Expr, Ident, SelectItem, SetExpr};
 
 /// Original text of every unnamed projection in `body`, in traversal order.
 ///
@@ -59,6 +66,54 @@ fn collect_projection_names(body: &SetExpr, names: &mut Vec<Option<String>>) {
             collect_projection_names(right, names);
         }
         _ => {}
+    }
+}
+
+/// Name a projection that *is* a cast after the SQL the user wrote.
+///
+/// DataFusion names an unaliased cast after the planned expression, and two
+/// casts that differ only in spelling plan to the same name —
+/// `SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR` fails with "Projections require
+/// unique expression names". Snowflake names each column after its own text, so
+/// aliasing the cast is both the fix and the documented behavior.
+///
+/// Only a top-level cast is named; a cast inside a larger expression keeps
+/// DataFusion's name (the rest of that gap is deliberate, see the module doc).
+pub fn name_cast_projections(body: &mut SetExpr, originals: &[Option<String>], cursor: &mut usize) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                let Some(original) = originals.get(*cursor) else {
+                    return;
+                };
+                *cursor += 1;
+                let Some(original) = original else { continue };
+                let SelectItem::UnnamedExpr(expr) = item else {
+                    continue;
+                };
+                if !is_top_level_cast(expr) {
+                    continue;
+                }
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: Ident::with_quote('"', original.clone()),
+                };
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            name_cast_projections(left, originals, cursor);
+            name_cast_projections(right, originals, cursor);
+        }
+        _ => {}
+    }
+}
+
+/// A cast, possibly parenthesised.
+fn is_top_level_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast { .. } => true,
+        Expr::Nested(inner) => is_top_level_cast(inner),
+        _ => false,
     }
 }
 

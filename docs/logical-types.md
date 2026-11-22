@@ -186,7 +186,18 @@ and the positions that reject it:
 | `SELECT SUM(TRUE)` | `001044`: `Invalid argument types for function 'SUM': (BOOLEAN)` |
 
 `COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN and keep working [live].
-`WHERE TRUE` and `WHERE 1 = 1` work; only a bare non-predicate is rejected.
+`WHERE TRUE` and `WHERE 1 = 1` work; only a bare non-predicate is rejected. The
+same check covers `UPDATE … WHERE` and `DELETE … WHERE`, which carry their
+predicate outside any `Query` node.
+
+A *simple* `CASE` (`CASE <value> WHEN <value> THEN …`) is left alone: its `WHEN`
+parts are comparison values, not predicates, so `CASE n WHEN 1 THEN …` and
+`CASE b WHEN TRUE THEN …` work [probe]. Only a searched `CASE WHEN <condition>`
+is checked.
+
+A *simple* `CASE` (`CASE <value> WHEN <value> THEN …`) is not touched: its
+`WHEN` parts are comparison values, not predicates, so `CASE n WHEN 1 THEN …`
+and `CASE b WHEN TRUE THEN …` both work [probe].
 
 Two things make the operand rule work, and both are documented here because they
 are the fragile parts:
@@ -339,13 +350,16 @@ the live run.
   writer. With one accept list (probed) this is at least consistent with the
   implicit conversion, but the write path was not probed against Snowflake. If
   it turns out to reject, the fix belongs in `insert_rewrite`.
-- **`'A' || NOT TRUE`** parses here as `'A' || (NOT TRUE)` and returns `Afalse`;
-  Snowflake's grammar rejects `NOT` after `||` (syntax error). A dialect
-  precedence difference, not a boolean rule.
-- **Two unaliased projections that plan identically**
-  (`SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR`) hit DataFusion's "projections
-  require unique expression names". Pre-existing and general, not
-  boolean-specific.
+- **Two unaliased projections that are textually identical**
+  (`SELECT b, b FROM flags`) still hit DataFusion's "projections require unique
+  expression names": Snowflake returns two columns with the same name, and the
+  planner cannot. Casts are the exception that was fixed — a cast projection is
+  now named after its own text, so `CAST(TRUE AS VARCHAR)` and `TRUE::VARCHAR`
+  plan as two differently-named columns (§5). A projection that merely *contains*
+  a cast (`CAST(n AS INTEGER) + 1`) keeps DataFusion's name.
+- **Cast column names keep the text as parsed**, so a boolean literal prints in
+  lower case (`CAST(true AS VARCHAR)`) where Snowflake's header shows
+  `CAST(TRUE AS VARCHAR)`.
 - **`TO_DOUBLE(x)` is unimplemented** for non-BOOLEAN arguments (it is not
   registered at all); only the `BOOLEAN`-argument error is produced here.
 - **Column names of untouched boolean expressions** are still DataFusion's

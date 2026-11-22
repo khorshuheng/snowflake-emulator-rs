@@ -113,6 +113,25 @@ struct BoolVisitor<'a> {
 impl VisitorMut for BoolVisitor<'_> {
     type Break = ();
 
+    /// `UPDATE`/`DELETE` carry their predicate outside any `Query`, so the
+    /// `WHERE` rule in [`Self::check_predicates`] never sees it.
+    fn post_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<Self::Break> {
+        match statement {
+            Statement::Update(update) => {
+                if let Some(selection) = update.selection.as_ref() {
+                    self.check_predicate(selection);
+                }
+            }
+            Statement::Delete(delete) => {
+                if let Some(selection) = delete.selection.as_ref() {
+                    self.check_predicate(selection);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         self.projections.push(projection_names(&query.body));
         ControlFlow::Continue(())
@@ -183,8 +202,16 @@ impl BoolVisitor<'_> {
                 data_type,
                 ..
             } => self.cast(kind, inner, data_type),
-            Expr::Case { conditions, .. } => {
-                self.check_when_conditions(conditions);
+            Expr::Case {
+                operand,
+                conditions,
+                ..
+            } => {
+                // `CASE <operand> WHEN <value>` compares values; only a searched
+                // `CASE WHEN <condition>` requires a predicate.
+                if operand.is_none() {
+                    self.check_when_conditions(conditions);
+                }
                 None
             }
             _ => None,
@@ -341,6 +368,16 @@ impl BoolVisitor<'_> {
         let left_boolean = self.is_boolean(left);
         let right_boolean = self.is_boolean(right);
         if !left_boolean && !right_boolean {
+            return None;
+        }
+        // Snowflake's grammar has no `|| NOT …`: `NOT` cannot follow the
+        // operator, so the statement is a syntax error rather than a boolean
+        // problem. (A parenthesised `(NOT …)` is a different question that the
+        // probe did not cover, so it is left alone.)
+        if is_bare_not(left) || is_bare_not(right) {
+            self.error = Some(EmulatorError::Sql(
+                "SQL compilation error: syntax error line 1 unexpected 'NOT'".to_string(),
+            ));
             return None;
         }
         // A *predicate* cannot be converted implicitly; a boolean *value* can.
@@ -683,6 +720,18 @@ impl BoolVisitor<'_> {
             _ => false,
         }
     }
+}
+
+/// A `NOT` that is the direct operand of `||`, which Snowflake's grammar
+/// rejects.
+fn is_bare_not(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+    )
 }
 
 /// The `ON` predicate of a join, if it has one.

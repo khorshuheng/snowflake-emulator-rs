@@ -22,7 +22,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 use super::ast_helpers::function_expr;
-use super::query_names::{apply_projection_names, projection_names};
+use super::query_names::{apply_projection_names, name_cast_projections, projection_names};
 use super::str_udf::StrFunction;
 
 pub fn rewrite_statement(statement: &mut Statement) {
@@ -51,6 +51,10 @@ impl VisitorMut for StrVisitor {
         };
         let mut cursor = 0usize;
         apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        // A cast keeps its own text as the column name, so two spellings of the
+        // same cast do not collide at plan time.
+        let mut casts = 0usize;
+        name_cast_projections(query.body.as_mut(), &originals, &mut casts);
         ControlFlow::Continue(())
     }
 
