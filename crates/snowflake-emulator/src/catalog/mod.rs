@@ -573,6 +573,8 @@ impl CatalogStore {
         // Staged tables belong to a session that no longer exists after a
         // restart; a directory left behind is never picked up again.
         txn::purge(&root);
+        // A commit interrupted between its two renames left the table parked.
+        txn::recover_interrupted_swaps(&root);
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let store = Self {
             root: Arc::new(root),

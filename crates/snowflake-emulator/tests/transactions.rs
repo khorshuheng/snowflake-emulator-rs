@@ -1107,3 +1107,208 @@ async fn lock_timeout_zero_refuses_to_wait() {
 
     exec_on(&engine, &mut holder, "ROLLBACK").await;
 }
+
+/// How many staged copies of table data are still on disk.
+fn staged_copies(harness: &Harness) -> usize {
+    walk(harness.catalog().root())
+        .iter()
+        .filter(|path| {
+            path.to_string_lossy().contains(".sfemu_txn")
+                && path.to_string_lossy().ends_with(".parquet")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_refused_commit_releases_the_claims_and_the_copies() {
+    // A `COMMIT` that answers `000670` closes the transaction, so nothing is
+    // left to roll back: the claim it held and the copies it staged have to go
+    // with it, or the table stays unwritable for the rest of the session — for
+    // this session too, whose later statements claim it under a new owner.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut victim = harness.second_session();
+    let mut other = harness.second_session();
+
+    let id = begin_on(&engine, &mut victim, "victim").await;
+    exec_on(&engine, &mut victim, "INSERT INTO t VALUES (1)").await;
+    harness
+        .exec(&format!("SELECT SYSTEM$ABORT_TRANSACTION({id})"))
+        .await;
+    let error = try_exec_on(&engine, &mut victim, "COMMIT")
+        .await
+        .expect_err("an aborted transaction cannot commit");
+    assert_eq!(error.code(), "000670");
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exec_on(&engine, &mut victim, "INSERT INTO t VALUES (2)"),
+    )
+    .await
+    .expect("the session that had the transaction can write again");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exec_on(&engine, &mut other, "INSERT INTO t VALUES (3)"),
+    )
+    .await
+    .expect("another session can write");
+
+    assert_eq!(
+        values(&mut harness).await,
+        vec!["2".to_string(), "3".to_string()],
+        "the aborted transaction's row is gone"
+    );
+    assert_eq!(staged_copies(&harness), 0, "no staged copy was left behind");
+}
+
+#[tokio::test]
+async fn an_abandoned_wait_does_not_poison_the_lock_graph() {
+    // A statement that is abandoned while it waits must take its place in the
+    // wait-for graph with it: a stale edge makes the next, unrelated request look
+    // like a deadlock. Both timeouts are one-sided — a correct implementation
+    // never completes the second statement while the first holds its table — so
+    // they cannot fail on a slow machine.
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE OR REPLACE TABLE one (i INT)").await;
+    harness.exec("CREATE OR REPLACE TABLE two (i INT)").await;
+    let engine = harness.engine();
+    let mut first = harness.second_session();
+    let mut second = harness.second_session();
+
+    exec_on(&engine, &mut first, "BEGIN").await;
+    exec_on(&engine, &mut first, "INSERT INTO one VALUES (1)").await;
+    exec_on(&engine, &mut second, "BEGIN").await;
+    exec_on(&engine, &mut second, "INSERT INTO two VALUES (2)").await;
+
+    let mut abandoned = Box::pin(exec_on(&engine, &mut first, "INSERT INTO two VALUES (1)"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut abandoned)
+            .await
+            .is_err(),
+        "the statement waits for `two`"
+    );
+    drop(abandoned);
+
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(300),
+        try_exec_on(&engine, &mut second, "INSERT INTO one VALUES (2)"),
+    )
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the second statement still waits for `one`, rather than reporting a deadlock: {:?}",
+        outcome.map(|result| result.map(|_| ()).map_err(|error| error.to_string()))
+    );
+
+    exec_on(&engine, &mut first, "ROLLBACK").await;
+    exec_on(&engine, &mut second, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn a_temporary_table_does_not_block_the_permanent_one() {
+    // A temporary table belongs to one session, so its claim must not meet a
+    // permanent table of the same name, in this session or any other.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut temporary = harness.second_session();
+    let mut other = harness.second_session();
+
+    exec_on(&engine, &mut temporary, "CREATE TEMPORARY TABLE t (i INT)").await;
+    exec_on(&engine, &mut temporary, "BEGIN").await;
+    exec_on(&engine, &mut temporary, "INSERT INTO t VALUES (1)").await;
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exec_on(&engine, &mut other, "INSERT INTO t VALUES (2)"),
+    )
+    .await
+    .expect("the permanent table is a different object");
+    exec_on(&engine, &mut temporary, "ROLLBACK").await;
+
+    assert_eq!(values(&mut harness).await, vec!["2".to_string()]);
+}
+
+#[tokio::test]
+async fn a_temporary_table_can_be_written_in_a_transaction() {
+    let harness = Harness::new().await;
+    let engine = harness.engine();
+    let mut session = harness.second_session();
+    exec_on(&engine, &mut session, "CREATE TEMPORARY TABLE tt (i INT)").await;
+    exec_on(&engine, &mut session, "INSERT INTO tt VALUES (1)").await;
+
+    exec_on(&engine, &mut session, "BEGIN").await;
+    exec_on(&engine, &mut session, "INSERT INTO tt VALUES (2)").await;
+    exec_on(&engine, &mut session, "ROLLBACK").await;
+    assert_eq!(
+        rows(&exec_on(&engine, &mut session, "SELECT i FROM tt ORDER BY i").await),
+        vec![vec!["1".to_string()]]
+    );
+
+    exec_on(&engine, &mut session, "BEGIN").await;
+    exec_on(&engine, &mut session, "INSERT INTO tt VALUES (3)").await;
+    exec_on(&engine, &mut session, "COMMIT").await;
+    assert_eq!(
+        rows(&exec_on(&engine, &mut session, "SELECT i FROM tt ORDER BY i").await),
+        vec![vec!["1".to_string()], vec!["3".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_lock_timeout_that_cannot_be_represented_does_not_panic() {
+    // `LOCK_TIMEOUT` is documented as "0 to any integer (no limit)"; a value
+    // whose deadline does not fit an instant means "no deadline".
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut holder = harness.second_session();
+    let mut other = harness.second_session();
+
+    exec_on(&engine, &mut holder, "BEGIN").await;
+    exec_on(&engine, &mut holder, "INSERT INTO t VALUES (1)").await;
+    exec_on(
+        &engine,
+        &mut other,
+        "ALTER SESSION SET LOCK_TIMEOUT = 18446744073709551615",
+    )
+    .await;
+
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        try_exec_on(&engine, &mut other, "INSERT INTO t VALUES (2)"),
+    )
+    .await;
+    assert!(waited.is_err(), "it waits instead of panicking");
+
+    exec_on(&engine, &mut holder, "ROLLBACK").await;
+}
+
+#[tokio::test]
+async fn an_interrupted_commit_is_recovered_on_start() {
+    // `publish` parks the table as `<table>.sfemu-old-…` and then moves the staged
+    // copy into place. A crash between the two leaves the table missing; the next
+    // start has to put it back, and remove a parked copy whose table is present.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+
+    let root = harness.catalog().root().to_path_buf();
+    let schema = root.join("emulator_db").join("public");
+    let parked = schema.join("t.sfemu-old-0123456789abcdef0123456789abcdef");
+    std::fs::rename(schema.join("t"), &parked).unwrap();
+
+    harness.exec("CREATE TABLE other (i INT)").await;
+    let stale = schema.join("other.sfemu-old-fedcba9876543210fedcba9876543210");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("marker"), b"x").unwrap();
+
+    let mut restarted = harness.restart().await;
+    assert_eq!(
+        values(&mut restarted).await,
+        vec!["1".to_string()],
+        "the parked table is back"
+    );
+    assert!(!parked.exists(), "the parked directory was moved back");
+    assert!(!stale.exists(), "a stale copy was removed");
+}
