@@ -117,6 +117,16 @@ pub(crate) const VIEWS: Policy = Policy {
     terse: true,
 };
 
+pub(crate) const OBJECTS: Policy = Policy {
+    what: "OBJECTS",
+    default: DefaultScope::Session,
+    parents: &[Parent::Account, Parent::Database, Parent::Schema],
+    bare_schema: true,
+    starts_with: true,
+    limit: true,
+    terse: true,
+};
+
 pub(crate) const COLUMNS: Policy = Policy {
     what: "COLUMNS",
     default: DefaultScope::Session,

@@ -6,6 +6,10 @@
 
 mod common;
 
+fn rows_of(result: &snowflake_emulator::model::result::QueryResult, index: usize) -> Vec<String> {
+    rows(result).into_iter().map(|row| row[index].clone()).collect()
+}
+
 use common::{Harness, column_names, exec_on, now_rfc3339, rows, tick};
 
 #[tokio::test]
@@ -2813,4 +2817,87 @@ async fn information_schema_columns_and_describe_view() {
     assert_eq!(rows(&harness.exec("DESCRIBE VIEW \"m w\"").await)[0][0], "A");
     // And a table is still described by the table path.
     assert_eq!(rows(&harness.exec("DESCRIBE VIEW m_src").await)[0][0], "A");
+}
+
+/// `SHOW OBJECTS` lists the same objects as `SHOW TABLES` in the documented
+/// sixteen columns, and deduplicates by name when no `IN` clause pins the scope.
+#[tokio::test]
+async fn show_objects_lists_tables_and_views() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE obj_table (a INT)").await;
+    harness.exec("CREATE VIEW obj_view AS SELECT a FROM obj_table").await;
+    harness.exec("CREATE SCHEMA obj_other").await;
+    harness.exec("CREATE TABLE obj_other.same_name (a INT)").await;
+    harness.exec("CREATE TABLE same_name (a INT)").await;
+
+    let objects = harness.exec("SHOW OBJECTS").await;
+    assert_eq!(
+        column_names(&objects),
+        vec![
+            "created_on", "name", "database_name", "schema_name", "kind", "comment",
+            "cluster_by", "rows", "bytes", "owner", "retention_time", "owner_role_type",
+            "is_hybrid", "is_dynamic", "is_iceberg", "is_interactive",
+        ]
+    );
+    let object_rows = rows(&objects);
+    let kind_of = |name: &str| {
+        object_rows.iter()
+            .find(|row| row[1] == name)
+            .map(|row| row[4].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(kind_of("OBJ_TABLE"), "TABLE");
+    assert_eq!(kind_of("OBJ_VIEW"), "VIEW");
+    // With no `IN` clause the session schema is the scope, so the PUBLIC
+    // `same_name` appears once and `obj_other`'s copy does not.
+    let same: Vec<&Vec<String>> = object_rows.iter().filter(|row| row[1] == "SAME_NAME").collect();
+    assert_eq!(same.len(), 1, "{same:?}");
+    assert_eq!(same[0][3], "PUBLIC");
+    // `created_on` is a TIMESTAMP_LTZ, and `owner`/`owner_role_type` are constant.
+    let table = object_rows.iter().find(|row| row[1] == "OBJ_TABLE").expect("OBJ_TABLE");
+    assert!(table[0].ends_with(" -0800") || table[0].ends_with(" -0700"), "{table:?}");
+    assert_eq!(table[9], "EMULATOR_USER");
+    assert_eq!(table[11], "ROLE");
+
+    // `IN ACCOUNT` widens the scope, and then both same-named tables appear -
+    // the documented dedup applies only without an `IN` clause.
+    let account = harness.exec("SHOW OBJECTS IN ACCOUNT").await;
+    let same_named = rows(&account)
+        .into_iter()
+        .filter(|row| row[1] == "SAME_NAME")
+        .map(|row| row[3].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(same_named.len(), 2, "{same_named:?}");
+    // Filters share SHOW TABLES' clauses.
+    assert_eq!(rows_of(&harness.exec("SHOW OBJECTS LIKE 'obj_%'").await, 1).len(), 2);
+    assert_eq!(rows_of(&harness.exec("SHOW OBJECTS LIMIT 1").await, 1).len(), 1);
+}
+
+/// `SHOW WAREHOUSES` answers from the static warehouse model in the documented
+/// columns; `LIKE` filters the one row.
+#[tokio::test]
+async fn show_warehouses_reports_the_configured_warehouse() {
+    let mut harness = Harness::new().await;
+    let result = harness.exec("SHOW WAREHOUSES").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "name", "state", "type", "size", "min_cluster_count", "max_cluster_count",
+            "started_clusters", "running", "queued", "is_default", "is_current",
+            "auto_suspend", "auto_resume", "available", "provisioning", "quiescing",
+            "other", "created_on", "resumed_on", "updated_on", "owner", "comment",
+            "enable_query_acceleration", "query_acceleration_max_scale_factor",
+            "resource_monitor", "actives", "pendings", "failed", "suspended", "uuid",
+            "scaling_policy", "owner_role_type", "resource_constraint", "generation",
+        ]
+    );
+    let warehouse = rows(&result);
+    assert_eq!(warehouse.len(), 1);
+    assert_eq!(warehouse[0][0], "EMULATOR_WH");
+    assert_eq!(warehouse[0][1], "STARTED");
+    assert_eq!(warehouse[0][10], "Y", "is_current");
+    assert_eq!(warehouse[0][20], "EMULATOR_USER", "owner");
+    // `LIKE` filters the name; a pattern that cannot match yields no rows.
+    assert_eq!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'EMULATOR%'").await).len(), 1);
+    assert!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'nope%'").await).is_empty());
 }

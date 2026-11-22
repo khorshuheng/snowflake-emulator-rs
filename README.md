@@ -80,7 +80,11 @@ Implemented:
   naming the clause instead of being silently ignored. `SHOW VIEWS` lists view
   definitions in the documented 13 columns (`text` is the stored `SELECT`,
   `is_secure` follows the sidecar, `created_on` is a `TIMESTAMP_LTZ` in the
-  session timezone), and `SHOW COLUMNS` describes a view as well as a table: the
+  session timezone), `SHOW OBJECTS` lists the same objects in the documented
+  sixteen columns (deduplicated by name when no `IN` clause is given),
+  `SHOW WAREHOUSES` reports the configured warehouse from the static model (no
+  sizing or lifecycle is modelled, so the lifecycle timestamps are empty), and
+  `SHOW COLUMNS` describes a view as well as a table: the
   view's output columns come from planning its body, so they carry the view's own
   spelling and Snowflake types, and a view whose body no longer resolves reports
   `View '<name>' is invalid.`

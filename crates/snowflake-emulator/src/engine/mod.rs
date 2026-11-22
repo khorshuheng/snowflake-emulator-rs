@@ -807,6 +807,19 @@ impl Engine {
             // `SHOW STAGES … LIKE` has no AST node: the dialect parses it as
             // `SHOW VARIABLE STAGES` and drops the pattern, so it is read from the
             // text too.
+            if let Some(pattern) = parse_show_warehouses(piece)? {
+                let mut variable = vec![Ident::new("WAREHOUSES")];
+                if let Some(pattern) = pattern {
+                    variable.push(Ident::new(format!("{SHOW_LIKE_MARKER}{pattern}")));
+                }
+                statements.push(Statement::ShowVariable { variable });
+                or_alter_flags.push(false);
+                clone_clauses.push(None);
+                add_columns.push(Vec::new());
+                transaction_names.push(None);
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
             if let Some(pattern) = parse_show_stages(piece)? {
                 statements.push(show_stages_statement(pattern));
                 or_alter_flags.push(false);
@@ -1775,6 +1788,17 @@ impl Engine {
             Statement::ShowVariable { variable }
                 if variable
                     .first()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("WAREHOUSES")) =>
+            {
+                let pattern = variable
+                    .get(1)
+                    .and_then(|ident| ident.value.strip_prefix(SHOW_LIKE_MARKER))
+                    .map(str::to_string);
+                Ok(show_warehouses(session, pattern.as_deref()))
+            }
+            Statement::ShowVariable { variable }
+                if variable
+                    .first()
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("PARAMETERS")) =>
             {
                 // A `LIKE` filter inside a batch loses its pattern in the parse,
@@ -1816,6 +1840,16 @@ impl Engine {
             // build past the test thread's stack.
             Statement::ShowVariables { filter, .. } => {
                 Box::pin(self.show_variables(session, filter.as_ref())).await
+            }
+            Statement::ShowObjects(show_objects) => {
+                show_scope::reject_output_flags(
+                    &show_scope::OBJECTS,
+                    show_objects.terse,
+                    false,
+                    false,
+                    false,
+                )?;
+                Box::pin(self.show_objects(session, &show_objects.show_options)).await
             }
             Statement::ShowViews {
                 terse,
@@ -6944,16 +6978,32 @@ impl Engine {
         let scope = show_scope::resolve(self, session, options, policy).await?;
 
         let databases = self.scoped_databases(&scope).await;
-        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut objects: Vec<ShowObjectRow> = Vec::new();
         for database in databases {
             let schemas = self.scoped_schemas(&scope, &database).await;
             for schema in schemas {
-                rows.extend(
-                    Box::pin(self.show_tables_in_namespace(session, &database, &schema, &filters))
+                objects.extend(
+                    Box::pin(self.show_objects_in_namespace(session, &database, &schema, &filters))
                         .await?,
                 );
             }
         }
+        let mut rows: Vec<Vec<String>> = objects
+            .into_iter()
+            .map(|object| {
+                vec![
+                    object.name,
+                    object.database,
+                    object.schema,
+                    object.kind,
+                    object.comment,
+                    object.cluster_by,
+                    object.row_count.map(|count| count.to_string()).unwrap_or_default(),
+                    object.bytes.map(|bytes| bytes.to_string()).unwrap_or_default(),
+                    object.retention.map(|days| days.to_string()).unwrap_or_default(),
+                ]
+            })
+            .collect();
         rows.sort_by(|a, b| (&a[1], &a[2], &a[0]).cmp(&(&b[1], &b[2], &b[0])));
         show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
         Ok(string_result(
@@ -6974,20 +7024,32 @@ impl Engine {
     }
 
 
-    /// The `SHOW TABLES` rows of one (database, schema).
+    /// The objects of one (database, schema): tables, views, and the session's
+    /// temporary tables.
     ///
-    /// Split out of [`Self::show_tables`] and boxed by the caller: building a row
-    /// reads the table's properties and stats sidecar, and the resulting future
-    /// is large enough that inlining it into the statement dispatch overflows a
-    /// 2 MiB debug test thread.
-    async fn show_tables_in_namespace(
+    /// `SHOW TABLES` and `SHOW OBJECTS` list the same objects and differ only in
+    /// the columns they project, so the walk and the metadata reads happen once.
+    async fn show_objects_in_namespace(
         &self,
         session: &Session,
         database: &str,
         schema: &str,
         filters: &show_scope::Filters,
-    ) -> Result<Vec<Vec<String>>, EmulatorError> {
-        let mut rows = Vec::new();
+    ) -> Result<Vec<ShowObjectRow>, EmulatorError> {
+        // A view's sidecar carries its creation time and comment; a table's comes
+        // from the stats sidecar, so the two are collected separately.
+        let views: std::collections::HashMap<String, crate::catalog::ViewDefinition> = self
+            .catalog
+            .view_definitions(database, schema)
+            .await
+            .into_iter()
+            .map(|view| {
+                (
+                    crate::model::types::snowflake_name(&view.name).to_lowercase(),
+                    view,
+                )
+            })
+            .collect();
         // A temporary table belongs to its session's namespace alone, so it is
         // merged into that namespace's listing and no other.
         let in_session = database.eq_ignore_ascii_case(&session.database)
@@ -7001,16 +7063,16 @@ impl Engine {
                 tables.push(name);
             }
         }
-        // Snowflake lists views in SHOW TABLES too, with kind VIEW.
-        for view in self.catalog.view_definitions(database, schema).await {
-            let name = crate::model::types::snowflake_name(&view.name).to_lowercase();
-            if !tables.contains(&name) {
-                tables.push(name);
+        for name in views.keys() {
+            if !tables.contains(name) {
+                tables.push(name.clone());
             }
         }
+        let mut rows = Vec::new();
         for name in tables {
+            let view = views.get(&name);
             // A temporary table shadows a permanent one of the same name.
-            let temporary = if in_session {
+            let temporary = if in_session && view.is_none() {
                 session
                     .temp()
                     .table_provider(database, schema, &name)
@@ -7027,17 +7089,20 @@ impl Engine {
                 Some((properties, path)) => {
                     (Some(properties), self.catalog.stats_by_path(&path).await)
                 }
-                None => (
+                None if view.is_none() => (
                     self.catalog.table_properties(database, schema, &name).await,
                     self.catalog.table_stats(database, schema, &name).await,
                 ),
+                None => (None, None),
             };
-            // Anything registered outside the emulator's own table provider is a
-            // view in this catalog namespace.
-            let kind = properties
-                .as_ref()
-                .map(|properties| properties.label())
-                .unwrap_or("VIEW");
+            let kind = match view {
+                Some(_) => "VIEW",
+                None if properties.is_some() => properties
+                    .as_ref()
+                    .map(|properties| properties.label())
+                    .unwrap_or("VIEW"),
+                None => "VIEW",
+            };
             let properties = properties.unwrap_or_default();
             let display = properties.display(&name);
             if !keeps_name(filters.like.as_deref(), &display) {
@@ -7046,33 +7111,111 @@ impl Engine {
             if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &display) {
                 continue;
             }
-            rows.push(vec![
-                display,
-                // The catalog keys are lower-cased; Snowflake reports identifiers
-                // in their stored spelling, which for the metadata columns is the
-                // same upper-case form `SHOW DATABASES`/`SHOW SCHEMAS` use.
-                database.to_uppercase(),
-                schema.to_uppercase(),
-                kind.to_string(),
-                properties.comment.clone().unwrap_or_default(),
-                properties.cluster_by_display(),
-                stats
+            rows.push(ShowObjectRow {
+                name: display,
+                database: database.to_uppercase(),
+                schema: schema.to_uppercase(),
+                kind: kind.to_string(),
+                comment: view
+                    .and_then(|view| view.comment.clone())
+                    .or(properties.comment.clone())
+                    .unwrap_or_default(),
+                cluster_by: properties.cluster_by_display(),
+                row_count: stats.as_ref().and_then(|stats| stats.row_count),
+                bytes: stats.as_ref().and_then(|stats| stats.bytes),
+                retention: properties.data_retention_time_in_days.map(|days| days as i64),
+                created_micros: stats
                     .as_ref()
-                    .and_then(|stats| stats.row_count)
-                    .map(|count| count.to_string())
-                    .unwrap_or_default(),
-                stats
-                    .as_ref()
-                    .and_then(|stats| stats.bytes)
-                    .map(|bytes| bytes.to_string())
-                    .unwrap_or_default(),
-                properties
-                    .data_retention_time_in_days
-                    .map(|days| days.to_string())
-                    .unwrap_or_default(),
-            ]);
+                    .and_then(|stats| stats.created_micros)
+                    .or_else(|| view.and_then(|view| view.created_on.map(|millis| millis * 1000))),
+            });
         }
         Ok(rows)
+    }
+
+    /// `SHOW OBJECTS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
+    /// (`sql-reference/sql/show-objects`).
+    ///
+    /// The same objects `SHOW TABLES` lists, in the documented sixteen columns.
+    /// Objects with the same name appear once when no `IN` clause is given
+    /// (documented in the page's usage notes).
+    async fn show_objects(
+        &self,
+        session: &Session,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    ) -> Result<QueryResult, EmulatorError> {
+        let policy = &show_scope::OBJECTS;
+        let filters = show_scope::filters(policy, options)?;
+        let scope = show_scope::resolve(self, session, options, policy).await?;
+        let mut objects: Vec<ShowObjectRow> = Vec::new();
+        for database in self.scoped_databases(&scope).await {
+            for schema in self.scoped_schemas(&scope, &database).await {
+                objects.extend(
+                    Box::pin(self.show_objects_in_namespace(session, &database, &schema, &filters))
+                        .await?,
+                );
+            }
+        }
+        if options.show_in.is_none() {
+            // "Objects with the same name are only displayed once if no IN clause
+            // is used." The survivor is the first in (database, schema, name)
+            // order, so the kept row is deterministic.
+            objects.sort_by(|a, b| (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name)));
+            let mut seen = std::collections::HashSet::new();
+            objects.retain(|object| seen.insert(object.name.clone()));
+        }
+        let mut rows: Vec<Vec<String>> = objects
+            .into_iter()
+            .map(|object| {
+                let created_on = object
+                    .created_micros
+                    .and_then(chrono::DateTime::from_timestamp_micros)
+                    .map(|time| show_timestamp(time, &session.timezone))
+                    .unwrap_or_default();
+                vec![
+                    created_on,
+                    object.name,
+                    object.database,
+                    object.schema,
+                    object.kind,
+                    object.comment,
+                    object.cluster_by,
+                    object.row_count.map(|count| count.to_string()).unwrap_or_default(),
+                    object.bytes.map(|bytes| bytes.to_string()).unwrap_or_default(),
+                    "EMULATOR_USER".to_string(),
+                    object.retention.map(|days| days.to_string()).unwrap_or_default(),
+                    "ROLE".to_string(),
+                    "N".to_string(), // is_hybrid
+                    "N".to_string(), // is_dynamic
+                    "N".to_string(), // is_iceberg
+                    "N".to_string(), // is_interactive
+                ]
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a[2], &a[3], &a[1]).cmp(&(&b[2], &b[3], &b[1])));
+        show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        Ok(string_result(
+            StatementKind::Show,
+            &[
+                "created_on",
+                "name",
+                "database_name",
+                "schema_name",
+                "kind",
+                "comment",
+                "cluster_by",
+                "rows",
+                "bytes",
+                "owner",
+                "retention_time",
+                "owner_role_type",
+                "is_hybrid",
+                "is_dynamic",
+                "is_iceberg",
+                "is_interactive",
+            ],
+            rows,
+        ))
     }
 
     /// `SHOW VIEWS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
@@ -7108,7 +7251,7 @@ impl Engine {
                         continue;
                     }
                     rows.push(vec![
-                        created_on.clone(),
+                        created_on,
                         name,
                         String::new(), // reserved
                         "VIEW".to_string(),
@@ -7118,7 +7261,7 @@ impl Engine {
                         view.comment.clone().unwrap_or_default(),
                         view.sql.clone(),
                         if view.secure { "Y" } else { "N" }.to_string(),
-                        "N".to_string(), // is_materialized
+                        "N".to_string(),    // is_materialized
                         "ROLE".to_string(), // owner_role_type
                         "OFF".to_string(),  // change_tracking
                     ]);
@@ -10258,6 +10401,94 @@ impl TransactionReport {
 /// statement runs in, so this reads the shared registry. The columns are the live
 /// column set, sent even with no rows: a client reads `cursor.description` before
 /// it fetches, and an empty `SHOW` with no columns breaks it.
+/// `SHOW WAREHOUSES`: the emulator's one configured warehouse.
+///
+/// There is no warehouse model (no sizing, no lifecycle, no query accounting), so
+/// the row reports the session's warehouse in the documented 34 columns with the
+/// values a freshly created X-SMALL single-cluster warehouse has, and leaves the
+/// lifecycle timestamps empty rather than inventing them.
+fn show_warehouses(session: &Session, pattern: Option<&str>) -> QueryResult {
+    let mut rows = Vec::new();
+    if keeps_name(pattern, &session.warehouse) {
+        rows.push(vec![
+            session.warehouse.clone(), // name
+            "STARTED".to_string(),     // state
+            "STANDARD".to_string(),    // type
+            "X-SMALL".to_string(),     // size
+            "1".to_string(),           // min_cluster_count
+            "1".to_string(),           // max_cluster_count
+            "1".to_string(),           // started_clusters
+            "0".to_string(),           // running
+            "0".to_string(),           // queued
+            "Y".to_string(),           // is_default
+            "Y".to_string(),           // is_current
+            "600".to_string(),         // auto_suspend
+            "true".to_string(),        // auto_resume
+            "Y".to_string(),           // available
+            "N".to_string(),           // provisioning
+            "N".to_string(),           // quiescing
+            "0".to_string(),           // other
+            String::new(),             // created_on (no lifecycle is modelled)
+            String::new(),             // resumed_on
+            String::new(),             // updated_on
+            "EMULATOR_USER".to_string(),
+            String::new(), // comment
+            "N".to_string(),  // enable_query_acceleration
+            "8".to_string(),  // query_acceleration_max_scale_factor
+            String::new(),    // resource_monitor
+            "0".to_string(),  // actives
+            "0".to_string(),  // pendings
+            "0".to_string(),  // failed
+            "0".to_string(),  // suspended
+            String::new(),    // uuid
+            "STANDARD".to_string(), // scaling_policy
+            "ROLE".to_string(),     // owner_role_type
+            String::new(),          // resource_constraint
+            String::new(),          // generation
+        ]);
+    }
+    string_result(
+        StatementKind::Show,
+        &[
+            "name",
+            "state",
+            "type",
+            "size",
+            "min_cluster_count",
+            "max_cluster_count",
+            "started_clusters",
+            "running",
+            "queued",
+            "is_default",
+            "is_current",
+            "auto_suspend",
+            "auto_resume",
+            "available",
+            "provisioning",
+            "quiescing",
+            "other",
+            "created_on",
+            "resumed_on",
+            "updated_on",
+            "owner",
+            "comment",
+            "enable_query_acceleration",
+            "query_acceleration_max_scale_factor",
+            "resource_monitor",
+            "actives",
+            "pendings",
+            "failed",
+            "suspended",
+            "uuid",
+            "scaling_policy",
+            "owner_role_type",
+            "resource_constraint",
+            "generation",
+        ],
+        rows,
+    )
+}
+
 fn show_transactions(session: &Session) -> QueryResult {
     let reports: Vec<TransactionReport> = session
         .catalog_store()
@@ -10563,6 +10794,36 @@ fn parse_show_stages(sql: &str) -> Result<Option<Option<String>>, EmulatorError>
     Ok(Some(Some(inner.replace("''", "'"))))
 }
 
+/// `SHOW WAREHOUSES [ LIKE '<pattern>' ]` -> the `LIKE` pattern.
+///
+/// `sqlparser` has no `SHOW WAREHOUSES` node (the statement would reach DataFusion
+/// as an unsupported `SHOW VARIABLE`), so it is recognised from the text and
+/// answered from the emulator's static warehouse model, like `SHOW STAGES`.
+fn parse_show_warehouses(sql: &str) -> Result<Option<Option<String>>, EmulatorError> {
+    let text = variables::strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
+    let Some(rest) = variables::strip_keyword(text, "SHOW") else {
+        return Ok(None);
+    };
+    let Some(rest) = variables::strip_keyword(rest, "WAREHOUSES") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(None));
+    }
+    let Some(pattern) = variables::strip_keyword(rest, "LIKE") else {
+        return Ok(None);
+    };
+    let pattern = pattern.trim();
+    let inner = pattern
+        .strip_prefix('\'')
+        .and_then(|pattern| pattern.strip_suffix('\''))
+        .ok_or_else(|| {
+            EmulatorError::Sql("SHOW WAREHOUSES LIKE expects a pattern in single quotes".to_string())
+        })?;
+    Ok(Some(Some(inner.replace("''", "'"))))
+}
+
 /// The statement [`parse_show_stages`] produces.
 fn show_stages_statement(pattern: Option<String>) -> Statement {
     let mut variable = vec![Ident::new("STAGES")];
@@ -10589,6 +10850,21 @@ fn show_timestamp(time: chrono::DateTime<chrono::Utc>, timezone: &str) -> String
     time.with_timezone(&timezone)
         .format("%Y-%m-%d %H:%M:%S%.3f %z")
         .to_string()
+}
+
+/// One object as `SHOW TABLES` and `SHOW OBJECTS` describe it.
+struct ShowObjectRow {
+    name: String,
+    database: String,
+    schema: String,
+    kind: String,
+    comment: String,
+    cluster_by: String,
+    row_count: Option<i64>,
+    bytes: Option<i64>,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, in days.
+    retention: Option<i64>,
+    created_micros: Option<i64>,
 }
 
 /// The statement kind of a function command, for a describe-only request.
