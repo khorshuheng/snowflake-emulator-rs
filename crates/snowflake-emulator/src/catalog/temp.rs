@@ -322,6 +322,10 @@ impl TempStore {
         definition: FunctionDefinition,
         replace: bool,
     ) -> Result<bool, EmulatorError> {
+        // A temporary object makes this session's namespace exist for the
+        // database, which is what makes the session-aware metadata views overlay
+        // it (`SessionCatalogList::catalog`).
+        self.ensure_schema(database, schema)?;
         let key = function_schema_key(database, schema);
         let signature = definition.signature_key();
         let mut functions = self.functions.write().map_err(|_| {
@@ -370,6 +374,57 @@ impl TempStore {
             .get_mut(&function_schema_key(database, schema))
             .and_then(|schema_functions| schema_functions.remove(signature))
             .is_some()
+    }
+
+    /// Apply `change` to one session-scoped overload. `false` when it is absent.
+    pub fn update_function(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        change: impl FnOnce(&mut FunctionDefinition),
+    ) -> bool {
+        let Ok(mut functions) = self.functions.write() else {
+            return false;
+        };
+        let Some(definition) = functions
+            .get_mut(&function_schema_key(database, schema))
+            .and_then(|schema_functions| schema_functions.get_mut(signature))
+        else {
+            return false;
+        };
+        change(definition);
+        true
+    }
+
+    /// Move one session-scoped overload to a new name.
+    pub fn rename_function(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        let mut functions = self.functions.write().map_err(|_| {
+            EmulatorError::Sql("the temporary function namespace is poisoned".to_string())
+        })?;
+        let Some(schema_functions) = functions.get_mut(&function_schema_key(database, schema))
+        else {
+            // No session-scoped function of that schema: the catalog owns it.
+            return Ok(false);
+        };
+        let Some(mut moved) = schema_functions.remove(signature) else {
+            return Ok(false);
+        };
+        moved.name = new_name.to_string();
+        let destination_signature = moved.signature_key();
+        if schema_functions.contains_key(&destination_signature) {
+            // Put it back: the rename did not happen.
+            schema_functions.insert(signature.to_string(), moved);
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        schema_functions.insert(destination_signature, moved);
+        Ok(true)
     }
 
     /// Remove the temporary tables of one schema, used by `DROP SCHEMA`.

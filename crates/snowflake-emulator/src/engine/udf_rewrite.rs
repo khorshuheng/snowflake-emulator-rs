@@ -1139,6 +1139,7 @@ mod tests {
             body: body.to_string(),
             secure: false,
             memoizable: false,
+            strict: false,
             comment: None,
             created_on: None,
         }

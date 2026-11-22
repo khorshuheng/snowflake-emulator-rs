@@ -188,6 +188,7 @@ def test_information_schema_is_self_describing(connection):
     assert [row[0] for row in cursor.fetchall()] == [
         "COLUMNS",
         "DATABASES",
+        "FUNCTIONS",
         "SCHEMATA",
         "TABLES",
         "VIEWS",

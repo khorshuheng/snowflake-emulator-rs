@@ -19,7 +19,7 @@ use crate::catalog::{
     TableKind, TempStore, delta_stats,
 };
 use crate::error::EmulatorError;
-use crate::model::types::{DeclaredColumn, snowflake_type_for_arrow};
+use crate::model::types::{DeclaredColumn, SnowflakeType, snowflake_type_for_arrow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoSchemaView {
@@ -28,15 +28,17 @@ pub enum InfoSchemaView {
     Schemata,
     Views,
     Databases,
+    Functions,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
         Self::Views,
         Self::Databases,
+        Self::Functions,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +48,7 @@ impl InfoSchemaView {
             Self::Schemata => "SCHEMATA",
             Self::Views => "VIEWS",
             Self::Databases => "DATABASES",
+            Self::Functions => "FUNCTIONS",
         }
     }
 
@@ -166,6 +169,48 @@ impl InfoSchemaView {
                 text("LAST_DDL_BY"),
                 text("COMMENT"),
             ],
+            // The live `INFORMATION_SCHEMA.FUNCTIONS` column list; the columns
+            // that only describe Java/Python handlers are null here.
+            Self::Functions => vec![
+                text("FUNCTION_CATALOG"),
+                text("FUNCTION_SCHEMA"),
+                text("FUNCTION_NAME"),
+                text("FUNCTION_OWNER"),
+                text("ARGUMENT_SIGNATURE"),
+                text("DATA_TYPE"),
+                number("CHARACTER_MAXIMUM_LENGTH"),
+                number("CHARACTER_OCTET_LENGTH"),
+                number("NUMERIC_PRECISION"),
+                number("NUMERIC_PRECISION_RADIX"),
+                number("NUMERIC_SCALE"),
+                text("FUNCTION_LANGUAGE"),
+                text("FUNCTION_DEFINITION"),
+                text("VOLATILITY"),
+                text("IS_NULL_CALL"),
+                text("IS_SECURE"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("COMMENT"),
+                text("IS_EXTERNAL"),
+                text("API_INTEGRATION"),
+                text("CONTEXT_HEADERS"),
+                number("MAX_BATCH_ROWS"),
+                text("REQUEST_TRANSLATOR"),
+                text("RESPONSE_TRANSLATOR"),
+                text("COMPRESSION"),
+                text("IMPORTS"),
+                text("HANDLER"),
+                text("TARGET_PATH"),
+                text("RUNTIME_VERSION"),
+                text("PACKAGES"),
+                text("INSTALLED_PACKAGES"),
+                text("IS_MEMOIZABLE"),
+                text("EXTERNAL_ACCESS_INTEGRATIONS"),
+                text("SECRETS"),
+                text("IS_DATA_METRIC"),
+                text("IS_AGGREGATE"),
+                text("ARTIFACT_REPOSITORY"),
+            ],
             Self::Databases => vec![
                 text("DATABASE_NAME"),
                 text("DATABASE_OWNER"),
@@ -244,6 +289,7 @@ impl InformationSchemaTable {
             InfoSchemaView::Schemata => Ok(self.schemata_rows(snapshot)),
             InfoSchemaView::Views => Ok(self.view_rows(snapshot)),
             InfoSchemaView::Databases => Ok(self.database_rows(snapshot)),
+            InfoSchemaView::Functions => self.function_rows(snapshot).await,
         }
     }
 
@@ -299,6 +345,48 @@ impl InformationSchemaTable {
             }
             for view in InfoSchemaView::ALL {
                 rows.push(information_schema_table_row(database, view));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// One row per function of every schema in the database, with the session's
+    /// temporary functions merged in (they shadow a permanent signature).
+    async fn function_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                let mut definitions = self
+                    .temp
+                    .as_ref()
+                    .map(|temp| temp.function_definitions(&database.name, &schema.name))
+                    .unwrap_or_default();
+                for permanent in catalog
+                    .function_definitions(&database.name, &schema.name)
+                    .await
+                {
+                    if !definitions
+                        .iter()
+                        .any(|temporary| temporary.signature_key() == permanent.signature_key())
+                    {
+                        definitions.push(permanent);
+                    }
+                }
+                for definition in definitions {
+                    rows.push(function_row(&database.name, &schema.name, &definition));
+                }
             }
         }
         Ok(rows)
@@ -621,6 +709,112 @@ fn table_row(
     .as_array()
     .cloned()
     .unwrap_or_default()
+}
+
+/// One `INFORMATION_SCHEMA.FUNCTIONS` row, in the view's column order.
+fn function_row(
+    database: &str,
+    schema: &str,
+    definition: &crate::catalog::FunctionDefinition,
+) -> Vec<Value> {
+    let (length, precision, scale) = return_type_details(definition);
+    let yes_no = |value: bool| Value::String(if value { "YES" } else { "NO" }.to_string());
+    vec![
+        Value::String(database.to_uppercase()),
+        Value::String(schema.to_uppercase()),
+        Value::String(definition.name.clone()),
+        Value::String("EMULATOR_USER".to_string()),
+        Value::String(definition.signature_display()),
+        Value::String(definition.returns.display()),
+        length
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        length
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        precision
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        precision
+            .map(|_| Value::Number(10.into()))
+            .unwrap_or(Value::Null),
+        scale
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        Value::String("SQL".to_string()),
+        Value::String(definition.body.clone()),
+        Value::String("VOLATILE".to_string()),
+        // `STRICT` is accepted and ignored, and the live view reports that as
+        // IS_NULL_CALL = NO; the default is CALLED ON NULL INPUT = YES.
+        yes_no(!definition.strict),
+        yes_no(definition.secure),
+        definition
+            .created_on
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        definition
+            .created_on
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        definition
+            .comment
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+        yes_no(false),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        yes_no(definition.memoizable),
+        Value::Null,
+        Value::Null,
+        yes_no(false),
+        yes_no(false),
+        Value::Null,
+    ]
+}
+
+/// `CHARACTER_MAXIMUM_LENGTH` / `NUMERIC_*` of a scalar return type.
+fn return_type_details(
+    definition: &crate::catalog::FunctionDefinition,
+) -> (Option<i64>, Option<i64>, Option<i64>) {
+    use crate::catalog::FunctionReturn;
+    let FunctionReturn::Scalar { data_type } = &definition.returns else {
+        return (None, None, None);
+    };
+    let Some(parsed) = crate::catalog::parse_type_text_public(data_type) else {
+        return (None, None, None);
+    };
+    match parsed {
+        SnowflakeType::Text { length } => (
+            length
+                .map(|value| value as i64)
+                .or(Some(crate::model::types::DEFAULT_VARCHAR_LENGTH as i64)),
+            None,
+            None,
+        ),
+        SnowflakeType::Binary { length } => (
+            length
+                .map(|value| value as i64)
+                .or(Some(crate::model::types::DEFAULT_BINARY_LENGTH as i64)),
+            None,
+            None,
+        ),
+        SnowflakeType::Number { precision, scale } => {
+            (None, Some(precision as i64), Some(scale as i64))
+        }
+        SnowflakeType::Integer => (None, Some(38), Some(0)),
+        _ => (None, None, None),
+    }
 }
 
 fn information_schema_table_row(database: &DatabaseSnapshot, view: InfoSchemaView) -> Vec<Value> {

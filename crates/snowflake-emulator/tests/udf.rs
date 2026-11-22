@@ -1043,3 +1043,139 @@ async fn a_call_in_a_merge_source_is_expanded() {
         Err(error) => panic!("MERGE with a user-defined call failed: {error}"),
     }
 }
+
+#[tokio::test]
+async fn alter_and_comment_on_change_one_overload() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION f(x NUMBER, y VARCHAR) RETURNS NUMBER AS '1'")
+        .await;
+    // `COMMENT ON FUNCTION … IS …` (sqlparser cannot parse it, the scanner can).
+    harness
+        .exec("COMMENT ON FUNCTION f(NUMBER, VARCHAR) IS 'from comment on'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][9], "from comment on", "description");
+
+    harness
+        .exec("ALTER FUNCTION f(NUMBER, VARCHAR) SET COMMENT = 'from alter'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][9], "from alter");
+
+    harness
+        .exec("ALTER FUNCTION f(NUMBER, VARCHAR) SET SECURE")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][13], "Y", "is_secure");
+
+    // `RENAME TO` moves the overload, keeping its signature and comment.
+    harness
+        .exec("ALTER FUNCTION f(NUMBER, VARCHAR) RENAME TO g")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0][1], "G");
+    assert_eq!(listed[0][9], "from alter");
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION g(NUMBER, VARCHAR)").await[3].1,
+        "1"
+    );
+    assert!(
+        error(&mut harness, "DESCRIBE FUNCTION f(NUMBER, VARCHAR)")
+            .await
+            .contains("does not exist")
+    );
+
+    // The properties are on disk: they survive a restart.
+    let mut harness = harness.restart().await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][1], "G");
+    assert_eq!(listed[0][13], "Y");
+}
+
+#[tokio::test]
+async fn altering_a_missing_overload_says_so() {
+    let mut harness = Harness::new().await;
+    let message = error(&mut harness, "ALTER FUNCTION nope(NUMBER) SET SECURE").await;
+    assert!(message.contains("does not exist"), "{message}");
+    let message = error(&mut harness, "COMMENT ON FUNCTION nope() IS 'x'").await;
+    assert!(message.contains("does not exist"), "{message}");
+}
+
+#[tokio::test]
+async fn information_schema_functions_reports_a_function() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE SECURE FUNCTION info(x NUMBER(10,2), y VARCHAR) RETURNS NUMBER(10,2) \
+             COMMENT = 'note' AS 'x'",
+        )
+        .await;
+    let result = harness
+        .exec(
+            "SELECT FUNCTION_CATALOG, FUNCTION_SCHEMA, FUNCTION_NAME, ARGUMENT_SIGNATURE, \
+                    DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, FUNCTION_LANGUAGE, \
+                    VOLATILITY, IS_NULL_CALL, IS_SECURE, IS_MEMOIZABLE, IS_EXTERNAL, \
+                    IS_AGGREGATE, COMMENT, FUNCTION_DEFINITION \
+             FROM INFORMATION_SCHEMA.FUNCTIONS",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec![
+            "EMULATOR_DB".to_string(),
+            "PUBLIC".to_string(),
+            "INFO".to_string(),
+            "(X NUMBER, Y VARCHAR)".to_string(),
+            "NUMBER(10,2)".to_string(),
+            "10".to_string(),
+            "2".to_string(),
+            "SQL".to_string(),
+            "VOLATILE".to_string(),
+            "YES".to_string(),
+            "YES".to_string(),
+            "NO".to_string(),
+            "NO".to_string(),
+            "NO".to_string(),
+            "note".to_string(),
+            "x".to_string(),
+        ]]
+    );
+    // `RETURNS NULL ON NULL INPUT` is recorded where it shows: IS_NULL_CALL.
+    harness
+        .exec("CREATE FUNCTION strict_info(x NUMBER) RETURNS NUMBER STRICT AS 'x'")
+        .await;
+    let rows_ = rows(
+        &harness
+            .exec("SELECT IS_NULL_CALL FROM INFORMATION_SCHEMA.FUNCTIONS WHERE FUNCTION_NAME = 'STRICT_INFO'")
+            .await,
+    );
+    assert_eq!(rows_, vec![vec!["NO".to_string()]]);
+}
+
+#[tokio::test]
+async fn information_schema_functions_lists_a_temporary_function_for_its_session() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMP FUNCTION temp_info() RETURNS NUMBER AS '1'")
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT FUNCTION_NAME FROM INFORMATION_SCHEMA.FUNCTIONS")
+                .await
+        ),
+        vec![vec!["TEMP_INFO".to_string()]]
+    );
+    // A restart is a new session, and the row goes with it.
+    let mut harness = harness.restart().await;
+    assert!(
+        rows(
+            &harness
+                .exec("SELECT FUNCTION_NAME FROM INFORMATION_SCHEMA.FUNCTIONS")
+                .await
+        )
+        .is_empty()
+    );
+}

@@ -1567,6 +1567,8 @@ impl Engine {
         match command {
             function_parse::FunctionCommand::Create => self.create_function(session, sql).await,
             function_parse::FunctionCommand::Drop => self.drop_function(session, sql).await,
+            function_parse::FunctionCommand::Alter => self.alter_function(session, sql).await,
+            function_parse::FunctionCommand::CommentOn => self.alter_function(session, sql).await,
             function_parse::FunctionCommand::Show | function_parse::FunctionCommand::ShowUser => {
                 self.show_functions(session, sql).await
             }
@@ -1614,6 +1616,7 @@ impl Engine {
             body: parsed.body,
             secure: parsed.secure,
             memoizable: parsed.memoizable,
+            strict: parsed.strict,
             comment: parsed.comment,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
         };
@@ -1681,6 +1684,89 @@ impl Engine {
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::DropFunction,
+            "Statement executed successfully.",
+        ))
+    }
+
+    /// `ALTER FUNCTION …` and `COMMENT ON FUNCTION … IS '…'`.
+    async fn alter_function(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = match function_parse::classify(sql) {
+            Some(function_parse::FunctionCommand::CommentOn) => {
+                function_parse::parse_comment_on(sql)?
+            }
+            _ => function_parse::parse_alter(sql)?,
+        };
+        let (database, schema, name) = resolve_table_name(&parsed.target.name, session)?;
+        let signature = crate::catalog::parsed_signature_key(&name, &parsed.target.arguments);
+        let outcome = match &parsed.alteration {
+            function_parse::FunctionAlteration::Comment(comment) => {
+                let comment = comment.clone();
+                let change = |definition: &mut FunctionDefinition| {
+                    definition.comment = Some(comment.clone());
+                };
+                if session
+                    .temp()
+                    .update_function(&database, &schema, &signature, change)
+                {
+                    true
+                } else {
+                    self.catalog
+                        .update_function(&database, &schema, &name, &signature, change)
+                        .await
+                }
+            }
+            function_parse::FunctionAlteration::Secure => {
+                let change = |definition: &mut FunctionDefinition| {
+                    definition.secure = true;
+                };
+                if session
+                    .temp()
+                    .update_function(&database, &schema, &signature, change)
+                {
+                    true
+                } else {
+                    self.catalog
+                        .update_function(&database, &schema, &name, &signature, change)
+                        .await
+                }
+            }
+            function_parse::FunctionAlteration::Rename(target) => {
+                // The storage key is lower-cased; the display name follows the
+                // identifier rules, so `RENAME TO g` shows as `G`.
+                let _ = resolve_table_name(target, session)?;
+                let new_name = crate::model::ident::display_object_last(target);
+                let temporary = session
+                    .temp()
+                    .rename_function(&database, &schema, &signature, &new_name)?;
+                if temporary {
+                    true
+                } else {
+                    self.catalog
+                        .rename_function(&database, &schema, &name, &signature, &new_name)
+                        .await?
+                }
+            }
+        };
+        if !outcome {
+            let arguments = parsed
+                .target
+                .arguments
+                .iter()
+                .map(SnowflakeType::sql_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{}({arguments})",
+                crate::model::ident::display_object_last(&parsed.target.name)
+            )));
+        }
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::AlterFunction,
             "Statement executed successfully.",
         ))
     }
@@ -8081,6 +8167,9 @@ fn function_kind(command: function_parse::FunctionCommand) -> StatementKind {
             StatementKind::ShowFunctions
         }
         function_parse::FunctionCommand::Describe => StatementKind::DescribeFunction,
+        function_parse::FunctionCommand::Alter | function_parse::FunctionCommand::CommentOn => {
+            StatementKind::AlterFunction
+        }
     }
 }
 

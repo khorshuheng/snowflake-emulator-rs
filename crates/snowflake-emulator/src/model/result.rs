@@ -45,6 +45,7 @@ pub enum StatementKind {
     DropFunction,
     ShowFunctions,
     DescribeFunction,
+    AlterFunction,
     DropDatabase,
     DropSchema,
     DropStage,
@@ -131,6 +132,7 @@ impl StatementKind {
             | Self::DropView
             | Self::CreateFunction
             | Self::DropFunction
+            | Self::AlterFunction
             | Self::DropDatabase
             | Self::DropSchema
             | Self::DropStage

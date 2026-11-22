@@ -27,7 +27,7 @@ mod view;
 
 pub use function::{
     FUNCTION_DIR, FUNCTION_SIDECAR, FunctionArgument, FunctionColumn, FunctionDefinition,
-    FunctionReturn, parsed_signature_key, signature_key,
+    FunctionReturn, parse_type_text_public, parsed_signature_key, signature_key,
 };
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
 pub use semantic_view::{
@@ -939,6 +939,86 @@ impl CatalogStore {
             .unwrap_or_default();
         definitions.sort_by_key(FunctionDefinition::call_signature);
         definitions
+    }
+
+    /// Apply `change` to one overload, rewriting its sidecar. `false` when the
+    /// signature does not exist.
+    pub async fn update_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        change: impl FnOnce(&mut FunctionDefinition),
+    ) -> bool {
+        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let mut overloads = self.function_overloads(database, schema, name).await;
+        let Some(definition) = overloads
+            .iter_mut()
+            .find(|definition| definition.signature_key() == signature)
+        else {
+            return false;
+        };
+        change(definition);
+        let updated = definition.clone();
+        if FunctionDefinition::write_all(
+            &self.function_dir(database, schema, &updated.name),
+            &overloads,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        self.functions
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(signature.to_string(), updated);
+        true
+    }
+
+    /// Move one overload to a new name. The signature stays the same, so the
+    /// sidecar moves between the two name directories.
+    pub async fn rename_function(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let mut overloads = self.function_overloads(database, schema, name).await;
+        let Some(position) = overloads
+            .iter()
+            .position(|definition| definition.signature_key() == signature)
+        else {
+            return Ok(false);
+        };
+        let mut moved = overloads.remove(position);
+        moved.name = new_name.to_string();
+        let destination_signature = moved.signature_key();
+        let mut destination = self.function_overloads(database, schema, new_name).await;
+        if destination
+            .iter()
+            .any(|existing| existing.signature_key() == destination_signature)
+        {
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        destination.push(moved.clone());
+        FunctionDefinition::write_all(&self.function_dir(database, schema, name), &overloads)?;
+        FunctionDefinition::write_all(
+            &self.function_dir(database, schema, new_name),
+            &destination,
+        )?;
+        let mut all = self.functions.write().await;
+        let schema_functions = all.entry(Self::view_key(database, schema)).or_default();
+        schema_functions.remove(signature);
+        schema_functions.insert(destination_signature, moved);
+        Ok(true)
     }
 
     /// Remove one overload. `true` when it existed.

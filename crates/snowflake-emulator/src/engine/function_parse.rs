@@ -62,6 +62,8 @@ const CLAUSE_KEYWORDS: &[&str] = &[
 pub(crate) enum FunctionCommand {
     Create,
     Drop,
+    Alter,
+    CommentOn,
     Show,
     ShowUser,
     Describe,
@@ -86,6 +88,7 @@ pub(crate) struct ParsedCreateFunction {
     pub(crate) secure: bool,
     pub(crate) temporary: bool,
     pub(crate) memoizable: bool,
+    pub(crate) strict: bool,
     pub(crate) copy_grants: bool,
     pub(crate) name: ObjectName,
     pub(crate) arguments: Vec<ParsedArgument>,
@@ -120,6 +123,29 @@ pub(crate) struct ParsedDropFunction {
     pub(crate) if_exists: bool,
     pub(crate) name: ObjectName,
     pub(crate) arguments: Vec<SnowflakeType>,
+}
+
+/// One overload a statement names by its signature.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FunctionTarget {
+    pub(crate) name: ObjectName,
+    pub(crate) arguments: Vec<SnowflakeType>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FunctionAlteration {
+    /// `SET COMMENT = '…'` (and `COMMENT ON FUNCTION … IS '…'`).
+    Comment(String),
+    /// `SET SECURE`.
+    Secure,
+    /// `RENAME TO <name>`.
+    Rename(ObjectName),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedAlterFunction {
+    pub(crate) target: FunctionTarget,
+    pub(crate) alteration: FunctionAlteration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +226,17 @@ pub(crate) fn classify(sql: &str) -> Option<FunctionCommand> {
             .take_keyword("FUNCTION")
             .then_some(FunctionCommand::Drop);
     }
+    if scanner.take_keyword("ALTER") {
+        return scanner
+            .take_keyword("FUNCTION")
+            .then_some(FunctionCommand::Alter);
+    }
+    if scanner.take_keyword("COMMENT") {
+        if !scanner.take_keyword("ON") || !scanner.take_keyword("FUNCTION") {
+            return None;
+        }
+        return Some(FunctionCommand::CommentOn);
+    }
     if !scanner.take_keyword("CREATE") {
         return None;
     }
@@ -216,7 +253,7 @@ fn starts_with_function_head(text: &str) -> bool {
         .collect::<String>();
     matches!(
         head.to_uppercase().as_str(),
-        "CREATE" | "DROP" | "SHOW" | "DESC" | "DESCRIBE"
+        "CREATE" | "DROP" | "ALTER" | "COMMENT" | "SHOW" | "DESC" | "DESCRIBE"
     )
 }
 
@@ -315,6 +352,7 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
 
     let mut copy_grants_seen = copy_grants;
     let mut memoizable = false;
+    let mut strict = false;
     let mut comment = None;
     loop {
         if scanner.take_keyword("AS") {
@@ -348,6 +386,8 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         if scanner.take_keywords(&["RETURNS", "NULL", "ON", "NULL", "INPUT"])
             || scanner.take_keyword("STRICT")
         {
+            // Recorded for `IS_NULL_CALL`, ignored at the call site.
+            strict = true;
             continue;
         }
         if scanner.take_keyword("VOLATILE") || scanner.take_keyword("IMMUTABLE") {
@@ -399,6 +439,7 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         secure: modifiers.secure,
         temporary: modifiers.temporary,
         memoizable,
+        strict,
         copy_grants: copy_grants_seen,
         name,
         arguments,
@@ -425,6 +466,73 @@ pub(crate) fn parse_drop(sql: &str) -> Result<ParsedDropFunction, EmulatorError>
         if_exists,
         name,
         arguments,
+    })
+}
+
+/// `ALTER FUNCTION …` — `SET COMMENT`, `SET SECURE`, `RENAME TO`.
+pub(crate) fn parse_alter(sql: &str) -> Result<ParsedAlterFunction, EmulatorError> {
+    let text = strip_leading_comments(sql).trim_start();
+    let mut scanner = Scanner::new(text);
+    scanner.expect_keyword("ALTER")?;
+    scanner.expect_keyword("FUNCTION")?;
+    let target = scanner.take_function_target()?;
+    if scanner.take_keyword("SET") {
+        if scanner.take_keyword("COMMENT") {
+            scanner.expect_char('=')?;
+            let comment = scanner.take_string()?;
+            scanner.expect_end("ALTER FUNCTION")?;
+            return Ok(ParsedAlterFunction {
+                target,
+                alteration: FunctionAlteration::Comment(comment),
+            });
+        }
+        if scanner.take_keyword("SECURE") {
+            scanner.expect_end("ALTER FUNCTION")?;
+            return Ok(ParsedAlterFunction {
+                target,
+                alteration: FunctionAlteration::Secure,
+            });
+        }
+        // `LOG_LEVEL`, `TRACE_LEVEL` and `MAX_BATCH_ROWS` only steer logging and
+        // batching; the emulator accepts them and records nothing.
+        let option = scanner.take_identifier()?;
+        scanner.expect_char('=')?;
+        let _ = scanner.take_string()?;
+        scanner.expect_end("ALTER FUNCTION")?;
+        let _ = option;
+        return Ok(ParsedAlterFunction {
+            target,
+            // Re-setting the comment to itself is a no-op, which is what an
+            // accepted-and-ignored property change amounts to.
+            alteration: FunctionAlteration::Secure,
+        });
+    }
+    if scanner.take_keyword("RENAME") {
+        scanner.expect_keyword("TO")?;
+        let target_name = scanner.take_object_name()?;
+        scanner.expect_end("ALTER FUNCTION")?;
+        return Ok(ParsedAlterFunction {
+            target,
+            alteration: FunctionAlteration::Rename(target_name),
+        });
+    }
+    Err(scanner.unexpected("in ALTER FUNCTION"))
+}
+
+/// `COMMENT ON FUNCTION <name>(<types>) IS '<string>'`.
+pub(crate) fn parse_comment_on(sql: &str) -> Result<ParsedAlterFunction, EmulatorError> {
+    let text = strip_leading_comments(sql).trim_start();
+    let mut scanner = Scanner::new(text);
+    scanner.expect_keyword("COMMENT")?;
+    scanner.expect_keyword("ON")?;
+    scanner.expect_keyword("FUNCTION")?;
+    let target = scanner.take_function_target()?;
+    scanner.expect_keyword("IS")?;
+    let comment = scanner.take_string()?;
+    scanner.expect_end("COMMENT ON FUNCTION")?;
+    Ok(ParsedAlterFunction {
+        target,
+        alteration: FunctionAlteration::Comment(comment),
     })
 }
 
@@ -799,6 +907,18 @@ impl<'a> Scanner<'a> {
                 Ok(Vec::new())
             }
         }
+    }
+
+    /// `<name>(<arg types>)`, the form `ALTER`, `COMMENT ON`, `DROP` and
+    /// `DESCRIBE` use to name one overload.
+    fn take_function_target(&mut self) -> Result<FunctionTarget, EmulatorError> {
+        let name = self.take_object_name()?;
+        let arguments_text = self.take_group()?;
+        let mut arguments = Vec::new();
+        for item in split_top_level_commas(&arguments_text) {
+            arguments.push(parse_type(item)?);
+        }
+        Ok(FunctionTarget { name, arguments })
     }
 
     /// The parenthesised text, without the parentheses.

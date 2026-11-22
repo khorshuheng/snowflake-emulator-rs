@@ -45,6 +45,11 @@ pub struct FunctionDefinition {
     /// body on every call, so the cache the clause promises does not exist.
     #[serde(default)]
     pub memoizable: bool,
+    /// `RETURNS NULL ON NULL INPUT` / `STRICT`. Accepted and ignored, as a live
+    /// account does; `INFORMATION_SCHEMA.FUNCTIONS.IS_NULL_CALL` reports `NO`
+    /// for it, which is the only place it shows.
+    #[serde(default)]
+    pub strict: bool,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
@@ -209,6 +214,12 @@ impl FunctionDefinition {
     }
 }
 
+/// A stored type text back to a type, for callers outside this module (the
+/// information schema reports a return type's precision and length).
+pub fn parse_type_text_public(data_type: &str) -> Option<SnowflakeType> {
+    parse_type_text(data_type)
+}
+
 /// The constraint-free form of a declared type, from its rendered text.
 fn signature_type(data_type: &str) -> String {
     match parse_type_text(data_type) {
@@ -273,6 +284,7 @@ mod tests {
             body: "1".to_string(),
             secure: false,
             memoizable: false,
+            strict: false,
             comment: None,
             created_on: None,
         }
