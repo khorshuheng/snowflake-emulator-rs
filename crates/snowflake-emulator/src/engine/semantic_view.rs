@@ -1025,7 +1025,10 @@ fn resolve(name: &str, session: &Session) -> Result<(String, String, String), Em
 
 /// `SELECT … FROM SEMANTIC_VIEW(…)` is planned as a table; the projection of the
 /// expanded derived table is `SelectItem`s of the requested names.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the parameter types are what keeps `SelectItem` and `TableWithJoins` imported"
+)]
 fn unused(items: &[SelectItem], tables: &[TableWithJoins]) {
     let _ = (items, tables);
 }

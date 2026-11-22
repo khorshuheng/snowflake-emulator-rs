@@ -2,6 +2,35 @@
 resolver = "3"
 members = ["crates/snowflake-emulator"]
 
+# Lints every workspace crate opts into with `[lints] workspace = true`. The set
+# is deliberately small: each entry is here because it catches a defect class
+# this repository has already shipped, and each one is currently clean, so
+# `make clippy` (`-D warnings`) stays green and a new finding is attributable.
+#
+# Deferred until the module that owns them is cleaned up: `unwrap_used`,
+# `expect_used` and `panic` (the ~61 production sites in `src/` are mostly
+# infallible constants and lock poisoning, so their value is a module-by-module
+# decision) and the `cast_*` family (606 sites, enable per module).
+[workspace.lints.rust]
+# A dependency no target uses is dead weight in the lock file and the build.
+unused_crate_dependencies = "deny"
+
+[workspace.lints.clippy]
+# Suppression has to say why, or it rots into a permanent blanket.
+allow_attributes_without_reason = "deny"
+# Leftovers from debugging must not reach a commit.
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+# The server reports through `tracing`, and only `main` may end the process.
+exit = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+# A function returning `Result` must not abort the task instead.
+panic_in_result_fn = "deny"
+# Comparing against a float constant is almost always a NaN or exactness bug.
+float_cmp_const = "deny"
+
 [profile.dev]
 # A test binary embeds the whole library plus DataFusion's debug info: 1.74 GB,
 # of which 181 MB is `.text` (`.debug_str` alone is 716 MB). `cargo test` links

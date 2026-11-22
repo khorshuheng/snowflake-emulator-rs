@@ -1,3 +1,12 @@
+//! Process entry point. Printing the usage text and exiting on `--help` is this
+//! binary's job, so the two lints that ban those anywhere else are allowed here
+//! and nowhere else.
+#![allow(
+    clippy::print_stdout,
+    clippy::exit,
+    reason = "the CLI prints its usage and exits on --help"
+)]
+
 use snowflake_emulator::config::AppConfig;
 use snowflake_emulator::state::AppState;
 use tracing::info;

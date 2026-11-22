@@ -1088,7 +1088,10 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(clippy::enum_variant_names)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "the variants are named for the Snowflake aggregates they implement"
+)]
 pub enum ArrayAggregate {
     ArrayAgg,
     ArrayUniqueAgg,

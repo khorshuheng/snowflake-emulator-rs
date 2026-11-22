@@ -125,7 +125,10 @@ fn internal_execution() -> bool {
 }
 
 /// Read/write guards held for one statement. Dropping the value releases them.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the guards exist for their Drop impl; neither variant nor field is ever read"
+)]
 enum TableLocks {
     None,
     Held {
@@ -831,7 +834,6 @@ impl Engine {
     // The DDL side of a statement (the `OR ALTER` and `CLONE` recoveries, and the
     // `ADD COLUMN IF NOT EXISTS` names) arrives as separate slices the caller
     // already has; bundling them would only move the unpacking elsewhere.
-    #[allow(clippy::too_many_arguments)]
     async fn run_statement(
         &self,
         session: &mut Session,
@@ -868,7 +870,6 @@ impl Engine {
 
     /// Run the statements of one request statement, including the ordering and
     /// validation a rewrite needs.
-    #[allow(clippy::too_many_arguments)]
     async fn run_piece(
         &self,
         session: &mut Session,
@@ -1740,7 +1741,6 @@ impl Engine {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_database(
         &self,
         session: &Session,
@@ -1814,7 +1814,6 @@ impl Engine {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_schema(
         &self,
         session: &Session,
@@ -2458,7 +2457,6 @@ impl Engine {
         self.catalog.table_provider(database, schema, table).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_table_target(
         &self,
         session: &Session,
@@ -2481,7 +2479,10 @@ impl Engine {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the arguments are the statement context the caller already holds; bundling them would only move the unpacking"
+    )]
     async fn create_table_from_batches_target(
         &self,
         session: &Session,
@@ -2999,7 +3000,6 @@ impl Engine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn update_table_metadata(
         &self,
         session: &Session,
@@ -3155,7 +3155,6 @@ impl Engine {
     /// The new definition is created under a temporary name, the rows are copied
     /// with the projection, and the old table is replaced only after the copy
     /// succeeds.
-    #[allow(clippy::too_many_arguments)]
     async fn rebuild_table(
         &self,
         session: &mut Session,
@@ -4419,7 +4418,6 @@ impl Engine {
     /// The sequence is seeded from the column maximum the first time it is used,
     /// then advanced in memory, so two sessions inserting at the same time cannot
     /// draw the same value.
-    #[allow(clippy::too_many_arguments)]
     async fn reserve_identity_block(
         &self,
         session: &mut Session,

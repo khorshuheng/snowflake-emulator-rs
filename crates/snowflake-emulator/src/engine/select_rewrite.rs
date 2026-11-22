@@ -4060,7 +4060,6 @@ fn order_by_keys(order_by: Option<&OrderBy>) -> Vec<OrderByExpr> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_row_limit(
     session: &Session,
     query: &mut Query,

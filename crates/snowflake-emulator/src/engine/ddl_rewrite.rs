@@ -380,7 +380,10 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
 /// but `sqlparser` only reads the clause for other dialects. The words are
 /// blanked out here and the column names are returned per statement, so
 /// `ALTER TABLE` can treat those columns as "add if absent".
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "the return is the documented (rewritten SQL, per-statement added columns) shape"
+)]
 pub fn rewrite_alter_add_column_if_not_exists(sql: &str) -> Option<(String, Vec<Vec<String>>)> {
     let statements = split_statements(sql)?;
     let mut changed = false;

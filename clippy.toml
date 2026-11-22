@@ -1,0 +1,9 @@
+# Clippy configuration for the workspace. Kept beside the manifest rather than
+# per crate: every crate inherits the same thresholds through `[lints]`.
+
+# `create_table_target`, `run_piece` and friends take one argument per piece of
+# statement context the caller already holds; bundling them would only move the
+# unpacking into a struct defined next to the function. 10 keeps the 26
+# hand-written `#[allow(clippy::too_many_arguments)]` out of the source while
+# still refusing the next growth.
+too-many-arguments-threshold = 10

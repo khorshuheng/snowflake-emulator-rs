@@ -112,7 +112,6 @@ impl TempStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_table_from_batches(
         &self,
         database: &str,
@@ -140,7 +139,6 @@ impl TempStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn clone_table(
         &self,
         database: &str,
@@ -195,7 +193,6 @@ impl TempStore {
     }
 
     /// Move a temporary table to another name (or schema) inside this session.
-    #[allow(clippy::too_many_arguments)]
     pub async fn move_table(
         &self,
         from_database: &str,

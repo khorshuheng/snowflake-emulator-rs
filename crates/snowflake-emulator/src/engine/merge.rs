@@ -679,7 +679,6 @@ fn counts(result: &QueryResult, action: &str) -> Result<(u64, u64, u64), Emulato
 /// existing insert path does the writing: it maps the planner columns onto the
 /// storage schema (including the hidden offsets), enforces `NOT NULL` and
 /// `CHECK`, and commits one Delta version.
-#[allow(clippy::too_many_arguments)]
 async fn write_back(
     engine: &Engine,
     session: &mut Session,
@@ -759,7 +758,10 @@ async fn write_back(
 
 /// One `WHEN NOT MATCHED … THEN INSERT` clause: the source rows with no match,
 /// carrying the clause's values and, for the columns it omits, their defaults.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments are the statement context the caller already holds; bundling them would only move the unpacking"
+)]
 async fn insert_branch(
     engine: &Engine,
     session: &mut Session,
@@ -862,7 +864,6 @@ fn conditions_for_clause(clause: &InsertClause, earlier: &str) -> String {
 
 /// The value of a column the `INSERT` clause does not list: its declared
 /// default, the next `AUTOINCREMENT` value, or `NULL`.
-#[allow(clippy::too_many_arguments)]
 async fn omitted_value(
     engine: &Engine,
     session: &mut Session,

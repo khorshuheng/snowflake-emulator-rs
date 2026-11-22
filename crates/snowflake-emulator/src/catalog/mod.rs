@@ -1526,7 +1526,6 @@ impl CatalogStore {
     /// The copy is staged next to the target and swapped in only after it opens
     /// successfully, so `OR REPLACE` never destroys the existing table (or the
     /// source, when it is the same object) before the replacement exists.
-    #[allow(clippy::too_many_arguments)]
     pub async fn clone_table(
         &self,
         database: &str,
@@ -1935,7 +1934,6 @@ impl CatalogStore {
 
     /// Move a table's directory and registration to a new name, database, or
     /// schema. `properties` carries the new display name.
-    #[allow(clippy::too_many_arguments)]
     pub async fn move_table(
         &self,
         from_database: &str,
@@ -2323,7 +2321,6 @@ impl CatalogStore {
 
     /// Re-register both tables after a failed swap (their directories and
     /// sidecars have been restored by the caller).
-    #[allow(clippy::too_many_arguments)]
     async fn restore_swap_registrations(
         &self,
         schema_provider: &Arc<dyn datafusion::catalog::SchemaProvider>,
@@ -2401,7 +2398,6 @@ impl CatalogStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_table_from_batches(
         &self,
         database: &str,

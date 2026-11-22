@@ -433,7 +433,6 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn copy_from_stage(
         &self,
         session: &mut Session,
@@ -623,7 +622,6 @@ impl Engine {
         Ok(copy_report(report))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn load_from_query(
         &self,
         session: &mut Session,
@@ -1234,7 +1232,6 @@ impl UnloadPlan<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn write_unload_file(
     stage: &ResolvedStage,
     index: usize,

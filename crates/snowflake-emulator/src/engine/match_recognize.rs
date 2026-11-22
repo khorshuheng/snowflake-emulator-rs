@@ -318,7 +318,6 @@ fn repeat(
     position: usize,
     acc: &mut Vec<(usize, usize)>,
 ) -> Result<Option<usize>, EmulatorError> {
-    #[allow(clippy::too_many_arguments)]
     fn go(
         members: &mut Members<'_>,
         inner: &Pattern,

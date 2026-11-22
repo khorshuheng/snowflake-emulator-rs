@@ -380,7 +380,6 @@ impl Drop for Session {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_context(
     catalog: &Arc<CatalogStore>,
     temp: &Arc<TempStore>,

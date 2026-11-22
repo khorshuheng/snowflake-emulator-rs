@@ -5,7 +5,10 @@
 //! lives in `tests/connector/` instead.
 
 // Each test binary compiles this module, so not every helper is used everywhere.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "every test binary compiles this module and uses a different subset"
+)]
 
 use std::sync::Arc;
 

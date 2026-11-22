@@ -169,7 +169,10 @@ fn plain_args(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Ve
 }
 
 /// Unused today, kept so `Ident`/`ObjectName` stay imported for the match above.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the signature is what keeps `ObjectName` and `Ident` imported for the match above"
+)]
 fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(|part| part.as_ident())
 }

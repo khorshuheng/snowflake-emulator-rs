@@ -1281,7 +1281,6 @@ fn object_name_last(name: &ObjectName) -> String {
 /// Every visible column takes part, plus the hidden `TIMESTAMP_TZ` offsets, so a
 /// row is selected exactly rather than through a predicate the planner might
 /// rewrite.
-#[allow(clippy::too_many_arguments)]
 async fn identity_delete(
     engine: &crate::engine::Engine,
     session: &mut crate::engine::session::Session,
