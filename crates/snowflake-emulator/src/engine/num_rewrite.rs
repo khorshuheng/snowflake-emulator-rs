@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
-    SelectItem, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
+    SelectItem, Statement, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -120,12 +120,9 @@ impl VisitorMut for NumVisitor {
                 {
                     match num_semantics::positional_number(text) {
                         PositionalNumber::Value(positional) => *text = positional,
-                        PositionalNumber::TooLarge => {
-                            return ControlFlow::Break(EmulatorError::NumberOutOfRange(
-                                text.clone(),
-                            ));
-                        }
-                        PositionalNumber::NotExponent => {}
+                        // A value no `NUMBER` can hold stays as written; the
+                        // numeric cast then reports the range error.
+                        PositionalNumber::Float | PositionalNumber::NotExponent => {}
                     }
                 }
             }
@@ -173,12 +170,14 @@ impl VisitorMut for NumVisitor {
                 };
                 match num_semantics::positional_number(text) {
                     PositionalNumber::Value(positional) => *text = positional,
-                    PositionalNumber::TooLarge => {
-                        return ControlFlow::Break(EmulatorError::NumberOutOfRange(text.clone()));
+                    // An exponent literal that no `NUMBER` can hold is a FLOAT
+                    // in Snowflake (`1e308`, `1e40`, `1.2e-39`).
+                    PositionalNumber::Float => {
+                        *expr = double_literal(text);
                     }
                     PositionalNumber::NotExponent => {
                         if num_semantics::literal_precision_scale(text).is_none() {
-                            return ControlFlow::Break(EmulatorError::NumberOutOfRange(
+                            return ControlFlow::Break(EmulatorError::IntegerLiteralOutOfRange(
                                 text.clone(),
                             ));
                         }
@@ -188,6 +187,21 @@ impl VisitorMut for NumVisitor {
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// `CAST('<text>' AS DOUBLE)`: the text form, because the planner would re-read
+/// an exponent literal beyond `NUMBER` range with the same rejection.
+fn double_literal(text: &str) -> Expr {
+    Expr::Cast {
+        expr: Box::new(Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(text.to_string()),
+            span: datafusion::sql::sqlparser::tokenizer::Span::empty(),
+        })),
+        data_type: DataType::Double(ExactNumberInfo::None),
+        format: None,
+        kind: CastKind::Cast,
+        array: false,
     }
 }
 
@@ -570,14 +584,13 @@ fn wrap_integer_literal(expr: Expr) -> Expr {
     let Some((precision, scale)) = num_semantics::literal_precision_scale(text) else {
         return expr;
     };
-    if scale != 0 {
-        // Decimal literals already plan as `Decimal128(p,s)`.
-        return expr;
-    }
     Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(expr),
-        data_type: DataType::Numeric(ExactNumberInfo::PrecisionAndScale(u64::from(precision), 0)),
+        data_type: DataType::Numeric(ExactNumberInfo::PrecisionAndScale(
+            u64::from(precision),
+            i64::from(scale),
+        )),
         format: None,
         array: false,
     }
@@ -789,15 +802,20 @@ mod tests {
     }
 
     #[test]
-    fn literals_beyond_number_38_report_a_range_error() {
-        // 1e40 needs 41 digits and 1e308 needs 309, which no NUMBER can hold.
+    fn literals_beyond_number_38_become_floats_and_integers_are_rejected() {
+        // An exponent value no NUMBER can hold is a FLOAT, as live Snowflake
+        // reports for `1e40`, `1e308` and `1.2e-39`.
         for sql in ["SELECT 1e40", "SELECT 1e308", "SELECT 1e-39"] {
-            let error = try_rewrite(sql).expect_err("out of range");
-            assert_eq!(error.code(), "100046");
-            assert_eq!(error.sql_state(), "22003");
+            assert!(
+                rewrite(sql).contains("AS DOUBLE"),
+                "{sql} should have become a FLOAT"
+            );
         }
-        // A plain 39-digit integer is out of range too.
-        assert!(try_rewrite("SELECT 1234567890123456789012345678901234567890").is_err());
+        // A plain 39-digit integer literal is out of range (001067/42601).
+        let error = try_rewrite("SELECT 1234567890123456789012345678901234567890")
+            .expect_err("out of range");
+        assert_eq!(error.code(), "001067");
+        assert_eq!(error.sql_state(), "42601");
     }
 
     #[test]
@@ -847,9 +865,12 @@ mod tests {
         );
         // A non-numeric cast target keeps its literal.
         assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
-        // Out-of-range exponent values still fail...
-        let error = try_rewrite("SELECT '1e40'::NUMBER(38,0)").expect_err("out of range");
-        assert_eq!(error.code(), "100046");
+        // Text that no NUMBER can hold keeps its text; the cast reports the
+        // range error when it runs.
+        assert_eq!(
+            rewrite("SELECT '1e40'::NUMBER(38,0)"),
+            "SELECT '1e40'::NUMERIC(38,0)"
+        );
         // ...but text that is not a number is left for the cast to reject,
         // even when it contains an `e` (the word "number" does).
         assert_eq!(
@@ -906,8 +927,14 @@ mod tests {
             rewrite("SELECT MOD(3, 2)"),
             "SELECT sf_num_mod(CAST(3 AS NUMERIC(1,0)), CAST(2 AS NUMERIC(1,0)))"
         );
-        assert_eq!(rewrite("SELECT SIGN(-2.5)"), "SELECT sf_num_sign(-2.5)");
-        assert_eq!(rewrite("SELECT SQUARE(3.15)"), "SELECT sf_num_square(3.15)");
+        assert_eq!(
+            rewrite("SELECT SIGN(-2.5)"),
+            "SELECT sf_num_sign(-CAST(2.5 AS NUMERIC(2,1)))"
+        );
+        assert_eq!(
+            rewrite("SELECT SQUARE(3.15)"),
+            "SELECT sf_num_square(CAST(3.15 AS NUMERIC(3,2)))"
+        );
         assert_eq!(
             rewrite("SELECT FACTORIAL(5)"),
             "SELECT sf_num_factorial(CAST(5 AS NUMERIC(1,0)))"
@@ -934,7 +961,7 @@ mod tests {
         // `TRUNCATE` is a synonym for `TRUNC`, and both are scale-aware.
         assert_eq!(
             rewrite("SELECT TRUNCATE(3.14, 1)"),
-            "SELECT sf_num_trunc(3.14, 1)"
+            "SELECT sf_num_trunc(CAST(3.14 AS NUMERIC(3,2)), 1)"
         );
     }
 
@@ -942,33 +969,36 @@ mod tests {
     fn rounding_functions_are_rewritten() {
         assert_eq!(
             rewrite("SELECT CEIL(135.135, 1)"),
-            "SELECT sf_num_ceil(135.135, 1)"
+            "SELECT sf_num_ceil(CAST(135.135 AS NUMERIC(6,3)), 1)"
         );
         assert_eq!(
             rewrite("SELECT FLOOR(135.135, -2)"),
-            "SELECT sf_num_floor(135.135, -2)"
+            "SELECT sf_num_floor(CAST(135.135 AS NUMERIC(6,3)), -2)"
         );
         // The one-argument forms are `CEIL(x TO NoDateTime)` in the AST.
-        assert_eq!(rewrite("SELECT CEIL(-1.9)"), "SELECT sf_num_ceil(-1.9, 0)");
+        assert_eq!(
+            rewrite("SELECT CEIL(-1.9)"),
+            "SELECT sf_num_ceil(-CAST(1.9 AS NUMERIC(2,1)), 0)"
+        );
         assert_eq!(
             rewrite("SELECT FLOOR(-1.1)"),
-            "SELECT sf_num_floor(-1.1, 0)"
+            "SELECT sf_num_floor(-CAST(1.1 AS NUMERIC(2,1)), 0)"
         );
         assert_eq!(
             rewrite("SELECT ROUND(135.135)"),
-            "SELECT sf_num_round(135.135, 0)"
+            "SELECT sf_num_round(CAST(135.135 AS NUMERIC(6,3)), 0)"
         );
         assert_eq!(
             rewrite("SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')"),
-            "SELECT sf_num_round(2.5, 0, 'HALF_TO_EVEN')"
+            "SELECT sf_num_round(CAST(2.5 AS NUMERIC(2,1)), 0, 'HALF_TO_EVEN')"
         );
         assert_eq!(
             rewrite("SELECT ROUND(EXPR => -2.5, SCALE => 0)"),
-            "SELECT sf_num_round(-2.5, 0)"
+            "SELECT sf_num_round(-CAST(2.5 AS NUMERIC(2,1)), 0)"
         );
         assert_eq!(
             rewrite("SELECT TRUNC(-9.6)"),
-            "SELECT sf_num_trunc(-9.6, 0)"
+            "SELECT sf_num_trunc(-CAST(9.6 AS NUMERIC(2,1)), 0)"
         );
         // The temporal overload is `DATE_TRUNC`.
         assert_eq!(

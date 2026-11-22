@@ -293,10 +293,9 @@ impl ScalarUDFImpl for StrUdf {
                             counts.value(row),
                             inserts.value(row),
                         ) {
-                            (Some(base), Some(position), Some(count), Some(insert)) => Some(
-                                str_semantics::insert_replace(base, position, count, insert)
-                                    .map_err(DataFusionError::Execution)?,
-                            ),
+                            (Some(base), Some(position), Some(count), Some(insert)) => {
+                                Some(str_semantics::insert_replace(base, position, count, insert))
+                            }
                             _ => None,
                         },
                     );
@@ -357,15 +356,18 @@ impl ScalarUDFImpl for StrUdf {
                 let values = text_column(&arrays[0])?;
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
-                    // Both functions return the code point of the first character
-                    // and `0` for an empty string (`functions/ascii`,
-                    // `functions/unicode`). The docs only state the ASCII result
-                    // for ASCII input; see docs/string-functions.md §12.
-                    output.push(
-                        values
-                            .value(row)
-                            .map(|value| value.chars().next().map_or(0, |c| c as i64)),
-                    );
+                    // `ASCII` returns the first *byte*'s code (`ASCII('é')` is
+                    // 195, the first byte of its UTF-8 encoding), `UNICODE` the
+                    // first character's code point (233). Both are 0 for an
+                    // empty string. Probed on a live account.
+                    let ascii = self.function == StrFunction::Ascii;
+                    output.push(values.value(row).map(|value| {
+                        if ascii {
+                            value.as_bytes().first().copied().map_or(0, i64::from)
+                        } else {
+                            value.chars().next().map_or(0, |c| c as i64)
+                        }
+                    }));
                 }
                 Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
             }
@@ -699,12 +701,10 @@ impl ScalarUDFImpl for StrUdf {
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     output.push(match counts.value(row) {
-                        Some(count) if count < 0 => {
-                            return Err(DataFusionError::Execution(format!(
-                                "SPACE argument {count} must not be negative"
-                            )));
-                        }
+                        // A negative count is the empty string, not an error
+                        // (live: `SPACE(-1)` is `''`).
                         Some(count) => {
+                            let count = count.max(0);
                             // Snowflake caps a VARCHAR value at 16 MiB; without
                             // a guard `SPACE(2000000000)` asks for 2 GB.
                             if count as u64 > MAX_TEXT_BYTES {
@@ -1540,7 +1540,9 @@ mod tests {
             vec![strings(vec![Some("A"), Some("é"), Some("")])],
         )
         .unwrap();
-        assert_eq!(numbers(ascii), vec![Some(65), Some(233), Some(0)]);
+        // `ASCII` is the first *byte* (`é` is 0xC3 0xA9 in UTF-8); `UNICODE` is
+        // the code point. Both probed on a live account.
+        assert_eq!(numbers(ascii), vec![Some(65), Some(195), Some(0)]);
         let unicode = run(
             StrFunction::Unicode,
             vec![strings(vec![Some("A"), Some("é"), Some("")])],
@@ -1558,14 +1560,16 @@ mod tests {
     }
 
     #[test]
-    fn space_rejects_negative_counts() {
+    fn space_clamps_negative_counts_to_empty() {
         let out = run(StrFunction::Space, vec![ints(vec![Some(3)])]).unwrap();
         assert_eq!(text(out), vec![Some("   ".to_string())]);
-        assert!(run(StrFunction::Space, vec![ints(vec![Some(-1)])]).is_err());
+        // Live: `SPACE(-1)` is the empty string.
+        let out = run(StrFunction::Space, vec![ints(vec![Some(-1)])]).unwrap();
+        assert_eq!(text(out), vec![Some(String::new())]);
     }
 
     #[test]
-    fn insert_reports_out_of_range_positions() {
+    fn insert_clamps_out_of_range_positions() {
         let out = run(
             StrFunction::Insert,
             vec![
@@ -1577,18 +1581,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text(out), vec![Some("aXYef".to_string())]);
-        assert!(
-            run(
-                StrFunction::Insert,
-                vec![
-                    strings(vec![Some("abcdef")]),
-                    ints(vec![Some(0)]),
-                    ints(vec![Some(0)]),
-                    strings(vec![Some("XY")]),
-                ],
-            )
-            .is_err()
-        );
+        // Position 0 prepends and deletes nothing (live: `INSERT('abcdef',0,0,'XY')`
+        // is `XYabcdef`).
+        let out = run(
+            StrFunction::Insert,
+            vec![
+                strings(vec![Some("abcdef")]),
+                ints(vec![Some(0)]),
+                ints(vec![Some(0)]),
+                strings(vec![Some("XY")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text(out), vec![Some("XYabcdef".to_string())]);
     }
 
     #[test]

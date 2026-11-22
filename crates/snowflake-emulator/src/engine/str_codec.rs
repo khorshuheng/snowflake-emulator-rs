@@ -12,7 +12,9 @@
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine as _;
-use datafusion::arrow::array::{Array, ArrayRef, BinaryArray, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, Int64Array, StringArray, UInt64Array,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
@@ -185,9 +187,8 @@ impl ScalarUDFImpl for CodecUdf {
             | CodecFunction::Sha2Binary
             | CodecFunction::Compress
             | CodecFunction::DecompressBinary => DataType::Binary,
-            CodecFunction::Md5NumberLower64
-            | CodecFunction::Md5NumberUpper64
-            | CodecFunction::Hash => DataType::Int64,
+            CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 => DataType::UInt64,
+            CodecFunction::Hash => DataType::Int64,
             _ => DataType::Utf8,
         })
     }
@@ -383,14 +384,15 @@ impl ScalarUDFImpl for CodecUdf {
                     let digest = md5::Md5::digest(input);
                     text.push(Some(hex::encode(digest)));
                     binary.push(Some(digest.to_vec()));
+                    // The digest bytes are reinterpreted as an unsigned 64-bit
+                    // integer and returned as a positive fixed-point value:
+                    // live Snowflake answers `MD5_NUMBER_LOWER64('x')` with
+                    // 17710500428000290726, which no `Int64` can hold.
                     numbers.push(Some(match self.function {
-                        // The digest bytes are reinterpreted as an unsigned
-                        // 64-bit integer; see docs/string-functions.md §13 for
-                        // the sign caveat above 2^63-1.
                         CodecFunction::Md5NumberUpper64 => {
-                            u64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) as i64
+                            u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
                         }
-                        _ => u64::from_be_bytes(digest[8..].try_into().expect("8 bytes")) as i64,
+                        _ => u64::from_be_bytes(digest[8..].try_into().expect("8 bytes")),
                     }));
                 }
                 match self.function {
@@ -398,7 +400,7 @@ impl ScalarUDFImpl for CodecUdf {
                         Ok(ColumnarValue::Array(Arc::new(binary_array(binary))))
                     }
                     CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 => {
-                        Ok(ColumnarValue::Array(Arc::new(Int64Array::from(numbers))))
+                        Ok(ColumnarValue::Array(Arc::new(UInt64Array::from(numbers))))
                     }
                     _ => Ok(ColumnarValue::Array(Arc::new(StringArray::from(text)))),
                 }
@@ -1166,6 +1168,19 @@ mod tests {
             .collect()
     }
 
+    fn unsigned_numbers(value: &ColumnarValue) -> Vec<Option<u64>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected an array");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("expected UInt64");
+        (0..array.len())
+            .map(|row| (!array.is_null(row)).then(|| array.value(row)))
+            .collect()
+    }
+
     fn numbers(value: &ColumnarValue) -> Vec<Option<i64>> {
         let ColumnarValue::Array(array) = value else {
             panic!("expected an array");
@@ -1378,11 +1393,12 @@ mod tests {
             vec![strings(vec![Some("abc")])],
         )
         .unwrap();
+        // Unsigned, so a digest half above 2^63-1 stays positive.
         assert_eq!(
-            numbers(&lower),
-            vec![Some(
-                u64::from_be_bytes([0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72]) as i64
-            )]
+            unsigned_numbers(&lower),
+            vec![Some(u64::from_be_bytes([
+                0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72
+            ]))]
         );
         let upper = run(
             CodecFunction::Md5NumberUpper64,
@@ -1390,10 +1406,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            numbers(&upper),
-            vec![Some(
-                u64::from_be_bytes([0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0]) as i64
-            )]
+            unsigned_numbers(&upper),
+            vec![Some(u64::from_be_bytes([
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0
+            ]))]
         );
     }
 

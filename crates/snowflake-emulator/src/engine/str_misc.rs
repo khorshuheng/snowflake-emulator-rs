@@ -33,6 +33,7 @@ pub enum MiscFunction {
     SoundexP123,
     ParseUrl,
     ParseIp,
+    Translate,
 }
 
 impl MiscFunction {
@@ -45,6 +46,7 @@ impl MiscFunction {
             Self::SoundexP123 => "sf_misc_soundex_p123",
             Self::ParseUrl => "sf_misc_parse_url",
             Self::ParseIp => "sf_misc_parse_ip",
+            Self::Translate => "sf_misc_translate",
         }
     }
 
@@ -57,6 +59,7 @@ impl MiscFunction {
             "sf_misc_soundex_p123" => Self::SoundexP123,
             "sf_misc_parse_url" => Self::ParseUrl,
             "sf_misc_parse_ip" => Self::ParseIp,
+            "sf_misc_translate" => Self::Translate,
             _ => return None,
         })
     }
@@ -68,6 +71,7 @@ impl MiscFunction {
             Self::RtrimmedLength | Self::Soundex | Self::SoundexP123 => (1, Some(1)),
             Self::ParseUrl => (1, Some(2)),
             Self::ParseIp => (1, Some(1)),
+            Self::Translate => (3, Some(3)),
         }
     }
 }
@@ -164,6 +168,46 @@ impl ScalarUDFImpl for MiscUdf {
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     output.push(values.value(row).map(|value| soundex(value, keep_second)));
+                }
+                text_output(output, &arrays[0])
+            }
+            MiscFunction::Translate => {
+                // Snowflake needs one substitution character per source
+                // character; a longer target alphabet is an error rather than a
+                // silent truncation (probed: `TRANSLATE('abc','ab','xyz')` raises
+                // "String '(target alphabet)' is too long and would be
+                // truncated").
+                let sources = text_column(&arrays[0])?;
+                let froms = text_column(&arrays[1])?;
+                let tos = text_column(&arrays[2])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    match (sources.value(row), froms.value(row), tos.value(row)) {
+                        (Some(source), Some(from), Some(to)) => {
+                            let from: Vec<char> = from.chars().collect();
+                            let to: Vec<char> = to.chars().collect();
+                            if to.len() > from.len() {
+                                return Err(crate::error::EmulatorError::too_long_datafusion(
+                                    "(target alphabet)",
+                                ));
+                            }
+                            let mut translated = String::with_capacity(source.len());
+                            for character in source.chars() {
+                                match from.iter().position(|candidate| *candidate == character) {
+                                    // A source character past the target alphabet
+                                    // is removed (`functions/translate`).
+                                    Some(index) => {
+                                        if let Some(replacement) = to.get(index) {
+                                            translated.push(*replacement);
+                                        }
+                                    }
+                                    None => translated.push(character),
+                                }
+                            }
+                            output.push(Some(translated));
+                        }
+                        _ => output.push(None),
+                    }
                 }
                 text_output(output, &arrays[0])
             }
@@ -472,6 +516,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         MiscFunction::SoundexP123,
         MiscFunction::ParseUrl,
         MiscFunction::ParseIp,
+        MiscFunction::Translate,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(MiscUdf { function }))
@@ -483,6 +528,7 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         MiscFunction::EditDistance | MiscFunction::RtrimmedLength => SnowflakeType::Integer,
         MiscFunction::JaroWinkler => SnowflakeType::Float,
         MiscFunction::ParseUrl | MiscFunction::ParseIp => SnowflakeType::Object,
+        MiscFunction::Translate => SnowflakeType::Text { length: None },
         _ => SnowflakeType::Text { length: None },
     })
 }

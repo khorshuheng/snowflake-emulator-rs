@@ -280,21 +280,46 @@ pub(crate) fn regexp_replace(arrays: &[ArrayRef], length: usize) -> Result<Colum
     Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
 }
 
+/// One match, with byte offsets relative to the *whole* subject.
+///
+/// Snowflake's `position` argument moves the anchor: `REGEXP_INSTR('abc','^b',2)`
+/// is 2, so `^` matches at `position` rather than at the start of the subject.
+/// The engine therefore searches the slice from `position` and shifts the
+/// offsets back, which is why the captures cannot be handed out directly.
+struct Match<'t> {
+    captures: regex::Captures<'t>,
+    offset: usize,
+}
+
+impl Match<'_> {
+    fn get(&self, index: usize) -> Option<(usize, usize)> {
+        self.captures
+            .get(index)
+            .map(|matched| (matched.start() + self.offset, matched.end() + self.offset))
+    }
+
+    fn expand(&self, template: &str, output: &mut String) {
+        self.captures.expand(template, output);
+    }
+}
+
 /// Walk every match of `regex` at or after 1-based `position`, calling `visit`
-/// with each capture set; returning `false` stops early. Streaming keeps
+/// with each match; returning `false` stops early. Streaming keeps
 /// `REGEXP_COUNT` from allocating one `Captures` per character.
-fn for_each_capture<'t>(
+fn for_each_capture(
     regex: &regex::Regex,
-    subject: &'t str,
+    subject: &str,
     position: i64,
-    mut visit: impl FnMut(&regex::Captures<'t>) -> bool,
+    mut visit: impl FnMut(&Match<'_>) -> bool,
 ) {
     let Some(start) = str_semantics::char_to_byte(subject, position) else {
         return;
     };
-    let mut at = start;
-    while at <= subject.len() {
-        let Some(captures) = regex.captures_at(subject, at) else {
+    // Searching the slice is what makes `^` anchor at `position`.
+    let slice = &subject[start..];
+    let mut at = 0;
+    while at <= slice.len() {
+        let Some(captures) = regex.captures_at(slice, at) else {
             return;
         };
         let Some(whole) = captures.get(0) else {
@@ -302,17 +327,23 @@ fn for_each_capture<'t>(
         };
         // A zero-width match would loop forever; step one character.
         let next = if whole.end() == whole.start() {
-            match subject[whole.end()..].chars().next() {
+            match slice[whole.end()..].chars().next() {
                 Some(character) => whole.end() + character.len_utf8(),
                 None => {
-                    visit(&captures);
+                    visit(&Match {
+                        captures,
+                        offset: start,
+                    });
                     return;
                 }
             }
         } else {
             whole.end()
         };
-        if !visit(&captures) {
+        if !visit(&Match {
+            captures,
+            offset: start,
+        }) {
             return;
         }
         at = next;
@@ -344,9 +375,9 @@ fn nth_match(
     let wanted = (occurrence - 1) as usize;
     let mut span = None;
     let mut seen = 0usize;
-    for_each_capture(regex, subject, position, |captures| {
+    for_each_capture(regex, subject, position, |matched| {
         if seen == wanted {
-            span = extraction_span(captures, group, options);
+            span = extraction_span(matched, group, options);
             return false;
         }
         seen += 1;
@@ -358,21 +389,19 @@ fn nth_match(
 /// Byte span of the part of a match the caller asked for: an explicit
 /// `group_num`, else the first group when `e` is set, else the whole match.
 fn extraction_span(
-    captures: &regex::Captures<'_>,
+    matched: &Match<'_>,
     group: Option<i64>,
     options: str_semantics::RegexOptions,
 ) -> Option<(usize, usize)> {
     if let Some(group) = group.filter(|group| *group >= 1) {
-        return captures
-            .get(group as usize)
-            .map(|matched| (matched.start(), matched.end()));
+        return matched.get(group as usize);
     }
     if options.extract
-        && let Some(first) = captures.get(1)
+        && let Some(first) = matched.get(1)
     {
-        return Some((first.start(), first.end()));
+        return Some(first);
     }
-    captures.get(0).map(|whole| (whole.start(), whole.end()))
+    matched.get(0)
 }
 
 /// Translate Snowflake replacement back-references (`\\1`, `\1`) into the
@@ -427,15 +456,15 @@ fn replace_matches(
     output.push_str(&subject[..start]);
     let mut last = start;
     let mut index = 0i64;
-    for_each_capture(regex, subject, position, |captures| {
-        let Some(whole) = captures.get(0) else {
+    for_each_capture(regex, subject, position, |matched| {
+        let Some((whole_start, whole_end)) = matched.get(0) else {
             return false;
         };
         let replace = occurrence == 0 || index + 1 == occurrence;
         if replace {
-            output.push_str(&subject[last..whole.start()]);
-            captures.expand(&expanded, &mut output);
-            last = whole.end();
+            output.push_str(&subject[last..whole_start]);
+            matched.expand(&expanded, &mut output);
+            last = whole_end;
             if output.len() as u64 > MAX_TEXT_BYTES {
                 return false;
             }

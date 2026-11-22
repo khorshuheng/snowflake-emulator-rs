@@ -1582,9 +1582,12 @@ fn build_flatten_list(rows: Vec<Vec<FlatRow>>) -> ArrayRef {
     let mut this = StringBuilder::new();
     let mut offsets: Vec<i32> = vec![0];
     let mut current = 0i32;
-    for group in &rows {
+    for (record, group) in rows.iter().enumerate() {
         for row in group {
-            seq.append_value(1);
+            // `SEQ` is the 1-based input record's sequence number, so every row a
+            // record expands into repeats it (live: `SPLIT_TO_TABLE` over two
+            // inputs reports 1,1,1,2,2).
+            seq.append_value(record as i64 + 1);
             match &row.key {
                 Some(text) => key.append_value(text),
                 None => key.append_null(),

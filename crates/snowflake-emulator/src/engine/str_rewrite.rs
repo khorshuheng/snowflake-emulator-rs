@@ -348,6 +348,7 @@ fn misc_function(function: &datafusion::sql::sqlparser::ast::Function, name: &st
         "SOUNDEX_P123" => MiscFunction::SoundexP123,
         "PARSE_URL" => MiscFunction::ParseUrl,
         "PARSE_IP" => MiscFunction::ParseIp,
+        "TRANSLATE" => MiscFunction::Translate,
         _ => return None,
     };
     let args = plain_args(function)?;

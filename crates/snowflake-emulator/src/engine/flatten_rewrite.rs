@@ -82,7 +82,7 @@ impl RowSourceKind {
     /// Both shapes sit on `sf_flat_*` (the `SPLIT` variants unnest the ARRAY the
     /// string functions already produce), so there is exactly one `UNNEST`
     /// generator and one accessor family in the engine.
-    fn field_expr(&self, column: &str, field: &str) -> Option<Expr> {
+    fn field_expr(&self, column: &str, rowseq: Option<&str>, field: &str) -> Option<Expr> {
         if !self
             .outputs
             .iter()
@@ -104,17 +104,25 @@ impl RowSourceKind {
             }),
             // The unnest value is the token's JSON text; the column is VARCHAR.
             (RowShape::Split, "value") => Some(base_value_text(column)),
-            (RowShape::Split, "seq") => Some(base("sf_flat_seq")),
+            // `SEQ` is the input record's 1-based number, which the unnest
+            // cannot see (it expands one record's array at a time), so the
+            // rewrite adds a `ROW_NUMBER() OVER ()` next to the unnest.
+            (RowShape::Split, "seq") => rowseq.map(|rowseq| Expr::Identifier(Ident::new(rowseq))),
             (RowShape::Split, _) => None,
         }
     }
 
     /// The Snowflake field name a projection expression reads, when it is one of
     /// this kind's accessors.
-    fn output_field(&self, expr: &Expr, column: &str) -> Option<&'static str> {
+    fn output_field(
+        &self,
+        expr: &Expr,
+        column: &str,
+        rowseq: Option<&str>,
+    ) -> Option<&'static str> {
         let rendered = expr.to_string();
         self.outputs.iter().copied().find(|field| {
-            self.field_expr(column, field)
+            self.field_expr(column, rowseq, field)
                 .is_some_and(|built| built.to_string() == rendered)
         })
     }
@@ -217,11 +225,15 @@ struct Spec {
 pub struct RowTarget {
     column: String,
     kind: &'static RowSourceKind,
+    /// The generated `ROW_NUMBER() OVER ()` column a `SPLIT_TO_TABLE` row
+    /// carries as its input-record number.
+    rowseq: Option<String>,
 }
 
 impl RowTarget {
     fn field_expr(&self, field: &str) -> Option<Expr> {
-        self.kind.field_expr(&self.column, field)
+        self.kind
+            .field_expr(&self.column, self.rowseq.as_deref(), field)
     }
 }
 
@@ -348,6 +360,8 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
 
     for (index, spec) in specs.iter().enumerate() {
         let column = format!("{}{}", spec.kind.column_prefix(), index + 1);
+        let rowseq_column =
+            (spec.kind.shape == RowShape::Split).then(|| format!("__sf_rowseq_{}", index + 1));
         let mut inner = TEMPLATES.select.clone();
         inner.distinct = None;
         inner.projection = Vec::new();
@@ -360,6 +374,12 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
                 )])),
                 TEMPLATES.wildcard.clone(),
             ));
+        }
+        if let Some(rowseq) = &rowseq_column {
+            inner.projection.push(SelectItem::ExprWithAlias {
+                expr: row_number_expr(),
+                alias: Ident::new(rowseq),
+            });
         }
         inner.projection.push(SelectItem::ExprWithAlias {
             expr: function_expr("unnest", vec![generator_call(spec)]),
@@ -413,6 +433,7 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
             RowTarget {
                 column,
                 kind: spec.kind,
+                rowseq: rowseq_column.clone(),
             },
         );
     }
@@ -664,6 +685,32 @@ fn split_spec(
 
 /// Both shapes unnest through `sf_flatten_list`; a split spec pre-composes its
 /// argument list as `<array expression>, '', FALSE, FALSE, 'BOTH'`.
+/// `ROW_NUMBER() OVER ()`: the record number `SPLIT_TO_TABLE.SEQ` reports.
+fn row_number_expr() -> Expr {
+    use datafusion::sql::sqlparser::ast::{
+        FunctionArgumentList, FunctionArguments, NullTreatment, WindowSpec, WindowType,
+    };
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new("row_number")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: Vec::new(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None::<NullTreatment>,
+        over: Some(WindowType::WindowSpec(WindowSpec {
+            window_name: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            window_frame: None,
+        })),
+        within_group: Vec::new(),
+    })
+}
+
 fn generator_call(spec: &Spec) -> Expr {
     function_expr("sf_flatten_list", spec.args.clone())
 }
@@ -764,9 +811,11 @@ fn row_output_items(target: &RowTarget, index: usize, multi: bool) -> Vec<Select
 /// row source. Which source produced it is decided by comparing against the
 /// expression that source builds for each of its fields.
 fn row_output_field(expr: &Expr, targets: &HashMap<String, RowTarget>) -> Option<&'static str> {
-    targets
-        .values()
-        .find_map(|target| target.kind.output_field(expr, &target.column))
+    targets.values().find_map(|target| {
+        target
+            .kind
+            .output_field(expr, &target.column, target.rowseq.as_deref())
+    })
 }
 
 struct RowSourceVisitor<'a> {
@@ -984,8 +1033,13 @@ mod tests_split {
             lower.contains("sf_json_text(sf_flat_value(__sf_split_1)) as value"),
             "{sql}"
         );
-        // SEQ comes from the same accessor family.
-        assert!(lower.contains("sf_flat_seq(__sf_split_1)"), "{sql}");
+        // SEQ is the input record's number, which the rewrite carries as a
+        // row number next to the unnest (the unnest expands one record's array).
+        assert!(lower.contains("__sf_rowseq_1 as seq"), "{sql}");
+        assert!(
+            lower.contains("row_number() over () as __sf_rowseq_1"),
+            "{sql}"
+        );
     }
 
     #[test]

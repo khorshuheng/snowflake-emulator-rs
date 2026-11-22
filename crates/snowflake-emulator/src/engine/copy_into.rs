@@ -1005,7 +1005,9 @@ fn typed_result(kind: StatementKind, columns: Vec<(&str, DataType, ArrayRef)>) -
     let batch = RecordBatch::try_new(schema, arrays).expect("report batch is valid");
     let columns = columns
         .iter()
-        .map(|(name, data_type, _)| ResultColumn::from_arrow(name, data_type, true))
+        // Snowflake's `COPY INTO` report uses lower-case column names, like
+        // the `SHOW` family; a query result would upper-case them.
+        .map(|(name, data_type, _)| ResultColumn::from_arrow_verbatim(name, data_type, true))
         .collect();
     QueryResult::new(uuid::Uuid::new_v4().to_string(), kind, columns, vec![batch])
 }

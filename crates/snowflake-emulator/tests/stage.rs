@@ -193,7 +193,7 @@ async fn put_list_copy_get_remove_roundtrip() {
     let list = harness.exec("LIST @people_stage").await;
     assert_eq!(
         column_names(&list),
-        vec!["NAME", "SIZE", "MD5", "LAST_MODIFIED"]
+        vec!["name", "size", "md5", "last_modified"]
     );
 
     // A stage path may name a single file.
@@ -217,15 +217,15 @@ async fn put_list_copy_get_remove_roundtrip() {
     assert_eq!(
         column_names(&copy),
         vec![
-            "FILE",
-            "STATUS",
-            "ROWS_PARSED",
-            "ROWS_LOADED",
-            "ERROR_LIMIT",
-            "ERRORS_SEEN",
-            "FIRST_ERROR",
-            "FIRST_ERROR_LINE",
-            "FIRST_ERROR_COLUMN_NAME",
+            "file",
+            "status",
+            "rows_parsed",
+            "rows_loaded",
+            "error_limit",
+            "errors_seen",
+            "first_error",
+            "first_error_line",
+            "first_error_column_name",
         ]
     );
     let copied = rows(&copy);
@@ -271,7 +271,7 @@ async fn put_list_copy_get_remove_roundtrip() {
     let removed = harness.exec("REMOVE @people_stage").await;
     assert_eq!(
         column_names(&removed),
-        vec!["NAME", "SIZE", "MD5", "LAST_MODIFIED", "RESULT"]
+        vec!["name", "size", "md5", "last_modified", "result"]
     );
     let removed = rows(&removed);
     assert_eq!(removed.len(), 1);
@@ -463,19 +463,19 @@ async fn stages_are_persisted_and_shown() {
     assert_eq!(
         column_names(&shown),
         vec![
-            "CREATED_ON",
-            "NAME",
-            "DATABASE_NAME",
-            "SCHEMA_NAME",
-            "URL",
-            "TYPE",
-            "OWNER",
-            "COMMENT",
-            "DIRECTION",
-            "CREDENTIALS",
-            "ENCRYPTION",
-            "REGION",
-            "STORAGE_INTEGRATION",
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "url",
+            "type",
+            "owner",
+            "comment",
+            "direction",
+            "credentials",
+            "encryption",
+            "region",
+            "storage_integration",
         ]
     );
     let shown = rows(&shown);
@@ -797,7 +797,7 @@ async fn copy_into_from_query_applies_transformations() {
              FROM @orders_stage WHERE $3::INT > 10)",
         )
         .await;
-    assert_eq!(column_names(&copy)[0], "FILE");
+    assert_eq!(column_names(&copy)[0], "file");
     let copied = rows(&copy);
     assert_eq!(copied[0][1], "LOADED");
     assert_eq!(copied[0][3], "2");
@@ -843,7 +843,7 @@ async fn copy_into_location_unloads_csv_and_parquet() {
         .await;
     assert_eq!(
         column_names(&unload),
-        vec!["FILE", "SIZE", "ROW_COUNT", "ROW_PARSED"]
+        vec!["file", "size", "row_count", "row_parsed"]
     );
     let unloaded = rows(&unload);
     assert_eq!(unloaded.len(), 1);
