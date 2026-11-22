@@ -1,6 +1,7 @@
 //! Snowflake string functions that are neither manipulation nor codecs:
-//! similarity measures, phonetic encoding, and the URL/IP parsers that return
-//! `OBJECT` values.
+//! similarity measures, phonetic encoding, the URL/IP parsers that return
+//! `OBJECT` values, and `SYSTEM$TYPEOF`, whose single row-level output is the
+//! type it observed at plan time.
 //!
 //! Object results are canonical JSON text, which is how this emulator stores
 //! `OBJECT`/`VARIANT` everywhere (see `docs/semi-structured-types.md`), so
@@ -9,7 +10,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Float64Array, Int64Array};
+use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
@@ -33,6 +34,9 @@ pub enum MiscFunction {
     SoundexP123,
     ParseUrl,
     ParseIp,
+    /// `SYSTEM$TYPEOF(expr)`: the declared type, spelled the way Snowflake's
+    /// system function spells it (`sql-reference/functions/system_typeof`).
+    SystemTypeOf,
 }
 
 impl MiscFunction {
@@ -45,6 +49,7 @@ impl MiscFunction {
             Self::SoundexP123 => "sf_misc_soundex_p123",
             Self::ParseUrl => "sf_misc_parse_url",
             Self::ParseIp => "sf_misc_parse_ip",
+            Self::SystemTypeOf => "sf_misc_system_typeof",
         }
     }
 
@@ -57,6 +62,7 @@ impl MiscFunction {
             "sf_misc_soundex_p123" => Self::SoundexP123,
             "sf_misc_parse_url" => Self::ParseUrl,
             "sf_misc_parse_ip" => Self::ParseIp,
+            "sf_misc_system_typeof" => Self::SystemTypeOf,
             _ => return None,
         })
     }
@@ -68,6 +74,7 @@ impl MiscFunction {
             Self::RtrimmedLength | Self::Soundex | Self::SoundexP123 => (1, Some(1)),
             Self::ParseUrl => (1, Some(2)),
             Self::ParseIp => (1, Some(1)),
+            Self::SystemTypeOf => (1, Some(1)),
         }
     }
 }
@@ -191,7 +198,70 @@ impl ScalarUDFImpl for MiscUdf {
                 }
                 text_output(output, &arrays[0])
             }
+            MiscFunction::SystemTypeOf => {
+                // The answer is a property of the argument's *type*, so it is
+                // the same for every row.
+                let described = system_type_name(&arrays[0])?;
+                text_output(vec![Some(described); length], &arrays[0])
+            }
         }
+    }
+}
+
+/// Snowflake's `SYSTEM$TYPEOF` spelling for a value of this type.
+///
+/// The bracketed suffix is Snowflake's internal storage class. The examples on
+/// `functions/system_typeof` pin the cases this emulator can know from a type
+/// and a value: `NULL[LOB]`, `BOOLEAN[SB1]`, `VARCHAR(9)[LOB]`, and
+/// `NUMBER(1,0)[SB1]` / `NUMBER(5,0)[SB2]` / `NUMBER(11,0)[SB8]`. The `SB`
+/// suffix of a `NUMBER` follows the digits its precision allows (≤3 → SB1,
+/// ≤5 → SB2, ≤10 → SB4, else SB8), and a `VARCHAR` reports the longest value it
+/// was given, which is what the page's single-literal examples show.
+///
+/// Types outside that set are reported as unsupported rather than given an
+/// invented suffix; see `docs/logical-types.md`.
+fn system_type_name(array: &ArrayRef) -> Result<String> {
+    Ok(match array.data_type() {
+        DataType::Null => "NULL[LOB]".to_string(),
+        DataType::Boolean => "BOOLEAN[SB1]".to_string(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let values = text_column(array)?;
+            let length = (0..array.len())
+                .filter_map(|row| values.value(row))
+                .map(|value| value.chars().count())
+                .max()
+                .unwrap_or(0);
+            format!("VARCHAR({length})[LOB]")
+        }
+        DataType::Decimal128(precision, scale) => {
+            format!(
+                "NUMBER({precision},{scale})[{}]",
+                number_storage(*precision)
+            )
+        }
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            "NUMBER(38,0)[SB8]".to_string()
+        }
+        DataType::Float32 | DataType::Float64 => "FLOAT[SB8]".to_string(),
+        other => {
+            return Err(crate::error::EmulatorError::Unsupported(format!(
+                "SYSTEM$TYPEOF of {other}"
+            ))
+            .into());
+        }
+    })
+}
+
+/// The `SB` storage class a `NUMBER` of this precision is stored in.
+///
+/// Public so `str_rewrite` can spell a numeric *literal's* type at rewrite time,
+/// where the precision is still visible.
+pub(crate) fn number_storage(precision: u8) -> &'static str {
+    match precision {
+        0..=3 => "SB1",
+        4..=5 => "SB2",
+        6..=10 => "SB4",
+        _ => "SB8",
     }
 }
 
@@ -472,6 +542,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         MiscFunction::SoundexP123,
         MiscFunction::ParseUrl,
         MiscFunction::ParseIp,
+        MiscFunction::SystemTypeOf,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(MiscUdf { function }))

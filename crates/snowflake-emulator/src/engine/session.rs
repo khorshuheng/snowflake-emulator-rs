@@ -485,6 +485,9 @@ fn build_context(
     for udf in crate::engine::str_convert::udfs() {
         context.register_udf(udf);
     }
+    for udf in crate::engine::bool_udf::udfs() {
+        context.register_udf(udf);
+    }
     for udaf in crate::engine::str_codec::udafs() {
         context.register_udaf(udaf);
     }

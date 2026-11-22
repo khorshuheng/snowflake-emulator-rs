@@ -449,9 +449,28 @@ def test_decode_string_rejects_invalid_utf8(connection):
 
 
 
-def test_to_boolean_rejects_unknown_strings(connection):
-    with pytest.raises(Exception):
+def test_to_boolean_reads_numbers_and_reports_snowflakes_error_code(connection):
+    # `functions/to_boolean`: a numeric expression converts too.
+    assert one(connection, "SELECT TO_BOOLEAN(0)") is False
+    assert one(connection, "SELECT TO_BOOLEAN(-1)") is True
+    assert one(connection, "SELECT TO_BOOLEAN(0.5)") is True
+    # The accept list is exact, and the failure carries Snowflake's
+    # "Boolean value … is not recognized" code and SQLSTATE.
+    with pytest.raises(Exception) as invalid:
         one(connection, "SELECT TO_BOOLEAN('maybe')")
+    assert invalid.value.errno == 100037, invalid.value
+    assert invalid.value.sqlstate == "22018", invalid.value
+    assert "Boolean value 'maybe' is not recognized" in str(invalid.value)
+
+
+def test_boolean_concat_of_a_computed_expression_is_a_compile_error(connection):
+    # `sql-reference/data-types-logical`: a computed BOOLEAN is not implicitly
+    # converted by `||`, a literal or a column is.
+    assert one(connection, "SELECT 'Text for ' || TRUE") == "Text for true"
+    with pytest.raises(Exception) as invalid:
+        one(connection, "SELECT 'A' || (0 = 1)")
+    assert invalid.value.sqlstate == "42P13", invalid.value
+    assert "Invalid argument types for function '||'" in str(invalid.value)
 
 
 @pytest.mark.parametrize(

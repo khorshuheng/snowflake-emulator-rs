@@ -6,6 +6,9 @@ mod array_udf;
 mod ast_helpers;
 pub mod bindings;
 mod bitmap;
+mod bool_rewrite;
+mod bool_semantics;
+mod bool_udf;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
@@ -3634,19 +3637,23 @@ impl Engine {
         }
     }
 
-    /// Collect the semi-structured columns of every table referenced by the
-    /// statement so the rewriter can recognise bare column references.
-    async fn json_context(
+    /// Collect the declared type of every column the statement mentions.
+    ///
+    /// Two rewrites need it and they read it from one catalog pass: the
+    /// semi-structured rewriter recognises bare VARIANT columns, and the
+    /// boolean rewriter has to know which names are already BOOLEAN.
+    async fn column_context(
         &self,
         session: &Session,
         statement: &Statement,
-    ) -> json_rewrite::JsonContext {
+    ) -> (json_rewrite::JsonContext, bool_rewrite::BoolContext) {
         let mut relations = Vec::new();
         let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
             relations.push(name.clone());
             std::ops::ControlFlow::<()>::Continue(())
         });
         let mut columns = Vec::new();
+        let mut typed = Vec::new();
         for name in relations {
             // Stage tables are registered in the session context rather than the
             // catalog, and their `$1` column is semi-structured for JSON files.
@@ -3678,8 +3685,17 @@ impl Engine {
                     .filter(|column| is_semi_structured(&column.snowflake_type))
                     .map(|column| column.name.clone()),
             );
+            typed.extend(
+                provider_table
+                    .columns()
+                    .iter()
+                    .map(|column| (column.name.clone(), column.snowflake_type.clone())),
+            );
         }
-        json_rewrite::JsonContext::with_columns(columns)
+        (
+            json_rewrite::JsonContext::with_columns(columns),
+            bool_rewrite::BoolContext::new(typed),
+        )
     }
 
     /// Rewrite row-generating table functions (`FLATTEN`, `SPLIT_TO_TABLE`,
@@ -3725,13 +3741,17 @@ impl Engine {
         flatten_rewrite::rewrite_statement(statement, &tables);
     }
 
-    async fn apply_json_rewrite(
+    /// The rewrites that need the statement's column types: semi-structured
+    /// values first (so a `VARIANT` path becomes a call the boolean layer sees
+    /// as opaque), then the boolean conversions.
+    async fn apply_column_rewrites(
         &self,
         session: &Session,
         statement: &mut Statement,
     ) -> Result<(), EmulatorError> {
-        let context = self.json_context(session, statement).await;
-        json_rewrite::rewrite_statement(statement, &context)
+        let (json, boolean) = self.column_context(session, statement).await;
+        json_rewrite::rewrite_statement(statement, &json)?;
+        bool_rewrite::rewrite_statement(statement, &boolean)
     }
 
     async fn declared_column(
@@ -3803,7 +3823,7 @@ impl Engine {
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
-        self.apply_json_rewrite(session, &mut statement).await?;
+        self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
@@ -4859,7 +4879,7 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.apply_json_rewrite(session, &mut statement).await?;
+        self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
@@ -5038,8 +5058,7 @@ impl Engine {
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
-            let context = self.json_context(session, statement).await;
-            json_rewrite::rewrite_statement(statement, &context)?;
+            self.apply_column_rewrites(session, statement).await?;
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
             window_rewrite::rewrite_statement(statement)?;

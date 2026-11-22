@@ -902,7 +902,7 @@ dispatch, so they cover the split without being duplicated.
 
 | File | Change |
 |---|---|
-| `engine/str_convert.rs` | New: `TO_BOOLEAN`/`TRY_TO_BOOLEAN` (Snowflake's fixed accept list; non-zero numerics true, `NaN`/`INF` rejected), `TO_DATE`/`DATE`/`TRY_TO_DATE` (format tokens, timestamp strings keep their date, magnitude-based integer epochs), `TO_TIME`/`TIME`/`TRY_TO_TIME`, `TRY_TO_TIMESTAMP` (+`_LTZ`/`_NTZ`/`_TZ` aliases), `FORMAT_STRING_TEMPLATE` (`{}`/`{N}`, `{{`/`}}` escapes). |
+| `engine/str_convert.rs` | New: `TO_BOOLEAN`/`TRY_TO_BOOLEAN` (Snowflake's fixed accept list; non-zero numerics true, `NaN`/`INF` rejected — the value rules moved to `bool_semantics` when the boolean functions landed, see `docs/logical-types.md`), `TO_DATE`/`DATE`/`TRY_TO_DATE` (format tokens, timestamp strings keep their date, magnitude-based integer epochs), `TO_TIME`/`TIME`/`TRY_TO_TIME`, `TRY_TO_TIMESTAMP` (+`_LTZ`/`_NTZ`/`_TZ` aliases), `FORMAT_STRING_TEMPLATE` (`{}`/`{N}`, `{{`/`}}` escapes). |
 | `engine/json_udf.rs` | `IS_VARCHAR`, `IS_NUMBER`, `IS_INTEGER`, `IS_DECIMAL`, `IS_DOUBLE`, `IS_BOOLEAN` alongside the existing `IS_OBJECT`/`IS_ARRAY`/`IS_NULL_VALUE`. |
 | `engine/str_udf.rs` | `any_text_values`, so `FORMAT_STRING_TEMPLATE` formats numeric and boolean arguments instead of requiring text. |
 | `service/encoding.rs` | **Pre-existing bug found by this phase:** the `TIME` encoder read the Arrow value buffer with `values()`, ignoring the null bitmap, so every NULL `TIME` reached the client as `00:00:00`. Now null-aware in all three time branches. |
