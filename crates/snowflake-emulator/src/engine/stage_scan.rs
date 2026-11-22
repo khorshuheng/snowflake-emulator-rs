@@ -6,6 +6,7 @@
 //! in-memory table (`__sfemu_stage_N`). `$1`-style column references and
 //! `METADATA$*` pseudo columns are rewritten to point at that table.
 
+use super::ast_helpers::object_name_text;
 use std::any::Any;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -640,14 +641,6 @@ fn append_metadata(
         arrays.push(numbers as ArrayRef);
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
-}
-
-fn object_name_text(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|identifier| identifier.value.clone()))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// Columns of a registered stage table that hold semi-structured values.

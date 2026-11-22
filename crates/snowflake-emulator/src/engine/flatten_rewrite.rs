@@ -18,6 +18,7 @@
 //! the matching `sf_flat_*` accessor, which keeps the row as a plain struct
 //! column (no struct-field SQL syntax is required).
 
+use super::ast_helpers::last_ident_value;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -309,7 +310,7 @@ fn base_table_name(select: &Select) -> Option<String> {
             continue;
         }
         if let TableFactor::Table { name, .. } = &element.relation {
-            return Some(object_name_last(name));
+            return Some(last_ident_value(name));
         }
         return None;
     }
@@ -535,7 +536,7 @@ fn row_source_spec(factor: &TableFactor) -> Option<Spec> {
         RowShape::Split => {
             // The matched name, not the kind, decides the semantics: one kind
             // holds both SPLIT_TO_TABLE and STRTOK_SPLIT_TO_TABLE.
-            let tokenize = object_name_last(name).eq_ignore_ascii_case("strtok_split_to_table");
+            let tokenize = last_ident_value(name).eq_ignore_ascii_case("strtok_split_to_table");
             split_spec(kind, tokenize, args, alias)
         }
     }
@@ -682,14 +683,6 @@ fn attach_alias(factor: &mut TableFactor, alias: &str) {
     }
 }
 
-fn object_name_last(name: &ObjectName) -> String {
-    name.0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .unwrap_or_default()
-}
-
 fn expand_projection(
     item: &SelectItem,
     base_columns: &[String],
@@ -713,7 +706,7 @@ fn expand_projection(
             let SelectItemQualifiedWildcardKind::ObjectName(name) = kind else {
                 return vec![item.clone()];
             };
-            let qualifier = object_name_last(name);
+            let qualifier = last_ident_value(name);
             let lower = qualifier.to_ascii_lowercase();
             if let Some(target) = targets.get(&lower) {
                 let index = row_aliases

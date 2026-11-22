@@ -24,6 +24,7 @@
 //! the whole table — would make `CHANGES` report every row and lose the hidden
 //! `TIMESTAMP_TZ` offsets, so the slow-but-faithful path wins.
 
+use super::ast_helpers::last_ident_value;
 use std::collections::{HashMap, HashSet};
 
 use datafusion::arrow::array::{Array, ArrayRef};
@@ -33,7 +34,7 @@ use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
 use datafusion::sql::sqlparser::ast::{
-    AssignmentTarget, Expr, ObjectName, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
+    AssignmentTarget, Expr, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
 
 use crate::catalog::SnowflakeTable;
@@ -102,7 +103,7 @@ pub async fn rows_to_update(
     let target_reference = alias
         .as_ref()
         .map(|alias| alias.name.value.clone())
-        .unwrap_or_else(|| object_name_last(name));
+        .unwrap_or_else(|| last_ident_value(name));
     // A self-join would shadow the target reference inside the generated query.
     let mut relations = Vec::new();
     for relation in from_tables {
@@ -163,7 +164,7 @@ pub async fn rows_to_update(
         let AssignmentTarget::ColumnName(target_name) = &assignment.target else {
             continue;
         };
-        let name = object_name_last(target_name);
+        let name = last_ident_value(target_name);
         if let Some(column) = declared
             .iter()
             .find(|column| column.name.eq_ignore_ascii_case(&name))
@@ -537,14 +538,6 @@ fn display(array: &ArrayRef, row: usize) -> String {
     datafusion::arrow::util::display::array_value_to_string(array, row).unwrap_or_default()
 }
 
-fn object_name_last(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
-        .next_back()
-        .unwrap_or_default()
-}
-
 /// Every relation name a `FROM` clause refers to, so a self-join is detected.
 fn collect_relations(from: &TableWithJoins, out: &mut Vec<String>) {
     collect_factor(&from.relation, out);
@@ -559,7 +552,7 @@ fn collect_factor(factor: &TableFactor, out: &mut Vec<String>) {
             alias
                 .as_ref()
                 .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name)),
+                .unwrap_or_else(|| last_ident_value(name)),
         ),
         TableFactor::Derived {
             alias: Some(alias), ..
@@ -589,7 +582,7 @@ async fn relation_tz_columns(
             let reference = alias
                 .as_ref()
                 .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name));
+                .unwrap_or_else(|| last_ident_value(name));
             let Ok((database, schema, table)) = resolve_table_name(name, session) else {
                 continue;
             };

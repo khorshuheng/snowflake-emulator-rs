@@ -54,6 +54,7 @@
 //! to run before `flatten_rewrite` consumes a row source's alias, which happens
 //! between the two passes.
 
+use super::ast_helpers::function_name_last;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
@@ -262,7 +263,7 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     let Expr::Function(function) = expr else {
         return Ok(None);
     };
-    let upper = object_name_last(function).to_ascii_uppercase();
+    let upper = function_name_last(function).to_ascii_uppercase();
     if WHOLE_WINDOW_BY_DEFAULT.contains(&upper.as_str()) {
         return Ok(whole_window_default(function));
     }
@@ -433,16 +434,6 @@ fn whole_window_frame() -> WindowFrame {
         start_bound: WindowFrameBound::Preceding(None),
         end_bound: Some(WindowFrameBound::Following(None)),
     }
-}
-
-fn object_name_last(function: &Function) -> String {
-    function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

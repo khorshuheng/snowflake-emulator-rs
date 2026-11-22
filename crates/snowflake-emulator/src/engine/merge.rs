@@ -76,10 +76,11 @@ use crate::model::ident::quote;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
+use super::ast_helpers::last_ident_key;
 use super::bindings::{DecodedBindings, decode_bindings};
 use super::session::Session;
 use super::tz_rewrite::TzContext;
-use super::{Engine, ExecuteRequest, dt_context, object_name_last, resolve_table_name, tz_context};
+use super::{Engine, ExecuteRequest, dt_context, resolve_table_name, tz_context};
 
 /// Placeholder `rewrite_all_by_name` installs in place of `ALL BY NAME`.
 ///
@@ -279,7 +280,7 @@ impl Target {
         let reference = alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| object_name_last(name));
+            .unwrap_or_else(|| last_ident_key(name));
         Ok(Self {
             name: name.clone(),
             reference,
@@ -1044,7 +1045,7 @@ fn source_reference(factor: &TableFactor) -> Result<String, EmulatorError> {
         TableFactor::Table { name, alias, .. } => Ok(alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| object_name_last(name))),
+            .unwrap_or_else(|| last_ident_key(name))),
         TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
@@ -1204,10 +1205,10 @@ fn normalize(
 
 fn assignment_target_last(target: &AssignmentTarget) -> String {
     match target {
-        AssignmentTarget::ColumnName(name) => object_name_last(name).to_lowercase(),
+        AssignmentTarget::ColumnName(name) => last_ident_key(name).to_lowercase(),
         AssignmentTarget::Tuple(names) => names
             .iter()
-            .map(object_name_last)
+            .map(last_ident_key)
             .collect::<Vec<_>>()
             .join(","),
     }
@@ -1273,7 +1274,7 @@ fn insert_values(
     source_reference: &str,
 ) -> Result<Vec<(String, Expr)>, EmulatorError> {
     if columns.len() == 1
-        && object_name_last(&columns[0]) == ALL_BY_NAME
+        && last_ident_key(&columns[0]) == ALL_BY_NAME
         && row.len() == 1
         && is_all_by_name_value(&row[0])
     {
@@ -1294,7 +1295,7 @@ fn insert_values(
     } else {
         columns
             .iter()
-            .map(|name| object_name_last(name).to_lowercase())
+            .map(|name| last_ident_key(name).to_lowercase())
             .collect::<Vec<_>>()
     };
     if names.len() != row.len() {
