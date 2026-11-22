@@ -1790,10 +1790,19 @@ impl Engine {
                     .first()
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("WAREHOUSES")) =>
             {
-                let pattern = variable
-                    .get(1)
-                    .and_then(|ident| ident.value.strip_prefix(SHOW_LIKE_MARKER))
-                    .map(str::to_string);
+                // `SHOW WAREHOUSES` documents `LIKE '<pattern>'` only. The text
+                // scanner answers that form; anything else reaches this arm as
+                // trailing idents (`WITH PRIVILEGES MONITOR`, `IN ACCOUNT`), and a
+                // clause the statement does not document is rejected by name - not
+                // answered with the clause silently dropped.
+                let pattern = match variable.as_slice() {
+                    [_] => None,
+                    [_, marker] => match marker.value.strip_prefix(SHOW_LIKE_MARKER) {
+                        Some(pattern) => Some(pattern.to_string()),
+                        None => return Err(undocumented_show_clause("WAREHOUSES", variable)),
+                    },
+                    _ => return Err(undocumented_show_clause("WAREHOUSES", variable)),
+                };
                 Ok(show_warehouses(session, pattern.as_deref()))
             }
             Statement::ShowVariable { variable }
@@ -10401,6 +10410,17 @@ impl TransactionReport {
 /// statement runs in, so this reads the shared registry. The columns are the live
 /// column set, sent even with no rows: a client reads `cursor.description` before
 /// it fetches, and an empty `SHOW` with no columns breaks it.
+/// A clause the statement does not document, named as the user wrote it.
+fn undocumented_show_clause(what: &str, variable: &[Ident]) -> EmulatorError {
+    let clause = variable
+        .iter()
+        .skip(1)
+        .map(|ident| ident.value.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    EmulatorError::Unsupported(format!("SHOW {what} {clause} is not documented"))
+}
+
 /// `SHOW WAREHOUSES`: the emulator's one configured warehouse.
 ///
 /// There is no warehouse model (no sizing, no lifecycle, no query accounting), so

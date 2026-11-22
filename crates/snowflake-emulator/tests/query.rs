@@ -2900,4 +2900,22 @@ async fn show_warehouses_reports_the_configured_warehouse() {
     // `LIKE` filters the name; a pattern that cannot match yields no rows.
     assert_eq!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'EMULATOR%'").await).len(), 1);
     assert!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'nope%'").await).is_empty());
+
+    // Only `LIKE` is documented: a clause the statement does not have is named,
+    // not accepted with the clause dropped.
+    for (sql, clause) in [
+        ("SHOW WAREHOUSES WITH PRIVILEGES MONITOR", "WITH PRIVILEGES MONITOR"),
+        ("SHOW WAREHOUSES IN ACCOUNT", "IN ACCOUNT"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert!(
+            error.contains(clause) && error.contains("not documented"),
+            "{sql}: {error}"
+        );
+    }
 }
