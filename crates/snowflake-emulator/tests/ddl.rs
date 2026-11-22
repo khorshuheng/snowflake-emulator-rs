@@ -1717,6 +1717,18 @@ async fn identity_columns_seed_from_a_fractional_or_float_maximum() {
         [["9007199254740993"], ["9007199254740994"]]
     );
 
+    // An empty table has no stored bound: the seed must fall back to `START`, not
+    // to the null slot's zero (a `FLOAT` aggregate reads as 0.0 when skipped
+    // carelessly, which made `START 100` generate 5).
+    harness
+        .exec("CREATE TABLE float_start (id FLOAT AUTOINCREMENT START 100 INCREMENT 5, v INT)")
+        .await;
+    harness.exec("INSERT INTO float_start (v) VALUES (1)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM float_start").await),
+        [["100.0"]]
+    );
+
     // A `FLOAT` value past the 64-bit range reports the exhausted sequence
     // instead of an Arrow cast error, and nothing is written.
     harness

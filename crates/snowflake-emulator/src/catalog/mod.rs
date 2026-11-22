@@ -691,12 +691,14 @@ impl CatalogStore {
     /// so two sessions inserting at the same time can neither both start from the
     /// seed nor draw the same value.
     ///
-    /// `None` means the next value would leave the 64-bit range, which
+    /// `None` means the block would leave the 64-bit range, which
     /// `querying-sequences` defines as an error ("an error results and the query
-    /// fails"). Handing out the boundary value itself is allowed: only the value
-    /// *after* it is unrepresentable, and the reserved block is recorded with a
-    /// saturating add so that the next call reports the exhaustion instead of
-    /// wrapping to the other end of the range.
+    /// fails"). The whole block has to be representable, not just its first value:
+    /// the callers expand `first … first + step*(count-1)` per row with unchecked
+    /// arithmetic, so a block crossing the end would panic in debug and wrap to a
+    /// duplicate in release. A single value at the boundary is still handed out —
+    /// only the value after it is unrepresentable, so the next call reports the
+    /// exhaustion.
     pub fn reserve_sequence(
         &self,
         key: &str,
@@ -716,7 +718,8 @@ impl CatalogStore {
                 None => start,
             },
         };
-        let last = first.saturating_add(step.saturating_mul((count - 1).max(0)));
+        let advance = step.checked_mul((count - 1).max(0))?;
+        let last = first.checked_add(advance)?;
         sequences.insert(key.to_string(), last);
         Some(first)
     }

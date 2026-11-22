@@ -1495,3 +1495,89 @@ async fn a_descending_sequence_continues_below_the_minimum_and_errors_at_the_bou
         "unexpected error: {error}"
     );
 }
+
+/// A reserved block has to be representable in full: the per-row expansion
+/// (`first + step*row`) is plain integer arithmetic, so a block crossing the end
+/// of the range used to panic in a debug build and wrap to duplicates in a
+/// release one. The refusal happens before anything is written.
+#[tokio::test]
+async fn a_block_that_would_cross_the_range_is_refused() {
+    let mut h = Harness::new().await;
+
+    // Column omitted from the list.
+    exec(
+        &mut h,
+        "CREATE TABLE over_values (id INTEGER AUTOINCREMENT START 9223372036854775806 INCREMENT 1, v INTEGER)",
+    )
+    .await;
+    let error = failure(&mut h, "INSERT INTO over_values (v) VALUES (1), (2), (3)").await;
+    assert!(
+        error.to_string().contains("no values left"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        select_all(&mut h, "over_values").await,
+        Vec::<Vec<String>>::new()
+    );
+
+    // Spelled `DEFAULT`, which goes through the cursor rather than the fill.
+    exec(
+        &mut h,
+        "CREATE TABLE over_markers (id INTEGER AUTOINCREMENT START 9223372036854775806 INCREMENT 1, v INTEGER)",
+    )
+    .await;
+    let error = failure(
+        &mut h,
+        "INSERT INTO over_markers VALUES (DEFAULT, 1), (DEFAULT, 2), (DEFAULT, 3)",
+    )
+    .await;
+    assert!(
+        error.to_string().contains("no values left"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        select_all(&mut h, "over_markers").await,
+        Vec::<Vec<String>>::new()
+    );
+
+    // A source relation is expanded in the generated SQL, where nothing rejected a
+    // value past the range: the column is `DECIMAL(38,0)`, so it stored 2^63.
+    exec(
+        &mut h,
+        "CREATE TABLE over_source (id INTEGER AUTOINCREMENT START 9223372036854775806 INCREMENT 1, v INTEGER)",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE over_input (v INTEGER)").await;
+    exec(&mut h, "INSERT INTO over_input VALUES (1), (2), (3)").await;
+    let error = failure(
+        &mut h,
+        "INSERT INTO over_source (v) SELECT v FROM over_input",
+    )
+    .await;
+    assert!(
+        error.to_string().contains("no values left"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        select_all(&mut h, "over_source").await,
+        Vec::<Vec<String>>::new()
+    );
+
+    // A block that ends exactly on the boundary is still handed out.
+    exec(
+        &mut h,
+        "CREATE TABLE at_edge (id INTEGER AUTOINCREMENT START 9223372036854775803 INCREMENT 1, v INTEGER)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO at_edge (v) VALUES (1), (2), (3), (4), (5)",
+    )
+    .await;
+    assert_eq!(select_all(&mut h, "at_edge").await.len(), 5);
+    let error = failure(&mut h, "INSERT INTO at_edge (v) VALUES (6)").await;
+    assert!(
+        error.to_string().contains("no values left"),
+        "unexpected error: {error}"
+    );
+}

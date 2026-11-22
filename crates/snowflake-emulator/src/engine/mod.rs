@@ -5630,26 +5630,45 @@ impl Engine {
             return Ok(None);
         };
         use datafusion::arrow::array::Array;
-        if let Some(values) = values
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
-        {
-            let scale = match values.data_type() {
-                datafusion::arrow::datatypes::DataType::Decimal128(_, scale) => *scale as u32,
-                _ => 0,
-            };
-            let divisor = 10_i128.checked_pow(scale).unwrap_or(i128::MAX);
-            return Ok(values
-                .iter()
-                .flatten()
-                .next()
-                .map(|value| (value / divisor).clamp(i64::MIN as i128, i64::MAX as i128) as i64));
-        }
-        let last = values
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::Float64Array>()
-            .map(|values| values.value(0).trunc() as i64);
-        Ok(last)
+        use datafusion::arrow::datatypes::DataType;
+        // An aggregate over an empty table is one NULL row, so every branch skips
+        // NULLs: reading the slot directly would turn "no rows yet" into `0` and
+        // seed the sequence from zero instead of `START`.
+        let bound = match values.data_type() {
+            // `INT`/`NUMBER` are `Decimal128`; an `Int64` column is storage written
+            // before the numeric types were widened.
+            DataType::Int64 => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .map(|values| values.iter().flatten().next()),
+            DataType::Decimal128(_, scale) => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+                .map(|values| {
+                    let divisor = 10_i128.checked_pow(*scale as u32).unwrap_or(i128::MAX);
+                    values.iter().flatten().next().map(|value| {
+                        (value / divisor).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+                    })
+                }),
+            // A `FLOAT` cannot hold every integer past 2^53 anyway, so truncating is
+            // the closest it can get to the stored maximum.
+            DataType::Float64 => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                .map(|values| {
+                    values
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|value| value.trunc() as i64)
+                }),
+            other => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "AUTOINCREMENT/IDENTITY cannot read the stored bound of a '{other}' column"
+                )));
+            }
+        };
+        Ok(bound.flatten())
     }
 
     /// Wrap insert values that target a `VARCHAR(n)` column in a length guard.
