@@ -120,7 +120,7 @@ Implemented:
   `APPROXIMATE_SIMILARITY`, `APPROX_TOP_K`, `APPROX_PERCENTILE`, `GROUPING_ID`
   and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
-  `VIEWS`, `DATABASES`
+  `VIEWS`, `DATABASES`, `FUNCTIONS`
 - User-defined functions with a SQL handler — `CREATE [OR REPLACE] [SECURE] FUNCTION`
   (argument defaults, `RETURNS <type>` or `RETURNS TABLE (...)`), `DROP FUNCTION`,
   `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and

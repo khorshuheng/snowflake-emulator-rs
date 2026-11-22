@@ -978,7 +978,9 @@ impl datafusion::logical_expr::AggregateUDFImpl for HashAgg {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Int64)
+        // `functions/hash_agg` declares `NUMBER(19,0)` (live agrees), which is
+        // the width of the 64-bit hash.
+        Ok(DataType::Decimal128(19, 0))
     }
 
     fn accumulator(
@@ -1025,7 +1027,13 @@ impl datafusion::logical_expr::Accumulator for HashAccumulator {
 
     fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
         let value = if self.saw_row { avalanche(self.sum) } else { 0 };
-        Ok(datafusion::common::ScalarValue::Int64(Some(value as i64)))
+        // A positive decimal, matching the declared `NUMBER(19,0)`; the hash is
+        // an internal value, so only its width is a fidelity question.
+        Ok(datafusion::common::ScalarValue::Decimal128(
+            Some(i128::from(value)),
+            19,
+            0,
+        ))
     }
 
     fn size(&self) -> usize {
