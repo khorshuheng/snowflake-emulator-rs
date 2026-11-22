@@ -34,8 +34,10 @@ Implemented:
 - `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
 - `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
   `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them in the
-  documented 13-column set (`policy name`/`privacy domain`/`schema evolution
-  record` are present and empty, since there is no policy model)
+  documented 13-column set, with `NULL` (not `''`) for a field the column does not
+  have — including `policy name`/`privacy domain`/`schema evolution record`, since
+  there is no policy model; `DESC STAGE` reports an unset property as a blank cell,
+  as its own example shows
 - `CHECK` and `NOT NULL` are enforced on `INSERT`, `UPDATE`, `COPY INTO`, and
   the copy an `ALTER TABLE` rebuild performs; `PRIMARY KEY`, `UNIQUE` and
   `FOREIGN KEY` stay metadata, as Snowflake documents for standard tables, and

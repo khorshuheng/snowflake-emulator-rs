@@ -2109,3 +2109,44 @@ async fn system_labels_are_lower_case_and_user_aliases_are_not() {
         vec!["TABLE_NAME"]
     );
 }
+
+/// A field a column does not have is SQL NULL in `DESCRIBE TABLE`, not `''`.
+///
+/// The docs' example prints `NULL` in `default`/`check`/`expression`/`comment`
+/// and in the three policy/evolution columns (`sql-reference/sql/desc-table`). A
+/// driver distinguishes NULL from the empty string, and `DESC STAGE` — the other
+/// metadata result that reports unset fields — prints a *blank* cell, so the two
+/// conventions are deliberately different.
+#[tokio::test]
+async fn describe_reports_absent_fields_as_null_not_an_empty_string() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE desc_nulls (a INT PRIMARY KEY, b VARCHAR(5) DEFAULT 'x' COMMENT 'label')",
+        )
+        .await;
+    let result = harness.exec("DESCRIBE TABLE desc_nulls").await;
+    let batch = &result.batches[0];
+    let nulls = |name: &str| {
+        batch
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("no {name} column"))
+            .null_count()
+    };
+    // `a` has no default and no comment; neither row has an expression, a check
+    // on `a`... both rows share the all-NULL columns.
+    assert_eq!(nulls("default"), 1, "only `a` has no default");
+    assert_eq!(nulls("comment"), 1, "only `a` has no comment");
+    assert_eq!(nulls("expression"), 2);
+    for name in ["policy name", "privacy domain", "schema evolution record"] {
+        assert_eq!(nulls(name), 2, "{name}");
+    }
+    // Values that are present still come through as text.
+    for name in ["name", "type", "kind", "null?", "primary key", "unique key"] {
+        assert_eq!(nulls(name), 0, "{name}");
+    }
+    let rows = rows(&result);
+    assert_eq!(rows[1][4], "'x'");
+    assert_eq!(rows[1][9], "label");
+    assert_eq!(rows[0][3], "N");
+}

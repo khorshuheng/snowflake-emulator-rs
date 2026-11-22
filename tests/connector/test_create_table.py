@@ -103,6 +103,33 @@ def test_alter_column_type_reaches_cursor_description(connection):
         cursor.execute("DROP TABLE IF EXISTS alter_desc")
 
 
+def test_describe_absent_fields_are_null_and_present_ones_are_text(connection):
+    """A field a column does not have is SQL NULL, not an empty string.
+
+    The docs example prints `NULL` for `default`, `check`, `expression`,
+    `comment` and the three policy/evolution columns
+    [docs: sql-reference/sql/desc-table]. The driver distinguishes `None` from
+    `""`, so a client can tell "no default" from "empty default".
+    """
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE desc_null_t (a INT, b VARCHAR(5) DEFAULT 'x' COMMENT 'label')"
+    )
+    try:
+        columns = describe(cursor, "desc_null_t")
+        missing = columns["A"]
+        assert missing[4] is None  # default
+        assert missing[7] is None  # check
+        assert missing[8] is None  # expression
+        assert missing[9] is None  # comment
+        assert missing[10:] == (None, None, None)  # policy name, privacy domain, evolution
+        present = columns["B"]
+        assert present[4] == "'x'"
+        assert present[9] == "label"
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS desc_null_t")
+
+
 def test_primary_key_is_reported(connection):
     cursor = connection.cursor()
     cursor.execute(

@@ -5592,33 +5592,36 @@ impl Engine {
             .ok_or_else(|| {
                 EmulatorError::Unsupported("DESCRIBE on a non-Delta table".to_string())
             })?;
+        let flag = |value: bool| Some(if value { "Y" } else { "N" }.to_string());
         let rows = declared
             .iter()
             .map(|column| {
                 vec![
-                    column.display_name(),
-                    column.snowflake_type.sql_type(),
-                    "COLUMN".to_string(),
-                    if column.nullable { "Y" } else { "N" }.to_string(),
-                    column.default_display().unwrap_or_default(),
-                    if column.primary_key { "Y" } else { "N" }.to_string(),
-                    if column.unique { "Y" } else { "N" }.to_string(),
-                    column.check_sql.clone().unwrap_or_default(),
-                    String::new(),
-                    column.comment.clone().unwrap_or_default(),
+                    Some(column.display_name()),
+                    Some(column.snowflake_type.sql_type()),
+                    Some("COLUMN".to_string()),
+                    flag(column.nullable),
+                    // The docs' example prints `NULL`, not an empty cell, for a
+                    // field the column does not have.
+                    column.default_display(),
+                    flag(column.primary_key),
+                    flag(column.unique),
+                    column.check_sql.clone(),
+                    // No virtual columns in this emulator.
+                    None,
+                    column.comment.clone(),
                     // `policy name`, `privacy domain` and `schema evolution
                     // record` complete the documented column set
                     // (`sql-reference/sql/desc-table`, output table). This
                     // emulator has no policy model and no schema evolution, so
-                    // they are empty for every column — the same way the other
-                    // absent fields of this result are reported.
-                    String::new(),
-                    String::new(),
-                    String::new(),
+                    // they are NULL for every column.
+                    None,
+                    None,
+                    None,
                 ]
             })
             .collect::<Vec<_>>();
-        Ok(string_result(
+        Ok(nullable_string_result(
             StatementKind::Describe,
             &[
                 "name",
@@ -7790,6 +7793,28 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
 const SHOW_ROW_LIMIT: usize = 10_000;
 
 fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) -> QueryResult {
+    nullable_string_result(
+        kind,
+        names,
+        rows.into_iter()
+            .map(|row| row.into_iter().map(Some).collect())
+            .collect(),
+    )
+}
+
+/// A metadata result whose cells can be SQL NULL.
+///
+/// `DESCRIBE TABLE` prints `NULL` for a field a column does not have —
+/// `default`, `check`, `expression`, `comment`, `policy name`, `privacy domain`,
+/// `schema evolution record` (`sql-reference/sql/desc-table`, example output) —
+/// while the other metadata results print blank cells for the same idea (a
+/// `DESC STAGE` `property_default`, for one). A driver distinguishes `None` from
+/// `""`, so the two are not interchangeable.
+fn nullable_string_result(
+    kind: StatementKind,
+    names: &[&str],
+    rows: Vec<Vec<Option<String>>>,
+) -> QueryResult {
     let fields = names
         .iter()
         .map(|name| Field::new(*name, DataType::Utf8, true))
@@ -7800,8 +7825,8 @@ fn string_result(kind: StatementKind, names: &[&str], rows: Vec<Vec<String>>) ->
         .map(|(index, _)| {
             let values = rows
                 .iter()
-                .map(|row| row.get(index).cloned().unwrap_or_default())
-                .collect::<Vec<_>>();
+                .map(|row| row.get(index).cloned().flatten())
+                .collect::<Vec<Option<String>>>();
             Arc::new(StringArray::from(values)) as ArrayRef
         })
         .collect::<Vec<_>>();

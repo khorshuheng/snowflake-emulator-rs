@@ -1113,6 +1113,16 @@ async fn describe_stage_reports_file_format_options() {
     assert_eq!(value_of("NULL_IF"), "NULL,NA");
     assert_eq!(value_of("DATE_FORMAT"), "DD/MM/YYYY");
     assert_eq!(value_of("RECORD_DELIMITER"), "\r\n");
+
+    // An unset property is a *blank* cell here, not SQL NULL: the docs' example
+    // shows an empty `property_value`/`property_default` for `FILE_EXTENSION`
+    // (`sql-reference/sql/desc-table`, stage output). `DESCRIBE TABLE` is the
+    // opposite and prints NULL for a field the column does not have.
+    let batch = &described.batches[0];
+    assert_eq!(
+        batch.column_by_name("property_value").unwrap().null_count(),
+        0
+    );
 }
 
 #[tokio::test]
