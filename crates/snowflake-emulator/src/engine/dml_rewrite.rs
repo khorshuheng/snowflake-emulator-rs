@@ -15,6 +15,7 @@
 //! commits the deletion and the insertion together, while the emulator runs two
 //! statements. See `docs/dml.md`.
 
+use super::ast_helpers::last_ident_value;
 use datafusion::sql::sqlparser::ast::{
     Delete, Expr, FromTable, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
     TableAlias, TableFactor, Value,
@@ -474,13 +475,13 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
     // truncation already removed.
     let mut source_relations = Vec::new();
     let _ = datafusion::sql::sqlparser::ast::visit_relations(&source, |name| {
-        source_relations.push(object_name_last(name));
+        source_relations.push(last_ident_value(name));
         std::ops::ControlFlow::<()>::Continue(())
     });
     let target_names = branches
         .iter()
         .flat_map(|branch| branch.into.iter())
-        .map(|clause| object_name_last(&clause.target))
+        .map(|clause| last_ident_value(&clause.target))
         .collect::<Vec<_>>();
     if let Some(relation) = source_relations.iter().find(|relation| {
         target_names
@@ -1074,7 +1075,7 @@ async fn plan_delete_mode(
         TableFactor::Table { name, alias, .. } => alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| object_name_last(name)),
+            .unwrap_or_else(|| last_ident_value(name)),
         TableFactor::Derived {
             alias: Some(alias), ..
         } => alias.name.value.clone(),
@@ -1224,7 +1225,7 @@ pub fn normalize_target_alias(delete: &Delete) -> Delete {
     let Some(target_alias) = alias.take() else {
         return delete;
     };
-    let name = object_name_last(name);
+    let name = last_ident_value(name);
     if let Some(selection) = delete.selection.as_mut() {
         replace_qualifier(selection, &target_alias.name.value, &name);
     }
@@ -1260,7 +1261,7 @@ fn collect_relations(
                 alias
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
-                    .unwrap_or_else(|| object_name_last(name)),
+                    .unwrap_or_else(|| last_ident_value(name)),
             ),
             TableFactor::Derived {
                 alias: Some(alias), ..
@@ -1268,14 +1269,6 @@ fn collect_relations(
             _ => {}
         }
     }
-}
-
-fn object_name_last(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
-        .next_back()
-        .unwrap_or_default()
 }
 
 /// The `OR` of the matched rows, each `AND` of its identity columns.

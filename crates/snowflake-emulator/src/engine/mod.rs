@@ -6,6 +6,9 @@ mod array_udf;
 mod ast_helpers;
 pub mod bindings;
 mod bitmap;
+pub(crate) mod bool_rewrite;
+mod bool_semantics;
+mod bool_udf;
 mod cast_rewrite;
 mod copy_into;
 mod ddl_rewrite;
@@ -27,6 +30,7 @@ mod num_udf;
 mod query_names;
 mod resample;
 mod sample_udf;
+mod scalars;
 mod select_rewrite;
 mod semantic_view;
 pub mod session;
@@ -47,6 +51,7 @@ mod str_udf;
 mod text_scan;
 mod time_travel;
 mod transient_rewrite;
+pub(crate) mod type_rewrite;
 mod tz_rewrite;
 mod tz_udf;
 mod update_from;
@@ -63,6 +68,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{DFSchema, ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
+use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
     CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
@@ -82,8 +88,8 @@ use crate::catalog::{
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{
-    ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, ResultColumn, SnowflakeType,
-    TimestampTypeMapping, is_hidden_column, snowflake_name,
+    ColumnIdentity, DeclaredColumn, HIDDEN_OFFSET_PREFIX, MAX_PRECISION, ResultColumn,
+    SnowflakeType, TimestampTypeMapping, is_hidden_column, snowflake_name,
 };
 
 use self::bindings::{
@@ -264,7 +270,10 @@ impl Engine {
                 ..
             } => {
                 for name in names {
-                    plan.write(format!("d:{}", object_name_last(name).to_lowercase()));
+                    plan.write(format!(
+                        "d:{}",
+                        ast_helpers::last_ident_key(name).to_lowercase()
+                    ));
                 }
             }
             Statement::CreateSchema { schema_name, .. } => {
@@ -284,7 +293,10 @@ impl Engine {
                 }
             }
             Statement::CreateDatabase { db_name, .. } => {
-                plan.read(format!("d:{}", object_name_last(db_name).to_lowercase()));
+                plan.read(format!(
+                    "d:{}",
+                    ast_helpers::last_ident_key(db_name).to_lowercase()
+                ));
             }
             _ => {}
         }
@@ -1512,6 +1524,11 @@ impl Engine {
         // The user's own aliases, before any rewrite invents one.
         let alias_display = crate::model::ident::alias_display_in_query(&query);
         let sql = query.to_string();
+        // Validate the body through the same rewrite chain a top-level `SELECT`
+        // runs (predicates, casts, the function families), so a definition
+        // Snowflake would reject at creation fails here too. The stored text is
+        // the one captured above, so the view stays exactly as written.
+        self.rewrite_statement_sql(session, &sql).await?;
         let mut statement = Statement::Query(Box::new(query));
         let registered =
             Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
@@ -1936,14 +1953,14 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         match use_statement {
             Use::Database(name) => {
-                let database = object_name_last(name);
+                let database = ast_helpers::last_ident_key(name);
                 crate::catalog::validate_path_identifier("database", &database)?;
                 // Snowflake refuses to switch to a database that does not exist.
                 self.require_namespace_database(&database).await?;
                 session.use_database(&database)?;
             }
             Use::Schema(name) => {
-                let parts = object_name_parts(name);
+                let parts = ast_helpers::object_name_parts(name);
                 match parts.as_slice() {
                     [schema] => {
                         crate::catalog::validate_path_identifier("schema", schema)?;
@@ -1965,11 +1982,11 @@ impl Engine {
                 }
             }
             Use::Warehouse(name) => {
-                session.warehouse = object_name_last(name).to_uppercase();
+                session.warehouse = ast_helpers::last_ident_key(name).to_uppercase();
                 session.rebuild_context()?;
             }
             Use::Role(name) => {
-                session.role = object_name_last(name).to_uppercase();
+                session.role = ast_helpers::last_ident_key(name).to_uppercase();
                 session.rebuild_context()?;
             }
             _ => {}
@@ -1994,7 +2011,7 @@ impl Engine {
         clone: Option<&ObjectName>,
         clone_clause: Option<&str>,
     ) -> Result<QueryResult, EmulatorError> {
-        let database = object_name_last(name);
+        let database = ast_helpers::last_ident_key(name);
         crate::catalog::validate_path_identifier("database", &database)?;
         if let Some(clone) = clone {
             if clone_clause.is_some() {
@@ -2002,7 +2019,7 @@ impl Engine {
                     "CREATE DATABASE ... CLONE with AT|BEFORE is not implemented".to_string(),
                 ));
             }
-            let source = object_name_last(clone);
+            let source = ast_helpers::last_ident_key(clone);
             if if_not_exists
                 && self
                     .catalog
@@ -2788,7 +2805,7 @@ impl Engine {
                     }
                 }
                 ObjectType::Database => {
-                    let database = object_name_last(name);
+                    let database = ast_helpers::last_ident_key(name);
                     crate::catalog::validate_path_identifier("database", &database)?;
                     session.temp().drop_database(&database)?;
                     let removed = self.catalog.drop_database(&database).await?;
@@ -3734,35 +3751,41 @@ impl Engine {
                 // DataFusion widens the precision instead. `AVG` needs the
                 // value itself recast to `s + 6`, so it is not declared here.
                 let position = index.checked_sub(aggregate.group_expr.len())?;
-                let expression = aggregate.aggr_expr.get(position)?;
-                let LogicalExpr::AggregateFunction(function) = expression else {
+                let LogicalExpr::AggregateFunction(function) = aggregate.aggr_expr.get(position)?
+                else {
                     return None;
                 };
-                // The array aggregates return ARRAY whatever their argument is.
-                if let Some(snowflake_type) = array_udf::aggregate_type(function.func.name()) {
-                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
-                }
-                if let Some(snowflake_type) =
-                    agg_udf::aggregate_type(function.func.name(), function.params.args.len())
-                {
-                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
-                }
-                if let Some(snowflake_type) = agg_sketch::aggregate_type(function.func.name()) {
-                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
-                }
-                // `OBJECT_AGG` is the semi-structured aggregate.
-                if let Some(snowflake_type) = json_udf::function_type(function.func.name()) {
-                    return Some(DeclaredColumn::new(function.func.name(), snowflake_type));
-                }
-                let argument = function.params.args.first()?;
-                let snowflake_type = numeric_aggregate_type(
-                    function.func.name(),
-                    argument,
-                    aggregate.input.schema(),
-                )?;
+                let snowflake_type = aggregate_function_type(function, aggregate.input.schema())?;
                 Some(DeclaredColumn::new(function.func.name(), snowflake_type))
             }
             LogicalPlan::Union(union) => {
+                // A numeric column takes the common type the set operation
+                // resolved, which `set_operations::coerce` has already written
+                // into the union's schema (`SELECT 1 UNION ALL SELECT 10` is
+                // the widest branch, not the first one). Non-numeric columns
+                // still need the branch's *declared* type: VARIANT is stored as
+                // text, so the Arrow type alone would report TEXT.
+                if let Some(field) = union.schema.fields().get(index)
+                    && matches!(
+                        field.data_type(),
+                        DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::Int64
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Decimal128(_, _)
+                            | DataType::Float32
+                            | DataType::Float64
+                    )
+                {
+                    return Some(DeclaredColumn::new(
+                        field.name(),
+                        crate::model::types::snowflake_type_for_arrow(field.data_type()),
+                    ));
+                }
                 for input in &union.inputs {
                     if let Some(declared) =
                         Box::pin(self.declared_from_plan(session, input, index)).await
@@ -3841,11 +3864,32 @@ impl Engine {
                 self.declared_column(session, column.relation.clone(), &column.name)
                     .await
             }
+            // Snowflake types a literal by the literal itself: `1` is
+            // `NUMBER(1,0)`, `0.0000000000001` is `NUMBER(14,13)` (the leading
+            // zero counts), `'ab'` is `VARCHAR(2)` and `''` is `VARCHAR(1)`.
+            // The planner's Arrow type agrees except for integers and for a
+            // decimal whose precision equals its scale.
+            LogicalExpr::Literal(value, _) => literal_value_type(value)
+                .map(|snowflake_type| DeclaredColumn::new("literal", snowflake_type)),
             LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
                 Box::pin(self.declared_expression(session, &cast.expr)).await
             }
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
+                // The `VARCHAR(n)` guard keeps the declared length: it is the
+                // last expression that knows the limit, so a CTAS or a
+                // projection reports `VARCHAR(n)` rather than the default size.
+                if name == "sf_str_check_length"
+                    && let Some(LogicalExpr::Literal(ScalarValue::Int64(Some(limit)), _)) =
+                        function.args.get(1)
+                {
+                    return Some(DeclaredColumn::new(
+                        name,
+                        SnowflakeType::Text {
+                            length: Some(u64::try_from(*limit).unwrap_or_default().max(1)),
+                        },
+                    ));
+                }
                 // Date/time functions that return their input type take it from
                 // the value argument, not from arrow (which cannot tell LTZ from
                 // TZ).
@@ -3865,6 +3909,16 @@ impl Engine {
                         ));
                     }
                     return Some(inherited);
+                }
+                // Text functions keep or derive their declared length from the
+                // arguments, which only the resolved types can tell (live:
+                // `SUBSTR` of a `VARCHAR(10)` is `VARCHAR(10)`, `UPPER` is
+                // `VARCHAR(30)`, `||` is the sum).
+                if let Some(rule) = text_length_rule(name)
+                    && let Some(snowflake_type) =
+                        Box::pin(self.argument_text_length(session, rule, &function.args)).await
+                {
+                    return Some(DeclaredColumn::new(name.to_string(), snowflake_type));
                 }
                 agg_sketch::aggregate_type(name)
                     .or_else(|| json_udf::function_type(name))
@@ -3891,23 +3945,266 @@ impl Engine {
         }
     }
 
-    /// Collect the semi-structured columns of every table referenced by the
-    /// statement so the rewriter can recognise bare column references.
-    async fn json_context(
+    /// Replace `sf_system_typeof(<expr>)` with the string literal Snowflake's
+    /// `SYSTEM$TYPEOF` would return, now that the plan can be typed.
+    ///
+    /// The AST pass can only rename the call; the *type* is a plan property, and
+    /// only the engine's own declared-type resolution knows a column is
+    /// `VARCHAR(5)` rather than the default length. When neither resolution
+    /// succeeds the call is left in place, and the registered UDF answers from
+    /// the runtime Arrow type instead of failing the query.
+    async fn resolve_system_typeof(
+        &self,
+        session: &Session,
+        plan: LogicalPlan,
+    ) -> Result<LogicalPlan, EmulatorError> {
+        let (plan, _) = Box::pin(self.resolve_system_typeof_node(session, plan)).await?;
+        Ok(plan)
+    }
+
+    /// [`Self::resolve_system_typeof`], reporting whether the subtree changed.
+    async fn resolve_system_typeof_node(
+        &self,
+        session: &Session,
+        plan: LogicalPlan,
+    ) -> Result<(LogicalPlan, bool), EmulatorError> {
+        let children = plan
+            .inputs()
+            .iter()
+            .map(|input| (**input).clone())
+            .collect::<Vec<_>>();
+        let mut inputs = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for child in children {
+            let (resolved, child_changed) =
+                Box::pin(self.resolve_system_typeof_node(session, child)).await?;
+            changed |= child_changed;
+            inputs.push(resolved);
+        }
+        let expressions = plan.expressions();
+        let typed_by = inputs
+            .first()
+            .map(|input| Arc::clone(input.schema()))
+            .or_else(|| Some(Arc::clone(plan.schema())));
+        let derived_from = inputs.first();
+        let mut rewritten = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            let (expression, expression_changed) = self
+                .resolve_typeof_expression(session, expression, typed_by.as_deref(), derived_from)
+                .await?;
+            changed |= expression_changed;
+            rewritten.push(expression);
+        }
+        if !changed {
+            return Ok((plan, false));
+        }
+        let plan = plan
+            .with_new_exprs(rewritten, inputs)
+            .map_err(EmulatorError::from)?;
+        Ok((plan, true))
+    }
+
+    /// The declared `VARCHAR(n)` a text function passes through or derives, or
+    /// `None` when the length is not knowable from the argument types.
+    async fn argument_text_length(
+        &self,
+        session: &Session,
+        rule: TextLengthRule,
+        arguments: &[LogicalExpr],
+    ) -> Option<SnowflakeType> {
+        match rule {
+            TextLengthRule::Same(index) => {
+                let length = self
+                    .argument_declared_length(session, arguments, index)
+                    .await?;
+                Some(SnowflakeType::Text {
+                    length: Some(length),
+                })
+            }
+            TextLengthRule::Triple(index) => {
+                let length = self
+                    .argument_declared_length(session, arguments, index)
+                    .await?;
+                Some(SnowflakeType::Text {
+                    length: Some(length.saturating_mul(3)),
+                })
+            }
+            TextLengthRule::Sum => {
+                let mut total = 0u64;
+                for index in 0..arguments.len() {
+                    let length = self
+                        .argument_declared_length(session, arguments, index)
+                        .await?;
+                    total = total.saturating_add(length);
+                }
+                Some(SnowflakeType::Text {
+                    length: Some(total),
+                })
+            }
+        }
+    }
+
+    /// The declared `VARCHAR` length of one argument, resolving through the
+    /// engine's own type rules so a nested call keeps its length.
+    async fn argument_declared_length(
+        &self,
+        session: &Session,
+        arguments: &[LogicalExpr],
+        index: usize,
+    ) -> Option<u64> {
+        let argument = arguments.get(index)?.clone();
+        let declared = Box::pin(self.declared_expression(session, &argument)).await?;
+        match declared.snowflake_type {
+            SnowflakeType::Text { length } => length,
+            _ => None,
+        }
+    }
+
+    /// Rewrite every `sf_system_typeof` call inside one expression, reporting
+    /// whether anything changed.
+    ///
+    /// The arguments are resolved first (the resolution is async, the tree walk
+    /// is not) and keyed by their rendered text: the same argument expression
+    /// has the same type everywhere in a plan.
+    async fn resolve_typeof_expression(
+        &self,
+        session: &Session,
+        expression: LogicalExpr,
+        schema: Option<&DFSchema>,
+        // The node's input, used to type a column reference that names a derived
+        // column (an aggregate's output, say).
+        derived_from: Option<&LogicalPlan>,
+    ) -> Result<(LogicalExpr, bool), EmulatorError> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+
+        let mut arguments: Vec<LogicalExpr> = Vec::new();
+        expression
+            .clone()
+            .transform_up(|expr| {
+                if let LogicalExpr::ScalarFunction(function) = &expr
+                    && function.func.name() == type_rewrite::FUNCTION
+                    && function.args.len() == 1
+                {
+                    arguments.push(function.args[0].clone());
+                }
+                Ok(Transformed::no(expr))
+            })
+            .map_err(EmulatorError::from)?;
+        if arguments.is_empty() {
+            return Ok((expression, false));
+        }
+
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        for argument in arguments {
+            let key = argument.to_string();
+            if resolved.contains_key(&key) {
+                continue;
+            }
+            let bare = strip_aliases(&argument);
+            let declared = Box::pin(self.declared_expression(session, &argument)).await;
+            let declared = match declared {
+                Some(declared) => Some(declared.snowflake_type),
+                // `SYSTEM$TYPEOF(SUM(x))` reaches here as a reference to the
+                // aggregate's output column, which no table owns; the input's own
+                // declared type answers it.
+                None => match (bare, derived_from) {
+                    (LogicalExpr::Column(column), Some(input)) => {
+                        match input
+                            .schema()
+                            .fields()
+                            .iter()
+                            .position(|field| field.name() == &column.name)
+                        {
+                            Some(position) => {
+                                Box::pin(self.declared_from_plan(session, input, position))
+                                    .await
+                                    .map(|declared| declared.snowflake_type)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            let declared = match declared {
+                Some(declared) => Some(declared),
+                None => match (bare, schema) {
+                    // An aggregate's type comes from its own family, not from
+                    // the Arrow type of the result expression.
+                    (LogicalExpr::AggregateFunction(function), Some(schema)) => {
+                        aggregate_function_type(function, schema)
+                    }
+                    _ => None,
+                },
+            };
+            // A literal's storage class follows the literal's own magnitude
+            // (live: `SYSTEM$TYPEOF(10000)` is `NUMBER(5,0)[SB2]`); a column
+            // read has no value here and reports the narrowest class.
+            let scaled = constant_scaled_value(&argument).map(|(value, _)| value);
+            let text = match declared {
+                Some(snowflake_type) => snowflake_type.system_typeof_at(scaled),
+                None => match schema.map(|schema| argument.get_type(schema)) {
+                    Some(Ok(data_type)) => type_rewrite::typeof_arrow_type_at(&data_type, scaled),
+                    Some(Err(error)) => {
+                        // Answering from a guess would be worse than leaving the
+                        // runtime fallback; log and keep the call.
+                        tracing::debug!("SYSTEM$TYPEOF({key}) left unresolved: {error}");
+                        continue;
+                    }
+                    None => continue,
+                },
+            };
+            resolved.insert(key, text);
+        }
+        if resolved.is_empty() {
+            return Ok((expression, false));
+        }
+
+        let transformed = expression
+            .transform_up(|expr| {
+                let LogicalExpr::ScalarFunction(function) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                if function.func.name() != type_rewrite::FUNCTION || function.args.len() != 1 {
+                    return Ok(Transformed::no(expr));
+                }
+                let argument = function.args[0].to_string();
+                let Some(text) = resolved.get(&argument) else {
+                    return Ok(Transformed::no(expr));
+                };
+                // Keep the call's own text as the output name, like Snowflake
+                // (it also keeps two casts of different arguments from
+                // colliding as duplicate column names).
+                Ok(Transformed::yes(
+                    LogicalExpr::Literal(ScalarValue::Utf8(Some(text.clone())), None)
+                        .alias(format!("SYSTEM$TYPEOF({argument})")),
+                ))
+            })
+            .map_err(EmulatorError::from)?;
+        Ok((transformed.data, transformed.transformed))
+    }
+
+    /// Collect the declared type of every column the statement mentions.
+    ///
+    /// Two rewrites need it and they read it from one catalog pass: the
+    /// semi-structured rewriter recognises bare VARIANT columns, and the
+    /// boolean rewriter has to know which names are already BOOLEAN.
+    async fn column_context(
         &self,
         session: &Session,
         statement: &Statement,
-    ) -> json_rewrite::JsonContext {
+    ) -> (json_rewrite::JsonContext, bool_rewrite::BoolContext) {
         let mut relations = Vec::new();
         let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
             relations.push(name.clone());
             std::ops::ControlFlow::<()>::Continue(())
         });
         let mut columns = Vec::new();
+        let mut typed = Vec::new();
         for name in relations {
             // Stage tables are registered in the session context rather than the
             // catalog, and their `$1` column is semi-structured for JSON files.
-            let relation = object_name_parts(&name).join(".");
+            let relation = ast_helpers::object_name_parts(&name).join(".");
             if let Ok(provider) = session.context.table_provider(relation).await
                 && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
             {
@@ -3932,11 +4229,22 @@ impl Engine {
                 provider_table
                     .columns()
                     .iter()
-                    .filter(|column| is_semi_structured(&column.snowflake_type))
+                    .filter(|column| {
+                        crate::model::types::is_semi_structured(&column.snowflake_type)
+                    })
                     .map(|column| column.name.clone()),
             );
+            typed.extend(
+                provider_table
+                    .columns()
+                    .iter()
+                    .map(|column| (column.name.clone(), column.snowflake_type.clone())),
+            );
         }
-        json_rewrite::JsonContext::with_columns(columns)
+        (
+            json_rewrite::JsonContext::with_columns(columns),
+            bool_rewrite::BoolContext::new(typed),
+        )
     }
 
     /// Rewrite row-generating table functions (`FLATTEN`, `SPLIT_TO_TABLE`,
@@ -3982,13 +4290,17 @@ impl Engine {
         flatten_rewrite::rewrite_statement(statement, &tables);
     }
 
-    async fn apply_json_rewrite(
+    /// The rewrites that need the statement's column types: semi-structured
+    /// values first (so a `VARIANT` path becomes a call the boolean layer sees
+    /// as opaque), then the boolean conversions.
+    async fn apply_column_rewrites(
         &self,
         session: &Session,
         statement: &mut Statement,
     ) -> Result<(), EmulatorError> {
-        let context = self.json_context(session, statement).await;
-        json_rewrite::rewrite_statement(statement, &context)
+        let (json, boolean) = self.column_context(session, statement).await;
+        json_rewrite::rewrite_statement(statement, &json)?;
+        bool_rewrite::rewrite_statement(statement, &boolean)
     }
 
     /// Snowflake-visible spelling of a view's output column.
@@ -4101,17 +4413,24 @@ impl Engine {
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
-        self.apply_json_rewrite(session, &mut statement).await?;
+        self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
+        type_rewrite::rewrite_statement(&mut statement);
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, &statement, request.bindings)?;
+        // main resolves `SYSTEM$TYPEOF` before the columns are named; the alias
+        // spelling is restored on top of that plan.
+        let plan = self
+            .resolve_system_typeof(session, frame.logical_plan().clone())
+            .await?;
+        let frame = DataFrame::new(session.context.state(), plan);
         let columns = self.result_columns(session, &frame, &alias_display).await;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
@@ -4406,7 +4725,7 @@ impl Engine {
         let explicit = insert
             .columns
             .iter()
-            .map(object_name_last)
+            .map(ast_helpers::last_ident_key)
             .collect::<Vec<_>>();
         let has_column_list = !insert.columns.is_empty();
         let target_names = if has_column_list {
@@ -4841,7 +5160,7 @@ impl Engine {
                 .columns
                 .iter()
                 .filter_map(|name| {
-                    let column = object_name_last(name);
+                    let column = ast_helpers::last_ident_key(name);
                     declared
                         .iter()
                         .position(|declared| declared.name.eq_ignore_ascii_case(&column))
@@ -5084,7 +5403,7 @@ impl Engine {
             let AssignmentTarget::ColumnName(target) = &assignment.target else {
                 continue;
             };
-            let target = object_name_last(target);
+            let target = ast_helpers::last_ident_key(target);
             let Some((_, limit)) = limits
                 .iter()
                 .find(|(column, _)| column.eq_ignore_ascii_case(&target))
@@ -5167,12 +5486,13 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.apply_json_rewrite(session, &mut statement).await?;
+        self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
+        type_rewrite::rewrite_statement(&mut statement);
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
@@ -5373,13 +5693,13 @@ impl Engine {
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
-            let context = self.json_context(session, statement).await;
-            json_rewrite::rewrite_statement(statement, &context)?;
+            self.apply_column_rewrites(session, statement).await?;
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
             window_rewrite::rewrite_statement(statement)?;
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
+            type_rewrite::rewrite_statement(statement);
         }
         Ok(str_lex::escape_literals(
             &statements
@@ -5409,6 +5729,11 @@ impl Engine {
             Some(plan) => DataFrame::new(session.context.state(), plan),
             None => frame,
         };
+        // `SYSTEM$TYPEOF` needs the plan's declared types, not the values.
+        let plan = self
+            .resolve_system_typeof(session, frame.logical_plan().clone())
+            .await?;
+        let frame = DataFrame::new(session.context.state(), plan);
         let frame = match params {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
@@ -5640,7 +5965,7 @@ impl Engine {
                     let database = show_in
                         .parent_name
                         .as_ref()
-                        .map(object_name_last)
+                        .map(ast_helpers::last_ident_key)
                         .unwrap_or_else(|| session.database.clone());
                     (vec![database], None, None)
                 }
@@ -5698,16 +6023,19 @@ impl Engine {
                 rows.push(ShowColumnRow {
                     table_name: table.to_uppercase(),
                     schema_name: schema.to_uppercase(),
-                    column_name,
-                    data_type: column.snowflake_type.show_data_type(),
-                    nullable: true,
-                    default: String::new(),
+                    column_name: column_name.clone(),
+                    data_type: column.snowflake_type.show_data_type(column.nullable),
+                    // Snowflake puts `NOT_NULL` (the constraint) or `true` here,
+                    // as text, rather than a boolean.
+                    nullable: if column.nullable { "true" } else { "NOT_NULL" }.to_string(),
+                    default: column.default_sql.clone().unwrap_or_default(),
                     kind: "COLUMN".to_string(),
                     expression: String::new(),
-                    comment: String::new(),
+                    comment: column.comment.clone().unwrap_or_default(),
                     database_name: database.to_uppercase(),
-                    autoincrement: String::new(),
+                    autoincrement: column.identity_display().unwrap_or_default(),
                     schema_evolution_record: None,
+                    write_default: None,
                 });
             }
         }
@@ -5730,55 +6058,97 @@ impl Engine {
             .ok_or_else(|| {
                 EmulatorError::Unsupported("DESCRIBE on a non-Delta table".to_string())
             })?;
-        let flag = |value: bool| Some(if value { "Y" } else { "N" }.to_string());
         let rows = declared
             .iter()
-            .map(|column| {
-                vec![
-                    Some(column.display_name()),
-                    Some(column.snowflake_type.sql_type()),
-                    Some("COLUMN".to_string()),
-                    flag(column.nullable),
-                    // The docs' example prints `NULL`, not an empty cell, for a
-                    // field the column does not have.
-                    column.default_display(),
-                    flag(column.primary_key),
-                    flag(column.unique),
-                    column.check_sql.clone(),
-                    // No virtual columns in this emulator.
-                    None,
-                    column.comment.clone(),
-                    // `policy name`, `privacy domain` and `schema evolution
-                    // record` complete the documented column set
-                    // (`sql-reference/sql/desc-table`, output table). This
-                    // emulator has no policy model and no schema evolution, so
-                    // they are NULL for every column.
-                    None,
-                    None,
-                    None,
-                ]
+            .map(|column| DescribeColumnRow {
+                name: column.display_name(),
+                sql_type: column.snowflake_type.sql_type(),
+                kind: "COLUMN".to_string(),
+                nullable: if column.nullable { "Y" } else { "N" }.to_string(),
+                default: column.default_display(),
+                primary_key: if column.primary_key { "Y" } else { "N" }.to_string(),
+                unique: if column.unique { "Y" } else { "N" }.to_string(),
+                check: column.check_sql.clone(),
+                expression: None,
+                comment: column.comment.clone(),
+                policy_name: None,
+                privacy_domain: None,
+                write_default: None,
             })
             .collect::<Vec<_>>();
-        Ok(nullable_string_result(
-            StatementKind::Describe,
-            &[
-                "name",
-                "type",
-                "kind",
-                "null?",
-                "default",
-                "primary key",
-                "unique key",
-                "check",
-                "expression",
-                "comment",
-                "policy name",
-                "privacy domain",
-                "schema evolution record",
-            ],
-            rows,
-        ))
+        Ok(describe_result(rows))
     }
+}
+
+/// One row of `DESCRIBE TABLE`, in Snowflake's 13-column shape.
+struct DescribeColumnRow {
+    name: String,
+    sql_type: String,
+    kind: String,
+    nullable: String,
+    default: Option<String>,
+    primary_key: String,
+    unique: String,
+    check: Option<String>,
+    expression: Option<String>,
+    comment: Option<String>,
+    policy_name: Option<String>,
+    privacy_domain: Option<String>,
+    write_default: Option<String>,
+}
+
+fn describe_result(rows: Vec<DescribeColumnRow>) -> QueryResult {
+    let required = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let optional =
+        |values: Vec<Option<String>>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let arrays: Vec<ArrayRef> = vec![
+        required(rows.iter().map(|row| row.name.clone()).collect()),
+        required(rows.iter().map(|row| row.sql_type.clone()).collect()),
+        required(rows.iter().map(|row| row.kind.clone()).collect()),
+        required(rows.iter().map(|row| row.nullable.clone()).collect()),
+        optional(rows.iter().map(|row| row.default.clone()).collect()),
+        required(rows.iter().map(|row| row.primary_key.clone()).collect()),
+        required(rows.iter().map(|row| row.unique.clone()).collect()),
+        optional(rows.iter().map(|row| row.check.clone()).collect()),
+        optional(rows.iter().map(|row| row.expression.clone()).collect()),
+        optional(rows.iter().map(|row| row.comment.clone()).collect()),
+        optional(rows.iter().map(|row| row.policy_name.clone()).collect()),
+        optional(rows.iter().map(|row| row.privacy_domain.clone()).collect()),
+        optional(rows.iter().map(|row| row.write_default.clone()).collect()),
+    ];
+    let names = [
+        "name",
+        "type",
+        "kind",
+        "null?",
+        "default",
+        "primary key",
+        "unique key",
+        "check",
+        "expression",
+        "comment",
+        "policy name",
+        "privacy domain",
+        "write default",
+    ];
+    let fields = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let columns = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| ResultColumn::from_arrow_verbatim(name, array.data_type(), true))
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("describe batch is valid");
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Describe,
+        columns,
+        vec![batch],
+    )
 }
 
 struct SqlOutput {
@@ -6083,7 +6453,7 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
             alias
                 .as_ref()
                 .map(|alias| alias.name.value.clone())
-                .unwrap_or_else(|| object_name_last(name)),
+                .unwrap_or_else(|| ast_helpers::last_ident_key(name)),
             name.clone(),
         )),
         TableFactor::Derived {
@@ -6105,11 +6475,203 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
     }
 }
 
-fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
-    matches!(
-        snowflake_type,
-        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
-    )
+/// The stored integer form of a constant expression and its scale, which is what
+/// `SYSTEM$TYPEOF`'s `SB` class follows: `10000` is `(10000, 0)`, `1.25` at
+/// scale 2 is `(125, 2)`, and `1.35::NUMBER(13,12)` is `(1350000000000, 12)`.
+///
+/// A `CAST` of a literal is folded by the planner but is still a `Cast` node
+/// here, so the rescale is applied explicitly.
+/// Strip the aliases around an expression, which a rewritten aggregate carries
+/// (`COUNT(*)` arrives as `Alias(count(Int64(1)), "COUNT(*)")`).
+fn strip_aliases(expr: &LogicalExpr) -> &LogicalExpr {
+    let mut current = expr;
+    while let LogicalExpr::Alias(alias) = current {
+        current = &alias.expr;
+    }
+    current
+}
+
+fn constant_scaled_value(expr: &LogicalExpr) -> Option<(i128, i32)> {
+    match expr {
+        LogicalExpr::Literal(value, _) => match value {
+            ScalarValue::Decimal128(Some(scaled), _, scale) => Some((*scaled, i32::from(*scale))),
+            other => literal_scaled_value(other).map(|scaled| (scaled, 0)),
+        },
+        LogicalExpr::Cast(cast) => {
+            let (scaled, scale) = constant_scaled_value(&cast.expr)?;
+            let DataType::Decimal128(_, target) = cast.field.data_type() else {
+                return None;
+            };
+            rescale_decimal(scaled, scale, i32::from(*target))
+                .map(|scaled| (scaled, i32::from(*target)))
+        }
+        _ => None,
+    }
+}
+
+/// Move a scaled integer from one scale to another, rounding half away from zero
+/// when the scale shrinks (Snowflake's decimal rounding).
+fn rescale_decimal(scaled: i128, from: i32, to: i32) -> Option<i128> {
+    if to >= from {
+        let factor = 10i128.checked_pow(u32::try_from(to - from).ok()?)?;
+        return scaled.checked_mul(factor);
+    }
+    let divisor = 10i128.checked_pow(u32::try_from(from - to).ok()?)?;
+    let half = divisor / 2;
+    let rounded = if scaled >= 0 {
+        scaled.checked_add(half)?
+    } else {
+        scaled.checked_sub(half)?
+    };
+    Some(rounded / divisor)
+}
+
+/// The literal's stored integer form, which is what `SYSTEM$TYPEOF`'s `SB`
+/// class follows: `10000` is 10000 and `1.25` at scale 2 is 125.
+fn literal_scaled_value(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Decimal128(Some(item), _, _) => Some(*item),
+        _ => None,
+    }
+}
+
+/// The Snowflake type of a literal, which is the literal's own shape rather than
+/// the planner's default.
+fn literal_value_type(value: &ScalarValue) -> Option<SnowflakeType> {
+    let digits = |value: i128| -> u8 {
+        value
+            .unsigned_abs()
+            .checked_ilog10()
+            .map_or(1, |exponent| {
+                u8::try_from(exponent + 1).unwrap_or(MAX_PRECISION)
+            })
+            .min(MAX_PRECISION)
+    };
+    let number = |precision: u8, scale: u8| SnowflakeType::Number { precision, scale };
+    match value {
+        ScalarValue::Int8(_)
+        | ScalarValue::Int16(_)
+        | ScalarValue::Int32(_)
+        | ScalarValue::Int64(_)
+        | ScalarValue::UInt8(_)
+        | ScalarValue::UInt16(_)
+        | ScalarValue::UInt32(_)
+        | ScalarValue::UInt64(_) => {
+            let value = match value {
+                ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
+                _ => None,
+            };
+            Some(match value {
+                Some(value) => number(digits(value), 0),
+                None => number(MAX_PRECISION, 0),
+            })
+        }
+        ScalarValue::Decimal128(_, precision, scale) => {
+            let precision = (*precision).max(1);
+            let scale = u8::try_from((*scale).max(0)).unwrap_or(0);
+            // A value below one keeps a leading zero digit (`0.5` is
+            // `NUMBER(2,1)`), which Arrow does not count when the value has no
+            // integer digit left over.
+            if precision == scale {
+                Some(number(
+                    precision.saturating_add(1).min(MAX_PRECISION),
+                    scale,
+                ))
+            } else {
+                Some(number(precision, scale))
+            }
+        }
+        ScalarValue::Float32(_) | ScalarValue::Float64(_) => Some(SnowflakeType::Float),
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => Some(SnowflakeType::Text {
+            length: Some(
+                u64::try_from(text.chars().count().max(1)).unwrap_or(MAX_PRECISION.into()),
+            ),
+        }),
+        ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Utf8View(None) => {
+            Some(SnowflakeType::Text { length: Some(1) })
+        }
+        ScalarValue::Boolean(_) => Some(SnowflakeType::Boolean),
+        ScalarValue::Date32(_) | ScalarValue::Date64(_) => Some(SnowflakeType::Date),
+        _ => None,
+    }
+}
+
+/// How a text function's declared `VARCHAR(n)` relates to its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextLengthRule {
+    /// The argument at this index, unchanged.
+    Same(usize),
+    /// Three times the argument at this index, Snowflake's headroom for a
+    /// character that expands to several bytes.
+    Triple(usize),
+    /// The sum of every argument's length (`||`, `CONCAT`).
+    Sum,
+}
+
+fn text_length_rule(name: &str) -> Option<TextLengthRule> {
+    Some(match name {
+        "sf_str_substr" | "sf_str_left" | "sf_str_right" | "sf_str_split_part" | "trim"
+        | "ltrim" | "rtrim" | "btrim" | "lower" | "substr" | "substring" => TextLengthRule::Same(0),
+        "upper" | "sf_str_initcap" | "initcap" => TextLengthRule::Triple(0),
+        "sf_str_concat" | "concat" => TextLengthRule::Sum,
+        _ => return None,
+    })
+}
+
+/// The declared type of one aggregate call, which every aggregate family owns
+/// for itself and which the numeric ones derive from the argument.
+fn aggregate_function_type(
+    function: &datafusion::logical_expr::expr::AggregateFunction,
+    schema: &DFSchema,
+) -> Option<SnowflakeType> {
+    let name = function.func.name();
+    // The array aggregates return ARRAY whatever their argument is.
+    if let Some(snowflake_type) = array_udf::aggregate_type(name) {
+        return Some(snowflake_type);
+    }
+    if let Some(snowflake_type) = agg_udf::aggregate_type(name, function.params.args.len()) {
+        return Some(snowflake_type);
+    }
+    if let Some(snowflake_type) = agg_sketch::aggregate_type(name) {
+        return Some(snowflake_type);
+    }
+    // `OBJECT_AGG` is the semi-structured aggregate.
+    if let Some(snowflake_type) = json_udf::function_type(name) {
+        return Some(snowflake_type);
+    }
+    // `COUNT` and `COUNT_IF` are counters, not derived from their argument
+    // (live: `COUNT(*)` and `COUNT(x)` are `NUMBER(18,0)`, `COUNT_IF` is
+    // `NUMBER(13,0)`).
+    if name.eq_ignore_ascii_case("count") {
+        return Some(SnowflakeType::Number {
+            precision: 18,
+            scale: 0,
+        });
+    }
+    if name.eq_ignore_ascii_case("sf_agg_count_if") {
+        return Some(SnowflakeType::Number {
+            precision: 13,
+            scale: 0,
+        });
+    }
+    numeric_aggregate_type(name, function.params.args.first()?, schema)
 }
 
 fn is_text_arrow_type(data_type: &DataType) -> bool {
@@ -6152,30 +6714,35 @@ fn numeric_aggregate_type(
         // instead of giving up.
         other => other.get_type(schema).ok()?,
     };
-    Some(match data_type {
-        DataType::Decimal128(_, scale) => SnowflakeType::Number {
-            precision: crate::model::types::MAX_PRECISION,
-            scale: if is_avg {
-                (scale.max(0) as u8)
-                    .saturating_add(6)
-                    .min(crate::model::types::MAX_SCALE)
-            } else if is_statistic {
-                agg_udf::statistics_scale(scale)
-            } else {
-                scale.max(0) as u8
-            },
-        },
-        DataType::Float32 | DataType::Float64 => SnowflakeType::Float,
-        _ => SnowflakeType::Number {
-            precision: crate::model::types::MAX_PRECISION,
-            scale: if is_avg {
-                6
-            } else if is_statistic {
-                3
-            } else {
-                0
-            },
-        },
+    if matches!(data_type, DataType::Float32 | DataType::Float64) {
+        return Some(SnowflakeType::Float);
+    }
+    // Live Snowflake derives all three from the argument's own precision and
+    // scale (measured with `SYSTEM$TYPEOF`): `NUMBER(10,2)` gives `SUM` →
+    // `NUMBER(22,2)`, `AVG` → `NUMBER(28,8)`, `MEDIAN`/`PERCENTILE_CONT` →
+    // `NUMBER(13,5)` — that is `p + 12`, `p + 18` and `p + 3`, with the scale
+    // `s`, `s + 6` and `s + 3`, all capped at 38.
+    let (precision, scale) = match data_type {
+        DataType::Decimal128(precision, scale) => {
+            (precision, u8::try_from(scale.max(0)).unwrap_or(0))
+        }
+        _ => (crate::model::types::MAX_PRECISION, 0),
+    };
+    let (precision, scale) = if is_avg {
+        (precision.saturating_add(18), scale.saturating_add(6))
+    } else if is_statistic {
+        (
+            precision.saturating_add(3),
+            agg_udf::statistics_scale(i8::try_from(scale).unwrap_or(i8::MAX)),
+        )
+    } else {
+        (precision.saturating_add(12), scale)
+    };
+    Some(SnowflakeType::Number {
+        precision: precision.min(crate::model::types::MAX_PRECISION),
+        scale: scale
+            .min(crate::model::types::MAX_SCALE)
+            .min(precision.min(crate::model::types::MAX_PRECISION)),
     })
 }
 
@@ -6781,9 +7348,8 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
             identity.step = step;
         }
     }
-    if matches!(property.order, Some(IdentityPropertyOrder::NoOrder)) {
-        identity.order = false;
-    }
+    // Snowflake's default is NOORDER; only an explicit `ORDER` turns it on.
+    identity.order = matches!(property.order, Some(IdentityPropertyOrder::Order));
     Ok(identity)
 }
 
@@ -7814,7 +8380,8 @@ struct ShowColumnRow {
     schema_name: String,
     column_name: String,
     data_type: String,
-    nullable: bool,
+    /// `NOT_NULL` for a `NOT NULL` column, `true` otherwise — as text.
+    nullable: String,
     default: String,
     kind: String,
     expression: String,
@@ -7822,6 +8389,7 @@ struct ShowColumnRow {
     database_name: String,
     autoincrement: String,
     schema_evolution_record: Option<String>,
+    write_default: Option<String>,
 }
 
 fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
@@ -7831,9 +8399,7 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
         text(rows.iter().map(|row| row.schema_name.clone()).collect()),
         text(rows.iter().map(|row| row.column_name.clone()).collect()),
         text(rows.iter().map(|row| row.data_type.clone()).collect()),
-        Arc::new(datafusion::arrow::array::BooleanArray::from(
-            rows.iter().map(|row| row.nullable).collect::<Vec<_>>(),
-        )),
+        text(rows.iter().map(|row| row.nullable.clone()).collect()),
         text(rows.iter().map(|row| row.default.clone()).collect()),
         text(rows.iter().map(|row| row.kind.clone()).collect()),
         text(rows.iter().map(|row| row.expression.clone()).collect()),
@@ -7843,6 +8409,11 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
         Arc::new(StringArray::from(
             rows.iter()
                 .map(|row| row.schema_evolution_record.clone())
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|row| row.write_default.clone())
                 .collect::<Vec<_>>(),
         )),
     ];
@@ -7859,6 +8430,7 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
         "database_name",
         "autoincrement",
         "schema_evolution_record",
+        "write_default",
     ];
     let fields = names
         .iter()
@@ -7868,9 +8440,7 @@ fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
     let columns = names
         .iter()
         .zip(arrays.iter())
-        // `SHOW`/`DESCRIBE` labels are Snowflake's own, lower-case, and are
-        // reported verbatim (`sql-reference/sql/show-variables`).
-        .map(|(name, array)| ResultColumn::literal(name, array.data_type(), true))
+        .map(|(name, array)| ResultColumn::from_arrow_verbatim(name, array.data_type(), true))
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .expect("show columns batch is valid");
@@ -7967,7 +8537,7 @@ fn nullable_string_result(
     let batch = RecordBatch::try_new(schema, arrays).expect("string result batch is valid");
     let columns = names
         .iter()
-        .map(|name| ResultColumn::literal(name, &DataType::Utf8, true))
+        .map(|name| ResultColumn::from_arrow_verbatim(name, &DataType::Utf8, true))
         .collect();
     QueryResult::new(Uuid::new_v4().to_string(), kind, columns, vec![batch])
 }
@@ -8011,7 +8581,7 @@ fn resolve_table_name(
     name: &ObjectName,
     session: &Session,
 ) -> Result<(String, String, String), EmulatorError> {
-    let parts = object_name_parts(name);
+    let parts = ast_helpers::object_name_parts(name);
     let resolved = match parts.as_slice() {
         [table] => (
             session.database.clone(),
@@ -8030,7 +8600,7 @@ fn resolve_schema_name(
     name: &ObjectName,
     session: &Session,
 ) -> Result<(String, String), EmulatorError> {
-    let parts = object_name_parts(name);
+    let parts = ast_helpers::object_name_parts(name);
     let resolved = match parts.as_slice() {
         [schema] => (session.database.clone(), schema.clone()),
         [database, schema] => (database.clone(), schema.clone()),
@@ -8041,27 +8611,13 @@ fn resolve_schema_name(
     Ok(resolved)
 }
 
-fn object_name_parts(name: &ObjectName) -> Vec<String> {
-    name.0
-        .iter()
-        .filter_map(|part| {
-            part.as_ident()
-                .map(|identifier| identifier.value.to_lowercase())
-        })
-        .collect()
-}
-
-fn object_name_last(name: &ObjectName) -> String {
-    object_name_parts(name).last().cloned().unwrap_or_default()
-}
-
 /// The upper-cased name a `SET`/`UNSET` assignment targets.
 ///
 /// An unqualified name is a session variable; a qualified one is a schema
 /// variable, which this emulator does not have
 /// (<https://docs.snowflake.com/en/sql-reference/session-variables>).
 fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError> {
-    let parts = object_name_parts(variable);
+    let parts = ast_helpers::object_name_parts(variable);
     if parts.len() != 1 {
         return Err(EmulatorError::Unsupported(format!(
             "schema variables (`{variable}`) are not implemented"

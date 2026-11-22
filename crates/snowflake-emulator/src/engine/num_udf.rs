@@ -628,16 +628,18 @@ impl NumScalarUdf {
         Ok(match self.function {
             // Snowflake documents SQUARE as FLOAT (unless DECFLOAT).
             NumScalar::Square => DataType::Float64,
-            NumScalar::Factorial => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+            // Live Snowflake reports NUMBER(37,0): 33! is the largest value that
+            // fits and it has 37 digits.
+            NumScalar::Factorial => DataType::Decimal128(37, 0),
             // WIDTH_BUCKET returns an integer; NUMBER(38,0) is the fixed-point form.
             NumScalar::WidthBucket => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             NumScalar::Ln | NumScalar::Log => DataType::Float64,
-            // SIGN documents -1 / 1 / 0 (an integer); a `NUMBER(12,12)`
-            // input cannot hold `1` at the same scale, so it cannot keep the
-            // input's type.
+            // Live Snowflake reports `NUMBER(2,0)` for a fixed-point input
+            // (whatever its precision) and `FLOAT` for a float one; the values
+            // are only -1 / 0 / 1, so two digits are enough.
             NumScalar::Sign => match operand(first)? {
                 Operand::Float => DataType::Float64,
-                _ => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+                _ => DataType::Decimal128(2, 0),
             },
             NumScalar::Div0 | NumScalar::Div0Null => {
                 let second = arg_types.get(1).ok_or_else(|| {
@@ -785,9 +787,15 @@ impl NumScalarUdf {
                         output.push(None);
                         continue;
                     };
-                    if !(0..=33).contains(&value) {
-                        return Err(EmulatorError::Sql(format!(
-                            "FACTORIAL input must be between 0 and 33, got {value}"
+                    if value < 0 {
+                        return Err(EmulatorError::NumericArgumentOutOfRange(format!(
+                            "Input of factorial function can't be negative. {value} is invalid."
+                        ))
+                        .into());
+                    }
+                    if value > 33 {
+                        return Err(EmulatorError::NumericArgumentOutOfRange(format!(
+                            "{value} is too large for factorial function."
                         ))
                         .into());
                     }
@@ -938,10 +946,6 @@ impl NumRounding {
             Self::Trunc => "sf_num_trunc",
         }
     }
-
-    fn carries(self) -> bool {
-        !matches!(self, Self::Round)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -955,19 +959,9 @@ impl NumRoundingUdf {
             Operand::Float => Ok(DataType::Float64),
             operand @ (Operand::Integer | Operand::Decimal(_, _)) => {
                 let (precision, input_scale) = operand.precision_scale();
-                let output_scale = match scale_argument {
-                    Some(argument) => num_semantics::scale_arg_output(argument, input_scale),
-                    None => input_scale,
-                };
-                let precision = if self.function.carries() {
-                    num_semantics::carry_output_precision(precision)
-                } else {
-                    precision
-                };
-                Ok(DataType::Decimal128(
-                    precision.max(output_scale),
-                    output_scale as i8,
-                ))
+                let (precision, scale) =
+                    num_semantics::rounding_output_type(precision, input_scale, scale_argument);
+                Ok(DataType::Decimal128(precision.max(scale), scale as i8))
             }
         }
     }

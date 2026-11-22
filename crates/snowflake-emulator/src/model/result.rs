@@ -206,7 +206,7 @@ impl QueryResult {
             .expect("status batch is valid");
         // `status` is Snowflake's own label, lower-case (`sql-reference/sql/set`
         // and every other statement-status example prints `| status |`).
-        let column = ResultColumn::literal("status", &DataType::Utf8, false);
+        let column = ResultColumn::from_arrow_verbatim("status", &DataType::Utf8, false);
         Self::new(handle, kind, vec![column], vec![batch])
     }
 

@@ -21,6 +21,7 @@
 //! which is what wildcard expansion has to use instead of the base table's
 //! catalog columns.
 
+use super::ast_helpers::{last_ident_key, object_name_parts};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
@@ -499,12 +500,10 @@ fn join_constraint(operator: &JoinOperator) -> &JoinConstraint {
 
 fn is_lateral_table_function(factor: &TableFactor) -> bool {
     match factor {
-        TableFactor::Function { name, .. } => {
-            object_name_last(name).eq_ignore_ascii_case("flatten")
-        }
+        TableFactor::Function { name, .. } => last_ident_key(name).eq_ignore_ascii_case("flatten"),
         TableFactor::TableFunction { expr, .. } => matches!(expr,
             Expr::Function(function)
-                if object_name_last(&function.name).eq_ignore_ascii_case("flatten")),
+                if last_ident_key(&function.name).eq_ignore_ascii_case("flatten")),
         _ => false,
     }
 }
@@ -635,7 +634,7 @@ async fn rewrite_table_function_inner(
     let Expr::Function(function) = expr else {
         return Ok(());
     };
-    if object_name_last(&function.name).eq_ignore_ascii_case("result_scan") {
+    if last_ident_key(&function.name).eq_ignore_ascii_case("result_scan") {
         let handle = result_scan_handle(function)?;
         let result = session_recent(session, &handle)?;
         let schema = result
@@ -685,7 +684,7 @@ async fn rewrite_table_function_inner(
         };
         return Ok(());
     }
-    if !object_name_last(&function.name).eq_ignore_ascii_case("generator") {
+    if !last_ident_key(&function.name).eq_ignore_ascii_case("generator") {
         return Ok(());
     }
     let mut rowcount = None;
@@ -846,7 +845,7 @@ fn result_scan_handle(function: &Function) -> Result<String, EmulatorError> {
         return Ok(text);
     }
     if let Expr::Function(inner) = argument
-        && object_name_last(&inner.name).eq_ignore_ascii_case("LAST_QUERY_ID")
+        && last_ident_key(&inner.name).eq_ignore_ascii_case("LAST_QUERY_ID")
     {
         return Ok("__last_query_id__".to_string());
     }
@@ -894,7 +893,7 @@ fn rewrite_generator_sequence(select: &mut Select) {
             let Expr::Function(function) = expr else {
                 return ControlFlow::Continue(());
             };
-            let name = object_name_last(&function.name).to_uppercase();
+            let name = last_ident_key(&function.name).to_uppercase();
             if name == "SEQ4" || name == "SEQ8" {
                 *expr = Expr::Identifier(Ident::new(GENERATOR_ROW));
             }
@@ -1450,7 +1449,7 @@ fn plan_lateral(element: &TableWithJoins, outer_alias: &str) -> Result<LateralPl
             let Expr::Function(function) = expr else {
                 continue;
             };
-            if object_name_last(&function.name).eq_ignore_ascii_case("count")
+            if last_ident_key(&function.name).eq_ignore_ascii_case("count")
                 && let Some(alias) = alias
             {
                 counts.push(alias);
@@ -1777,7 +1776,7 @@ async fn expand_view(
     let mut alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
-            name: Ident::new(object_name_last(name)),
+            name: Ident::new(last_ident_key(name)),
             columns: Vec::new(),
             at: None,
         })
@@ -1838,7 +1837,7 @@ async fn rewrite_time_travel(
     let alias = alias
         .as_ref()
         .map(|alias| alias.name.value.clone())
-        .unwrap_or_else(|| object_name_last(&name));
+        .unwrap_or_else(|| last_ident_key(&name));
     let parts = object_name_parts(&name);
     let (database, schema, table) = match parts.as_slice() {
         [table] => (
@@ -2100,7 +2099,7 @@ fn pivot_output_name(value: &ExprWithAlias, aggregate: &ExprWithAlias, multiple:
         .map(|alias| alias.value.clone())
         .or_else(|| {
             multiple.then(|| match &aggregate.expr {
-                Expr::Function(function) => object_name_last(&function.name).to_uppercase(),
+                Expr::Function(function) => last_ident_key(&function.name).to_uppercase(),
                 _ => String::new(),
             })
         })
@@ -2558,7 +2557,7 @@ fn connect_by_paths(select: &Select) -> Vec<PathSpec> {
             let Expr::Function(function) = expr else {
                 return ControlFlow::Continue(());
             };
-            if !object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") {
+            if !last_ident_key(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") {
                 return ControlFlow::Continue(());
             }
             let FunctionArguments::List(list) = &function.args else {
@@ -2641,7 +2640,7 @@ fn pseudo_column_arguments(select: &Select, name: &str) -> Vec<String> {
             let Expr::Function(function) = expr else {
                 return ControlFlow::Continue(());
             };
-            if !object_name_last(&function.name).eq_ignore_ascii_case(&self.name) {
+            if !last_ident_key(&function.name).eq_ignore_ascii_case(&self.name) {
                 return ControlFlow::Continue(());
             }
             if let FunctionArguments::List(list) = &function.args
@@ -2899,7 +2898,7 @@ impl VisitorMut for PseudoColumns<'_> {
                 *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
             }
             Expr::Function(function)
-                if object_name_last(&function.name).eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
+                if last_ident_key(&function.name).eq_ignore_ascii_case("CONNECT_BY_ROOT") =>
             {
                 let column = match &function.args {
                     FunctionArguments::List(list) => {
@@ -2921,7 +2920,7 @@ impl VisitorMut for PseudoColumns<'_> {
                 *expr = reference(&format!("{CONNECT_BY_ROOT}{column}"), &self.alias);
             }
             Expr::Function(function)
-                if object_name_last(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
+                if last_ident_key(&function.name).eq_ignore_ascii_case("SYS_CONNECT_BY_PATH") =>
             {
                 let index = self.path_output;
                 self.path_output += 1;
@@ -3217,7 +3216,7 @@ pub async fn relation_columns(
             if args.is_some() {
                 return None;
             }
-            let columns = match scope.cte(&object_name_last(name)) {
+            let columns = match scope.cte(&last_ident_key(name)) {
                 Some(columns) => columns.clone(),
                 None => table_columns(session, name).await?,
             };
@@ -3226,7 +3225,7 @@ pub async fn relation_columns(
                     alias
                         .as_ref()
                         .map(|alias| alias.name.value.clone())
-                        .unwrap_or_else(|| object_name_last(name)),
+                        .unwrap_or_else(|| last_ident_key(name)),
                 ),
                 columns: apply_alias_columns(columns, alias.as_ref()),
             })
@@ -3270,7 +3269,7 @@ pub async fn relation_columns(
             Some(relation)
         }
         TableFactor::Function { name, alias, .. } => {
-            if !object_name_last(name).eq_ignore_ascii_case("flatten") {
+            if !last_ident_key(name).eq_ignore_ascii_case("flatten") {
                 return None;
             }
             Some(Relation {
@@ -3282,7 +3281,7 @@ pub async fn relation_columns(
             let Expr::Function(function) = expr else {
                 return None;
             };
-            if !object_name_last(&function.name).eq_ignore_ascii_case("flatten") {
+            if !last_ident_key(&function.name).eq_ignore_ascii_case("flatten") {
                 return None;
             }
             Some(Relation {
@@ -3446,7 +3445,7 @@ async fn select_output_columns(
             }
             SelectItem::QualifiedWildcard(kind, options) if is_plain_wildcard(options) => {
                 let qualifier = match kind {
-                    SelectItemQualifiedWildcardKind::ObjectName(name) => object_name_last(name),
+                    SelectItemQualifiedWildcardKind::ObjectName(name) => last_ident_key(name),
                     SelectItemQualifiedWildcardKind::Expr(_) => return None,
                 };
                 let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
@@ -3614,7 +3613,7 @@ fn expr_output_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Identifier(ident) => Some(ident.value.clone()),
         Expr::CompoundIdentifier(idents) => idents.last().map(|ident| ident.value.clone()),
-        Expr::Function(function) => Some(object_name_last(&function.name)),
+        Expr::Function(function) => Some(last_ident_key(&function.name)),
         _ => None,
     }
 }
@@ -3659,7 +3658,7 @@ async fn expand_wildcards(
                 })
                 .collect(),
             Some(SelectItemQualifiedWildcardKind::ObjectName(name)) => {
-                let qualifier = object_name_last(name);
+                let qualifier = last_ident_key(name);
                 let relation = relations
                     .iter()
                     .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))
@@ -3830,8 +3829,8 @@ fn apply_exclude(
     exclude: &ExcludeSelectItem,
 ) -> Result<Vec<(Option<String>, String)>, EmulatorError> {
     let excluded: Vec<String> = match exclude {
-        ExcludeSelectItem::Single(name) => vec![object_name_last(name)],
-        ExcludeSelectItem::Multiple(names) => names.iter().map(object_name_last).collect(),
+        ExcludeSelectItem::Single(name) => vec![last_ident_key(name)],
+        ExcludeSelectItem::Multiple(names) => names.iter().map(last_ident_key).collect(),
     };
     for name in &excluded {
         if !columns
@@ -3975,7 +3974,7 @@ fn projection_has_aggregate(item: &SelectItem) -> bool {
         }
         if let Expr::Function(function) = expr
             && function.over.is_none()
-            && is_aggregate_name(&object_name_last(&function.name))
+            && is_aggregate_name(&last_ident_key(&function.name))
         {
             found = true;
         }
@@ -4518,20 +4517,6 @@ pub(crate) fn plain_select() -> Select {
         value_table_mode: None,
         flavor: datafusion::sql::sqlparser::ast::SelectFlavor::Standard,
     }
-}
-
-fn object_name_last(name: &ObjectName) -> String {
-    ident::idents(name)
-        .last()
-        .map(|ident| ident.value.to_lowercase())
-        .unwrap_or_default()
-}
-
-fn object_name_parts(name: &ObjectName) -> Vec<String> {
-    ident::idents(name)
-        .into_iter()
-        .map(|identifier| identifier.value.to_lowercase())
-        .collect()
 }
 
 #[cfg(test)]

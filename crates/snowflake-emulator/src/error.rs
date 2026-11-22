@@ -23,12 +23,45 @@ pub enum EmulatorError {
     CheckViolation(String),
     #[error("Number out of representable range: {0}")]
     NumberOutOfRange(String),
+    #[error("Integer literal is out of representable range: {0}")]
+    IntegerLiteralOutOfRange(String),
     #[error("Division by zero")]
     DivisionByZero,
     #[error("Numeric value {0} is out of range")]
     NumericValueOutOfRange(String),
+    /// Snowflake's `100045 (22003)` for a function argument outside its domain,
+    /// e.g. `FACTORIAL(34)` ("34 is too large for factorial function").
+    #[error("Numeric value is out of range: {0}")]
+    NumericArgumentOutOfRange(String),
     #[error("Numeric value '{0}' is not recognized")]
     InvalidNumber(String),
+    #[error("Boolean value '{0}' is not recognized")]
+    InvalidBoolean(String),
+    #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
+    InvalidArgumentTypes { function: String, types: String },
+    #[error("SQL compilation error: Invalid data type [{data_type}] for predicate [{expression}]")]
+    InvalidPredicate {
+        data_type: String,
+        expression: String,
+    },
+    #[error(
+        "SQL compilation error: Can not convert parameter '{value}' of type [{data_type}] \
+         into expected type [{expected}]"
+    )]
+    CannotConvertParameter {
+        value: String,
+        data_type: String,
+        expected: String,
+    },
+    #[error("SQL compilation error: invalid type [{expression}] for parameter '{parameter}'")]
+    InvalidTypeForParameter {
+        expression: String,
+        parameter: String,
+    },
+    #[error(
+        "SQL compilation error: Function TRY_CAST cannot be used with arguments of types {from} and {to}"
+    )]
+    UnsupportedTryCast { from: String, to: String },
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
@@ -125,20 +158,29 @@ impl EmulatorError {
             return "22000";
         }
         if self.to_string().contains(TOO_LONG_MESSAGE) {
-            return "22001";
+            // The limit is enforced inside a UDF, so the variant is lost and
+            // only the message is left; live reports `100078 (22000)`.
+            return "22000";
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
-            Self::TextTooLong { .. } => "22001",
-            Self::DataFusion(error) if is_too_long(error) => "22001",
+            // Live Snowflake reports the length error as `100078 (22000)`.
+            Self::TextTooLong { .. } => "22000",
+            Self::DataFusion(error) if is_too_long(error) => "22000",
             Self::TableExists(_) => "42S01",
             Self::StageExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::NumberOutOfRange(_) => "22003",
+            Self::IntegerLiteralOutOfRange(_) => "42601",
             Self::NullInNonNullableColumn | Self::CheckViolation(_) => "22000",
             Self::DivisionByZero => "22012",
-            Self::NumericValueOutOfRange(_) => "22003",
-            Self::InvalidNumber(_) => "22018",
+            Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
+            Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
+            Self::InvalidArgumentTypes { .. } => "42P13",
+            Self::InvalidPredicate { .. } => "22000",
+            Self::CannotConvertParameter { .. }
+            | Self::InvalidTypeForParameter { .. }
+            | Self::UnsupportedTryCast { .. } => "22023",
             Self::InvalidIdentifier(_) => "42000",
             Self::Parser(_) | Self::Sql(_) => "42000",
             Self::NoNamespace => "42000",
@@ -171,13 +213,27 @@ impl EmulatorError {
             Self::StageExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::NumberOutOfRange(_) => "100046",
+            Self::IntegerLiteralOutOfRange(_) => "001067",
             // Snowflake's "NULL result in a non-nullable column" and
             // "CHECK constraint is violated" codes.
             Self::NullInNonNullableColumn => "100072",
             Self::CheckViolation(_) => "100069",
             Self::DivisionByZero => "100051",
             Self::NumericValueOutOfRange(_) => "100039",
+            Self::NumericArgumentOutOfRange(_) => "100045",
             Self::InvalidNumber(_) => "100038",
+            // Snowflake's "Boolean value … is not recognized".
+            Self::InvalidBoolean(_) => "100037",
+            // Snowflake's "Invalid argument types for function …".
+            Self::InvalidArgumentTypes { .. } => "001044",
+            // Snowflake's "Invalid data type … for predicate …".
+            Self::InvalidPredicate { .. } => "002034",
+            // Snowflake's "Can not convert parameter … into expected type …".
+            Self::CannotConvertParameter { .. } => "001038",
+            // Snowflake's "invalid type … for parameter …".
+            Self::InvalidTypeForParameter { .. } => "001007",
+            // Snowflake's "Function TRY_CAST cannot be used with arguments …".
+            Self::UnsupportedTryCast { .. } => "001065",
             Self::InvalidIdentifier(_) => "001003",
             Self::Parser(_) | Self::Sql(_) => "001003",
             Self::SessionExpired => "390112",
@@ -213,7 +269,14 @@ impl From<DataFusionError> for EmulatorError {
                     Self::NumberOutOfRange(_)
                     | Self::DivisionByZero
                     | Self::NumericValueOutOfRange(_)
+                    | Self::NumericArgumentOutOfRange(_)
                     | Self::InvalidNumber(_)
+                    | Self::InvalidBoolean(_)
+                    | Self::InvalidArgumentTypes { .. }
+                    | Self::InvalidPredicate { .. }
+                    | Self::CannotConvertParameter { .. }
+                    | Self::InvalidTypeForParameter { .. }
+                    | Self::UnsupportedTryCast { .. }
                     | Self::TextTooLong { .. }
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)
@@ -280,7 +343,8 @@ mod tests {
             "String 'new1' is too long and would be truncated"
         );
         assert_eq!(error.code(), "100078");
-        assert_eq!(error.sql_state(), "22001");
+        // Live reports the length error as `100078 (22000)`.
+        assert_eq!(error.sql_state(), "22000");
     }
 
     /// A Delta error that is not one of ours keeps its message unchanged.
@@ -327,7 +391,7 @@ mod tests {
 
         let typed = EmulatorError::from(EmulatorError::too_long_datafusion("abcd"));
         assert_eq!(typed.code(), "100078");
-        assert_eq!(typed.sql_state(), "22001");
+        assert_eq!(typed.sql_state(), "22000");
         assert!(typed.to_string().contains(TOO_LONG_MESSAGE));
     }
 
@@ -351,6 +415,7 @@ mod tests {
         );
         let error = EmulatorError::from(DataFusionError::Execution(flattened));
         assert_eq!(error.code(), "100078");
-        assert_eq!(error.sql_state(), "22001");
+        // Live reports the length error as `100078 (22000)`.
+        assert_eq!(error.sql_state(), "22000");
     }
 }

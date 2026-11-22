@@ -7,6 +7,7 @@
 //! server side therefore only has to resolve names, expand globs, and hand the
 //! files to `COPY INTO` (see [`super::copy_into`]) and stage queries.
 
+use super::ast_helpers::object_name_text;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -768,14 +769,6 @@ impl Engine {
 
 fn status_result(kind: StatementKind, message: &str) -> QueryResult {
     QueryResult::status(Uuid::new_v4().to_string(), kind, message)
-}
-
-fn object_name_text(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|identifier| identifier.value.clone()))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 fn split_stage_object_name(

@@ -663,12 +663,13 @@ async fn timestamp_tz_set_operations_compare_utc_times() {
         .exec("SELECT ts, 1 x FROM tz UNION BY NAME SELECT 2 y, ts FROM tz")
         .await;
     assert_eq!(column_names(&result), vec!["TS", "X", "Y"]);
+    // A set operation has no row order of its own, so compare the multiset.
     assert_eq!(
-        rows(&result),
-        vec![
+        sorted(rows(&result)),
+        sorted(vec![
             vec!["2024-01-01T09:00:00Z", "1", ""],
             vec!["2024-01-01T09:00:00Z", "", "2"]
-        ]
+        ])
     );
 
     // A union that carries offsets and also widens a column keeps both.
@@ -689,8 +690,25 @@ async fn timestamp_tz_set_operations_compare_utc_times() {
         ),
     ] {
         let result = harness.exec(sql).await;
-        assert_eq!(rows(&result), expected, "{sql}");
+        assert_eq!(sorted(rows(&result)), sorted(expected), "{sql}");
     }
+}
+
+/// `UNION`/`INTERSECT`/`EXCEPT` return their rows in no particular order, so a
+/// test that pins their content must compare a multiset. Assertions in this file
+/// used to depend on the planner's dedup order and failed intermittently.
+fn sorted<I, R>(rows: I) -> Vec<Vec<String>>
+where
+    I: IntoIterator<Item = R>,
+    R: IntoIterator,
+    R::Item: Into<String>,
+{
+    let mut rows = rows
+        .into_iter()
+        .map(|row| row.into_iter().map(Into::into).collect::<Vec<String>>())
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
 }
 
 #[tokio::test]
@@ -2074,7 +2092,7 @@ async fn system_labels_are_lower_case_and_user_aliases_are_not() {
             "comment",
             "policy name",
             "privacy domain",
-            "schema evolution record",
+            "write default",
         ]
     );
     // The statement-status row and the DML counts are labels too.
@@ -2138,7 +2156,7 @@ async fn describe_reports_absent_fields_as_null_not_an_empty_string() {
     assert_eq!(nulls("default"), 1, "only `a` has no default");
     assert_eq!(nulls("comment"), 1, "only `a` has no comment");
     assert_eq!(nulls("expression"), 2);
-    for name in ["policy name", "privacy domain", "schema evolution record"] {
+    for name in ["policy name", "privacy domain", "write default"] {
         assert_eq!(nulls(name), 2, "{name}");
     }
     // Values that are present still come through as text.

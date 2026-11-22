@@ -5,6 +5,7 @@
 //! column fails the row (or the file, depending on `ON_ERROR`) instead of
 //! silently becoming `NULL`.
 
+use super::ast_helpers::object_name_text;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1004,19 +1005,11 @@ fn typed_result(kind: StatementKind, columns: Vec<(&str, DataType, ArrayRef)>) -
     let batch = RecordBatch::try_new(schema, arrays).expect("report batch is valid");
     let columns = columns
         .iter()
-        // `COPY INTO` returns Snowflake's own lower-case column labels
-        // (`file`, `status`, `rows_parsed`, …), not identifiers.
-        .map(|(name, data_type, _)| ResultColumn::literal(name, data_type, true))
+        // Snowflake's `COPY INTO` report uses lower-case column names, like
+        // the `SHOW` family; a query result would upper-case them.
+        .map(|(name, data_type, _)| ResultColumn::from_arrow_verbatim(name, data_type, true))
         .collect();
     QueryResult::new(uuid::Uuid::new_v4().to_string(), kind, columns, vec![batch])
-}
-
-fn object_name_text(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|identifier| identifier.value.clone()))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 fn option_value(options: &KeyValueOptions, name: &str) -> Option<String> {

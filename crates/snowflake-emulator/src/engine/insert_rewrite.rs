@@ -1,5 +1,7 @@
 use std::ops::ControlFlow;
 
+use super::ast_helpers::last_ident_key;
+use crate::model::types::is_semi_structured;
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
@@ -47,7 +49,7 @@ pub async fn rewrite_insert_tz(
         insert
             .columns
             .iter()
-            .map(object_name_last)
+            .map(last_ident_key)
             .collect::<Vec<_>>()
     };
     let targets = target_names
@@ -213,7 +215,7 @@ pub async fn rewrite_insert_binary(
         insert
             .columns
             .iter()
-            .map(object_name_last)
+            .map(last_ident_key)
             .collect::<Vec<_>>()
     };
     let targets = target_names
@@ -342,7 +344,7 @@ pub async fn rewrite_insert_variant(
         insert
             .columns
             .iter()
-            .map(object_name_last)
+            .map(last_ident_key)
             .collect::<Vec<_>>()
     };
     let shapes = target_names
@@ -423,7 +425,7 @@ pub async fn rewrite_update_binary(
         let AssignmentTarget::ColumnName(target) = &assignment.target else {
             continue;
         };
-        let target = object_name_last(target);
+        let target = last_ident_key(target);
         let binary = binary_columns
             .iter()
             .any(|column| column.eq_ignore_ascii_case(&target));
@@ -466,7 +468,7 @@ pub async fn rewrite_update_variant(
         let AssignmentTarget::ColumnName(target) = &assignment.target else {
             continue;
         };
-        let target = object_name_last(target);
+        let target = last_ident_key(target);
         let Some(column) = columns
             .iter()
             .find(|column| column.name.eq_ignore_ascii_case(&target))
@@ -507,13 +509,6 @@ fn rewrite_variant_source(body: &mut SetExpr, shapes: &[Option<SnowflakeType>]) 
         SetExpr::Query(query) => rewrite_variant_source(&mut query.body, shapes),
         _ => {}
     }
-}
-
-fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
-    matches!(
-        snowflake_type,
-        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
-    )
 }
 
 fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
@@ -564,7 +559,7 @@ pub async fn rewrite_update_tz(
         let AssignmentTarget::ColumnName(target) = &assignment.target else {
             continue;
         };
-        let target = object_name_last(target);
+        let target = last_ident_key(target);
         if tz_columns
             .iter()
             .any(|column| column.eq_ignore_ascii_case(&target))
@@ -612,15 +607,6 @@ fn is_offset_bearing(expr: &Expr) -> bool {
         ),
         _ => false,
     }
-}
-
-fn object_name_last(name: &ObjectName) -> String {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(|ident| ident.value.clone()))
-        .next_back()
-        .unwrap_or_default()
-        .to_lowercase()
 }
 
 struct BindCursor {

@@ -16,6 +16,15 @@ pub const HIDDEN_OFFSET_PREFIX: &str = "__sf_offset_";
 /// removed from the result before it is returned to the client.
 pub const HIDDEN_PREFIX: &str = "__sf_";
 
+/// Whether a declared type is one of the three semi-structured types, which the
+/// engine stores and compares by their JSON text rather than by a scalar value.
+pub fn is_semi_structured(snowflake_type: &SnowflakeType) -> bool {
+    matches!(
+        snowflake_type,
+        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+    )
+}
+
 pub fn is_hidden_column(name: &str) -> bool {
     name.starts_with(HIDDEN_PREFIX)
 }
@@ -379,48 +388,124 @@ impl SnowflakeType {
         }
     }
 
+    /// The type name `SYSTEM$TYPEOF` reports for this type, with the storage
+    /// annotation Snowflake appends (`NUMBER(10,2)[SB1]`, `VARCHAR(5)[LOB]`).
+    ///
+    /// The annotation is Snowflake's internal storage width, not a size. For a
+    /// fixed-point value the width follows the *value*: a live account reports
+    /// `SYSTEM$TYPEOF(1)` as `NUMBER(1,0)[SB1]`, `SYSTEM$TYPEOF(10000)` as
+    /// `NUMBER(5,0)[SB2]` and `SYSTEM$TYPEOF(1e10)` as `NUMBER(11,0)[SB8]`,
+    /// while a `NUMBER(5,0)` **column** holding 1 reports `[SB1]`. So the class
+    /// is only knowable when the value is (a literal); see
+    /// [`Self::system_typeof_at`]. Reproduced because scripts do compare the
+    /// string.
+    pub fn system_typeof(&self) -> String {
+        self.system_typeof_at(None)
+    }
+
+    /// [`Self::system_typeof`] for a value whose scaled integer form is known.
+    ///
+    /// `scaled` is the literal's stored integer (`1.25` at scale 2 is `125`),
+    /// which is what selects a fixed-point value's `SB` class. `None` means the
+    /// value is unknown — a column read — and Snowflake reports the narrowest
+    /// class for the ordinary case, `SB1`.
+    pub fn system_typeof_at(&self, scaled: Option<i128>) -> String {
+        let class = scaled.map(storage_class).unwrap_or("SB1");
+        match self {
+            Self::Integer => format!("NUMBER(38,0)[{class}]"),
+            Self::Number { precision, scale } => {
+                format!("NUMBER({precision},{scale})[{class}]")
+            }
+            Self::Float => "FLOAT[DOUBLE]".to_string(),
+            // Live reports a geospatial value as `VARIANT[LOB]`, whatever its
+            // declared type (both `TO_GEOGRAPHY(...)` and a `GEOGRAPHY` column
+            // holding a point answer that).
+            Self::Variant | Self::Object | Self::Array | Self::Geography | Self::Geometry => {
+                "VARIANT[LOB]".to_string()
+            }
+            other => {
+                let unit = match other {
+                    Self::Text { .. } | Self::Binary { .. } => "[LOB]",
+                    Self::Date => "[SB4]",
+                    // The temporal class follows the fractional precision:
+                    // live reports `TIME(4)[SB4]`/`TIME(5)[SB8]` and
+                    // `TIMESTAMP_NTZ(7)[SB8]`/`TIMESTAMP_NTZ(8)[SB16]`.
+                    Self::Time { precision } => {
+                        if *precision <= 4 {
+                            "[SB4]"
+                        } else {
+                            "[SB8]"
+                        }
+                    }
+                    Self::TimestampNtz { precision }
+                    | Self::TimestampLtz { precision }
+                    | Self::TimestampTz { precision } => {
+                        if *precision <= 7 {
+                            "[SB8]"
+                        } else {
+                            "[SB16]"
+                        }
+                    }
+                    _ => "[SB1]",
+                };
+                format!("{}{unit}", other.sql_type())
+            }
+        }
+    }
+
     /// `data_type` payload of `SHOW COLUMNS`: a JSON object with the type class
     /// and the properties Snowflake reports for it.
-    pub fn show_data_type(&self) -> String {
+    ///
+    /// `nullable` is the column's own nullability, not the type's: Snowflake
+    /// repeats it inside the payload and scripts read it from there.
+    pub fn show_data_type(&self, nullable: bool) -> String {
+        let nullable = if nullable { "true" } else { "false" };
         match self {
-            Self::Integer => {
-                "{\"type\":\"FIXED\",\"precision\":38,\"scale\":0,\"nullable\":true}".to_string()
-            }
-            Self::Number { precision, scale } => format!(
-                "{{\"type\":\"FIXED\",\"precision\":{precision},\"scale\":{scale},\"nullable\":true}}"
+            Self::Integer => format!(
+                "{{\"type\":\"FIXED\",\"precision\":38,\"scale\":0,\"nullable\":{nullable}}}"
             ),
-            Self::Float => "{\"type\":\"REAL\",\"nullable\":true}".to_string(),
+            Self::Number { precision, scale } => format!(
+                "{{\"type\":\"FIXED\",\"precision\":{precision},\"scale\":{scale},\"nullable\":{nullable}}}"
+            ),
+            Self::Float => format!("{{\"type\":\"REAL\",\"nullable\":{nullable}}}"),
             Self::Text { length } => {
                 let length = length.unwrap_or(DEFAULT_VARCHAR_LENGTH);
+                // Snowflake reserves four bytes per character in `byteLength`.
                 format!(
-                    "{{\"type\":\"TEXT\",\"length\":{length},\"byteLength\":{length},\"nullable\":true,\"fixed\":false}}"
+                    "{{\"type\":\"TEXT\",\"length\":{length},\"byteLength\":{},\"nullable\":{nullable},\"fixed\":false}}",
+                    length.saturating_mul(4)
                 )
             }
             Self::Binary { length } => {
                 let length = length.unwrap_or(DEFAULT_BINARY_LENGTH);
                 format!(
-                    "{{\"type\":\"BINARY\",\"length\":{length},\"byteLength\":{length},\"nullable\":true,\"fixed\":false}}"
+                    "{{\"type\":\"BINARY\",\"length\":{length},\"byteLength\":{length},\"nullable\":{nullable},\"fixed\":true}}"
                 )
             }
-            Self::Boolean => "{\"type\":\"BOOLEAN\",\"nullable\":true}".to_string(),
-            Self::Date => "{\"type\":\"DATE\",\"nullable\":true}".to_string(),
+            Self::Boolean => format!("{{\"type\":\"BOOLEAN\",\"nullable\":{nullable}}}"),
+            Self::Date => format!("{{\"type\":\"DATE\",\"nullable\":{nullable}}}"),
+            // A temporal payload puts the precision in `scale`; `precision` is 0.
             Self::Time { precision } => format!(
-                "{{\"type\":\"TIME\",\"precision\":{precision},\"scale\":0,\"nullable\":true}}"
+                "{{\"type\":\"TIME\",\"precision\":0,\"scale\":{precision},\"nullable\":{nullable}}}"
             ),
             Self::TimestampNtz { precision } => format!(
-                "{{\"type\":\"TIMESTAMP_NTZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+                "{{\"type\":\"TIMESTAMP_NTZ\",\"precision\":0,\"scale\":{precision},\"nullable\":{nullable}}}"
             ),
             Self::TimestampLtz { precision } => format!(
-                "{{\"type\":\"TIMESTAMP_LTZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+                "{{\"type\":\"TIMESTAMP_LTZ\",\"precision\":0,\"scale\":{precision},\"nullable\":{nullable}}}"
             ),
             Self::TimestampTz { precision } => format!(
-                "{{\"type\":\"TIMESTAMP_TZ\",\"precision\":{precision},\"scale\":{precision},\"nullable\":true}}"
+                "{{\"type\":\"TIMESTAMP_TZ\",\"precision\":0,\"scale\":{precision},\"nullable\":{nullable}}}"
             ),
-            Self::Variant => "{\"type\":\"VARIANT\",\"nullable\":true}".to_string(),
-            Self::Object => "{\"type\":\"OBJECT\",\"nullable\":true}".to_string(),
-            Self::Array => "{\"type\":\"ARRAY\",\"nullable\":true}".to_string(),
-            Self::Geography => "{\"type\":\"GEOGRAPHY\",\"nullable\":true}".to_string(),
-            Self::Geometry => "{\"type\":\"GEOMETRY\",\"nullable\":true}".to_string(),
+            Self::Variant => format!("{{\"type\":\"VARIANT\",\"nullable\":{nullable}}}"),
+            Self::Object => format!("{{\"type\":\"OBJECT\",\"nullable\":{nullable}}}"),
+            Self::Array => format!("{{\"type\":\"ARRAY\",\"nullable\":{nullable}}}"),
+            Self::Geography => format!(
+                "{{\"type\":\"GEOGRAPHY\",\"outputType\":\"OBJECT\",\"nullable\":{nullable}}}"
+            ),
+            Self::Geometry => format!(
+                "{{\"type\":\"GEOMETRY\",\"outputType\":\"OBJECT\",\"nullable\":{nullable}}}"
+            ),
         }
     }
 
@@ -573,7 +658,7 @@ fn extract_binary_length(
 pub struct ColumnIdentity {
     pub start: i64,
     pub step: i64,
-    /// `ORDER` (true, the Snowflake default) or `NOORDER`.
+    /// `ORDER` (true) or `NOORDER` (false, the Snowflake default).
     pub order: bool,
 }
 
@@ -582,7 +667,7 @@ impl Default for ColumnIdentity {
         Self {
             start: 1,
             step: 1,
-            order: true,
+            order: false,
         }
     }
 }
@@ -658,18 +743,20 @@ impl DeclaredColumn {
         if let Some(default) = &self.default_sql {
             return Some(default.clone());
         }
+        self.identity_display()
+    }
+
+    /// The `IDENTITY START n INCREMENT m [NO]ORDER` clause Snowflake shows for
+    /// an autoincrement column, in both `DESCRIBE TABLE`'s `default` and
+    /// `SHOW COLUMNS`' `autoincrement`.
+    pub fn identity_display(&self) -> Option<String> {
         self.identity.as_ref().map(|identity| {
-            if identity.order {
-                format!(
-                    "AUTOINCREMENT START {} INCREMENT {}",
-                    identity.start, identity.step
-                )
-            } else {
-                format!(
-                    "AUTOINCREMENT START {} INCREMENT {} NOORDER",
-                    identity.start, identity.step
-                )
-            }
+            format!(
+                "IDENTITY START {} INCREMENT {} {}",
+                identity.start,
+                identity.step,
+                if identity.order { "ORDER" } else { "NOORDER" }
+            )
         })
     }
 
@@ -715,19 +802,17 @@ impl ResultColumn {
     /// A column the *user* named: an unquoted identifier is reported upper-case,
     /// as Snowflake reports `SELECT 1 AS x` as `X`.
     pub fn from_arrow(name: &str, data_type: &DataType, nullable: bool) -> Self {
-        Self::literal(&snowflake_name(name), data_type, nullable)
+        let name = snowflake_name(name);
+        Self::from_arrow_verbatim(&name, data_type, nullable)
     }
 
-    /// A column Snowflake names *itself*, reported verbatim.
+    /// Like [`Self::from_arrow`], but the column name is used exactly as given.
     ///
-    /// `SHOW`, `DESCRIBE`, `COPY INTO`, `LIST` and the statement-status row use
-    /// lower-case literal labels (`status`, `file`, `rows_parsed`,
-    /// `number of rows inserted`), not identifiers: the documented way to read a
-    /// `SHOW VARIABLES` column is `SELECT "value"` precisely because the label is
-    /// lower-case (`sql-reference/sql/show-variables`, usage notes). Running these
-    /// through [`snowflake_name`] would report `VALUE`, which name-addressed client
-    /// code (`DictCursor`, pandas labels, `description[i].name`) then misses.
-    pub fn literal(name: &str, data_type: &DataType, nullable: bool) -> Self {
+    /// Snowflake's `SHOW` and `DESCRIBE` results use lower-case column names
+    /// (`table_name`, `null?`), which the unquoted-identifier normalisation in
+    /// [`snowflake_name`] would upper-case; a query result keeps that
+    /// normalisation (`SELECT 1 AS x` reports `X`).
+    pub fn from_arrow_verbatim(name: &str, data_type: &DataType, nullable: bool) -> Self {
         let name = name.to_string();
         let (wire_type, precision, scale, length) = match data_type {
             DataType::Int8
@@ -828,6 +913,29 @@ pub fn snowflake_name(name: &str) -> String {
         return name.to_string();
     }
     name.to_uppercase()
+}
+
+/// The `SB` storage class that holds this scaled integer value.
+///
+/// Measured on a live account, the boundary is the *signed* range of each width,
+/// not the positive maximum: 127/-128 → `SB1`, 128/-129 → `SB2`, 32768 and
+/// -32768 → `SB4`/`SB2`, 2^31 → `SB4`, 2^31+1 → `SB8`, 2^63 → `SB8`, 2^63+1 →
+/// `SB16`. `SYSTEM$TYPEOF(1.25::NUMBER(38,10))` is `SB8` because 1.25 at scale
+/// 10 is 12500000000, which needs eight bytes — the rule is the value, not the
+/// declared precision.
+pub fn storage_class(scaled: i128) -> &'static str {
+    // Signed ranges, not magnitudes: -128 is `SB1` but 128 is `SB2`.
+    if (-(1i128 << 7)..1 << 7).contains(&scaled) {
+        "SB1"
+    } else if (-(1i128 << 15)..1 << 15).contains(&scaled) {
+        "SB2"
+    } else if (-(1i128 << 31)..1 << 31).contains(&scaled) {
+        "SB4"
+    } else if (-(1i128 << 63)..1 << 63).contains(&scaled) {
+        "SB8"
+    } else {
+        "SB16"
+    }
 }
 
 pub fn snowflake_type_for_arrow(data_type: &DataType) -> SnowflakeType {

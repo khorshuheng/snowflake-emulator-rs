@@ -727,6 +727,7 @@ fn build_context(
     for udf in crate::engine::num_udf::udfs() {
         context.register_udf(udf);
     }
+    context.register_udf(crate::engine::type_rewrite::SystemTypeofUdf::udf());
     for udf in crate::engine::num_udf::scalar_udfs() {
         context.register_udf(udf);
     }
@@ -749,6 +750,9 @@ fn build_context(
         context.register_udf(udf);
     }
     for udf in crate::engine::str_convert::udfs() {
+        context.register_udf(udf);
+    }
+    for udf in crate::engine::bool_udf::udfs() {
         context.register_udf(udf);
     }
     for udaf in crate::engine::str_codec::udafs() {

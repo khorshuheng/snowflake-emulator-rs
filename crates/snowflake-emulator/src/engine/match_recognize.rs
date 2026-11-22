@@ -18,9 +18,10 @@
 //! `PREV`/`NEXT` navigation inside `DEFINE`/`MEASURES`, `OMIT EMPTY MATCHES` and
 //! `WITH UNMATCHED ROWS`.
 
+use super::scalars::{column_from_scalars, value_at};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, new_empty_array};
+use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -1056,20 +1057,6 @@ fn scalar_f64(value: &ScalarValue) -> Result<f64, EmulatorError> {
             "MATCH_RECOGNIZE: cannot aggregate a {value} value"
         ))),
     }
-}
-
-fn value_at(array: &ArrayRef, row: usize) -> Result<ScalarValue, EmulatorError> {
-    Ok(ScalarValue::try_from_array(array, row)?)
-}
-
-fn column_from_scalars(
-    values: &[ScalarValue],
-    data_type: &DataType,
-) -> Result<ArrayRef, EmulatorError> {
-    if values.is_empty() {
-        return Ok(new_empty_array(data_type));
-    }
-    Ok(ScalarValue::iter_to_array(values.to_vec())?)
 }
 
 #[cfg(test)]

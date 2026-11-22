@@ -54,15 +54,16 @@
 //! to run before `flatten_rewrite` consumes a row source's alias, which happens
 //! between the two passes.
 
+use super::ast_helpers::function_name_last;
+use super::query_names::ProjectionNamer;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query,
-    Select, SelectItem, SetExpr, Statement, Value, VisitMut, VisitorMut, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Query, Select,
+    SelectItem, SetExpr, Statement, Value, VisitMut, VisitorMut, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowSpec, WindowType, visit_expressions,
 };
 
-use super::query_names::projection_names;
 use crate::error::EmulatorError;
 
 /// Window functions whose default frame is the entire window, not the ANSI
@@ -81,7 +82,7 @@ pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError>
 
 #[derive(Default)]
 struct WindowVisitor {
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     error: Option<EmulatorError>,
 }
 
@@ -92,7 +93,7 @@ impl VisitorMut for WindowVisitor {
         if self.error.is_some() {
             return ControlFlow::Break(());
         }
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         if let Err(error) = rewrite_body(&mut query.body) {
             self.error = Some(error);
             return ControlFlow::Break(());
@@ -101,11 +102,13 @@ impl VisitorMut for WindowVisitor {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        name_projections(query.body.as_mut(), &originals, &mut cursor);
+        self.names
+            .leave_with(query.body.as_mut(), |expr, original| {
+                // A projection the pass left alone still needs the user's name when
+                // it contains a window function: `MIN(v) OVER (…)` would otherwise be
+                // reported as the plan renders it.
+                expr.to_string() != *original || contains_window_function(expr)
+            });
         ControlFlow::Continue(())
     }
 
@@ -192,34 +195,6 @@ fn qualify_needs_a_window(select: &mut Select) {
 ///   without this the column is named after the plan expression —
 ///   `min(t.v) PARTITION BY [t.g] ROWS BETWEEN UNBOUNDED PRECEDING AND …` — which
 ///   is neither the text the user wrote nor anything Snowflake reports.
-fn name_projections(body: &mut SetExpr, originals: &[Option<String>], cursor: &mut usize) {
-    match body {
-        SetExpr::Select(select) => {
-            for item in &mut select.projection {
-                let Some(original) = originals.get(*cursor) else {
-                    return;
-                };
-                *cursor += 1;
-                let Some(original) = original else { continue };
-                let SelectItem::UnnamedExpr(expr) = item else {
-                    continue;
-                };
-                if expr.to_string() != *original || contains_window_function(expr) {
-                    *item = SelectItem::ExprWithAlias {
-                        expr: expr.clone(),
-                        alias: Ident::with_quote('"', original.clone()),
-                    };
-                }
-            }
-        }
-        SetExpr::SetOperation { left, right, .. } => {
-            name_projections(left, originals, cursor);
-            name_projections(right, originals, cursor);
-        }
-        _ => {}
-    }
-}
-
 fn projection_item_has_window_function(item: &SelectItem) -> bool {
     match item {
         SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
@@ -262,7 +237,7 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     let Expr::Function(function) = expr else {
         return Ok(None);
     };
-    let upper = object_name_last(function).to_ascii_uppercase();
+    let upper = function_name_last(function).to_ascii_uppercase();
     if WHOLE_WINDOW_BY_DEFAULT.contains(&upper.as_str()) {
         return Ok(whole_window_default(function));
     }
@@ -433,16 +408,6 @@ fn whole_window_frame() -> WindowFrame {
         start_bound: WindowFrameBound::Preceding(None),
         end_bound: Some(WindowFrameBound::Following(None)),
     }
-}
-
-fn object_name_last(function: &Function) -> String {
-    function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.clone())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

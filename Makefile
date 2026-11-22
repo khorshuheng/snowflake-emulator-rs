@@ -32,6 +32,13 @@ PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
 # file add its own `make help` lines.
 -include Makefile.local
 
+# Dependency review, as opposed to code review: both read Cargo.toml/Cargo.lock
+# and answer "what are we shipping", which changes with `cargo update` rather than
+# with an edit. `deny` fetches the RustSec database on its first run, so it is not
+# part of `test`; `deny.toml` records what this workspace accepts and why.
+DENY ?= cargo deny
+MACHETE ?= cargo machete
+
 help:
 	@echo "build            build the binary"
 	@echo "check            cargo check all targets"
@@ -42,6 +49,8 @@ help:
 	@echo "run              run the server"
 	@echo "fmt              format the workspace"
 	@echo "clippy           lint with warnings denied"
+	@echo "deny             dependency review: advisories, licences, bans (cargo deny check)"
+	@echo "machete          declared-but-unused dependencies (cargo machete)"
 	$(LOCAL_HELP)
 
 build:
@@ -70,6 +79,16 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets --locked -- -D warnings
+
+deny:
+	@command -v cargo-deny >/dev/null || { \
+		echo "cargo-deny is not installed: cargo install cargo-deny --locked"; exit 1; }
+	$(DENY) check
+
+machete:
+	@command -v cargo-machete >/dev/null || { \
+		echo "cargo-machete is not installed: cargo install cargo-machete --locked"; exit 1; }
+	$(MACHETE)
 
 clean:
 	cargo clean

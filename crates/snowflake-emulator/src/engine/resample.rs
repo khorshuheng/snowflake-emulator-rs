@@ -23,6 +23,7 @@
 //! generated row whose non-partition columns are `NULL` and whose time column is
 //! the bucket start, as documented.
 
+use super::scalars::{column_from_scalars, value_at};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
@@ -872,20 +873,6 @@ fn timestamp_ticks(value: &ScalarValue) -> Result<(i64, i64), EmulatorError> {
             )));
         }
     })
-}
-
-fn value_at(array: &ArrayRef, row: usize) -> Result<ScalarValue, EmulatorError> {
-    Ok(ScalarValue::try_from_array(array, row)?)
-}
-
-fn column_from_scalars(
-    values: &[ScalarValue],
-    data_type: &DataType,
-) -> Result<ArrayRef, EmulatorError> {
-    if values.is_empty() {
-        return Ok(datafusion::arrow::array::new_empty_array(data_type));
-    }
-    Ok(ScalarValue::iter_to_array(values.to_vec())?)
 }
 
 fn unqualified(name: &str) -> String {

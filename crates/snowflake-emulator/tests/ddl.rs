@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Harness, rows};
+use common::{Harness, column_names, rows};
 
 fn cells(result: &snowflake_emulator::model::result::QueryResult) -> Vec<Vec<String>> {
     rows(result)
@@ -1353,4 +1353,113 @@ async fn a_table_can_replace_itself_with_a_clone() {
         cells(&harness.exec("SELECT a, b FROM selfh").await),
         [["1", "2"]]
     );
+}
+
+/// `SHOW COLUMNS` and `DESCRIBE TABLE` report the live shapes: 13 columns with
+/// lower-case names, `null?` as text (`NOT_NULL`/`true` in `SHOW COLUMNS`,
+/// `Y`/`N` in `DESCRIBE`), and the column metadata the emulator already models
+/// (default, comment, identity, NOT NULL) projected into both.
+#[tokio::test]
+async fn show_columns_and_describe_report_the_documented_shape() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE shown (\
+               a INT NOT NULL, b INT DEFAULT 7, c INT AUTOINCREMENT, \
+               d VARCHAR(5) COMMENT 'hello', e TIMESTAMP_NTZ(3), f BINARY(8), \
+               g NUMBER(10,2), h VARIANT, i FLOAT, j GEOGRAPHY)",
+        )
+        .await;
+
+    let show = harness.exec("SHOW COLUMNS IN TABLE shown").await;
+    assert_eq!(
+        column_names(&show),
+        [
+            "table_name",
+            "schema_name",
+            "column_name",
+            "data_type",
+            "null?",
+            "default",
+            "kind",
+            "expression",
+            "comment",
+            "database_name",
+            "autoincrement",
+            "schema_evolution_record",
+            "write_default",
+        ]
+    );
+    let shown = rows(&show);
+    let by_name = |name: &str| -> &Vec<String> {
+        shown
+            .iter()
+            .find(|row| row[2] == name)
+            .unwrap_or_else(|| panic!("column {name} is missing"))
+    };
+
+    // A NOT NULL column says so in both places.
+    assert_eq!(
+        by_name("A")[3],
+        r#"{"type":"FIXED","precision":38,"scale":0,"nullable":false}"#
+    );
+    assert_eq!(by_name("A")[4], "NOT_NULL");
+    assert_eq!(by_name("B")[4], "true");
+    // `default` holds the default expression, `autoincrement` the identity.
+    assert_eq!(by_name("B")[5], "7");
+    assert_eq!(by_name("C")[10], "IDENTITY START 1 INCREMENT 1 NOORDER");
+    assert_eq!(by_name("D")[8], "hello");
+    // Text reserves four bytes per character; binary is fixed-width.
+    assert_eq!(
+        by_name("D")[3],
+        r#"{"type":"TEXT","length":5,"byteLength":20,"nullable":true,"fixed":false}"#
+    );
+    assert_eq!(
+        by_name("F")[3],
+        r#"{"type":"BINARY","length":8,"byteLength":8,"nullable":true,"fixed":true}"#
+    );
+    // A temporal payload carries the precision in `scale`, with precision 0.
+    assert_eq!(
+        by_name("E")[3],
+        r#"{"type":"TIMESTAMP_NTZ","precision":0,"scale":3,"nullable":true}"#
+    );
+    assert_eq!(
+        by_name("J")[3],
+        r#"{"type":"GEOGRAPHY","outputType":"OBJECT","nullable":true}"#
+    );
+    assert_eq!(by_name("H")[3], r#"{"type":"VARIANT","nullable":true}"#);
+
+    let describe = harness.exec("DESCRIBE TABLE shown").await;
+    assert_eq!(
+        column_names(&describe),
+        [
+            "name",
+            "type",
+            "kind",
+            "null?",
+            "default",
+            "primary key",
+            "unique key",
+            "check",
+            "expression",
+            "comment",
+            "policy name",
+            "privacy domain",
+            "write default",
+        ]
+    );
+    let described = rows(&describe);
+    let row_of = |name: &str| -> &Vec<String> {
+        described
+            .iter()
+            .find(|row| row[0] == name)
+            .unwrap_or_else(|| panic!("column {name} is missing"))
+    };
+    assert_eq!(row_of("A")[3], "N");
+    assert_eq!(row_of("B")[3], "Y");
+    assert_eq!(row_of("B")[4], "7");
+    // An identity column reports the IDENTITY clause, not an AUTOINCREMENT one.
+    assert_eq!(row_of("C")[4], "IDENTITY START 1 INCREMENT 1 NOORDER");
+    assert_eq!(row_of("D")[9], "hello");
+    assert_eq!(row_of("A")[4], "");
 }

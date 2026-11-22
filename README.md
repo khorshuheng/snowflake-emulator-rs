@@ -35,7 +35,7 @@ Implemented:
 - `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
   `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them in the
   documented 13-column set, with `NULL` (not `''`) for a field the column does not
-  have — including `policy name`/`privacy domain`/`schema evolution record`, since
+  have — including `policy name`/`privacy domain`/`write default`, since
   there is no policy model; `DESC STAGE` reports an unset property as a blank cell,
   as its own example shows
 - `CHECK` and `NOT NULL` are enforced on `INSERT`, `UPDATE`, `COPY INTO`, and
@@ -88,6 +88,17 @@ Implemented:
   [Query syntax](#query-syntax))
 - Snowflake type mapping for numeric, string, binary, boolean, date/time,
   semi-structured, geospatial, and vector-compatible columns
+- The BOOLEAN type end to end: `BOOLAND`/`BOOLOR`/`BOOLXOR`/`BOOLNOT` (which
+  round fractions, unlike the operators), `TO_BOOLEAN`/`TRY_TO_BOOLEAN` over text,
+  numbers and BOOLEAN values, `IS_BOOLEAN`/`AS_BOOLEAN` over VARIANT, the
+  accept list applied both explicitly and implicitly, ternary logic, casts in
+  both directions (`CAST(TRUE AS NUMBER)` is `1`, `CAST(2.5 AS BOOLEAN)` is
+  `TRUE`, `CAST(1.5::FLOAT AS BOOLEAN)` is an error), the implicit conversions
+  behind `SELECT 2 AND 0.3`/`NOT -0.4`/`TRUE = 1` and the errors where a
+  predicate or `CASE` condition is not BOOLEAN, the `||` rule that separates
+  boolean values from boolean predicates, and `SYSTEM$TYPEOF` — behaviour
+  checked against a live Snowflake account (see
+  [Logical data types](#logical-data-types))
 - The date and time function family: `DATEADD`/`DATEDIFF` (with `TIMEADD`,
   `TIMEDIFF`, `TIMESTAMPADD`, `TIMESTAMPDIFF`), `DATE_TRUNC`, `TRUNC` on
   date/time values, `DATE_PART`/`EXTRACT` and the named part functions
@@ -523,6 +534,49 @@ metadata, `INFORMATION_SCHEMA.COLUMNS`, and `SELECT` result metadata.
   `TIME` nanosecond storage and hidden `TIMESTAMP_TZ` offset fields.
 - CTAS preserves declared type metadata (`TIME` precision, `VARIANT`, binary
   length, timestamp kind) and per-row `TIMESTAMP_TZ` offsets.
+
+## Logical data types
+
+`BOOLEAN` is supported through DDL, `DESCRIBE TABLE`, `INFORMATION_SCHEMA`,
+`GROUP BY`/`ORDER BY`/`IN`/`BETWEEN`/set operations, and the wire as an Arrow
+boolean. The functions and the conversion rules — which page each behaviour comes
+from, where the rounding differs from the operators, why a predicate is never
+coerced, and what is still different — are in
+[docs/logical-types.md](docs/logical-types.md), whose expectations were also
+checked against a live Snowflake account.
+
+```sql
+SELECT NOT 'yes', 2 AND 0.3, TRUE = 1;          -- false, true, true
+SELECT 1 WHERE 1;                               -- 002034: not a predicate
+SELECT CASE WHEN 'true' THEN 'a' END;           -- 001038: expected BOOLEAN
+SELECT 'A' || (0 = 1);                          -- 001044: predicate in ||
+SELECT BOOLAND('0.3', 1), BOOLAND(2, 0.3);      -- false, false (text/number)
+SELECT TO_BOOLEAN(0), TO_BOOLEAN('yes'), TRY_TO_BOOLEAN('maybe');  -- false,true,NULL
+SELECT BOOLAND(1, -2), BOOLAND(0, NULL), BOOLNOT(NULL);           -- true,false,NULL
+SELECT NULL::BOOLEAN AND TRUE, FALSE OR NULL, NOT NULL;            -- NULL, NULL, NULL
+SELECT CAST(TRUE AS NUMBER), CAST(2.5 AS BOOLEAN);                 -- 1, true
+SELECT SYSTEM$TYPEOF(TO_BOOLEAN('yes'));                           -- BOOLEAN[SB1]
+```
+
+- One accept list (`true/t/yes/y/on/1`, `false/f/no/n/off/0`, trimmed,
+  case-insensitive) serves both explicit conversion and the implicit coercion of
+  an `AND`/`OR`/`NOT` operand or a comparison side: `NOT 'yes'` is FALSE.
+  `CAST`/`TO_BOOLEAN` follow it too, so `TO_BOOLEAN('1.0')` is an error.
+- A predicate is never coerced: `SELECT 1 WHERE 1` is `002034`, `CASE WHEN 1` is
+  `001038`, `IFF(1, …)` is `001044`, and `SUM(TRUE)` is `001044`.
+- `BOOLAND`/`BOOLOR`/`BOOLXOR`/`BOOLNOT` take numbers (text is read as a number,
+  so `BOOLAND('0.3', 1)` is FALSE), round fractions before the zero test
+  (`BOOLAND(2, 0.3)` is FALSE) and follow the pages' NULL rules; `AND`/`OR`/`NOT`
+  do not round (`2 AND 0.3` is TRUE), which is the workaround the pages print.
+- Implicit BOOLEAN conversions are inserted by `engine/bool_rewrite.rs`, which
+  learns the declared types of the statement's columns from one catalog pass
+  shared with the semi-structured rewriter.
+- A boolean *value* concatenates implicitly (`'A' || TRUE`, `'A' || b`,
+  `'A' || BOOLAND(1, 1)`), a boolean *predicate* does not: `'A' || (0 = 1)` raises
+  `001044 (42P13) Invalid argument types for function '||': (VARCHAR(1), BOOLEAN)`.
+- `SYSTEM$TYPEOF` reproduces the pages' spellings for literals and for BOOLEAN/
+  NUMBER/VARCHAR/FLOAT columns; other types report an unsupported feature rather
+  than a guessed suffix.
 
 ## Semi-structured types
 

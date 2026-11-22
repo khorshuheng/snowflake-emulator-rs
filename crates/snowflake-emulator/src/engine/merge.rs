@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BooleanArray, Int64Array, RecordBatch};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, Merge, MergeAction, MergeClauseKind, MergeInsertKind, ObjectName,
@@ -76,10 +76,11 @@ use crate::model::ident::quote;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
+use super::ast_helpers::last_ident_key;
 use super::bindings::{DecodedBindings, decode_bindings};
 use super::session::Session;
 use super::tz_rewrite::TzContext;
-use super::{Engine, ExecuteRequest, dt_context, object_name_last, resolve_table_name, tz_context};
+use super::{Engine, ExecuteRequest, dt_context, resolve_table_name, tz_context};
 
 /// Placeholder `rewrite_all_by_name` installs in place of `ALL BY NAME`.
 ///
@@ -279,7 +280,7 @@ impl Target {
         let reference = alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| object_name_last(name));
+            .unwrap_or_else(|| last_ident_key(name));
         Ok(Self {
             name: name.clone(),
             reference,
@@ -650,15 +651,27 @@ fn has_conflict(result: &QueryResult, column: &str) -> bool {
     false
 }
 
+/// The action code column, as `Int64`.
+///
+/// The code is an internal marker, but it travels through the user-visible SQL
+/// layer, where a literal projection is typed as Snowflake's `NUMBER(p,0)` (a
+/// decimal). Reading it through a cast keeps the marker readable however the
+/// plan represents it.
+fn action_codes(batch: &RecordBatch, action: &str) -> Option<Int64Array> {
+    let column = batch.column_by_name(action)?;
+    if matches!(column.data_type(), DataType::Int64) {
+        return column.as_any().downcast_ref::<Int64Array>().cloned();
+    }
+    let casted = datafusion::arrow::compute::cast(column, &DataType::Int64).ok()?;
+    casted.as_any().downcast_ref::<Int64Array>().cloned()
+}
+
 fn counts(result: &QueryResult, action: &str) -> Result<(u64, u64, u64), EmulatorError> {
     let mut inserted = 0u64;
     let mut updated = 0u64;
     let mut deleted = 0u64;
     for batch in &result.batches {
-        let Some(values) = batch
-            .column_by_name(action)
-            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-        else {
+        let Some(values) = action_codes(batch, action) else {
             return Err(unsupported("the action column is missing from the plan"));
         };
         for value in values.iter().flatten() {
@@ -690,10 +703,7 @@ async fn write_back(
 ) -> Result<(), EmulatorError> {
     let mut written = Vec::new();
     for batch in batches {
-        let Some(values) = batch
-            .column_by_name(action)
-            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-        else {
+        let Some(values) = action_codes(batch, action) else {
             return Err(unsupported("the action column is missing from the plan"));
         };
         // `WHEN MATCHED … THEN DELETE` rows are dropped here; everything else is
@@ -1044,7 +1054,7 @@ fn source_reference(factor: &TableFactor) -> Result<String, EmulatorError> {
         TableFactor::Table { name, alias, .. } => Ok(alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
-            .unwrap_or_else(|| object_name_last(name))),
+            .unwrap_or_else(|| last_ident_key(name))),
         TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => alias
             .as_ref()
             .map(|alias| alias.name.value.clone())
@@ -1204,10 +1214,10 @@ fn normalize(
 
 fn assignment_target_last(target: &AssignmentTarget) -> String {
     match target {
-        AssignmentTarget::ColumnName(name) => object_name_last(name).to_lowercase(),
+        AssignmentTarget::ColumnName(name) => last_ident_key(name).to_lowercase(),
         AssignmentTarget::Tuple(names) => names
             .iter()
-            .map(object_name_last)
+            .map(last_ident_key)
             .collect::<Vec<_>>()
             .join(","),
     }
@@ -1273,7 +1283,7 @@ fn insert_values(
     source_reference: &str,
 ) -> Result<Vec<(String, Expr)>, EmulatorError> {
     if columns.len() == 1
-        && object_name_last(&columns[0]) == ALL_BY_NAME
+        && last_ident_key(&columns[0]) == ALL_BY_NAME
         && row.len() == 1
         && is_all_by_name_value(&row[0])
     {
@@ -1294,7 +1304,7 @@ fn insert_values(
     } else {
         columns
             .iter()
-            .map(|name| object_name_last(name).to_lowercase())
+            .map(|name| last_ident_key(name).to_lowercase())
             .collect::<Vec<_>>()
     };
     if names.len() != row.len() {

@@ -16,8 +16,10 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
+use crate::error::EmulatorError;
 use crate::model::types::SnowflakeType;
 
+use super::bool_udf::{self, NumericRule, TextRule};
 use super::str_udf::{any_text_values, text_column};
 
 static VARIADIC: LazyLock<Signature> =
@@ -75,7 +77,34 @@ impl ScalarUDFImpl for ConvertUdf {
         &VARIADIC
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if matches!(
+            self.function,
+            ConvertFunction::ToBoolean | ConvertFunction::TryToBoolean
+        ) && let Some(data_type) = arg_types.first()
+        {
+            bool_udf::convertible(data_type)?;
+            // Probed against Snowflake: a FLOAT/DOUBLE is not convertible to
+            // BOOLEAN at all (`001007`), and the `TRY_` form rejects every
+            // numeric type (`001065`), even the ones `CAST` accepts.
+            let label = bool_udf::snowflake_label(data_type);
+            if self.function == ConvertFunction::TryToBoolean
+                && bool_udf::is_numeric_type(data_type)
+            {
+                return Err(EmulatorError::UnsupportedTryCast {
+                    from: label,
+                    to: "BOOLEAN".to_string(),
+                }
+                .into());
+            }
+            if matches!(data_type, DataType::Float32 | DataType::Float64) {
+                return Err(EmulatorError::InvalidTypeForParameter {
+                    expression: format!("CAST({label} AS BOOLEAN)"),
+                    parameter: "TO_BOOLEAN".to_string(),
+                }
+                .into());
+            }
+        }
         Ok(match self.function {
             ConvertFunction::ToBoolean | ConvertFunction::TryToBoolean => DataType::Boolean,
             ConvertFunction::FormatTemplate => DataType::Utf8,
@@ -100,22 +129,16 @@ impl ScalarUDFImpl for ConvertUdf {
         let length = args.number_rows;
         match self.function {
             ConvertFunction::ToBoolean | ConvertFunction::TryToBoolean => {
-                let values = text_column(&arrays[0])?;
-                let mut output = Vec::with_capacity(length);
-                for row in 0..length {
-                    let Some(value) = values.value(row) else {
-                        output.push(None);
-                        continue;
-                    };
-                    match parse_boolean(value) {
-                        Ok(truth) => output.push(Some(truth)),
-                        Err(error) if self.function.tolerant() => {
-                            let _ = error;
-                            output.push(None);
-                        }
-                        Err(error) => return Err(DataFusionError::Execution(error)),
-                    }
-                }
+                // `functions/to_boolean` takes a "string expression or numeric
+                // expression"; a BOOLEAN passes through unchanged. The accept
+                // list and the numeric rules live in `bool_semantics`, shared
+                // with the `BOOL*` functions and the implicit coercions.
+                let output = bool_udf::truth_values(
+                    &arrays[0],
+                    TextRule::BooleanList,
+                    NumericRule::NonZero,
+                    self.function.tolerant(),
+                )?;
                 Ok(ColumnarValue::Array(Arc::new(
                     datafusion::arrow::array::BooleanArray::from(output),
                 )))
@@ -155,21 +178,13 @@ impl ScalarUDFImpl for ConvertUdf {
 }
 
 /// `functions/to_boolean`: a fixed accept list, everything else is an error.
+///
+/// The list itself lives in `bool_semantics`, together with the numeric rules
+/// that the array-shaped entry point applies; this wrapper is for the callers
+/// that hold a single text value (`agg_udf`'s `BOOL*_AGG`).
 pub(crate) fn parse_boolean(value: &str) -> Result<bool, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
-        "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
-        other => {
-            // Non-zero numerics are TRUE; NaN/INF are rejected like Snowflake.
-            if let Ok(number) = other.parse::<f64>() {
-                if !number.is_finite() {
-                    return Err(format!("'{value}' cannot be converted to BOOLEAN"));
-                }
-                return Ok(number != 0.0);
-            }
-            Err(format!("'{value}' cannot be converted to BOOLEAN"))
-        }
-    }
+    super::bool_semantics::text(value)
+        .ok_or_else(|| EmulatorError::InvalidBoolean(value.to_string()).to_string())
 }
 
 /// Days since the epoch for a date literal, with an optional format model.

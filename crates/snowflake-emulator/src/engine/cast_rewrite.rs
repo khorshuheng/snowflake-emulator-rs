@@ -12,8 +12,11 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    DataType, ExactNumberInfo, Expr, Statement, VisitMut, VisitorMut,
+    CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Statement, Value as SqlValue,
+    VisitMut, VisitorMut,
 };
+
+use super::ast_helpers;
 
 pub fn rewrite_statement(statement: &mut Statement) {
     let _ = statement.visit(&mut CastVisitor);
@@ -35,6 +38,28 @@ impl VisitorMut for CastVisitor {
 fn rewrite_expr(expr: &Expr) -> Option<Expr> {
     match expr {
         // `CAST(x AS NUMBER(p, s))` / `x::NUMBER` / `CAST(x AS STRING)` …
+        // `CAST(x AS VARCHAR(n))` enforces the length, like a write into a
+        // `VARCHAR(n)` column: live Snowflake reports
+        // `100078 (22000) String 'abcdef' is too long and would be truncated`
+        // rather than returning the full value. The guard keeps the declared
+        // length, so `DESCRIBE`/CTAS still see `VARCHAR(n)`.
+        Expr::Cast {
+            expr: inner,
+            data_type: DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. })),
+            ..
+        } => Some(ast_helpers::function_expr(
+            "sf_str_check_length",
+            vec![
+                Expr::Cast {
+                    expr: inner.clone(),
+                    data_type: DataType::Text,
+                    format: None,
+                    kind: CastKind::Cast,
+                    array: false,
+                },
+                Expr::Value(SqlValue::Number(length.to_string(), false).into()),
+            ],
+        )),
         Expr::Cast {
             kind,
             expr: inner,

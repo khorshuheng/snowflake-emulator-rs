@@ -7,6 +7,7 @@
 //! the `sf_` prefixed entries are internal helpers emitted by
 //! [`crate::engine::json_rewrite`].
 
+use super::scalars::is_text;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
@@ -1238,13 +1239,6 @@ fn native_value(array: &ArrayRef, row: usize) -> Option<Value> {
     }
 }
 
-fn is_text(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
-}
-
 fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return None;
@@ -1588,9 +1582,12 @@ fn build_flatten_list(rows: Vec<Vec<FlatRow>>) -> ArrayRef {
     let mut this = StringBuilder::new();
     let mut offsets: Vec<i32> = vec![0];
     let mut current = 0i32;
-    for group in &rows {
+    for (record, group) in rows.iter().enumerate() {
         for row in group {
-            seq.append_value(1);
+            // `SEQ` is the 1-based input record's sequence number, so every row a
+            // record expands into repeats it (live: `SPLIT_TO_TABLE` over two
+            // inputs reports 1,1,1,2,2).
+            seq.append_value(record as i64 + 1);
             match &row.key {
                 Some(text) => key.append_value(text),
                 None => key.append_null(),

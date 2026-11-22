@@ -2,6 +2,9 @@
 name = "snowflake-emulator"
 version = "0.1.0"
 edition = "2024"
+# Not published: this is a local emulator, and saying so lets `cargo deny`
+# treat it as private instead of demanding a licence for it.
+publish = false
 
 [[bin]]
 name = "snowflake-emulator"
@@ -13,21 +16,19 @@ axum = "0.8"
 base64 = "0.22"
 brotli = "8"
 bzip2 = "0.6"
-bytes = "1"
 chrono = "0.4"
 chrono-tz = "0.10"
 config = "0.15"
 csv = "1"
 datafusion = "55.2"
 deltalake = { version = "1.1", features = ["datafusion", "nanosecond-timestamps"] }
-dotenv = "0.15"
+dotenvy = "0.15"
 flate2 = "1"
 futures = "0.3"
 glob = "0.3"
 hex = "0.4"
 regex = "1"
 md-5 = "0.10"
-rand = "0.9"
 sha1 = "0.10"
 sha2 = "0.10"
 snap = "1"
@@ -46,6 +47,10 @@ zstd = "0.13"
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[package.metadata.cargo-machete]
+# `md-5` is the package; the code says `use md5::Md5`, so machete cannot see it.
+ignored = ["md-5"]
 
 [lints]
 workspace = true
