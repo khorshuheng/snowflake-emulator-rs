@@ -403,7 +403,7 @@ def test_varchar_overflow_reports_snowflake_error_code(connection):
             with pytest.raises(snowflake.connector.errors.ProgrammingError) as failure:
                 cursor.execute(sql)
             assert failure.value.errno == 100078, failure.value
-            assert failure.value.sqlstate == "22001", failure.value
+            assert failure.value.sqlstate == "22000", failure.value
             assert "too long and would be truncated" in str(failure.value)
     finally:
         cursor.execute("DROP TABLE IF EXISTS str_len_code")

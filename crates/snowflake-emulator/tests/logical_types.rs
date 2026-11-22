@@ -867,6 +867,12 @@ async fn system_typeof_reports_the_documented_spellings() {
     harness
         .exec("INSERT INTO typed VALUES (TRUE, 1, 'abc')")
         .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE agg_t (n NUMBER(5,0), z NUMBER(10,2))")
+        .await;
+    harness
+        .exec("INSERT INTO agg_t VALUES (1, 1.25), (2, 2.50)")
+        .await;
     check(
         &mut harness,
         &[
@@ -888,11 +894,48 @@ async fn system_typeof_reports_the_documented_spellings() {
                  SYSTEM$TYPEOF(1.5)",
                 &["BOOLEAN[SB1]", "BOOLEAN[SB1]", "NUMBER(2,1)[SB1]"],
             ),
+            // A column read carries no value, so the storage class is the
+            // narrow one; live reports `NUMBER(5,0)[SB1]` for a `NUMBER(5,0)`
+            // column holding an ordinary value. A literal's class follows the
+            // literal's own magnitude instead (see the `10000`/`1e10` rows).
             (
                 "SELECT SYSTEM$TYPEOF(b), SYSTEM$TYPEOF(n) FROM typed",
-                &["BOOLEAN[SB1]", "NUMBER(5,0)[SB2]"],
+                &["BOOLEAN[SB1]", "NUMBER(5,0)[SB1]"],
+            ),
+            // The class follows the scaled value, so a cast literal is scaled
+            // before it is measured. Every row is a live answer.
+            (
+                "SELECT SYSTEM$TYPEOF(1.25::NUMBER(10,2)), SYSTEM$TYPEOF(1.35::NUMBER(10,2)), \
+                 SYSTEM$TYPEOF(999::NUMBER(10,2)), SYSTEM$TYPEOF(1000::NUMBER(10,2)), \
+                 SYSTEM$TYPEOF(1.35::NUMBER(13,12)), SYSTEM$TYPEOF(1.25::NUMBER(38,10))",
+                &[
+                    "NUMBER(10,2)[SB1]",
+                    "NUMBER(10,2)[SB2]",
+                    "NUMBER(10,2)[SB4]",
+                    "NUMBER(10,2)[SB4]",
+                    "NUMBER(13,12)[SB8]",
+                    "NUMBER(38,10)[SB8]",
+                ],
             ),
         ],
+    )
+    .await;
+
+    // An aggregate's output is a derived column, so `SYSTEM$TYPEOF` resolves it
+    // through the aggregate's own rule (live answers: `NUMBER(18,0)`,
+    // `NUMBER(13,0)`, `NUMBER(22,2)`).
+    check(
+        &mut harness,
+        &[(
+            "SELECT SYSTEM$TYPEOF(COUNT(*)), SYSTEM$TYPEOF(COUNT_IF(n > 0)), \
+                    SYSTEM$TYPEOF(SUM(z)), SYSTEM$TYPEOF(AVG(z)) FROM agg_t",
+            &[
+                "NUMBER(18,0)[SB1]",
+                "NUMBER(13,0)[SB1]",
+                "NUMBER(22,2)[SB1]",
+                "NUMBER(28,8)[SB1]",
+            ],
+        )],
     )
     .await;
 }

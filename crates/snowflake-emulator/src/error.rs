@@ -158,7 +158,9 @@ impl EmulatorError {
             return "22000";
         }
         if self.to_string().contains(TOO_LONG_MESSAGE) {
-            return "22001";
+            // The limit is enforced inside a UDF, so the variant is lost and
+            // only the message is left; live reports `100078 (22000)`.
+            return "22000";
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
@@ -341,7 +343,8 @@ mod tests {
             "String 'new1' is too long and would be truncated"
         );
         assert_eq!(error.code(), "100078");
-        assert_eq!(error.sql_state(), "22001");
+        // Live reports the length error as `100078 (22000)`.
+        assert_eq!(error.sql_state(), "22000");
     }
 
     /// A Delta error that is not one of ours keeps its message unchanged.
@@ -388,7 +391,7 @@ mod tests {
 
         let typed = EmulatorError::from(EmulatorError::too_long_datafusion("abcd"));
         assert_eq!(typed.code(), "100078");
-        assert_eq!(typed.sql_state(), "22001");
+        assert_eq!(typed.sql_state(), "22000");
         assert!(typed.to_string().contains(TOO_LONG_MESSAGE));
     }
 
@@ -412,6 +415,7 @@ mod tests {
         );
         let error = EmulatorError::from(DataFusionError::Execution(flattened));
         assert_eq!(error.code(), "100078");
-        assert_eq!(error.sql_state(), "22001");
+        // Live reports the length error as `100078 (22000)`.
+        assert_eq!(error.sql_state(), "22000");
     }
 }

@@ -322,24 +322,54 @@ registered UDF is the fallback for placements the plan pass does not reach.
 | `SYSTEM$TYPEOF(1e10)` | `NUMBER(11,0)[SB8]` |
 | `SYSTEM$TYPEOF('something')` | `VARCHAR(9)[LOB]` |
 | `SYSTEM$TYPEOF(TRUE)` / `SYSTEM$TYPEOF(TO_BOOLEAN('yes'))` | `BOOLEAN[SB1]` |
-| `SYSTEM$TYPEOF(n)` for `n NUMBER(5,0)` | `NUMBER(5,0)[SB2]` |
+| `SYSTEM$TYPEOF(n)` for `n NUMBER(5,0)` | `NUMBER(5,0)[SB1]` |
 
-The `SB` suffix is Snowflake's internal storage class; the only rules the page
-pins are `1` → `SB1`, `10000` → `SB2`, `1e10` → `SB8`, which a precision
-threshold reproduces (≤3 digits → `SB1`, ≤5 → `SB2`, ≤10 → `SB4`, else `SB8`).
-`BOOLEAN[SB1]`, `NULL[LOB]` and `VARCHAR(n)[LOB]` are quoted from
-`functions/system_typeof` and `data-types-logical`.
+The `SB` suffix is Snowflake's internal storage width, and it follows the
+**value**, not the declared type. Measured on a live account:
 
-Two spellings were wrong when the two implementations were unified during the
-merge and are now fixed against the page and a live account: a bare `NULL`
-literal answered `VARCHAR(16777216)[LOB]` (it is `NULL[LOB]`), and every
-`NUMBER` claimed `[SB1]` (the class follows the precision, so `NUMBER(5,0)` is
-`SB2` and `NUMBER(11,0)` is `SB8`).
+| value | result |
+|---|---|
+| `SYSTEM$TYPEOF(127)` / `(-128)` | `NUMBER(3,0)[SB1]` |
+| `SYSTEM$TYPEOF(128)` / `(-129)` | `NUMBER(3,0)[SB2]` |
+| `SYSTEM$TYPEOF(32768)` / `(-32768)` | `NUMBER(5,0)[SB4]` / `NUMBER(5,0)[SB2]` |
+| `SYSTEM$TYPEOF(2147483648)` | `NUMBER(10,0)[SB8]` |
+| `SYSTEM$TYPEOF(1.25::NUMBER(38,10))` | `NUMBER(38,10)[SB8]` (1.25 at scale 10 is 12500000000) |
+| `SYSTEM$TYPEOF(n)` for a `NUMBER(5,0)` **column** holding 1 | `NUMBER(5,0)[SB1]` |
 
-Only where the plan resolver cannot type the argument does the UDF answer, and
-there a text column reports the longest value instead of the declared length.
-`FLOAT[DOUBLE]`, `DATE[SB4]`, `TIME[SB8]` and `TIMESTAMP_*[SB16]` are that path's
-spellings; they were not checked against a live account.
+So the class is the smallest signed width (`SB1` = i8 … `SB16` = i128) that holds
+the *scaled* value, and a precision threshold only looked like the rule because
+the page's examples (`10000` → `SB2`, `1e10` → `SB8`) are literals whose digits
+happen to match their byte width. The emulator applies the width rule to a
+literal (the value is known) and reports `SB1` for a column, which is what live
+answers for the ordinary case; a wide value in a narrow-precision column
+(`NUMBER(38,10)` holding 1.25) reports `SB1` here where live says `SB8`. That
+last case is a per-value physical detail no client can depend on.
+
+The temporal class follows the *fractional precision*, also measured live:
+
+| type | suffix |
+|---|---|
+| `DATE` | `[SB4]` |
+| `TIME(p)` for `p ≤ 4` / `p ≥ 5` | `[SB4]` / `[SB8]` |
+| `TIMESTAMP_*` for `p ≤ 7` / `p ≥ 8` | `[SB8]` / `[SB16]` |
+| `BINARY(n)` / `VARCHAR(n)` | `[LOB]` |
+| `FLOAT` | `[DOUBLE]` |
+| `BOOLEAN` | `[SB1]` |
+| `VARIANT` / `OBJECT` / `ARRAY` / `GEOGRAPHY` / `GEOMETRY` | `[LOB]` — live reports a geospatial *value* as `VARIANT[LOB]` |
+| a bare `NULL` literal | `NULL[LOB]` |
+
+An aggregate's output is a derived column, so `SYSTEM$TYPEOF(COUNT(*))`,
+`(COUNT_IF(...))`, `(SUM(x))` and `(AVG(x))` resolve through the aggregate's own
+rule (`NUMBER(18,0)`, `NUMBER(13,0)`, `NUMBER(22,2)`, `NUMBER(28,8)` for the
+columns used in `tests/logical_types.rs`). Their `SB` class is the accumulator's
+width in live (`SB8`/`SB16`), which the emulator reports as `SB1` — same
+limitation as a column read.
+
+The fallback path (the UDF, when the plan resolver cannot type the argument)
+answers from the Arrow type alone, so a text column there reports the longest
+value rather than the declared length. Its `FLOAT[DOUBLE]`, `DATE[SB4]`,
+`TIME(p)[SB4|SB8]` and `TIMESTAMP_*(p)[SB8|SB16]` spellings are the ones in the
+table above.
 
 ## 7. Error codes
 

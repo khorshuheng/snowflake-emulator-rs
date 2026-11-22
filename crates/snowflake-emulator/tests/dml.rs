@@ -139,7 +139,8 @@ async fn update_enforces_declared_text_length() {
     // The limit is enforced inside Delta's writer, so what matters is the code
     // and message a client sees — not which variant carried them there.
     assert_eq!(error.code(), "100078", "{error}");
-    assert_eq!(error.sql_state(), "22001", "{error}");
+    // Live reports the length error as `100078 (22000)`.
+    assert_eq!(error.sql_state(), "22000", "{error}");
     assert!(
         error
             .to_string()

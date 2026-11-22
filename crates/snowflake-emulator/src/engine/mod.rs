@@ -3729,10 +3729,11 @@ impl Engine {
             .first()
             .map(|input| Arc::clone(input.schema()))
             .or_else(|| Some(Arc::clone(plan.schema())));
+        let derived_from = inputs.first();
         let mut rewritten = Vec::with_capacity(expressions.len());
         for expression in expressions {
             let (expression, expression_changed) = self
-                .resolve_typeof_expression(session, expression, typed_by.as_deref())
+                .resolve_typeof_expression(session, expression, typed_by.as_deref(), derived_from)
                 .await?;
             changed |= expression_changed;
             rewritten.push(expression);
@@ -3813,6 +3814,9 @@ impl Engine {
         session: &Session,
         expression: LogicalExpr,
         schema: Option<&DFSchema>,
+        // The node's input, used to type a column reference that names a derived
+        // column (an aggregate's output, say).
+        derived_from: Option<&LogicalPlan>,
     ) -> Result<(LogicalExpr, bool), EmulatorError> {
         use datafusion::common::tree_node::{Transformed, TreeNode};
 
@@ -3839,10 +3843,35 @@ impl Engine {
             if resolved.contains_key(&key) {
                 continue;
             }
+            let bare = strip_aliases(&argument);
             let declared = Box::pin(self.declared_expression(session, &argument)).await;
             let declared = match declared {
                 Some(declared) => Some(declared.snowflake_type),
-                None => match (&argument, schema) {
+                // `SYSTEM$TYPEOF(SUM(x))` reaches here as a reference to the
+                // aggregate's output column, which no table owns; the input's own
+                // declared type answers it.
+                None => match (bare, derived_from) {
+                    (LogicalExpr::Column(column), Some(input)) => {
+                        match input
+                            .schema()
+                            .fields()
+                            .iter()
+                            .position(|field| field.name() == &column.name)
+                        {
+                            Some(position) => {
+                                Box::pin(self.declared_from_plan(session, input, position))
+                                    .await
+                                    .map(|declared| declared.snowflake_type)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            let declared = match declared {
+                Some(declared) => Some(declared),
+                None => match (bare, schema) {
                     // An aggregate's type comes from its own family, not from
                     // the Arrow type of the result expression.
                     (LogicalExpr::AggregateFunction(function), Some(schema)) => {
@@ -3851,10 +3880,14 @@ impl Engine {
                     _ => None,
                 },
             };
+            // A literal's storage class follows the literal's own magnitude
+            // (live: `SYSTEM$TYPEOF(10000)` is `NUMBER(5,0)[SB2]`); a column
+            // read has no value here and reports the narrowest class.
+            let scaled = constant_scaled_value(&argument).map(|(value, _)| value);
             let text = match declared {
-                Some(snowflake_type) => snowflake_type.system_typeof(),
+                Some(snowflake_type) => snowflake_type.system_typeof_at(scaled),
                 None => match schema.map(|schema| argument.get_type(schema)) {
-                    Some(Ok(data_type)) => type_rewrite::typeof_arrow_type(&data_type),
+                    Some(Ok(data_type)) => type_rewrite::typeof_arrow_type_at(&data_type, scaled),
                     Some(Err(error)) => {
                         // Answering from a guess would be worse than leaving the
                         // runtime fallback; log and keep the call.
@@ -6120,6 +6153,74 @@ fn row_source_identity(relation: &TableFactor) -> Option<(String, ObjectName)> {
     }
 }
 
+/// The stored integer form of a constant expression and its scale, which is what
+/// `SYSTEM$TYPEOF`'s `SB` class follows: `10000` is `(10000, 0)`, `1.25` at
+/// scale 2 is `(125, 2)`, and `1.35::NUMBER(13,12)` is `(1350000000000, 12)`.
+///
+/// A `CAST` of a literal is folded by the planner but is still a `Cast` node
+/// here, so the rescale is applied explicitly.
+/// Strip the aliases around an expression, which a rewritten aggregate carries
+/// (`COUNT(*)` arrives as `Alias(count(Int64(1)), "COUNT(*)")`).
+fn strip_aliases(expr: &LogicalExpr) -> &LogicalExpr {
+    let mut current = expr;
+    while let LogicalExpr::Alias(alias) = current {
+        current = &alias.expr;
+    }
+    current
+}
+
+fn constant_scaled_value(expr: &LogicalExpr) -> Option<(i128, i32)> {
+    match expr {
+        LogicalExpr::Literal(value, _) => match value {
+            ScalarValue::Decimal128(Some(scaled), _, scale) => Some((*scaled, i32::from(*scale))),
+            other => literal_scaled_value(other).map(|scaled| (scaled, 0)),
+        },
+        LogicalExpr::Cast(cast) => {
+            let (scaled, scale) = constant_scaled_value(&cast.expr)?;
+            let DataType::Decimal128(_, target) = cast.field.data_type() else {
+                return None;
+            };
+            rescale_decimal(scaled, scale, i32::from(*target))
+                .map(|scaled| (scaled, i32::from(*target)))
+        }
+        _ => None,
+    }
+}
+
+/// Move a scaled integer from one scale to another, rounding half away from zero
+/// when the scale shrinks (Snowflake's decimal rounding).
+fn rescale_decimal(scaled: i128, from: i32, to: i32) -> Option<i128> {
+    if to >= from {
+        let factor = 10i128.checked_pow(u32::try_from(to - from).ok()?)?;
+        return scaled.checked_mul(factor);
+    }
+    let divisor = 10i128.checked_pow(u32::try_from(from - to).ok()?)?;
+    let half = divisor / 2;
+    let rounded = if scaled >= 0 {
+        scaled.checked_add(half)?
+    } else {
+        scaled.checked_sub(half)?
+    };
+    Some(rounded / divisor)
+}
+
+/// The literal's stored integer form, which is what `SYSTEM$TYPEOF`'s `SB`
+/// class follows: `10000` is 10000 and `1.25` at scale 2 is 125.
+fn literal_scaled_value(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Decimal128(Some(item), _, _) => Some(*item),
+        _ => None,
+    }
+}
+
 /// The Snowflake type of a literal, which is the literal's own shape rather than
 /// the planner's default.
 fn literal_value_type(value: &ScalarValue) -> Option<SnowflakeType> {
@@ -6232,6 +6333,21 @@ fn aggregate_function_type(
     // `OBJECT_AGG` is the semi-structured aggregate.
     if let Some(snowflake_type) = json_udf::function_type(name) {
         return Some(snowflake_type);
+    }
+    // `COUNT` and `COUNT_IF` are counters, not derived from their argument
+    // (live: `COUNT(*)` and `COUNT(x)` are `NUMBER(18,0)`, `COUNT_IF` is
+    // `NUMBER(13,0)`).
+    if name.eq_ignore_ascii_case("count") {
+        return Some(SnowflakeType::Number {
+            precision: 18,
+            scale: 0,
+        });
+    }
+    if name.eq_ignore_ascii_case("sf_agg_count_if") {
+        return Some(SnowflakeType::Number {
+            precision: 13,
+            scale: 0,
+        });
     }
     numeric_aggregate_type(name, function.params.args.first()?, schema)
 }

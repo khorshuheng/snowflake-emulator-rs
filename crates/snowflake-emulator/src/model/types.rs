@@ -391,37 +391,61 @@ impl SnowflakeType {
     /// The type name `SYSTEM$TYPEOF` reports for this type, with the storage
     /// annotation Snowflake appends (`NUMBER(10,2)[SB1]`, `VARCHAR(5)[LOB]`).
     ///
-    /// The annotation is Snowflake's internal storage unit, not a size: every
-    /// fixed-point value reports `[SB1]` whatever its precision, while text and
-    /// the semi-structured types report `[LOB]`. Reproduced because scripts do
-    /// compare the string.
+    /// The annotation is Snowflake's internal storage width, not a size. For a
+    /// fixed-point value the width follows the *value*: a live account reports
+    /// `SYSTEM$TYPEOF(1)` as `NUMBER(1,0)[SB1]`, `SYSTEM$TYPEOF(10000)` as
+    /// `NUMBER(5,0)[SB2]` and `SYSTEM$TYPEOF(1e10)` as `NUMBER(11,0)[SB8]`,
+    /// while a `NUMBER(5,0)` **column** holding 1 reports `[SB1]`. So the class
+    /// is only knowable when the value is (a literal); see
+    /// [`Self::system_typeof_at`]. Reproduced because scripts do compare the
+    /// string.
     pub fn system_typeof(&self) -> String {
+        self.system_typeof_at(None)
+    }
+
+    /// [`Self::system_typeof`] for a value whose scaled integer form is known.
+    ///
+    /// `scaled` is the literal's stored integer (`1.25` at scale 2 is `125`),
+    /// which is what selects a fixed-point value's `SB` class. `None` means the
+    /// value is unknown — a column read — and Snowflake reports the narrowest
+    /// class for the ordinary case, `SB1`.
+    pub fn system_typeof_at(&self, scaled: Option<i128>) -> String {
+        let class = scaled.map(storage_class).unwrap_or("SB1");
         match self {
-            // A `NUMBER` is stored in the smallest signed storage class its
-            // precision allows: the page's examples (`NUMBER(1,0)[SB1]`,
-            // `NUMBER(5,0)[SB2]`, `NUMBER(11,0)[SB8]`) are checked against a
-            // live account.
-            Self::Integer => "NUMBER(38,0)[SB8]".to_string(),
+            Self::Integer => format!("NUMBER(38,0)[{class}]"),
             Self::Number { precision, scale } => {
-                format!(
-                    "NUMBER({precision},{scale})[{}]",
-                    number_storage(*precision)
-                )
+                format!("NUMBER({precision},{scale})[{class}]")
             }
             Self::Float => "FLOAT[DOUBLE]".to_string(),
-            Self::Variant => "VARIANT[LOB]".to_string(),
-            Self::Object => "OBJECT[LOB]".to_string(),
-            Self::Array => "ARRAY[LOB]".to_string(),
-            Self::Geography => "GEOGRAPHY[LOB]".to_string(),
-            Self::Geometry => "GEOMETRY[LOB]".to_string(),
+            // Live reports a geospatial value as `VARIANT[LOB]`, whatever its
+            // declared type (both `TO_GEOGRAPHY(...)` and a `GEOGRAPHY` column
+            // holding a point answer that).
+            Self::Variant | Self::Object | Self::Array | Self::Geography | Self::Geometry => {
+                "VARIANT[LOB]".to_string()
+            }
             other => {
                 let unit = match other {
                     Self::Text { .. } | Self::Binary { .. } => "[LOB]",
                     Self::Date => "[SB4]",
-                    Self::Time { .. } => "[SB8]",
-                    Self::TimestampNtz { .. }
-                    | Self::TimestampLtz { .. }
-                    | Self::TimestampTz { .. } => "[SB16]",
+                    // The temporal class follows the fractional precision:
+                    // live reports `TIME(4)[SB4]`/`TIME(5)[SB8]` and
+                    // `TIMESTAMP_NTZ(7)[SB8]`/`TIMESTAMP_NTZ(8)[SB16]`.
+                    Self::Time { precision } => {
+                        if *precision <= 4 {
+                            "[SB4]"
+                        } else {
+                            "[SB8]"
+                        }
+                    }
+                    Self::TimestampNtz { precision }
+                    | Self::TimestampLtz { precision }
+                    | Self::TimestampTz { precision } => {
+                        if *precision <= 7 {
+                            "[SB8]"
+                        } else {
+                            "[SB16]"
+                        }
+                    }
                     _ => "[SB1]",
                 };
                 format!("{}{unit}", other.sql_type())
@@ -889,17 +913,26 @@ pub fn snowflake_name(name: &str) -> String {
     name.to_uppercase()
 }
 
-/// The `SB` storage class a `NUMBER` of this precision is stored in.
+/// The `SB` storage class that holds this scaled integer value.
 ///
-/// `sql-reference/functions/system_typeof` shows `NUMBER(1,0)[SB1]`,
-/// `NUMBER(5,0)[SB2]` and `NUMBER(11,0)[SB8]`; these thresholds follow from
-/// those examples (and were re-checked against a live account).
-fn number_storage(precision: u8) -> &'static str {
-    match precision {
-        0..=3 => "SB1",
-        4..=5 => "SB2",
-        6..=10 => "SB4",
-        _ => "SB8",
+/// Measured on a live account, the boundary is the *signed* range of each width,
+/// not the positive maximum: 127/-128 → `SB1`, 128/-129 → `SB2`, 32768 and
+/// -32768 → `SB4`/`SB2`, 2^31 → `SB4`, 2^31+1 → `SB8`, 2^63 → `SB8`, 2^63+1 →
+/// `SB16`. `SYSTEM$TYPEOF(1.25::NUMBER(38,10))` is `SB8` because 1.25 at scale
+/// 10 is 12500000000, which needs eight bytes — the rule is the value, not the
+/// declared precision.
+pub fn storage_class(scaled: i128) -> &'static str {
+    // Signed ranges, not magnitudes: -128 is `SB1` but 128 is `SB2`.
+    if (-(1i128 << 7)..1 << 7).contains(&scaled) {
+        "SB1"
+    } else if (-(1i128 << 15)..1 << 15).contains(&scaled) {
+        "SB2"
+    } else if (-(1i128 << 31)..1 << 31).contains(&scaled) {
+        "SB4"
+    } else if (-(1i128 << 63)..1 << 63).contains(&scaled) {
+        "SB8"
+    } else {
+        "SB16"
     }
 }
 

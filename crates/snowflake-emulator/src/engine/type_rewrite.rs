@@ -45,13 +45,19 @@ const SNOWFLAKE_NAME: &str = "system$typeof";
 /// What `SYSTEM$TYPEOF` reports for a value whose Arrow type is the only thing
 /// known about it.
 pub(crate) fn typeof_arrow_type(data_type: &DataType) -> String {
+    typeof_arrow_type_at(data_type, None)
+}
+
+/// [`typeof_arrow_type`] with the literal's scaled integer value, which is what
+/// selects a fixed-point value's `SB` class (`1` → `SB1`, `10000` → `SB2`).
+pub(crate) fn typeof_arrow_type_at(data_type: &DataType, scaled: Option<i128>) -> String {
     // `functions/system_typeof`: a bare NULL literal is `NULL[LOB]`. An Arrow
     // `Null` type has no Snowflake counterpart, so it must not fall through to
     // the text default.
     if matches!(data_type, DataType::Null) {
         return "NULL[LOB]".to_string();
     }
-    snowflake_type_for_arrow(data_type).system_typeof()
+    snowflake_type_for_arrow(data_type).system_typeof_at(scaled)
 }
 
 pub fn rewrite_statement(statement: &mut Statement) {
@@ -164,14 +170,16 @@ mod tests {
 
     #[test]
     fn arrow_types_report_the_storage_annotation() {
+        // The fallback only knows the Arrow type, so a fixed-point value gets
+        // the narrowest class (live: a `NUMBER(p,s)` column holding an ordinary
+        // value reports `SB1`, while a literal's class follows the *value* and
+        // is answered by the plan pass instead).
         assert_eq!(typeof_arrow_type(&DataType::Float64), "FLOAT[DOUBLE]");
-        // SB follows the digits the precision allows: the page's examples are
-        // `NUMBER(1,0)[SB1]`, `NUMBER(5,0)[SB2]` and `NUMBER(11,0)[SB8]`, so a
-        // 10-digit precision is `SB4`, not `SB1`.
         assert_eq!(
             typeof_arrow_type(&DataType::Decimal128(10, 2)),
-            "NUMBER(10,2)[SB4]"
+            "NUMBER(10,2)[SB1]"
         );
+        // The temporal class follows the fractional precision (live).
         assert_eq!(
             typeof_arrow_type(&DataType::Timestamp(
                 datafusion::arrow::datatypes::TimeUnit::Nanosecond,
@@ -179,5 +187,43 @@ mod tests {
             )),
             "TIMESTAMP_NTZ(9)[SB16]"
         );
+        assert_eq!(
+            typeof_arrow_type(&DataType::Timestamp(
+                datafusion::arrow::datatypes::TimeUnit::Millisecond,
+                None
+            )),
+            "TIMESTAMP_NTZ(3)[SB8]"
+        );
+    }
+
+    #[test]
+    fn literal_storage_class_follows_the_value() {
+        use crate::model::types::{SnowflakeType, storage_class};
+        // Measured on a live account: `SYSTEM$TYPEOF(1)`, `(10000)` and
+        // `(1e10)` are `NUMBER(1,0)[SB1]`, `NUMBER(5,0)[SB2]` and
+        // `NUMBER(11,0)[SB8]`.
+        let number = |precision, scale| SnowflakeType::Number { precision, scale };
+        assert_eq!(number(1, 0).system_typeof_at(Some(1)), "NUMBER(1,0)[SB1]");
+        assert_eq!(
+            number(5, 0).system_typeof_at(Some(10_000)),
+            "NUMBER(5,0)[SB2]"
+        );
+        assert_eq!(
+            number(11, 0).system_typeof_at(Some(10_000_000_000)),
+            "NUMBER(11,0)[SB8]"
+        );
+        // A column read knows btype only, so it uses the narrow class.
+        assert_eq!(number(5, 0).system_typeof(), "NUMBER(5,0)[SB1]");
+        // The boundaries are the signed ranges (live).
+        assert_eq!(storage_class(127), "SB1");
+        assert_eq!(storage_class(-128), "SB1");
+        assert_eq!(storage_class(128), "SB2");
+        assert_eq!(storage_class(-129), "SB2");
+        assert_eq!(storage_class(-32_768), "SB2");
+        assert_eq!(storage_class(32_768), "SB4");
+        assert_eq!(storage_class(2_147_483_647), "SB4");
+        assert_eq!(storage_class(2_147_483_648), "SB8");
+        assert_eq!(storage_class(i128::from(i64::MAX)), "SB8");
+        assert_eq!(storage_class(i128::from(i64::MAX) + 1), "SB16");
     }
 }
