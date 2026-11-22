@@ -1,7 +1,14 @@
 # User-defined functions: the SQL handler surface
 
-Plan of record. Nothing here is implemented yet at `a1eb7fb`; §1 is what the
-emulator does today, §5–§6 are what it will do and in which order.
+Plan of record. §1 is the starting point and what the branch answers today;
+§5–§6 are the semantics and the order they land in.
+
+**Landed so far (P1, P2, and the metadata half of P3):** `CREATE [OR REPLACE]
+[SECURE] FUNCTION`, `DROP FUNCTION`, `SHOW [USER] FUNCTIONS`, `DESCRIBE
+FUNCTION`, the storage sidecar, and the named rejections for everything outside
+the SQL handler. A created function is stored, listed, described and dropped —
+but **calling one still fails** (`Invalid function`): the call-site rewrite is
+P4, and nothing here executes a body yet.
 
 **Scope.** SQL handlers only: a scalar SQL UDF and a tabular SQL UDF (UDTF).
 Every other variation is *rejected by name*, not left to fail as a parse error:
@@ -21,6 +28,11 @@ Evidence markers, as in `docs/string-functions.md` and `docs/aggregate-functions
 ---
 
 ## 1. Current state (probed against a running emulator)
+
+### 1.1 Before this branch
+
+Everything below failed at the `sqlparser` stage, so the emulator could not even
+report what it was missing.
 
 | Statement | Result today |
 |---|---|
@@ -49,6 +61,24 @@ statement, so the DataFusion function registry is per statement and a
 
 `README.md:131` already lists "User-defined functions, stored procedures,
 tasks, pipes" as not implemented.
+
+### 1.2 On this branch
+
+| Statement | Result now |
+|---|---|
+| `CREATE [OR REPLACE] [SECURE] FUNCTION f(x NUMBER) RETURNS NUMBER AS 'x+1'` | `Function ADDONE successfully created.` |
+| `CREATE FUNCTION IF NOT EXISTS …` | `Function F() already exists, statement succeeded.` |
+| `CREATE FUNCTION f(x NUMBER, …)` a second signature | stored as an overload beside the first |
+| `CREATE OR REPLACE FUNCTION …` | replaces that signature's body |
+| `DROP FUNCTION f(NUMBER)` / `IF EXISTS` | removes one overload / succeeds quietly |
+| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 20 documented columns, user functions only |
+| `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §9.3) |
+| `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows |
+| `CREATE FUNCTION … LANGUAGE JAVA\|SCALA\|PYTHON\|JAVASCRIPT` | `Java UDFs are not supported by this emulator; only a SQL handler is` |
+| `CREATE [AGGREGATE\|EXTERNAL\|TEMP] FUNCTION …` | rejected by name (§7) |
+| `MEMOIZABLE`, `STRICT` / `RETURNS NULL ON NULL INPUT` | rejected with the reason (§5.4, §5.5) |
+| `SELECT f(1)` | still `Invalid function 'f'` — P4 |
+| `ALTER FUNCTION`, `COMMENT ON FUNCTION`, `INFORMATION_SCHEMA.FUNCTIONS` | still unimplemented (`Unsupported` / not found) |
 
 ## 2. The parser is the real gate
 
@@ -83,25 +113,33 @@ The scanner has to know four lexical facts from the page [docs
 
 ## 3. Target surface
 
-| Surface | Phase | Notes |
+| Surface | Phase | State |
 |---|---|---|
-| `CREATE [OR REPLACE] [TEMP\|TEMPORARY] [SECURE] FUNCTION name(args…) RETURNS <type>` | P1–P2 | scalar |
-| `… RETURNS TABLE (col type, …)` | P5 | UDTF |
-| `arg type [DEFAULT <literal\|expression>]` | P2 | optional args, ordering rules §5.2 |
-| `[NOT] NULL`, `VOLATILE`, `IMMUTABLE`, `COMMENT =`, `COPY GRANTS` | P2 | `COPY GRANTS` accepted and ignored (no grants model) |
-| `AS '<body>'` / `AS $$body$$` | P2 | body kept as text |
-| `DROP FUNCTION name(arg_types…)` / `IF EXISTS` | P3 | |
-| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | P3 | |
-| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | P3 | |
-| `SHOW USER FUNCTIONS [LIKE] [IN …]`, `SHOW FUNCTIONS` | P3 | 21 columns [docs `show-user-functions`] |
-| `DESCRIBE FUNCTION name(arg_types…)` | P3 | property/value rows [docs `desc-function`] |
-| `INFORMATION_SCHEMA.FUNCTIONS`, `.PARAMETERS` | P3 | |
-| `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | inlined |
-| named arguments at the call site (`f(x => 1)`) | P4 | |
-| `SELECT … FROM TABLE(f(…))`, `FROM f(…)` | P5 | uncorrelated only, §5.7 |
-| `CREATE OR ALTER FUNCTION` | P3 | same scanner, `or_alter` flag |
+| `CREATE [OR REPLACE] [SECURE] FUNCTION name(args…) RETURNS <type>` | P1–P2 | **done** |
+| `… RETURNS TABLE (col type, …)` | P5 | stored and described; not callable |
+| `arg type [DEFAULT <literal\|expression>]` | P2 | **done** (defaults stored, applied at the call site in P4) |
+| `[NOT] NULL`, `VOLATILE`, `IMMUTABLE`, `COMMENT =`, `COPY GRANTS` | P2 | **done** — `NOT NULL` and the volatility hints are accepted and ignored (§5.1, §5.5) |
+| `AS '<body>'` / `AS $$body$$` | P2 | **done**, body kept as text |
+| `DROP FUNCTION name(arg_types…)` / `IF EXISTS` | P3 | **done** |
+| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | P3 | **done**; `SHOW FUNCTIONS` answers from the same list |
+| `DESCRIBE FUNCTION name(arg_types…)` | P3 | **done** |
+| `CREATE OR ALTER FUNCTION` | P3 | **done**, treated as `OR REPLACE` for the same signature |
+| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | P3 | not yet |
+| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | P3 | not yet |
+| `INFORMATION_SCHEMA.FUNCTIONS`, `.PARAMETERS` | P3 | not yet |
+| `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | not yet — a call is still `Invalid function` |
+| named arguments at the call site (`f(x => 1)`) | P4 | not yet |
+| `SELECT … FROM TABLE(f(…))`, `FROM f(…)` | P5 | not yet; uncorrelated only, §5.7 |
+| `TEMP` / `TEMPORARY FUNCTION` | — | **rejected**: the emulator has no session-scoped function namespace, and a permanent one would be a silent lie |
 | `MEMOIZABLE` | — | **rejected**, §5.5 |
 | `AGGREGATE`, any `LANGUAGE` other than `SQL`, `EXTERNAL` | — | **rejected**, §7 |
+
+The SHOW column list is 20 columns, not the 21 the first draft claimed; the page
+lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
+`is_ansi`, `min_num_arguments`, `max_num_arguments`, `arguments`, `description`,
+`catalog_name`, `is_table_function`, `valid_for_clustering`, `is_secure`,
+`secrets`, `external_access_integrations`, `is_external_function`, `language`,
+`is_memoizable`, `is_data_metric` [docs `show-user-functions`].
 
 ## 4. Where the code goes
 
@@ -116,7 +154,7 @@ The scanner has to know four lexical facts from the page [docs
 | Signature parsing for `DROP`/`DESCRIBE`/`ALTER` | `engine/function_parse.rs` |
 | `StatementKind` entries | `model/result.rs:63` (`CreateFunction`, `DropFunction`, `ShowFunctions`, `DescribeFunction`) |
 | `INFORMATION_SCHEMA` rows | `catalog/information_schema.rs:25` (the `InfoSchemaView` enum) |
-| Tests | new `crates/snowflake-emulator/tests/udf.rs` |
+| Tests | `crates/snowflake-emulator/tests/udf.rs` (DDL/metadata), module unit tests in each new file |
 | This document | `docs/user-defined-functions.md` |
 
 Reused rather than rebuilt: `ast_helpers::function_expr` (`engine/ast_helpers.rs:18`)
@@ -257,25 +295,29 @@ that names correlation; the general escape is §9 entry 1.
 
 ## 6. Phases
 
-**P1 — scanner.** `engine/function_parse.rs`: head, argument list with defaults,
-`RETURNS` (scalar type or table column list), property clauses, body with both
-delimiters; `LANGUAGE` other than `SQL`, `AGGREGATE`, `EXTERNAL`, `MEMOIZABLE`
-and `STRICT` produce named rejections. Exit: a unit test per accepted shape and
-per rejection.
+**P1 — scanner.** ✅ `engine/function_parse.rs`: head, argument list with
+defaults, `RETURNS` (scalar type or table column list), property clauses, body
+with both delimiters; `LANGUAGE` other than `SQL`, `AGGREGATE`, `EXTERNAL`,
+`TEMP`, `MEMOIZABLE` and `STRICT` produce named rejections. The comma splitter
+moved to `engine/text_scan.rs` (`split_top_level_commas`) and `semantic_view.rs`
+now uses that one, which also fixes its `''` handling. 14 module tests plus the
+engine-level cases in §10.
 
-**P2 — catalog.** `catalog/function.rs` (sidecar, one file per signature, since
-the key is name + argument types — the one structural difference from a view),
-loaded where views load; `CREATE`-time body parse and the DML/DDL/dynamic-SQL
-rejections; declared-type capture. Exit: a created function appears after a
-restart.
+**P2 — catalog.** ✅ `catalog/function.rs` (one sidecar per function *name*,
+holding every overload, under `.sfemu_functions/<name>/`; the dot-prefix keeps
+the table, view and semantic-view loaders out), loaded where views load, keyed by
+`name(arg_type,…)` lower-cased. Declared types go through
+`SnowflakeType::from_sql`, so `f(BANANA)` is rejected exactly as `CREATE TABLE`
+rejects it. A created function survives a restart. **Not** done here: the
+`CREATE`-time body *plan* (the body is parsed when it is called, §8), the
+DML/DDL-inside-a-body rejection, and the dynamic-SQL rejection.
 
-**P3 — DDL and metadata.** `DROP`/`ALTER`/`COMMENT ON`/`SHOW USER FUNCTIONS`/
-`SHOW FUNCTIONS`/`DESCRIBE FUNCTION`/`CREATE OR ALTER`, `StatementKind` entries,
-`INFORMATION_SCHEMA.FUNCTIONS` + `PARAMETERS`. `SHOW FUNCTIONS` becomes emulator
-output — it must, because DataFusion's version reads
-`information_schema.parameters` and reports the wrong shape anyway. Exit:
-`DESCRIBE` returns the four documented rows; `SHOW USER FUNCTIONS` returns the
-documented columns.
+**P3 — DDL and metadata.** ◐ `DROP`/`SHOW USER FUNCTIONS`/`SHOW FUNCTIONS`/
+`DESCRIBE FUNCTION`/`CREATE OR ALTER` and the `StatementKind` entries are in;
+`ALTER FUNCTION`, `COMMENT ON FUNCTION` and `INFORMATION_SCHEMA.FUNCTIONS` +
+`PARAMETERS` are not. `SHOW FUNCTIONS` is emulator output — it has to be, because
+DataFusion's version reads `information_schema.parameters` and reports the wrong
+shape anyway.
 
 **P4 — scalar calls.** `engine/udf_rewrite.rs`: argument-type resolution (§5.3),
 defaults, named arguments, inlining, namespace qualification, recursion guard,
@@ -303,6 +345,7 @@ missing, not a parser error and not silence:
 | `HANDLER`, `RUNTIME_VERSION`, `IMPORTS`, `PACKAGES`, `TARGET_PATH`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS` | exist only to feed the above |
 | `MEMOIZABLE` | §5.5 |
 | `STRICT` / `RETURNS NULL ON NULL INPUT` on a SQL handler | §5.4 |
+| `TEMP` / `TEMPORARY FUNCTION` | session-scoped functions have no namespace here; a permanent definition would outlive the session that made it |
 | `CREATE PROCEDURE`, `CALL` | stored procedures, a separate feature |
 
 ## 8. Deliberate deviations
@@ -320,6 +363,14 @@ missing, not a parser error and not silence:
   because there are no roles to hide it from (`README.md:132`). The owner
   column in `INFORMATION_SCHEMA.FUNCTIONS` reports the session role.
   `COPY GRANTS` is accepted and ignored.
+- **SHOW column headers are upper-cased.** `StringArray` results go through
+  `ResultColumn::from_arrow`, which applies `snowflake_name`; every SHOW in the
+  emulator reports `CREATED_ON`, not Snowflake's `created_on`. Repo-wide, not
+  specific to functions.
+- **`arguments` and `description` are the emulator's rendering.** `arguments`
+  carries the `(x NUMBER(38,0))` signature, and `description` is the function's
+  `COMMENT` or the literal `user-defined function` [inferred] — the page names
+  the columns but shows no sample output.
 - **`SHOW FUNCTIONS` lists user functions only**, with `is_builtin = 'N'`; the
   emulator has no authoritative list of the built-ins it exposes
   [open] — see §9 entry 3.
@@ -343,7 +394,8 @@ missing, not a parser error and not silence:
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do:
+as the other suites do. Fourteen engine-level cases are in place for P1–P3; the
+call-site cases land with P4:
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

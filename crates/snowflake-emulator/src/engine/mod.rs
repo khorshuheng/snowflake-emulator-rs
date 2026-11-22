@@ -15,6 +15,7 @@ mod dt_rewrite;
 mod dt_semantics;
 mod dt_udf;
 mod flatten_rewrite;
+mod function_parse;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;
@@ -76,7 +77,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::catalog::{
-    CatalogStore, ConstraintDefinition, ConstraintKind, SnowflakeTable, TableKind, TableProperties,
+    CatalogStore, ConstraintDefinition, ConstraintKind, FunctionArgument, FunctionColumn,
+    FunctionDefinition, FunctionReturn, SnowflakeTable, TableKind, TableProperties,
 };
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
@@ -89,6 +91,7 @@ use self::bindings::{
     DecodedBindings, decode_bindings, named_params, positional_params, rewrite_parameters,
 };
 use self::session::Session;
+use self::stage::format_created_on;
 
 /// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
 ///
@@ -557,6 +560,15 @@ impl Engine {
         let dialect = SnowflakeDialect {};
         // `CREATE`/`DROP SEMANTIC VIEW` have no `sqlparser` grammar and are
         // handled from the statement text.
+        // `CREATE`/`DROP`/`SHOW`/`DESCRIBE FUNCTION` have no `sqlparser` grammar
+        // for the Snowflake dialect, so they are handled from the statement text.
+        if !request.describe_only
+            && let Some(command) = function_parse::classify(request.sql)
+        {
+            return self
+                .execute_function_command(session, command, request.sql)
+                .await;
+        }
         if !request.describe_only && semantic_view::is_create(request.sql) {
             semantic_view::create(&self.catalog, session, request.sql).await?;
             return Ok(QueryResult::status(
@@ -1518,6 +1530,271 @@ impl Engine {
             Uuid::new_v4().to_string(),
             StatementKind::DropView,
             "Statement executed successfully.",
+        ))
+    }
+
+    async fn execute_function_command(
+        &self,
+        session: &Session,
+        command: function_parse::FunctionCommand,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        match command {
+            function_parse::FunctionCommand::Create => self.create_function(session, sql).await,
+            function_parse::FunctionCommand::Drop => self.drop_function(session, sql).await,
+            function_parse::FunctionCommand::Show | function_parse::FunctionCommand::ShowUser => {
+                self.show_functions(session, sql).await
+            }
+            function_parse::FunctionCommand::Describe => self.describe_function(session, sql).await,
+        }
+    }
+
+    async fn create_function(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = function_parse::parse_create(sql)?;
+        let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let returns = match parsed.returns {
+            function_parse::ParsedReturn::Scalar(data_type) => FunctionReturn::Scalar {
+                data_type: data_type.sql_type(),
+            },
+            function_parse::ParsedReturn::Table(columns) => FunctionReturn::Table {
+                columns: columns
+                    .iter()
+                    .map(|column| FunctionColumn {
+                        name: column.name.clone(),
+                        data_type: column.data_type.sql_type(),
+                    })
+                    .collect(),
+            },
+        };
+        let definition = FunctionDefinition {
+            name: snowflake_name(&name),
+            arguments: parsed
+                .arguments
+                .iter()
+                .map(|argument| FunctionArgument {
+                    name: argument.name.clone(),
+                    data_type: argument.data_type.sql_type(),
+                    default: argument.default.clone(),
+                })
+                .collect(),
+            returns,
+            body: parsed.body,
+            secure: parsed.secure,
+            comment: parsed.comment,
+            created_on: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        let signature = definition.signature_key();
+        let existing = self
+            .catalog
+            .function_definition(&database, &schema, &signature)
+            .await
+            .is_some();
+        if existing && !parsed.or_replace && !parsed.or_alter {
+            if parsed.if_not_exists {
+                return Ok(QueryResult::status(
+                    Uuid::new_v4().to_string(),
+                    StatementKind::CreateFunction,
+                    &format!(
+                        "Function {} already exists, statement succeeded.",
+                        definition.qualified_signature()
+                    ),
+                ));
+            }
+            return Err(EmulatorError::Sql(format!(
+                "Function '{}' already exists.",
+                definition.qualified_signature()
+            )));
+        }
+        self.catalog
+            .define_function(&database, &schema, definition.clone())
+            .await?;
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::CreateFunction,
+            &format!("Function {} successfully created.", definition.name),
+        ))
+    }
+
+    async fn drop_function(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = function_parse::parse_drop(sql)?;
+        let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
+        let signature = crate::catalog::parsed_signature_key(&name, &parsed.arguments);
+        if !self
+            .catalog
+            .drop_function(&database, &schema, &signature)
+            .await
+            && !parsed.if_exists
+        {
+            let arguments = parsed
+                .arguments
+                .iter()
+                .map(SnowflakeType::sql_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{}({arguments})",
+                snowflake_name(&name)
+            )));
+        }
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::DropFunction,
+            "Statement executed successfully.",
+        ))
+    }
+
+    /// `SHOW [USER] FUNCTIONS`: the user functions of the scope's schemas.
+    ///
+    /// `SHOW FUNCTIONS` lists the system functions too in Snowflake. The
+    /// emulator has no authoritative list of the built-ins it answers, so both
+    /// forms return the user functions with `is_builtin = 'N'`; the deviation is
+    /// recorded in `docs/user-defined-functions.md`.
+    async fn show_functions(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = function_parse::parse_show(sql)?;
+        let scope = match &parsed.scope {
+            function_parse::FunctionScope::Schema { database, schema } => {
+                let database = database.clone().unwrap_or_else(|| session.database.clone());
+                let schema = schema.clone().unwrap_or_else(|| session.schema.clone());
+                vec![(database, schema)]
+            }
+            function_parse::FunctionScope::Database { database } => {
+                let database = database.clone().unwrap_or_else(|| session.database.clone());
+                self.catalog
+                    .schema_names(&database)
+                    .await
+                    .into_iter()
+                    .map(|schema| (database.clone(), schema))
+                    .collect()
+            }
+            function_parse::FunctionScope::Account => {
+                let mut scopes = Vec::new();
+                for database in self.catalog.database_names().await {
+                    for schema in self.catalog.schema_names(&database).await {
+                        scopes.push((database.clone(), schema));
+                    }
+                }
+                scopes
+            }
+        };
+        let mut rows = Vec::new();
+        for (database, schema) in scope {
+            for definition in self.catalog.function_definitions(&database, &schema).await {
+                if let Some(pattern) = &parsed.like
+                    && !like_matches(&pattern.to_uppercase(), &definition.name.to_uppercase())
+                {
+                    continue;
+                }
+                let (minimum, maximum) = definition.arity_range();
+                rows.push(vec![
+                    format_created_on(definition.created_on),
+                    definition.name.clone(),
+                    schema.to_uppercase(),
+                    "N".to_string(),
+                    "N".to_string(),
+                    "N".to_string(),
+                    minimum.to_string(),
+                    maximum.to_string(),
+                    definition.signature_display(),
+                    definition
+                        .comment
+                        .clone()
+                        .unwrap_or_else(|| "user-defined function".to_string()),
+                    database.to_uppercase(),
+                    if definition.returns.is_table() {
+                        "Y".to_string()
+                    } else {
+                        "N".to_string()
+                    },
+                    "N".to_string(),
+                    if definition.secure {
+                        "Y".to_string()
+                    } else {
+                        "N".to_string()
+                    },
+                    String::new(),
+                    String::new(),
+                    "N".to_string(),
+                    "SQL".to_string(),
+                    "N".to_string(),
+                    "N".to_string(),
+                ]);
+            }
+        }
+        Ok(string_result(
+            StatementKind::ShowFunctions,
+            &[
+                "created_on",
+                "name",
+                "schema_name",
+                "is_builtin",
+                "is_aggregate",
+                "is_ansi",
+                "min_num_arguments",
+                "max_num_arguments",
+                "arguments",
+                "description",
+                "catalog_name",
+                "is_table_function",
+                "valid_for_clustering",
+                "is_secure",
+                "secrets",
+                "external_access_integrations",
+                "is_external_function",
+                "language",
+                "is_memoizable",
+                "is_data_metric",
+            ],
+            rows,
+        ))
+    }
+
+    async fn describe_function(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = function_parse::parse_describe(sql)?;
+        let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
+        let signature = crate::catalog::parsed_signature_key(&name, &parsed.arguments);
+        let Some(definition) = self
+            .catalog
+            .function_definition(&database, &schema, &signature)
+            .await
+        else {
+            let arguments = parsed
+                .arguments
+                .iter()
+                .map(SnowflakeType::sql_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{}({arguments})",
+                snowflake_name(&name)
+            )));
+        };
+        let rows = vec![
+            vec!["signature".to_string(), definition.signature_display()],
+            vec!["returns".to_string(), definition.returns.display()],
+            vec!["language".to_string(), "SQL".to_string()],
+            vec!["body".to_string(), definition.body.clone()],
+        ];
+        Ok(string_result(
+            StatementKind::DescribeFunction,
+            &["property", "value"],
+            rows,
         ))
     }
 
