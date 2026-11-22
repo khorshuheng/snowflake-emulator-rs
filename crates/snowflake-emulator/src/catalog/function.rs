@@ -72,14 +72,19 @@ pub struct FunctionColumn {
 }
 
 impl FunctionArgument {
-    /// `a NUMBER(38,0)`, as `DESCRIBE FUNCTION` prints it.
-    pub fn display(&self) -> String {
-        format!("{} {}", self.name, self.data_type)
+    /// `X NUMBER`: the argument as a signature prints it.
+    pub fn signature(&self) -> String {
+        format!("{} {}", self.name, signature_type(&self.data_type))
     }
 }
 
 impl FunctionReturn {
     /// The `returns` row of `DESCRIBE FUNCTION`.
+    ///
+    /// A scalar keeps the declared type (`NUMBER(10,2)`); a table's columns are
+    /// normalized like a signature, which is what a live account prints:
+    /// `TABLE (SEQ NUMBER, LABEL VARCHAR)` for columns declared
+    /// `NUMBER(38,0)`/`VARCHAR(10)`.
     pub fn display(&self) -> String {
         match self {
             Self::Scalar { data_type } => data_type.clone(),
@@ -87,7 +92,7 @@ impl FunctionReturn {
                 "TABLE ({})",
                 columns
                     .iter()
-                    .map(|column| format!("{} {}", column.name, column.data_type))
+                    .map(|column| format!("{} {}", column.name, signature_type(&column.data_type)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -102,9 +107,11 @@ impl FunctionReturn {
 impl FunctionDefinition {
     /// Storage key: the name and the argument types, lower-cased.
     ///
-    /// `NUMBER` and `NUMBER(38,0)` reduce to the same key, which is what makes
-    /// `DESC FUNCTION multiply(number, number)` find a function declared with
-    /// `NUMBER(38,0)` (the page's own example).
+    /// A function is identified by `name(argument types)` and the type
+    /// constraints are not part of it: a live account rejects
+    /// `f(NUMBER(20,4))` after `f(NUMBER(10,2))` with `Object 'F' already
+    /// exists`, and `DESC FUNCTION f(NUMBER)` finds either. The stored text keeps
+    /// the declaration, so the key normalizes through [`signature_type`].
     pub fn signature_key(&self) -> String {
         signature_key(
             &self.name,
@@ -112,46 +119,67 @@ impl FunctionDefinition {
         )
     }
 
-    /// `(a NUMBER(38,0), b VARCHAR)`, as `DESCRIBE FUNCTION` prints it.
+    /// `(X NUMBER, Y NUMBER)`, as `DESCRIBE FUNCTION` and
+    /// `INFORMATION_SCHEMA.FUNCTIONS.ARGUMENT_SIGNATURE` print it: argument
+    /// names folded like identifiers, types without their constraints.
     pub fn signature_display(&self) -> String {
         format!(
             "({})",
             self.arguments
                 .iter()
-                .map(FunctionArgument::display)
+                .map(FunctionArgument::signature)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
     }
 
-    /// `name(a NUMBER(38,0))`: the whole signature, for error messages.
+    /// `name(X NUMBER)`: the whole signature, for error messages.
     pub fn qualified_signature(&self) -> String {
         format!("{}{}", self.name, self.signature_display())
     }
 
-    /// `name(NUMBER(38,0), VARCHAR)`: the signature without argument names,
-    /// the form `DROP FUNCTION` and `SHOW … FUNCTIONS` use.
+    /// `name(NUMBER, DEFAULT NUMBER) RETURN NUMBER`: the `arguments` column of
+    /// `SHOW USER FUNCTIONS`. A `RETURNS TABLE` function ends with its declared
+    /// columns instead of a type.
+    pub fn show_arguments(&self) -> String {
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|argument| {
+                let data_type = signature_type(&argument.data_type);
+                match argument.default {
+                    Some(_) => format!("DEFAULT {data_type}"),
+                    None => data_type,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let returns = match &self.returns {
+            FunctionReturn::Scalar { data_type } => signature_type(data_type),
+            FunctionReturn::Table { columns } => format!(
+                "TABLE ({})",
+                columns
+                    .iter()
+                    .map(|column| format!("{} {}", column.name, signature_type(&column.data_type)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        format!("{}({arguments}) RETURN {returns}", self.name)
+    }
+
+    /// `name(NUMBER, NUMBER)`, without argument names or return type: the sort
+    /// order of a listing.
     pub fn call_signature(&self) -> String {
         format!(
             "{}({})",
             self.name,
             self.arguments
                 .iter()
-                .map(|item| item.data_type.clone())
+                .map(|item| signature_type(&item.data_type))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    }
-
-    /// The lowest and highest number of arguments a call may pass, accounting
-    /// for the optional ones.
-    pub fn arity_range(&self) -> (usize, usize) {
-        let required = self
-            .arguments
-            .iter()
-            .filter(|argument| argument.default.is_none())
-            .count();
-        (required, self.arguments.len())
     }
 
     /// Read the overloads stored for one function name.
@@ -177,6 +205,24 @@ impl FunctionDefinition {
     }
 }
 
+/// The constraint-free form of a declared type, from its rendered text.
+fn signature_type(data_type: &str) -> String {
+    match parse_type_text(data_type) {
+        Some(parsed) => parsed.signature_type(),
+        None => data_type.to_uppercase(),
+    }
+}
+
+/// A stored type text (`NUMBER(10,2)`, `VARCHAR(16777216)`) back to its type.
+fn parse_type_text(text: &str) -> Option<SnowflakeType> {
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let mut parser = Parser::new(&SnowflakeDialect {}).try_with_sql(text).ok()?;
+    let data_type = parser.parse_data_type().ok()?;
+    SnowflakeType::from_sql(&data_type).ok()
+}
+
 /// Storage key for a name and a list of declared argument types.
 pub fn signature_key<'a>(
     name: &str,
@@ -184,7 +230,7 @@ pub fn signature_key<'a>(
 ) -> String {
     let arguments = argument_types
         .into_iter()
-        .map(|data_type| data_type.to_lowercase())
+        .map(|data_type| signature_type(data_type).to_lowercase())
         .collect::<Vec<_>>()
         .join(",");
     format!("{}({arguments})", name.to_lowercase())
@@ -195,7 +241,7 @@ pub fn signature_key<'a>(
 pub fn parsed_signature_key(name: &str, argument_types: &[SnowflakeType]) -> String {
     let arguments = argument_types
         .iter()
-        .map(|data_type| data_type.sql_type().to_lowercase())
+        .map(|data_type| data_type.signature_type().to_lowercase())
         .collect::<Vec<_>>()
         .join(",");
     format!("{}({arguments})", name.to_lowercase())
@@ -231,7 +277,7 @@ mod tests {
     fn a_signature_key_ignores_case() {
         assert_eq!(
             definition("AddOne", &["NUMBER(38,0)"]).signature_key(),
-            "addone(number(38,0))"
+            "addone(number)"
         );
         assert_eq!(
             parsed_signature_key(
@@ -241,39 +287,79 @@ mod tests {
                     scale: 0
                 }]
             ),
-            "addone(number(38,0))"
+            "addone(number)"
         );
     }
 
     #[test]
-    fn a_signature_distinguishes_argument_types() {
+    fn a_signature_key_drops_the_constraints() {
+        // A live account: creating `f(NUMBER(20,4))` after `f(NUMBER(10,2))`
+        // fails with `Object 'F' already exists`, and `VARCHAR(10)`/`VARCHAR(20)`
+        // collapse the same way.
+        assert_eq!(
+            definition("f", &["NUMBER(10,2)"]).signature_key(),
+            definition("f", &["NUMBER(38,0)"]).signature_key()
+        );
+        assert_eq!(
+            definition("f", &["VARCHAR(10)"]).signature_key(),
+            definition("f", &["VARCHAR(16777216)"]).signature_key()
+        );
+        assert_eq!(
+            definition("f", &["BINARY(10)"]).signature_key(),
+            definition("f", &["BINARY(8388608)"]).signature_key()
+        );
+        // A different number of arguments, or a different base type, is a
+        // different signature.
         assert_ne!(
-            definition("f", &["NUMBER(38,0)"]).signature_key(),
-            definition("f", &["NUMBER(38,0)", "VARCHAR"]).signature_key()
+            definition("f", &["NUMBER(10,2)"]).signature_key(),
+            definition("f", &["NUMBER(10,2)", "VARCHAR"]).signature_key()
         );
-    }
-
-    #[test]
-    fn arity_range_counts_optional_arguments() {
-        let mut with_default = definition("f", &["NUMBER(38,0)", "VARCHAR"]);
-        with_default.arguments[1].default = Some("'x'".to_string());
-        assert_eq!(with_default.arity_range(), (1, 2));
-        assert_eq!(definition("f", &["NUMBER(38,0)"]).arity_range(), (1, 1));
+        assert_ne!(
+            definition("f", &["DATE"]).signature_key(),
+            definition("f", &["NUMBER"]).signature_key()
+        );
     }
 
     #[test]
     fn displays_the_forms_the_commands_print() {
-        let mut definition = definition("f", &["NUMBER(38,0)", "VARCHAR"]);
-        definition.arguments[0].name = "a".to_string();
-        definition.arguments[1].name = "b".to_string();
+        let mut definition = definition("f", &["NUMBER(10,2)", "VARCHAR(10)"]);
+        definition.arguments[0].name = "A".to_string();
+        definition.arguments[1].name = "B".to_string();
+        // `DESC FUNCTION`: names folded, constraints dropped, argument types only.
+        assert_eq!(definition.signature_display(), "(A NUMBER, B VARCHAR)");
+        // `SHOW USER FUNCTIONS.arguments`: `NAME(types) RETURN type`.
         assert_eq!(
-            definition.signature_display(),
-            "(a NUMBER(38,0), b VARCHAR)"
+            definition.show_arguments(),
+            "f(NUMBER, VARCHAR) RETURN NUMBER"
         );
-        assert_eq!(definition.call_signature(), "f(NUMBER(38,0), VARCHAR)");
+        definition.arguments[1].default = Some("'x'".to_string());
         assert_eq!(
-            definition.qualified_signature(),
-            "f(a NUMBER(38,0), b VARCHAR)"
+            definition.show_arguments(),
+            "f(NUMBER, DEFAULT VARCHAR) RETURN NUMBER"
+        );
+        assert_eq!(definition.call_signature(), "f(NUMBER, VARCHAR)");
+        assert_eq!(definition.qualified_signature(), "f(A NUMBER, B VARCHAR)");
+    }
+
+    #[test]
+    fn a_table_return_shows_its_columns_in_the_arguments_column() {
+        let mut definition = definition("tf", &["NUMBER"]);
+        definition.returns = FunctionReturn::Table {
+            columns: vec![
+                FunctionColumn {
+                    name: "SEQ".to_string(),
+                    data_type: "NUMBER(38,0)".to_string(),
+                },
+                FunctionColumn {
+                    name: "V".to_string(),
+                    data_type: "VARCHAR(16777216)".to_string(),
+                },
+            ],
+        };
+        // A live account: `TF(NUMBER) RETURN TABLE (SEQ NUMBER, V VARCHAR)`.
+        assert_eq!(
+            definition.show_arguments(),
+            "tf(NUMBER) RETURN TABLE (SEQ NUMBER, V VARCHAR)"
         );
     }
 
@@ -313,7 +399,8 @@ mod tests {
                 data_type: "NUMBER(38,0)".to_string(),
             }],
         };
-        assert_eq!(returns.display(), "TABLE (seq NUMBER(38,0))");
+        // `DESC FUNCTION.returns`: column types are normalized like a signature.
+        assert_eq!(returns.display(), "TABLE (seq NUMBER)");
         assert!(returns.is_table());
     }
 }

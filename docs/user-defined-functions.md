@@ -21,6 +21,8 @@ that only exist to run foreign code or reach the network (`HANDLER`,
 Evidence markers, as in `docs/string-functions.md` and `docs/aggregate-functions.md`:
 
 - **[docs]** — read on `docs.snowflake.com` (page named).
+- **[live]** — run against a live Snowflake account (`SELECT CURRENT_VERSION()`
+  returned `10.42.104`); the statement is in §11.
 - **[code]** — read in this repository (`file:line`).
 - **[inferred]** — read off a doc *example* rather than a stated rule.
 - **[open]** — not settled by the docs; the choice is stated here.
@@ -71,12 +73,14 @@ tasks, pipes" as not implemented.
 | `CREATE FUNCTION f(x NUMBER, …)` a second signature | stored as an overload beside the first |
 | `CREATE OR REPLACE FUNCTION …` | replaces that signature's body |
 | `DROP FUNCTION f(NUMBER)` / `IF EXISTS` | removes one overload / succeeds quietly |
-| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 20 documented columns, user functions only; the default scope is the database, as the page states |
+| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 21 live columns, user functions only; the default scope is the current schema, as the service behaves |
 | `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §9.3) |
-| `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows |
+| `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows, `(X NUMBER)` and the declared return type |
 | `CREATE FUNCTION … LANGUAGE JAVA\|SCALA\|PYTHON\|JAVASCRIPT` | `Java UDFs are not supported by this emulator; only a SQL handler is` |
 | `CREATE [AGGREGATE\|EXTERNAL\|TEMP] FUNCTION …` | rejected by name (§7) |
-| `MEMOIZABLE`, `STRICT` / `RETURNS NULL ON NULL INPUT` | rejected with the reason (§5.4, §5.5) |
+| `STRICT` / `RETURNS NULL ON NULL INPUT` | accepted and ignored, as the service does (§5.4) |
+| `MEMOIZABLE` | rejected with the reason (§5.5) — the service accepts it |
+| `CREATE FUNCTION f(NUMBER(10,2))` then `f(NUMBER(20,4))` | `Object 'F' already exists.` — constraints are not part of the signature [live] |
 | a trailing `--`/`/* */` comment after the body | accepted (trailing SQL is not) |
 | `SHOW … IN DATABASE\|SCHEMA <missing>` | `does not exist or not authorized` |
 | `CREATE FUNCTION "MixedCase" …` | stored and reported as `MixedCase`; either spelling resolves |
@@ -191,8 +195,16 @@ names against the function's schema, `expand_view`
   `create-function`] — accepted and ignored.
 - Type constraints on arguments and return values are ignored for SQL UDFs:
   `NUMBER` precision/scale and `VARCHAR` length do not constrain or coerce
-  [docs `udf-sql-limitations`]. They *are* still reported as the declared type
-  in metadata.
+  [docs `udf-sql-limitations`]. They do not identify the overload either: a live
+  account rejects `f(NUMBER(20,4))` after `f(NUMBER(10,2))` with `Object 'F'
+  already exists`, and `DESC FUNCTION f(NUMBER)` finds a function declared
+  `NUMBER(10,2)`; `VARCHAR(10)`/`VARCHAR(20)` collapse the same way, and
+  `INT` collapses onto `NUMBER` [live]. The stored text keeps the declaration,
+  and `DESCRIBE` prints it back: `signature` is `(X NUMBER)` (constraints
+  dropped, argument names folded), `returns` is the declared type
+  (`NUMBER(10,2)`, `VARCHAR(10)`, `NUMBER(38,0)` for a bare `NUMBER`) [live].
+  A table return is normalized like a signature:
+  `TABLE (SEQ NUMBER, LABEL VARCHAR)` [live].
 
 ### 5.2 Arguments
 
@@ -202,6 +214,12 @@ names against the function's schema, `expand_view`
   must come after all required ones [docs `udf-stored-procedure-arguments`].
 - The call site may pass arguments by position or by name (`f(x => 1)`) [docs
   `udf-calling-sql`]; an omitted optional argument takes its default.
+- `min_num_arguments`/`max_num_arguments` in `SHOW USER FUNCTIONS` are both the
+  **declared** argument count, not the required/optional range: a function
+  declared `(x NUMBER, y NUMBER DEFAULT 7)` reports `2, 2` [live].
+- An optional argument still counts for `DESCRIBE`/`DROP`: with that same
+  function, `DESC FUNCTION f(NUMBER)` does **not** exist and
+  `DESC FUNCTION f(NUMBER, NUMBER)` does [live].
 
 ### 5.3 Overloading (decision: argument-type directed)
 
@@ -210,7 +228,10 @@ A function is identified and resolved by **name plus argument types** [docs
 `DROP`/`DESCRIBE`/`ALTER` name the signature with argument types. Coercion is
 allowed at the point of resolution: the docs' own example is
 `DESC FUNCTION multiply(number, number)` matching a function declared
-`NUMBER(38,0), NUMBER(38,0)` [docs `desc-function`].
+`NUMBER(38,0), NUMBER(38,0)` [docs `desc-function`], and a live account accepts
+`NUMBER`, `NUMBER(10,2)` and `NUMBER(38,0)` interchangeably in that position
+[live]. The key is therefore built from [`SnowflakeType::signature_type`], which
+renders `NUMBER`/`VARCHAR`/`BINARY` without their constraints.
 
 Resolution algorithm (P4):
 
@@ -236,10 +257,12 @@ cause ambiguous FUNCTION overloading.` [docs
 ### 5.4 NULL handling
 
 `STRICT` / `RETURNS NULL ON NULL INPUT` **is not supported for SQL UDFs**;
-they always behave as `CALLED ON NULL INPUT` [docs `create-function`]. The
-clauses are therefore rejected for a SQL handler rather than accepted and
-ignored — accepting them would silently change a call whose argument is NULL
-from "returns NULL" to "runs the body".
+they always behave as `CALLED ON NULL INPUT` [docs `create-function`]. A live
+account *accepts the syntax and ignores it*: a STRICT function whose body is
+`coalesce(x, 42)` returns `42` for a NULL argument, and
+`INFORMATION_SCHEMA.FUNCTIONS.IS_NULL_CALL` reports `NO` [live]. The clause is
+accepted and ignored here for the same reason — rejecting it would refuse a
+statement the service runs.
 
 ### 5.5 Volatility and `MEMOIZABLE` (decision: reject)
 
@@ -380,22 +403,42 @@ missing, not a parser error and not silence:
   `ResultColumn::from_arrow`, which applies `snowflake_name`; every SHOW in the
   emulator reports `CREATED_ON`, not Snowflake's `created_on`. Repo-wide, not
   specific to functions.
-- **`arguments` and `description` are the emulator's rendering.** `arguments`
-  carries the `(x NUMBER(38,0))` signature, and `description` is the function's
-  `COMMENT` or the literal `user-defined function` [inferred] — the page names
-  the columns but shows no sample output.
+- **`arguments` and `description` follow the live values.** `arguments` is
+  `NAME(types) RETURN type`, `NAME(NUMBER, DEFAULT NUMBER) RETURN NUMBER` when
+  an argument is optional, and `… RETURN TABLE (SEQ NUMBER, V VARCHAR)` for a
+  UDTF [live]; `description` is the function's `COMMENT` or the literal
+  `user-defined function` [live].
 - **`SHOW FUNCTIONS` lists user functions only**, with `is_builtin = 'N'`; the
   emulator has no authoritative list of the built-ins it exposes
   [open] — see §9 entry 3.
-- **The signature key keeps the declared type in full.** A function declared
-  `f(NUMBER(10,2))` is *not* found by `DESCRIBE FUNCTION f(NUMBER)`, even though
-  `udf-sql-limitations` says SQL UDFs ignore NUMBER precision/scale and VARCHAR
-  length when values are passed. Those are different questions — the page
-  constrains values, not the identity of the overload — and it only demonstrates
-  the defaulting case (`DESC FUNCTION multiply(number, number)` matching
-  `NUMBER(38,0)`). `INT` and `NUMBER` do collapse onto one signature, because
-  the emulator renders both as `NUMBER(38,0)`. [open] — if a page turns up that
-  says constraints are ignored for identity too, the key should strip them.
+- **`SHOW USER FUNCTIONS` has 21 columns, and min/max are integers.** The
+  live command ends with `is_ai_function` (reported `N` here) and types
+  `min_num_arguments`/`max_num_arguments` as numbers; every SHOW in this
+  emulator builds text columns, so ordering and values match while the wire
+  type of those two is `text`.
+- **The default `SHOW` scope follows the service, not the page.**
+  `show-user-functions` says a database in use makes the default the database
+  ("the same effect as specifying `IN DATABASE`"); a live account lists only
+  the *current schema* [live] — a function in a sibling schema of the same
+  database is absent until `IN SCHEMA`/`IN DATABASE` is written. The emulator
+  follows the observed behaviour.
+- **`TEMP FUNCTION` and `MEMOIZABLE` are accepted by the service and rejected
+  here.** A live account creates both; a temporary function is session-scoped
+  (callable and listed in that session, invisible to another) [live], and a
+  memoizable one reports `is_memoizable = 'Y'` [live]. This emulator has no
+  session-scoped function namespace and no result cache, so both are refused by
+  name rather than accepted and silently degraded — a decision to revisit if
+  the gap matters (§9.4).
+- **The duplicate-signature error is `002002 Object '<NAME>' already exists.`**
+  That is the live text and code [live], and what the emulator now returns; a
+  missing namespace keeps the generic
+  `Object '…' does not exist or not authorized.` where the service names the
+  kind (`Schema 'DB.S' …`) [live].
+- **The signature key is constraint-free.** A function declared
+  `f(NUMBER(10,2))` is found by `DESCRIBE FUNCTION f(NUMBER)` and cannot coexist
+  with `f(NUMBER(20,4))` [live]; the same holds for `VARCHAR` length and for
+  `INT` versus `NUMBER`. `INT` and `NUMBER` do collapse onto one signature,
+  because the emulator renders both as `NUMBER`.
 - **A leading `.` is reserved for object names.** Function sidecars live in
   `<database>/<schema>/.sfemu_functions/<name>/`, beside the tables, so any
   object name starting with `.` would share that directory — a table named
@@ -419,14 +462,27 @@ missing, not a parser error and not silence:
 3. **`SHOW FUNCTIONS` completeness.** Listing only user functions is a visible
    deviation. A curated list of the built-ins the emulator actually answers is
    possible but is its own maintenance task.
+4. **Temporary functions.** `CREATE TEMP FUNCTION` is real (session-scoped
+   [live]) and out of scope so far. Implementing it means a per-session function
+   map beside `catalog/temp.rs`, loaded into the rewrite rather than the shared
+   catalog — a design of its own, not a flag on the existing store.
+5. **`MEMOIZABLE`.** The service accepts it and only the result cache is lost.
+   Accepting the flag and reporting `is_memoizable = 'Y'` while running the body
+   every time would be closer to the service than refusing the statement; the
+   current choice (refuse) is recorded above.
+6. **`TIME`/`TIMESTAMP` precision in a signature.** Verified for NUMBER,
+   VARCHAR and BINARY only; whether `TIME(3)` and `TIME(9)` identify different
+   overloads is untested, so the key keeps their precision.
 
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
 as the other suites do. Twenty-two engine-level cases are in place for P1–P3,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
-dot-name, trailing comment, database-scope default, missing namespace, quoted
-name, `INT` ≡ `NUMBER`); the call-site cases land with P4:
+dot-name, trailing comment, current-schema default, missing namespace, quoted
+name) and the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
+part of the signature, `STRICT` accepted, `SHOW … arguments` shape); the
+call-site cases land with P4:
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a
@@ -444,3 +500,72 @@ Connector suite (`tests/connector/`) only for what the Rust layer cannot see:
 the declared `RETURNS` type in `cursor.description`, and the driver exception
 (`errno`, `sqlstate`) for an unknown function and for `SELECT * FROM v` over a
 view that calls one.
+
+## 11. The live probes
+
+Run against a live account (`CURRENT_VERSION()` = `10.42.104`) in a scratch
+database that was dropped afterwards. Each line is a statement, and the
+observation is what the service answered.
+
+```sql
+-- Signature identity drops the type constraints.
+CREATE FUNCTION sig_num(x NUMBER(10,2)) RETURNS NUMBER AS '1';
+DESC FUNCTION sig_num(NUMBER);            -- exists: signature '(X NUMBER)'
+DESC FUNCTION sig_num(NUMBER(38,0));      -- exists: same function
+CREATE FUNCTION sig_num(y NUMBER(20,4)) RETURNS NUMBER AS '2';
+                                          -- 002002 Object 'SIG_NUM' already exists.
+CREATE FUNCTION sig_vc(x VARCHAR(10)) RETURNS VARCHAR AS 'x';
+CREATE FUNCTION sig_vc(y VARCHAR(20)) RETURNS VARCHAR AS 'y';
+                                          -- 002002 Object 'SIG_VC' already exists.
+CREATE FUNCTION sig_int(x INT) RETURNS NUMBER AS '1';
+CREATE FUNCTION sig_int(y NUMBER) RETURNS NUMBER AS '2';
+                                          -- 002002 Object 'SIG_INT' already exists.
+DROP FUNCTION sig_num(NUMBER);            -- 'SIG_NUM successfully dropped.'
+
+-- Declaration versus normalization in the output.
+CREATE FUNCTION r_num(x NUMBER) RETURNS NUMBER(10,2) AS 'x';
+DESC FUNCTION r_num(NUMBER);              -- signature '(X NUMBER)', returns 'NUMBER(10,2)'
+CREATE FUNCTION r_vc(x VARCHAR) RETURNS VARCHAR(10) AS 'x';
+DESC FUNCTION r_vc(VARCHAR);              -- signature '(X VARCHAR)', returns 'VARCHAR(10)'
+CREATE FUNCTION tf(x NUMBER, s VARCHAR) RETURNS TABLE (seq NUMBER, label VARCHAR(10), ts TIMESTAMP_NTZ)
+  AS 'SELECT 1, ''a'', NULL';
+DESC FUNCTION tf(NUMBER, VARCHAR);
+  -- returns 'TABLE (SEQ NUMBER, LABEL VARCHAR, TS TIMESTAMP_NTZ)'
+
+-- SHOW USER FUNCTIONS: 21 columns, `arguments` carries the return, and the
+-- declared arity is what min/max report.
+SHOW USER FUNCTIONS;
+  -- created_on … is_memoizable, is_data_metric, is_ai_function
+  -- arguments 'R_VC(VARCHAR) RETURN VARCHAR'
+CREATE FUNCTION with_default(x NUMBER, y NUMBER DEFAULT 7) RETURNS NUMBER AS 'x';
+SHOW USER FUNCTIONS LIKE 'WITH_DEFAULT';
+  -- arguments 'WITH_DEFAULT(NUMBER, DEFAULT NUMBER) RETURN NUMBER', min/max 2, 2
+DESC FUNCTION with_default(NUMBER);        -- does not exist
+DESC FUNCTION with_default(NUMBER, NUMBER); -- exists
+SELECT with_default(1), with_default(1, 2); -- 8, 3
+
+-- STRICT is accepted and ignored.
+CREATE FUNCTION strict_fn(x NUMBER) RETURNS NUMBER STRICT AS 'coalesce(x, 42)';
+SELECT strict_fn(NULL);                    -- 42
+  -- INFORMATION_SCHEMA.FUNCTIONS.IS_NULL_CALL = 'NO'
+
+-- TEMP and MEMOIZABLE exist.
+CREATE TEMP FUNCTION temp_scope(x NUMBER) RETURNS NUMBER AS 'x';
+  -- listed and callable in this session, unknown to a second session
+CREATE FUNCTION memo_fn(x NUMBER) RETURNS NUMBER MEMOIZABLE AS '1';
+  -- is_memoizable = 'Y'
+
+-- Scope, comments, quoted names, errors.
+CREATE SCHEMA s2; CREATE FUNCTION s2.only_in_s2() RETURNS NUMBER AS '1';
+USE SCHEMA public;
+SHOW USER FUNCTIONS;                       -- current schema only: only_in_s2 absent
+SHOW USER FUNCTIONS IN SCHEMA s2;          -- lists it
+CREATE FUNCTION trailing() RETURNS NUMBER AS '1'  -- note
+CREATE FUNCTION trailing2() RETURNS NUMBER AS '1'; -- note   -- both accepted
+CREATE FUNCTION "MixedCase"(x NUMBER) RETURNS NUMBER AS '1';
+SHOW USER FUNCTIONS LIKE 'Mixed%';         -- name 'MixedCase'
+SHOW USER FUNCTIONS IN SCHEMA no_such;     -- 002003 Schema 'DB.NO_SUCH' does not exist…
+SHOW USER FUNCTIONS IN DATABASE no_such;   -- 002003 Database 'NO_SUCH_DB' does not exist…
+CREATE TABLE clash (a INT);                -- a table and a function may share a name
+CREATE FUNCTION clash(x NUMBER) RETURNS NUMBER AS '1';
+```

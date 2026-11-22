@@ -1611,10 +1611,9 @@ impl Engine {
                     ),
                 ));
             }
-            return Err(EmulatorError::Sql(format!(
-                "Function '{}' already exists.",
-                definition.qualified_signature()
-            )));
+            // A live account: `Object 'SIG_NUM3' already exists.` with code
+            // 002002 — the name, not the signature, and the object-exists code.
+            return Err(EmulatorError::ObjectExists(definition.name.clone()));
         }
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
@@ -1711,7 +1710,10 @@ impl Engine {
                 {
                     continue;
                 }
-                let (minimum, maximum) = definition.arity_range();
+                // `min_num_arguments`/`max_num_arguments` are both the declared
+                // argument count on a live account, even when an argument has a
+                // DEFAULT (`WITH_DEFAULT(NUMBER, DEFAULT NUMBER)` reports 2, 2).
+                let arguments = definition.arguments.len().to_string();
                 rows.push(vec![
                     format_created_on(definition.created_on),
                     definition.name.clone(),
@@ -1719,9 +1721,9 @@ impl Engine {
                     "N".to_string(),
                     "N".to_string(),
                     "N".to_string(),
-                    minimum.to_string(),
-                    maximum.to_string(),
-                    definition.signature_display(),
+                    arguments.clone(),
+                    arguments,
+                    definition.show_arguments(),
                     definition
                         .comment
                         .clone()
@@ -1742,6 +1744,7 @@ impl Engine {
                     String::new(),
                     "N".to_string(),
                     "SQL".to_string(),
+                    "N".to_string(),
                     "N".to_string(),
                     "N".to_string(),
                 ]);
@@ -1770,6 +1773,8 @@ impl Engine {
                 "language",
                 "is_memoizable",
                 "is_data_metric",
+                // Live `SHOW USER FUNCTIONS` has a 21st column.
+                "is_ai_function",
             ],
             rows,
         ))

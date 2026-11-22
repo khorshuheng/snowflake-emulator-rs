@@ -363,6 +363,24 @@ impl SnowflakeType {
         }
     }
 
+    /// The type as Snowflake prints it inside a *signature*.
+    ///
+    /// `DESC FUNCTION f(NUMBER)` prints `(X NUMBER)` for a parameter declared
+    /// `NUMBER(10,2)`, and `SHOW USER FUNCTIONS` prints `F(NUMBER) RETURN
+    /// NUMBER`; precision, scale and length are absent. Verified against a live
+    /// account: `f(NUMBER(10,2))` and `f(NUMBER(38,0))` are the same signature
+    /// (creating both fails with `Object 'F' already exists`), likewise
+    /// `VARCHAR(10)`/`VARCHAR(20)`. `udf-sql-limitations` states the same rule
+    /// for values.
+    pub fn signature_type(&self) -> String {
+        match self {
+            Self::Number { .. } | Self::Integer => "NUMBER".to_string(),
+            Self::Text { .. } => "VARCHAR".to_string(),
+            Self::Binary { .. } => "BINARY".to_string(),
+            other => other.sql_type(),
+        }
+    }
+
     pub fn sql_type(&self) -> String {
         match self {
             Self::Integer => "NUMBER(38,0)".to_string(),

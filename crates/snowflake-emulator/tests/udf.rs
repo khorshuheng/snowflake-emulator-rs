@@ -49,7 +49,7 @@ async fn creates_describes_and_drops_a_scalar_function() {
     assert_eq!(
         properties,
         vec![
-            ("signature".to_string(), "(x NUMBER(38,0))".to_string()),
+            ("signature".to_string(), "(X NUMBER)".to_string()),
             ("returns".to_string(), "NUMBER(38,0)".to_string()),
             ("language".to_string(), "SQL".to_string()),
             ("body".to_string(), "x + 1".to_string()),
@@ -187,6 +187,7 @@ async fn show_lists_the_documented_columns_and_filters_by_like() {
             "LANGUAGE",
             "IS_MEMOIZABLE",
             "IS_DATA_METRIC",
+            "IS_AI_FUNCTION",
         ]
     );
     let listed = rows(&result);
@@ -195,7 +196,7 @@ async fn show_lists_the_documented_columns_and_filters_by_like() {
     // `ALPHA`: secure, no arguments, scalar.
     assert_eq!(listed[0][1], "ALPHA");
     assert_eq!(listed[0][6], "0", "min_num_arguments");
-    assert_eq!(listed[0][8], "()", "arguments");
+    assert_eq!(listed[0][8], "ALPHA() RETURN NUMBER", "arguments");
     assert_eq!(listed[0][9], "first", "description");
     assert_eq!(listed[0][13], "Y", "is_secure");
     assert_eq!(listed[0][17], "SQL", "language");
@@ -271,10 +272,6 @@ async fn the_variants_outside_the_sql_handler_are_rejected_by_name() {
         (
             "CREATE TEMP FUNCTION tmp() RETURNS NUMBER AS '1'",
             "temporary functions are not supported",
-        ),
-        (
-            "CREATE FUNCTION strict() RETURNS NUMBER STRICT AS '1'",
-            "not supported for a SQL UDF",
         ),
         (
             "CREATE FUNCTION memo() RETURNS NUMBER MEMOIZABLE AS '1'",
@@ -451,19 +448,35 @@ async fn a_trailing_comment_does_not_end_the_statement() {
 }
 
 #[tokio::test]
-async fn show_defaults_to_the_database_scope() {
+async fn show_defaults_to_the_current_schema() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE SCHEMA elsewhere").await;
     harness
         .exec("CREATE FUNCTION elsewhere.visible() RETURNS NUMBER AS '1'")
         .await;
-    // The page: with a database in use the default is the database, so a
-    // function in another schema of it is listed.
-    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!(listed[0][1], "VISIBLE");
-    // `IN SCHEMA` narrows to one schema.
-    assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA public").await).is_empty());
+    // A live account lists only the current schema by default, although
+    // `show-user-functions` says a database in use makes the default the
+    // database; the page and the service disagree, and the service wins here.
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS").await).is_empty());
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SHOW USER FUNCTIONS IN SCHEMA elsewhere")
+                .await
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SHOW USER FUNCTIONS IN DATABASE emulator_db")
+                .await
+        )
+        .len(),
+        1,
+        "IN DATABASE still covers the whole database"
+    );
 }
 
 #[tokio::test]
@@ -511,6 +524,70 @@ async fn quoted_function_names_keep_their_case() {
 }
 
 #[tokio::test]
+async fn type_constraints_are_not_part_of_the_signature() {
+    let mut harness = Harness::new().await;
+    // Verified on a live account: `f(NUMBER(20,4))` after `f(NUMBER(10,2))` is
+    // `Object 'F' already exists`, and `DESC FUNCTION f(NUMBER)` finds it.
+    harness
+        .exec("CREATE FUNCTION sig(x NUMBER(10,2)) RETURNS NUMBER AS '1'")
+        .await;
+    let message = error(
+        &mut harness,
+        "CREATE FUNCTION sig(y NUMBER(20,4)) RETURNS NUMBER AS '2'",
+    )
+    .await;
+    assert_eq!(message, "Object 'SIG' already exists.");
+    let properties = describe(&mut harness, "DESCRIBE FUNCTION sig(NUMBER)").await;
+    assert_eq!(properties[0].1, "(X NUMBER)", "signature drops the scale");
+    assert_eq!(
+        properties[1].1, "NUMBER(38,0)",
+        "returns keeps the declaration"
+    );
+
+    // Same for a VARCHAR length.
+    harness
+        .exec("CREATE FUNCTION vsig(x VARCHAR(10)) RETURNS VARCHAR AS 'x'")
+        .await;
+    let message = error(
+        &mut harness,
+        "CREATE FUNCTION vsig(y VARCHAR(20)) RETURNS VARCHAR AS 'y'",
+    )
+    .await;
+    assert_eq!(message, "Object 'VSIG' already exists.");
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION vsig(VARCHAR)").await[0].1,
+        "(X VARCHAR)"
+    );
+}
+
+#[tokio::test]
+async fn strict_is_accepted_and_ignored_like_the_service_does() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION strict(x NUMBER) RETURNS NUMBER STRICT AS 'coalesce(x, 42)'")
+        .await;
+    let properties = describe(&mut harness, "DESCRIBE FUNCTION strict(NUMBER)").await;
+    assert_eq!(properties[3].1, "coalesce(x, 42)");
+}
+
+#[tokio::test]
+async fn show_arguments_mark_the_optional_ones() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION with_default(x NUMBER, y NUMBER DEFAULT 7) RETURNS NUMBER AS 'x'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    // A live account: `WITH_DEFAULT(NUMBER, DEFAULT NUMBER) RETURN NUMBER`, and
+    // min/max are both the declared count, not the required/optional range.
+    assert_eq!(
+        listed[0][8],
+        "WITH_DEFAULT(NUMBER, DEFAULT NUMBER) RETURN NUMBER"
+    );
+    assert_eq!(listed[0][6], "2", "min_num_arguments");
+    assert_eq!(listed[0][7], "2", "max_num_arguments");
+}
+
+#[tokio::test]
 async fn int_and_number_are_one_signature() {
     let mut harness = Harness::new().await;
     harness
@@ -535,8 +612,5 @@ async fn describe_reports_a_table_return() {
         )
         .await;
     let properties = describe(&mut harness, "DESCRIBE FUNCTION tf(NUMBER)").await;
-    assert_eq!(
-        properties[1].1,
-        "TABLE (seq NUMBER(38,0), value VARCHAR(16777216))"
-    );
+    assert_eq!(properties[1].1, "TABLE (SEQ NUMBER, VALUE VARCHAR)");
 }

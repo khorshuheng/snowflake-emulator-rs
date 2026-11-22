@@ -9,6 +9,8 @@ pub enum EmulatorError {
     Sql(String),
     #[error("Object '{0}' does not exist or not authorized.")]
     ObjectNotFound(String),
+    #[error("Object '{0}' already exists.")]
+    ObjectExists(String),
     #[error("Table '{0}' already exists.")]
     TableExists(String),
     #[error("Stage '{0}' already exists.")]
@@ -129,6 +131,7 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
+            Self::ObjectExists(_) => "42S01",
             Self::TextTooLong { .. } => "22001",
             Self::DataFusion(error) if is_too_long(error) => "22001",
             Self::TableExists(_) => "42S01",
@@ -162,6 +165,7 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "002003",
+            Self::ObjectExists(_) => "002002",
             // Snowflake's "String is too long and would be truncated" code.
             Self::TextTooLong { .. } => "100078",
             // The limit is enforced inside a UDF, so the error arrives wrapped in

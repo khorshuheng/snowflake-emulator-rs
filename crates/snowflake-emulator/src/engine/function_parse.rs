@@ -341,14 +341,16 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         if scanner.take_keywords(&["CALLED", "ON", "NULL", "INPUT"]) {
             continue;
         }
+        // `RETURNS NULL ON NULL INPUT (STRICT)` is accepted and ignored. The
+        // page says it "is not supported for SQL UDFs" and that they always
+        // receive NULLs; a live account agrees on the behaviour (a STRICT
+        // function whose body is `coalesce(x, 42)` returns 42 for NULL, and
+        // `INFORMATION_SCHEMA.FUNCTIONS.IS_NULL_CALL` reports NO) while still
+        // accepting the syntax. Rejecting it would refuse a working statement.
         if scanner.take_keywords(&["RETURNS", "NULL", "ON", "NULL", "INPUT"])
             || scanner.take_keyword("STRICT")
         {
-            return Err(EmulatorError::Unsupported(
-                "RETURNS NULL ON NULL INPUT (STRICT) is not supported for a SQL UDF; \
-                 SQL UDFs always receive NULL arguments"
-                    .to_string(),
-            ));
+            continue;
         }
         if scanner.take_keyword("VOLATILE") || scanner.take_keyword("IMMUTABLE") {
             continue;
@@ -476,9 +478,14 @@ pub(crate) fn parse_show(sql: &str) -> Result<ParsedShowFunctions, EmulatorError
             return Err(scanner.unexpected("in SHOW FUNCTIONS"));
         }
     } else {
-        // `show-user-functions`: with a database in use, the default scope is
-        // the database, "the same effect as specifying IN DATABASE".
-        FunctionScope::Database { database: None }
+        // The current schema. `show-user-functions` says a database in use makes
+        // the default the database, but a live account lists only the current
+        // schema: a function in a sibling schema of the same database is absent
+        // until `IN SCHEMA`/`IN DATABASE` is written.
+        FunctionScope::Schema {
+            database: None,
+            schema: None,
+        }
     };
     scanner.expect_end("SHOW FUNCTIONS")?;
     Ok(ParsedShowFunctions { like, scope })
@@ -700,7 +707,9 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// A bare or double-quoted identifier, as written.
+    /// A bare or double-quoted identifier: bare ones fold to upper case as
+    /// Snowflake folds them (a live `DESC FUNCTION` prints `(X NUMBER)` for a
+    /// parameter declared `x`), quoted ones keep their case.
     fn take_identifier(&mut self) -> Result<String, EmulatorError> {
         self.skip_whitespace();
         if self.characters.get(self.index) == Some(&'"') {
@@ -717,7 +726,10 @@ impl<'a> Scanner<'a> {
         if start == self.index {
             return Err(self.unexpected("where an identifier is required"));
         }
-        Ok(self.characters[start..self.index].iter().collect())
+        Ok(self.characters[start..self.index]
+            .iter()
+            .collect::<String>()
+            .to_uppercase())
     }
 
     fn take_quoted_identifier(&mut self) -> Result<String, EmulatorError> {
@@ -979,9 +991,10 @@ mod tests {
     #[test]
     fn parses_a_scalar_udf() {
         let parsed = create("CREATE FUNCTION addone(x NUMBER) RETURNS NUMBER AS 'x + 1'");
-        assert_eq!(parsed.name.to_string(), "addone");
+        // Unquoted identifiers fold to upper case, as Snowflake prints them.
+        assert_eq!(parsed.name.to_string(), "ADDONE");
         assert_eq!(parsed.arguments.len(), 1);
-        assert_eq!(parsed.arguments[0].name, "x");
+        assert_eq!(parsed.arguments[0].name, "X");
         assert_eq!(
             parsed.arguments[0].data_type,
             SnowflakeType::Number {
@@ -1042,8 +1055,8 @@ mod tests {
         match parsed.returns {
             ParsedReturn::Table(columns) => {
                 assert_eq!(columns.len(), 2);
-                assert_eq!(columns[0].name, "seq");
-                assert_eq!(columns[1].name, "value");
+                assert_eq!(columns[0].name, "SEQ");
+                assert_eq!(columns[1].name, "VALUE");
             }
             other => panic!("expected a table return, got {other:?}"),
         }
@@ -1100,7 +1113,6 @@ mod tests {
                 "CREATE TEMP FUNCTION f() RETURNS NUMBER AS 'x'",
                 "temporary functions",
             ),
-            ("CREATE FUNCTION f() RETURNS NUMBER STRICT AS 'x'", "STRICT"),
             (
                 "CREATE FUNCTION f() RETURNS NUMBER MEMOIZABLE AS 'x'",
                 "MEMOIZABLE",
@@ -1111,6 +1123,19 @@ mod tests {
                 error.to_string().contains(expected),
                 "{sql}: expected '{expected}' in '{error}'"
             );
+        }
+    }
+
+    #[test]
+    fn strict_and_returns_null_on_null_input_are_accepted_and_ignored() {
+        // A live account accepts both and still runs the body on NULL, so
+        // rejecting the syntax would refuse a working statement.
+        for sql in [
+            "CREATE FUNCTION f(x NUMBER) RETURNS NUMBER STRICT AS 'coalesce(x, 42)'",
+            "CREATE FUNCTION f(x NUMBER) RETURNS NUMBER RETURNS NULL ON NULL INPUT AS 'x'",
+        ] {
+            let parsed = create(sql);
+            assert_eq!(parsed.arguments.len(), 1);
         }
     }
 
@@ -1164,7 +1189,7 @@ mod tests {
         assert!(parse_drop("DROP FUNCTION f").is_err());
 
         let describe = parse_describe("DESC FUNCTION f(NUMBER)").expect("parses");
-        assert_eq!(describe.name.to_string(), "f");
+        assert_eq!(describe.name.to_string(), "F");
         assert!(
             parse_describe("DESCRIBE FUNCTION f()")
                 .expect("parses")
@@ -1177,14 +1202,18 @@ mod tests {
         assert_eq!(
             show.scope,
             FunctionScope::Schema {
-                database: Some("db".to_string()),
-                schema: Some("s".to_string())
+                database: Some("DB".to_string()),
+                schema: Some("S".to_string())
             }
         );
-        // The page's default scope is the database, not the current schema.
+        // The default scope is the current schema: a live account lists only
+        // the current schema, even though the page says "the database".
         assert_eq!(
             parse_show("SHOW FUNCTIONS").expect("parses").scope,
-            FunctionScope::Database { database: None }
+            FunctionScope::Schema {
+                database: None,
+                schema: None
+            }
         );
         assert_eq!(
             parse_show("SHOW FUNCTIONS IN ACCOUNT")
