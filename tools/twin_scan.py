@@ -48,9 +48,11 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -370,6 +372,49 @@ def changed_files(since: str) -> set[Path]:
     return {Path(line.strip()) for line in output.splitlines() if line.strip()}
 
 
+ALLOW_FILE = ".twin-scan.toml"
+
+
+def find_allowlist(root: Path) -> Path | None:
+    """Nearest `.twin-scan.toml` from `--root` upwards, like `.gitignore`."""
+    for directory in [root.resolve(), *root.resolve().parents]:
+        candidate = directory / ALLOW_FILE
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_allowlist(path: Path | None) -> list[dict]:
+    """Entries of `[[allow]]`, each naming a pair and why it stays duplicated.
+
+    A reason is required: an allowlist without one rots into a place where
+    findings go to be forgotten, which is worse than no allowlist.
+    """
+    if path is None:
+        return []
+    entries = tomllib.loads(path.read_text(encoding="utf-8")).get("allow", [])
+    for entry in entries:
+        missing = {"left", "right", "reason"} - set(entry)
+        if missing:
+            sys.exit(f"{path}: [[allow]] entry is missing {sorted(missing)}")
+        if not str(entry["reason"]).strip():
+            sys.exit(f"{path}: [[allow]] for {entry['left']} / {entry['right']} needs a reason")
+    return entries
+
+
+def allowed_reason(
+    left: str, right: str, entries: list[dict]
+) -> str | None:
+    """Reason the pair is allowed, matching either order. Glob patterns work."""
+    for entry in entries:
+        first, second = entry["left"], entry["right"]
+        if (fnmatch.fnmatchcase(left, first) and fnmatch.fnmatchcase(right, second)) or (
+            fnmatch.fnmatchcase(left, second) and fnmatch.fnmatchcase(right, first)
+        ):
+            return str(entry["reason"])
+    return None
+
+
 def top_pairs(
     functions: list[Function],
     same_file: bool,
@@ -377,12 +422,14 @@ def top_pairs(
     limit: int,
     left_filter: set[Path] | None,
     unique: bool,
-) -> list[tuple[float, Function, Function]]:
+    allow: list[dict],
+) -> tuple[list[tuple[float, Function, Function]], list[tuple[float, Function, Function, str]]]:
     matrix = np.vstack([f.vector for f in functions])
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     matrix = matrix / np.where(norms == 0, 1, norms)
     files = [f.file for f in functions]
     pairs: list[tuple[float, Function, Function]] = []
+    suppressed: list[tuple[float, Function, Function, str]] = []
     # Rows in blocks: a whole matrix is fine for a few thousand functions and
     # 1.6 GB at twenty thousand, and none of it is needed at once.
     block = 2048
@@ -396,6 +443,12 @@ def top_pairs(
                 if j <= i:
                     continue
                 if not same_file and files[i] == files[j]:
+                    continue
+                reason = allowed_reason(
+                    functions[i].qualified, functions[j].qualified, allow
+                )
+                if reason is not None:
+                    suppressed.append((float(row[j]), functions[i], functions[j], reason))
                     continue
                 pairs.append((float(row[j]), functions[i], functions[j]))
     pairs.sort(key=lambda item: -item[0])
@@ -411,8 +464,8 @@ def top_pairs(
             chosen.append((cosine, left, right))
             if len(chosen) >= limit:
                 break
-        return chosen
-    return pairs[:limit]
+        return chosen, suppressed
+    return pairs[:limit], suppressed
 
 
 def render(pairs: list[tuple[float, Function, Function]], counts: dict[str, int]) -> str:
@@ -498,6 +551,16 @@ def main() -> None:
         metavar="REV",
         help="restrict the left side of each pair to files changed since REV",
     )
+    parser.add_argument(
+        "--allow",
+        type=Path,
+        help=f"allowlist file (default: nearest {ALLOW_FILE} above --root)",
+    )
+    parser.add_argument(
+        "--show-allowed",
+        action="store_true",
+        help="list the pairs the allowlist suppressed, with their reasons",
+    )
     parser.add_argument("--json", type=Path, help="also write the pairs as JSON here")
     args = parser.parse_args()
 
@@ -522,11 +585,30 @@ def main() -> None:
     embed(functions, args.endpoint, args.model, args.batch)
 
     counts = fan_in(functions)
-    pairs = top_pairs(
-        functions, args.same_file, args.min_cos, args.top, left_filter, not args.repeat
+    allow_path = args.allow or find_allowlist(args.root)
+    allow = load_allowlist(allow_path)
+    pairs, suppressed = top_pairs(
+        functions,
+        args.same_file,
+        args.min_cos,
+        args.top,
+        left_filter,
+        not args.repeat,
+        allow,
     )
 
     print(f"{len(functions)} functions, {len(pairs)} pairs at >= {args.min_cos}", file=sys.stderr)
+    if suppressed:
+        where = allow_path if allow_path else "the allowlist"
+        print(f"{len(suppressed)} pairs suppressed by {where}", file=sys.stderr)
+        if args.show_allowed:
+            for cosine, left, right, reason in suppressed:
+                print(
+                    f"\n{cosine:.3f}  ALLOWED  {left.qualified} / {right.qualified}\n"
+                    f"  {left.file}:{left.start} / {right.file}:{right.start}\n"
+                    f"  {reason}",
+                    file=sys.stderr,
+                )
     print(render(pairs, counts))
 
     if args.json:

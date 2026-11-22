@@ -1,0 +1,36 @@
+# Pairs the twin scan must not report again, each with the reason it stays.
+#
+# A reason is required (`tools/twin_scan.py` refuses an entry without one): the
+# point is to record a decision, not to route findings somewhere they are
+# forgotten. Entries match by glob on the qualified function name, in either
+# order, so a family of deliberately parallel methods is one entry.
+
+[[allow]]
+left = "CatalogStore::*"
+right = "TempStore::*"
+reason = """
+A temporary table and a persistent table expose the same surface over different
+storage: the session catalog is in memory and dies with the session, the
+persistent catalog writes Delta sidecars. Sharing the bodies would put both
+storage paths behind one conditional implementation, which is the thing the two types exist
+to keep apart. Reviewed 2026-11-22: the pairs are shape-parallel, not copies of
+a rule, and their tests diverge where the storage does.
+"""
+
+[[allow]]
+left = "*Definition::read"
+right = "*Definition::read"
+reason = """
+Sidecar definitions (view, semantic view, stage) read and write through the same
+small shape: read the file, parse JSON, return `None` when absent. The payloads
+differ and so do the failure rules, and keeping one pair per type means a change
+to one sidecar format cannot silently change another. Reviewed 2026-11-22.
+"""
+
+[[allow]]
+left = "*Definition::write"
+right = "*Definition::write"
+reason = """
+The write half of the same decision: same shape, different payload, one pair per
+definition so a format change stays local to the type that owns it.
+"""
