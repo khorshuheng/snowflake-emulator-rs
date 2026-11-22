@@ -57,7 +57,8 @@ Implemented:
   arguments). `SHOW`/`DESCRIBE`/`COPY INTO`/`LIST` results and the `status` row use
   Snowflake's lower-case labels (`value`, `file`, `status`), while a column the
   user names keeps identifier casing (`SELECT 1 AS x` → `X`, `SELECT 1 AS "Mixed
-  Case"` → `Mixed Case`). `SHOW TABLES`/`DATABASES`/`SCHEMAS`/`COLUMNS`/`STAGES`
+  Case"` → `Mixed Case`), including a view's own output columns and a
+  `CREATE VIEW v (a, b)` column list. `SHOW TABLES`/`DATABASES`/`SCHEMAS`/`COLUMNS`/`STAGES`
   honour `LIKE '<pattern>'` (case-insensitive, `%`/`_`) against the command's
   identifying name column — `column_name` for `SHOW COLUMNS`, whose table is
   chosen with `IN TABLE` — and reject `STARTS WITH`/`LIMIT`/`WHERE` instead of
@@ -154,10 +155,6 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- A view's *own* output spelling: the view's stored column list keeps the storage
-  (lower-cased) form, so `CREATE VIEW v AS SELECT 1 AS "out col"` reports `OUT COL`
-  from `SELECT * FROM v` even though the alias itself is reported as written
-  everywhere else. `SELECT * FROM (SELECT 1 AS "out col") q` is correct.
 - User-defined functions, stored procedures, tasks, pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
   variables (`SET <schema>.<name> = …`), and session variables of a type the
@@ -788,7 +785,11 @@ resolves fails at query time. A view's unqualified table names resolve against
 the schema that holds the view, as in Snowflake (the body is qualified when the
 view is created; older definitions are qualified when expanded). `CREATE VIEW`
 validates the body (unknown objects and a column count that does not match are
-rejected) without running it, and a table and a view cannot share a name. Views appear in `SHOW TABLES` with kind
+rejected) without running it, and a table and a view cannot share a name. A
+declared column list (`CREATE VIEW v (a, b) AS …`) renames the body's output
+columns, and each column keeps the spelling Snowflake reports: a quoted alias as
+written, an unquoted alias folded to upper case, an unaliased column with its
+source's spelling. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 Materialized views and `ALTER VIEW` are not implemented.

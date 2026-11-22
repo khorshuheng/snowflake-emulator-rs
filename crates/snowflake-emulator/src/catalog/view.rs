@@ -26,8 +26,27 @@ pub struct ViewDefinition {
     /// The `SELECT` that defines the view.
     pub sql: String,
     /// Column names from `CREATE VIEW v (a, b) AS …`, when given.
+    ///
+    /// These are the *storage* spellings (lower-cased), which is what a reference
+    /// to the view resolves against. The Snowflake-visible spelling of each one is
+    /// in [`Self::column_display`].
     #[serde(default)]
     pub columns: Vec<String>,
+    /// `true` when the view was written with an explicit column list.
+    ///
+    /// Only a declared list *renames* the body's columns; the names derived from
+    /// the body are a convenience for `SELECT *` and for the count check, and the
+    /// body's own expression names are the ones Snowflake reports.
+    #[serde(default)]
+    pub columns_declared: bool,
+    /// Snowflake-visible spelling of each entry in [`Self::columns`].
+    ///
+    /// A quoted alias is reported as written, so the storage form loses
+    /// information the client can see: `CREATE VIEW v AS SELECT 1 AS "out col"`
+    /// is `out col`, not `OUT COL`. Empty for a sidecar written before this field
+    /// existed, in which case the display is derived from the storage name.
+    #[serde(default)]
+    pub column_display: Vec<String>,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]

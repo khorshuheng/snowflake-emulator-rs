@@ -2293,3 +2293,42 @@ async fn show_like_filters_by_name() {
         assert_eq!(text, expected, "{sql}");
     }
 }
+
+/// A view's own output columns keep their Snowflake-visible spelling.
+///
+/// The view is expanded into a derived table, whose planned fields carry the
+/// storage (lower-cased) form, so the spelling is restored from the view's record:
+/// an alias is reported as written (`"out col"` → `out col`, `out_col` →
+/// `OUT_COL`), an unaliased column keeps its source's spelling (`QuotedCol`), and a
+/// declared column list (`CREATE VIEW v (a, b)`) renames the body's columns.
+#[tokio::test]
+async fn view_output_columns_keep_their_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE view_src (loop_col INT, \"QuotedCol\" INT)")
+        .await;
+    for definition in [
+        "CREATE VIEW v_quoted AS SELECT 1 AS \"Mixed Case\"",
+        "CREATE VIEW v_alias AS SELECT loop_col AS \"out col\" FROM view_src",
+        "CREATE VIEW v_plain AS SELECT loop_col AS out_col FROM view_src",
+        "CREATE VIEW v_source AS SELECT \"QuotedCol\" FROM view_src",
+        "CREATE VIEW v_star AS SELECT * FROM view_src",
+        "CREATE VIEW v_list (a, b) AS SELECT loop_col, loop_col + 1 FROM view_src",
+        "CREATE VIEW v_quoted_list (\"explicit q\") AS SELECT 1",
+    ] {
+        harness.exec(definition).await;
+    }
+    for (sql, expected) in [
+        ("SELECT * FROM v_quoted", vec!["Mixed Case"]),
+        ("SELECT * FROM v_alias", vec!["out col"]),
+        ("SELECT * FROM v_plain", vec!["OUT_COL"]),
+        ("SELECT * FROM v_source", vec!["QuotedCol"]),
+        ("SELECT * FROM v_star", vec!["LOOP_COL", "QuotedCol"]),
+        ("SELECT * FROM v_list", vec!["A", "B"]),
+        ("SELECT * FROM v_quoted_list", vec!["explicit q"]),
+        // The spelled name is also the one that resolves.
+        ("SELECT \"out col\" FROM v_alias", vec!["out col"]),
+    ] {
+        assert_eq!(column_names(&harness.exec(sql).await), expected, "{sql}");
+    }
+}

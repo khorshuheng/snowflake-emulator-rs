@@ -1509,6 +1509,8 @@ impl Engine {
         // rather than the caller's.
         let mut query = (*create.query).clone();
         select_rewrite::qualify_view_tables(&mut query, &database, &schema);
+        // The user's own aliases, before any rewrite invents one.
+        let alias_display = crate::model::ident::alias_display_in_query(&query);
         let sql = query.to_string();
         let mut statement = Statement::Query(Box::new(query));
         let registered =
@@ -1525,10 +1527,21 @@ impl Engine {
             }
             _ => Vec::new(),
         };
-        let mut columns = create
+        // `CREATE VIEW v (a, b) AS …`: the listed names *are* the view's columns,
+        // so they carry both the storage form and the spelling Snowflake reports.
+        let listed = create
             .columns
             .iter()
-            .map(|column| column.name.value.clone())
+            .map(|column| {
+                (
+                    column.name.value.to_lowercase(),
+                    crate::model::ident::display_ident(&column.name),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut columns = listed
+            .iter()
+            .map(|(storage, _)| storage.clone())
             .collect::<Vec<_>>();
         if columns.is_empty() {
             columns = planned_columns;
@@ -1539,10 +1552,30 @@ impl Engine {
                 planned_columns.len()
             )));
         }
+        // Snowflake reports a quoted alias as written, so the visible spelling is
+        // captured here (the alias map is from the query *before* the rewrites,
+        // i.e. what the user wrote) and stored beside the storage names.
+        // A listed column keeps its own spelling; otherwise the body's alias, if
+        // any (empty means the column keeps whatever its source reports).
+        let column_display = if listed.is_empty() {
+            columns
+                .iter()
+                .map(|column| {
+                    alias_display
+                        .get(&column.to_lowercase())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            listed.iter().map(|(_, display)| display.clone()).collect()
+        };
         let definition = crate::catalog::ViewDefinition {
             name: snowflake_name(&name),
             sql,
+            columns_declared: !create.columns.is_empty(),
             columns,
+            column_display,
             comment: create.comment.clone(),
             secure: create.secure,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
@@ -2314,7 +2347,7 @@ impl Engine {
             // FROM t) q` expanded to `"upper"` while the plan named the field
             // `upper(t.g)`, so the statement failed with "No field named upper".
             let mut statement = Statement::Query(query.clone());
-            let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
+            let alias_display = crate::model::ident::alias_display(&statement);
             let registered =
                 Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
             let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
@@ -2328,7 +2361,7 @@ impl Engine {
                     session,
                     &str_lex::escape_literals(&query.to_string()),
                     request,
-                    &quoted_aliases,
+                    &alias_display,
                 )
                 .await?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
@@ -3613,14 +3646,14 @@ impl Engine {
 
     /// The wire columns of a planned query.
     ///
-    /// `quoted_aliases` restores the spelling of an alias written with quotes:
-    /// the plan carries the lower-cased name, and Snowflake reports a quoted
-    /// alias as written.
+    /// `alias_display` restores the Snowflake-visible spelling of an aliased
+    /// output: the plan carries the storage (lower-cased) name, while a quoted
+    /// alias is reported as written and an unquoted one folded to upper case.
     async fn result_columns(
         &self,
         session: &Session,
         frame: &DataFrame,
-        quoted_aliases: &std::collections::HashMap<String, String>,
+        alias_display: &std::collections::HashMap<String, String>,
     ) -> Vec<ResultColumn> {
         let plan = frame.logical_plan();
         let schema = plan.schema();
@@ -3644,8 +3677,17 @@ impl Engine {
                     ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
             };
-            if let Some(display) = quoted_aliases.get(field.name()) {
+            if let Some(display) = alias_display.get(field.name()) {
                 column.name = display.clone();
+            } else if let Some(display) = self
+                .view_output_display(session, qualifier, field.name())
+                .await
+                && !display.is_empty()
+            {
+                // The expanded view carries the storage spelling; the view's own
+                // record has the one Snowflake reports. Empty means "no alias in
+                // the view", so the column's own spelling stands.
+                column.name = display;
             }
             columns.push(column);
         }
@@ -3949,6 +3991,46 @@ impl Engine {
         json_rewrite::rewrite_statement(statement, &context)
     }
 
+    /// Snowflake-visible spelling of a view's output column.
+    ///
+    /// A view is expanded into a derived table, whose planned field carries the
+    /// *storage* spelling; the view's own record holds the one Snowflake reports
+    /// (`CREATE VIEW v AS SELECT 1 AS "out col"` → `out col`). Returns `None` when
+    /// the qualifier is not a view, or the view's sidecar predates the field.
+    async fn view_output_display(
+        &self,
+        session: &Session,
+        qualifier: Option<&TableReference>,
+        name: &str,
+    ) -> Option<String> {
+        let (database, schema, view) = match qualifier? {
+            TableReference::Bare { table } => (
+                session.database.clone(),
+                session.schema.clone(),
+                table.to_string(),
+            ),
+            TableReference::Partial { schema, table } => (
+                session.database.clone(),
+                schema.to_string(),
+                table.to_string(),
+            ),
+            TableReference::Full {
+                catalog,
+                schema,
+                table,
+            } => (catalog.to_string(), schema.to_string(), table.to_string()),
+        };
+        let definition = self
+            .catalog
+            .view_definition(&database, &schema, &view)
+            .await?;
+        let index = definition
+            .columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))?;
+        definition.column_display.get(index).cloned()
+    }
+
     async fn declared_column(
         &self,
         session: &Session,
@@ -4009,7 +4091,7 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
-        let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
+        let alias_display = crate::model::ident::alias_display(&statement);
         // The same normalisation as a real execution, so `DESCRIBE` sees views,
         // Time Travel and the other query rewrites.
         // Boxed: the rewrite future is large, and DESCRIBE runs inside the
@@ -4030,7 +4112,7 @@ impl Engine {
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, &statement, request.bindings)?;
-        let columns = self.result_columns(session, &frame, &quoted_aliases).await;
+        let columns = self.result_columns(session, &frame, &alias_display).await;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
         Ok(result)
@@ -5077,7 +5159,7 @@ impl Engine {
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
         // (`SELECT *` has to keep the table's display names).
-        let quoted_aliases = crate::model::ident::quoted_aliases(&statement);
+        let alias_display = crate::model::ident::alias_display(&statement);
         let registered = select_rewrite::rewrite_statement(session, &mut statement).await?;
         // Time Travel and RESULT_SCAN reads register temporary tables; they live
         // exactly as long as this statement.
@@ -5108,7 +5190,7 @@ impl Engine {
                         kind,
                         bind_count,
                         handle,
-                        &quoted_aliases,
+                        &alias_display,
                     )
                     .await?;
                 Ok(with_sql_output(
@@ -5132,7 +5214,7 @@ impl Engine {
                         kind,
                         bind_count,
                         handle,
-                        &quoted_aliases,
+                        &alias_display,
                     )
                     .await?;
                 Ok(with_sql_output(
@@ -5156,7 +5238,7 @@ impl Engine {
                         kind,
                         bind_count,
                         handle,
-                        &quoted_aliases,
+                        &alias_display,
                     )
                     .await?;
                 Ok(with_sql_output(
@@ -5184,7 +5266,7 @@ impl Engine {
                             kind,
                             bind_count,
                             Uuid::new_v4().to_string(),
-                            &quoted_aliases,
+                            &alias_display,
                         )
                         .await?;
                     if columns.is_empty() {
@@ -5232,7 +5314,7 @@ impl Engine {
         session: &mut Session,
         sql: &str,
         request: &ExecuteRequest<'_>,
-        quoted_aliases: &std::collections::HashMap<String, String>,
+        alias_display: &std::collections::HashMap<String, String>,
     ) -> Result<
         (
             Vec<ResultColumn>,
@@ -5259,7 +5341,7 @@ impl Engine {
                 StatementKind::Select,
                 bind_count,
                 handle,
-                quoted_aliases,
+                alias_display,
             )
             .await?;
         Ok((output.columns, output.batches, output.tz_offsets))
@@ -5316,7 +5398,7 @@ impl Engine {
         kind: StatementKind,
         bind_count: usize,
         handle: String,
-        quoted_aliases: &std::collections::HashMap<String, String>,
+        alias_display: &std::collections::HashMap<String, String>,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
         // A set operation whose branches disagree on a column type is converted
@@ -5334,7 +5416,7 @@ impl Engine {
         let columns = if kind.is_dml() {
             Vec::new()
         } else {
-            self.result_columns(session, &frame, quoted_aliases).await
+            self.result_columns(session, &frame, alias_display).await
         };
         let plan_schema = frame.logical_plan().schema().clone();
         let batches = frame.collect().await?;

@@ -6,8 +6,8 @@
 //! the same object) and keeps the Snowflake-visible *display* name alongside it.
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement,
-    VisitMut, VisitorMut,
+    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, Statement, Visit, VisitMut,
+    Visitor, VisitorMut,
 };
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -56,32 +56,45 @@ pub fn display_object_last(name: &ObjectName) -> String {
 /// [`lowercase_quoted_identifiers`] drops the quote marker, so the visible alias
 /// is captured here — before that pass — and re-applied to the result column.
 /// A `UNION`'s column names come from its first branch, so that is the one read.
-pub fn quoted_aliases(statement: &Statement) -> HashMap<String, String> {
-    match statement {
-        Statement::Query(query) => quoted_aliases_in_query(query),
-        _ => HashMap::new(),
-    }
+pub fn alias_display(statement: &Statement) -> HashMap<String, String> {
+    let mut collector = AliasDisplay::default();
+    let _ = statement.visit(&mut collector);
+    collector.0
 }
 
-/// [`quoted_aliases`] for a `Query`, which is what a `CREATE TABLE … AS` (and the
-/// `INSERT … SELECT` sources) carry instead of a whole statement.
-pub fn quoted_aliases_in_query(query: &Query) -> HashMap<String, String> {
-    let mut aliases = HashMap::new();
-    let mut body = query.body.as_ref();
-    while let SetExpr::SetOperation { left, .. } = body {
-        body = left;
-    }
-    let SetExpr::Select(select) = body else {
-        return aliases;
-    };
-    for item in &select.projection {
-        if let SelectItem::ExprWithAlias { alias, .. } = item
-            && alias.quote_style.is_some()
-        {
-            aliases.insert(alias.value.to_lowercase(), alias.value.clone());
+/// [`alias_display`] for a bare query, which is what `CREATE TABLE … AS` carries.
+pub fn alias_display_in_query(query: &Query) -> HashMap<String, String> {
+    let mut collector = AliasDisplay::default();
+    let _ = query.visit(&mut collector);
+    collector.0
+}
+
+/// Snowflake-visible spelling of every projection alias in a statement.
+///
+/// Keyed by the *storage* spelling (lower-cased), because that is what the plan
+/// and a view's column list carry. A quoted alias keeps its case
+/// (`SELECT 1 AS "Mixed Case"` → `Mixed Case`) and an unquoted one is folded
+/// (`SELECT 1 AS mixed` → `MIXED`) — [`display_ident`] is the rule.
+///
+/// Every `SELECT` is walked, not just the top one: an alias inside a derived table
+/// or a view body is still an output label, and both reach the wire through the
+/// outer statement. The caller has to capture this *before* the rewrites, which
+/// invent quoted aliases of their own for wildcards and `PIVOT`.
+#[derive(Default)]
+struct AliasDisplay(HashMap<String, String>);
+
+impl Visitor for AliasDisplay {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                self.0
+                    .insert(alias.value.to_lowercase(), display_ident(alias));
+            }
         }
+        ControlFlow::Continue(())
     }
-    aliases
 }
 
 /// Lower-cases quoted identifiers.
@@ -128,7 +141,7 @@ impl VisitorMut for LowercaseQuotedIdentifiers {
         // references the rewrites generate (`PIVOT` into `"JAN"`, a derived
         // table's `UPPER(g)`) all agree on that spelling. The Snowflake-visible
         // spelling is restored separately, from the alias the *user* wrote
-        // (`quoted_aliases`), because only that one is a user-facing label.
+        // (`alias_display`), because only that one is a user-facing label.
         for item in select.projection.iter_mut() {
             if let SelectItem::ExprWithAlias { alias, .. } = item {
                 lower(alias);

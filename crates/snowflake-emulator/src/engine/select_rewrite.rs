@@ -1774,7 +1774,7 @@ async fn expand_view(
     // The view is inlined as a derived table below, so its output names have to
     // be settled before the outer query asks for them.
     name_output_columns(&mut query.body);
-    let alias = alias.clone().or_else(|| {
+    let mut alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
             name: Ident::new(object_name_last(name)),
@@ -1782,6 +1782,24 @@ async fn expand_view(
             at: None,
         })
     });
+    // `CREATE VIEW v (a, b) AS …` renames the body's output columns. Without this
+    // the expansion exposed the body's own names (`SELECT *` showed the
+    // expression's text), which is what the declared list exists to override.
+    if let Some(alias) = &mut alias
+        && definition.columns_declared
+        && definition.columns.len() == output_column_count(&query.body)
+    {
+        alias.columns = definition
+            .columns
+            .iter()
+            .map(
+                |column| datafusion::sql::sqlparser::ast::TableAliasColumnDef {
+                    name: Ident::with_quote('"', column.to_lowercase()),
+                    data_type: None,
+                },
+            )
+            .collect();
+    }
     *factor = TableFactor::Derived {
         lateral: false,
         subquery: query,
@@ -3555,6 +3573,19 @@ fn reject_reserved_ident(
 ///
 /// A bare column reference is left alone, because its name is already the
 /// column's (`SELECT t.v` reports `V`, not `t.v`).
+/// How many columns a query body's projection produces.
+///
+/// The rewrites above have expanded wildcards by this point, so the projection
+/// length is the output width.
+fn output_column_count(body: &SetExpr) -> usize {
+    match body {
+        SetExpr::Select(select) => select.projection.len(),
+        SetExpr::SetOperation { left, .. } => output_column_count(left),
+        SetExpr::Query(query) => output_column_count(&query.body),
+        _ => 0,
+    }
+}
+
 fn name_output_columns(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
