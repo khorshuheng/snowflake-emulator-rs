@@ -730,3 +730,83 @@ async fn an_unusable_request_parameter_is_rejected_by_name() {
         value["data"][0][0]
     );
 }
+
+/// Two input classes the parameter decoder still has to survive: a picture with
+/// non-ASCII literal text (a client formatting for a non-English locale) and a
+/// value far larger than any picture a person would write.
+#[tokio::test]
+async fn a_unicode_or_oversized_parameter_is_answered_not_fatal() {
+    let server = server(AuthConfig::default()).await;
+    let statement = json!({"statement": "SELECT CURRENT_DATE() AS d"});
+
+    // Non-ASCII characters are literal text, not tokens: the day renders inside
+    // them instead of the request failing or the server panicking on a byte
+    // boundary.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CURRENT_DATE() AS d",
+            "parameters": {"DATE_OUTPUT_FORMAT": "YYYY年MM月DD日"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rendered = value["data"][0][0].as_str().unwrap();
+    assert!(rendered.ends_with('日'), "{rendered}");
+    assert!(rendered.chars().any(|c| c == '年'), "{rendered}");
+
+    // A 100-character picture that names no element is refused by name, and a
+    // 400-digit MULTI_STATEMENT_COUNT is not a count.
+    let long_picture = "x".repeat(100);
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT CURRENT_DATE() AS d",
+            "parameters": {"DATE_OUTPUT_FORMAT": long_picture}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        value["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("DATE_OUTPUT_FORMAT")
+    );
+
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT 1 AS one",
+            "parameters": {"MULTI_STATEMENT_COUNT": "9".repeat(400)}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        value["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("MULTI_STATEMENT_COUNT")
+    );
+
+    // Neither refusal left the server unable to answer.
+    let (status, _) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        statement,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
