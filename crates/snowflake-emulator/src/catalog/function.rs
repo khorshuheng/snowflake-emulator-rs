@@ -41,6 +41,10 @@ pub struct FunctionDefinition {
     pub body: String,
     #[serde(default)]
     pub secure: bool,
+    /// The `MEMOIZABLE` clause. Accepted and reported; the emulator runs the
+    /// body on every call, so the cache the clause promises does not exist.
+    #[serde(default)]
+    pub memoizable: bool,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
@@ -268,6 +272,7 @@ mod tests {
             },
             body: "1".to_string(),
             secure: false,
+            memoizable: false,
             comment: None,
             created_on: None,
         }

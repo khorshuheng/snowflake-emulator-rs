@@ -1592,14 +1592,23 @@ impl Engine {
             returns,
             body: parsed.body,
             secure: parsed.secure,
+            memoizable: parsed.memoizable,
             comment: parsed.comment,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
         };
         let replaced = parsed.or_replace || parsed.or_alter;
-        let created = self
-            .catalog
-            .define_function(&database, &schema, definition.clone(), replaced)
-            .await?;
+        let created = if parsed.temporary {
+            // `TEMP FUNCTION` is session-scoped: it lives in the session's
+            // namespace beside the temporary tables, so it shadows a permanent
+            // function of the same signature and disappears with the session.
+            session
+                .temp()
+                .define_function(&database, &schema, definition.clone(), replaced)?
+        } else {
+            self.catalog
+                .define_function(&database, &schema, definition.clone(), replaced)
+                .await?
+        };
         if !created {
             if parsed.if_not_exists {
                 return Ok(QueryResult::status(
@@ -1630,12 +1639,13 @@ impl Engine {
         let parsed = function_parse::parse_drop(sql)?;
         let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
         let signature = crate::catalog::parsed_signature_key(&name, &parsed.arguments);
-        if !self
-            .catalog
-            .drop_function(&database, &schema, &name, &signature)
-            .await
-            && !parsed.if_exists
-        {
+        // The session's namespace shadows the catalog, so it is dropped first.
+        let removed = session.temp().drop_function(&database, &schema, &signature)
+            || self
+                .catalog
+                .drop_function(&database, &schema, &name, &signature)
+                .await;
+        if !removed && !parsed.if_exists {
             let arguments = parsed
                 .arguments
                 .iter()
@@ -1704,7 +1714,19 @@ impl Engine {
         };
         let mut rows = Vec::new();
         for (database, schema) in scope {
-            for definition in self.catalog.function_definitions(&database, &schema).await {
+            // A temporary function shadows a permanent one with the same
+            // signature in this session, as a temporary table does.
+            let mut definitions = session.temp().function_definitions(&database, &schema);
+            for permanent in self.catalog.function_definitions(&database, &schema).await {
+                if !definitions
+                    .iter()
+                    .any(|temporary| temporary.signature_key() == permanent.signature_key())
+                {
+                    definitions.push(permanent);
+                }
+            }
+            definitions.sort_by_key(FunctionDefinition::call_signature);
+            for definition in definitions {
                 if let Some(pattern) = &parsed.like
                     && !like_matches(&pattern.to_uppercase(), &definition.name.to_uppercase())
                 {
@@ -1744,7 +1766,11 @@ impl Engine {
                     String::new(),
                     "N".to_string(),
                     "SQL".to_string(),
-                    "N".to_string(),
+                    if definition.memoizable {
+                        "Y".to_string()
+                    } else {
+                        "N".to_string()
+                    },
                     "N".to_string(),
                     "N".to_string(),
                 ]);
@@ -1818,11 +1844,18 @@ impl Engine {
         let parsed = function_parse::parse_describe(sql)?;
         let (database, schema, name) = resolve_table_name(&parsed.name, session)?;
         let signature = crate::catalog::parsed_signature_key(&name, &parsed.arguments);
-        let Some(definition) = self
-            .catalog
+        let definition = match session
+            .temp()
             .function_definition(&database, &schema, &signature)
-            .await
-        else {
+        {
+            Some(temporary) => Some(temporary),
+            None => {
+                self.catalog
+                    .function_definition(&database, &schema, &signature)
+                    .await
+            }
+        };
+        let Some(definition) = definition else {
             let arguments = parsed
                 .arguments
                 .iter()

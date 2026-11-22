@@ -77,9 +77,10 @@ tasks, pipes" as not implemented.
 | `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §9.3) |
 | `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows, `(X NUMBER)` and the declared return type |
 | `CREATE FUNCTION … LANGUAGE JAVA\|SCALA\|PYTHON\|JAVASCRIPT` | `Java UDFs are not supported by this emulator; only a SQL handler is` |
-| `CREATE [AGGREGATE\|EXTERNAL\|TEMP] FUNCTION …` | rejected by name (§7) |
+| `CREATE [AGGREGATE\|EXTERNAL] FUNCTION …` | rejected by name (§7) |
+| `CREATE TEMP FUNCTION …` | stored in the session's namespace: listed and described in that session, invisible to another, gone when it ends (§5.6) |
 | `STRICT` / `RETURNS NULL ON NULL INPUT` | accepted and ignored, as the service does (§5.4) |
-| `MEMOIZABLE` | rejected with the reason (§5.5) — the service accepts it |
+| `MEMOIZABLE` | accepted and reported as `is_memoizable = 'Y'`; no result cache (§5.5) |
 | `CREATE FUNCTION f(NUMBER(10,2))` then `f(NUMBER(20,4))` | `Object 'F' already exists.` — constraints are not part of the signature [live] |
 | a trailing `--`/`/* */` comment after the body | accepted (trailing SQL is not) |
 | `SHOW … IN DATABASE\|SCHEMA <missing>` | `does not exist or not authorized` |
@@ -138,9 +139,9 @@ The scanner has to know four lexical facts from the page [docs
 | `INFORMATION_SCHEMA.FUNCTIONS`, `.PARAMETERS` | P3 | not yet |
 | `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | not yet — a call is still `Invalid function` |
 | named arguments at the call site (`f(x => 1)`) | P4 | not yet |
-| `SELECT … FROM TABLE(f(…))`, `FROM f(…)` | P5 | not yet; uncorrelated only, §5.7 |
-| `TEMP` / `TEMPORARY FUNCTION` | — | **rejected**: the emulator has no session-scoped function namespace, and a permanent one would be a silent lie |
-| `MEMOIZABLE` | — | **rejected**, §5.5 |
+| `SELECT … FROM TABLE(f(…))`, `FROM f(…)` | P5 | not yet; uncorrelated only, §5.8 |
+| `TEMP` / `TEMPORARY FUNCTION` | P2 | **done** — session-scoped, beside the temporary tables (§5.6) |
+| `MEMOIZABLE` | P2 | **done** — accepted and reported (§5.5) |
 | `AGGREGATE`, any `LANGUAGE` other than `SQL`, `EXTERNAL` | — | **rejected**, §7 |
 
 The SHOW column list is 20 columns, not the 21 the first draft claimed; the page
@@ -157,6 +158,7 @@ lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
 | Statement scanner, property parsing, language rejection | new `engine/function_parse.rs` |
 | Stored definition + sidecar | new `catalog/function.rs`, beside `catalog/view.rs` |
 | Load/list/drop over the catalog | `catalog/mod.rs` (next to `define_view`/`view_definitions`) |
+| `TEMP FUNCTION` storage | `catalog/temp.rs` (the session's namespace, beside the temporary tables) |
 | DDL and metadata statements | `engine/mod.rs` (`execute_statement`; the view arms at `:1241` are the template) |
 | `CREATE`-time body validation | `engine/mod.rs:1446`, beside the view validation |
 | Call-site inlining | new `engine/udf_rewrite.rs` |
@@ -264,21 +266,33 @@ account *accepts the syntax and ignores it*: a STRICT function whose body is
 accepted and ignored here for the same reason — rejecting it would refuse a
 statement the service runs.
 
-### 5.5 Volatility and `MEMOIZABLE` (decision: reject)
+### 5.5 Volatility and `MEMOIZABLE` (decisions recorded)
 
 `VOLATILE` is the default and `IMMUTABLE` is accepted as a hint; neither changes
 evaluation, since the body is inlined either way [docs `create-function`].
 
-`MEMOIZABLE` is **rejected** with an explicit message. It is not a hint: the
-docs make it a per-query result cache, gated on the `USE_CACHED_RESULT` session
-parameter, with a 10 KB per-session limit and rules about what a memoizable
-function may reference [docs `udf-sql-scalar-functions`]. Storing the flag and
-inlining the body would give the caller a function that is correct but *not*
-memoized while claiming to be, so the clause fails loudly instead. If it is
-wanted later it is its own feature: a query-scoped cache keyed by the constant
-argument tuple.
+`MEMOIZABLE` is **accepted and reported** (`is_memoizable = 'Y'`), as a live
+account does [live]. What it asks for is a per-query result cache, gated on the
+`USE_CACHED_RESULT` session parameter, with a 10 KB per-session limit [docs
+`udf-sql-scalar-functions`]; the emulator runs the body on every call, so the
+results are unaffected and only the performance is missing. Storing the flag is
+the compatible choice — the clause changes no answer — and a cache, if it is
+ever wanted, is a query-scoped map keyed by the constant argument tuple.
 
-### 5.6 Scalar inlining (P4)
+### 5.6 Temporary functions (implemented)
+
+`CREATE [OR REPLACE] TEMP|TEMPORARY FUNCTION` stores the definition in the
+session's namespace, beside the temporary tables (`catalog/temp.rs`), not in the
+catalog's sidecars. A live account shows exactly that scope: the function is
+listed and callable in the creating session, and a second session sees neither
+the function nor its row in `SHOW USER FUNCTIONS` [live]. Consequences:
+
+- it shadows a permanent function of the same signature for that session, and
+  `DROP FUNCTION` removes the temporary one first, revealing the permanent one;
+- `DROP SCHEMA`/`DROP DATABASE` take it with the schema, like a temporary table;
+- nothing is written to the storage root, and it is gone when the session ends.
+
+### 5.7 Scalar inlining (P4)
 
 `f(args)` is replaced at rewrite time with the stored body, arguments
 substituted, defaults filled, and the body's table references qualified against
@@ -305,7 +319,7 @@ through the existing `declared_from_plan` path so `cursor.description` reports
 it; the inlined expression is not cast, per §5.1's "type constraints are
 ignored".
 
-### 5.7 UDTFs (P5)
+### 5.8 UDTFs (P5)
 
 `RETURNS TABLE (col type, …) AS '<select>'`, called in `FROM` as
 `TABLE(f(x))` or `f(x)` [docs `udf-sql-tabular-functions`]. The body is inlined
@@ -379,9 +393,7 @@ missing, not a parser error and not silence:
 | `CREATE EXTERNAL FUNCTION` | needs an API integration, a proxy service and network calls |
 | `CREATE AGGREGATE FUNCTION`, vectorized `UDF`/`UDTF` | Python-only in Snowflake [docs `udf-overview`] |
 | `HANDLER`, `RUNTIME_VERSION`, `IMPORTS`, `PACKAGES`, `TARGET_PATH`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS` | exist only to feed the above |
-| `MEMOIZABLE` | §5.5 |
 | `STRICT` / `RETURNS NULL ON NULL INPUT` on a SQL handler | §5.4 |
-| `TEMP` / `TEMPORARY FUNCTION` | session-scoped functions have no namespace here; a permanent definition would outlive the session that made it |
 | `CREATE PROCEDURE`, `CALL` | stored procedures, a separate feature |
 
 ## 8. Deliberate deviations
@@ -422,13 +434,9 @@ missing, not a parser error and not silence:
   the *current schema* [live] — a function in a sibling schema of the same
   database is absent until `IN SCHEMA`/`IN DATABASE` is written. The emulator
   follows the observed behaviour.
-- **`TEMP FUNCTION` and `MEMOIZABLE` are accepted by the service and rejected
-  here.** A live account creates both; a temporary function is session-scoped
-  (callable and listed in that session, invisible to another) [live], and a
-  memoizable one reports `is_memoizable = 'Y'` [live]. This emulator has no
-  session-scoped function namespace and no result cache, so both are refused by
-  name rather than accepted and silently degraded — a decision to revisit if
-  the gap matters (§9.4).
+- **`MEMOIZABLE` promises a cache that does not exist.** The clause is accepted
+  and reported, and the body runs on every call; only the performance is
+  missing, and no result changes.
 - **The duplicate-signature error is `002002 Object '<NAME>' already exists.`**
   That is the live text and code [live], and what the emulator now returns; a
   missing namespace keeps the generic
@@ -462,27 +470,19 @@ missing, not a parser error and not silence:
 3. **`SHOW FUNCTIONS` completeness.** Listing only user functions is a visible
    deviation. A curated list of the built-ins the emulator actually answers is
    possible but is its own maintenance task.
-4. **Temporary functions.** `CREATE TEMP FUNCTION` is real (session-scoped
-   [live]) and out of scope so far. Implementing it means a per-session function
-   map beside `catalog/temp.rs`, loaded into the rewrite rather than the shared
-   catalog — a design of its own, not a flag on the existing store.
-5. **`MEMOIZABLE`.** The service accepts it and only the result cache is lost.
-   Accepting the flag and reporting `is_memoizable = 'Y'` while running the body
-   every time would be closer to the service than refusing the statement; the
-   current choice (refuse) is recorded above.
-6. **`TIME`/`TIMESTAMP` precision in a signature.** Verified for NUMBER,
+4. **`TIME`/`TIMESTAMP` precision in a signature.** Verified for NUMBER,
    VARCHAR and BINARY only; whether `TIME(3)` and `TIME(9)` identify different
    overloads is untested, so the key keeps their precision.
 
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do. Twenty-two engine-level cases are in place for P1–P3,
+as the other suites do. Twenty-nine engine-level cases are in place for P1–P3,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
 dot-name, trailing comment, current-schema default, missing namespace, quoted
-name) and the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
-part of the signature, `STRICT` accepted, `SHOW … arguments` shape); the
-call-site cases land with P4:
+name), the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
+part of the signature, `STRICT` accepted, `SHOW … arguments` shape), and the
+session scope of `TEMP FUNCTION`/`MEMOIZABLE`; the call-site cases land with P4:
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

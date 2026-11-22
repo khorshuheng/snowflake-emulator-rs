@@ -86,8 +86,9 @@ Implemented:
 - User-defined functions with a SQL handler — `CREATE [OR REPLACE] [SECURE] FUNCTION`
   (argument defaults, `RETURNS <type>` or `RETURNS TABLE (...)`), `DROP FUNCTION`,
   `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and
-  reported with Snowflake's columns. Calling one is not implemented yet, and
-  the other handler languages and external functions are rejected by name;
+  reported with Snowflake's columns, with `TEMP` functions scoped to the session.
+  Calling one is not implemented yet, and the other handler languages and
+  external functions are rejected by name;
   see [docs/user-defined-functions.md](docs/user-defined-functions.md)
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
   for named (`@stage`), user (`@~`), and table (`@%table`) stages

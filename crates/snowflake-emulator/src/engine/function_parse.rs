@@ -84,6 +84,8 @@ pub(crate) struct ParsedCreateFunction {
     pub(crate) or_alter: bool,
     pub(crate) if_not_exists: bool,
     pub(crate) secure: bool,
+    pub(crate) temporary: bool,
+    pub(crate) memoizable: bool,
     pub(crate) copy_grants: bool,
     pub(crate) name: ObjectName,
     pub(crate) arguments: Vec<ParsedArgument>,
@@ -259,11 +261,6 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
             "user-defined aggregate functions are not supported by this emulator".to_string(),
         ));
     }
-    if modifiers.temporary {
-        return Err(EmulatorError::Unsupported(
-            "temporary functions are not supported by this emulator".to_string(),
-        ));
-    }
     scanner.expect_keyword("FUNCTION")?;
 
     let if_not_exists = scanner.take_keywords(&["IF", "NOT", "EXISTS"]);
@@ -317,6 +314,7 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
     };
 
     let mut copy_grants_seen = copy_grants;
+    let mut memoizable = false;
     let mut comment = None;
     loop {
         if scanner.take_keyword("AS") {
@@ -355,12 +353,12 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         if scanner.take_keyword("VOLATILE") || scanner.take_keyword("IMMUTABLE") {
             continue;
         }
+        // `MEMOIZABLE` is accepted and reported (`is_memoizable = 'Y'`), as a
+        // live account does. It asks for a per-query result cache; the emulator
+        // runs the body on every call, so only the performance is missing.
         if scanner.take_keyword("MEMOIZABLE") {
-            return Err(EmulatorError::Unsupported(
-                "MEMOIZABLE is not supported by this emulator: it needs a per-query result \
-                 cache, and storing the flag would promise one that does not exist"
-                    .to_string(),
-            ));
+            memoizable = true;
+            continue;
         }
         if scanner.take_keyword("COMMENT") {
             scanner.expect_char('=')?;
@@ -399,6 +397,8 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         or_alter: modifiers.or_alter,
         if_not_exists,
         secure: modifiers.secure,
+        temporary: modifiers.temporary,
+        memoizable,
         copy_grants: copy_grants_seen,
         name,
         arguments,
@@ -1109,14 +1109,6 @@ mod tests {
                 "CREATE EXTERNAL FUNCTION f(x NUMBER) RETURNS NUMBER AS 'https://x'",
                 "external functions",
             ),
-            (
-                "CREATE TEMP FUNCTION f() RETURNS NUMBER AS 'x'",
-                "temporary functions",
-            ),
-            (
-                "CREATE FUNCTION f() RETURNS NUMBER MEMOIZABLE AS 'x'",
-                "MEMOIZABLE",
-            ),
         ] {
             let error = parse_create(sql).expect_err(sql);
             assert!(
@@ -1124,6 +1116,18 @@ mod tests {
                 "{sql}: expected '{expected}' in '{error}'"
             );
         }
+    }
+
+    #[test]
+    fn temporary_and_memoizable_are_recorded_not_rejected() {
+        // A live account accepts both; `TEMP` scopes the function to the
+        // session and `MEMOIZABLE` is reported as `is_memoizable = 'Y'`.
+        let temporary = create("CREATE TEMP FUNCTION f() RETURNS NUMBER AS '1'");
+        assert!(temporary.temporary && !temporary.memoizable);
+        let memoized = create("CREATE FUNCTION f(x NUMBER) RETURNS NUMBER MEMOIZABLE AS '1'");
+        assert!(memoized.memoizable && !memoized.temporary);
+        let plain = create("CREATE FUNCTION f() RETURNS NUMBER AS '1'");
+        assert!(!plain.temporary && !plain.memoizable);
     }
 
     #[test]

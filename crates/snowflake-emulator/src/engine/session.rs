@@ -173,8 +173,8 @@ impl Session {
         }
     }
 
-    /// Drop every temporary table of this session.
-    pub fn drop_temp_tables(&self) {
+    /// Drop the session's temporary namespace: temporary tables and functions.
+    pub fn drop_temp_objects(&self) {
         self.temp.drop_all();
     }
 

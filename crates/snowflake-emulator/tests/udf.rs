@@ -269,14 +269,6 @@ async fn the_variants_outside_the_sql_handler_are_rejected_by_name() {
             "CREATE EXTERNAL FUNCTION ext(x NUMBER) RETURNS NUMBER AS 'https://example.com'",
             "external functions are not supported",
         ),
-        (
-            "CREATE TEMP FUNCTION tmp() RETURNS NUMBER AS '1'",
-            "temporary functions are not supported",
-        ),
-        (
-            "CREATE FUNCTION memo() RETURNS NUMBER MEMOIZABLE AS '1'",
-            "MEMOIZABLE is not supported",
-        ),
     ] {
         let message = error(&mut harness, sql).await;
         assert!(
@@ -613,4 +605,91 @@ async fn describe_reports_a_table_return() {
         .await;
     let properties = describe(&mut harness, "DESCRIBE FUNCTION tf(NUMBER)").await;
     assert_eq!(properties[1].1, "TABLE (SEQ NUMBER, VALUE VARCHAR)");
+}
+
+#[tokio::test]
+async fn memoizable_is_accepted_and_reported() {
+    let mut harness = Harness::new().await;
+    // A live account accepts the clause and reports `is_memoizable = 'Y'`; the
+    // emulator runs the body on every call, so only the cache is missing.
+    harness
+        .exec("CREATE FUNCTION memo(x NUMBER) RETURNS NUMBER MEMOIZABLE AS '1'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][18], "Y", "is_memoizable");
+    harness
+        .exec("CREATE FUNCTION plain(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS LIKE 'PLAIN'").await);
+    assert_eq!(listed[0][18], "N", "is_memoizable");
+}
+
+#[tokio::test]
+async fn temporary_functions_belong_to_the_session() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMP FUNCTION tmp(x NUMBER) RETURNS NUMBER AS 'x'")
+        .await;
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION tmp(NUMBER)").await[3].1,
+        "x"
+    );
+    assert_eq!(rows(&harness.exec("SHOW USER FUNCTIONS").await).len(), 1);
+    // Nothing was written to the catalog's storage.
+    let catalog_files = harness
+        .catalog()
+        .function_definitions("emulator_db", "public")
+        .await;
+    assert!(catalog_files.is_empty(), "a TEMP function is not stored");
+
+    // A new session (a restart) is a new namespace: the function is gone.
+    let mut harness = harness.restart().await;
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS").await).is_empty());
+    assert!(
+        error(&mut harness, "DESCRIBE FUNCTION tmp(NUMBER)")
+            .await
+            .contains("does not exist")
+    );
+}
+
+#[tokio::test]
+async fn a_temporary_function_shadows_a_permanent_one() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION pick(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    harness
+        .exec("CREATE TEMP FUNCTION pick(x NUMBER) RETURNS NUMBER AS '2'")
+        .await;
+    // The session sees one function, the temporary one.
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION pick(NUMBER)").await[3].1,
+        "2"
+    );
+    // Dropping it removes the temporary definition, and the permanent one is
+    // back without a restart.
+    harness.exec("DROP FUNCTION pick(NUMBER)").await;
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION pick(NUMBER)").await[3].1,
+        "1"
+    );
+    assert_eq!(rows(&harness.exec("SHOW USER FUNCTIONS").await).len(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_schema_takes_its_temporary_functions_too() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA t").await;
+    harness
+        .exec("CREATE TEMP FUNCTION t.tmp2() RETURNS NUMBER AS '1'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA t").await).len(),
+        1
+    );
+    harness.exec("DROP SCHEMA t").await;
+    harness.exec("CREATE SCHEMA t").await;
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA t").await).is_empty());
 }

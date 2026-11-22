@@ -75,7 +75,7 @@ pub async fn submit_statement(
     };
     let outcome = state.engine.execute(&mut session, request).await;
     session.touch();
-    session.drop_temp_tables();
+    session.drop_temp_objects();
     match outcome {
         Ok(result) => {
             session.last_query_id = Some(result.handle.clone());
