@@ -34,3 +34,33 @@ reason = """
 The write half of the same decision: same shape, different payload, one pair per
 definition so a format change stays local to the type that owns it.
 """
+
+[[allow]]
+left = "*Visitor::pre_visit_query"
+right = "*Visitor::pre_visit_query"
+reason = """
+`VisitorMut` requires one implementation per visitor, so the method exists once
+per rewrite no matter what. Its body is one call into `query_names::ProjectionNamer`
+(the stack rule lives there); what similarity notices here is the trait wiring,
+not a rule implemented twice.
+"""
+
+[[allow]]
+left = "*Visitor::post_visit_query"
+right = "*Visitor::post_visit_query"
+reason = """
+The exit half of the same trait wiring, same reasoning. The one visitor that
+differs — the window rewrite, which also aliases unchanged projections that
+contain a window function — passes its own rule to `leave_with`, so the
+difference is visible at its call site instead of hiding in a copy.
+"""
+
+[[allow]]
+left = "*Visitor::post_visit_expr"
+right = "*Visitor::post_visit_expr"
+reason = """
+The same trait wiring over each module's own `rewrite_expr`: visit every
+expression and replace it with what that module's rule returns, collecting the
+first error where the rule can fail. What the pair shares is the scaffold the
+trait forces; what differs is the rewrite itself, which is the thing under test.
+"""

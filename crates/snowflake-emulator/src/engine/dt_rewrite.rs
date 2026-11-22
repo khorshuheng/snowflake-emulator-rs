@@ -21,6 +21,7 @@
 //! TZ value and is handed to `tz_rewrite` as an instant/offset pair.
 
 use super::ast_helpers;
+use super::query_names::ProjectionNamer;
 use std::ops::ControlFlow;
 
 use chrono_tz::Tz;
@@ -32,7 +33,6 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::dt_semantics::{Part, PartUse, part_allowed};
 use super::dt_udf::DtFunction;
-use super::query_names::{apply_projection_names, projection_names};
 use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 use crate::model::types::TimestampTypeMapping;
@@ -84,7 +84,7 @@ pub fn rewrite_statement(
 ) -> Result<(), EmulatorError> {
     let mut visitor = DtVisitor {
         context,
-        projections: Vec::new(),
+        names: ProjectionNamer::default(),
         error: None,
         // `INSERT … SELECT` gets its hidden offset columns from the insert
         // rewrite, which names them after the target columns; adding one here
@@ -103,7 +103,7 @@ struct DtVisitor<'a> {
     append_offsets: bool,
     /// Original text of each unnamed projection, so a rewritten expression can
     /// keep the column name Snowflake would have shown.
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     error: Option<EmulatorError>,
 }
 
@@ -111,16 +111,12 @@ impl VisitorMut for DtVisitor<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.names.leave(query.body.as_mut());
         if self.append_offsets {
             append_tz_offsets(query.body.as_mut());
         }

@@ -34,7 +34,7 @@
 //! ones, which renames every such column, so it is left as a deliberate change
 //! rather than a side effect of a bug fix.
 
-use datafusion::sql::sqlparser::ast::{Ident, SelectItem, SetExpr};
+use datafusion::sql::sqlparser::ast::{Expr, Ident, SelectItem, SetExpr};
 
 /// Original text of every unnamed projection in `body`, in traversal order.
 ///
@@ -62,15 +62,62 @@ fn collect_projection_names(body: &SetExpr, names: &mut Vec<Option<String>>) {
     }
 }
 
+/// The `pre_visit_query` / `post_visit_query` half of a rewrite visitor.
+///
+/// Every rewrite visitor has to remember a query's original projection names on
+/// the way in and re-alias the projections it changed on the way out, and nested
+/// queries push their own frame. Five visitors each spelled that stack out by
+/// hand; the ordering rule (push on entry, pop on exit, one frame per query) is
+/// the part that must not diverge, so it lives here.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectionNamer {
+    stack: Vec<Vec<Option<String>>>,
+}
+
+impl ProjectionNamer {
+    /// Remember the names of `body`'s projections before rewriting them.
+    pub(crate) fn enter(&mut self, body: &SetExpr) {
+        self.stack.push(projection_names(body));
+    }
+
+    /// Re-alias the projections `body` itself changed, using this query's frame.
+    pub(crate) fn leave(&mut self, body: &mut SetExpr) {
+        self.leave_with(body, |expr, original| expr.to_string() != *original);
+    }
+
+    /// [`ProjectionNamer::leave`] with the caller deciding which unchanged
+    /// projections still need their name (see [`apply_projection_names_when`]).
+    pub(crate) fn leave_with<F>(&mut self, body: &mut SetExpr, needs_alias: F)
+    where
+        F: Fn(&Expr, &String) -> bool + Copy,
+    {
+        let Some(originals) = self.stack.pop() else {
+            return;
+        };
+        let mut cursor = 0usize;
+        apply_projection_names_when(body, &originals, &mut cursor, needs_alias);
+    }
+}
+
 /// Name each rewritten projection after the SQL the user wrote.
 ///
 /// Only an expression the rewrite actually changed gets an alias; untouched
 /// projections keep DataFusion's own naming.
-pub fn apply_projection_names(
+/// Re-alias projections, with the caller deciding which unchanged
+/// projections still need the name the user wrote.
+///
+/// The window rewrite is the reason this is a parameter: it aliases an
+/// expression it left alone when that expression contains a window function, so
+/// `MIN(v) OVER (…)` reports the text the user wrote instead of the plan's
+/// rendering.
+pub fn apply_projection_names_when<F>(
     body: &mut SetExpr,
     originals: &[Option<String>],
     cursor: &mut usize,
-) {
+    needs_alias: F,
+) where
+    F: Fn(&Expr, &String) -> bool + Copy,
+{
     match body {
         SetExpr::Select(select) => {
             for item in &mut select.projection {
@@ -82,7 +129,7 @@ pub fn apply_projection_names(
                 let SelectItem::UnnamedExpr(expr) = item else {
                     continue;
                 };
-                if expr.to_string() != *original {
+                if needs_alias(expr, original) {
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),
                         alias: Ident::with_quote('"', original.clone()),
@@ -91,8 +138,8 @@ pub fn apply_projection_names(
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            apply_projection_names(left, originals, cursor);
-            apply_projection_names(right, originals, cursor);
+            apply_projection_names_when(left, originals, cursor, needs_alias);
+            apply_projection_names_when(right, originals, cursor, needs_alias);
         }
         _ => {}
     }

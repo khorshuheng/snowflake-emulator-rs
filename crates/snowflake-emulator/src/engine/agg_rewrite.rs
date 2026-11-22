@@ -22,6 +22,7 @@
 //! internal name.
 
 use super::ast_helpers::function_name_last;
+use super::query_names::ProjectionNamer;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
@@ -32,7 +33,6 @@ use datafusion::sql::sqlparser::ast::{
 use crate::error::EmulatorError;
 
 use super::ast_helpers::function_expr;
-use super::query_names::{apply_projection_names, projection_names};
 
 pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     let mut visitor = AggVisitor::default();
@@ -45,7 +45,7 @@ pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError>
 
 #[derive(Default)]
 struct AggVisitor {
-    projections: Vec<Vec<Option<String>>>,
+    names: ProjectionNamer,
     error: Option<EmulatorError>,
 }
 
@@ -53,16 +53,12 @@ impl VisitorMut for AggVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.projections.push(projection_names(&query.body));
+        self.names.enter(&query.body);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let Some(originals) = self.projections.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let mut cursor = 0usize;
-        apply_projection_names(query.body.as_mut(), &originals, &mut cursor);
+        self.names.leave(query.body.as_mut());
         ControlFlow::Continue(())
     }
 
