@@ -5606,6 +5606,15 @@ impl Engine {
                     column.check_sql.clone().unwrap_or_default(),
                     String::new(),
                     column.comment.clone().unwrap_or_default(),
+                    // `policy name`, `privacy domain` and `schema evolution
+                    // record` complete the documented column set
+                    // (`sql-reference/sql/desc-table`, output table). This
+                    // emulator has no policy model and no schema evolution, so
+                    // they are empty for every column — the same way the other
+                    // absent fields of this result are reported.
+                    String::new(),
+                    String::new(),
+                    String::new(),
                 ]
             })
             .collect::<Vec<_>>();
@@ -5622,6 +5631,9 @@ impl Engine {
                 "check",
                 "expression",
                 "comment",
+                "policy name",
+                "privacy domain",
+                "schema evolution record",
             ],
             rows,
         ))

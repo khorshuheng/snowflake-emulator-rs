@@ -170,6 +170,10 @@ async fn put_list_copy_get_remove_roundtrip() {
             source_dir.display()
         ))
         .await;
+    // PUT returns no result *columns*: the client performs the transfer and reads
+    // the metadata below, so the emulator must not invent a Snowflake-style
+    // `source`/`target` result set here.
+    assert!(put.columns.is_empty(), "PUT has no result columns");
     let payload = extra(&put);
     assert_eq!(payload["command"], "UPLOAD");
     assert_eq!(payload["stageInfo"]["locationType"], "LOCAL_FS");

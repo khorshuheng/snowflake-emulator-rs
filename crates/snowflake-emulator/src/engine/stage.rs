@@ -686,6 +686,10 @@ impl Engine {
                 "creds": {},
             },
         });
+        // No result columns, like `PUT`: the client performs the transfer and
+        // reads the metadata from `data`. Snowflake's client-side `PUT`/`GET`
+        // output is not a server result set, and the docs publish no column set
+        // for it, so there is nothing to mirror here.
         Ok(
             QueryResult::empty(Uuid::new_v4().to_string(), StatementKind::GetStage)
                 .with_extra(payload),

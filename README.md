@@ -33,7 +33,9 @@ Implemented:
   added, dropped, retyped, and constraints/clustering/properties updated
 - `CREATE TABLE t (a, b) AS SELECT ...` (a CTAS column list without types)
 - `CREATE TABLE` column metadata: `NOT NULL`, `DEFAULT`, `COMMENT`, `PRIMARY KEY`,
-  `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them
+  `UNIQUE`, `CHECK`, `REFERENCES`, and a `DESCRIBE TABLE` that reports them in the
+  documented 13-column set (`policy name`/`privacy domain`/`schema evolution
+  record` are present and empty, since there is no policy model)
 - `CHECK` and `NOT NULL` are enforced on `INSERT`, `UPDATE`, `COPY INTO`, and
   the copy an `ALTER TABLE` rebuild performs; `PRIMARY KEY`, `UNIQUE` and
   `FOREIGN KEY` stay metadata, as Snowflake documents for standard tables, and
@@ -391,9 +393,10 @@ Stages store their files outside the Delta log:
 ## Stages
 
 `PUT` and `GET` answer with `stageInfo.locationType = "LOCAL_FS"` and a directory
-under the storage root. `snowflake-connector-python` then moves the bytes itself,
-so no S3/Azure/GCS emulation is involved and no client-side encryption is
-negotiated:
+under the storage root, and return **no result columns**: the transfer metadata
+is in the response `data` (`stageInfo`, `autoCompress`, `src_locations`, …) and
+the client moves the bytes itself, so no S3/Azure/GCS emulation is involved and
+no client-side encryption is negotiated:
 
 ```python
 cur.execute("CREATE STAGE my_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")

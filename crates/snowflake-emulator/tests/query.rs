@@ -2056,9 +2056,26 @@ async fn system_labels_are_lower_case_and_user_aliases_are_not() {
         column_names(&harness.exec("SHOW DATABASES").await),
         vec!["name"]
     );
+    // The documented 13-column set (`sql-reference/sql/desc-table`): this
+    // emulator has no policy model or schema evolution, so the last three are
+    // empty — but they are part of the output, as they are in Snowflake.
     assert_eq!(
-        column_names(&harness.exec("DESCRIBE TABLE label_probe").await)[..4],
-        ["name", "type", "kind", "null?"]
+        column_names(&harness.exec("DESCRIBE TABLE label_probe").await),
+        vec![
+            "name",
+            "type",
+            "kind",
+            "null?",
+            "default",
+            "primary key",
+            "unique key",
+            "check",
+            "expression",
+            "comment",
+            "policy name",
+            "privacy domain",
+            "schema evolution record",
+        ]
     );
     // The statement-status row and the DML counts are labels too.
     assert_eq!(
