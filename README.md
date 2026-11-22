@@ -43,7 +43,12 @@ Implemented:
   `FOREIGN KEY` stay metadata, as Snowflake documents for standard tables, and
   adding a `CHECK` validates the rows already in the table
 - `AUTOINCREMENT`/`IDENTITY` columns generate their next value when a column is
-  omitted from an `INSERT`
+  omitted from an `INSERT`; the clause is validated (`DEFAULT` and
+  `AUTOINCREMENT` are mutually exclusive, a zero or non-integer `START`/
+  `INCREMENT` is refused, and `NUMBER`/`INT`/`FLOAT` are the allowed types), and
+  both `DESCRIBE TABLE`/`SHOW COLUMNS` and the `INFORMATION_SCHEMA.COLUMNS`
+  `IS_IDENTITY`/`IDENTITY_*` fields report it. An identity column is not
+  implicitly `NOT NULL`, matching `SHOW COLUMNS`' documented output
 - `CREATE TABLE` requires the database and schema to exist, and `USE` validates
   the namespace; `CREATE DATABASE` creates the `PUBLIC` schema like Snowflake
 - `CREATE [TRANSIENT] TABLE` properties that are stored and surfaced by

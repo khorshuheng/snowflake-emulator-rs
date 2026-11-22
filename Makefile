@@ -12,9 +12,11 @@ PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (
 # `cargo test` spawns one thread per test, and a spawned thread's stack defaults to
 # 2 MiB. The deepest DDL statement (`ALTER TABLE … SWAP`) needs ~2.0-2.5 MB of
 # DataFusion's planner frames in a debug build, so that one test aborts on the
-# default and passes at 2.5 MB. 32 MB is headroom, not a measurement: the whole
-# suite stays green at a quarter of it. Only the *test* threads are affected — the
-# server's own runtime is untouched.
+# default and passes at 2.5 MB; a `MERGE` is in the same range (the whole merge
+# target aborts at 2 MB and passes at 3 MB). 32 MB is headroom, not a measurement:
+# the whole suite stays green at a quarter of it. Only the *test* threads are
+# affected — the server's own runtime is untouched, and it plans a `MERGE` inside
+# the default 2 MiB worker stack (measured through the connector).
 RUST_MIN_STACK ?= 33554432
 # `cargo test` runs one test binary after another, and a binary's wall time is its
 # own slowest test, so twelve targets pay twelve maxima. cargo-nextest schedules
