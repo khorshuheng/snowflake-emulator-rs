@@ -699,20 +699,40 @@ async fn not_cannot_follow_the_concat_operator() {
         &mut harness,
         &[
             ("SELECT 'A' || TRUE", &["Atrue"]),
-            // Parenthesised, `NOT` is a value; the probe covered only the bare
-            // form, so only that form is rejected.
+            // Parenthesised, `NOT` is a value expression (live: Afalse).
             ("SELECT 'A' || (NOT TRUE)", &["Afalse"]),
+            ("SELECT (NOT TRUE) || 'A'", &["falseA"]),
         ],
     )
     .await;
     check_errors(
         &mut harness,
-        &[(
-            "SELECT 'A' || NOT TRUE",
-            // Snowflake: `001003 (42000) … syntax error … unexpected 'NOT'`.
-            "001003",
-            "syntax error line 1 unexpected 'NOT'",
-        )],
+        &[
+            // `NOT` may not follow the operator, parenthesised or not:
+            // `001003 (42000) … syntax error … unexpected 'NOT'`.
+            (
+                "SELECT 'A' || NOT TRUE",
+                "001003",
+                "syntax error line 1 unexpected 'NOT'",
+            ),
+            (
+                "SELECT 'A' || NOT (TRUE)",
+                "001003",
+                "syntax error line 1 unexpected 'NOT'",
+            ),
+            // `NOT` binds looser than `||`, so `NOT a || b` converts the
+            // *concatenation*: 100037 with the joined text (live).
+            (
+                "SELECT NOT TRUE || 'A'",
+                "100037",
+                "Boolean value 'trueA' is not recognized",
+            ),
+            (
+                "SELECT NOT 'A' || 'B'",
+                "100037",
+                "Boolean value 'AB' is not recognized",
+            ),
+        ],
     )
     .await;
 }

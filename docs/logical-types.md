@@ -271,6 +271,20 @@ The error text approximates the page's, which also prints operand lengths and a
 source position (`(VARCHAR(1), BOOLEAN)`); this layer knows the type names, not
 the lengths, and the emulator's errors carry no position anywhere.
 
+`NOT` binds **looser** than `||` in Snowflake, and it may not be an operand of
+it [live]:
+
+| SQL | result |
+|---|---|
+| `'A' \|\| (NOT TRUE)` | `Afalse` — parenthesised, so it is a value |
+| `(NOT TRUE) \|\| 'A'` | `falseA` |
+| `'A' \|\| NOT TRUE` | `001003 (42000): syntax error … unexpected 'NOT'` |
+| `'A' \|\| NOT (TRUE)` | same syntax error |
+| `NOT TRUE \|\| 'A'` | `100037: Boolean value 'trueA' is not recognized` — it is `NOT (TRUE \|\| 'A')` |
+
+The last row is why `a \|\| b` counts as text where an operand must be a
+predicate: the concatenation is what `NOT` converts.
+
 `CONCAT('A', TRUE)` still returns `Atrue` — the page's rule is about `||`.
 
 ## 6. `SYSTEM$TYPEOF`

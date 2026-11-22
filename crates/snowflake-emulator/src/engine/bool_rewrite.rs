@@ -372,9 +372,9 @@ impl BoolVisitor<'_> {
         }
         // Snowflake's grammar has no `|| NOT …`: `NOT` cannot follow the
         // operator, so the statement is a syntax error rather than a boolean
-        // problem. (A parenthesised `(NOT …)` is a different question that the
-        // probe did not cover, so it is left alone.)
-        if is_bare_not(left) || is_bare_not(right) {
+        // problem. `'A' || (NOT TRUE)` is fine — the parentheses make it a value
+        // expression — and a live probe confirms both.
+        if is_bare_not(right) {
             self.error = Some(EmulatorError::Sql(
                 "SQL compilation error: syntax error line 1 unexpected 'NOT'".to_string(),
             ));
@@ -521,6 +521,13 @@ impl BoolVisitor<'_> {
                 .last()
                 .is_some_and(|ident| self.is_text_column(&ident.value)),
             Expr::Cast { data_type, .. } => is_text_type(data_type),
+            // `a || b` always yields text, and `NOT` binds looser than `||`, so
+            // `NOT a || b` is `NOT (a || b)`: the concat result is what gets
+            // converted (`NOT TRUE || 'A'` is `100037 … 'trueA'`, live).
+            Expr::BinaryOp {
+                op: BinaryOperator::StringConcat,
+                ..
+            } => true,
             _ => false,
         }
     }
