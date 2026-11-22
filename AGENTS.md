@@ -120,9 +120,17 @@ than a killed one.
 
 Measured in a warm slot (`lane-2`, this machine): `make test` with nothing
 changed is 5 s; one touched source file is 30 s, because the sixteen test
-binaries relink. That is the number a lane pays per edit; a fresh worktree pays
-~8 min and ~23 GB for the same first build (a slot's `target/` is ~23 GB, not
-the main checkout's ~110 GB, which still holds artifacts from before mold).
+binaries relink. A fresh worktree pays ~8 min and ~23 GB for the same first
+build (a slot's `target/` is ~23 GB, not the main checkout's ~110 GB, which
+still holds artifacts from before mold).
+
+A slot is warm *for the commit it was built at*: `acquire` resets it to `main`,
+so after `main` moves the first build in each slot relinks whatever those commits
+touched - measured 3 m 46 s for a slot that had sat three commits behind, at the
+`-j 12` warming cap. That is the same work the main checkout would do; it is not
+a per-lane tax, but a pool slot that sits unused through a busy day starts each
+claim a little cold, and `tools/lane.sh setup` before a long stretch of lane work
+shaves it back down.
 
 Rules that keep the pool honest:
 
