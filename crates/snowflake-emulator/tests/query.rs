@@ -2604,3 +2604,66 @@ async fn show_columns_describes_a_view() {
         .to_string();
     assert!(error.contains("does not exist"), "{error}");
 }
+
+/// `SHOW VIEWS` is the first statement of the family to list view definitions:
+/// the shape is the documented 13 columns, the scope and filters are the ones
+/// `SHOW TABLES` uses, and `text` is the stored `SELECT`.
+#[tokio::test]
+async fn show_views_lists_definitions() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE views_src (a INT)").await;
+    harness
+        .exec("CREATE VIEW view_one AS SELECT a AS id FROM views_src")
+        .await;
+    harness
+        .exec("CREATE SECURE VIEW \"ViewTwo\" AS SELECT a FROM views_src")
+        .await;
+
+    let result = harness.exec("SHOW VIEWS").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "name",
+            "reserved",
+            "kind",
+            "database_name",
+            "schema_name",
+            "owner",
+            "comment",
+            "text",
+            "is_secure",
+            "is_materialized",
+            "owner_role_type",
+            "change_tracking",
+        ]
+    );
+    let names = rows(&result)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    // Rows are ordered by name, and a view's stored name is upper-cased: a quoted
+    // `"ViewTwo"` loses its spelling at creation (recorded as a separate defect).
+    assert_eq!(names, vec!["VIEWTWO", "VIEW_ONE"]);
+
+    let two = rows(&result).into_iter().find(|row| row[1] == "VIEWTWO").expect("ViewTwo");
+    assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
+    assert_eq!(two[3], "VIEW");
+    assert!(two[8].to_uppercase().contains("VIEWS_SRC"), "text holds the definition: {}", two[8]);
+
+    // The scope and the filters are the ones SHOW TABLES already had.
+    assert_eq!(
+        rows(&harness.exec("SHOW VIEWS LIKE 'view_o%'").await).len(),
+        1
+    );
+    assert_eq!(
+        rows(&harness.exec("SHOW VIEWS IN SCHEMA PUBLIC STARTS WITH 'VIEW_O'").await).len(),
+        1
+    );
+    assert!(
+        rows(&harness.exec("SHOW VIEWS STARTS WITH 'view_o'").await).is_empty(),
+        "STARTS WITH is case sensitive"
+    );
+    assert_eq!(rows(&harness.exec("SHOW VIEWS LIMIT 1").await).len(), 1);
+    assert!(harness.try_exec("SHOW TERSE VIEWS").await.is_err());
+}

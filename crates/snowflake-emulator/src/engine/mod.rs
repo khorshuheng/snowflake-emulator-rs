@@ -66,6 +66,8 @@ mod window_rewrite;
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
@@ -561,7 +563,21 @@ impl Engine {
         }
     }
 
-    pub async fn execute(
+    /// Run one statement.
+    ///
+    /// The future is boxed at this boundary rather than left for the caller: in
+    /// a debug build this chain's state machine is ~200 KB and every caller that
+    /// awaited it inline (the HTTP handler, the test harness) reserved a slot per
+    /// call site on its own frame. A box makes a call site cost a pointer.
+    pub fn execute<'a>(
+        &'a self,
+        session: &'a mut Session,
+        request: ExecuteRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryResult, EmulatorError>> + Send + 'a>> {
+        Box::pin(self.execute_inner(session, request))
+    }
+
+    async fn execute_inner(
         &self,
         session: &mut Session,
         request: ExecuteRequest<'_>,
@@ -1797,6 +1813,20 @@ impl Engine {
             // build past the test thread's stack.
             Statement::ShowVariables { filter, .. } => {
                 Box::pin(self.show_variables(session, filter.as_ref())).await
+            }
+            Statement::ShowViews {
+                terse,
+                materialized,
+                show_options,
+            } => {
+                show_scope::reject_output_flags(&show_scope::VIEWS, *terse, false, false, false)?;
+                if *materialized {
+                    return Err(EmulatorError::Unsupported(
+                        "SHOW MATERIALIZED VIEWS is not supported: materialized views are not modelled"
+                            .to_string(),
+                    ));
+                }
+                self.show_views(session, show_options).await
             }
             Statement::ShowColumns {
                 extended,
@@ -7026,6 +7056,72 @@ impl Engine {
             ]);
         }
         Ok(rows)
+    }
+
+    /// `SHOW VIEWS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
+    /// (`sql-reference/sql/show-views`).
+    ///
+    /// A view has no Delta table, so its metadata comes from the sidecar; the
+    /// `text` column is the stored `SELECT`, which is what a live account reports
+    /// for a secure or non-secure view alike.
+    async fn show_views(
+        &self,
+        session: &Session,
+        options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    ) -> Result<QueryResult, EmulatorError> {
+        let policy = &show_scope::VIEWS;
+        let filters = show_scope::filters(policy, options)?;
+        let scope = show_scope::resolve(self, session, options, policy).await?;
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for database in self.scoped_databases(&scope).await {
+            for schema in self.scoped_schemas(&scope, &database).await {
+                for view in self.catalog.view_definitions(&database, &schema).await {
+                    let name = view.name.clone();
+                    if !keeps_name(filters.like.as_deref(), &name) {
+                        continue;
+                    }
+                    if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
+                        continue;
+                    }
+                    rows.push(vec![
+                        crate::engine::stage::format_created_on(view.created_on),
+                        name,
+                        String::new(), // reserved
+                        "VIEW".to_string(),
+                        database.to_uppercase(),
+                        schema.to_uppercase(),
+                        "EMULATOR_USER".to_string(),
+                        view.comment.clone().unwrap_or_default(),
+                        view.sql.clone(),
+                        if view.secure { "Y" } else { "N" }.to_string(),
+                        "N".to_string(), // is_materialized
+                        "ROLE".to_string(), // owner_role_type
+                        "OFF".to_string(),  // change_tracking
+                    ]);
+                }
+            }
+        }
+        rows.sort_by(|a, b| (&a[4], &a[5], &a[1]).cmp(&(&b[4], &b[5], &b[1])));
+        show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        Ok(string_result(
+            StatementKind::Show,
+            &[
+                "created_on",
+                "name",
+                "reserved",
+                "kind",
+                "database_name",
+                "schema_name",
+                "owner",
+                "comment",
+                "text",
+                "is_secure",
+                "is_materialized",
+                "owner_role_type",
+                "change_tracking",
+            ],
+            rows,
+        ))
     }
 
     async fn show_databases(
