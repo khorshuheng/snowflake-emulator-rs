@@ -5341,30 +5341,47 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
-        let alias_display = crate::model::ident::alias_display(&statement);
-        // The same normalisation as a real execution, so `DESCRIBE` sees views,
-        // user-defined functions, Time Travel and the other query rewrites.
-        // Boxed: the rewrite future is large, and DESCRIBE runs inside the
-        // engine's own call chain.
-        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
-        let registered =
-            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let (columns, bind_count) = Box::pin(self.planned_columns(
+            session,
+            &mut statement,
+            request.bindings,
+        ))
+        .await?;
+        let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
+        result.number_of_binds = bind_count;
+        Ok(result)
+    }
+
+    /// The wire columns of a statement, planned without executing it.
+    ///
+    /// The same normalisation as a real execution, so the caller sees views,
+    /// user-defined functions, Time Travel and the other query rewrites. Boxed:
+    /// the rewrite future is large and this runs inside the engine's own chain.
+    async fn planned_columns(
+        &self,
+        session: &Session,
+        statement: &mut Statement,
+        bindings: Option<&Value>,
+    ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
+        let alias_display = crate::model::ident::alias_display(statement);
+        Box::pin(udf_rewrite::expand(session, statement)).await?;
+        let registered = Box::pin(select_rewrite::rewrite_statement(session, statement)).await?;
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
-        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.rewrite_row_sources(session, &mut statement).await;
-        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
-        self.apply_column_rewrites(session, &mut statement).await?;
-        str_rewrite::rewrite_statement(&mut statement);
-        agg_rewrite::rewrite_statement(&mut statement)?;
-        window_rewrite::rewrite_statement(&mut statement)?;
-        dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
-        cast_rewrite::rewrite_statement(&mut statement);
-        type_rewrite::rewrite_statement(&mut statement);
+        crate::model::ident::lowercase_quoted_identifiers(statement);
+        self.rewrite_row_sources(session, statement).await;
+        Box::pin(udf_rewrite::expand(session, statement)).await?;
+        self.apply_column_rewrites(session, statement).await?;
+        str_rewrite::rewrite_statement(statement);
+        agg_rewrite::rewrite_statement(statement)?;
+        window_rewrite::rewrite_statement(statement)?;
+        dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
+        cast_rewrite::rewrite_statement(statement);
+        type_rewrite::rewrite_statement(statement);
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
-        let frame = apply_params(frame, &statement, request.bindings)?;
+        let frame = apply_params(frame, statement, bindings)?;
         // main resolves `SYSTEM$TYPEOF` before the columns are named; the alias
         // spelling is restored on top of that plan.
         let plan = self
@@ -5372,9 +5389,7 @@ impl Engine {
             .await?;
         let frame = DataFrame::new(session.context.state(), plan);
         let columns = self.result_columns(session, &frame, &alias_display).await;
-        let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
-        result.number_of_binds = bind_count;
-        Ok(result)
+        Ok((columns, bind_count))
     }
 
     async fn rewrite_tz_projection(
@@ -7090,6 +7105,39 @@ impl Engine {
             .as_ref()
             .is_some_and(|show_in| show_in.parent_name.is_some());
         let pattern = show_like_filter_impl(options, "COLUMNS", named_table)?;
+
+        // A named view is an object with columns too, but it has no Delta table to
+        // read them from: plan it, as DESCRIBE does, instead of answering "does
+        // not exist" for an object `SHOW TABLES` lists.
+        if let Some(show_in) = &options.show_in
+            && matches!(
+                show_in.parent_type,
+                Some(ShowStatementInParentType::Table)
+                    | Some(ShowStatementInParentType::View)
+                    | None
+            )
+            && let Some(name) = &show_in.parent_name
+        {
+            let (database, schema, table) = resolve_table_name(name, session)?;
+            // A table and a view cannot share a name, so the sidecar decides
+            // before the table path is tried: `session.table_provider` answers
+            // "does not exist" for a view.
+            if self
+                .catalog
+                .view_definition(&database, &schema, &table)
+                .await
+                .is_some()
+            {
+                return Box::pin(self.show_view_columns(
+                    session,
+                    &database,
+                    &schema,
+                    &table,
+                    pattern.as_deref(),
+                ))
+                .await;
+            }
+        }
         let (databases, schema_filter, table_filter) = match &options.show_in {
             Some(show_in) => match show_in.parent_type {
                 Some(ShowStatementInParentType::Table)
@@ -7204,6 +7252,56 @@ impl Engine {
             }
         }
 
+        Ok(show_columns_result(rows))
+    }
+
+    /// `SHOW COLUMNS IN VIEW <v>`: the view's own output columns.
+    ///
+    /// A view has no catalog column records - its shape is whatever its `SELECT`
+    /// produces - so the columns come from planning `SELECT * FROM <view>` through
+    /// the same path `DESCRIBE` uses, including the view's own output spelling.
+    async fn show_view_columns(
+        &self,
+        session: &Session,
+        database: &str,
+        schema: &str,
+        view: &str,
+        pattern: Option<&str>,
+    ) -> Result<QueryResult, EmulatorError> {
+        use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
+
+        let sql = format!("SELECT * FROM {database}.{schema}.{view}");
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &sql)?;
+        let mut statement = statements.pop().ok_or_else(|| {
+            EmulatorError::Sql(
+                "SHOW COLUMNS IN VIEW: the view definition did not parse".to_string(),
+            )
+        })?;
+        let (columns, _) = Box::pin(self.planned_columns(session, &mut statement, None)).await?;
+        let mut rows = Vec::new();
+        for column in columns {
+            if !keeps_name(pattern, &column.name) {
+                continue;
+            }
+            let snowflake_type = crate::model::types::SnowflakeType::from_result_column(&column);
+            rows.push(ShowColumnRow {
+                table_name: view.to_uppercase(),
+                schema_name: schema.to_uppercase(),
+                column_name: column.name.clone(),
+                data_type: snowflake_type.sql_type(),
+                // A view's output is nullable unless the body says otherwise, and
+                // the emulator keeps no per-view nullability.
+                nullable: "true".to_string(),
+                default: String::new(),
+                kind: "COLUMN".to_string(),
+                expression: String::new(),
+                comment: String::new(),
+                database_name: database.to_uppercase(),
+                autoincrement: String::new(),
+                schema_evolution_record: None,
+                write_default: None,
+            });
+        }
         Ok(show_columns_result(rows))
     }
 

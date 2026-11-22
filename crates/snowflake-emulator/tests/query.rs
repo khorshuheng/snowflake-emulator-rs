@@ -2555,3 +2555,52 @@ async fn show_in_schema_hides_another_sessions_temporary_table() {
         "another session's temporary table leaked into the listing: {listed:?}"
     );
 }
+
+/// `SHOW COLUMNS` describes a view. A view has no catalog column records, and the
+/// path used to answer "Object … does not exist" for an object `SHOW TABLES` was
+/// listing; its columns come from planning the view, as `DESCRIBE` does.
+#[tokio::test]
+async fn show_columns_describes_a_view() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE v_src (a INT, b INT)")
+        .await;
+    harness
+        .exec("CREATE VIEW v_show AS SELECT a AS id, CAST(b AS VARCHAR(7)) AS label, 'x' AS \"Mixed\" FROM v_src")
+        .await;
+
+    let columns = |result: &snowflake_emulator::model::result::QueryResult| {
+        rows(result)
+            .into_iter()
+            .map(|row| (row[2].clone(), row[3].clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let described = harness.exec("SHOW COLUMNS IN VIEW v_show").await;
+    assert_eq!(
+        columns(&described),
+        vec![
+            ("ID".to_string(), "NUMBER(38,0)".to_string()),
+            ("LABEL".to_string(), "VARCHAR(7)".to_string()),
+            ("Mixed".to_string(), "VARCHAR(1)".to_string()),
+        ],
+        "the view's own output columns, spelling and types"
+    );
+    // The row's identity is the view, and the table_name column says so.
+    assert_eq!(rows(&described)[0][0], "V_SHOW");
+    assert_eq!(rows(&described)[0][1], "PUBLIC");
+
+    // `LIKE` filters the column name, exactly as for a table.
+    assert_eq!(
+        columns(&harness.exec("SHOW COLUMNS LIKE 'LAB%' IN VIEW v_show").await),
+        vec![("LABEL".to_string(), "VARCHAR(7)".to_string())]
+    );
+
+    // A view that does not exist is still an object error, not an empty answer.
+    let error = harness
+        .try_exec("SHOW COLUMNS IN VIEW nosuch")
+        .await
+        .expect_err("missing view")
+        .to_string();
+    assert!(error.contains("does not exist"), "{error}");
+}
