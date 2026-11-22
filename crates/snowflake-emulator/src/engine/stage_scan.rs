@@ -27,7 +27,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::catalog::{CatalogStore, ResolvedStage, StageFileFormat, StageFileType};
 use crate::engine::session::Session;
-use crate::engine::stage::stage_files;
+use crate::engine::stage::{stage_files, staged_file_names};
 use crate::engine::stage_file_format;
 use crate::engine::stage_reader;
 use crate::error::EmulatorError;
@@ -183,7 +183,7 @@ async fn register_reference(
     catalog: &Arc<CatalogStore>,
     session: &Session,
     reference: &str,
-    options: Option<&Expr>,
+    options: Option<&StageReferenceOptions>,
     metadata: MetadataRequest,
     index: usize,
     tables: &mut StageTables,
@@ -191,13 +191,42 @@ async fn register_reference(
     let stage = catalog
         .resolve_stage(&session.database, &session.schema, &session.user, reference)
         .await?;
-    let format = match options {
-        Some(expression) => {
-            stage_file_format::apply_paren_option_expression(&stage.file_format, expression)?
+    // `(FILE_FORMAT => 'name')` and `(FORMAT_NAME => 'name')` name a stored
+    // format; `(FILE_FORMAT => (TYPE=CSV …))` is a group of inline options. Both
+    // spellings reach the same resolution the `COPY INTO` clause uses.
+    let pairs = match options {
+        Some(StageReferenceOptions {
+            name,
+            expression: Expr::Value(value),
+        }) if stage_file_format::is_file_format_key(name) => {
+            vec![(name.clone(), crate::engine::sql_value_string(&value.value))]
         }
-        None => stage.file_format.clone(),
+        Some(StageReferenceOptions { expression, .. }) => {
+            stage_file_format::option_pairs_from_expression(expression)?
+        }
+        None => Vec::new(),
     };
+    let (named, inline) = stage_file_format::take_named_format(pairs)?;
+    let read = stage_file_format::read_format(
+        catalog,
+        session,
+        &stage.file_format,
+        stage.file_type_stated,
+        named.as_deref(),
+        &inline,
+    )
+    .await?;
+    let mut format = read.format.clone();
+    // A stage reference has no `FILES` list: the location, plus `PATTERN` when the
+    // statement gave one, is what the extension is inferred from.
+    let candidates = staged_file_names(&stage.directory, None)?;
+    if !read.type_stated
+        && let Some(file_type) = stage_file_format::infer_file_type(&stage, &candidates)?
+    {
+        format.file_type = file_type;
+    }
     let files = stage_files(&stage, &format)?;
+    stage_file_format::check_named_format_files(&stage, &read, &candidates, &files)?;
     if files.is_empty() {
         // A stage path that does not exist at all is an error; an existing
         // stage without matching files reads as an empty relation, like
@@ -233,9 +262,16 @@ async fn register_reference(
     Ok((name, loaded.columns))
 }
 
-fn collect_references(statement: &Statement) -> Vec<(String, Option<Expr>)> {
+/// The `(NAME => value)` options a stage reference carried, with the argument's
+/// own name kept: `FILE_FORMAT` names a stored format, `FORMAT_NAME` is its alias.
+pub(crate) struct StageReferenceOptions {
+    pub name: String,
+    pub expression: Expr,
+}
+
+fn collect_references(statement: &Statement) -> Vec<(String, Option<StageReferenceOptions>)> {
     struct Collector {
-        found: Vec<(String, Option<Expr>)>,
+        found: Vec<(String, Option<StageReferenceOptions>)>,
     }
 
     impl VisitorMut for Collector {
@@ -253,12 +289,16 @@ fn collect_references(statement: &Statement) -> Vec<(String, Option<Expr>)> {
                             .and_then(|args| args.args.first())
                             .and_then(|argument| match argument {
                                 datafusion::sql::sqlparser::ast::FunctionArg::Named {
+                                    name,
                                     arg:
                                         datafusion::sql::sqlparser::ast::FunctionArgExpr::Expr(
                                             expression,
                                         ),
                                     ..
-                                } => Some(expression.clone()),
+                                } => Some(StageReferenceOptions {
+                                    name: name.value.to_uppercase(),
+                                    expression: expression.clone(),
+                                }),
                                 _ => None,
                             });
                     self.found.push((text, options));

@@ -17,6 +17,7 @@ use url::Url;
 use crate::error::EmulatorError;
 use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 
+mod file_format;
 mod function;
 mod information_schema;
 mod semantic_view;
@@ -26,6 +27,7 @@ mod temp;
 mod txn;
 mod view;
 
+pub use file_format::{FILE_FORMAT_DIR, FILE_FORMAT_SIDECAR, FileFormatDefinition};
 pub use function::{
     FUNCTION_DIR, FUNCTION_SIDECAR, FunctionArgument, FunctionColumn, FunctionDefinition,
     FunctionReturn, parse_type_text_public, parsed_signature_key, signature_key,
@@ -535,6 +537,8 @@ pub struct CatalogStore {
     databases: Arc<RwLock<HashMap<String, Arc<MemoryCatalogProvider>>>>,
     /// `"<db>.<schema>"` -> normalized stage name -> definition.
     stages: Arc<RwLock<HashMap<String, HashMap<String, StageDefinition>>>>,
+    /// `"<db>.<schema>"` -> normalized file format name -> definition.
+    file_formats: Arc<RwLock<HashMap<String, HashMap<String, FileFormatDefinition>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
     /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
@@ -581,6 +585,7 @@ impl CatalogStore {
             catalogs,
             databases: Arc::new(RwLock::new(HashMap::new())),
             stages: Arc::new(RwLock::new(HashMap::new())),
+            file_formats: Arc::new(RwLock::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
@@ -595,6 +600,7 @@ impl CatalogStore {
         };
         store.load_existing().await?;
         store.load_stages().await?;
+        store.load_file_formats().await?;
         store.load_views().await?;
         store.load_functions().await?;
         store.load_semantic_views().await?;
@@ -1115,15 +1121,16 @@ impl CatalogStore {
 
     /// Forget the view, semantic-view and function state of a schema.
     ///
-    /// `DROP SCHEMA` already forgets the schema's stages; these three maps are
-    /// catalog state of the same kind. Left behind, a dropped function still
-    /// answered `SHOW`/`DESCRIBE` from memory, and the next `CREATE FUNCTION` of
-    /// that name wrote it back to disk from the stale entry.
+    /// `DROP SCHEMA` already forgets the schema's stages; these maps are catalog
+    /// state of the same kind. Left behind, a dropped function still answered
+    /// `SHOW`/`DESCRIBE` from memory, and the next `CREATE FUNCTION` of that name
+    /// wrote it back to disk from the stale entry.
     async fn forget_schema_objects(&self, database: &str, schema: &str) {
         let key = Self::view_key(database, schema);
         self.views.write().await.remove(&key);
         self.semantic_views.write().await.remove(&key);
         self.functions.write().await.remove(&key);
+        self.forget_schema_file_formats(database, schema).await;
     }
 
     async fn forget_database_objects(&self, database: &str) {
@@ -1140,6 +1147,7 @@ impl CatalogStore {
             .write()
             .await
             .retain(|key, _| !key.starts_with(&prefix));
+        self.forget_database_file_formats(database).await;
     }
 
     async fn load_functions(&self) -> Result<(), EmulatorError> {

@@ -31,6 +31,10 @@ pub enum StageFileType {
 }
 
 impl StageFileType {
+    /// The types the emulator reads, in the order a location's extension is
+    /// matched against them.
+    pub const ALL: [Self; 3] = [Self::Csv, Self::Json, Self::Parquet];
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().trim_matches('\'').to_uppercase().as_str() {
             "CSV" | "TSV" => Some(Self::Csv),
@@ -228,6 +232,16 @@ pub struct StageDefinition {
     pub url: Option<String>,
     #[serde(default)]
     pub file_format: StageFileFormat,
+    /// `true` when `CREATE STAGE` stated `TYPE` (or `FORMAT_TYPE`) explicitly.
+    ///
+    /// [`StageFileFormat`] materializes every default, so the struct alone cannot
+    /// tell `CREATE STAGE s` (nothing stated: a read infers the file type from the
+    /// staged files' extensions) from `CREATE STAGE s FILE_FORMAT = (TYPE = CSV)`
+    /// (the stage pins CSV). A sidecar written before this field existed reads as
+    /// `false`, which is the documented Snowflake behaviour for a stage that was
+    /// created without a `TYPE`.
+    #[serde(default)]
+    pub file_type_stated: bool,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
@@ -458,6 +472,9 @@ pub struct ResolvedStage {
     pub reference: StageReference,
     pub directory: PathBuf,
     pub file_format: StageFileFormat,
+    /// Whether the stage itself pinned a `TYPE`; when it did not, a read infers
+    /// the type from the staged files' extensions (see `engine/stage_file_format`).
+    pub file_type_stated: bool,
 }
 
 impl CatalogStore {
@@ -598,8 +615,8 @@ impl CatalogStore {
         } else {
             validate_path_identifier("stage", &reference.name)?;
         }
-        let (directory, file_format) = if reference.is_user() {
-            (self.user_stage_dir(user), StageFileFormat::default())
+        let (directory, file_format, file_type_stated) = if reference.is_user() {
+            (self.user_stage_dir(user), StageFileFormat::default(), false)
         } else if reference.is_table() {
             let table = reference.table_name();
             self.lookup_table_provider(&reference.database, &reference.schema, table)
@@ -613,6 +630,7 @@ impl CatalogStore {
             (
                 self.table_stage_dir(&reference.database, &reference.schema, table),
                 StageFileFormat::default(),
+                false,
             )
         } else {
             let definition = self
@@ -627,13 +645,18 @@ impl CatalogStore {
             let catalog_dir =
                 self.stage_dir(&reference.database, &reference.schema, &definition.name);
             let directory = definition.data_dir(&catalog_dir);
-            (directory, definition.file_format.clone())
+            (
+                directory,
+                definition.file_format.clone(),
+                definition.file_type_stated,
+            )
         };
         let directory = directory.join(reference.sub_path());
         Ok(ResolvedStage {
             reference,
             directory,
             file_format,
+            file_type_stated,
         })
     }
 
