@@ -26,6 +26,11 @@ NEXTEST ?= cargo nextest
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
 # The module form avoids a stale console-script shebang in a copied venv.
 PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
+# `tools/twin_scan.py` embeds every function with a local model and reports the
+# pairs whose intent matches across files, because a re-implemented rule does not
+# look like a clone. It needs numpy and an embeddings endpoint; both come from
+# the connector environment and `llama.service` (127.0.0.1:8081) respectively.
+TWINS = $(if $(PYTHON),$(PYTHON),.venv/bin/python) tools/twin_scan.py
 
 help:
 	@echo "build            build the binary"
@@ -37,6 +42,7 @@ help:
 	@echo "run              run the server"
 	@echo "fmt              format the workspace"
 	@echo "clippy           lint with warnings denied"
+	@echo "twins            find functions that restate another module's rule (TWINS_ARGS=...)"
 
 build:
 	cargo build --locked
@@ -64,6 +70,9 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets --locked -- -D warnings
+
+twins:
+	$(TWINS) $(TWINS_ARGS)
 
 clean:
 	cargo clean
