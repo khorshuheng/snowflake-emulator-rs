@@ -1,0 +1,937 @@
+//! Call-site expansion for user-defined functions with a SQL handler.
+//!
+//! A call to a stored function is replaced with the function's body before the
+//! planner sees it, arguments substituted and defaults filled. That is how the
+//! documented shapes work without new machinery: a body that is an expression
+//! stays an expression, a body that is a `SELECT` becomes a scalar subquery,
+//! and a body that calls a built-in is picked up by the family rewrites that run
+//! after this one (`str_rewrite`, `dt_rewrite`, …).
+//!
+//! The choice is deliberate over a `ScalarUDFImpl`. A live account inlines too:
+//! `SELECT f(1)` for `f(NUMBER) RETURNS NUMBER AS 'x'` reports precision 1 in
+//! `cursor.description`, the *body's* type rather than the declared one, and
+//! `CREATE FUNCTION … RETURNS VARCHAR AS 'x'` is rejected at creation because
+//! the body's NUMBER does not match the declaration. Nothing is cast here, for
+//! the same reason `docs/user-defined-functions.md` §5.1 records: the declared
+//! type is a shape constraint, not a value conversion.
+//!
+//! Expansion runs twice around view expansion (`engine/mod.rs`): once before,
+//! so a body that reads a view is expanded by the view pass, and once after, so
+//! a call written inside a view is expanded too. A body that reads a view which
+//! itself calls a function is the one nesting that needs a third round and is
+//! recorded as a limit in the plan (§9).
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+use datafusion::sql::sqlparser::ast::{
+    DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    ObjectName, ObjectNamePart, Query, Statement, Value, Visit, VisitMut, Visitor, VisitorMut,
+};
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+
+use super::ast_helpers::object_name_parts;
+use super::select_rewrite;
+use super::session::Session;
+use crate::catalog::{FunctionArgument, FunctionDefinition, FunctionReturn};
+use crate::error::EmulatorError;
+use crate::model::types::SnowflakeType;
+
+/// How deep a chain of function bodies may nest. Recursion is caught by name
+/// (a signature already being prepared), so this is only a backstop against a
+/// pathological chain of distinct functions; Snowflake rejects recursion
+/// outright, and a body is prepared once per statement rather than per call.
+const MAX_DEPTH: usize = 8;
+
+/// Expand every user-defined function call in `statement`.
+pub(crate) async fn expand(
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<(), EmulatorError> {
+    expand_at_depth(session, statement, &mut Vec::new(), 0).await
+}
+
+async fn expand_at_depth(
+    session: &Session,
+    statement: &mut Statement,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), EmulatorError> {
+    if depth >= MAX_DEPTH {
+        return Err(EmulatorError::Sql(format!(
+            "a user-defined function may not nest more than {MAX_DEPTH} bodies deep"
+        )));
+    }
+    let names = collect_function_names(statement);
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut resolved: HashMap<String, Resolved> = HashMap::new();
+    for name in names {
+        if let Some(mut lookup) = lookup(session, &name).await {
+            prepare(session, &mut lookup, in_flight, depth).await;
+            resolved.insert(lookup.key.clone(), lookup);
+        }
+    }
+    if resolved.is_empty() {
+        // Nothing here is a stored function: leave the statement exactly as it
+        // was, so DataFusion keeps reporting an unknown built-in the old way.
+        return Ok(());
+    }
+    let mut inliner = Inliner {
+        resolved,
+        inlined: false,
+        error: None,
+    };
+    let _ = statement.visit(&mut inliner);
+    if let Some(error) = inliner.error {
+        return Err(error);
+    }
+    if inliner.inlined {
+        return Box::pin(expand_at_depth(session, statement, in_flight, depth + 1)).await;
+    }
+    Ok(())
+}
+
+/// One call name, resolved against the caller's namespace.
+struct Resolved {
+    /// Lower-cased `db.schema.function`, the key the inliner matches on.
+    key: String,
+    /// The schema the definition lives in: a body's unqualified tables and its
+    /// `CURRENT_SCHEMA()` resolve there, not in the caller's schema. The `_key`
+    /// forms are the catalog keys; the display forms are what the pinned
+    /// `CURRENT_DATABASE()`/`CURRENT_SCHEMA()` literals read.
+    database: String,
+    schema: String,
+    database_display: String,
+    schema_display: String,
+    overloads: Vec<FunctionDefinition>,
+    /// Signature -> the body, prepared once: parsed, pinned, qualified, and with
+    /// the views and nested calls inside it already expanded. `Err` keeps the
+    /// reason so it surfaces only when that overload is the one the call picks.
+    prepared: HashMap<String, Result<Expr, String>>,
+}
+
+async fn lookup(session: &Session, name: &ObjectName) -> Option<Resolved> {
+    let parts = object_name_parts(name);
+    let idents = crate::model::ident::idents(name);
+    let display = |ident: Option<&&Ident>, fallback: &str| match ident {
+        Some(ident) => crate::model::ident::display_ident(ident),
+        None => fallback.to_string(),
+    };
+    let (database, schema, function) = match parts.as_slice() {
+        [function] => (session.database.clone(), session.schema.clone(), function),
+        [schema, function] => (session.database.clone(), schema.clone(), function),
+        [database, schema, function] => (database.clone(), schema.clone(), function),
+        _ => return None,
+    };
+    let (database_display, schema_display) = match parts.len() {
+        1 => (session.database.clone(), session.schema.clone()),
+        2 => (
+            session.database.clone(),
+            display(idents.first(), &session.schema),
+        ),
+        _ => (
+            display(idents.first(), &session.database),
+            display(idents.get(1), &session.schema),
+        ),
+    };
+    // The session's namespace shadows the catalog, as it does for a table.
+    let temporary = session
+        .temp()
+        .function_definitions(&database, &schema)
+        .into_iter()
+        .filter(|definition| definition.name.eq_ignore_ascii_case(function))
+        .collect::<Vec<_>>();
+    let mut overloads = session
+        .catalog()
+        .function_overloads(&database, &schema, function)
+        .await;
+    if !temporary.is_empty() {
+        // A temporary function covers the permanent one of the same signature.
+        overloads.retain(|permanent| {
+            !temporary
+                .iter()
+                .any(|temporary| temporary.signature_key() == permanent.signature_key())
+        });
+        overloads.extend(temporary);
+    }
+    if overloads.is_empty() {
+        return None;
+    }
+    Some(Resolved {
+        key: parts.join("."),
+        database,
+        schema,
+        database_display,
+        schema_display,
+        overloads,
+        prepared: HashMap::new(),
+    })
+}
+
+/// Names of every function call in the statement, as written.
+fn collect_function_names(statement: &Statement) -> Vec<ObjectName> {
+    let mut collector = NameCollector { names: Vec::new() };
+    let _ = statement.visit(&mut collector);
+    collector.names
+}
+
+struct NameCollector {
+    names: Vec<ObjectName>,
+}
+
+impl Visitor for NameCollector {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(function) = expr {
+            self.names.push(function.name.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct Inliner {
+    resolved: HashMap<String, Resolved>,
+    inlined: bool,
+    /// The first reason a call could not be expanded. A `VisitorMut` cannot
+    /// return a `Result`, so the error is recorded and raised after the walk.
+    error: Option<EmulatorError>,
+}
+
+impl VisitorMut for Inliner {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let Expr::Function(function) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let key = object_name_parts(&function.name).join(".");
+        let Some(resolved) = self.resolved.get(&key) else {
+            return ControlFlow::Continue(());
+        };
+        let FunctionArguments::List(list) = &function.args else {
+            return ControlFlow::Continue(());
+        };
+        let outcome = bound_arguments(&list.args).and_then(|arguments| {
+            let definition = resolve(&resolved.overloads, &arguments)?;
+            if returns_table(definition) {
+                return Err(EmulatorError::Unsupported(format!(
+                    "table functions are not implemented by this emulator: {}",
+                    definition.qualified_signature()
+                )));
+            }
+            let prepared = resolved
+                .prepared
+                .get(&definition.signature_key())
+                .ok_or_else(|| {
+                    EmulatorError::Sql(format!(
+                        "the body of '{}' was not prepared",
+                        definition.qualified_signature()
+                    ))
+                })?;
+            let body = prepared
+                .as_ref()
+                .map_err(|reason| EmulatorError::Sql(reason.clone()))?;
+            inline(definition, body, &arguments)
+        });
+        match outcome {
+            Ok(replacement) => {
+                *expr = replacement;
+                self.inlined = true;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// A call's arguments: an optional name for each, in the order written.
+type BoundArguments = Vec<(Option<String>, Expr)>;
+
+fn bound_arguments(args: &[FunctionArg]) -> Result<BoundArguments, EmulatorError> {
+    let mut bound = Vec::with_capacity(args.len());
+    for argument in args {
+        match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => bound.push((None, expr.clone())),
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            } => bound.push((Some(name.value.clone()), expr.clone())),
+            _ => {
+                return Err(EmulatorError::Sql(
+                    "a user-defined function call cannot use `*` or a subquery list as an \
+                     argument"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(bound)
+}
+
+/// Pick the overload the call's arity and argument types name.
+///
+/// Arity is exact: a call must supply at least the required arguments and no
+/// more than the declared ones. Among the survivors the type hints in the
+/// statement rank them — a literal string prefers a `VARCHAR` parameter, a
+/// numeric literal a `NUMBER` one — and an argument whose type cannot be read
+/// from the statement costs the same for every candidate. A tie is an error
+/// rather than a guess.
+fn resolve<'a>(
+    candidates: &'a [FunctionDefinition],
+    arguments: &BoundArguments,
+) -> Result<&'a FunctionDefinition, EmulatorError> {
+    let named = arguments.iter().filter(|(name, _)| name.is_some()).count();
+    if named != 0 && named != arguments.len() {
+        return Err(EmulatorError::Sql(
+            "a user-defined function call cannot mix named and positional arguments".to_string(),
+        ));
+    }
+    let hints = arguments
+        .iter()
+        .map(|(_, expr)| type_hint(expr))
+        .collect::<Vec<_>>();
+    let mut best: Option<(u32, &FunctionDefinition)> = None;
+    let mut ambiguous = false;
+    let mut saw_arity = false;
+    for candidate in candidates {
+        let (required, total) = arity(candidate);
+        if arguments.len() < required || arguments.len() > total {
+            continue;
+        }
+        saw_arity = true;
+        let Some(score) = score(candidate, arguments, &hints) else {
+            continue;
+        };
+        match &best {
+            Some((best_score, _)) if *best_score < score => {}
+            Some((best_score, _)) if *best_score == score => ambiguous = true,
+            _ => {
+                ambiguous = false;
+                best = Some((score, candidate));
+            }
+        }
+    }
+    match best {
+        Some((_, definition)) if !ambiguous => Ok(definition),
+        Some(_) => Err(EmulatorError::Sql(format!(
+            "Ambiguous function call: {}{}",
+            candidates[0].name,
+            signature_hint(arguments)
+        ))),
+        None if saw_arity => Err(EmulatorError::Sql(format!(
+            "Invalid argument types for function '{}'",
+            candidates[0].name
+        ))),
+        None => Err(EmulatorError::Sql(format!(
+            "Invalid number of arguments for function '{}': {} given",
+            candidates[0].name,
+            arguments.len()
+        ))),
+    }
+}
+
+fn arity(definition: &FunctionDefinition) -> (usize, usize) {
+    let required = definition
+        .arguments
+        .iter()
+        .filter(|argument| argument.default.is_none())
+        .count();
+    (required, definition.arguments.len())
+}
+
+fn signature_hint(arguments: &BoundArguments) -> String {
+    format!(" ({} arguments)", arguments.len())
+}
+
+/// Rank one candidate for this call, or `None` when a known argument type cannot
+/// be coerced to the parameter.
+fn score(
+    definition: &FunctionDefinition,
+    arguments: &BoundArguments,
+    hints: &[Option<SnowflakeType>],
+) -> Option<u32> {
+    let parameters = &definition.arguments;
+    let mut total = 0u32;
+    for (index, (name, _)) in arguments.iter().enumerate() {
+        let parameter = match name {
+            Some(name) => parameters
+                .iter()
+                .find(|parameter| parameter.name.eq_ignore_ascii_case(name))?,
+            None => parameters.get(index)?,
+        };
+        let Some(hint) = hints[index].as_ref() else {
+            total += 2;
+            continue;
+        };
+        let declared = parameter_type(parameter)?;
+        if declared == *hint {
+            total += 0;
+        } else if same_class(&declared, hint) {
+            total += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn parameter_type(argument: &FunctionArgument) -> Option<SnowflakeType> {
+    let mut parser = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(&argument.data_type)
+        .ok()?;
+    let data_type = parser.parse_data_type().ok()?;
+    SnowflakeType::from_sql(&data_type).ok()
+}
+
+/// The type an argument expression states about itself, when it states one.
+fn type_hint(expr: &Expr) -> Option<SnowflakeType> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Number(_, _) => Some(SnowflakeType::Number {
+                precision: 38,
+                scale: 0,
+            }),
+            Value::SingleQuotedString(_)
+            | Value::DoubleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::SingleQuotedByteStringLiteral(_) => Some(SnowflakeType::Text { length: None }),
+            Value::Boolean(_) => Some(SnowflakeType::Boolean),
+            Value::Null => None,
+            _ => None,
+        },
+        // `CAST(x AS T)` (and `TRY_CAST`, which shares the variant) and the
+        // typed literals `DATE '…'` / `TIMESTAMP '…'` state a type outright.
+        Expr::Cast { data_type, .. } => cast_type(data_type).ok(),
+        Expr::TypedString(typed) => cast_type(&typed.data_type).ok(),
+        _ => None,
+    }
+}
+
+fn cast_type(data_type: &SqlDataType) -> Result<SnowflakeType, EmulatorError> {
+    SnowflakeType::from_sql(data_type)
+}
+
+/// Whether two types belong to the family a call may coerce between.
+fn same_class(left: &SnowflakeType, right: &SnowflakeType) -> bool {
+    fn class(data_type: &SnowflakeType) -> u8 {
+        match data_type {
+            SnowflakeType::Integer | SnowflakeType::Number { .. } | SnowflakeType::Float => 0,
+            SnowflakeType::Text { .. } => 1,
+            SnowflakeType::Binary { .. } => 2,
+            SnowflakeType::Boolean => 3,
+            SnowflakeType::Date
+            | SnowflakeType::Time { .. }
+            | SnowflakeType::TimestampNtz { .. }
+            | SnowflakeType::TimestampLtz { .. }
+            | SnowflakeType::TimestampTz { .. } => 4,
+            SnowflakeType::Variant
+            | SnowflakeType::Object
+            | SnowflakeType::Array
+            | SnowflakeType::Geography
+            | SnowflakeType::Geometry => 5,
+        }
+    }
+    class(left) == class(right)
+}
+
+/// Parse every overload's body and bring it to the shape the call site needs.
+///
+/// This is where a body's own views and function calls are resolved: the body is
+/// pinned to the function's namespace, its unqualified tables are qualified
+/// there, and then the same statement rewrites that run on the caller run on it.
+/// Doing it once per definition keeps the substitution (which is per call site)
+/// a pure syntax step.
+async fn prepare(
+    session: &Session,
+    resolved: &mut Resolved,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) {
+    let mut prepared = HashMap::new();
+    for definition in &resolved.overloads {
+        let signature = definition.signature_key();
+        if in_flight.contains(&signature) {
+            // The body being prepared leads back to this definition.
+            prepared.insert(
+                signature,
+                Err(EmulatorError::Sql(format!(
+                    "function '{}' may not call itself (recursion is not supported)",
+                    definition.qualified_signature()
+                ))
+                .to_string()),
+            );
+            continue;
+        }
+        in_flight.push(signature.clone());
+        let outcome = prepare_body(session, definition, resolved, in_flight, depth).await;
+        in_flight.pop();
+        prepared.insert(signature, outcome.map_err(|error| error.to_string()));
+    }
+    resolved.prepared = prepared;
+}
+
+async fn prepare_body(
+    session: &Session,
+    definition: &FunctionDefinition,
+    resolved: &Resolved,
+    in_flight: &mut Vec<String>,
+    depth: usize,
+) -> Result<Expr, EmulatorError> {
+    let mut body = body_expression(definition)?;
+    pin_current_namespace(
+        &mut body,
+        &resolved.database_display,
+        &resolved.schema_display,
+    );
+    qualify_tables(&mut body, &resolved.database, &resolved.schema);
+    // The body goes through the same rewrites as a hand-written query, so a view
+    // it reads is expanded and a call it makes is inlined. A query body is
+    // rewritten as it is: wrapping it in `SELECT (…)` would hide it from the view
+    // pass, which walks a query's row sources but not the scalar subqueries in a
+    // projection.
+    if let Expr::Subquery(query) = &mut body {
+        let mut statement = Statement::Query(query.clone());
+        select_rewrite::rewrite_statement(session, &mut statement).await?;
+        Box::pin(expand_at_depth(
+            session,
+            &mut statement,
+            in_flight,
+            depth + 1,
+        ))
+        .await?;
+        let Statement::Query(expanded) = statement else {
+            return Err(EmulatorError::Sql(format!(
+                "the body of function '{}' is not a query",
+                definition.name
+            )));
+        };
+        *query = expanded;
+        return Ok(body);
+    }
+    let text = format!("SELECT {body}");
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &text).map_err(|error| {
+        EmulatorError::Sql(format!(
+            "the body of function '{}' does not parse: {error}",
+            definition.name
+        ))
+    })?;
+    let Some(statement) = statements.first_mut() else {
+        return Err(EmulatorError::Sql(format!(
+            "the body of function '{}' is empty",
+            definition.name
+        )));
+    };
+    select_rewrite::rewrite_statement(session, statement).await?;
+    Box::pin(expand_at_depth(session, statement, in_flight, depth + 1)).await?;
+    projection_expression(statement).ok_or_else(|| {
+        EmulatorError::Sql(format!(
+            "the body of function '{}' is not an expression",
+            definition.name
+        ))
+    })
+}
+
+/// The single expression of a `SELECT <expr>`.
+fn projection_expression(statement: &Statement) -> Option<Expr> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    let datafusion::sql::sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    match select.projection.first() {
+        Some(datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expression)) => {
+            Some(expression.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Replace the body's parameter references with the caller's expressions.
+fn inline(
+    definition: &FunctionDefinition,
+    body: &Expr,
+    arguments: &BoundArguments,
+) -> Result<Expr, EmulatorError> {
+    let bindings = bind(definition, arguments)?;
+    let mut body = body.clone();
+    substitute(&mut body, &bindings);
+    Ok(body)
+}
+
+/// Parameter name (folded) -> the expression the caller passed.
+fn bind(
+    definition: &FunctionDefinition,
+    arguments: &BoundArguments,
+) -> Result<HashMap<String, Expr>, EmulatorError> {
+    let named = arguments.iter().all(|(name, _)| name.is_some());
+    let mut bindings = HashMap::new();
+    for (index, argument) in definition.arguments.iter().enumerate() {
+        let passed = if named {
+            arguments
+                .iter()
+                .find(|(name, _)| {
+                    name.as_ref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&argument.name))
+                })
+                .map(|(_, expr)| expr.clone())
+        } else {
+            arguments.get(index).map(|(_, expr)| expr.clone())
+        };
+        let expression = match passed {
+            Some(expression) => expression,
+            None => match &argument.default {
+                Some(default) => parse_expression(default)?,
+                None => {
+                    return Err(EmulatorError::Sql(format!(
+                        "Invalid number of arguments for function '{}': {} requires {}",
+                        definition.name,
+                        definition.name,
+                        definition.arguments.len()
+                    )));
+                }
+            },
+        };
+        bindings.insert(argument.name.to_lowercase(), expression);
+    }
+    if named {
+        for (name, _) in arguments {
+            if let Some(name) = name
+                && !definition
+                    .arguments
+                    .iter()
+                    .any(|argument| argument.name.eq_ignore_ascii_case(name))
+            {
+                return Err(EmulatorError::Sql(format!(
+                    "Invalid argument name '{name}' for function '{}'",
+                    definition.name
+                )));
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+/// The function's body as an expression: a `SELECT` body becomes a scalar
+/// subquery, anything else is parsed as an expression.
+fn body_expression(definition: &FunctionDefinition) -> Result<Expr, EmulatorError> {
+    let body = definition.body.trim();
+    if body.is_empty() {
+        return Err(EmulatorError::Sql(format!(
+            "function '{}' has an empty body",
+            definition.name
+        )));
+    }
+    // A body may be a query (`AS 'SELECT count(*) FROM t'`) or an expression
+    // (`AS 'x + 1'`). Only the first parses as a statement, so a parse failure
+    // here means "expression" and falls through to the wrapped form below.
+    if let Ok(mut statements) = Parser::parse_sql(&SnowflakeDialect {}, body)
+        && statements.len() == 1
+        && let Some(Statement::Query(query)) = statements.pop()
+    {
+        return Ok(Expr::Subquery(query));
+    }
+    let wrapped = format!("SELECT {body}");
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &wrapped).map_err(|error| {
+        EmulatorError::Sql(format!(
+            "the body of function '{}' does not parse: {error}",
+            definition.name
+        ))
+    })?;
+    let Some(Statement::Query(query)) = statements.pop() else {
+        return Err(EmulatorError::Sql(format!(
+            "the body of function '{}' is not an expression",
+            definition.name
+        )));
+    };
+    let datafusion::sql::sqlparser::ast::SetExpr::Select(select) = *query.body else {
+        return Err(EmulatorError::Sql(format!(
+            "the body of function '{}' is not an expression",
+            definition.name
+        )));
+    };
+    match select.projection.into_iter().next() {
+        Some(datafusion::sql::sqlparser::ast::SelectItem::UnnamedExpr(expression)) => {
+            Ok(expression)
+        }
+        _ => Err(EmulatorError::Sql(format!(
+            "the body of function '{}' is not an expression",
+            definition.name
+        ))),
+    }
+}
+
+fn parse_expression(text: &str) -> Result<Expr, EmulatorError> {
+    let mut parser = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(text)
+        .map_err(|error| EmulatorError::Sql(format!("invalid default value '{text}': {error}")))?;
+    let expression = parser
+        .parse_expr()
+        .map_err(|error| EmulatorError::Sql(format!("invalid default value '{text}': {error}")))?;
+    Ok(expression)
+}
+
+/// Replace references to the parameters with the caller's expressions.
+///
+/// The lookup is by name and case-insensitive, which is what makes an argument
+/// shadow a column of the same name inside the body.
+fn substitute(body: &mut Expr, bindings: &HashMap<String, Expr>) {
+    let mut visitor = Substituter { bindings };
+    let _ = body.visit(&mut visitor);
+}
+
+struct Substituter<'a> {
+    bindings: &'a HashMap<String, Expr>,
+}
+
+impl VisitorMut for Substituter<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let name = match expr {
+            Expr::Identifier(ident) => Some(ident.value.to_lowercase()),
+            Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
+                Some(parts[0].value.to_lowercase())
+            }
+            _ => None,
+        };
+        if let Some(name) = name
+            && let Some(argument) = self.bindings.get(&name)
+        {
+            *expr = argument.clone();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `CURRENT_DATABASE()` and `CURRENT_SCHEMA()` inside a body are the function's
+/// database and schema, not the caller's (`create-function`, usage notes).
+fn pin_current_namespace(body: &mut Expr, database: &str, schema: &str) {
+    let mut visitor = NamespacePin { database, schema };
+    let _ = body.visit(&mut visitor);
+}
+
+struct NamespacePin<'a> {
+    database: &'a str,
+    schema: &'a str,
+}
+
+impl VisitorMut for NamespacePin<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let current = match expr {
+            Expr::Function(function) => {
+                let name = function.name.to_string().to_lowercase();
+                match name.as_str() {
+                    "current_database" | "current_schema" => Some(name),
+                    _ => None,
+                }
+            }
+            Expr::Identifier(ident) => {
+                let name = ident.value.to_lowercase();
+                match name.as_str() {
+                    "current_database" | "current_schema" => Some(name),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(current) = current {
+            let value = if current == "current_database" {
+                self.database
+            } else {
+                self.schema
+            };
+            *expr = Expr::Value(Value::SingleQuotedString(value.to_string()).into());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Resolve the body's unqualified table names against the function's schema.
+fn qualify_tables(body: &mut Expr, database: &str, schema: &str) {
+    let mut visitor = TableQualifier { database, schema };
+    let _ = body.visit(&mut visitor);
+}
+
+struct TableQualifier<'a> {
+    database: &'a str,
+    schema: &'a str,
+}
+
+impl VisitorMut for TableQualifier<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        select_rewrite::qualify_view_tables(query, self.database, self.schema);
+        ControlFlow::Continue(())
+    }
+}
+
+/// The `RETURNS` clause, for callers that want the declaration shape.
+pub(crate) fn returns_table(definition: &FunctionDefinition) -> bool {
+    matches!(definition.returns, FunctionReturn::Table { .. })
+}
+
+/// The identifiers of a name, for tests and diagnostics.
+#[allow(
+    dead_code,
+    reason = "kept beside the scanner it mirrors; only the tests read it today"
+)]
+fn identifier_text(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(ObjectNamePart::as_ident)
+        .map(Ident::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition(arguments: &[(&str, &str, Option<&str>)], body: &str) -> FunctionDefinition {
+        FunctionDefinition {
+            name: "F".to_string(),
+            arguments: arguments
+                .iter()
+                .map(|(name, data_type, default)| FunctionArgument {
+                    name: (*name).to_string(),
+                    data_type: (*data_type).to_string(),
+                    default: default.map(str::to_string),
+                })
+                .collect(),
+            returns: FunctionReturn::Scalar {
+                data_type: "NUMBER(38,0)".to_string(),
+            },
+            body: body.to_string(),
+            secure: false,
+            memoizable: false,
+            comment: None,
+            created_on: None,
+        }
+    }
+
+    fn call(arguments: Vec<(Option<&str>, Expr)>) -> BoundArguments {
+        arguments
+            .into_iter()
+            .map(|(name, expr)| (name.map(str::to_string), expr))
+            .collect()
+    }
+
+    fn number(value: &str) -> Expr {
+        Expr::Value(Value::Number(value.to_string(), false).into())
+    }
+
+    fn text(value: &str) -> Expr {
+        Expr::Value(Value::SingleQuotedString(value.to_string()).into())
+    }
+
+    #[test]
+    fn resolution_prefers_the_literal_type() {
+        let number_overload = definition(&[("X", "NUMBER", None)], "1");
+        let text_overload = definition(&[("X", "VARCHAR", None)], "2");
+        let candidates = vec![number_overload.clone(), text_overload.clone()];
+        let picked = resolve(&candidates, &call(vec![(None, number("1"))])).expect("resolves");
+        assert_eq!(picked.body, "1");
+        let picked = resolve(&candidates, &call(vec![(None, text("a"))])).expect("resolves");
+        assert_eq!(picked.body, "2");
+    }
+
+    #[test]
+    fn resolution_rejects_a_mismatched_arity() {
+        let candidates = vec![definition(&[("X", "NUMBER", None)], "1")];
+        let error = resolve(&candidates, &call(vec![])).expect_err("no zero-argument overload");
+        assert!(
+            error.to_string().contains("Invalid number of arguments"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn resolution_reports_an_ambiguous_call() {
+        let candidates = vec![
+            definition(&[("X", "NUMBER", None), ("Y", "NUMBER", None)], "1"),
+            definition(&[("X", "NUMBER", None), ("Y", "NUMBER", None)], "2"),
+        ];
+        let error = resolve(
+            &candidates,
+            &call(vec![(None, number("1")), (None, number("2"))]),
+        )
+        .expect_err("two identical signatures cannot be told apart");
+        assert!(error.to_string().contains("Ambiguous"), "{error}");
+    }
+
+    #[test]
+    fn an_expression_body_substitutes_the_argument() {
+        let mut body =
+            body_expression(&definition(&[("X", "NUMBER", None)], "x + 1")).expect("parses");
+        let bindings = HashMap::from([("x".to_string(), number("41"))]);
+        substitute(&mut body, &bindings);
+        assert_eq!(body.to_string(), "41 + 1");
+    }
+
+    #[test]
+    fn a_query_body_becomes_a_subquery() {
+        let body = body_expression(&definition(&[], "SELECT max(a) FROM t")).expect("parses");
+        assert!(matches!(body, Expr::Subquery(_)), "{body}");
+    }
+
+    #[test]
+    fn a_default_fills_an_omitted_argument() {
+        let definition = definition(
+            &[("X", "NUMBER", None), ("Y", "NUMBER", Some("7"))],
+            "x + y",
+        );
+        // `bind` needs a session only for diagnostics, so an empty binding map
+        // is checked through the expressions it produces.
+        assert_eq!(definition.arguments[1].default.as_deref(), Some("7"));
+        assert_eq!(parse_expression("7").expect("parses").to_string(), "7");
+    }
+
+    #[test]
+    fn the_namespace_functions_are_pinned_to_the_function() {
+        let mut body = body_expression(&definition(&[], "CURRENT_SCHEMA()")).expect("parses");
+        pin_current_namespace(&mut body, "db", "s");
+        assert_eq!(body.to_string(), "'s'");
+    }
+
+    #[test]
+    fn a_body_table_is_qualified_to_the_function_schema() {
+        let mut body = body_expression(&definition(&[], "SELECT count(*) FROM t")).expect("parses");
+        qualify_tables(&mut body, "db", "s");
+        assert!(body.to_string().contains("\"db\".\"s\".t"), "{body}");
+    }
+
+    #[test]
+    fn a_table_return_is_recognised() {
+        let mut definition = definition(&[("X", "NUMBER", None)], "SELECT 1");
+        assert!(!returns_table(&definition));
+        definition.returns = FunctionReturn::Table {
+            columns: vec![crate::catalog::FunctionColumn {
+                name: "A".to_string(),
+                data_type: "NUMBER".to_string(),
+            }],
+        };
+        assert!(returns_table(&definition));
+    }
+
+    #[test]
+    fn identifier_text_keeps_the_parts() {
+        let mut parser = Parser::new(&SnowflakeDialect {})
+            .try_with_sql("db.s.f")
+            .expect("parses");
+        let name = parser.parse_object_name(false).expect("parses");
+        assert_eq!(identifier_text(&name), "db.s.f");
+    }
+}

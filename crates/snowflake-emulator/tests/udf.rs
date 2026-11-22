@@ -693,3 +693,296 @@ async fn a_dropped_schema_takes_its_temporary_functions_too() {
     harness.exec("CREATE SCHEMA t").await;
     assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA t").await).is_empty());
 }
+
+#[tokio::test]
+async fn a_scalar_function_runs_where_a_expression_can() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION addone(x NUMBER) RETURNS NUMBER AS 'x + 1'")
+        .await;
+    // Projection, WHERE, ORDER BY and a nested call: the body is inlined, so it
+    // works wherever DataFusion plans an expression.
+    harness.exec("CREATE TABLE t (a NUMBER)").await;
+    harness.exec("INSERT INTO t VALUES (1), (2), (10)").await;
+    let result = harness
+        .exec("SELECT addone(a) AS b FROM t ORDER BY b")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["2".to_string()],
+            vec!["3".to_string()],
+            vec!["11".to_string()]
+        ]
+    );
+    let filtered = harness
+        .exec("SELECT a FROM t WHERE addone(a) > 2 ORDER BY a")
+        .await;
+    assert_eq!(
+        rows(&filtered),
+        vec![vec!["2".to_string()], vec!["10".to_string()]]
+    );
+    let nested = harness.exec("SELECT addone(addone(1)) AS b").await;
+    assert_eq!(rows(&nested), vec![vec!["3".to_string()]]);
+}
+
+#[tokio::test]
+async fn the_body_can_call_a_rewritten_builtin() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION padded(x VARCHAR) RETURNS VARCHAR AS 'LPAD(x, 5, ''0'')'")
+        .await;
+    let result = harness.exec("SELECT padded('ab') AS value").await;
+    assert_eq!(rows(&result), vec![vec!["000ab".to_string()]]);
+}
+
+#[tokio::test]
+async fn a_query_body_becomes_a_scalar_subquery() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE numbers (a NUMBER)").await;
+    harness
+        .exec("INSERT INTO numbers VALUES (1), (2), (3)")
+        .await;
+    harness
+        .exec("CREATE FUNCTION total() RETURNS NUMBER AS 'SELECT sum(a) FROM numbers'")
+        .await;
+    let result = harness.exec("SELECT total() AS t").await;
+    assert_eq!(rows(&result), vec![vec!["6".to_string()]]);
+}
+
+#[tokio::test]
+async fn a_body_table_resolves_in_the_functions_schema() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA helper").await;
+    harness.exec("CREATE TABLE helper.numbers (a NUMBER)").await;
+    harness.exec("INSERT INTO helper.numbers VALUES (7)").await;
+    harness
+        .exec("CREATE FUNCTION helper.seven() RETURNS NUMBER AS 'SELECT a FROM helper.numbers'")
+        .await;
+    let result = harness.exec("SELECT helper.seven() AS a").await;
+    assert_eq!(rows(&result), vec![vec!["7".to_string()]]);
+}
+
+#[tokio::test]
+async fn arguments_come_by_position_name_or_default() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE FUNCTION mix(x NUMBER, y VARCHAR, z NUMBER DEFAULT 10) \
+             RETURNS VARCHAR AS 'y || '':'' || to_varchar(x + z)'",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT mix(1, 'a') AS v").await),
+        vec![vec!["a:11".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT mix(1, 'a', 2) AS v").await),
+        vec![vec!["a:3".to_string()]]
+    );
+    // Named arguments, in any order.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT mix(z => 2, x => 1, y => 'b') AS v")
+                .await
+        ),
+        vec![vec!["b:3".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn overloading_picks_by_argument_type() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION kind(x NUMBER) RETURNS VARCHAR AS '''number'''")
+        .await;
+    harness
+        .exec("CREATE FUNCTION kind(x VARCHAR) RETURNS VARCHAR AS '''text'''")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT kind(1) AS k").await),
+        vec![vec!["number".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT kind('a') AS k").await),
+        vec![vec!["text".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_call_with_the_wrong_arity_says_so() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION two(x NUMBER, y NUMBER) RETURNS NUMBER AS 'x + y'")
+        .await;
+    let message = error(&mut harness, "SELECT two(1)").await;
+    assert!(message.contains("Invalid number of arguments"), "{message}");
+}
+
+#[tokio::test]
+async fn a_recursive_function_is_reported_not_looped() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION recurse(x NUMBER) RETURNS NUMBER AS 'recurse(x)'")
+        .await;
+    let message = error(&mut harness, "SELECT recurse(1)").await;
+    assert!(message.contains("recursion is not supported"), "{message}");
+}
+
+#[tokio::test]
+async fn current_schema_inside_a_body_is_the_functions_schema() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA helper").await;
+    harness
+        .exec("CREATE FUNCTION helper.where_am_i() RETURNS VARCHAR AS 'CURRENT_SCHEMA()'")
+        .await;
+    // The caller is in PUBLIC; the body sees the schema that holds the function.
+    let result = harness.exec("SELECT helper.where_am_i() AS s").await;
+    assert_eq!(rows(&result), vec![vec!["HELPER".to_string()]]);
+}
+
+#[tokio::test]
+async fn a_call_inside_a_view_is_expanded() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION doubled(x NUMBER) RETURNS NUMBER AS 'x * 2'")
+        .await;
+    harness.exec("CREATE TABLE base (a NUMBER)").await;
+    harness.exec("INSERT INTO base VALUES (21)").await;
+    harness
+        .exec("CREATE VIEW via_function AS SELECT doubled(a) AS b FROM base")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT b FROM via_function").await),
+        vec![vec!["42".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_temporary_function_shadows_at_the_call_site() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION pick(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT pick(1)").await),
+        vec![vec!["1".to_string()]]
+    );
+    harness
+        .exec("CREATE TEMP FUNCTION pick(x NUMBER) RETURNS NUMBER AS '2'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT pick(1)").await),
+        vec![vec!["2".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_table_function_call_says_it_is_not_implemented() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION tf(x NUMBER) RETURNS TABLE (a NUMBER) AS 'SELECT x'")
+        .await;
+    let message = error(&mut harness, "SELECT * FROM TABLE(tf(1))").await;
+    assert!(
+        message.contains("table functions are not implemented"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn calls_work_in_insert_update_and_delete() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION addone(x NUMBER) RETURNS NUMBER AS 'x + 1'")
+        .await;
+    harness.exec("CREATE TABLE t (a NUMBER)").await;
+    harness
+        .exec("INSERT INTO t VALUES (addone(1)), (addone(2))")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT a FROM t ORDER BY a").await),
+        vec![vec!["2".to_string()], vec!["3".to_string()]]
+    );
+    harness.exec("INSERT INTO t SELECT addone(10)").await;
+    harness.exec("UPDATE t SET a = addone(a)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT a FROM t ORDER BY a").await),
+        vec![
+            vec!["3".to_string()],
+            vec!["4".to_string()],
+            vec!["12".to_string()]
+        ]
+    );
+    // A call in a DELETE predicate: the delete is planned from that predicate,
+    // so the call has to be inlined before the plan chooses its shape.
+    let deleted = harness.exec("DELETE FROM t WHERE addone(a) > 4").await;
+    // 4 -> 5 and 12 -> 13 exceed 4; 3 -> 4 does not.
+    assert_eq!(rows(&deleted), vec![vec!["2".to_string()]]);
+    assert_eq!(
+        rows(&harness.exec("SELECT a FROM t ORDER BY a").await),
+        vec![vec!["3".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn an_argument_shadows_a_column_of_the_same_name() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE shadow (a NUMBER)").await;
+    harness.exec("INSERT INTO shadow VALUES (100)").await;
+    harness
+        .exec("CREATE FUNCTION twice(a NUMBER) RETURNS NUMBER AS 'a * 2'")
+        .await;
+    // `a` in the body is the argument, not the column.
+    let result = harness
+        .exec("SELECT twice(a) AS v, twice(1) AS w FROM shadow")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["200".to_string(), "2".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_reads_a_view_is_expanded_too() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base (a NUMBER)").await;
+    harness.exec("INSERT INTO base VALUES (5)").await;
+    harness
+        .exec("CREATE VIEW doubled AS SELECT a * 2 AS b FROM base")
+        .await;
+    // The body names a view; the view pass runs after the function pass and
+    // expands it, which is why expansion happens on both sides of it.
+    harness
+        .exec("CREATE FUNCTION from_view() RETURNS NUMBER AS 'SELECT b FROM doubled'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT from_view() AS v").await),
+        vec![vec!["10".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_call_in_a_merge_source_is_expanded() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION addone(x NUMBER) RETURNS NUMBER AS 'x + 1'")
+        .await;
+    harness.exec("CREATE TABLE target (id NUMBER)").await;
+    harness.exec("CREATE TABLE source (id NUMBER)").await;
+    harness.exec("INSERT INTO source VALUES (1), (2)").await;
+    let merge = harness
+        .try_exec(
+            "MERGE INTO target t USING (SELECT addone(id) AS id FROM source) s ON t.id = s.id \
+             WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+        )
+        .await;
+    match merge {
+        Ok(_) => assert_eq!(
+            rows(&harness.exec("SELECT id FROM target ORDER BY id").await),
+            vec![vec!["2".to_string()], vec!["3".to_string()]]
+        ),
+        Err(error) => panic!("MERGE with a user-defined call failed: {error}"),
+    }
+}

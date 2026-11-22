@@ -51,6 +51,7 @@ mod time_travel;
 mod transient_rewrite;
 mod tz_rewrite;
 mod tz_udf;
+mod udf_rewrite;
 mod update_from;
 mod window_rewrite;
 
@@ -1349,6 +1350,16 @@ impl Engine {
             Statement::Insert(insert) => self.execute_insert(session, insert, request).await,
             Statement::Update(update) => self.execute_update(session, update, request).await,
             Statement::Delete(delete) => {
+                // A user-defined call in the predicate has to be inlined before
+                // the delete is planned: the plan runs the predicate to choose
+                // its shape (nothing, everything, filtered, by identity).
+                let mut expanded = Statement::Delete(delete.clone());
+                Box::pin(udf_rewrite::expand(session, &mut expanded)).await?;
+                let Statement::Delete(delete) = &expanded else {
+                    return Err(EmulatorError::Sql(
+                        "the DELETE rewrite changed the statement".to_string(),
+                    ));
+                };
                 // DataFusion hands the table provider only the filters it could
                 // push into the scan; a subquery predicate or a predicate it
                 // folds to a constant leaves *no* filter, which deletes every
@@ -1399,6 +1410,16 @@ impl Engine {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
             }
             Statement::Merge(merge) => {
+                // A user-defined call in the source or the clauses is inlined
+                // before MERGE builds its plan, the same way the query path does.
+                let mut expanded = Statement::Merge(merge.clone());
+                Box::pin(udf_rewrite::expand(session, &mut expanded)).await?;
+                let Statement::Merge(merge) = &expanded else {
+                    return Err(EmulatorError::Sql(
+                        "the MERGE rewrite changed the statement".to_string(),
+                    ));
+                };
+
                 Box::pin(merge::execute(self, session, merge, request)).await
             }
             _ => {
@@ -4163,14 +4184,16 @@ impl Engine {
         }
         let mut statement = statement.clone();
         // The same normalisation as a real execution, so `DESCRIBE` sees views,
-        // Time Travel and the other query rewrites.
+        // user-defined functions, Time Travel and the other query rewrites.
         // Boxed: the rewrite future is large, and DESCRIBE runs inside the
         // engine's own call chain.
+        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         let registered =
             Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.rewrite_row_sources(session, &mut statement).await;
+        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         self.apply_json_rewrite(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
@@ -5220,11 +5243,16 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        // User-defined calls are expanded twice around the view pass: once
+        // before, so a body that reads a view is expanded by it, and once after,
+        // so a call written inside a view is expanded too (§5.7).
+        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         let registered = select_rewrite::rewrite_statement(session, &mut statement).await?;
         // Time Travel and RESULT_SCAN reads register temporary tables; they live
         // exactly as long as this statement.
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
         self.rewrite_row_sources(session, &mut statement).await;
+        Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_json_rewrite(session, &mut statement).await?;

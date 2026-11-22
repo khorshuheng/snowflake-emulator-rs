@@ -87,7 +87,8 @@ Implemented:
   (argument defaults, `RETURNS <type>` or `RETURNS TABLE (...)`), `DROP FUNCTION`,
   `SHOW [USER] FUNCTIONS`, and `DESCRIBE FUNCTION` — stored per schema and
   reported with Snowflake's columns, with `TEMP` functions scoped to the session.
-  Calling one is not implemented yet, and the other handler languages and
+  A scalar call inlines the body (projection, `WHERE`, `ORDER BY`, `INSERT`,
+  `UPDATE`, `DELETE`, `MERGE`); table functions, the other handler languages and
   external functions are rejected by name;
   see [docs/user-defined-functions.md](docs/user-defined-functions.md)
 - Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
@@ -136,9 +137,9 @@ Not implemented yet:
 - Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
   reach the same object, and two objects whose names differ only by case cannot
   coexist
-- Calling a user-defined function (the definition is stored, listed and
-  described; a call is still `Invalid function`), stored procedures, `CALL`,
-  tasks and pipes
+- Table functions (a `RETURNS TABLE` user-defined function is stored and
+  described, but calling one says so), stored procedures, `CALL`, tasks and
+  pipes
 - Privileges and roles beyond session display values
 - Snowflake-specific functions outside the semi-structured, date/time, string and
   aggregate families, and the Cortex AI aggregates (`AI_AGG`,
