@@ -89,6 +89,50 @@ If more of the HTTP layer needs Rust coverage, drive `routes::router(state)` wit
 `tower::oneshot` (already a dev-dependency) — that tests *our* encoding at about
 0.2 ms per request without a client.
 
+## Parallel lanes: the worktree pool
+
+A worktree created on the fly starts with an empty `target/`, so its first
+`make test` compiles DataFusion and links sixteen integration test binaries: ~8
+minutes and ~110 GB. Editing inline in the shared checkout instead avoids that
+build but lets two lanes collide in one working tree - which has already cost a
+`git add -A` that swept another lane's uncommitted files into a commit, and a
+commit that landed on a branch another lane had checked out.
+
+So there is a fixed pool, `tools/lane.sh`, with `$LANES` slots (default 2) under
+`$(dirname repo)/$(basename repo)-lanes/lane-N`, each on branch `lane/N` with a
+warm `target/` and `.venv`:
+
+```bash
+tools/lane.sh list                 # slot, branch, HEAD, dirty, size, holder
+tools/lane.sh acquire --name t196  # claim a free slot, reset it to main
+#   LANE_SLOT=/home/…/lane-1  LANE_BRANCH=lane/1  LANE_CLAIM=…
+cd $LANE_SLOT && …                 # work, commit, `make test` there
+tools/lane.sh release 1            # warns about commits not in main
+```
+
+A slot is claimed by an atomic `mkdir` under `.claims/`, so two lanes cannot
+take the same one; `acquire` resets the slot to `main` and refuses a dirty tree
+unless `--force` is given. `tools/lane.sh setup` creates missing slots and warms
+them (that is the only time the ~8 min build is paid again).
+
+Rules that keep the pool honest:
+
+- **One lane per slot.** Never `git switch` inside a tree you do not hold; that
+  is how a branch moved under a lane.
+- **The main checkout is for merging, not for a second lane.** Run `make test`
+  there after a merge to confirm the merged result; both are warm, so it is a
+  relink (~45 s).
+- **Stage explicit paths, never `git add -A`.** A slot can still hold a previous
+  lane's leftovers; a stray scratch test file in a tracked tree breaks
+  `make test` for whoever builds next.
+- **A lane that changed the toolchain configuration invalidates every slot.**
+  Cargo keys artifacts on `rustflags`, so after a `.cargo/config.toml` change
+  each slot rebuilds once - run `tools/lane.sh setup` again to pay it up front
+  rather than inside a lane's first turn.
+- Disk: a warm slot is ~110 GB, of which `target/debug/build` is ~96 GB. Setting
+  `CARGO_INCREMENTAL=0` in a slot saves ~14 GB and costs little when the edit is
+  a one-file change followed by a full relink anyway.
+
 ## When a test earns its place
 
 - One test per behaviour, at the layer that can observe it. A case that only
