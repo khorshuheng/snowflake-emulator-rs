@@ -23,10 +23,16 @@ pub enum EmulatorError {
     CheckViolation(String),
     #[error("Number out of representable range: {0}")]
     NumberOutOfRange(String),
+    #[error("Integer literal is out of representable range: {0}")]
+    IntegerLiteralOutOfRange(String),
     #[error("Division by zero")]
     DivisionByZero,
     #[error("Numeric value {0} is out of range")]
     NumericValueOutOfRange(String),
+    /// Snowflake's `100045 (22003)` for a function argument outside its domain,
+    /// e.g. `FACTORIAL(34)` ("34 is too large for factorial function").
+    #[error("Numeric value is out of range: {0}")]
+    NumericArgumentOutOfRange(String),
     #[error("Numeric value '{0}' is not recognized")]
     InvalidNumber(String),
     #[error("Boolean value '{0}' is not recognized")]
@@ -156,15 +162,17 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
-            Self::TextTooLong { .. } => "22001",
-            Self::DataFusion(error) if is_too_long(error) => "22001",
+            // Live Snowflake reports the length error as `100078 (22000)`.
+            Self::TextTooLong { .. } => "22000",
+            Self::DataFusion(error) if is_too_long(error) => "22000",
             Self::TableExists(_) => "42S01",
             Self::StageExists(_) => "42S01",
             Self::Unsupported(_) => "0A000",
             Self::NumberOutOfRange(_) => "22003",
+            Self::IntegerLiteralOutOfRange(_) => "42601",
             Self::NullInNonNullableColumn | Self::CheckViolation(_) => "22000",
             Self::DivisionByZero => "22012",
-            Self::NumericValueOutOfRange(_) => "22003",
+            Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
             Self::InvalidArgumentTypes { .. } => "42P13",
             Self::InvalidPredicate { .. } => "22000",
@@ -203,12 +211,14 @@ impl EmulatorError {
             Self::StageExists(_) => "002002",
             Self::Unsupported(_) => "001001",
             Self::NumberOutOfRange(_) => "100046",
+            Self::IntegerLiteralOutOfRange(_) => "001067",
             // Snowflake's "NULL result in a non-nullable column" and
             // "CHECK constraint is violated" codes.
             Self::NullInNonNullableColumn => "100072",
             Self::CheckViolation(_) => "100069",
             Self::DivisionByZero => "100051",
             Self::NumericValueOutOfRange(_) => "100039",
+            Self::NumericArgumentOutOfRange(_) => "100045",
             Self::InvalidNumber(_) => "100038",
             // Snowflake's "Boolean value … is not recognized".
             Self::InvalidBoolean(_) => "100037",
@@ -257,6 +267,7 @@ impl From<DataFusionError> for EmulatorError {
                     Self::NumberOutOfRange(_)
                     | Self::DivisionByZero
                     | Self::NumericValueOutOfRange(_)
+                    | Self::NumericArgumentOutOfRange(_)
                     | Self::InvalidNumber(_)
                     | Self::InvalidBoolean(_)
                     | Self::InvalidArgumentTypes { .. }

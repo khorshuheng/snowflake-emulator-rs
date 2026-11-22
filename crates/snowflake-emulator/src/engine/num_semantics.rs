@@ -66,21 +66,35 @@ fn cap(leading: i64, scale: i64) -> PrecisionScale {
     (precision as u8, scale as u8)
 }
 
-/// Snowflake's output scale for a function that takes an optional
-/// `scale_expr`: the argument clamped to `[0, input scale]`.
+/// Snowflake's output `(precision, scale)` for `ROUND`/`CEIL`/`FLOOR`/`TRUNC`.
 ///
-/// `CEIL(135.135)` (input scale 3, default argument 0) returns scale 0;
-/// `ROUND(135.135, 50)` is a no-op, so the scale stays 3.
-pub(crate) fn scale_arg_output(arg: i64, input_scale: u8) -> u8 {
-    arg.clamp(0, i64::from(input_scale)) as u8
-}
-
-/// Output precision for `CEIL`/`FLOOR`/`TRUNC`: one digit more than the input,
-/// for the carry (`9.9` → `10`).
-pub(crate) fn carry_output_precision(input_precision: u8) -> u8 {
-    input_precision
+/// Live Snowflake adds one precision digit for the carry *when rounding can
+/// produce one* — that is, when the requested scale is below the input scale —
+/// and otherwise returns the input type unchanged:
+///
+/// | input | call | output |
+/// |---|---|---|
+/// | `NUMBER(10,2)` | `ROUND(x)` | `NUMBER(11,0)` |
+/// | `NUMBER(10,2)` | `ROUND(x,1)` | `NUMBER(11,1)` |
+/// | `NUMBER(10,2)` | `ROUND(x,4)` | `NUMBER(10,2)` (no-op, no carry) |
+/// | `NUMBER(10,2)` | `ROUND(x,-2)` | `NUMBER(11,0)` |
+/// | `NUMBER(10,0)` | `ROUND(x,0)` | `NUMBER(10,0)` |
+///
+/// The same rule covers all four functions; `ROUND` is not special.
+pub(crate) fn rounding_output_type(
+    input_precision: u8,
+    input_scale: u8,
+    scale_argument: Option<i64>,
+) -> PrecisionScale {
+    let argument = scale_argument.unwrap_or(0);
+    if argument >= i64::from(input_scale) {
+        return (input_precision, input_scale);
+    }
+    let scale = argument.clamp(0, i64::from(input_scale)) as u8;
+    let precision = input_precision
         .saturating_add(1)
-        .min(crate::model::types::MAX_PRECISION)
+        .min(crate::model::types::MAX_PRECISION);
+    (precision.max(scale), scale)
 }
 
 /// `(precision, scale)` of a positional numeric literal, e.g. `"1000"` →
@@ -106,11 +120,12 @@ pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
 
     let significant_integer = integer.trim_start_matches('0').len() as u64;
     let scale = fraction.len() as u64;
-    let precision = significant_integer + scale;
+    // Snowflake counts the integer digit even when it is zero: `0.5` is
+    // `NUMBER(2,1)` and `0.0000000000001` is `NUMBER(14,13)`.
+    let precision = significant_integer.max(1) + scale;
     if precision > u64::from(MAX_PRECISION) || scale > u64::from(MAX_SCALE) {
         return None;
     }
-    // `0` is `NUMBER(1,0)`, not `NUMBER(0,0)`.
     let precision = precision.max(1);
     Some((precision as u8, scale as u8))
 }
@@ -122,9 +137,9 @@ pub(crate) enum PositionalNumber {
     NotExponent,
     /// It is an exponent literal whose positional form is a text string.
     Value(String),
-    /// It is an exponent literal that no `NUMBER` can hold (Snowflake raises
-    /// "Number out of representable range").
-    TooLarge,
+    /// It is an exponent literal that no `NUMBER` can hold, so Snowflake types
+    /// it as `FLOAT` (`1e40`, `1e308`, `1.2e-39` all report `FLOAT`).
+    Float,
 }
 
 /// Whether `text` is a plain decimal literal: optional sign, digits, optional
@@ -167,7 +182,7 @@ pub(crate) fn positional_number(text: &str) -> PositionalNumber {
         return PositionalNumber::NotExponent;
     };
     let Some(exponent) = exponent_after_sign(exponent) else {
-        return PositionalNumber::TooLarge;
+        return PositionalNumber::Float;
     };
     let negative = mantissa.starts_with('-');
 
@@ -177,11 +192,11 @@ pub(crate) fn positional_number(text: &str) -> PositionalNumber {
         None => (body, ""),
     };
     if integer.is_empty() && fraction.is_empty() {
-        return PositionalNumber::TooLarge;
+        return PositionalNumber::Float;
     }
     if !integer.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit())
     {
-        return PositionalNumber::TooLarge;
+        return PositionalNumber::Float;
     }
 
     let digits = format!("{integer}{fraction}");
@@ -198,7 +213,7 @@ pub(crate) fn positional_number(text: &str) -> PositionalNumber {
     let max_precision = i32::from(MAX_PRECISION);
     let max_scale = i32::from(MAX_SCALE);
     if precision > max_precision || scale > max_scale {
-        return PositionalNumber::TooLarge;
+        return PositionalNumber::Float;
     }
 
     let mut out = String::new();
@@ -293,17 +308,19 @@ mod tests {
     }
 
     #[test]
-    fn scale_argument_is_clamped_to_the_input_scale() {
-        assert_eq!(scale_arg_output(1, 3), 1);
-        assert_eq!(scale_arg_output(0, 3), 0);
-        assert_eq!(scale_arg_output(-2, 3), 0);
-        assert_eq!(scale_arg_output(50, 3), 3);
-    }
-
-    #[test]
-    fn ceil_floor_trunc_carry_one_digit() {
-        assert_eq!(carry_output_precision(3), 4);
-        assert_eq!(carry_output_precision(38), 38);
+    fn rounding_output_type_matches_live_snowflake() {
+        // NUMBER(10,2), measured with SYSTEM$TYPEOF on a live account.
+        assert_eq!(rounding_output_type(10, 2, None), (11, 0));
+        assert_eq!(rounding_output_type(10, 2, Some(1)), (11, 1));
+        assert_eq!(rounding_output_type(10, 2, Some(4)), (10, 2));
+        assert_eq!(rounding_output_type(10, 2, Some(-2)), (11, 0));
+        // NUMBER(10,0): no carry is possible at the input scale.
+        assert_eq!(rounding_output_type(10, 0, Some(0)), (10, 0));
+        assert_eq!(rounding_output_type(10, 0, Some(-1)), (11, 0));
+        // NUMBER(10,5) with a scale-2 argument.
+        assert_eq!(rounding_output_type(10, 5, Some(2)), (11, 2));
+        // The precision stays capped.
+        assert_eq!(rounding_output_type(38, 2, Some(0)), (38, 0));
     }
 
     #[test]
@@ -313,7 +330,8 @@ mod tests {
         assert_eq!(literal_precision_scale("10000"), Some((5, 0)));
         assert_eq!(literal_precision_scale("12.3"), Some((3, 1)));
         assert_eq!(literal_precision_scale("1.0"), Some((2, 1)));
-        assert_eq!(literal_precision_scale("0.0000000000001"), Some((13, 13)));
+        assert_eq!(literal_precision_scale("0.0000000000001"), Some((14, 13)));
+        assert_eq!(literal_precision_scale("0.5"), Some((2, 1)));
         assert_eq!(literal_precision_scale("0"), Some((1, 0)));
         assert_eq!(literal_precision_scale("-9.6"), Some((2, 1)));
         assert_eq!(literal_precision_scale("007"), Some((1, 0)));
@@ -338,11 +356,17 @@ mod tests {
     }
 
     #[test]
-    fn exponent_literals_beyond_number_38_are_rejected() {
-        // 41 digits, 309 digits, absurd, and a scale past 37 respectively.
-        assert_eq!(positional_number("1e40"), PositionalNumber::TooLarge);
-        assert_eq!(positional_number("1e308"), PositionalNumber::TooLarge);
-        assert_eq!(positional_number("1e999999"), PositionalNumber::TooLarge);
-        assert_eq!(positional_number("1e-39"), PositionalNumber::TooLarge);
+    fn exponent_literals_beyond_number_38_become_floats() {
+        // Live Snowflake types each of these as FLOAT rather than failing:
+        // 41 digits, 309 digits, an absurd exponent, and a scale past 37.
+        assert_eq!(positional_number("1e40"), PositionalNumber::Float);
+        assert_eq!(positional_number("1e308"), PositionalNumber::Float);
+        assert_eq!(positional_number("1e999999"), PositionalNumber::Float);
+        assert_eq!(positional_number("1e-39"), PositionalNumber::Float);
+        // 38 digits still fits.
+        assert_eq!(
+            positional_number("1e37"),
+            PositionalNumber::Value(format!("1{}", "0".repeat(37)))
+        );
     }
 }

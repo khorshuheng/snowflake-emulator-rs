@@ -903,7 +903,8 @@ fn number_label(text: &str) -> String {
     let positional = match positional_number(text) {
         PositionalNumber::NotExponent => text.to_string(),
         PositionalNumber::Value(value) => value,
-        PositionalNumber::TooLarge => return "NUMBER".to_string(),
+        // An exponent too large for a `NUMBER` is typed `FLOAT` by Snowflake.
+        PositionalNumber::Float => return "FLOAT".to_string(),
     };
     match literal_precision_scale(&positional) {
         Some((precision, scale)) => format!("NUMBER({precision},{scale})"),

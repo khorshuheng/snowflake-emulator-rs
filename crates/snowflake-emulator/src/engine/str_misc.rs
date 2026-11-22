@@ -10,7 +10,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int64Array};
+use datafusion::arrow::array::{Float64Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
@@ -34,9 +34,7 @@ pub enum MiscFunction {
     SoundexP123,
     ParseUrl,
     ParseIp,
-    /// `SYSTEM$TYPEOF(expr)`: the declared type, spelled the way Snowflake's
-    /// system function spells it (`sql-reference/functions/system_typeof`).
-    SystemTypeOf,
+    Translate,
 }
 
 impl MiscFunction {
@@ -49,7 +47,7 @@ impl MiscFunction {
             Self::SoundexP123 => "sf_misc_soundex_p123",
             Self::ParseUrl => "sf_misc_parse_url",
             Self::ParseIp => "sf_misc_parse_ip",
-            Self::SystemTypeOf => "sf_misc_system_typeof",
+            Self::Translate => "sf_misc_translate",
         }
     }
 
@@ -62,7 +60,7 @@ impl MiscFunction {
             "sf_misc_soundex_p123" => Self::SoundexP123,
             "sf_misc_parse_url" => Self::ParseUrl,
             "sf_misc_parse_ip" => Self::ParseIp,
-            "sf_misc_system_typeof" => Self::SystemTypeOf,
+            "sf_misc_translate" => Self::Translate,
             _ => return None,
         })
     }
@@ -74,7 +72,7 @@ impl MiscFunction {
             Self::RtrimmedLength | Self::Soundex | Self::SoundexP123 => (1, Some(1)),
             Self::ParseUrl => (1, Some(2)),
             Self::ParseIp => (1, Some(1)),
-            Self::SystemTypeOf => (1, Some(1)),
+            Self::Translate => (3, Some(3)),
         }
     }
 }
@@ -174,6 +172,46 @@ impl ScalarUDFImpl for MiscUdf {
                 }
                 text_output(output, &arrays[0])
             }
+            MiscFunction::Translate => {
+                // Snowflake needs one substitution character per source
+                // character; a longer target alphabet is an error rather than a
+                // silent truncation (probed: `TRANSLATE('abc','ab','xyz')` raises
+                // "String '(target alphabet)' is too long and would be
+                // truncated").
+                let sources = text_column(&arrays[0])?;
+                let froms = text_column(&arrays[1])?;
+                let tos = text_column(&arrays[2])?;
+                let mut output = Vec::with_capacity(length);
+                for row in 0..length {
+                    match (sources.value(row), froms.value(row), tos.value(row)) {
+                        (Some(source), Some(from), Some(to)) => {
+                            let from: Vec<char> = from.chars().collect();
+                            let to: Vec<char> = to.chars().collect();
+                            if to.len() > from.len() {
+                                return Err(crate::error::EmulatorError::too_long_datafusion(
+                                    "(target alphabet)",
+                                ));
+                            }
+                            let mut translated = String::with_capacity(source.len());
+                            for character in source.chars() {
+                                match from.iter().position(|candidate| *candidate == character) {
+                                    // A source character past the target alphabet
+                                    // is removed (`functions/translate`).
+                                    Some(index) => {
+                                        if let Some(replacement) = to.get(index) {
+                                            translated.push(*replacement);
+                                        }
+                                    }
+                                    None => translated.push(character),
+                                }
+                            }
+                            output.push(Some(translated));
+                        }
+                        _ => output.push(None),
+                    }
+                }
+                text_output(output, &arrays[0])
+            }
             MiscFunction::ParseUrl => {
                 let values = text_column(&arrays[0])?;
                 let permissive = opt_int_column(&arrays, 1)?;
@@ -198,70 +236,7 @@ impl ScalarUDFImpl for MiscUdf {
                 }
                 text_output(output, &arrays[0])
             }
-            MiscFunction::SystemTypeOf => {
-                // The answer is a property of the argument's *type*, so it is
-                // the same for every row.
-                let described = system_type_name(&arrays[0])?;
-                text_output(vec![Some(described); length], &arrays[0])
-            }
         }
-    }
-}
-
-/// Snowflake's `SYSTEM$TYPEOF` spelling for a value of this type.
-///
-/// The bracketed suffix is Snowflake's internal storage class. The examples on
-/// `functions/system_typeof` pin the cases this emulator can know from a type
-/// and a value: `NULL[LOB]`, `BOOLEAN[SB1]`, `VARCHAR(9)[LOB]`, and
-/// `NUMBER(1,0)[SB1]` / `NUMBER(5,0)[SB2]` / `NUMBER(11,0)[SB8]`. The `SB`
-/// suffix of a `NUMBER` follows the digits its precision allows (≤3 → SB1,
-/// ≤5 → SB2, ≤10 → SB4, else SB8), and a `VARCHAR` reports the longest value it
-/// was given, which is what the page's single-literal examples show.
-///
-/// Types outside that set are reported as unsupported rather than given an
-/// invented suffix; see `docs/logical-types.md`.
-fn system_type_name(array: &ArrayRef) -> Result<String> {
-    Ok(match array.data_type() {
-        DataType::Null => "NULL[LOB]".to_string(),
-        DataType::Boolean => "BOOLEAN[SB1]".to_string(),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            let values = text_column(array)?;
-            let length = (0..array.len())
-                .filter_map(|row| values.value(row))
-                .map(|value| value.chars().count())
-                .max()
-                .unwrap_or(0);
-            format!("VARCHAR({length})[LOB]")
-        }
-        DataType::Decimal128(precision, scale) => {
-            format!(
-                "NUMBER({precision},{scale})[{}]",
-                number_storage(*precision)
-            )
-        }
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            "NUMBER(38,0)[SB8]".to_string()
-        }
-        DataType::Float32 | DataType::Float64 => "FLOAT[SB8]".to_string(),
-        other => {
-            return Err(crate::error::EmulatorError::Unsupported(format!(
-                "SYSTEM$TYPEOF of {other}"
-            ))
-            .into());
-        }
-    })
-}
-
-/// The `SB` storage class a `NUMBER` of this precision is stored in.
-///
-/// Public so `str_rewrite` can spell a numeric *literal's* type at rewrite time,
-/// where the precision is still visible.
-pub(crate) fn number_storage(precision: u8) -> &'static str {
-    match precision {
-        0..=3 => "SB1",
-        4..=5 => "SB2",
-        6..=10 => "SB4",
-        _ => "SB8",
     }
 }
 
@@ -542,7 +517,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         MiscFunction::SoundexP123,
         MiscFunction::ParseUrl,
         MiscFunction::ParseIp,
-        MiscFunction::SystemTypeOf,
+        MiscFunction::Translate,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(MiscUdf { function }))
@@ -554,6 +529,7 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         MiscFunction::EditDistance | MiscFunction::RtrimmedLength => SnowflakeType::Integer,
         MiscFunction::JaroWinkler => SnowflakeType::Float,
         MiscFunction::ParseUrl | MiscFunction::ParseIp => SnowflakeType::Object,
+        MiscFunction::Translate => SnowflakeType::Text { length: None },
         _ => SnowflakeType::Text { length: None },
     })
 }

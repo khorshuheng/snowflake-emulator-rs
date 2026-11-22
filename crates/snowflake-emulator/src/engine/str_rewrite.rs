@@ -342,16 +342,6 @@ fn convert_call(function: &datafusion::sql::sqlparser::ast::Function, name: &str
 /// Similarity, phonetic and URL/IP parsers live in [`super::str_misc`].
 fn misc_function(function: &datafusion::sql::sqlparser::ast::Function, name: &str) -> Option<Expr> {
     use super::str_misc::MiscFunction;
-    // `SYSTEM$TYPEOF` reports a literal's own precision, which is only visible
-    // here: by plan time a `1` is whatever Arrow type the planner picked. For
-    // anything that is not a literal the UDF reads the planned type.
-    if name == "SYSTEM$TYPEOF" {
-        let args = plain_args(function)?;
-        if let Some(constant) = args.first().and_then(system_typeof_literal) {
-            return Some(constant);
-        }
-        return Some(function_expr(MiscFunction::SystemTypeOf.name(), args));
-    }
     let target = match name {
         "EDITDISTANCE" => MiscFunction::EditDistance,
         "JAROWINKLER_SIMILARITY" => MiscFunction::JaroWinkler,
@@ -360,6 +350,7 @@ fn misc_function(function: &datafusion::sql::sqlparser::ast::Function, name: &st
         "SOUNDEX_P123" => MiscFunction::SoundexP123,
         "PARSE_URL" => MiscFunction::ParseUrl,
         "PARSE_IP" => MiscFunction::ParseIp,
+        "TRANSLATE" => MiscFunction::Translate,
         _ => return None,
     };
     let args = plain_args(function)?;
@@ -387,50 +378,6 @@ fn plain_args(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Ve
             _ => None,
         })
         .collect()
-}
-
-/// `SYSTEM$TYPEOF(<literal>)` as the constant string the page shows.
-///
-/// `functions/system_typeof`: `1` is `NUMBER(1,0)[SB1]`, `10000` is
-/// `NUMBER(5,0)[SB2]`, `1e10` is `NUMBER(11,0)[SB8]`, `'something'` is
-/// `VARCHAR(9)[LOB]` and `NULL` is `NULL[LOB]`.
-fn system_typeof_literal(expr: &Expr) -> Option<Expr> {
-    use super::num_semantics::{PositionalNumber, literal_precision_scale, positional_number};
-    let text = match expr {
-        Expr::Value(value) => match &value.value {
-            Value::Null => "NULL[LOB]".to_string(),
-            Value::Boolean(_) => "BOOLEAN[SB1]".to_string(),
-            Value::SingleQuotedString(text) => format!("VARCHAR({})[LOB]", text.chars().count()),
-            Value::Number(text, _) => number_literal_type(text)?,
-            _ => return None,
-        },
-        Expr::UnaryOp {
-            op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
-            expr: inner,
-        } => match inner.as_ref() {
-            Expr::Value(value) => match &value.value {
-                Value::Number(text, _) => number_literal_type(&format!("-{text}"))?,
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
-    };
-    fn number_literal_type(text: &str) -> Option<String> {
-        let positional = match positional_number(text) {
-            PositionalNumber::NotExponent => text.to_string(),
-            PositionalNumber::Value(value) => value,
-            PositionalNumber::TooLarge => return None,
-        };
-        let (precision, scale) = literal_precision_scale(&positional)?;
-        Some(format!(
-            "NUMBER({precision},{scale})[{}]",
-            super::str_misc::number_storage(precision)
-        ))
-    }
-    Some(Expr::Value(ValueWithSpan::from(Value::SingleQuotedString(
-        text,
-    ))))
 }
 
 /// Build the call for a `LIKE`/`ILIKE` node, expanding `LIKE ANY (…)`.

@@ -369,19 +369,21 @@ def test_show_columns_reports_semi_structured_types(connection):
     )
     cursor.execute("SHOW COLUMNS IN TABLE show_semi")
     rows = cursor.fetchall()
+    # The live shape: 13 columns, lower-case names, `null?` as text.
     assert [column.name for column in cursor.description] == [
-        "TABLE_NAME",
-        "SCHEMA_NAME",
-        "COLUMN_NAME",
-        "DATA_TYPE",
-        "NULL?",
-        "DEFAULT",
-        "KIND",
-        "EXPRESSION",
-        "COMMENT",
-        "DATABASE_NAME",
-        "AUTOINCREMENT",
-        "SCHEMA_EVOLUTION_RECORD",
+        "table_name",
+        "schema_name",
+        "column_name",
+        "data_type",
+        "null?",
+        "default",
+        "kind",
+        "expression",
+        "comment",
+        "database_name",
+        "autoincrement",
+        "schema_evolution_record",
+        "write_default",
     ]
     data_types = {row[2]: json.loads(row[3]) for row in rows}
     assert data_types["V"] == {"type": "VARIANT", "nullable": True}
@@ -396,7 +398,8 @@ def test_show_columns_reports_semi_structured_types(connection):
     assert data_types["S"] == {
         "type": "TEXT",
         "length": 20,
-        "byteLength": 20,
+        # Snowflake reserves four bytes per character.
+        "byteLength": 80,
         "nullable": True,
         "fixed": False,
     }
@@ -479,10 +482,10 @@ def test_show_columns_missing_table_and_boolean_null(connection):
         cursor.execute("SHOW COLUMNS IN TABLE no_such_table")
     assert "does not exist" in str(error.value)
 
-    cursor.execute("CREATE OR REPLACE TABLE show_bool (v VARIANT)")
+    cursor.execute("CREATE OR REPLACE TABLE show_bool (v VARIANT NOT NULL)")
     cursor.execute("SHOW COLUMNS IN TABLE show_bool")
-    assert cursor.description[4].name == "NULL?"
-    assert cursor.fetchall()[0][4] is True
+    assert cursor.description[4].name == "null?"
+    assert cursor.fetchall()[0][4] == "NOT_NULL"
 
 
 def test_object_constructors_accept_no_arguments(connection):

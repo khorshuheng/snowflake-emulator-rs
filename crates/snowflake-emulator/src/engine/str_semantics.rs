@@ -97,22 +97,24 @@ pub fn right_chars(s: &str, n: i64) -> &str {
 /// contract: `functions/insert` documents the ranges but not the out-of-range
 /// result, so this reports an error rather than guessing
 /// (see `docs/string-functions.md` §12).
-pub fn insert_replace(base: &str, pos: i64, len: i64, insert: &str) -> Result<String, String> {
+/// `INSERT(base, pos, len, insert)`, with Snowflake's clamping rather than
+/// errors (probed: `INSERT('abc', 0, 1, 'X')` is `'Xabc'`, `INSERT('abc', 2, 5,
+/// 'X')` is `'aX'`, `INSERT('abc', 2, -1, 'X')` is `'aXabc'`):
+///
+/// - a position at or before the first character prepends and deletes nothing;
+/// - otherwise the replaced range is `[pos-1, pos-1+len)`, clamped to the string,
+///   so a length past the end stops there and a negative length removes nothing
+///   before the insertion point.
+pub fn insert_replace(base: &str, pos: i64, len: i64, insert: &str) -> String {
     let total = char_count(base);
-    if pos < 1 || pos > total + 1 {
-        return Err(format!(
-            "INSERT position {pos} is out of range for a string of {total} characters"
-        ));
+    if pos <= 0 {
+        return format!("{insert}{base}");
     }
-    if len < 0 || len > total - (pos - 1) {
-        return Err(format!(
-            "INSERT length {len} is out of range at position {pos} of a string of {total} characters"
-        ));
-    }
-    let suffix_start = pos - 1 + len;
-    let head = slice_chars(base, 0, pos - 1);
-    let tail = slice_chars(base, suffix_start, total);
-    Ok(format!("{head}{insert}{tail}"))
+    let start = (pos - 1).min(total);
+    let end = start.saturating_add(len).clamp(0, total);
+    let head = slice_chars(base, 0, start);
+    let tail = slice_chars(base, end, total);
+    format!("{head}{insert}{tail}")
 }
 
 /// Substring by character range, saturating at the string bounds.
@@ -466,23 +468,26 @@ mod tests {
 
     #[test]
     fn insert_replaces_within_the_string() {
-        assert_eq!(insert_replace("abcdef", 2, 3, "XY",).unwrap(), "aXYef");
-        assert_eq!(insert_replace("abcdef", 1, 0, "XY").unwrap(), "XYabcdef");
-        assert_eq!(insert_replace("abcdef", 7, 0, "XY").unwrap(), "abcdefXY");
-        assert_eq!(insert_replace("abcdef", 1, 6, "").unwrap(), "");
+        assert_eq!(insert_replace("abcdef", 2, 3, "XY"), "aXYef");
+        assert_eq!(insert_replace("abcdef", 1, 0, "XY"), "XYabcdef");
+        assert_eq!(insert_replace("abcdef", 7, 0, "XY"), "abcdefXY");
+        assert_eq!(insert_replace("abcdef", 1, 6, ""), "");
     }
 
+    /// Snowflake clamps rather than failing; these are the live answers.
     #[test]
-    fn insert_rejects_out_of_range_arguments() {
-        assert!(insert_replace("abcdef", 0, 0, "x").is_err());
-        assert!(insert_replace("abcdef", 8, 0, "x").is_err());
-        assert!(insert_replace("abcdef", 1, -1, "x").is_err());
-        assert!(insert_replace("abcdef", 5, 3, "x").is_err());
+    fn insert_clamps_out_of_range_arguments() {
+        assert_eq!(insert_replace("abc", 0, 1, "X"), "Xabc");
+        assert_eq!(insert_replace("abc", -1, 1, "X"), "Xabc");
+        assert_eq!(insert_replace("abc", 4, 1, "X"), "abcX");
+        assert_eq!(insert_replace("abc", 5, 0, "X"), "abcX");
+        assert_eq!(insert_replace("abc", 2, 5, "X"), "aX");
+        assert_eq!(insert_replace("abc", 2, -1, "X"), "aXabc");
     }
 
     #[test]
     fn insert_counts_characters_not_bytes() {
-        assert_eq!(insert_replace("héllo", 2, 1, "e").unwrap(), "hello");
+        assert_eq!(insert_replace("héllo", 2, 1, "e"), "hello");
     }
 
     #[test]

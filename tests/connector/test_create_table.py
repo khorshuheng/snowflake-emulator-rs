@@ -47,7 +47,8 @@ def test_column_metadata_roundtrip(connection):
     assert columns["ID"][3] == "N"  # null?
     assert columns["QTY"][4] == "5"  # default
     assert columns["LABEL"][9] == "the label"  # comment
-    assert columns["SEQ"][4].startswith("AUTOINCREMENT START 10 INCREMENT 2")
+    # Live Snowflake renders the identity clause as IDENTITY … [NO]ORDER.
+    assert columns["SEQ"][4] == "IDENTITY START 10 INCREMENT 2 NOORDER"
 
     # Omitting an AUTOINCREMENT column generates the next sequence value.
     cursor.execute("INSERT INTO meta_t (id) VALUES (1), (2)")
@@ -190,7 +191,7 @@ def test_ctas_empty_result_creates_table(connection):
     cursor.execute("CREATE OR REPLACE TABLE empty_t AS SELECT 1 AS x WHERE 1 = 0")
     cursor.execute("SELECT * FROM empty_t")
     assert cursor.fetchall() == []
-    assert describe(cursor, "empty_t")["X"][1] == "NUMBER(38,0)"
+    assert describe(cursor, "empty_t")["X"][1] == "NUMBER(1,0)"
 
 
 
@@ -328,8 +329,10 @@ def test_ctas_column_list_without_types(connection):
     cursor.execute("CREATE TABLE ctas_names (p, q) AS SELECT 1, 'abc'")
     columns = describe(cursor, "ctas_names")
     assert list(columns) == ["P", "Q"]
-    assert columns["P"][1] == "NUMBER(38,0)"
-    assert columns["Q"][1] == "VARCHAR(16777216)"
+    # A CTAS takes each column's type from the query, and a literal is typed by
+    # its own digits (live Snowflake: `NUMBER(1,0)` and `VARCHAR(3)`).
+    assert columns["P"][1] == "NUMBER(1,0)"
+    assert columns["Q"][1] == "VARCHAR(3)"
     cursor.execute("SELECT * FROM ctas_names")
     assert cursor.fetchall() == [(1, "abc")]
 

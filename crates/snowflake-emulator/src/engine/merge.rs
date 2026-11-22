@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BooleanArray, Int64Array, RecordBatch};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, Merge, MergeAction, MergeClauseKind, MergeInsertKind, ObjectName,
@@ -651,15 +651,27 @@ fn has_conflict(result: &QueryResult, column: &str) -> bool {
     false
 }
 
+/// The action code column, as `Int64`.
+///
+/// The code is an internal marker, but it travels through the user-visible SQL
+/// layer, where a literal projection is typed as Snowflake's `NUMBER(p,0)` (a
+/// decimal). Reading it through a cast keeps the marker readable however the
+/// plan represents it.
+fn action_codes(batch: &RecordBatch, action: &str) -> Option<Int64Array> {
+    let column = batch.column_by_name(action)?;
+    if matches!(column.data_type(), DataType::Int64) {
+        return column.as_any().downcast_ref::<Int64Array>().cloned();
+    }
+    let casted = datafusion::arrow::compute::cast(column, &DataType::Int64).ok()?;
+    casted.as_any().downcast_ref::<Int64Array>().cloned()
+}
+
 fn counts(result: &QueryResult, action: &str) -> Result<(u64, u64, u64), EmulatorError> {
     let mut inserted = 0u64;
     let mut updated = 0u64;
     let mut deleted = 0u64;
     for batch in &result.batches {
-        let Some(values) = batch
-            .column_by_name(action)
-            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-        else {
+        let Some(values) = action_codes(batch, action) else {
             return Err(unsupported("the action column is missing from the plan"));
         };
         for value in values.iter().flatten() {
@@ -691,10 +703,7 @@ async fn write_back(
 ) -> Result<(), EmulatorError> {
     let mut written = Vec::new();
     for batch in batches {
-        let Some(values) = batch
-            .column_by_name(action)
-            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-        else {
+        let Some(values) = action_codes(batch, action) else {
             return Err(unsupported("the action column is missing from the plan"));
         };
         // `WHEN MATCHED … THEN DELETE` rows are dropped here; everything else is
