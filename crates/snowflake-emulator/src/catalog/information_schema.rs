@@ -608,6 +608,20 @@ fn timestamp(name: &str) -> Field {
 }
 
 fn build_batch(schema: &SchemaRef, rows: Vec<Vec<Value>>) -> DfResult<RecordBatch> {
+    // Every row builder in this file emits one value per field of `schema`, in
+    // order. A short row would be padded with NULLs and a long one truncated, so
+    // a builder that misses a field is reported here instead of surfacing as a
+    // column that is quietly always empty.
+    if let Some(width) = rows
+        .iter()
+        .map(Vec::len)
+        .find(|width| *width != schema.fields().len())
+    {
+        return Err(datafusion::error::DataFusionError::Internal(format!(
+            "information-schema row has {width} values for {} fields",
+            schema.fields().len()
+        )));
+    }
     let mut arrays = Vec::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
         let values = rows
@@ -960,55 +974,57 @@ fn information_schema_column_row(
     let snowflake_type = snowflake_type_for_arrow(field.data_type());
     let (precision, scale) = snowflake_type.precision_scale();
     let datetime_precision = snowflake_type.fractional_precision();
+    // Same 47-field shape as [`column_row`], for the columns of
+    // `INFORMATION_SCHEMA`'s own views: ordinary view columns (no default, no
+    // identity), so the `IDENTITY_*` fields stay NULL.
     json!([
-        database.name.to_uppercase(),
-        "INFORMATION_SCHEMA",
-        view.name(),
-        field.name().to_uppercase(),
-        ordinal as i64,
-        Value::Null,
-        "YES",
-        snowflake_type.sql_type(),
-        Value::Null,
-        Value::Null,
-        precision.map_or(Value::Null, Value::from),
-        10,
-        scale,
-        datetime_precision.map_or(Value::Null, Value::from),
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        "NO",
-        "NO",
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        Value::Null,
-        "COLUMN",
+        database.name.to_uppercase(),                        // 1 TABLE_CATALOG
+        "INFORMATION_SCHEMA",                                // 2 TABLE_SCHEMA
+        view.name(),                                         // 3 TABLE_NAME
+        field.name().to_uppercase(),                         // 4 COLUMN_NAME
+        ordinal as i64,                                      // 5 ORDINAL_POSITION
+        Value::Null,                                         // 6 COLUMN_DEFAULT
+        "YES",                                               // 7 IS_NULLABLE
+        snowflake_type.sql_type(),                           // 8 DATA_TYPE
+        Value::Null,                                         // 9 CHARACTER_MAXIMUM_LENGTH
+        Value::Null,                                         // 10 CHARACTER_OCTET_LENGTH
+        precision.map_or(Value::Null, Value::from),          // 11 NUMERIC_PRECISION
+        10,                                                  // 12 NUMERIC_PRECISION_RADIX
+        scale,                                               // 13 NUMERIC_SCALE
+        datetime_precision.map_or(Value::Null, Value::from), // 14 DATETIME_PRECISION
+        Value::Null,                                         // 15 INTERVAL_TYPE
+        Value::Null,                                         // 16 INTERVAL_PRECISION
+        Value::Null,                                         // 17 CHARACTER_SET_CATALOG
+        Value::Null,                                         // 18 CHARACTER_SET_SCHEMA
+        Value::Null,                                         // 19 CHARACTER_SET_NAME
+        Value::Null,                                         // 20 COLLATION_CATALOG
+        Value::Null,                                         // 21 COLLATION_SCHEMA
+        Value::Null,                                         // 22 COLLATION_NAME
+        Value::Null,                                         // 23 DOMAIN_CATALOG
+        Value::Null,                                         // 24 DOMAIN_SCHEMA
+        Value::Null,                                         // 25 DOMAIN_NAME
+        Value::Null,                                         // 26 UDT_CATALOG
+        Value::Null,                                         // 27 UDT_SCHEMA
+        Value::Null,                                         // 28 UDT_NAME
+        Value::Null,                                         // 29 SCOPE_CATALOG
+        Value::Null,                                         // 30 SCOPE_SCHEMA
+        Value::Null,                                         // 31 SCOPE_NAME
+        Value::Null,                                         // 32 MAXIMUM_CARDINALITY
+        Value::Null,                                         // 33 DTD_IDENTIFIER
+        "NO",                                                // 34 IS_SELF_REFERENCING
+        "NO",                                                // 35 IS_IDENTITY
+        Value::Null,                                         // 36 IDENTITY_GENERATION
+        Value::Null,                                         // 37 IDENTITY_START
+        Value::Null,                                         // 38 IDENTITY_INCREMENT
+        Value::Null,                                         // 39 IDENTITY_MAXIMUM
+        Value::Null,                                         // 40 IDENTITY_MINIMUM
+        Value::Null,                                         // 41 IDENTITY_CYCLE
+        Value::Null,                                         // 42 IDENTITY_ORDERED
+        Value::Null,                                         // 43 SCHEMA_EVOLUTION_RECORD
+        Value::Null,                                         // 44 COMMENT
+        Value::Null,                                         // 45 DATA_TYPE_ALIAS
+        Value::Null,                                         // 46 EXPRESSION
+        "COLUMN",                                            // 47 KIND
     ])
     .as_array()
     .cloned()
@@ -1018,5 +1034,34 @@ fn information_schema_column_row(
 impl fmt::Display for InfoSchemaView {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row builder that emits the wrong number of values must fail the scan.
+    /// `build_batch` used to pad a short row with NULLs and drop the tail of a long
+    /// one, which is how a 48-value `COLUMNS` row went unnoticed.
+    #[test]
+    fn a_row_of_the_wrong_width_is_refused() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let error = build_batch(
+            &schema,
+            vec![vec![
+                Value::from("a"),
+                Value::from("b"),
+                Value::from("extra"),
+            ]],
+        )
+        .expect_err("a three-value row for two fields must be refused");
+        assert!(
+            error.to_string().contains("3 values for 2 fields"),
+            "{error}"
+        );
     }
 }
