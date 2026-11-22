@@ -12,7 +12,7 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    DataType, ExactNumberInfo, Expr, Ident, ObjectName, Statement, VisitMut, VisitorMut,
+    DataType, ExactNumberInfo, Expr, Statement, VisitMut, VisitorMut,
 };
 
 pub fn rewrite_statement(statement: &mut Statement) {
@@ -166,15 +166,6 @@ fn plain_args(function: &datafusion::sql::sqlparser::ast::Function) -> Option<Ve
             _ => None,
         })
         .collect()
-}
-
-/// Unused today, kept so `Ident`/`ObjectName` stay imported for the match above.
-#[allow(
-    dead_code,
-    reason = "the signature is what keeps `ObjectName` and `Ident` imported for the match above"
-)]
-fn last_ident(name: &ObjectName) -> Option<&Ident> {
-    name.0.last().and_then(|part| part.as_ident())
 }
 
 #[cfg(test)]

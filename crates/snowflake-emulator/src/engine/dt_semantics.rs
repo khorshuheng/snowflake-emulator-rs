@@ -287,7 +287,11 @@ pub fn last_day_of_month(date: NaiveDate) -> NaiveDate {
     } else {
         (year, month + 1)
     };
-    NaiveDate::from_ymd_opt(year, month, 1).unwrap() - Days::new(1)
+    // The day before the first of the next month; December of the last year a
+    // `NaiveDate` can hold has no successor, and its month ends at the calendar's
+    // end.
+    NaiveDate::from_ymd_opt(year, month, 1)
+        .map_or(NaiveDate::MAX, |first_of_next| first_of_next - Days::new(1))
 }
 
 /// `ADD_MONTHS` / `DATEADD(month, …)`.

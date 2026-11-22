@@ -12,8 +12,14 @@
 //! `DIMENSIONS` / `WHERE`. Ignored because they do not affect results: `LABELS`,
 //! `WITH SYNONYMS`, `TAG`, and the AI/Cortex clauses. Not supported: window
 //! function metrics, `NON ADDITIVE BY`, and `USING (relationship)`.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "the expansion parses generated SQL and a panic here would be a 500 on a user statement"
+)]
 
-use datafusion::sql::sqlparser::ast::{Expr, SelectItem, TableFactor, TableWithJoins};
+use datafusion::sql::sqlparser::ast::{Expr, TableFactor};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
@@ -788,8 +794,10 @@ pub async fn expand(session: &Session, factor: &mut TableFactor) -> Result<(), E
                 "semantic view '{view}' produced invalid SQL: {error}"
             ))
         })?;
-    let datafusion::sql::sqlparser::ast::Statement::Query(query) =
-        statements.into_iter().next().expect("one statement")
+    let datafusion::sql::sqlparser::ast::Statement::Query(query) = statements
+        .into_iter()
+        .next()
+        .ok_or_else(|| EmulatorError::Sql("semantic view expansion failed".to_string()))?
     else {
         return Err(EmulatorError::Sql(
             "semantic view expansion failed".to_string(),
@@ -800,8 +808,12 @@ pub async fn expand(session: &Session, factor: &mut TableFactor) -> Result<(), E
             "semantic view expansion failed".to_string(),
         ));
     };
-    let TableFactor::Derived { subquery, .. } =
-        inner.from.into_iter().next().expect("one table").relation
+    let TableFactor::Derived { subquery, .. } = inner
+        .from
+        .into_iter()
+        .next()
+        .ok_or_else(|| EmulatorError::Sql("semantic view expansion failed".to_string()))?
+        .relation
     else {
         return Err(EmulatorError::Sql(
             "semantic view expansion failed".to_string(),
@@ -1021,14 +1033,4 @@ fn resolve(name: &str, session: &Session) -> Result<(String, String, String), Em
             return Err(EmulatorError::InvalidIdentifier(name.to_string()));
         }
     })
-}
-
-/// `SELECT … FROM SEMANTIC_VIEW(…)` is planned as a table; the projection of the
-/// expanded derived table is `SelectItem`s of the requested names.
-#[allow(
-    dead_code,
-    reason = "the parameter types are what keeps `SelectItem` and `TableWithJoins` imported"
-)]
-fn unused(items: &[SelectItem], tables: &[TableWithJoins]) {
-    let _ = (items, tables);
 }
