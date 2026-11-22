@@ -810,3 +810,58 @@ async fn a_unicode_or_oversized_parameter_is_answered_not_fatal() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// A binary *expression* used to be declared `text` and then rendered by the
+/// text branch, so the cell came out as the array's `Debug` output
+/// (`BinaryArray[…]`) under a `text` column type. Only a `BINARY` column worked.
+#[tokio::test]
+async fn a_binary_expression_reports_its_type_and_renders_as_a_binary_cell() {
+    let server = server(AuthConfig::default()).await;
+
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "SELECT TO_BINARY('AB', 'HEX') AS b"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value["resultSetMetaData"]["rowType"][0]["type"], "binary",
+        "a BINARY value must not be reported as text"
+    );
+    assert_eq!(value["data"][0][0], "AB");
+
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({
+            "statement": "SELECT TO_BINARY('AB', 'HEX') AS b, TRY_TO_BINARY('AB', 'HEX') AS t",
+            "parameters": {"BINARY_OUTPUT_FORMAT": "BASE64"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let row_type = value["resultSetMetaData"]["rowType"].as_array().unwrap();
+    assert_eq!(row_type[0]["type"], "binary");
+    assert_eq!(row_type[1]["type"], "binary");
+    assert_eq!(value["data"][0][0], "qw==");
+    assert_eq!(value["data"][0][1], "qw==");
+
+    // The codec family that already reported `binary` keeps working, so the fix
+    // did not key on one function name.
+    let (status, value) = call(
+        &server.app,
+        Method::POST,
+        "/api/v2/statements",
+        None,
+        json!({"statement": "SELECT HEX_DECODE_BINARY('AB') AS b"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["resultSetMetaData"]["rowType"][0]["type"], "binary");
+    assert_eq!(value["data"][0][0], "AB");
+}

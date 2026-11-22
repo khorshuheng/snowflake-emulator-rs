@@ -1346,6 +1346,13 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
             Some(SnowflakeType::Array)
         }
+        // `TO_BINARY`/`TRY_TO_BINARY` return an Arrow `Binary` array; declaring
+        // them TEXT made the wire metadata lie twice over - a `binary` column was
+        // reported as `text`, and the text branch of the rowset encoder then
+        // rendered the array's `Debug` output (`BinaryArray[…]`) as the cell.
+        StrFunction::ToBinary | StrFunction::TryToBinary => {
+            Some(SnowflakeType::Binary { length: None })
+        }
         _ => Some(SnowflakeType::Text { length: None }),
     }
 }
