@@ -1678,3 +1678,66 @@ async fn copy_into_from_query_reads_session_variables() {
         vec![vec!["2".to_string()], vec!["3".to_string()]]
     );
 }
+
+/// `ALTER STAGE … SET FILE_FORMAT / COMMENT` rewrites the sidecar in place: the
+/// next read uses the new format, `DESCRIBE` reports it, and the clauses the
+/// emulator cannot honour are rejected by name.
+#[tokio::test]
+async fn alter_stage_rewrites_the_sidecar() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE STAGE alter_s FILE_FORMAT = (TYPE = CSV) COMMENT = 'before'")
+        .await;
+
+    let value_of = |result: &QueryResult, key: &str| {
+        rows(result)
+            .into_iter()
+            .find(|row| row[1] == key)
+            .map(|row| row[3].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value_of(&harness.exec("DESCRIBE STAGE alter_s").await, "TYPE"), "CSV");
+
+    // The sidecar is rewritten in place: the new format replaces the old one, and
+    // it survives a restart because the sidecar is what the catalog reloads.
+    harness
+        .exec("ALTER STAGE alter_s SET FILE_FORMAT = (TYPE = JSON)")
+        .await;
+    let described = harness.exec("DESCRIBE STAGE alter_s").await;
+    assert_eq!(value_of(&described, "TYPE"), "JSON");
+    assert_eq!(value_of(&described, "SKIP_HEADER"), "0", "the old options are gone");
+
+    let mut restarted = harness.restart().await;
+    let after_restart = restarted.exec("DESCRIBE STAGE alter_s").await;
+    assert_eq!(value_of(&after_restart, "TYPE"), "JSON");
+    harness = restarted;
+
+    // COMMENT is replaced; `IF EXISTS` on a missing stage is a no-op.
+    harness
+        .exec("ALTER STAGE alter_s SET COMMENT = 'after'")
+        .await;
+    harness
+        .exec("ALTER STAGE IF EXISTS nosuch_stage SET COMMENT = 'x'")
+        .await;
+    let error = harness
+        .try_exec("ALTER STAGE nosuch_stage SET COMMENT = 'x'")
+        .await
+        .expect_err("missing stage")
+        .to_string();
+    assert!(error.contains("does not exist"), "{error}");
+
+    // Clauses this emulator cannot honour are named, not ignored.
+    for (sql, clause) in [
+        ("ALTER STAGE alter_s SET TAG t = 'v'", "TAG"),
+        ("ALTER STAGE alter_s SET URL = 's3://bucket/x'", "URL"),
+        ("ALTER STAGE alter_s RENAME TO alter_s2", "RENAME"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should be rejected"))
+            .to_string();
+        assert!(error.contains(clause), "{sql}: {error}");
+    }
+}

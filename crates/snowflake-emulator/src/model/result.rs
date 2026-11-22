@@ -56,6 +56,7 @@ pub enum StatementKind {
     GetStage,
     CopyInto,
     AlterTable,
+    AlterStage,
     Truncate,
     Use,
     Show,
@@ -138,6 +139,7 @@ impl StatementKind {
             | Self::DropStage
             | Self::DropTable
             | Self::AlterTable
+            | Self::AlterStage
             | Self::Truncate => TYPE_DDL,
             Self::ListStage | Self::RemoveStage => TYPE_SHOW,
             Self::CopyInto => TYPE_COPY,

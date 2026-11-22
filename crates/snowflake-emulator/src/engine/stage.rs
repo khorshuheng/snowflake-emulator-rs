@@ -30,6 +30,19 @@ pub(crate) enum TextStageCommand {
     Put(FileTransferText),
     Get(FileTransferText),
     DescribeStage { target: String },
+    AlterStage(AlterStageText),
+}
+
+/// `ALTER STAGE [ IF EXISTS ] <name> SET …` as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AlterStageText {
+    pub name: String,
+    pub if_exists: bool,
+    /// The parenthesised `FILE_FORMAT = ( … )` group, kept as text so the
+    /// statement is parsed by `sqlparser` exactly as `CREATE STAGE` parses it.
+    pub file_format: Option<String>,
+    /// `Some` sets the comment (`COMMENT = ''` clears it).
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +117,12 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
                 TextStageCommand::Get(command)
             }))
         }
+        "ALTER" => match tokens.get(1).map(|token| token.to_uppercase()) {
+            Some(second) if second == "STAGE" => {
+                Ok(Some(TextStageCommand::AlterStage(parse_alter_stage(sql)?)))
+            }
+            _ => Ok(None),
+        },
         "DESC" | "DESCRIBE" => {
             let Some(second) = tokens.get(1) else {
                 return Ok(None);
@@ -122,6 +141,148 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
         }
         _ => Ok(None),
     }
+}
+
+
+/// `ALTER STAGE [ IF EXISTS ] <name> SET { FILE_FORMAT = ( … ) | COMMENT = '…' }`.
+///
+/// `sqlparser` has no `ALTER STAGE` grammar, so the statement is read from the
+/// text like `PUT`/`GET`/`DESC STAGE`. Only the clauses this emulator can honour
+/// are accepted; every other documented form (`RENAME TO`, `TAG`,
+/// `STAGE_UNDROP_RETENTION_TIME_IN_DAYS`, the external-stage parameters) is
+/// rejected by name rather than ignored.
+pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorError> {
+    let text = strip_leading_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
+    let after_alter = crate::engine::variables::strip_keyword(text, "ALTER")
+        .ok_or_else(|| EmulatorError::Sql("expected ALTER STAGE".to_string()))?;
+    let after_stage = crate::engine::variables::strip_keyword(after_alter, "STAGE")
+        .ok_or_else(|| EmulatorError::Sql("expected ALTER STAGE".to_string()))?;
+    let (if_exists, rest) = match crate::engine::variables::strip_keyword(after_stage, "IF EXISTS") {
+        Some(rest) => (true, rest),
+        None => (false, after_stage),
+    };
+    // The stage name ends at the first whitespace; quoting is not part of the
+    // emulator's stage naming (the sidecar key is the name as written).
+    let name_end = rest
+        .find(char::is_whitespace)
+        .ok_or_else(|| EmulatorError::Sql("ALTER STAGE requires SET …".to_string()))?;
+    let name = rest[..name_end].to_string();
+    let rest = rest[name_end..].trim_start();
+    let rest = match crate::engine::variables::strip_keyword(rest, "SET") {
+        Some(rest) => rest.trim(),
+        None => {
+            // `RENAME TO …`, `UNSET …` and anything else are named as written.
+            let clause = rest.split_whitespace().next().unwrap_or_default().to_uppercase();
+            return Err(EmulatorError::Unsupported(format!(
+                "ALTER STAGE {name} {clause} is not supported"
+            )));
+        }
+    };
+    if name.is_empty() {
+        return Err(EmulatorError::Sql(
+            "ALTER STAGE requires a stage name".to_string(),
+        ));
+    }
+
+    let mut file_format = None;
+    let mut comment = None;
+    let mut remainder = rest;
+    loop {
+        let upper = remainder.to_uppercase();
+        if let Some(index) = upper.find("FILE_FORMAT") {
+            let before = remainder[..index].trim();
+            if !before.is_empty() {
+                return Err(unsupported_alter_option(&before));
+            }
+            let after = remainder[index + "FILE_FORMAT".len()..].trim_start();
+            let after = after.strip_prefix('=').ok_or_else(|| {
+                EmulatorError::Sql("ALTER STAGE … FILE_FORMAT expects = ( … )".to_string())
+            })?;
+            let after = after.trim_start();
+            let end = matching_paren(after).ok_or_else(|| {
+                EmulatorError::Sql("ALTER STAGE … FILE_FORMAT expects ( … )".to_string())
+            })?;
+            file_format = Some(after[..=end].to_string());
+            remainder = after[end + 1..].trim();
+            continue;
+        }
+        if let Some(index) = upper.find("COMMENT") {
+            let before = remainder[..index].trim();
+            if !before.is_empty() {
+                return Err(unsupported_alter_option(&before));
+            }
+            let after = remainder[index + "COMMENT".len()..].trim_start();
+            let after = after.strip_prefix('=').ok_or_else(|| {
+                EmulatorError::Sql("ALTER STAGE … COMMENT expects a string".to_string())
+            })?;
+            let (value, used) = string_literal(after.trim_start())?;
+            comment = Some(value);
+            remainder = after.trim_start()[used..].trim();
+            continue;
+        }
+        if !remainder.is_empty() {
+            return Err(unsupported_alter_option(remainder));
+        }
+        break;
+    }
+    Ok(AlterStageText {
+        name,
+        if_exists,
+        file_format,
+        comment,
+    })
+}
+
+/// The option the statement asked for, named as written.
+fn unsupported_alter_option(option: &str) -> EmulatorError {
+    let option = option.split('=').next().unwrap_or(option).trim();
+    EmulatorError::Unsupported(format!(
+        "ALTER STAGE … SET {option} is not supported"
+    ))
+}
+
+/// The index of the `)` matching the `(` at the start of `text`.
+fn matching_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A single-quoted literal, with `''` as the escape; returns its value and the
+/// number of bytes it consumed.
+fn string_literal(text: &str) -> Result<(String, usize), EmulatorError> {
+    let mut characters = text.char_indices();
+    if !matches!(characters.next(), Some((_, '\''))) {
+        return Err(EmulatorError::Sql(
+            "ALTER STAGE … COMMENT expects a string in single quotes".to_string(),
+        ));
+    }
+    let mut value = String::new();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\'' if text[index + 1..].starts_with('\'') => {
+                value.push('\'');
+                characters.next();
+            }
+            '\'' => return Ok((value, index + 1)),
+            other => value.push(other),
+        }
+    }
+    Err(EmulatorError::Sql(
+        "ALTER STAGE … COMMENT expects a terminated string".to_string(),
+    ))
 }
 
 pub(crate) fn strip_leading_comments(sql: &str) -> &str {
@@ -147,14 +308,16 @@ pub(crate) fn strip_leading_comments(sql: &str) -> &str {
 
 /// Whether the statement's first word is a stage command.
 fn starts_with_stage_command(sql: &str) -> bool {
-    let head: String = sql
-        .chars()
-        .take_while(|character| !character.is_whitespace())
-        .collect();
-    matches!(
-        head.to_uppercase().as_str(),
-        "PUT" | "GET" | "DESC" | "DESCRIBE"
-    )
+    // Two words, because `ALTER` is only a stage command when it is
+    // `ALTER STAGE`; every other `ALTER` must reach the parser untouched (and
+    // must not pay for a tokenizer pass over the whole statement).
+    let mut words = sql.split_whitespace();
+    let first = words.next().unwrap_or_default().to_uppercase();
+    match first.as_str() {
+        "PUT" | "GET" | "DESC" | "DESCRIBE" => true,
+        "ALTER" => words.next().is_some_and(|word| word.eq_ignore_ascii_case("STAGE")),
+        _ => false,
+    }
 }
 
 /// Split a stage command into whitespace-separated tokens, honouring the
@@ -276,6 +439,7 @@ impl Engine {
             TextStageCommand::DescribeStage { target } => {
                 self.describe_stage(session, &target).await
             }
+            TextStageCommand::AlterStage(command) => self.alter_stage(session, command).await,
         }
     }
 
@@ -422,6 +586,75 @@ impl Engine {
                 "storage_integration",
             ],
             rows,
+        ))
+    }
+
+    /// `ALTER STAGE [ IF EXISTS ] <name> SET …`: the sidecar is rewritten in
+    /// place, so `CREATED` and the data directory survive and the next
+    /// `COPY INTO` / stage read uses the new format.
+    pub(crate) async fn alter_stage(
+        &self,
+        session: &Session,
+        command: AlterStageText,
+    ) -> Result<QueryResult, EmulatorError> {
+        let target = format!("@{}", command.name);
+        let reference =
+            crate::catalog::parse_stage_reference(&target, &session.database, &session.schema)?;
+        if reference.is_user() || reference.is_table() {
+            return Err(EmulatorError::Unsupported(
+                "ALTER STAGE supports named stages only".to_string(),
+            ));
+        }
+        let Some(mut definition) = self
+            .catalog
+            .stage_definition(&reference.database, &reference.schema, &reference.name)
+            .await
+        else {
+            if command.if_exists {
+                return Ok(status_result(
+                    StatementKind::AlterStage,
+                    &format!("Stage area {} does not exist.", command.name),
+                ));
+            }
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{}.{}.{}",
+                reference.database, reference.schema, reference.name
+            )));
+        };
+        if let Some(group) = &command.file_format {
+            // `sqlparser` parses `CREATE STAGE … FILE_FORMAT = ( … )`, so the
+            // group is handed to it verbatim: one option parser for both
+            // statements, and an option the emulator cannot honour fails the
+            // same way it fails at creation.
+            // The group text is exactly what follows `FILE_FORMAT =` in the
+            // statement, so it goes back into a statement `sqlparser` knows.
+            let sql = format!("CREATE STAGE __alter FILE_FORMAT = {group}");
+            let mut statements = datafusion::sql::sqlparser::parser::Parser::parse_sql(
+                &datafusion::sql::sqlparser::dialect::SnowflakeDialect {},
+                &sql,
+            )?;
+            let Some(datafusion::sql::sqlparser::ast::Statement::CreateStage {
+                file_format, ..
+            }) = statements.pop()
+            else {
+                return Err(EmulatorError::Sql(
+                    "ALTER STAGE … FILE_FORMAT did not parse".to_string(),
+                ));
+            };
+            definition.file_format = crate::engine::stage_file_format::apply_options(
+                &StageFileFormat::default(),
+                &file_format,
+            )?;
+        }
+        if let Some(comment) = &command.comment {
+            definition.comment = Some(comment.clone());
+        }
+        self.catalog
+            .create_stage(&reference.database, &reference.schema, definition, true)
+            .await?;
+        Ok(status_result(
+            StatementKind::AlterStage,
+            &format!("Stage area {} successfully altered.", command.name),
         ))
     }
 

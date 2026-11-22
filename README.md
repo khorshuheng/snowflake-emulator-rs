@@ -164,7 +164,10 @@ Implemented:
   languages, external functions and correlated table functions are rejected by
   name;
   see [docs/user-defined-functions.md](docs/user-defined-functions.md)
-- Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `PUT`, `GET`, `LIST`, and `REMOVE`
+- Stages: `CREATE/DROP/SHOW/DESCRIBE STAGE`, `ALTER STAGE … SET FILE_FORMAT = ( … )` /
+  `SET COMMENT = '…'` (the sidecar is rewritten in place, so `CREATED` and the
+  data directory survive; `RENAME`, `TAG`, `UNSET` and the external-stage
+  parameters are rejected by name), `PUT`, `GET`, `LIST`, and `REMOVE`
   for named (`@stage`), user (`@~`), and table (`@%table`) stages
 - Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
   `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
