@@ -3902,7 +3902,13 @@ impl Engine {
                         datafusion::sql::sqlparser::ast::AlterColumnOperation::SetDefault {
                             value,
                         } => {
-                            columns[index].default_sql = Some(value.to_string());
+                            // `create-table`: "DEFAULT and AUTOINCREMENT are mutually
+                            // exclusive", whether the default is declared with the
+                            // column or attached to it later.
+                            let mut candidate = columns[index].clone();
+                            candidate.default_sql = Some(value.to_string());
+                            check_default_and_identity(&candidate)?;
+                            columns[index] = candidate;
                         }
                         datafusion::sql::sqlparser::ast::AlterColumnOperation::DropDefault => {
                             if columns[index].default_locked {
@@ -5945,9 +5951,12 @@ impl Engine {
     /// Reserve `count` values of an `AUTOINCREMENT`/`IDENTITY` column and return
     /// the first one.
     ///
-    /// The sequence is seeded from the column maximum the first time it is used,
+    /// The sequence is seeded from the column's own extreme — its maximum for a
+    /// positive step, its minimum for a negative one — the first time it is used,
     /// then advanced in memory, so two sessions inserting at the same time cannot
-    /// draw the same value.
+    /// draw the same value and a column that already holds explicit values keeps
+    /// producing distinct ones. A range with no value left is an error, not a
+    /// wrapped or repeated one (`querying-sequences`).
     async fn reserve_identity_block(
         &self,
         session: &mut Session,
@@ -5960,7 +5969,7 @@ impl Engine {
         count: i64,
     ) -> Result<i64, EmulatorError> {
         let key = crate::catalog::sequence_key(database, schema, table, &column.name);
-        let floor = identity.start - identity.step;
+        let mut observed = None;
         if !self.catalog.has_sequence(&key) {
             // Internal lookups address storage keys (always lower case) and skip
             // the quoted-identifier lowering pass, so quote the key.
@@ -5970,44 +5979,99 @@ impl Engine {
                 crate::model::ident::quote(&crate::catalog::normalize(schema)),
                 crate::model::ident::quote(&crate::catalog::normalize(table))
             );
-            let observed = self
-                .identity_max(session, request, &qualified, column)
+            observed = self
+                .identity_bound(session, request, &qualified, column, identity.step)
                 .await?;
-            self.catalog.seed_sequence(&key, floor, observed);
         }
-        Ok(self
-            .catalog
-            .reserve_sequence(&key, floor, identity.step, count.max(1)))
+        self.catalog
+            .reserve_sequence(&key, identity.start, observed, identity.step, count.max(1))
+            .ok_or_else(|| {
+                EmulatorError::NumberOutOfRange(format!(
+                    "the AUTOINCREMENT/IDENTITY sequence of column '{}' in {}.{} has no \
+                     values left in the 64-bit range",
+                    column.display_name(),
+                    schema,
+                    table
+                ))
+            })
     }
 
-    /// Highest value currently stored in an `AUTOINCREMENT`/`IDENTITY` column.
-    async fn identity_max(
+    /// The stored value an `AUTOINCREMENT`/`IDENTITY` column continues from,
+    /// truncated to whole numbers: the highest one for a positive `step`, the
+    /// lowest for a negative one.
+    ///
+    /// The value is read in the column's own storage type, so a `NUMBER`/`INT`
+    /// column seeds exactly (a `DOUBLE` round trip loses the low bits above 2^53
+    /// and could re-issue an existing key), while a `FLOAT` column — which cannot
+    /// hold every integer past 2^53 anyway — truncates. A value past the 64-bit
+    /// range clamps to the boundary, so the reservation reports the exhausted
+    /// range instead of restarting from `START`.
+    async fn identity_bound(
         &self,
         session: &mut Session,
         request: &ExecuteRequest<'_>,
         qualified_table: &str,
         column: &DeclaredColumn,
+        step: i64,
     ) -> Result<Option<i64>, EmulatorError> {
+        // A negative step runs downward, so the column's *minimum* is the value it
+        // continues from; seeding from the maximum would re-issue the value just
+        // below it.
+        let aggregate = if step < 0 { "MIN" } else { "MAX" };
         let sql = format!(
-            "SELECT CAST(MAX({column}) AS BIGINT) FROM {qualified_table}",
+            "SELECT {aggregate}({column}) FROM {qualified_table}",
             column = crate::model::ident::quote(&column.name),
         );
         let (_, batches, _) = self
             .execute_query_data(session, &sql, request, &Default::default())
             .await?;
-        let last = batches
+        let Some(values) = batches
             .first()
             .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
-            .and_then(|batch| {
-                use datafusion::arrow::array::Array;
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
-                    .filter(|values| values.null_count() == 0)
-                    .map(|values| values.value(0))
-            });
-        Ok(last)
+            .map(|batch| batch.column(0))
+        else {
+            return Ok(None);
+        };
+        use datafusion::arrow::array::Array;
+        use datafusion::arrow::datatypes::DataType;
+        // An aggregate over an empty table is one NULL row, so every branch skips
+        // NULLs: reading the slot directly would turn "no rows yet" into `0` and
+        // seed the sequence from zero instead of `START`.
+        let bound = match values.data_type() {
+            // `INT`/`NUMBER` are `Decimal128`; an `Int64` column is storage written
+            // before the numeric types were widened.
+            DataType::Int64 => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .map(|values| values.iter().flatten().next()),
+            DataType::Decimal128(_, scale) => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+                .map(|values| {
+                    let divisor = 10_i128.checked_pow(*scale as u32).unwrap_or(i128::MAX);
+                    values.iter().flatten().next().map(|value| {
+                        (value / divisor).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+                    })
+                }),
+            // A `FLOAT` cannot hold every integer past 2^53 anyway, so truncating is
+            // the closest it can get to the stored maximum.
+            DataType::Float64 => values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                .map(|values| {
+                    values
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|value| value.trunc() as i64)
+                }),
+            other => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "AUTOINCREMENT/IDENTITY cannot read the stored bound of a '{other}' column"
+                )));
+            }
+        };
+        Ok(bound.flatten())
     }
 
     /// Wrap insert values that target a `VARCHAR(n)` column in a length guard.
@@ -8288,6 +8352,23 @@ fn with_binds(mut result: QueryResult, bind_count: usize) -> QueryResult {
     result
 }
 
+/// `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only one
+/// can be specified for a column".
+///
+/// The rule has to hold after every statement that can set either property, so
+/// the check is shared by the column definition (`CREATE TABLE`, `CREATE OR ALTER
+/// TABLE`, `ADD COLUMN`) and `ALTER TABLE … ALTER COLUMN … SET DEFAULT`; without
+/// it an identity column silently stops generating values.
+fn check_default_and_identity(column: &DeclaredColumn) -> Result<(), EmulatorError> {
+    if column.identity.is_some() && column.default_sql.is_some() {
+        return Err(EmulatorError::Sql(format!(
+            "DEFAULT and AUTOINCREMENT are mutually exclusive for column '{}'",
+            column.display_name()
+        )));
+    }
+    Ok(())
+}
+
 fn declared_column(
     column: &ColumnDef,
     timestamp_mapping: TimestampTypeMapping,
@@ -8306,14 +8387,7 @@ fn declared_column(
     for option in &column.options {
         apply_column_option(&mut declared, &option.option)?;
     }
-    if declared.identity.is_some() && declared.default_sql.is_some() {
-        // `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only
-        // one can be specified for a column".
-        return Err(EmulatorError::Sql(format!(
-            "DEFAULT and AUTOINCREMENT are mutually exclusive for column '{}'",
-            declared.display_name()
-        )));
-    }
+    check_default_and_identity(&declared)?;
     if declared.identity.is_some()
         && !matches!(
             declared.snowflake_type,
@@ -8630,16 +8704,26 @@ fn parse_column_default(column: &DeclaredColumn) -> Result<SqlExpr, EmulatorErro
         })
 }
 
+/// The value of an integer literal, if `expr` is one.
+///
+/// A negation is parsed as a sign applied to a positive magnitude, so the
+/// documented lower bound arrives as `-(9223372036854775808)`; the intermediate
+/// is read as `i128` so `START -9223372036854775808` is a valid 64-bit value
+/// rather than an out-of-range magnitude.
 fn integer_literal(expr: &SqlExpr) -> Option<i64> {
+    i64::try_from(signed_integer_literal(expr)?).ok()
+}
+
+fn signed_integer_literal(expr: &SqlExpr) -> Option<i128> {
     match expr {
         SqlExpr::Value(value) => match &value.value {
             SqlValue::Number(number, _) => number.parse().ok(),
             _ => None,
         },
         SqlExpr::UnaryOp { op, expr } => {
-            let value = integer_literal(expr)?;
+            let value = signed_integer_literal(expr)?;
             match op {
-                datafusion::sql::sqlparser::ast::UnaryOperator::Minus => Some(-value),
+                datafusion::sql::sqlparser::ast::UnaryOperator::Minus => value.checked_neg(),
                 _ => Some(value),
             }
         }

@@ -31,6 +31,14 @@ produces the latter) and substitutes the declared default, a sequence value, or
 `NULL`. A sequence consumes one value per `DEFAULT` row, so an explicit value in
 the same statement leaves no gap.
 
+`AUTOINCREMENT`/`IDENTITY` values live in one process-wide map seeded on first
+use from the column's own extreme — its maximum for a positive step, its minimum
+for a negative one — (`catalog::reserve_sequence`), which is why they survive
+deletes but not a restart. A value is 64-bit, so a block whose last value would
+leave that range fails the statement — `querying-sequences`: "an error results
+and the query fails" — rather than wrapping or re-issuing `START`. The boundary
+value itself is still handed out: only the value after it is unrepresentable.
+
 Not supported: `DEFAULT` for an `IDENTITY` column in an `INSERT … SELECT`
 projection (there is no row position to derive the value from), and
 `UPDATE … SET c = DEFAULT` (Snowflake's UPDATE page does not document it).

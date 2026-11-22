@@ -1650,3 +1650,125 @@ async fn identity_columns_are_nullable_unless_declared_not_null() {
         [[""], ["1"]]
     );
 }
+
+/// `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only one
+/// can be specified for a column" — a rule about the column, not about the
+/// statement that declares it. Attaching a default later used to leave the
+/// identity clause in place but never running, so every insert got the constant.
+#[tokio::test]
+async fn a_default_cannot_be_attached_to_an_identity_column() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE altdef (id INT AUTOINCREMENT, v INT)")
+        .await;
+    let message = error_of(
+        &mut harness,
+        "ALTER TABLE altdef ALTER COLUMN id SET DEFAULT 5",
+    )
+    .await;
+    assert!(
+        message.contains("mutually exclusive"),
+        "unexpected error: {message}"
+    );
+    // The refusal leaves the column alone: the identity still advances.
+    harness.exec("INSERT INTO altdef (v) VALUES (1), (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM altdef ORDER BY v").await),
+        [["1"], ["2"]]
+    );
+    // A column without an identity still takes a default, and can drop it.
+    harness
+        .exec("ALTER TABLE altdef ALTER COLUMN v SET DEFAULT 7")
+        .await;
+    harness
+        .exec("ALTER TABLE altdef ALTER COLUMN v DROP DEFAULT")
+        .await;
+}
+
+/// The seed is read in the column's own storage type: a `NUMBER(p,s)` maximum is
+/// exact (truncated to whole numbers) and a `FLOAT` one is truncating, so neither
+/// fails with an Arrow cast error when the column holds a value it is allowed to
+/// have.
+#[tokio::test]
+async fn identity_columns_seed_from_a_fractional_or_float_maximum() {
+    let mut harness = Harness::new().await;
+    // A fractional explicit value truncates: the next value stays above it.
+    harness
+        .exec("CREATE TABLE seeded (id NUMBER(10,2) AUTOINCREMENT, v INT)")
+        .await;
+    harness.exec("INSERT INTO seeded VALUES (5.75, 1)").await;
+    harness.exec("INSERT INTO seeded (v) VALUES (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM seeded ORDER BY v").await),
+        [["5.75"], ["6.00"]]
+    );
+
+    // A `NUMBER(38,0)` maximum is read exactly: a `DOUBLE` round trip would lose
+    // the low bits above 2^53 and re-issue the value that is already there.
+    harness
+        .exec("CREATE TABLE wide (id NUMBER(38,0) AUTOINCREMENT, v INT)")
+        .await;
+    harness
+        .exec("INSERT INTO wide VALUES (9007199254740993, 1)")
+        .await;
+    harness.exec("INSERT INTO wide (v) VALUES (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM wide ORDER BY v").await),
+        [["9007199254740993"], ["9007199254740994"]]
+    );
+
+    // An empty table has no stored bound: the seed must fall back to `START`, not
+    // to the null slot's zero (a `FLOAT` aggregate reads as 0.0 when skipped
+    // carelessly, which made `START 100` generate 5).
+    harness
+        .exec("CREATE TABLE float_start (id FLOAT AUTOINCREMENT START 100 INCREMENT 5, v INT)")
+        .await;
+    harness.exec("INSERT INTO float_start (v) VALUES (1)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id FROM float_start").await),
+        [["100.0"]]
+    );
+
+    // A `FLOAT` value past the 64-bit range reports the exhausted sequence
+    // instead of an Arrow cast error, and nothing is written.
+    harness
+        .exec("CREATE TABLE huge (id FLOAT AUTOINCREMENT, v INT)")
+        .await;
+    harness.exec("INSERT INTO huge VALUES (1e30, 1)").await;
+    let message = error_of(&mut harness, "INSERT INTO huge (v) VALUES (2)").await;
+    assert!(
+        message.contains("no values left"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT v FROM huge").await),
+        [["1"]],
+        "the refused insert must not be written"
+    );
+}
+
+/// The `COLUMNS` rows about `INFORMATION_SCHEMA`'s own views are ordinary view
+/// columns: `KIND` is `COLUMN` and the identity fields are NULL. The builder used
+/// to emit one value too many, which pushed `KIND` off the end and reported the
+/// undefined `'NO'` generation for every one of them.
+#[tokio::test]
+async fn information_schema_reports_its_own_columns_as_columns() {
+    let mut harness = Harness::new().await;
+    assert_eq!(
+        cells(
+            &harness
+                .exec(
+                    "SELECT COLUMN_NAME, KIND, IS_SELF_REFERENCING, IS_IDENTITY, \
+                     IDENTITY_GENERATION, IDENTITY_ORDERED \
+                     FROM INFORMATION_SCHEMA.COLUMNS \
+                     WHERE TABLE_SCHEMA = 'INFORMATION_SCHEMA' AND TABLE_NAME = 'TABLES' \
+                     ORDER BY ORDINAL_POSITION LIMIT 2",
+                )
+                .await
+        ),
+        [
+            ["TABLE_CATALOG", "COLUMN", "NO", "NO", "", ""],
+            ["TABLE_SCHEMA", "COLUMN", "NO", "NO", "", ""],
+        ]
+    );
+}

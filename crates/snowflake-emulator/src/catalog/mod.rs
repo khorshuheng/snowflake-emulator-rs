@@ -603,10 +603,20 @@ impl CatalogStore {
 
     /// `true` once the sequence for a column has been seeded from the table.
     pub fn has_sequence(&self, key: &str) -> bool {
+        self.sequences().contains_key(key)
+    }
+
+    /// The sequence map, recovered from a poisoned lock.
+    ///
+    /// A panic cannot leave the map half-updated — every accessor holds the
+    /// guard for a single `get`/`insert` — so poisoning only records that some
+    /// unrelated caller panicked. Recovering keeps `AUTOINCREMENT` values
+    /// advancing; the alternative is to hand every column a value derived from
+    /// nothing, which re-issues `START` to every table in the process.
+    fn sequences(&self) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
         self.sequences
             .lock()
-            .map(|sequences| sequences.contains_key(key))
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Track a session's temporary namespace so namespace drops can reach it.
@@ -687,25 +697,46 @@ impl CatalogStore {
         lock
     }
 
-    /// Seed a sequence with the highest value the table already contains.
-    pub fn seed_sequence(&self, key: &str, floor: i64, observed: Option<i64>) {
-        if let Ok(mut sequences) = self.sequences.lock() {
-            let last = sequences.entry(key.to_string()).or_insert(floor);
-            if let Some(observed) = observed {
-                *last = (*last).max(observed);
-            }
-        }
-    }
-
-    /// Reserve `count` values and return the first one.
-    pub fn reserve_sequence(&self, key: &str, floor: i64, step: i64, count: i64) -> i64 {
-        let Ok(mut sequences) = self.sequences.lock() else {
-            return floor + step;
+    /// Reserve `count` values of a column's sequence and return the first one,
+    /// seeding the sequence on first use.
+    ///
+    /// `start` is the clause's `START`; `observed` is the stored value the column
+    /// continues from (its maximum for a positive step, its minimum for a negative
+    /// one), when the caller had to read it. Seeding and reserving share one lock,
+    /// so two sessions inserting at the same time can neither both start from the
+    /// seed nor draw the same value.
+    ///
+    /// `None` means the block would leave the 64-bit range, which
+    /// `querying-sequences` defines as an error ("an error results and the query
+    /// fails"). The whole block has to be representable, not just its first value:
+    /// the callers expand `first … first + step*(count-1)` per row with unchecked
+    /// arithmetic, so a block crossing the end would panic in debug and wrap to a
+    /// duplicate in release. A single value at the boundary is still handed out —
+    /// only the value after it is unrepresentable, so the next call reports the
+    /// exhaustion.
+    pub fn reserve_sequence(
+        &self,
+        key: &str,
+        start: i64,
+        observed: Option<i64>,
+        step: i64,
+        count: i64,
+    ) -> Option<i64> {
+        let mut sequences = self.sequences();
+        let first = match sequences.get(key) {
+            // One step on from the last value this sequence handed out.
+            Some(last) => last.checked_add(step)?,
+            None => match observed {
+                // A column that already holds values continues past the value it
+                // was seeded from.
+                Some(observed) => observed.checked_add(step)?,
+                None => start,
+            },
         };
-        let last = sequences.entry(key.to_string()).or_insert(floor);
-        let first = *last + step;
-        *last = first + step * (count - 1).max(0);
-        first
+        let advance = step.checked_mul((count - 1).max(0))?;
+        let last = first.checked_add(advance)?;
+        sequences.insert(key.to_string(), last);
+        Some(first)
     }
 
     /// Forget the sequences of a table that was dropped or replaced.
