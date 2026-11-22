@@ -1449,6 +1449,11 @@ impl Engine {
         let mut query = (*create.query).clone();
         select_rewrite::qualify_view_tables(&mut query, &database, &schema);
         let sql = query.to_string();
+        // Validate the body through the same rewrite chain a top-level `SELECT`
+        // runs (predicates, casts, the function families), so a definition
+        // Snowflake would reject at creation fails here too. The stored text is
+        // the one captured above, so the view stays exactly as written.
+        self.rewrite_statement_sql(session, &sql).await?;
         let mut statement = Statement::Query(Box::new(query));
         let registered =
             Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;

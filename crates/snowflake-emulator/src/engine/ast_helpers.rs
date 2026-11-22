@@ -35,6 +35,25 @@ pub(crate) fn function_expr(name: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
+/// The positional argument expressions of a call, **including** calls that carry
+/// `DISTINCT` or `ORDER BY` inside the argument list.
+///
+/// [`function_expr`] rebuilds a call and so cannot use this: dropping the
+/// duplicate treatment would change the query. Checks that only *inspect* the
+/// arguments (`SUM(DISTINCT TRUE)` is still `001044`) need to see them anyway.
+pub(crate) fn call_arguments(function: &Function) -> Option<Vec<Expr>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The name a row source is known by: its alias, or for a plain table its last
 /// identifier part.
 ///

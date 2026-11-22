@@ -394,6 +394,18 @@ async fn casts_use_the_conversion_function_rules() {
                 "001007",
                 "for parameter 'TO_DOUBLE'",
             ),
+            // A type that is neither text nor numeric gets Snowflake's label
+            // and code, not an Arrow name and a planner error.
+            (
+                "SELECT TO_BOOLEAN(CURRENT_DATE())",
+                "001007",
+                "invalid type [DATE] for parameter 'TO_BOOLEAN'",
+            ),
+            (
+                "SELECT BOOLAND(CURRENT_DATE(), 1)",
+                "001044",
+                "Invalid argument types for function 'BOOLAND': (DATE, NUMBER(38,0))",
+            ),
             // `TRY_` of a numeric is 001065 / 22023, even where CAST works.
             (
                 "SELECT TRY_TO_BOOLEAN(1)",
@@ -519,6 +531,80 @@ async fn one_accept_list_serves_explicit_and_implicit_conversion() {
 }
 
 #[tokio::test]
+async fn in_lists_and_between_bounds_coerce_like_comparisons() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN, n NUMBER)")
+        .await;
+    harness
+        .exec("INSERT INTO flags VALUES (TRUE, 1), (FALSE, 0)")
+        .await;
+    // `sql-reference/ternary-logic`: `c1 IN (c2, c3, …)` is syntactically
+    // `(c1 = c2 OR c1 = c3 OR …)`, and `BETWEEN` is two comparisons, so both
+    // convert their operands. Live: TRUE, TRUE, TRUE, TRUE.
+    check(
+        &mut harness,
+        &[
+            ("SELECT TRUE IN (TRUE, 1)", &["true"]),
+            ("SELECT TRUE IN (1, 0)", &["true"]),
+            ("SELECT 'true' IN (TRUE, FALSE)", &["true"]),
+            ("SELECT TRUE BETWEEN FALSE AND 1", &["true"]),
+        ],
+    )
+    .await;
+    check_rows(
+        &mut harness,
+        &[
+            (
+                "SELECT n FROM flags WHERE b IN (TRUE, 1) ORDER BY n",
+                &[&["1"]],
+            ),
+            // A list with no BOOLEAN is left alone.
+            (
+                "SELECT n FROM flags WHERE n IN (0, 1) ORDER BY n",
+                &[&["0"], &["1"]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_view_body_is_validated_when_the_view_is_created() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN, n NUMBER)")
+        .await;
+    harness
+        .exec("INSERT INTO flags VALUES (TRUE, 1), (FALSE, 0)")
+        .await;
+    // A body Snowflake would refuse at creation must not be stored: CTAS
+    // already fails, and the view path now runs the same chain.
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "CREATE OR REPLACE VIEW broken AS SELECT n FROM flags WHERE 1",
+                "002034",
+                "Invalid data type [NUMBER(1,0)] for predicate [1]",
+            ),
+            (
+                "CREATE OR REPLACE VIEW broken AS SELECT CASE WHEN 1 THEN 1 END",
+                "001038",
+                "Can not convert parameter '1' of type [NUMBER(1,0)]",
+            ),
+        ],
+    )
+    .await;
+    // A valid body is still created and readable.
+    harness
+        .exec("CREATE OR REPLACE VIEW good AS SELECT n FROM flags WHERE b")
+        .await;
+    let result = harness.exec("SELECT * FROM good ORDER BY n").await;
+    assert_eq!(rows(&result), vec![vec!["1"]]);
+}
+
+#[tokio::test]
 async fn predicates_case_and_iff_are_not_coercion_sites() {
     let mut harness = Harness::new().await;
     harness
@@ -608,6 +694,13 @@ async fn predicates_case_and_iff_are_not_coercion_sites() {
                 "SELECT AVG(TRUE)",
                 "001044",
                 "Invalid argument types for function 'AVG': (BOOLEAN)",
+            ),
+            // The guard sees through DISTINCT (the argument list is inspected,
+            // not rebuilt).
+            (
+                "SELECT SUM(DISTINCT TRUE)",
+                "001044",
+                "Invalid argument types for function 'SUM': (BOOLEAN)",
             ),
         ],
     )

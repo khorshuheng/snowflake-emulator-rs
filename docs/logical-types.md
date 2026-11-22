@@ -13,9 +13,9 @@ Sources and evidence markers:
   test for the claim.
 - **[live]** — observed on a live Snowflake account (key-pair auth, `PUBLIC`
   role, `COMPUTE_WH`), by running the same statements the tests run and diffing
-  the two result sets: 120 of 122 statements agree on value and code (the two
-  differences are a parser-precedence case and a pre-existing duplicate-column
-  limitation, both listed in §8). Where a
+  the two result sets: **all 122 statements agree on value and code**; what
+  remains different is message text only (source positions, the `FLOAT` message,
+  parser wording), listed in §8. Where a
   page and this run disagree, the run wins and the page is called out.
 - **[open]** — not settled by the docs; needs a decision or a live probe.
 
@@ -185,6 +185,20 @@ and the positions that reject it:
 | `SELECT IFF(1, 1, 2)` | `001044 (42P13): Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))` |
 | `SELECT SUM(TRUE)` | `001044`: `Invalid argument types for function 'SUM': (BOOLEAN)` |
 
+`IN` lists and `BETWEEN` bounds are comparisons, not new contexts, and convert
+the same way [live]:
+
+| SQL | result |
+|---|---|
+| `TRUE IN (TRUE, 1)` | `TRUE` |
+| `TRUE IN (1, 0)` | `TRUE` — both numbers become booleans |
+| `'true' IN (TRUE, FALSE)` | `TRUE` — the text side becomes BOOLEAN |
+| `TRUE BETWEEN FALSE AND 1` | `TRUE` |
+
+`functions/ternary-logic` gives the reason for `IN`: it "is syntactically
+equivalent to `(c1 = c2 OR c1 = c3 OR …)`"; `BETWEEN` is `expr >= low AND
+expr <= high`.
+
 `COUNT`, `MIN`, `MAX` and `ANY_VALUE` accept BOOLEAN and keep working [live].
 `WHERE TRUE` and `WHERE 1 = 1` work; only a bare non-predicate is rejected. The
 same check covers `UPDATE … WHERE` and `DELETE … WHERE`, which carry their
@@ -270,6 +284,11 @@ So three cases, split by syntax rather than by type:
 The error text approximates the page's, which also prints operand lengths and a
 source position (`(VARCHAR(1), BOOLEAN)`); this layer knows the type names, not
 the lengths, and the emulator's errors carry no position anywhere.
+
+A view body is validated with the same chain as a top-level `SELECT`, so
+`CREATE VIEW … WHERE 1` is `002034` and `CREATE VIEW … CASE WHEN 1 …` is
+`001038` — as `CTAS` already was. The stored definition is still the text the
+user wrote.
 
 `NOT` binds **looser** than `||` in Snowflake, and it may not be an operand of
 it [live]:
@@ -376,6 +395,10 @@ the live run.
   `CAST(TRUE AS VARCHAR)`.
 - **`TO_DOUBLE(x)` is unimplemented** for non-BOOLEAN arguments (it is not
   registered at all); only the `BOOLEAN`-argument error is produced here.
+- **`MERGE … WHEN MATCHED AND 1`** reports `001038 … parameter '(1)'`, because
+  the MERGE rewrite turns that `AND` into a `CASE` before the predicate rules
+  see it. Snowflake's code for a non-predicate in a MERGE clause was not
+  probed (it needs a live MERGE), and the value reads `'(1)'` rather than `'1'`.
 - **Column names of untouched boolean expressions** are still DataFusion's
   (`SELECT TRUE AND NULL` reports `Boolean(true) AND NULL`). That is the
   documented `query_names.rs` boundary; a projection the boolean layer rewrites

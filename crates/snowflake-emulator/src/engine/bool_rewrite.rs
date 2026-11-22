@@ -188,6 +188,64 @@ impl BoolVisitor<'_> {
                 op: UnaryOperator::Not,
                 expr: Box::new(self.coerce_operand(operand)),
             }),
+            Expr::InList {
+                expr: tested,
+                list,
+                negated,
+            } => {
+                // `IN` is "syntactically equivalent to (c1 = c2 OR c1 = c3 OR
+                // …)" (`sql-reference/ternary-logic`), so each element is a
+                // comparison and coerces like one: live Snowflake answers
+                // `TRUE IN (TRUE, 1)` and `'true' IN (TRUE, FALSE)`.
+                let mut changed = false;
+                let mut current: Expr = (**tested).clone();
+                let mut rewritten = Vec::with_capacity(list.len());
+                for item in list {
+                    match self.coerce_comparison(&current, item) {
+                        Some((left, right)) => {
+                            current = *left;
+                            rewritten.push(*right);
+                            changed = true;
+                        }
+                        None => rewritten.push(item.clone()),
+                    }
+                }
+                changed.then(|| Expr::InList {
+                    expr: Box::new(current),
+                    list: rewritten,
+                    negated: *negated,
+                })
+            }
+            Expr::Between {
+                expr: tested,
+                negated,
+                low,
+                high,
+            } => {
+                // `expr BETWEEN low AND high` is `expr >= low AND expr <= high`:
+                // two comparisons, each of which converts (live:
+                // `TRUE BETWEEN FALSE AND 1` is TRUE).
+                let mut changed = false;
+                let mut current: Expr = (**tested).clone();
+                let mut low: Expr = (**low).clone();
+                let mut high: Expr = (**high).clone();
+                if let Some((left, right)) = self.coerce_comparison(&current, &low) {
+                    current = *left;
+                    low = *right;
+                    changed = true;
+                }
+                if let Some((left, right)) = self.coerce_comparison(&current, &high) {
+                    current = *left;
+                    high = *right;
+                    changed = true;
+                }
+                changed.then(|| Expr::Between {
+                    expr: Box::new(current),
+                    negated: *negated,
+                    low: Box::new(low),
+                    high: Box::new(high),
+                })
+            }
             Expr::IsDistinctFrom(left, right) => {
                 let (left, right) = self.coerce_comparison(left, right)?;
                 Some(Expr::IsDistinctFrom(left, right))
@@ -227,7 +285,7 @@ impl BoolVisitor<'_> {
         // `TRY_TO_BOOLEAN(1)` is `001065`; handling the literal here keeps its
         // own precision in the message (`NUMBER(1,0)`, not the Arrow type).
         if name == "TRY_TO_BOOLEAN" {
-            let args = plain_args(function)?;
+            let args = super::ast_helpers::call_arguments(function)?;
             if let Some(label) = args.first().and_then(numeric_literal_label) {
                 self.error = Some(EmulatorError::UnsupportedTryCast {
                     from: label,
@@ -239,7 +297,7 @@ impl BoolVisitor<'_> {
         // `TO_DOUBLE(TRUE)` is `001007`: BOOLEAN is not convertible to FLOAT,
         // and the message names the conversion that was attempted.
         if matches!(name.as_str(), "TO_DOUBLE" | "TO_FLOAT" | "TO_REAL") {
-            let args = plain_args(function)?;
+            let args = super::ast_helpers::call_arguments(function)?;
             if let Some(inner) = args.first()
                 && self.is_boolean(inner)
             {
@@ -254,7 +312,8 @@ impl BoolVisitor<'_> {
         // (`001044`), not DataFusion's planner dump. `COUNT`, `MIN`, `MAX` and
         // `ANY_VALUE` are absent on purpose: they accept BOOLEAN.
         if numeric_aggregate(&name) {
-            let args = plain_args(function)?;
+            // Lenient: `SUM(DISTINCT TRUE)` is still an argument-type error.
+            let args = super::ast_helpers::call_arguments(function)?;
             if args.iter().any(|arg| self.is_boolean(arg)) {
                 self.error = Some(EmulatorError::InvalidArgumentTypes {
                     function: name,
@@ -274,7 +333,7 @@ impl BoolVisitor<'_> {
         // becomes a `CASE` later, in `str_rewrite`, which is why it is checked
         // here.
         if name == "IFF" {
-            let args = plain_args(function)?;
+            let args = super::ast_helpers::call_arguments(function)?;
             let condition = args.first()?;
             if !self.is_boolean(condition) && self.is_coercible(condition) {
                 self.error = Some(EmulatorError::InvalidArgumentTypes {

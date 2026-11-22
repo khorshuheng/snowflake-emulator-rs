@@ -456,6 +456,11 @@ fn boolean_values(array: &ArrayRef) -> Result<Vec<Option<bool>>> {
 }
 
 /// Reject a type a boolean conversion cannot read, at plan time.
+///
+/// `functions/to_boolean` takes a string or numeric expression, so anything else
+/// is Snowflake's `invalid type […] for parameter 'TO_BOOLEAN'` (`001007`), not
+/// a DataFusion planner message. The expression itself is not available at this
+/// level, so the message names the type.
 pub(crate) fn convertible(data_type: &DataType) -> Result<()> {
     if matches!(data_type, DataType::Null)
         || is_boolean_type(data_type)
@@ -464,9 +469,11 @@ pub(crate) fn convertible(data_type: &DataType) -> Result<()> {
     {
         return Ok(());
     }
-    Err(DataFusionError::Plan(format!(
-        "Cannot convert {data_type} to BOOLEAN"
-    )))
+    Err(EmulatorError::InvalidTypeForParameter {
+        expression: snowflake_label(data_type),
+        parameter: "TO_BOOLEAN".to_string(),
+    }
+    .into())
 }
 
 pub(crate) fn is_boolean_type(data_type: &DataType) -> bool {
@@ -493,6 +500,18 @@ pub(crate) fn snowflake_label(data_type: &DataType) -> String {
         DataType::Float32 | DataType::Float64 => "FLOAT".to_string(),
         DataType::Decimal128(precision, scale) => format!("NUMBER({precision},{scale})"),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR".to_string(),
+        DataType::Date32 | DataType::Date64 => "DATE".to_string(),
+        DataType::Time32(_) | DataType::Time64(_) => "TIME".to_string(),
+        DataType::Timestamp(_, Some(zone)) => match zone.as_ref() {
+            "UTC" | "+00:00" => "TIMESTAMP_TZ".to_string(),
+            _ => "TIMESTAMP_LTZ".to_string(),
+        },
+        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".to_string(),
+        DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
+            "BINARY".to_string()
+        }
+        DataType::Struct(_) => "OBJECT".to_string(),
+        DataType::List(_) | DataType::LargeList(_) => "ARRAY".to_string(),
         other => other.to_string(),
     }
 }
