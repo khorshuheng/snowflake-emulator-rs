@@ -21,24 +21,23 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`TRUNCATE` in a transaction | Staged: the session reads its own writes, no other session sees them, `ROLLBACK` restores the table exactly |
 | DDL in a transaction | Commits the transaction first, for the statement kinds a live account commits (see rule 8/9) |
 | `CURRENT_TRANSACTION()` / `LAST_TRANSACTION()` | The real ids, TEXT, `NULL` when there is nothing to name |
-| `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`); this emulator has no cross-session registry yet, so it lists the session's own transaction |
-| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, `rolled back`, or `aborted` with `ended_on` for the session's current and last transaction; any other id gets `001003 (42000) Invalid transaction <id>` |
+| `SHOW TRANSACTIONS` | The live column set (`id, user, session, name, started_on, state, scope`), listing every session of the calling user — a live account does the same |
+| `DESCRIBE TRANSACTION <id>` | `running`, `committed`, `rolled back`, or `aborted` with `ended_on`, for any transaction the emulator still remembers (the last 256); an id it does not know gets `001003 (42000) Invalid transaction <id>` |
+| `SYSTEM$ABORT_TRANSACTION(<id>)` | Marks the transaction aborted from any session of the same user: answers `Aborted transaction id: <id>`, or `Could not abort txn: <id>` when there was nothing to abort. The owning session then ignores statements (`000624`) until it rolls back or its `COMMIT` answers `000670` |
 | A failed statement in a transaction | Only that statement is undone; the transaction stays open and can still be committed |
 | End of session | Rolls back, leaving no staged copy behind |
 | `AT`/`BEFORE` inside a transaction | Read the staged copy; its history ends at the transaction's last statement |
 | `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
 | `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
 | `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
-| `SYSTEM$ABORT_TRANSACTION` | Not implemented |
 | Concurrent writers to one table | A commit whose table moved since the copy was taken fails instead of overwriting; Snowflake would have blocked the second writer at the statement |
 
 What that means in practice: `conn.rollback()`, an exception handler that rolls
-back, a test fixture wrapped in `BEGIN … ROLLBACK`, and `connect(autocommit=False)`
-followed by a `commit()`/`rollback()` all behave as they do on a live account.
-What is still missing is the account-wide view — `SYSTEM$ABORT_TRANSACTION`, and
-`SHOW`/`DESCRIBE TRANSACTION` for a transaction another session owns — and the
-per-table write hold that makes two writers serialize instead of failing one
-commit.
+back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
+followed by a `commit()`/`rollback()`, and aborting another session's transaction
+with `SYSTEM$ABORT_TRANSACTION` all behave as they do on a live account. What is
+still missing is the per-table write hold that makes two transactions serialize
+instead of failing one commit.
 
 ## Rules to implement
 
@@ -80,10 +79,10 @@ scope: the emulator has no `CALL`.
    on the first DML (a failed one included), the implicit commit when
    `AUTOCOMMIT` is set, and `TRANSACTION_ABORT_ON_ERROR` with its `000624`/`000670`
    lockout.
-4. **Abort and locking** — partly done: `TRANSACTION_ABORT_ON_ERROR` is enforced;
-   still missing is a session registry for account-wide `SHOW TRANSACTIONS` and
-   `SYSTEM$ABORT_TRANSACTION`, and a per-table write hold so two transactions
-   serialize instead of one commit failing.
+4. **Abort and locking** — partly done: `TRANSACTION_ABORT_ON_ERROR` and
+   `SYSTEM$ABORT_TRANSACTION` are enforced, and `SHOW`/`DESCRIBE TRANSACTION` read
+   a registry shared by every session. Still missing is the per-table write hold
+   that makes two transactions serialize instead of one commit failing.
 5. **Edges** — temporary tables inside a transaction (works, untested), a crash
    between the two renames, `VACUUM` against a hardlinked copy.
 
@@ -103,8 +102,10 @@ scope: the emulator has no `CALL`.
 - `AT`/`BEFORE`/`CHANGES` inside a transaction resolve against the staged copy,
   so they can reach the versions before the transaction but not a version another
   session committed after the copy was taken.
-- `SHOW TRANSACTIONS`, `DESCRIBE TRANSACTION`, and `SYSTEM$ABORT_TRANSACTION` see
-  only the calling session's transactions until the shared registry exists.
+- The registry keeps the last 256 transactions for `DESCRIBE TRANSACTION`; a live
+  account keeps them for hours. `SYSTEM$ABORT_TRANSACTION` can only reach a
+  transaction in this process, and aborting one whose session is mid-statement is
+  not attempted (the owning session notices at its next statement instead).
 - Publishing replaces the table's directory, so a crash between the two renames
   leaves `<table>` missing and `<table>.sfemu-old-…` in its place; the swap also
   needs a filesystem where a directory can be renamed over another (hardlinks and

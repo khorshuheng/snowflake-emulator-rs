@@ -12,6 +12,7 @@ claimed otherwise would be asserting the bug. See ``docs/transactions.md``.
 """
 
 import snowflake.connector
+import pytest
 
 
 def test_tcl_statements_describe_a_status_column(connection):
@@ -47,8 +48,13 @@ def test_connect_autocommit_false_is_reported_back(emulator_port):
         connection.close()
 
 
-def test_transaction_context_functions_are_text_and_null(connection):
-    """Both are TEXT and answer NULL while no transaction is tracked."""
+def test_transaction_context_functions_are_text_and_null(connector_factory):
+    """Both are TEXT and answer NULL while no transaction is tracked.
+
+    A fresh session, because `LAST_TRANSACTION()` keeps the last transaction of
+    the session it runs in and the shared fixture has run some.
+    """
+    connection = connector_factory(database="emulator_db", schema="public")
     cursor = connection.cursor()
     cursor.execute("SELECT CURRENT_TRANSACTION(), LAST_TRANSACTION()")
     assert [column.name for column in cursor.description] == [
@@ -110,3 +116,43 @@ def test_autocommit_false_holds_the_writes_until_a_commit(connector_factory):
     other = second.cursor()
     other.execute("SELECT COUNT(*) FROM txn_autocommit")
     assert other.fetchone() == (0,), "closing the session rolled the transaction back"
+
+
+def test_another_connection_sees_and_aborts_the_transaction(connector_factory):
+    """The registry is shared, so a second client can see and abort it.
+
+    Only the driver can check this one: it needs two real sessions and the
+    error codes the client maps (`000624` for the ignored statement, `000670`
+    for the refused commit).
+    """
+    victim = connector_factory(database="emulator_db", schema="public")
+    victim_cursor = victim.cursor()
+    victim_cursor.execute("CREATE OR REPLACE TABLE txn_abort (i INT)")
+    victim_cursor.execute("BEGIN NAME victim")
+    victim_cursor.execute("INSERT INTO txn_abort VALUES (1)")
+    victim_cursor.execute("SELECT CURRENT_TRANSACTION()")
+    transaction = victim_cursor.fetchone()[0]
+
+    other = connector_factory(database="emulator_db", schema="public")
+    other_cursor = other.cursor()
+    other_cursor.execute("SHOW TRANSACTIONS")
+    # `SHOW TRANSACTIONS.id` is a NUMBER while `CURRENT_TRANSACTION()` is TEXT.
+    listed = [(str(row[0]), row[3], row[5]) for row in other_cursor.fetchall()]
+    assert (transaction, "VICTIM", "running") in listed, listed
+
+    other_cursor.execute(f"SELECT SYSTEM$ABORT_TRANSACTION({transaction})")
+    assert other_cursor.fetchone() == (f"Aborted transaction id: {transaction}",)
+    other_cursor.execute(f"SELECT SYSTEM$ABORT_TRANSACTION({transaction})")
+    assert other_cursor.fetchone()[0] == f"Could not abort txn: {transaction}"
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as ignored:
+        victim_cursor.execute("SELECT 1")
+    assert ignored.value.errno == 624
+    assert ignored.value.sqlstate == "57014"
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as refused:
+        victim_cursor.execute("COMMIT")
+    assert refused.value.errno == 670
+
+    victim_cursor.execute("SELECT COUNT(*) FROM txn_abort")
+    assert victim_cursor.fetchone() == (0,), "the aborted transaction published nothing"

@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::catalog::validate_path_identifier;
 use crate::catalog::{
-    CatalogStore, SessionCatalogList, SnowflakeTable, TEMP_ROOT, TXN_ROOT, TempStore, TxnStore,
+    CatalogStore, SessionCatalogList, SnowflakeTable, TEMP_ROOT, TXN_ROOT, TempStore,
+    TransactionRecord, TransactionState, TxnStore, next_transaction_id,
 };
 use crate::config::SnowflakeConfig;
 use crate::engine::dt_format::DateTimeSettings;
@@ -41,59 +42,6 @@ fn format_family(name: &str) -> (bool, bool) {
     }
 }
 use crate::model::types::TimestampTypeMapping;
-
-/// An open transaction.
-///
-/// Snowflake ids are `epoch_millis * 1_000_000`, a signed 64-bit integer: a live
-/// account reports `1795327919291000000` for a transaction that started at
-/// `1795327919291` ms.
-#[derive(Debug, Clone)]
-pub struct Transaction {
-    pub id: i64,
-    pub name: String,
-    pub started_on: chrono::DateTime<chrono::Utc>,
-    /// When the transaction was aborted, if it was. A live account reports the
-    /// abort time as `ended_on`, even though the transaction is only closed by
-    /// the `ROLLBACK` that follows.
-    pub aborted_on: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl Transaction {
-    pub fn aborted(&self) -> bool {
-        self.aborted_on.is_some()
-    }
-}
-
-/// How a transaction ended, in the words `SHOW`/`DESCRIBE TRANSACTION` use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionState {
-    Running,
-    Committed,
-    RolledBack,
-    Aborted,
-}
-
-impl TransactionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Committed => "committed",
-            Self::RolledBack => "rolled back",
-            Self::Aborted => "aborted",
-        }
-    }
-}
-
-/// The last transaction this session ended, for `LAST_TRANSACTION()` and
-/// `DESCRIBE TRANSACTION`.
-#[derive(Debug, Clone)]
-pub struct EndedTransaction {
-    pub id: i64,
-    pub name: String,
-    pub started_on: chrono::DateTime<chrono::Utc>,
-    pub ended_on: chrono::DateTime<chrono::Utc>,
-    pub state: TransactionState,
-}
 
 /// The ids the transaction context functions report.
 ///
@@ -165,10 +113,11 @@ pub struct Session {
     /// `TRANSACTION_ABORT_ON_ERROR` (default `FALSE`): an error inside a
     /// transaction aborts the whole transaction instead of just its statement.
     pub transaction_abort_on_error: bool,
-    /// The open transaction, if any.
-    transaction: Option<Transaction>,
+    /// The open transaction, if any. The record is shared with the registry, so
+    /// another session's `SYSTEM$ABORT_TRANSACTION` can reach it.
+    transaction: Option<Arc<TransactionRecord>>,
     /// The last transaction this session committed or rolled back.
-    last_transaction: Option<EndedTransaction>,
+    last_transaction: Option<Arc<TransactionRecord>>,
     /// Writes staged by the open transaction. Always present, empty between
     /// transactions, and read by the catalog overlay on every table lookup.
     txn: Arc<TxnStore>,
@@ -319,13 +268,18 @@ impl Session {
     }
 
     /// The open transaction, if any.
-    pub fn transaction(&self) -> Option<&Transaction> {
+    pub fn transaction(&self) -> Option<&Arc<TransactionRecord>> {
         self.transaction.as_ref()
     }
 
     /// The last transaction this session ended.
-    pub fn last_transaction(&self) -> Option<&EndedTransaction> {
+    pub fn last_transaction(&self) -> Option<&Arc<TransactionRecord>> {
         self.last_transaction.as_ref()
+    }
+
+    /// The catalog, whose registry holds every transaction of this emulator.
+    pub fn catalog_store(&self) -> &Arc<CatalogStore> {
+        &self.catalog
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -341,16 +295,16 @@ impl Session {
         if self.transaction.is_some() {
             return false;
         }
-        let started_on = chrono::Utc::now();
-        // Snowflake sends `epoch_millis * 1_000_000`, e.g. 1795327919820000000
-        // for a transaction that started at 1795327919820 ms.
-        let id = started_on.timestamp_millis().saturating_mul(1_000_000);
-        self.transaction = Some(Transaction {
+        let id = next_transaction_id();
+        let record = Arc::new(TransactionRecord::new(
             id,
-            name: name.unwrap_or_else(|| Uuid::new_v4().to_string()),
-            started_on,
-            aborted_on: None,
-        });
+            &self.user,
+            self.session_id,
+            name.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            chrono::Utc::now(),
+        ));
+        self.catalog.txn_registry().register(Arc::clone(&record));
+        self.transaction = Some(record);
         self.txn_ids.set(Some(id));
         true
     }
@@ -383,6 +337,16 @@ impl Session {
         self.end_transaction(state);
     }
 
+    /// Discard the staged writes of a transaction another session aborted.
+    ///
+    /// The abort is recorded in the shared record, so the owning session only
+    /// notices at its next statement; this is where the copies go.
+    pub fn discard_aborted_transaction(&self) {
+        if self.aborted_transaction().is_some() {
+            self.txn.rollback();
+        }
+    }
+
     /// Abort the open transaction (`TRANSACTION_ABORT_ON_ERROR`).
     ///
     /// Its staged writes are discarded — an aborted transaction can never commit
@@ -390,14 +354,12 @@ impl Session {
     /// keep failing with `000624` and only the `COMMIT`/`ROLLBACK` that follows
     /// closes it.
     pub fn abort_transaction(&mut self) {
-        let Some(transaction) = self.transaction.as_mut() else {
+        let Some(transaction) = self.transaction.as_ref() else {
             return;
         };
-        if transaction.aborted() {
-            return;
+        if transaction.abort() {
+            self.txn.rollback();
         }
-        transaction.aborted_on = Some(chrono::Utc::now());
-        self.txn.rollback();
     }
 
     /// Close a transaction that `COMMIT` refused because it was aborted.
@@ -410,7 +372,7 @@ impl Session {
 
     /// The open transaction, when it has been aborted and every statement must
     /// be rejected until it is closed.
-    pub fn aborted_transaction(&self) -> Option<&Transaction> {
+    pub fn aborted_transaction(&self) -> Option<&Arc<TransactionRecord>> {
         self.transaction
             .as_ref()
             .filter(|transaction| transaction.aborted())
@@ -420,17 +382,27 @@ impl Session {
         let Some(transaction) = self.transaction.take() else {
             return;
         };
+        // The record keeps the abort time as `ended_on` even though the
+        // `ROLLBACK` that closes it runs later.
+        transaction.end(state);
         self.txn_ids.set(None);
         self.txn_ids.remember(transaction.id);
-        self.last_transaction = Some(EndedTransaction {
-            id: transaction.id,
-            // An aborted transaction ends when it aborted, not when the
-            // `ROLLBACK` that closes it runs.
-            ended_on: transaction.aborted_on.unwrap_or_else(chrono::Utc::now),
-            name: transaction.name,
-            started_on: transaction.started_on,
-            state,
-        });
+        self.last_transaction = Some(transaction);
+    }
+
+    /// A session that ends rolls its open transaction back, and the registry
+    /// says so: without this an ephemeral session or an evicted one would leave a
+    /// transaction reported as running for ever.
+    fn end_open_transaction(&self) {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return;
+        };
+        let state = if transaction.aborted() {
+            TransactionState::Aborted
+        } else {
+            TransactionState::RolledBack
+        };
+        transaction.end(state);
     }
 
     /// Stage a table for the open transaction, before a statement writes it.
@@ -671,8 +643,12 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Safety net: a temporary table never outlives its session, even if the
         // session is dropped without an explicit close (ephemeral requests,
-        // errors, process shutdown).
+        // errors, process shutdown). Staged transaction writes go with the
+        // `TxnStore`.
         self.temp.drop_all();
+        // The registry has to learn that the transaction ended, or `SHOW
+        // TRANSACTIONS` would report it as running for ever.
+        self.end_open_transaction();
     }
 }
 
@@ -720,6 +696,12 @@ fn build_context(
     // transaction to name.
     register_transaction_id(&context, "current_transaction", Arc::clone(txn_ids), false);
     register_transaction_id(&context, "last_transaction", Arc::clone(txn_ids), true);
+    // `SYSTEM$ABORT_TRANSACTION` reaches the shared registry, and is restricted
+    // to the user whose transaction it is.
+    context.register_udf(crate::engine::txn_udf::abort_transaction_udf(
+        Arc::clone(catalog.txn_registry()),
+        user,
+    ));
     for udf in crate::engine::agg_sketch::udfs() {
         context.register_udf(udf);
     }

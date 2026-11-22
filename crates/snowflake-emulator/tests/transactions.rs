@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{Harness, column_names, exec_on, rows};
+use common::{Harness, column_names, exec_on, rows, try_exec_on};
 use snowflake_emulator::model::result::QueryResult;
 
 /// Snowflake answers every TCL statement with one `status` row.
@@ -131,10 +131,11 @@ async fn the_context_functions_report_the_transaction() {
         .expect("a text id")
         .value(0)
         .to_string();
-    // Snowflake ids are epoch milliseconds scaled by 10^6, so 19 digits with a
-    // date-shaped prefix.
+    // Snowflake ids are epoch milliseconds scaled by 10^6 — 19 digits, signed
+    // 64-bit. The low digits carry a counter so two transactions that start in
+    // the same millisecond do not collide.
     assert_eq!(current.len(), 19, "{current}");
-    assert!(current.ends_with("000000"), "{current}");
+    assert!(current.parse::<i64>().is_ok(), "{current}");
 
     harness.exec("COMMIT").await;
     let result = harness
@@ -840,4 +841,133 @@ async fn a_copy_from_a_query_is_staged_like_any_other_write() {
     );
     harness.exec("ROLLBACK").await;
     assert!(values(&mut harness).await.is_empty(), "the copy was staged");
+}
+
+// ---------------------------------------------------------------------------
+// The shared registry: another session's view, and SYSTEM$ABORT_TRANSACTION
+// ---------------------------------------------------------------------------
+
+/// Start a transaction in `session` and return its id.
+async fn begin_on(
+    engine: &snowflake_emulator::engine::Engine,
+    session: &mut snowflake_emulator::engine::session::Session,
+    name: &str,
+) -> String {
+    exec_on(engine, session, &format!("BEGIN NAME {name}")).await;
+    exec_on(engine, session, "SELECT CURRENT_TRANSACTION()")
+        .await
+        .batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("the transaction id is TEXT")
+        .value(0)
+        .to_string()
+}
+
+#[tokio::test]
+async fn another_session_sees_the_transaction_in_show_and_describe() {
+    // A live account lists every session of the calling user, and describes any
+    // transaction it still remembers.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+    let id = begin_on(&engine, &mut other, "visible").await;
+
+    let listed = rows(&harness.exec("SHOW TRANSACTIONS").await);
+    let row = listed
+        .iter()
+        .find(|row| row[0] == id)
+        .unwrap_or_else(|| panic!("{id} is not in {listed:?}"));
+    assert_eq!(row[3], "VISIBLE");
+    assert_eq!(row[5], "running");
+
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][0], id);
+    assert_eq!(described[0][5], "running");
+
+    exec_on(&engine, &mut other, "COMMIT").await;
+    // Still describable, no longer listed.
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "committed");
+    assert!(
+        !rows(&harness.exec("SHOW TRANSACTIONS").await)
+            .iter()
+            .any(|row| row[0] == id),
+        "a committed transaction is not listed"
+    );
+}
+
+#[tokio::test]
+async fn another_session_can_abort_the_transaction() {
+    // `SYSTEM$ABORT_TRANSACTION` answers with the id it aborted; the owning
+    // session then ignores every statement until it closes the transaction.
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut victim = harness.second_session();
+    let id = begin_on(&engine, &mut victim, "victim").await;
+    exec_on(&engine, &mut victim, "INSERT INTO t VALUES (1)").await;
+
+    let aborted = harness
+        .exec(&format!("SELECT SYSTEM$ABORT_TRANSACTION({id})"))
+        .await;
+    assert_eq!(
+        rows(&aborted),
+        vec![vec![format!("Aborted transaction id: {id}")]]
+    );
+
+    // The aborted transaction is reported as such, with the time it aborted.
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "aborted");
+    assert_ne!(described[0][6], "");
+
+    // Its next statement is ignored and the commit is refused; nothing it wrote
+    // is published.
+    let error = try_exec_on(&engine, &mut victim, "SELECT 1")
+        .await
+        .expect_err("an aborted transaction ignores statements");
+    assert_eq!(error.code(), "000624");
+    let error = try_exec_on(&engine, &mut victim, "COMMIT")
+        .await
+        .expect_err("an aborted transaction cannot commit");
+    assert_eq!(error.code(), "000670");
+    assert!(values(&mut harness).await.is_empty());
+
+    // Aborting it again, or an id that never existed, reports that there was
+    // nothing to abort rather than failing.
+    for (statement, expected) in [
+        (
+            format!("SELECT SYSTEM$ABORT_TRANSACTION({id})"),
+            format!("Could not abort txn: {id}"),
+        ),
+        (
+            "SELECT SYSTEM$ABORT_TRANSACTION(123)".to_string(),
+            "Could not abort txn: 123".to_string(),
+        ),
+    ] {
+        let result = harness.exec(&statement).await;
+        assert_eq!(rows(&result), vec![vec![expected]], "{statement}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_ends_closes_its_transaction_in_the_registry() {
+    let mut harness = Harness::new().await;
+    table(&mut harness).await;
+    let engine = harness.engine();
+    let mut ending = harness.second_session();
+    let id = begin_on(&engine, &mut ending, "ending").await;
+    exec_on(&engine, &mut ending, "INSERT INTO t VALUES (1)").await;
+    drop(ending);
+
+    let described = rows(&harness.exec(&format!("DESCRIBE TRANSACTION {id}")).await);
+    assert_eq!(described[0][5], "rolled back");
+    assert!(
+        !rows(&harness.exec("SHOW TRANSACTIONS").await)
+            .iter()
+            .any(|row| row[0] == id),
+        "an ended transaction is not listed"
+    );
 }

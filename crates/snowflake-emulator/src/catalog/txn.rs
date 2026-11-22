@@ -404,3 +404,239 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The shared transaction registry
+// ---------------------------------------------------------------------------
+
+/// How a transaction is reported by `SHOW`/`DESCRIBE TRANSACTION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionState {
+    Running,
+    Committed,
+    RolledBack,
+    Aborted,
+}
+
+impl TransactionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Committed => "committed",
+            Self::RolledBack => "rolled back",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+/// What an abort or an end did to a record.
+#[derive(Debug)]
+struct RecordState {
+    /// Set by `COMMIT`/`ROLLBACK`; an aborted transaction that the owning
+    /// session has not closed yet is still open.
+    closed: bool,
+    /// How it was closed (`Committed` or `RolledBack`).
+    outcome: TransactionState,
+    /// When an abort was recorded. A live account reports this as `ended_on`
+    /// even though the transaction is only closed by the `ROLLBACK` after it.
+    aborted_on: Option<chrono::DateTime<chrono::Utc>>,
+    ended_on: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One transaction, shared by the owning session and the registry.
+///
+/// The owning session reads `aborted()` before every statement — an abort can
+/// come from another session's `SYSTEM$ABORT_TRANSACTION` — so the state lives
+/// behind a lock rather than on the session alone.
+#[derive(Debug)]
+pub struct TransactionRecord {
+    pub id: i64,
+    pub user: String,
+    pub session: u64,
+    pub name: String,
+    pub started_on: chrono::DateTime<chrono::Utc>,
+    state: std::sync::Mutex<RecordState>,
+}
+
+impl TransactionRecord {
+    pub fn new(
+        id: i64,
+        user: &str,
+        session: u64,
+        name: String,
+        started_on: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        Self {
+            id,
+            user: user.to_string(),
+            session,
+            name,
+            started_on,
+            state: std::sync::Mutex::new(RecordState {
+                closed: false,
+                outcome: TransactionState::Running,
+                aborted_on: None,
+                ended_on: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RecordState> {
+        self.state
+            .lock()
+            .expect("transaction state is not poisoned")
+    }
+
+    /// The state to report: `aborted` as soon as an abort is recorded, because a
+    /// live account reports that before the transaction is closed.
+    pub fn state(&self) -> TransactionState {
+        let state = self.lock();
+        if state.closed {
+            return state.outcome;
+        }
+        if state.aborted_on.is_some() {
+            TransactionState::Aborted
+        } else {
+            TransactionState::Running
+        }
+    }
+
+    pub fn aborted(&self) -> bool {
+        self.lock().aborted_on.is_some()
+    }
+
+    pub fn ended(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// When the transaction ended — or, for an aborted one the owning session has
+    /// not closed yet, when it aborted. A live account reports that time as
+    /// `ended_on` straight away.
+    pub fn ended_on(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let state = self.lock();
+        state.ended_on.or(state.aborted_on)
+    }
+
+    /// Record an abort. Returns `false` when there was nothing to abort — the
+    /// transaction had ended, or was aborted already — which is what
+    /// `SYSTEM$ABORT_TRANSACTION` reports as `Could not abort txn`.
+    pub fn abort(&self) -> bool {
+        let mut state = self.lock();
+        if state.closed || state.aborted_on.is_some() {
+            return false;
+        }
+        state.aborted_on = Some(chrono::Utc::now());
+        true
+    }
+
+    /// Close the transaction. `outcome` is what the session decided it was:
+    /// `Committed`, `RolledBack`, or `Aborted` for a rollback of an aborted
+    /// transaction.
+    pub fn end(&self, outcome: TransactionState) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.outcome = outcome;
+        state.ended_on = Some(state.aborted_on.unwrap_or_else(chrono::Utc::now));
+    }
+}
+
+/// How many ended transactions are kept for `DESCRIBE TRANSACTION`.
+///
+/// A live account keeps them for hours; the emulator keeps a fixed window so a
+/// long-running process cannot grow without bound.
+const RETENTION: usize = 256;
+
+/// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION` and
+/// `SYSTEM$ABORT_TRANSACTION`.
+#[derive(Debug, Default)]
+pub struct TxnRegistry {
+    records: std::sync::RwLock<HashMap<i64, Arc<TransactionRecord>>>,
+    /// Registration order, oldest first, so an ended record can be evicted.
+    order: std::sync::Mutex<std::collections::VecDeque<i64>>,
+}
+
+impl TxnRegistry {
+    pub fn register(&self, record: Arc<TransactionRecord>) {
+        let id = record.id;
+        self.records
+            .write()
+            .expect("transaction registry is not poisoned")
+            .insert(id, record);
+        self.order
+            .lock()
+            .expect("transaction registry is not poisoned")
+            .push_back(id);
+        self.evict_ended();
+    }
+
+    pub fn by_id(&self, id: i64) -> Option<Arc<TransactionRecord>> {
+        self.records
+            .read()
+            .expect("transaction registry is not poisoned")
+            .get(&id)
+            .cloned()
+    }
+
+    /// The transactions that have not ended, oldest first.
+    pub fn open(&self) -> Vec<Arc<TransactionRecord>> {
+        let records = self
+            .records
+            .read()
+            .expect("transaction registry is not poisoned");
+        let order = self
+            .order
+            .lock()
+            .expect("transaction registry is not poisoned");
+        order
+            .iter()
+            .filter_map(|id| records.get(id))
+            .filter(|record| !record.ended())
+            .cloned()
+            .collect()
+    }
+
+    /// Drop the oldest ended records once the window is full.
+    fn evict_ended(&self) {
+        let mut order = self
+            .order
+            .lock()
+            .expect("transaction registry is not poisoned");
+        if order.len() <= RETENTION {
+            return;
+        }
+        let mut records = self
+            .records
+            .write()
+            .expect("transaction registry is not poisoned");
+        let excess = order.len() - RETENTION;
+        let mut evicted = 0;
+        let mut kept = std::collections::VecDeque::with_capacity(order.len());
+        for id in order.drain(..) {
+            let ended = records
+                .get(&id)
+                .map(|record| record.ended())
+                .unwrap_or(true);
+            if evicted < excess && ended {
+                records.remove(&id);
+                evicted += 1;
+            } else {
+                kept.push_back(id);
+            }
+        }
+        *order = kept;
+    }
+}
+
+/// The next transaction id.
+///
+/// Snowflake ids are `epoch_millis * 1_000_000` with the low digits carrying a
+/// counter, so two transactions that start in the same millisecond still differ;
+/// without the counter two sessions could register the same id and `DESCRIBE`/
+/// `SYSTEM$ABORT_TRANSACTION` would pick one of them at random.
+pub fn next_transaction_id() -> i64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = chrono::Utc::now().timestamp_millis();
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+    millis.saturating_mul(1_000_000).saturating_add(tick as i64)
+}

@@ -52,6 +52,7 @@ mod text_scan;
 mod time_travel;
 mod transient_rewrite;
 mod txn_rewrite;
+mod txn_udf;
 pub(crate) mod type_rewrite;
 mod tz_rewrite;
 mod tz_udf;
@@ -94,7 +95,8 @@ use crate::model::types::{
 use self::bindings::{
     DecodedBindings, decode_bindings, named_params, positional_params, rewrite_parameters,
 };
-use self::session::{Session, TransactionState};
+use self::session::Session;
+use crate::catalog::TransactionRecord;
 
 /// Name of the file-transfer statement (`PUT`/`GET`) in `sql`, if any.
 ///
@@ -506,6 +508,7 @@ impl Engine {
         // The check is on the first word because the statement may be one of the
         // text-level commands below, which never reach the parser.
         if session.aborted_transaction().is_some() && !txn_rewrite::ends_transaction(request.sql) {
+            session.discard_aborted_transaction();
             return Err(EmulatorError::TransactionAborted);
         }
         if let Some(command) = stage::parse_text_command(request.sql)? {
@@ -742,6 +745,7 @@ impl Engine {
                 // request's first statement was checked before parsing, this
                 // covers the rest of a batch.
                 if session.aborted_transaction().is_some() && !ends_transaction {
+                    session.discard_aborted_transaction();
                     return Err(EmulatorError::TransactionAborted);
                 }
                 // With AUTOCOMMIT off, the first DML statement opens a
@@ -1046,9 +1050,9 @@ impl Engine {
     /// The current Delta version of every table a statement writes to.
     /// `DESCRIBE TRANSACTION <id>` (`sql-reference/sql/desc-transaction`).
     ///
-    /// Answers for the session's open transaction and for the last one it ended;
-    /// any other id is the error a live account gives. Until cross-session
-    /// registry exists those are the only ids this session can know about.
+    /// Answers for any transaction this emulator still remembers — running,
+    /// committed, rolled back, or aborted, and whichever session started it. An
+    /// id it does not know is the error a live account gives.
     fn describe_transaction(
         &self,
         session: &Session,
@@ -1057,37 +1061,14 @@ impl Engine {
         let parsed: i64 = id
             .parse()
             .map_err(|_| txn_rewrite::invalid_transaction(id))?;
-        let report = if let Some(transaction) = session.transaction() {
-            (transaction.id == parsed).then(|| TransactionReport {
-                id: transaction.id,
-                user: session.user.clone(),
-                session: session.session_id as i64,
-                name: transaction.name.clone(),
-                started_on: transaction.started_on,
-                state: TransactionState::Running.as_str(),
-                ended_on: None,
-            })
-        } else {
-            None
-        };
-        let report = report.or_else(|| {
-            session
-                .last_transaction()
-                .filter(|transaction| transaction.id == parsed)
-                .map(|transaction| TransactionReport {
-                    id: transaction.id,
-                    user: session.user.clone(),
-                    session: session.session_id as i64,
-                    name: transaction.name.clone(),
-                    started_on: transaction.started_on,
-                    state: transaction.state.as_str(),
-                    ended_on: Some(transaction.ended_on),
-                })
-        });
-        let Some(report) = report else {
+        let Some(record) = session.catalog_store().txn_registry().by_id(parsed) else {
             return Err(txn_rewrite::invalid_transaction(id));
         };
-        Ok(transaction_report(StatementKind::Describe, &[report], true))
+        Ok(transaction_report(
+            StatementKind::Describe,
+            &[TransactionReport::of(&record)],
+            true,
+        ))
     }
 
     /// Whether one of these statements commits the open transaction.
@@ -8432,26 +8413,34 @@ struct TransactionReport {
     ended_on: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl TransactionReport {
+    fn of(record: &TransactionRecord) -> Self {
+        Self {
+            id: record.id,
+            user: record.user.clone(),
+            session: record.session as i64,
+            name: record.name.clone(),
+            started_on: record.started_on,
+            state: record.state().as_str(),
+            ended_on: record.ended_on(),
+        }
+    }
+}
+
 /// `SHOW TRANSACTIONS` (`sql-reference/sql/show-transactions`).
 ///
-/// A live account lists the transactions of the calling user; this emulator has
-/// no cross-session registry yet, so the session's own open transaction is the
-/// one it can report truthfully. The columns are the live column set, sent even
-/// with no rows: a client reads `cursor.description` before it fetches, and an
-/// empty `SHOW` with no columns breaks it.
+/// A live account lists every session of the calling user, not just the one the
+/// statement runs in, so this reads the shared registry. The columns are the live
+/// column set, sent even with no rows: a client reads `cursor.description` before
+/// it fetches, and an empty `SHOW` with no columns breaks it.
 fn show_transactions(session: &Session) -> QueryResult {
     let reports: Vec<TransactionReport> = session
-        .transaction()
-        .map(|transaction| TransactionReport {
-            id: transaction.id,
-            user: session.user.clone(),
-            session: session.session_id as i64,
-            name: transaction.name.clone(),
-            started_on: transaction.started_on,
-            state: TransactionState::Running.as_str(),
-            ended_on: None,
-        })
-        .into_iter()
+        .catalog_store()
+        .txn_registry()
+        .open()
+        .iter()
+        .filter(|record| record.user == session.user)
+        .map(|record| TransactionReport::of(record))
         .collect();
     transaction_report(StatementKind::Show, &reports, false)
 }

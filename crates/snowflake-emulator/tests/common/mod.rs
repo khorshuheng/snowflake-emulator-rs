@@ -163,6 +163,17 @@ pub fn rows(result: &QueryResult) -> Vec<Vec<String>> {
 /// Run a statement on a session this module did not build, such as the second
 /// session an isolation test needs.
 pub async fn exec_on(engine: &Engine, session: &mut Session, sql: &str) -> QueryResult {
+    try_exec_on(engine, session, sql)
+        .await
+        .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"))
+}
+
+/// [`exec_on`] for a statement that is expected to fail.
+pub async fn try_exec_on(
+    engine: &Engine,
+    session: &mut Session,
+    sql: &str,
+) -> Result<QueryResult, EmulatorError> {
     engine
         .execute(
             session,
@@ -175,7 +186,6 @@ pub async fn exec_on(engine: &Engine, session: &mut Session, sql: &str) -> Query
             },
         )
         .await
-        .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"))
 }
 
 pub fn column_names(result: &QueryResult) -> Vec<String> {
