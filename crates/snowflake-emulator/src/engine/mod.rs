@@ -739,6 +739,8 @@ impl Engine {
                         file_format::FileFormatCommand::Create => StatementKind::CreateFileFormat,
                         file_format::FileFormatCommand::Drop => StatementKind::DropFileFormat,
                         file_format::FileFormatCommand::Show => StatementKind::Show,
+                        file_format::FileFormatCommand::Describe => StatementKind::Describe,
+                        file_format::FileFormatCommand::Alter => StatementKind::Unknown,
                     },
                 ));
             }

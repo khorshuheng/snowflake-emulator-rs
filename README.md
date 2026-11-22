@@ -173,7 +173,8 @@ Implemented:
   [TYPE = CSV | JSON | PARQUET] [options] [COMMENT = '...']`, `DROP FILE
   FORMAT [IF EXISTS]`, `SHOW FILE FORMATS` (`LIKE`, `IN ACCOUNT`/`IN
   DATABASE`/`IN SCHEMA`, including a bare schema name) and
-  `INFORMATION_SCHEMA.FILE_FORMATS`
+  `INFORMATION_SCHEMA.FILE_FORMATS`. Like `PUT`/`GET` and the function family,
+  these statements have no `sqlparser` grammar and must be the whole request
 - Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
   `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
   (SELECT ...)` transformations, and `COPY INTO <location>` unloads, for CSV,
@@ -541,8 +542,10 @@ Behaviour worth knowing:
   extensions. A location that mixes formats is an error naming the types found,
   and a named format whose `TYPE` cannot read the files it was pointed at is an
   error too, instead of a zero-row load. A named format's `TYPE` defaults to
-  `CSV`, as `CREATE FILE FORMAT` documents, so naming one always pins the type;
-  an inline `TYPE` overrides it. A format's definition is a sidecar under the
+  `CSV`, as `CREATE FILE FORMAT` documents, so naming one always pins the type.
+  Snowflake documents `FORMAT_NAME` and `TYPE` as mutually exclusive and leaves
+  the combination undefined; the emulator resolves it by layering the inline
+  options over the named format's, which is also what the Python sibling does. A format's definition is a sidecar under the
   schema (`.sfemu_file_formats/<name>/.sfemu_file_format.json`), so it survives a
   restart, is dropped with its schema or database, and never appears as a table.
 - `FILE_FORMAT` understands `TYPE`, `SKIP_HEADER`, `FIELD_DELIMITER`,

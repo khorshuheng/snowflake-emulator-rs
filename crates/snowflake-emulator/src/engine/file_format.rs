@@ -36,6 +36,12 @@ pub(crate) enum FileFormatCommand {
     Create,
     Drop,
     Show,
+    /// `DESCRIBE FILE FORMAT` / `DESC FILE FORMAT`: recognised only so that the
+    /// request gets a named error instead of a `sqlparser` message about a
+    /// missing comma.
+    Describe,
+    /// `ALTER FILE FORMAT`, likewise.
+    Alter,
 }
 
 /// The columns `SHOW FILE FORMATS` answers with: its documented output. The
@@ -70,6 +76,16 @@ pub(crate) fn classify(sql: &str) -> Option<FileFormatCommand> {
         return scanner
             .at_keywords(&["FILE", "FORMAT"])
             .then_some(FileFormatCommand::Drop);
+    }
+    if scanner.take_keyword("ALTER") {
+        return scanner
+            .at_keywords(&["FILE", "FORMAT"])
+            .then_some(FileFormatCommand::Alter);
+    }
+    if scanner.take_keyword("DESCRIBE") || scanner.take_keyword("DESC") {
+        return scanner
+            .at_keywords(&["FILE", "FORMAT"])
+            .then_some(FileFormatCommand::Describe);
     }
     if scanner.take_keyword("SHOW") {
         // The output modifiers sqlparser itself accepts after SHOW are stepped
@@ -126,6 +142,12 @@ impl Engine {
             FileFormatCommand::Create => self.create_file_format(session, sql).await,
             FileFormatCommand::Drop => self.drop_file_format(session, sql).await,
             FileFormatCommand::Show => self.show_file_formats(session, sql).await,
+            FileFormatCommand::Describe => Err(EmulatorError::Unsupported(
+                "DESCRIBE FILE FORMAT is not implemented".to_string(),
+            )),
+            FileFormatCommand::Alter => Err(EmulatorError::Unsupported(
+                "ALTER FILE FORMAT is not implemented".to_string(),
+            )),
         }
     }
 
@@ -163,7 +185,10 @@ impl Engine {
             )
             .await?;
         let message = if existed {
-            format!("File format {} already exists, statement succeeded.", stored.name)
+            format!(
+                "File format {} already exists, statement succeeded.",
+                stored.name
+            )
         } else {
             format!("File format {} successfully created.", stored.name)
         };
@@ -230,8 +255,15 @@ impl Engine {
                     }) {
                         continue;
                     }
+                    // `created_on` is a TIMESTAMP_LTZ, as every SHOW timestamp
+                    // is: rendered in the session timezone with its offset.
+                    let created_on = definition
+                        .created_on
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|time| super::show_timestamp(time, &session.timezone))
+                        .unwrap_or_default();
                     rows.push(vec![
-                        super::stage::format_created_on(definition.created_on),
+                        created_on,
                         definition.name.clone(),
                         database.to_uppercase(),
                         schema.to_uppercase(),
@@ -326,10 +358,12 @@ fn parse_create_file_format(sql: &str) -> Result<ParsedCreateFileFormat, Emulato
     let name = object_name_text(&scanner.take_object_name()?);
     let mut pairs = Vec::new();
     let mut comment = None;
-    while !scanner.rest().trim().is_empty() {
+    loop {
         // The docs write the options space separated; a comma is accepted too.
         while scanner.take_char(',') {}
-        if scanner.rest().trim().is_empty() {
+        let rest = scanner.rest().trim();
+        // A trailing `;` ends the statement, and `expect_end` accepts it.
+        if rest.is_empty() || rest.starts_with(';') {
             break;
         }
         let key = scanner.take_identifier()?;
@@ -350,6 +384,7 @@ fn parse_create_file_format(sql: &str) -> Result<ParsedCreateFileFormat, Emulato
         }
         pairs.push((key, scanner.take_property_value()?));
     }
+    scanner.expect_end("CREATE FILE FORMAT")?;
     Ok(ParsedCreateFileFormat {
         or_replace,
         if_not_exists,
@@ -433,6 +468,14 @@ fn parse_show_file_format_scope(
             scanner.take_optional_object_name()?.last().cloned(),
         ));
     }
+    // `APPLICATION` and `APPLICATION PACKAGE` are documented scopes; the emulator
+    // models neither, and reading one as a bare schema name would answer
+    // "schema APPLICATION does not exist".
+    if scanner.take_keyword("APPLICATION") {
+        return Err(EmulatorError::Unsupported(
+            "SHOW FILE FORMATS IN APPLICATION is not implemented".to_string(),
+        ));
+    }
     let schema_keyword = scanner.take_keyword("SCHEMA");
     let name = scanner.take_optional_object_name()?;
     match (schema_keyword, name.is_empty()) {
@@ -496,6 +539,16 @@ mod tests {
         assert_eq!(
             classify("SHOW FILE FORMATS LIKE 'A%'"),
             Some(FileFormatCommand::Show)
+        );
+        // The statements this module does not implement are still recognised, so
+        // they answer by name rather than with a parser message.
+        assert_eq!(
+            classify("ALTER FILE FORMAT f SET COMMENT = 'x'"),
+            Some(FileFormatCommand::Alter)
+        );
+        assert_eq!(
+            classify("DESC FILE FORMAT f"),
+            Some(FileFormatCommand::Describe)
         );
         // A table named `file_format` is not this family.
         assert_eq!(classify("CREATE TABLE file_format (a INT)"), None);

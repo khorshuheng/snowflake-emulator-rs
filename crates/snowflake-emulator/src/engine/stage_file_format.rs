@@ -174,9 +174,19 @@ pub(crate) fn apply_option_pairs(
         match name.as_str() {
             "TYPE" | "FORMAT_TYPE" => format.file_type = parse_file_type(&value)?,
             "SKIP_HEADER" => {
-                format.skip_header = value.trim().parse().map_err(|_| {
+                // The value is a `NUMBER`, and every surface that reports it
+                // (DESCRIBE STAGE, `INFORMATION_SCHEMA.FILE_FORMATS`) is an
+                // Int64, so a larger one would be stored and then reported as
+                // NULL. It is rejected where it is read instead.
+                let skip = value.trim().parse::<u64>().map_err(|_| {
                     EmulatorError::Sql(format!("invalid SKIP_HEADER value '{value}'"))
                 })?;
+                if skip > i64::MAX as u64 {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid SKIP_HEADER value '{value}'"
+                    )));
+                }
+                format.skip_header = skip;
             }
             "FIELD_DELIMITER" => format.field_delimiter = Some(value),
             "RECORD_DELIMITER" => format.record_delimiter = Some(value),
@@ -477,7 +487,15 @@ pub(crate) fn unescape_option_value(raw: &str) -> String {
 /// only a `FILE_FORMAT` outside every parenthesis is rewritten. A bare value
 /// becomes `(FORMAT_NAME = <value>)`, which is the same object reference.
 pub(crate) fn normalize_file_format_arrow(sql: &str) -> String {
-    if !sql.to_ascii_uppercase().contains("FILE_FORMAT") {
+    // A case-insensitive scan without copying the statement: this pass runs on
+    // every request, and the uppercase copy it would otherwise make is an
+    // allocation the other pre-parse passes already pay for.
+    let needle = b"FILE_FORMAT";
+    if !sql
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+    {
         return sql.to_string();
     }
     let characters: Vec<char> = sql.chars().collect();

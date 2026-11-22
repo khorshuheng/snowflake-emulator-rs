@@ -1773,6 +1773,12 @@ async fn file_format_objects_are_created_shown_and_dropped() {
     );
     let shown_rows = rows(&shown);
     assert_eq!(shown_rows.len(), 2);
+    // `created_on` is a TIMESTAMP_LTZ: the session offset is part of the value.
+    assert!(
+        shown_rows[0][0].ends_with(" -0800") || shown_rows[0][0].ends_with(" -0700"),
+        "created_on should end with the session offset: {}",
+        shown_rows[0][0]
+    );
     assert_eq!(shown_rows[0][1], "CSV_PIPES");
     assert_eq!(shown_rows[0][2], "EMULATOR_DB");
     assert_eq!(shown_rows[0][3], "PUBLIC");
@@ -2158,4 +2164,72 @@ async fn file_type_is_inferred_from_extensions_when_nothing_states_one() {
         .exec("COPY INTO inferred FROM @mixed_stage FILE_FORMAT = (TYPE = CSV)")
         .await;
     assert_eq!(rows(&pinned).len(), 1);
+}
+
+/// The file-format statements this module reads from text: what a request may
+/// look like, and what each unsupported form answers.
+#[tokio::test]
+async fn file_format_statements_are_read_from_text() {
+    let mut harness = Harness::new().await;
+    // A trailing semicolon is a statement terminator, not an option.
+    harness
+        .exec("CREATE FILE FORMAT semi_fmt TYPE = CSV SKIP_HEADER = 1;")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SHOW FILE FORMATS LIKE 'semi%'").await).len(),
+        1
+    );
+
+    // A batch that mixes it with anything else is rejected by name: the text
+    // scanner parses the whole request, as the function family does.
+    let batch = harness
+        .try_exec("CREATE FILE FORMAT batch_fmt TYPE = CSV; SELECT 1")
+        .await
+        .expect_err("batch");
+    assert!(
+        batch.to_string().contains("must be the only statement"),
+        "{batch}"
+    );
+
+    // Statements the module does not implement are named, not leaked from the
+    // parser; `APPLICATION` is a documented SHOW scope the emulator has no model
+    // for, so it must not be read as a schema name.
+    for (sql, needle) in [
+        ("DESCRIBE FILE FORMAT semi_fmt", "DESCRIBE FILE FORMAT"),
+        ("DESC FILE FORMAT semi_fmt", "DESCRIBE FILE FORMAT"),
+        (
+            "ALTER FILE FORMAT semi_fmt SET COMMENT = 'x'",
+            "ALTER FILE FORMAT",
+        ),
+        ("SHOW FILE FORMATS IN APPLICATION app1", "IN APPLICATION"),
+        ("CREATE FILE FORMAT avro_fmt TYPE = AVRO", "TYPE=AVRO"),
+        // A value no reporting surface can hold is rejected where it is read.
+        (
+            "CREATE FILE FORMAT huge_fmt TYPE = CSV SKIP_HEADER = 18446744073709551615",
+            "invalid SKIP_HEADER value",
+        ),
+    ] {
+        let error = harness.try_exec(sql).await.expect_err(sql).to_string();
+        assert!(error.contains(needle), "{sql}: {error}");
+    }
+
+    // A second argument on a stage reference is applied, not dropped: the type
+    // and the header skip both come from the same clause here.
+    harness.exec("CREATE STAGE two_option_stage").await;
+    let stage_dir = harness.stage_dir("two_option_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("d.csv"), "h1,h2\nv1,v2\n");
+    let selected = harness
+        .exec(
+            "SELECT $2::VARCHAR AS b FROM @two_option_stage \
+             (FILE_FORMAT => (TYPE=CSV), SKIP_HEADER => 1)",
+        )
+        .await;
+    assert_eq!(rows(&selected), vec![vec!["v2".to_string()]]);
+    // An argument that is not a file format option names itself.
+    let pattern = harness
+        .try_exec("SELECT $1 FROM @two_option_stage (PATTERN => 'x')")
+        .await
+        .expect_err("PATTERN is not a stage option");
+    assert!(pattern.to_string().contains("PATTERN"), "{pattern}");
 }

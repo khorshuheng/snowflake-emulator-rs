@@ -153,16 +153,21 @@ pub(crate) async fn attach(
     // Statement order matters: `$n` refers to the first stage named.
     let mut order = Vec::with_capacity(references.len());
     for (index, (reference, options)) in references.into_iter().enumerate() {
-        let outcome = register_reference(
-            catalog,
-            session,
-            &reference,
-            options.as_ref(),
-            metadata,
-            index,
-            &mut tables,
-        )
-        .await;
+        let outcome = match options {
+            Ok(options) => {
+                register_reference(
+                    catalog,
+                    session,
+                    &reference,
+                    &options,
+                    metadata,
+                    index,
+                    &mut tables,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match outcome {
             Ok((name, columns)) => {
                 order.push(reference.clone());
@@ -183,7 +188,7 @@ async fn register_reference(
     catalog: &Arc<CatalogStore>,
     session: &Session,
     reference: &str,
-    options: Option<&StageReferenceOptions>,
+    options: &[stage_file_format::OptionPair],
     metadata: MetadataRequest,
     index: usize,
     tables: &mut StageTables,
@@ -194,19 +199,7 @@ async fn register_reference(
     // `(FILE_FORMAT => 'name')` and `(FORMAT_NAME => 'name')` name a stored
     // format; `(FILE_FORMAT => (TYPE=CSV …))` is a group of inline options. Both
     // spellings reach the same resolution the `COPY INTO` clause uses.
-    let pairs = match options {
-        Some(StageReferenceOptions {
-            name,
-            expression: Expr::Value(value),
-        }) if stage_file_format::is_file_format_key(name) => {
-            vec![(name.clone(), crate::engine::sql_value_string(&value.value))]
-        }
-        Some(StageReferenceOptions { expression, .. }) => {
-            stage_file_format::option_pairs_from_expression(expression)?
-        }
-        None => Vec::new(),
-    };
-    let (named, inline) = stage_file_format::take_named_format(pairs)?;
+    let (named, inline) = stage_file_format::take_named_format(options.to_vec())?;
     let read = stage_file_format::read_format(
         catalog,
         session,
@@ -262,16 +255,50 @@ async fn register_reference(
     Ok((name, loaded.columns))
 }
 
-/// The `(NAME => value)` options a stage reference carried, with the argument's
-/// own name kept: `FILE_FORMAT` names a stored format, `FORMAT_NAME` is its alias.
-pub(crate) struct StageReferenceOptions {
-    pub name: String,
-    pub expression: Expr,
-}
+/// Every stage reference in a statement with its option pairs, and the first
+/// argument this module could not read.
+///
+/// *Every* argument is collected: reading only the first silently dropped a second
+/// one (`(FILE_FORMAT => (TYPE=CSV), FIELD_DELIMITER => '|')` kept the type and
+/// ignored the delimiter), which is a wrong answer rather than an error.
+type ReferenceOptions = Result<Vec<stage_file_format::OptionPair>, EmulatorError>;
 
-fn collect_references(statement: &Statement) -> Vec<(String, Option<StageReferenceOptions>)> {
+fn collect_references(statement: &Statement) -> Vec<(String, ReferenceOptions)> {
     struct Collector {
-        found: Vec<(String, Option<StageReferenceOptions>)>,
+        found: Vec<(String, ReferenceOptions)>,
+        error: Option<String>,
+    }
+
+    impl Collector {
+        fn options(
+            &mut self,
+            args: &datafusion::sql::sqlparser::ast::TableFunctionArgs,
+        ) -> ReferenceOptions {
+            let mut pairs = Vec::new();
+            for argument in &args.args {
+                let datafusion::sql::sqlparser::ast::FunctionArg::Named {
+                    name,
+                    arg: datafusion::sql::sqlparser::ast::FunctionArgExpr::Expr(expression),
+                    ..
+                } = argument
+                else {
+                    return Err(EmulatorError::Unsupported(format!(
+                        "stage argument {argument} is not implemented"
+                    )));
+                };
+                if let Expr::Value(value) = expression {
+                    // `(FORMAT_NAME => 'name')`, `(FIELD_DELIMITER => '|')`: a
+                    // scalar argument is one option, whatever it is called.
+                    pairs.push((
+                        name.value.to_uppercase(),
+                        crate::engine::sql_value_string(&value.value),
+                    ));
+                    continue;
+                }
+                pairs.extend(stage_file_format::option_pairs_from_expression(expression)?);
+            }
+            Ok(pairs)
+        }
     }
 
     impl VisitorMut for Collector {
@@ -284,23 +311,15 @@ fn collect_references(statement: &Statement) -> Vec<(String, Option<StageReferen
             if let TableFactor::Table { name, args, .. } = table_factor {
                 let text = object_name_text(name);
                 if text.starts_with('@') && !self.found.iter().any(|(seen, _)| *seen == text) {
-                    let options =
-                        args.as_ref()
-                            .and_then(|args| args.args.first())
-                            .and_then(|argument| match argument {
-                                datafusion::sql::sqlparser::ast::FunctionArg::Named {
-                                    name,
-                                    arg:
-                                        datafusion::sql::sqlparser::ast::FunctionArgExpr::Expr(
-                                            expression,
-                                        ),
-                                    ..
-                                } => Some(StageReferenceOptions {
-                                    name: name.value.to_uppercase(),
-                                    expression: expression.clone(),
-                                }),
-                                _ => None,
-                            });
+                    let options = match args.as_ref() {
+                        Some(args) => self.options(args),
+                        None => Ok(Vec::new()),
+                    };
+                    if let Err(error) = &options
+                        && self.error.is_none()
+                    {
+                        self.error = Some(error.to_string());
+                    }
                     self.found.push((text, options));
                 }
             }
@@ -308,7 +327,10 @@ fn collect_references(statement: &Statement) -> Vec<(String, Option<StageReferen
         }
     }
 
-    let mut collector = Collector { found: Vec::new() };
+    let mut collector = Collector {
+        found: Vec::new(),
+        error: None,
+    };
     let mut statement = statement.clone();
     let _ = statement.visit(&mut collector);
     collector.found
@@ -709,7 +731,45 @@ mod tests {
         let references = collect_references(&statement);
         assert_eq!(references.len(), 1);
         assert_eq!(references[0].0, "@s/or/2024");
-        assert!(references[0].1.is_some());
+        let pairs = references[0].1.as_ref().expect("the options parse");
+        assert_eq!(pairs, &vec![("TYPE".to_string(), "JSON".to_string())]);
+    }
+
+    /// Every argument is read, not only the first: a dropped second one is a
+    /// wrong answer instead of an error.
+    #[test]
+    fn collects_every_option_argument_and_names_a_named_format() {
+        let statement =
+            parse("SELECT $1 FROM @s (FILE_FORMAT => (TYPE=CSV), FIELD_DELIMITER => '|') AS t");
+        let references = collect_references(&statement);
+        let pairs = references[0].1.as_ref().expect("the options parse");
+        assert_eq!(
+            pairs,
+            &vec![
+                ("TYPE".to_string(), "CSV".to_string()),
+                ("FIELD_DELIMITER".to_string(), "|".to_string()),
+            ]
+        );
+
+        let statement = parse("SELECT $1 FROM @s (FORMAT_NAME => 'stored_fmt') AS t");
+        let references = collect_references(&statement);
+        let pairs = references[0].1.as_ref().expect("the name parses");
+        assert_eq!(
+            pairs,
+            &vec![("FORMAT_NAME".to_string(), "stored_fmt".to_string())]
+        );
+
+        // An argument that is not a file format option is rejected by the one
+        // option table, by name: it used to be dropped on the floor.
+        let statement = parse("SELECT $1 FROM @s (PATTERN => 'x') AS t");
+        let references = collect_references(&statement);
+        let pairs = references[0].1.as_ref().expect("the argument is collected");
+        let error = stage_file_format::take_named_format(pairs.clone())
+            .and_then(|(_, inline)| {
+                stage_file_format::apply_option_pairs(&StageFileFormat::default(), &inline)
+            })
+            .expect_err("PATTERN is not a file format option");
+        assert!(error.to_string().contains("PATTERN"), "{error}");
     }
 
     #[test]
