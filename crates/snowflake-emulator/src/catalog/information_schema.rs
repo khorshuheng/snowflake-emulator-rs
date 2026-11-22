@@ -752,8 +752,11 @@ fn function_row(
             .created_on
             .map(|value| Value::Number(value.into()))
             .unwrap_or(Value::Null),
+        // Snowflake bumps LAST_ALTERED on `ALTER FUNCTION`/`COMMENT ON`; an
+        // untouched definition reports its creation time.
         definition
-            .created_on
+            .last_altered
+            .or(definition.created_on)
             .map(|value| Value::Number(value.into()))
             .unwrap_or(Value::Null),
         definition

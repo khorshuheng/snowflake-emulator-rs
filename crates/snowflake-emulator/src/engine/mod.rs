@@ -1619,6 +1619,7 @@ impl Engine {
             strict: parsed.strict,
             comment: parsed.comment,
             created_on: Some(chrono::Utc::now().timestamp_millis()),
+            last_altered: Some(chrono::Utc::now().timestamp_millis()),
         };
         // A live account refuses a body whose type family does not match the
         // declaration (`090207`), and does it at CREATE.
@@ -1719,7 +1720,7 @@ impl Engine {
                 } else {
                     self.catalog
                         .update_function(&database, &schema, &name, &signature, change)
-                        .await
+                        .await?
                 }
             }
             function_parse::FunctionAlteration::Secure => {
@@ -1734,8 +1735,22 @@ impl Engine {
                 } else {
                     self.catalog
                         .update_function(&database, &schema, &name, &signature, change)
-                        .await
+                        .await?
                 }
+            }
+            // `LOG_LEVEL`/`TRACE_LEVEL`/`MAX_BATCH_ROWS` steer the service's own
+            // logging and batching; the emulator records nothing, but the
+            // statement still has to name an existing overload.
+            function_parse::FunctionAlteration::Ignored => {
+                session
+                    .temp()
+                    .function_definition(&database, &schema, &signature)
+                    .is_some()
+                    || self
+                        .catalog
+                        .function_definition(&database, &schema, &signature)
+                        .await
+                        .is_some()
             }
             function_parse::FunctionAlteration::Rename(target) => {
                 // The storage key is lower-cased; the display name follows the

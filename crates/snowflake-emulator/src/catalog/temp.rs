@@ -394,6 +394,7 @@ impl TempStore {
             return false;
         };
         change(definition);
+        definition.touch();
         true
     }
 
@@ -417,6 +418,7 @@ impl TempStore {
             return Ok(false);
         };
         moved.name = new_name.to_string();
+        moved.touch();
         let destination_signature = moved.signature_key();
         if schema_functions.contains_key(&destination_signature) {
             // Put it back: the rename did not happen.

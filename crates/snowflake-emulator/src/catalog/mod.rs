@@ -950,7 +950,7 @@ impl CatalogStore {
         name: &str,
         signature: &str,
         change: impl FnOnce(&mut FunctionDefinition),
-    ) -> bool {
+    ) -> Result<bool, EmulatorError> {
         let lock = self.named_lock(Self::function_lock_key(database, schema, name));
         let _guard = lock.write().await;
         let mut overloads = self.function_overloads(database, schema, name).await;
@@ -958,25 +958,23 @@ impl CatalogStore {
             .iter_mut()
             .find(|definition| definition.signature_key() == signature)
         else {
-            return false;
+            return Ok(false);
         };
         change(definition);
+        definition.touch();
         let updated = definition.clone();
-        if FunctionDefinition::write_all(
+        // A write failure is an error, not "the function does not exist".
+        FunctionDefinition::write_all(
             &self.function_dir(database, schema, &updated.name),
             &overloads,
-        )
-        .is_err()
-        {
-            return false;
-        }
+        )?;
         self.functions
             .write()
             .await
             .entry(Self::view_key(database, schema))
             .or_default()
             .insert(signature.to_string(), updated);
-        true
+        Ok(true)
     }
 
     /// Move one overload to a new name. The signature stays the same, so the
@@ -989,8 +987,19 @@ impl CatalogStore {
         signature: &str,
         new_name: &str,
     ) -> Result<bool, EmulatorError> {
-        let lock = self.named_lock(Self::function_lock_key(database, schema, name));
-        let _guard = lock.write().await;
+        // Both names are read and rewritten, so both are locked — in a stable
+        // order, so two renames cannot deadlock each other.
+        let source_key = Self::function_lock_key(database, schema, name);
+        let destination_key = Self::function_lock_key(database, schema, new_name);
+        let (first, second) = if source_key <= destination_key {
+            (source_key, destination_key)
+        } else {
+            (destination_key, source_key)
+        };
+        let first_lock = self.named_lock(first);
+        let _first_guard = first_lock.write().await;
+        let second_lock = self.named_lock(second);
+        let _second_guard = second_lock.write().await;
         let mut overloads = self.function_overloads(database, schema, name).await;
         let Some(position) = overloads
             .iter()
@@ -1009,11 +1018,14 @@ impl CatalogStore {
             return Err(EmulatorError::ObjectExists(new_name.to_string()));
         }
         destination.push(moved.clone());
-        FunctionDefinition::write_all(&self.function_dir(database, schema, name), &overloads)?;
+        moved.touch();
+        // The destination is written first: a failure there leaves the source
+        // intact, which is the state a retry can work from.
         FunctionDefinition::write_all(
             &self.function_dir(database, schema, new_name),
             &destination,
         )?;
+        FunctionDefinition::write_all(&self.function_dir(database, schema, name), &overloads)?;
         let mut all = self.functions.write().await;
         let schema_functions = all.entry(Self::view_key(database, schema)).or_default();
         schema_functions.remove(signature);

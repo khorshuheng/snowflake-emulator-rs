@@ -54,6 +54,9 @@ pub struct FunctionDefinition {
     pub comment: Option<String>,
     #[serde(default)]
     pub created_on: Option<i64>,
+    /// Last time `ALTER FUNCTION`/`COMMENT ON` touched the definition.
+    #[serde(default)]
+    pub last_altered: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -191,6 +194,14 @@ impl FunctionDefinition {
         )
     }
 
+    /// Stamp an alteration. The value is bumped past `created_on`, so a rename in
+    /// the same millisecond as the create still reads as "altered since".
+    pub fn touch(&mut self) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let floor = self.created_on.map(|created| created + 1).unwrap_or(now);
+        self.last_altered = Some(now.max(floor));
+    }
+
     /// Read the overloads stored for one function name.
     pub fn read_all(path: &Path) -> Vec<Self> {
         let Ok(contents) = std::fs::read_to_string(path.join(FUNCTION_SIDECAR)) else {
@@ -287,6 +298,7 @@ mod tests {
             strict: false,
             comment: None,
             created_on: None,
+            last_altered: None,
         }
     }
 

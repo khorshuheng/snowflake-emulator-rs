@@ -92,7 +92,11 @@ tasks, pipes" as not implemented.
 | `DROP SCHEMA` / `DROP DATABASE` | forgets the schema's functions, views and semantic views with its stages |
 | `SELECT f(1)` | **works** — the body is inlined at the call site (§5.7) |
 | `SELECT * FROM TABLE(f(1))` | **works** — the body becomes a derived table named by the declared columns (§5.8) |
-| `ALTER FUNCTION`, `COMMENT ON FUNCTION`, `INFORMATION_SCHEMA.FUNCTIONS` | still unimplemented (`Unsupported` / not found) |
+| `COMMENT ON FUNCTION f(NUMBER) IS '…'` | sets the description (the scanner handles it; `sqlparser` cannot) |
+| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | changes one overload; `LOG_LEVEL`/`TRACE_LEVEL`/`MAX_BATCH_ROWS` are accepted and record nothing |
+| `INFORMATION_SCHEMA.FUNCTIONS` | the live 38-column view, including the session's temporary functions |
+| a required argument after an optional one | `required argument B cannot follow optional argument A`, as a live account answers (`000946`) |
+| a quoted column in a body (`SELECT "x" FROM t`) | reads the column, not an argument of the same name |
 
 ## 2. The parser is the real gate
 
@@ -138,9 +142,9 @@ The scanner has to know four lexical facts from the page [docs
 | `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | P3 | **done**; `SHOW FUNCTIONS` answers from the same list |
 | `DESCRIBE FUNCTION name(arg_types…)` | P3 | **done** |
 | `CREATE OR ALTER FUNCTION` | P3 | **done**, treated as `OR REPLACE` for the same signature |
-| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | P3 | not yet |
-| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | P3 | not yet |
-| `INFORMATION_SCHEMA.FUNCTIONS`, `.PARAMETERS` | P3 | not yet |
+| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | P3 | **done**; other `SET` properties are accepted and ignored |
+| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | P3 | **done** |
+| `INFORMATION_SCHEMA.FUNCTIONS` | P3 | **done** (there is no `INFORMATION_SCHEMA.PARAMETERS` in Snowflake) |
 | `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | **done** |
 | named arguments at the call site (`f(x => 1)`) | P4 | **done** |
 | `SELECT … FROM TABLE(f(…))`, `FROM f(…) [AS t]` | P5 | **done**; uncorrelated arguments only, §5.8 |
@@ -217,7 +221,9 @@ names against the function's schema, `expand_view`
 - Up to 500 input arguments for a scalar function [docs
   `udf-sql-scalar-functions`].
 - `DEFAULT <literal|expression>` makes an argument optional; optional arguments
-  must come after all required ones [docs `udf-stored-procedure-arguments`].
+  must come after all required ones [docs `udf-stored-procedure-arguments`], and
+  the create is refused otherwise — `required argument B cannot follow optional
+  argument A`, the message a live account returns with `000946` [live].
 - The call site may pass arguments by position or by name (`f(x => 1)`) [docs
   `udf-calling-sql`]; an omitted optional argument takes its default.
 - `min_num_arguments`/`max_num_arguments` in `SHOW USER FUNCTIONS` are both the
@@ -370,10 +376,10 @@ rejects it. A created function survives a restart. **Not** done here: the
 `CREATE`-time body *plan* (the body is parsed when it is called, §8), the
 DML/DDL-inside-a-body rejection, and the dynamic-SQL rejection.
 
-**P3 — DDL and metadata.** ◐ `DROP`/`SHOW USER FUNCTIONS`/`SHOW FUNCTIONS`/
-`DESCRIBE FUNCTION`/`CREATE OR ALTER` and the `StatementKind` entries are in;
-`ALTER FUNCTION`, `COMMENT ON FUNCTION` and `INFORMATION_SCHEMA.FUNCTIONS` +
-`PARAMETERS` are not. A review of this phase fixed five things it exposed:
+**P3 — DDL and metadata.** ✅ `CREATE`/`DROP`/`ALTER`/`COMMENT ON`/`SHOW USER
+FUNCTIONS`/`SHOW FUNCTIONS`/`DESCRIBE FUNCTION`/`CREATE OR ALTER`, the
+`StatementKind` entries and the `INFORMATION_SCHEMA.FUNCTIONS` view are all in.
+A review of this phase fixed five things it exposed:
 `DROP SCHEMA`/`DROP DATABASE` forget functions, views and semantic views with
 their stages (a dropped function used to answer `SHOW`/`DESCRIBE` and was
 written back to disk by the next create); dot-prefixed object names are rejected
@@ -383,7 +389,12 @@ serialized per function name and written through a temporary file with a
 rename; and a describe-only request answers with an empty result instead of a
 parser error. `SHOW FUNCTIONS` is emulator output — it has to be, because
 DataFusion's version reads `information_schema.parameters` and reports the wrong
-shape anyway.
+shape anyway. A second review found and fixed four more: an ignored `SET`
+property (the logging/batching ones) was recorded as `SECURE`; a body's *quoted*
+identifier was substituted by an argument of the same name; the create-time
+return-type check rejected a `NULL` body; and `rename_function` locked only the
+source name. It also added the missing rule that a required argument may not
+follow an optional one.
 
 **§9.0 — a body whose expression holds a subquery.** ✅ fixed in the same
 release: the function pass lifts each scalar subquery out of the expression,
@@ -487,6 +498,13 @@ missing, not a parser error and not silence:
   with `f(NUMBER(20,4))` [live]; the same holds for `VARCHAR` length and for
   `INT` versus `NUMBER`. `INT` and `NUMBER` do collapse onto one signature,
   because the emulator renders both as `NUMBER`.
+- **A duplicate unaliased table-function call is refused with a different
+  message.** Two calls of one table function in a `FROM` clause both take the
+  function's name as their implicit alias — Snowflake refuses that with
+  `002027 duplicate alias 'TF2'`, the emulator with `100132 Schema error:
+  Schema contains duplicate qualified field name`. Both are errors for the same
+  input, so the implicit alias is kept as Snowflake derives it rather than made
+  unique [live].
 - **A leading `.` is reserved for object names.** Function sidecars live in
   `<database>/<schema>/.sfemu_functions/<name>/`, beside the tables, so any
   object name starting with `.` would share that directory — a table named
@@ -535,7 +553,7 @@ missing, not a parser error and not silence:
 ## 10. Tests
 
 Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
-as the other suites do. Fifty-four engine-level cases are in place for P1–P5,
+as the other suites do. Sixty engine-level cases are in place for P1–P5,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
 dot-name, trailing comment, current-schema default, missing namespace, quoted
 name), the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
@@ -549,8 +567,11 @@ the recursion error, and the table function (a `TABLE(…)` call, the
 `f(…)` form with an alias, the declared columns, a caller's column aliases, a
 `UNION` body, a scalar function in table position, the column-count mismatch and
 the correlated-argument refusal), `ALTER`/`COMMENT ON`, the information-schema
-row, and the return-type check (a mismatched family refused, the compatible
-cases accepted, and a body the planner cannot see yet accepted):
+row, the return-type check (a mismatched family refused, the compatible cases
+accepted, a `NULL` body accepted, and a body the planner cannot see yet
+accepted), the ignored `ALTER` properties, a quoted column in a body, the
+argument-order rule, `LAST_ALTERED`, and a rename into a name that already has
+another overload:
 
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a

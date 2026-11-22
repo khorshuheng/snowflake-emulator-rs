@@ -176,6 +176,17 @@ def test_information_schema_tables_and_columns(connection):
 
 
 
+def test_a_null_literal_arrives_as_null(connection):
+    """`SELECT NULL` is a Null-typed column; the JSON encoder used to stringify
+    the Arrow array and the client received the literal "NullArray(1)"."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT NULL AS v, 1 AS w")
+    assert cursor.fetchall() == [(None, 1)]
+    cursor.execute("CREATE OR REPLACE FUNCTION null_body() RETURNS NUMBER AS 'NULL'")
+    cursor.execute("SELECT null_body() AS v")
+    assert cursor.fetchall() == [(None,)]
+
+
 def test_information_schema_is_self_describing(connection):
     cursor = connection.cursor()
     cursor.execute(

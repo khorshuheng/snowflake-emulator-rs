@@ -1282,3 +1282,152 @@ async fn a_body_the_planner_cannot_resolve_skips_the_return_type_check() {
         vec![vec!["1".to_string()]]
     );
 }
+
+#[tokio::test]
+async fn an_ignored_alter_property_does_not_set_secure() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION props(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    for sql in [
+        "ALTER FUNCTION props(NUMBER) SET LOG_LEVEL = 'DEBUG'",
+        "ALTER FUNCTION props(NUMBER) SET MAX_BATCH_ROWS = 100",
+    ] {
+        harness.try_exec(sql).await.unwrap_or_else(|error| {
+            panic!("{sql} should be accepted:\n  {error}");
+        });
+    }
+    // A live account accepts both and leaves `is_secure` at N.
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed[0][13], "N", "is_secure");
+    let info = rows(
+        &harness
+            .exec("SELECT IS_SECURE FROM INFORMATION_SCHEMA.FUNCTIONS")
+            .await,
+    );
+    assert_eq!(info, vec![vec!["NO".to_string()]]);
+    // The overload still has to exist.
+    assert!(
+        error(
+            &mut harness,
+            "ALTER FUNCTION nope(NUMBER) SET LOG_LEVEL = 'DEBUG'"
+        )
+        .await
+        .contains("does not exist")
+    );
+}
+
+#[tokio::test]
+async fn a_quoted_identifier_in_a_body_is_a_column_not_an_argument() {
+    let mut harness = Harness::new().await;
+    harness.exec(r#"CREATE TABLE quoted ("x" NUMBER)"#).await;
+    harness.exec("INSERT INTO quoted VALUES (7)").await;
+    harness
+        .exec(r#"CREATE FUNCTION quoted_body(x NUMBER) RETURNS NUMBER AS 'SELECT "x" FROM quoted'"#)
+        .await;
+    // Verified against a live account: the quoted identifier is the column.
+    assert_eq!(
+        rows(&harness.exec("SELECT quoted_body(99) AS v").await),
+        vec![vec!["7".to_string()]]
+    );
+    // And the unquoted form still shadows the column with the argument.
+    harness
+        .exec("CREATE FUNCTION bare_body(x NUMBER) RETURNS NUMBER AS 'SELECT x FROM quoted'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT bare_body(99) AS v").await),
+        vec![vec!["99".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_null_body_is_not_a_type_mismatch() {
+    let mut harness = Harness::new().await;
+    // A live account accepts both: `NULL` is typed by the declaration.
+    harness
+        .exec("CREATE FUNCTION null_scalar() RETURNS NUMBER AS 'NULL'")
+        .await;
+    harness
+        .exec("CREATE FUNCTION null_table() RETURNS TABLE (a NUMBER) AS 'SELECT NULL'")
+        .await;
+    assert!(rows(&harness.exec("SELECT null_scalar() AS v").await)[0][0].is_empty());
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT count(*) FROM TABLE(null_table())")
+                .await
+        ),
+        vec![vec!["1".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn a_required_argument_may_not_follow_an_optional_one() {
+    let mut harness = Harness::new().await;
+    let message = error(
+        &mut harness,
+        "CREATE FUNCTION ordered(a NUMBER DEFAULT 1, b NUMBER) RETURNS NUMBER AS 'a + b'",
+    )
+    .await;
+    assert!(
+        message.contains("required argument B cannot follow optional argument A"),
+        "{message}"
+    );
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS").await).is_empty());
+    // The valid order still creates, and the default is applied.
+    harness
+        .exec("CREATE FUNCTION ordered(a NUMBER, b NUMBER DEFAULT 1) RETURNS NUMBER AS 'a + b'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT ordered(2) AS v").await),
+        vec![vec!["3".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn an_alter_moves_last_altered_past_created() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION stamped(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    let before = rows(
+        &harness
+            .exec("SELECT LAST_ALTERED = CREATED FROM INFORMATION_SCHEMA.FUNCTIONS")
+            .await,
+    );
+    assert_eq!(before, vec![vec!["true".to_string()]]);
+    harness
+        .exec("ALTER FUNCTION stamped(NUMBER) SET COMMENT = 'after'")
+        .await;
+    let after = rows(
+        &harness
+            .exec("SELECT LAST_ALTERED > CREATED FROM INFORMATION_SCHEMA.FUNCTIONS")
+            .await,
+    );
+    assert_eq!(after, vec![vec!["true".to_string()]]);
+}
+
+#[tokio::test]
+async fn a_rename_into_a_name_with_other_overloads_keeps_both() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE FUNCTION from_a(x NUMBER) RETURNS NUMBER AS '1'")
+        .await;
+    harness
+        .exec("CREATE FUNCTION to_b(x VARCHAR) RETURNS VARCHAR AS 'x'")
+        .await;
+    harness
+        .exec("ALTER FUNCTION from_a(NUMBER) RENAME TO to_b")
+        .await;
+    let listed = rows(&harness.exec("SHOW USER FUNCTIONS").await);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION to_b(NUMBER)").await[3].1,
+        "1"
+    );
+    assert_eq!(
+        describe(&mut harness, "DESCRIBE FUNCTION to_b(VARCHAR)").await[3].1,
+        "x"
+    );
+    assert!(rows(&harness.exec("SHOW USER FUNCTIONS LIKE 'FROM_A'").await).is_empty());
+}

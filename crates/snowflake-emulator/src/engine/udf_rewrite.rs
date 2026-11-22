@@ -1153,9 +1153,16 @@ impl VisitorMut for Substituter<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // A quoted identifier names a column: `"x"` in a body is not the
+        // argument `x` (verified against a live account: `SELECT "x" FROM t` in
+        // a body returns the column's value, not the argument's).
         let name = match expr {
-            Expr::Identifier(ident) => Some(ident.value.to_lowercase()),
-            Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
+            Expr::Identifier(ident) if ident.quote_style.is_none() => {
+                Some(ident.value.to_lowercase())
+            }
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 1 && parts[0].quote_style.is_none() =>
+            {
                 Some(parts[0].value.to_lowercase())
             }
             _ => None,
@@ -1263,6 +1270,11 @@ pub(crate) async fn validate_return_type(
         return Ok(());
     }
     for (declared, actual) in declared.iter().zip(actual) {
+        // `NULL` is typed `Null` by the planner and could be any type; a live
+        // account accepts `RETURNS NUMBER AS 'NULL'`.
+        let Some(actual) = actual else {
+            continue;
+        };
         let Some(declared_type) = crate::catalog::parse_type_text_public(declared) else {
             continue;
         };
@@ -1277,12 +1289,13 @@ pub(crate) async fn validate_return_type(
 }
 
 /// The types the planner gives the body's output columns, when it can plan it.
+/// `None` for a column the planner leaves untyped (`NULL`).
 async fn planned_types(
     session: &Session,
     definition: &FunctionDefinition,
     database: &str,
     schema: &str,
-) -> Option<Vec<SnowflakeType>> {
+) -> Option<Vec<Option<SnowflakeType>>> {
     let mut body = match &definition.returns {
         FunctionReturn::Scalar { .. } => {
             let mut body = body_expression(definition).ok()?;
@@ -1329,7 +1342,10 @@ async fn planned_types(
             .schema()
             .fields()
             .iter()
-            .map(|field| crate::model::types::snowflake_type_for_arrow(field.data_type()))
+            .map(|field| match field.data_type() {
+                datafusion::arrow::datatypes::DataType::Null => None,
+                data_type => Some(crate::model::types::snowflake_type_for_arrow(data_type)),
+            })
             .collect(),
     )
 }
@@ -1407,6 +1423,7 @@ mod tests {
             strict: false,
             comment: None,
             created_on: None,
+            last_altered: None,
         }
     }
 

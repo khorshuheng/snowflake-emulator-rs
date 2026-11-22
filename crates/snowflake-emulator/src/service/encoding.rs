@@ -424,7 +424,10 @@ pub fn wire_rowset(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorErro
 }
 
 fn wire_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
-    if array.is_null(row) {
+    // A `Null`-typed column (`SELECT NULL`, or a user-defined function whose
+    // body is `NULL`) is every row NULL; its `ResultColumn` is `text`, so the
+    // text branch below would otherwise stringify the array itself.
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return Value::Null;
     }
     match column.wire_type.as_str() {
@@ -593,6 +596,9 @@ fn binary_hex(array: &ArrayRef, row: usize) -> String {
 }
 
 fn string_value(array: &ArrayRef, row: usize) -> String {
+    if matches!(array.data_type(), DataType::Null) {
+        return String::new();
+    }
     if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
         return values.value(row).to_string();
     }
@@ -686,7 +692,10 @@ fn sql_api_cell(
     session_timezone: Option<&str>,
     formats: &RenderFormats,
 ) -> Value {
-    if array.is_null(row) {
+    // A `Null`-typed column is all NULL (`SELECT NULL`, or a user-defined
+    // function whose body is `NULL`); its ResultColumn is `text`, so without
+    // this the text branch would stringify the array itself.
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return Value::Null;
     }
     match column.wire_type.as_str() {
@@ -816,8 +825,31 @@ fn offset_minutes(offset: &ArrayRef, row: usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::array::{NullArray, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A `NULL`-typed column is every row NULL. Its wire type is `text`, so the
+    /// text branch used to stringify the array itself and a client received the
+    /// literal `NullArray(1)` for `SELECT NULL`.
+    #[test]
+    fn a_null_typed_column_ships_json_nulls() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Null, true)]));
+        let array: ArrayRef = Arc::new(NullArray::new(2));
+        let batch = RecordBatch::try_new(schema, vec![array]).expect("a valid batch");
+        let columns = vec![ResultColumn::from_arrow("v", &DataType::Null, true)];
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Select,
+            columns,
+            vec![batch],
+        );
+        let rows = sql_api_data(&result).expect("the result encodes");
+        assert_eq!(
+            rows,
+            vec![vec![serde_json::Value::Null], vec![serde_json::Value::Null]]
+        );
+    }
 
     /// A zero-row result must still ship its schema: the connector's arrow reader
     /// builds the result schema from this stream, and an empty body fails with

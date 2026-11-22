@@ -140,6 +140,8 @@ pub(crate) enum FunctionAlteration {
     Secure,
     /// `RENAME TO <name>`.
     Rename(ObjectName),
+    /// `SET LOG_LEVEL|TRACE_LEVEL|MAX_BATCH_ROWS = …`: accepted, records nothing.
+    Ignored,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +324,23 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateFunction, EmulatorEr
         });
     }
 
+    // `udf-stored-procedure-arguments`: optional arguments come last. A live
+    // account refuses the create with `000946 … required argument B cannot
+    // follow optional argument A`.
+    let mut optional: Option<&str> = None;
+    for argument in &arguments {
+        match (&argument.default, optional) {
+            (Some(_), _) => optional = optional.or(Some(&argument.name)),
+            (None, Some(first)) => {
+                return Err(EmulatorError::Sql(format!(
+                    "required argument {} cannot follow optional argument {first}",
+                    argument.name
+                )));
+            }
+            (None, None) => {}
+        }
+    }
+
     let copy_grants = scanner.take_keywords(&["COPY", "GRANTS"]);
 
     scanner.expect_keyword("RETURNS")?;
@@ -494,17 +513,15 @@ pub(crate) fn parse_alter(sql: &str) -> Result<ParsedAlterFunction, EmulatorErro
             });
         }
         // `LOG_LEVEL`, `TRACE_LEVEL` and `MAX_BATCH_ROWS` only steer logging and
-        // batching; the emulator accepts them and records nothing.
-        let option = scanner.take_identifier()?;
+        // batching; the emulator accepts them and records nothing. The value may
+        // be quoted (`LOG_LEVEL = 'DEBUG'`) or bare (`MAX_BATCH_ROWS = 100`).
+        let _option = scanner.take_identifier()?;
         scanner.expect_char('=')?;
-        let _ = scanner.take_string()?;
+        scanner.take_property_value()?;
         scanner.expect_end("ALTER FUNCTION")?;
-        let _ = option;
         return Ok(ParsedAlterFunction {
             target,
-            // Re-setting the comment to itself is a no-op, which is what an
-            // accepted-and-ignored property change amounts to.
-            alteration: FunctionAlteration::Secure,
+            alteration: FunctionAlteration::Ignored,
         });
     }
     if scanner.take_keyword("RENAME") {
@@ -988,6 +1005,26 @@ impl<'a> Scanner<'a> {
             _ => Err(EmulatorError::Sql(
                 "the function body must be quoted: AS '…' or AS $$…$$".to_string(),
             )),
+        }
+    }
+
+    /// A property value: a quoted literal, or a bare word/number.
+    fn take_property_value(&mut self) -> Result<String, EmulatorError> {
+        self.skip_whitespace();
+        match self.characters.get(self.index) {
+            Some('\'') | Some('$') => self.take_string(),
+            Some(character)
+                if is_word_char(*character) || *character == '-' || *character == '.' =>
+            {
+                let start = self.index;
+                while self.characters.get(self.index).is_some_and(|character| {
+                    is_word_char(*character) || *character == '-' || *character == '.'
+                }) {
+                    self.index += 1;
+                }
+                Ok(self.characters[start..self.index].iter().collect())
+            }
+            _ => Err(self.unexpected("where a property value is required")),
         }
     }
 
