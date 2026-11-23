@@ -38,6 +38,11 @@ PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
 # part of `test`; `deny.toml` records what this workspace accepts and why.
 DENY ?= cargo deny
 MACHETE ?= cargo machete
+# Secret scanning is `gitleaks`, not a cargo tool: it reads git objects, not the
+# crate graph. `.gitleaks.toml` extends the maintained ruleset with a
+# low-entropy password rule (see that file). `make secrets` scans every commit;
+# `.git/hooks/pre-commit` runs the same config on staged changes.
+GITLEAKS ?= gitleaks
 
 help:
 	@echo "build            build the binary"
@@ -51,6 +56,7 @@ help:
 	@echo "clippy           lint with warnings denied"
 	@echo "deny             dependency review: advisories, licences, bans (cargo deny check)"
 	@echo "machete          declared-but-unused dependencies (cargo machete)"
+	@echo "secrets          scan every commit for credentials (gitleaks, .gitleaks.toml)"
 	$(LOCAL_HELP)
 
 build:
@@ -89,6 +95,12 @@ machete:
 	@command -v cargo-machete >/dev/null || { \
 		echo "cargo-machete is not installed: cargo install cargo-machete --locked"; exit 1; }
 	$(MACHETE)
+
+secrets:
+	@command -v $(GITLEAKS) >/dev/null || { \
+		echo "gitleaks is not installed: pacman -S gitleaks, or" \
+		     "gh release download v8.30.1 -R gitleaks/gitleaks -p 'gitleaks_*_linux_x64.tar.gz'"; exit 1; }
+	$(GITLEAKS) git --log-opts=--all .
 
 clean:
 	cargo clean

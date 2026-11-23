@@ -1,0 +1,40 @@
+# gitleaks configuration, used by `.git/hooks/pre-commit` and `make secrets`.
+#
+# The maintained default ruleset already covers key material, provider tokens,
+# and high-entropy `generic-api-key` values, so most of this file is `useDefault`.
+# What it deliberately does not cover is a *low-entropy* password literal: the
+# generic rule requires enough entropy to distinguish a key from a word, and
+# `password = "hunter2"` fails that test. That is the shape this project would
+# leak in practice — config files, session parameters, and SQL in fixtures all
+# carry credentials — so one rule closes it.
+#
+# Measured against this history: 0 findings with the defaults alone; the rule
+# below flags 10 lines, all `"password": "test_password"` in the connector
+# suite and its README, which the allowlist covers. So this config is 0 on the
+# current history and 0 on a clean checkout.
+title = "snowflake-emulator-rs"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "literal-password"
+description = "A password assigned a quoted literal in code, config, or SQL"
+# `password: Option<String>` and `password: Some("x")` do not match: the quote
+# must follow the separator directly.
+regex = '''(?i)\bpassword\b\s*[:=]\s*["']([^"'\s]{4,})["']'''
+secretGroup = 1
+keywords = ["password"]
+
+  # Known-benign values: placeholders, the `"s3cret"` fixture that both
+  # `config/mod.rs` and `tests/http_session.rs` authenticate against, and the
+  # `test_password` name the connector suite passes to the driver. A real
+  # credential is not named `test_*`, so this stays narrow.
+  [[rules.allowlists]]
+  description = "Placeholders and this repo's test fixtures"
+  regexTarget = "secret"
+  regexes = [
+    '''^(?i:s3cret|secret|changeme|placeholder|redacted|passw0rd)$''',
+    '''^(?i:(?:test|fake|dummy|sample|example|mock)[_\-]?\w*)$''',
+    '''^(?:\$\{[^}]*\}|<[^>]*>|\*+|\.{3})$''',
+  ]
