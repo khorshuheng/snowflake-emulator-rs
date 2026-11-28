@@ -2,6 +2,66 @@
 
 use super::*;
 
+/// Reject two output columns that carry one name.
+///
+/// A `SELECT` may repeat a name (see [`query_names::unique_projection_aliases`]),
+/// but a table's or a view's column list is keyed by it, so `CREATE TABLE … AS`
+/// and `CREATE VIEW` report the repeat here instead of creating an object the
+/// catalog cannot address. Live reports `002025 (42S21) duplicate column name`.
+pub(crate) fn reject_duplicate_names(
+    names: impl IntoIterator<Item = String>,
+) -> Result<(), EmulatorError> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if !seen.insert(name.to_lowercase()) {
+            return Err(EmulatorError::Compile {
+                code: "002025",
+                sql_state: "42S21",
+                message: format!("duplicate column name '{name}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Require a name for every column a `CREATE TABLE … AS`/`CREATE VIEW` body
+/// produces.
+///
+/// Live rejects an unaliased expression there — `CREATE TABLE t AS SELECT 1` and
+/// `CREATE VIEW v AS SELECT a + 1 FROM t` are both `002022 (42601) Missing column
+/// specification` — because the object stores one column per name, while a plain
+/// `SELECT` is free to invent them. A declared column list supplies the names, so
+/// the caller skips this when one is present; a set operation is named by its
+/// leftmost branch, which is the one checked.
+pub(crate) fn require_named_output(
+    query: &datafusion::sql::sqlparser::ast::Query,
+) -> Result<(), EmulatorError> {
+    let mut body = query.body.as_ref();
+    while let SetExpr::SetOperation { left, .. } = body {
+        body = left.as_ref();
+    }
+    let select = match body {
+        SetExpr::Select(select) => select,
+        SetExpr::Query(inner) => return require_named_output(inner),
+        _ => return Ok(()),
+    };
+    for item in &select.projection {
+        if let SelectItem::UnnamedExpr(expr) = item
+            && !matches!(
+                expr,
+                SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_)
+            )
+        {
+            return Err(EmulatorError::Compile {
+                code: "002022",
+                sql_state: "42601",
+                message: "Missing column specification".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// The wire columns of a planned query.
     ///
@@ -36,7 +96,13 @@ impl Engine {
                     ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
             };
-            if let Some(display) = alias_display.get(field.name()) {
+            // A name a body invented for the plan is keyed by its storage
+            // (lower-cased) spelling, while a top-level one keeps the case the
+            // rewrite wrote, so both spellings are tried.
+            if let Some(display) = alias_display
+                .get(field.name())
+                .or_else(|| alias_display.get(&field.name().to_lowercase()))
+            {
                 column.name = display.clone();
             } else if let Some(display) = self
                 .view_output_display(session, qualifier, field.name())
@@ -213,9 +279,15 @@ impl Engine {
             // decimal whose precision equals its scale.
             LogicalExpr::Literal(value, _) => literal_value_type(value)
                 .map(|snowflake_type| DeclaredColumn::new("literal", snowflake_type)),
-            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
-                Box::pin(self.declared_expression(session, &cast.expr)).await
-            }
+            // A cast to text re-declares its own type. Inheriting the argument's
+            // made `CAST(1 AS VARCHAR)` report `NUMBER` — `fixed` on the wire —
+            // while the Arrow array carried text, so the result was rejected
+            // instead of returned. A declared length comes from the
+            // `sf_str_check_length` wrapper `CAST(x AS VARCHAR(n))` becomes, which
+            // is a scalar function, not this arm.
+            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => Some(
+                DeclaredColumn::new("cast", SnowflakeType::Text { length: None }),
+            ),
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
                 // The `VARCHAR(n)` guard keeps the declared length: it is the

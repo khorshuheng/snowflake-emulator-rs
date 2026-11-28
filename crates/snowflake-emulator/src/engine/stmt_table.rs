@@ -121,6 +121,22 @@ impl Engine {
             ));
         }
 
+        // A named column list supplies the names; without one, every column the
+        // query produces has to name itself.
+        if create.columns.is_empty() {
+            if let Some(query) = &create.query {
+                require_named_output(query)?;
+            }
+        } else {
+            // The list is the table's column list, so it is what live compares.
+            reject_duplicate_names(
+                create
+                    .columns
+                    .iter()
+                    .map(|column| crate::model::ident::display_ident(&column.name)),
+            )?;
+        }
+
         if let Some(clone) = &create.clone {
             let (source_database, source_schema, source_table) =
                 resolve_table_name(clone, session)?;
@@ -219,10 +235,12 @@ impl Engine {
             // FROM t) q` expanded to `"upper"` while the plan named the field
             // `upper(t.g)`, so the statement failed with "No field named upper".
             let mut statement = Statement::Query(query.clone());
-            let alias_display = crate::model::ident::alias_display(&statement);
-            let registered =
+            let mut alias_display = crate::model::ident::alias_display(&statement);
+            let rewrites =
                 Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
-            let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+            let _temporary =
+                select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
+            alias_display.extend(rewrites.names);
             let Statement::Query(mut query) = statement else {
                 unreachable!("a CREATE TABLE AS query rewrites to a query")
             };
@@ -239,6 +257,12 @@ impl Engine {
             };
             let mut query = *query;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
+            // The query is handed to the planner as text, so the unique projection
+            // names have to be settled on this statement (`query_names`).
+            alias_display.extend(query_names::unique_query_projection_aliases(
+                &mut query,
+                &alias_display,
+            )?);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(
                     session,
@@ -247,6 +271,9 @@ impl Engine {
                     &alias_display,
                 )
                 .await?;
+            // The select list may repeat a name, but a table's columns cannot:
+            // the name is the column's key.
+            reject_duplicate_names(columns.iter().map(|column| column.name.clone()))?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
             let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
             self.create_table_from_batches_target(

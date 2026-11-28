@@ -536,7 +536,7 @@ def test_functions_work_on_table_columns(session):
 def test_output_column_names_keep_the_written_sql(session):
     # A rewrite must not rename the column after the internal UDF.
     session.execute("SELECT DATE_TRUNC('month', '2024-02-15'::DATE)")
-    assert session.description[0][0] == "DATE_TRUNC('month', '2024-02-15'::DATE)"
+    assert session.description[0][0] == "DATE_TRUNC('MONTH', '2024-02-15'::DATE)"
     session.execute("SELECT DATEADD(day, 1, '2024-02-15'::DATE) AS next_day")
     assert session.description[0][0] == "NEXT_DAY"
 

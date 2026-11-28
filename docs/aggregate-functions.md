@@ -56,7 +56,7 @@ Two implementation layers are in play. A call whose *shape* DataFusion cannot
 plan is changed at rewrite time (`agg_rewrite`, the same `VisitorMut` pattern as
 `str_rewrite`); a call whose *behaviour* is missing is a `ScalarUDF` or
 `AggregateUDF`. A rewritten projection keeps the text the user wrote, so
-`cursor.description` reports `COUNT_IF(x > 1)` rather than `sf_agg_count_if`.
+`cursor.description` reports `COUNT_IF(X > 1)` rather than `sf_agg_count_if`.
 
 ---
 

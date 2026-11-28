@@ -78,6 +78,16 @@ pub enum EmulatorError {
         "SQL compilation error: Function TRY_CAST cannot be used with arguments of types {from} and {to}"
     )]
     UnsupportedTryCast { from: String, to: String },
+    /// A statement Snowflake rejects while compiling it, under one of its own
+    /// codes and SQL states: a `CREATE TABLE … AS` or `CREATE VIEW` whose select
+    /// list cannot name its columns is `002022 (42601)` or `002025 (42S21)`, and
+    /// the generic `Sql` code would be wrong for both.
+    #[error("SQL compilation error: {message}")]
+    Compile {
+        code: &'static str,
+        sql_state: &'static str,
+        message: String,
+    },
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     #[error("Cannot determine the current database or schema.")]
@@ -224,6 +234,7 @@ impl EmulatorError {
             Self::CannotConvertParameter { .. }
             | Self::InvalidTypeForParameter { .. }
             | Self::UnsupportedTryCast { .. } => "22023",
+            Self::Compile { sql_state, .. } => sql_state,
             Self::InvalidIdentifier(_) => "42000",
             Self::TransactionAborted | Self::CommitAborted { .. } => "57014",
             Self::Parser(_) | Self::Sql(_) => "42000",
@@ -284,6 +295,7 @@ impl EmulatorError {
             Self::InvalidTypeForParameter { .. } => "001007",
             // Snowflake's "Function TRY_CAST cannot be used with arguments …".
             Self::UnsupportedTryCast { .. } => "001065",
+            Self::Compile { code, .. } => code,
             Self::InvalidIdentifier(_) => "001003",
             Self::TransactionAborted => "000624",
             Self::CommitAborted { .. } => "000670",

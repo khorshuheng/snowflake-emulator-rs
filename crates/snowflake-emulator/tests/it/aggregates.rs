@@ -506,7 +506,7 @@ async fn rewritten_aggregates_keep_their_sql_name() {
         .iter()
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
-    assert_eq!(names, vec!["COUNT_IF(x > 1)", "MAX_BY(x, y)", "MODE(x)"]);
+    assert_eq!(names, vec!["COUNT_IF(X > 1)", "MAX_BY(X, Y)", "MODE(X)"]);
 }
 
 #[tokio::test]

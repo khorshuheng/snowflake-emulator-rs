@@ -68,12 +68,58 @@ pub struct Relation {
 pub struct Scope {
     ctes: HashMap<String, Vec<String>>,
     registered: Arc<Mutex<Vec<String>>>,
+    /// The name the client sees for every output column whose storage name had to
+    /// be made unique, keyed by the storage name (`query_names::unique_projection`).
+    names: Arc<Mutex<HashMap<String, String>>>,
+    /// The aliases the *user* wrote, captured before the rewrites invented their
+    /// own: a repeated alias reports the spelling they chose.
+    aliases: Arc<HashMap<String, String>>,
+    /// Unique-name source for `__sfproj_<n>`, statement-wide.
+    counter: Arc<Mutex<usize>>,
+    /// For each row source, the output names that repeat in it: `qualifier` (or
+    /// the empty string when it has none) → the spelling a reference would use →
+    /// the name the client sees. A reference to one of those is ambiguous
+    /// (`002028`), because the source has two columns under that name.
+    ambiguous: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// How many views have been expanded, so a self-referencing view reports an
     /// error instead of recursing forever.
     view_depth: Arc<Mutex<usize>>,
 }
 
 impl Scope {
+    fn new(aliases: HashMap<String, String>) -> Self {
+        Self {
+            aliases: Arc::new(aliases),
+            ..Self::default()
+        }
+    }
+
+    fn take_names(&self) -> HashMap<String, String> {
+        std::mem::take(&mut *self.names.lock().expect("names lock"))
+    }
+
+    fn record_ambiguous(&self, qualifier: Option<&str>, repeated: HashMap<String, String>) {
+        if repeated.is_empty() {
+            return;
+        }
+        let key = qualifier.unwrap_or_default().to_lowercase();
+        let mut ambiguous = self.ambiguous.lock().expect("ambiguity lock");
+        ambiguous.insert(key, repeated);
+    }
+
+    /// The display name of a reference to `name` when one of `qualifiers` holds a
+    /// repeated output column of that name.
+    fn ambiguous_name(&self, qualifiers: &[String], name: &str) -> Option<String> {
+        let ambiguous = self.ambiguous.lock().expect("ambiguity lock");
+        let key = name.to_lowercase();
+        qualifiers.iter().find_map(|qualifier| {
+            ambiguous
+                .get(qualifier)
+                .and_then(|names| names.get(&key))
+                .cloned()
+        })
+    }
+
     /// Columns of the `WITH` binding `name`, matched case-insensitively.
     pub fn cte_columns(&self, name: &str) -> Option<&Vec<String>> {
         self.ctes.get(&name.to_lowercase())
@@ -299,12 +345,22 @@ fn starts_with_word(characters: &[char], word: &str) -> bool {
     }
 }
 
+/// What a statement's rewrites produced.
+///
+/// `registered` is the temporary tables a [`TempTables`] guard drops when the
+/// statement ends; `names` is the client-visible name of each output column the
+/// rewrite had to rename to keep a projection list unique.
+pub struct Rewrites {
+    pub registered: Vec<String>,
+    pub names: HashMap<String, String>,
+}
+
 /// Rewrite every `SELECT` in a statement into planner-friendly syntax.
 pub async fn rewrite_statement(
     session: &Session,
     statement: &mut Statement,
-) -> Result<Vec<String>, EmulatorError> {
-    let scope = Scope::default();
+) -> Result<Rewrites, EmulatorError> {
+    let scope = Scope::new(crate::model::ident::alias_display(statement));
     let outcome = match statement {
         Statement::Query(query) => rewrite_query(session, query, &scope).await,
         Statement::Insert(insert) => match insert.source.as_mut() {
@@ -319,8 +375,11 @@ pub async fn rewrite_statement(
     };
     // A failed rewrite may still have registered tables; they are handed back so
     // the caller's guard can remove them.
-    let registered = scope.take_registered();
-    outcome.map(|()| registered)
+    let rewrites = Rewrites {
+        registered: scope.take_registered(),
+        names: scope.take_names(),
+    };
+    outcome.map(|()| rewrites)
 }
 
 fn rewrite_query<'a>(
@@ -343,7 +402,12 @@ fn rewrite_query<'a>(
                     scope.ctes.insert(name.to_lowercase(), declared.clone());
                 }
                 rewrite_query(session, &mut cte.query, &scope).await?;
-                name_output_columns(&mut cte.query.body);
+                let repeated = name_output_columns(&scope, &mut cte.query)?;
+                if declared.is_empty() {
+                    // A declared list renames the columns, so the body's own
+                    // repeats are not what the binding exposes.
+                    scope.record_ambiguous(Some(&name), repeated);
+                }
                 let columns = if declared.is_empty() {
                     query_output_columns(session, &cte.query, &scope)
                         .await
@@ -360,6 +424,14 @@ fn rewrite_query<'a>(
         let mut body =
             std::mem::replace(&mut *query.body, SetExpr::Select(Box::new(plain_select())));
         rewrite_set_expr(session, &mut body, &scope).await?;
+        // The query-level ordering names the select list, and `ORDER BY ALL` is
+        // still a bare identifier here — it is expanded to positions below.
+        if let SetExpr::Select(select) = &body
+            && let Some(order_by) = query.order_by.as_ref()
+            && let OrderByKind::Expressions(expressions) = &order_by.kind
+        {
+            reject_ambiguous_references(&scope, &source_qualifiers(select), expressions)?;
+        }
         let mut consumed = false;
         if let SetExpr::Select(select) = &mut body {
             expand_order_by_all_wildcard(session, select, query.order_by.as_mut(), &scope).await;
@@ -455,6 +527,10 @@ async fn rewrite_select(
     rewrite_generator_sequence(select);
     rewrite_asof_join(select).await?;
     reject_select_into(select)?;
+    // Before the wildcard expansion: an expanded `*` names a row source's storage
+    // columns, which a repeated name is not addressable by, so it is not a
+    // reference the user wrote.
+    reject_ambiguous_select(select, scope)?;
     expand_wildcards(session, select, scope).await?;
     // `HLL(*)`, `MINHASH(k, *)` and `HASH_AGG(*)` need the same column list, and
     // they can only be expanded once `SELECT *` has been.
@@ -584,9 +660,15 @@ fn rewrite_factor<'a>(
             TableFactor::SemanticView { .. } => {
                 crate::engine::semantic_view::expand(session, factor).await
             }
-            TableFactor::Derived { subquery, .. } => {
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => {
                 rewrite_query(session, subquery, scope).await?;
-                name_output_columns(&mut subquery.body);
+                let repeated = name_output_columns(scope, subquery)?;
+                scope.record_ambiguous(
+                    alias.as_ref().map(|alias| alias.name.value.as_str()),
+                    repeated,
+                );
                 Ok(())
             }
             TableFactor::NestedJoin {
@@ -2040,7 +2122,7 @@ async fn expand_view(
     outcome?;
     // The view is inlined as a derived table below, so its output names have to
     // be settled before the outer query asks for them.
-    name_output_columns(&mut query.body);
+    let repeated = name_output_columns(scope, &mut query)?;
     let mut alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
@@ -2070,6 +2152,10 @@ async fn expand_view(
             )
             .collect();
     }
+    scope.record_ambiguous(
+        alias.as_ref().map(|alias| alias.name.value.as_str()),
+        repeated,
+    );
     *factor = TableFactor::Derived {
         lateral: false,
         subquery: query,
@@ -3755,7 +3841,7 @@ async fn select_output_columns(
     scope: &Scope,
 ) -> Option<Vec<String>> {
     let mut columns = Vec::new();
-    for (index, item) in select.projection.iter().enumerate() {
+    for item in &select.projection {
         match item {
             SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
                 let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
@@ -3774,9 +3860,9 @@ async fn select_output_columns(
                     .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))?;
                 columns.extend(relation.columns);
             }
-            SelectItem::UnnamedExpr(expr) => {
-                columns.push(expr_output_name(expr).unwrap_or_else(|| format!("column_{index}")));
-            }
+            SelectItem::UnnamedExpr(expr) => columns.push(
+                expr_output_name(expr).unwrap_or_else(|| super::query_names::expression_text(expr)),
+            ),
             SelectItem::ExprWithAlias { alias, .. } => columns.push(alias.value.clone()),
             SelectItem::ExprWithAliases { aliases, .. } => {
                 columns.extend(aliases.iter().map(|alias| alias.value.clone()));
@@ -3905,27 +3991,115 @@ fn output_column_count(body: &SetExpr) -> usize {
     }
 }
 
-fn name_output_columns(body: &mut SetExpr) {
-    match body {
-        SetExpr::Select(select) => {
-            for item in &mut select.projection {
-                let SelectItem::UnnamedExpr(expr) = item else {
-                    continue;
-                };
-                if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                    continue;
-                }
-                *item = SelectItem::ExprWithAlias {
-                    expr: expr.clone(),
-                    alias: Ident::with_quote('"', expr.to_string()),
-                };
+/// Settle the output names of a body an outer query resolves before planning.
+///
+/// An unnamed expression is named after its text, and a name that repeats — two
+/// identical expressions, two aliases, two columns — is made unique, with the
+/// client-visible spelling recorded for the report (`SELECT * FROM (SELECT 1, 1)`
+/// is two columns named `1`, as live answers).
+fn name_output_columns(
+    scope: &Scope,
+    query: &mut Query,
+) -> Result<HashMap<String, String>, EmulatorError> {
+    let mut counter = scope.counter.lock().expect("name counter lock");
+    let outcome = super::query_names::unique_nested_query(
+        query,
+        &scope.aliases,
+        &mut scope.names.lock().expect("names lock"),
+        &mut counter,
+    );
+    drop(counter);
+    outcome
+}
+
+/// The qualifiers a select's row sources can be referenced by, lower-cased; a
+/// source without an alias is recorded under the empty string.
+fn source_qualifiers(select: &Select) -> Vec<String> {
+    let mut qualifiers = Vec::new();
+    fn walk(factor: &TableFactor, qualifiers: &mut Vec<String>) {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            walk(&table_with_joins.relation, qualifiers);
+            for join in &table_with_joins.joins {
+                walk(&join.relation, qualifiers);
             }
+            return;
         }
-        SetExpr::SetOperation { left, right, .. } => {
-            name_output_columns(left);
-            name_output_columns(right);
+        // `factor_alias` answers a table's own name or the alias; a source with
+        // neither is reachable only unqualified.
+        qualifiers.push(
+            factor_alias(factor)
+                .map(|alias| alias.to_lowercase())
+                .unwrap_or_default(),
+        );
+    }
+    for element in &select.from {
+        walk(&element.relation, &mut qualifiers);
+        for join in &element.joins {
+            walk(&join.relation, &mut qualifiers);
         }
-        _ => {}
+    }
+    qualifiers
+}
+
+/// [`reject_ambiguous_references`] over every clause of one `SELECT`.
+fn reject_ambiguous_select(select: &Select, scope: &Scope) -> Result<(), EmulatorError> {
+    let qualifiers = source_qualifiers(select);
+    for item in &select.projection {
+        reject_ambiguous_references(scope, &qualifiers, item)?;
+    }
+    for clause in [
+        select.selection.as_ref(),
+        select.having.as_ref(),
+        select.qualify.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        reject_ambiguous_references(scope, &qualifiers, clause)?;
+    }
+    reject_ambiguous_references(scope, &qualifiers, &select.group_by)?;
+    for element in &select.from {
+        for join in &element.joins {
+            reject_ambiguous_references(scope, &qualifiers, &join.join_operator)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a reference to a row source's repeated output name, which is how live
+/// answers `SELECT q.x FROM (SELECT a AS x, g AS x FROM t) q`: `002028 (42601)
+/// ambiguous column name 'X'`.
+fn reject_ambiguous_references<V: datafusion::sql::sqlparser::ast::Visit>(
+    scope: &Scope,
+    qualifiers: &[String],
+    clause: &V,
+) -> Result<(), EmulatorError> {
+    let mut found: Option<String> = None;
+    let _ = datafusion::sql::sqlparser::ast::visit_expressions(clause, |expr| {
+        let hit = match expr {
+            Expr::Identifier(ident) => scope.ambiguous_name(qualifiers, &ident.value),
+            // A qualified reference names one source: `t.a` is not ambiguous even
+            // when another source repeats `a`.
+            Expr::CompoundIdentifier(idents) if idents.len() >= 2 => scope.ambiguous_name(
+                &[idents[idents.len() - 2].value.to_lowercase()],
+                &idents[idents.len() - 1].value,
+            ),
+            _ => None,
+        };
+        match hit {
+            Some(display) => {
+                found = Some(display);
+                ControlFlow::Break(())
+            }
+            None => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        Some(display) => Err(super::query_names::ambiguous(display)),
+        None => Ok(()),
     }
 }
 
@@ -4253,23 +4427,24 @@ fn apply_order_by_all(
                 .to_string(),
         ));
     }
+    // By position, which is what `ORDER BY ALL` means (`sql-reference/constructs/
+    // order-by`): it orders the select list, so a repeated output name is not a
+    // name reference that could be ambiguous (live rejects `SELECT 1 AS x, 2 AS x
+    // ORDER BY x` as ambiguous and accepts `… ORDER BY ALL`).
     let mut expressions = Vec::with_capacity(select.projection.len());
-    for item in &select.projection {
-        let expr = match item {
-            SelectItem::ExprWithAlias { alias, .. } => Expr::Identifier(alias.clone()),
-            SelectItem::UnnamedExpr(expr) => expr.clone(),
-            SelectItem::ExprWithAliases { aliases, .. } => match aliases.first() {
-                Some(alias) => Expr::Identifier(alias.clone()),
-                None => continue,
-            },
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                return Err(EmulatorError::Unsupported(
-                    "ORDER BY ALL with a wildcard projection is not supported".to_string(),
-                ));
-            }
-        };
+    for (index, item) in select.projection.iter().enumerate() {
+        if matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+        ) {
+            return Err(EmulatorError::Unsupported(
+                "ORDER BY ALL with a wildcard projection is not supported".to_string(),
+            ));
+        }
         expressions.push(OrderByExpr {
-            expr,
+            expr: Expr::Value(datafusion::sql::sqlparser::ast::ValueWithSpan::from(
+                Value::Number((index + 1).to_string(), false),
+            )),
             options,
             with_fill: None,
         });
