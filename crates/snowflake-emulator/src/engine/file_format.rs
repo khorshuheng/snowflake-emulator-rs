@@ -237,7 +237,7 @@ impl Engine {
         let mut rows = Vec::new();
         for database in self.scoped_databases(&scope).await {
             for schema in self.scoped_schemas(&scope, &database).await {
-                if schema.eq_ignore_ascii_case("information_schema") {
+                if schema.eq_ignore_ascii_case(crate::catalog::INFORMATION_SCHEMA_SCHEMA) {
                     continue;
                 }
                 for definition in self

@@ -1170,7 +1170,7 @@ impl CatalogStore {
                     continue;
                 }
                 let schema = schema_entry.file_name().to_string_lossy().to_string();
-                if schema.starts_with('.') || schema == normalize("information_schema") {
+                if schema.starts_with('.') || schema == INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 let directory = schema_entry.path().join(FUNCTION_DIR);
@@ -1218,7 +1218,7 @@ impl CatalogStore {
                     continue;
                 }
                 let schema = schema_entry.file_name().to_string_lossy().to_string();
-                if schema.starts_with('.') || schema == normalize("information_schema") {
+                if schema.starts_with('.') || schema == INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 for entry in std::fs::read_dir(schema_entry.path())? {
@@ -1261,7 +1261,7 @@ impl CatalogStore {
                     continue;
                 }
                 let schema = schema_entry.file_name().to_string_lossy().to_string();
-                if schema.starts_with('.') || schema == normalize("information_schema") {
+                if schema.starts_with('.') || schema == INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 for view_entry in std::fs::read_dir(schema_entry.path())? {
@@ -1329,7 +1329,7 @@ impl CatalogStore {
                         continue;
                     }
                     let schema = schema_entry.file_name().to_string_lossy().to_string();
-                    if schema.starts_with('.') || schema == normalize("information_schema") {
+                    if schema.starts_with('.') || schema == INFORMATION_SCHEMA_SCHEMA {
                         continue;
                     }
                     self.ensure_schema(&database, &schema).await?;
@@ -1616,11 +1616,11 @@ impl CatalogStore {
         let Some(catalog) = self.databases.read().await.get(&key).cloned() else {
             return Ok(());
         };
-        if catalog.schema("information_schema").is_some() {
+        if catalog.schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA).is_some() {
             return Ok(());
         }
         let schema_provider = information_schema_provider(database, &store, None)?;
-        let _ = catalog.register_schema("information_schema", schema_provider)?;
+        let _ = catalog.register_schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA, schema_provider)?;
         Ok(())
     }
 
@@ -1644,7 +1644,7 @@ impl CatalogStore {
             let mut schemas = Vec::with_capacity(schema_names.len());
             for schema_name in schema_names {
                 let mut tables = Vec::new();
-                if schema_name != "information_schema"
+                if schema_name != crate::catalog::INFORMATION_SCHEMA_SCHEMA
                     && let Some(provider) = catalog.schema(&schema_name)
                 {
                     let mut table_names = provider.table_names();
@@ -1931,7 +1931,7 @@ impl CatalogStore {
         properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2035,7 +2035,7 @@ impl CatalogStore {
         target_schema: &str,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
-        if normalize(target_schema) == "information_schema" {
+        if normalize(target_schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2172,7 +2172,7 @@ impl CatalogStore {
             self.set_database_transient(target, true).await?;
         }
         for schema in self.schema_names(source).await {
-            if schema == normalize("information_schema") {
+            if schema == INFORMATION_SCHEMA_SCHEMA {
                 continue;
             }
             self.clone_schema(source, &schema, target, &schema, false)
@@ -2207,7 +2207,7 @@ impl CatalogStore {
         schema: &str,
         table: &str,
     ) -> Result<Option<PathBuf>, EmulatorError> {
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Ok(None);
         }
         let path = self.table_path(database, schema, table);
@@ -2338,8 +2338,8 @@ impl CatalogStore {
         to_table: &str,
         properties: TableProperties,
     ) -> Result<(), EmulatorError> {
-        if normalize(from_schema) == "information_schema"
-            || normalize(to_schema) == "information_schema"
+        if normalize(from_schema) == INFORMATION_SCHEMA_SCHEMA
+            || normalize(to_schema) == INFORMATION_SCHEMA_SCHEMA
         {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -2471,7 +2471,7 @@ impl CatalogStore {
         first: &str,
         second: &str,
     ) -> Result<(), EmulatorError> {
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2742,7 +2742,7 @@ impl CatalogStore {
         properties: TableProperties,
         or_replace: bool,
     ) -> Result<(), EmulatorError> {
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2829,7 +2829,7 @@ impl CatalogStore {
     ) -> Result<bool, EmulatorError> {
         self.forget_stats(&self.table_path(database, schema, table))
             .await;
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2849,7 +2849,7 @@ impl CatalogStore {
     pub async fn drop_schema(&self, database: &str, schema: &str) -> Result<bool, EmulatorError> {
         validate_path_identifier("database", database)?;
         validate_path_identifier("schema", schema)?;
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -2953,15 +2953,24 @@ pub fn information_schema_provider(
             temp.clone(),
         );
         schema_provider.register_table(
-            view.name().to_lowercase(),
+            view.name().to_string(),
             Arc::new(provider) as Arc<dyn TableProvider>,
         )?;
     }
     Ok(schema_provider)
 }
 
+/// The key an object is stored and looked up under.
+///
+/// A name reaches the catalog already resolved (`model::ident::resolved_ident`
+/// upper-cases an unquoted identifier and leaves a quoted one alone), so this
+/// only trims: folding here would merge `MixedCase` back into `MIXEDCASE` and
+/// undo the distinction Snowflake keeps.
+/// The schema `INFORMATION_SCHEMA` resolves under.
+pub const INFORMATION_SCHEMA_SCHEMA: &str = "INFORMATION_SCHEMA";
+
 pub fn normalize(identifier: &str) -> String {
-    identifier.trim().to_lowercase()
+    identifier.trim().to_string()
 }
 
 /// Identifiers become filesystem path components (`<database>/<schema>/<table>`,

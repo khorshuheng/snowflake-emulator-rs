@@ -82,7 +82,7 @@ impl CatalogStore {
         validate_path_identifier("database", database)?;
         validate_path_identifier("schema", schema)?;
         validate_path_identifier("file format", &definition.name)?;
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -195,7 +195,7 @@ impl CatalogStore {
                     continue;
                 }
                 let schema = schema_entry.file_name().to_string_lossy().to_string();
-                if schema.starts_with('.') || schema == normalize("information_schema") {
+                if schema.starts_with('.') || schema == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 let directory = schema_entry.path().join(FILE_FORMAT_DIR);

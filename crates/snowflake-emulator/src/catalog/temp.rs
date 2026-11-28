@@ -649,7 +649,7 @@ impl CatalogProvider for TempCatalog {
         // The metadata views are rebuilt per session so that the querying
         // session's temporary tables show up in them and other sessions keep
         // seeing only the shared tables.
-        if name == "information_schema"
+        if name == crate::catalog::INFORMATION_SCHEMA_SCHEMA
             && let Some(catalog) = self.catalog.upgrade()
         {
             let temp = Some(Arc::clone(&self.store));

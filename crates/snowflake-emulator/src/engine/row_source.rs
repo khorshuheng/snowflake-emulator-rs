@@ -183,7 +183,7 @@ impl Engine {
         let _temporary =
             select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
         alias_display.extend(rewrites.names);
-        crate::model::ident::lowercase_quoted_identifiers(statement);
+        crate::model::ident::resolve_identifiers(statement);
         self.rewrite_row_sources(session, statement).await;
         Box::pin(udf_rewrite::expand(session, statement)).await?;
         self.apply_column_rewrites(session, statement).await?;

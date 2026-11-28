@@ -125,7 +125,7 @@ async fn lookup(session: &Session, name: &ObjectName) -> Option<Resolved> {
     let parts = object_name_parts(name);
     let idents = crate::model::ident::idents(name);
     let display = |ident: Option<&&Ident>, fallback: &str| match ident {
-        Some(ident) => crate::model::ident::display_ident(ident),
+        Some(ident) => crate::model::ident::resolved_ident(ident),
         None => fallback.to_string(),
     };
     let (database, schema, function) = match parts.as_slice() {
@@ -1332,7 +1332,7 @@ async fn planned_types(
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &body).ok()?;
     let statement = statements.first_mut()?;
     super::num_rewrite::rewrite_statement(statement).ok()?;
-    crate::model::ident::lowercase_quoted_identifiers(statement);
+    crate::model::ident::resolve_identifiers(statement);
     super::str_rewrite::rewrite_statement(statement);
     super::dt_rewrite::rewrite_statement(statement, &super::dt_context(session)).ok()?;
     super::cast_rewrite::rewrite_statement(statement);

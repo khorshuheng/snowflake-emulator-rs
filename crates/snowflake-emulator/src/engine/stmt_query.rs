@@ -12,6 +12,7 @@ impl Engine {
         kind: StatementKind,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        if std::env::var("ZZ").is_ok() { eprintln!("ZZ execute_query in: {statement}"); }
         let mut statement = statement.clone();
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
@@ -32,7 +33,7 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         self.rewrite_tz_projection(session, &mut statement).await?;
-        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
+        crate::model::ident::resolve_identifiers(&mut statement);
         self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
@@ -49,6 +50,7 @@ impl Engine {
             &mut statement,
             &alias_display,
         )?);
+        if std::env::var("ZZ").is_ok() { eprintln!("ZZ execute_query out: {statement}"); }
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
@@ -246,6 +248,12 @@ impl Engine {
             return Ok(sql.to_string());
         };
         for statement in &mut statements {
+            // Text handed in by a generator (`dml_rewrite`'s identity reads, the
+            // row count helper, a stored view body) names columns the way the
+            // user wrote them, and the planner resolves by the stored spelling.
+            // Resolving here covers every text entry point at once; it is
+            // idempotent for text that already carries resolved names.
+            crate::model::ident::resolve_identifiers(statement);
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
@@ -276,6 +284,7 @@ impl Engine {
         handle: String,
         alias_display: &std::collections::HashMap<String, String>,
     ) -> Result<SqlOutput, EmulatorError> {
+        if std::env::var("ZZ").is_ok() { eprintln!("ZZ run_sql: {sql}"); }
         let frame = session.context.sql(sql).await?;
         // A set operation whose branches disagree on a column type is converted
         // rather than rejected: Snowflake resolves a common type per column

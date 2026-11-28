@@ -696,11 +696,13 @@ impl Default for ColumnIdentity {
 
 #[derive(Debug, Clone)]
 pub struct DeclaredColumn {
-    /// Storage key: the lowercased identifier used for Delta fields, arrow
-    /// schemas, and DataFusion name resolution.
+    /// Storage key: the spelling the column was created under, used for Delta
+    /// fields, arrow schemas, and DataFusion name resolution. A quoted
+    /// identifier keeps its case and an unquoted one is upper-cased.
     pub name: String,
-    /// Snowflake display name: exactly as written when the identifier was
-    /// quoted, upper-cased when it was not. `None` means "derive from `name`".
+    /// The spelling Snowflake reports. It is the key now that the key is
+    /// resolved, and is kept as a separate field only so a catalog written
+    /// before that still has a display name to report.
     pub display: Option<String>,
     pub snowflake_type: SnowflakeType,
     pub nullable: bool,
@@ -924,17 +926,13 @@ impl ResultColumn {
     }
 }
 
+/// The name as Snowflake reports it.
+///
+/// A name reaches here already resolved (`model::ident`), so this no longer
+/// folds: any case an object or a column carries is the case it was created
+/// with, and folding it would merge `MixedCase` into `MIXEDCASE`.
 pub fn snowflake_name(name: &str) -> String {
-    if name.chars().any(|character| character.is_ascii_uppercase()) {
-        return name.to_string();
-    }
-    if name
-        .chars()
-        .all(|character| !character.is_ascii_lowercase())
-    {
-        return name.to_string();
-    }
-    name.to_uppercase()
+    name.to_string()
 }
 
 /// The `SB` storage class that holds this scaled integer value.

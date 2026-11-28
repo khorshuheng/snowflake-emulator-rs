@@ -150,7 +150,7 @@ impl Engine {
             }
         };
         let (database, schema) = resolve_schema_name(object_name, session)?;
-        if schema.eq_ignore_ascii_case("information_schema") {
+        if schema.eq_ignore_ascii_case(crate::catalog::INFORMATION_SCHEMA_SCHEMA) {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));

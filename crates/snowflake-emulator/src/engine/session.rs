@@ -1041,9 +1041,14 @@ fn build_context(
     role: &str,
     timezone: &str,
 ) -> Result<SessionContext, crate::error::EmulatorError> {
+    // Names reach the planner already resolved, so the parser must not fold them
+    // again: with normalization on, an unquoted `COL` would be lowered back to
+    // `col` and miss the column stored as `COL`, and `"MiXeD"` could never be a
+    // different column from `MIXED`.
     let config = SessionConfig::new()
         .with_create_default_catalog_and_schema(false)
-        .with_default_catalog_and_schema(database.to_lowercase(), schema.to_lowercase())
+        .with_default_catalog_and_schema(database, schema)
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
         .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
         .set_bool("datafusion.sql_parser.support_varchar_with_length", true)

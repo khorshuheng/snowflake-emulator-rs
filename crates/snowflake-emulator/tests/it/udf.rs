@@ -636,7 +636,7 @@ async fn temporary_functions_belong_to_the_session() {
     // Nothing was written to the catalog's storage.
     let catalog_files = harness
         .catalog()
-        .function_definitions("emulator_db", "public")
+        .function_definitions("EMULATOR_DB", "PUBLIC")
         .await;
     assert!(catalog_files.is_empty(), "a TEMP function is not stored");
 

@@ -828,8 +828,9 @@ impl Engine {
                     | Statement::Delete(_)
                     | Statement::Merge { .. }
             ) {
-                crate::model::ident::lowercase_quoted_identifiers(statement);
+                crate::model::ident::resolve_identifiers(statement);
             }
+            if std::env::var("ZZ").is_ok() { eprintln!("ZZ run_piece statement: {statement}"); }
         }
         if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
             && !request.describe_only
@@ -945,9 +946,12 @@ fn declared_column(
     } else {
         SnowflakeType::from_sql_with_mapping(&column.data_type, timestamp_mapping)?
     };
-    let mut declared = DeclaredColumn::new(column.name.value.to_lowercase(), snowflake_type);
+    // The storage key is the spelling the column resolves under, so a quoted
+    // `"MiXeD"` column and an unquoted `MIXED` one are two columns.
+    let resolved = crate::model::ident::resolved_ident(&column.name);
+    let mut declared = DeclaredColumn::new(resolved.clone(), snowflake_type);
     declared.inferred_type = inferred;
-    declared.display = Some(crate::model::ident::display_ident(&column.name));
+    declared.display = Some(resolved);
     for option in &column.options {
         apply_column_option(&mut declared, &option.option)?;
     }

@@ -134,7 +134,7 @@ impl Engine {
                 create
                     .columns
                     .iter()
-                    .map(|column| crate::model::ident::display_ident(&column.name)),
+                    .map(|column| crate::model::ident::resolved_ident(&column.name)),
             )?;
         }
 
@@ -257,7 +257,7 @@ impl Engine {
                 unreachable!("a CREATE TABLE AS source is a query")
             };
             let mut query = *query;
-            crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
+            crate::model::ident::resolve_identifiers_in_query(&mut query);
             // The query is handed to the planner as text, so the unique projection
             // names have to be settled on this statement (`query_names`).
             alias_display.extend(query_names::unique_query_projection_aliases(
@@ -854,7 +854,7 @@ fn collect_constraints(
     columns: &[DeclaredColumn],
 ) -> Result<Vec<ConstraintDefinition>, EmulatorError> {
     let mut constraints = Vec::new();
-    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::resolved_ident);
     for column in &create.columns {
         constraints.extend(column_constraint_definitions(column, columns)?);
     }

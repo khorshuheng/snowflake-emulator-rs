@@ -2080,14 +2080,14 @@ fn anchor_column_names(branch: &SetExpr) -> Option<Vec<(String, String)>> {
         .map(|item| {
             let (storage, display) = match item {
                 SelectItem::ExprWithAlias { alias, .. } => {
-                    (ident::key_ident(alias), ident::display_ident(alias))
+                    (ident::key_ident(alias), ident::resolved_ident(alias))
                 }
                 SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
-                    (ident::key_ident(ident), ident::display_ident(ident))
+                    (ident::key_ident(ident), ident::resolved_ident(ident))
                 }
                 SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => {
                     let ident = idents.last()?;
-                    (ident::key_ident(ident), ident::display_ident(ident))
+                    (ident::key_ident(ident), ident::resolved_ident(ident))
                 }
                 // `MIN(id)` and `1` name their own column the way
                 // [`name_output_columns`] would alias it.

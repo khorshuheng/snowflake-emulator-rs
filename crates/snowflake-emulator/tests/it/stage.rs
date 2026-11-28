@@ -34,9 +34,9 @@ impl Harness {
 
     async fn with_dir(dir: TempDir) -> Self {
         let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
-        catalog.ensure_database("emulator_db").await.unwrap();
+        catalog.ensure_database("EMULATOR_DB").await.unwrap();
         catalog
-            .ensure_schema("emulator_db", "public")
+            .ensure_schema("EMULATOR_DB", "PUBLIC")
             .await
             .unwrap();
         catalog.install_information_schema().await.unwrap();

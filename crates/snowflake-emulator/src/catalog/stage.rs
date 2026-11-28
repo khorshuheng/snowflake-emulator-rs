@@ -532,7 +532,7 @@ impl CatalogStore {
         or_replace: bool,
     ) -> Result<StageDefinition, EmulatorError> {
         validate_path_identifier("stage", &definition.name)?;
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -570,7 +570,7 @@ impl CatalogStore {
         validate_path_identifier("database", database)?;
         validate_path_identifier("schema", schema)?;
         validate_path_identifier("stage", name)?;
-        if normalize(schema) == "information_schema" {
+        if normalize(schema) == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
@@ -671,7 +671,7 @@ impl CatalogStore {
                 continue;
             }
             let database = database_entry.file_name().to_string_lossy().to_string();
-            if database == USER_STAGE_ROOT || database == "information_schema" {
+            if database == USER_STAGE_ROOT || database == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                 continue;
             }
             for schema_entry in std::fs::read_dir(database_entry.path())? {

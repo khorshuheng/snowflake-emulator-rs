@@ -132,7 +132,7 @@ impl Engine {
                     );
                     columns[index].name = new_key;
                     columns[index].display =
-                        Some(crate::model::ident::display_ident(new_column_name));
+                        Some(crate::model::ident::resolved_ident(new_column_name));
                     rewrite = true;
                 }
                 AlterTableOperation::DropColumn {
@@ -327,7 +327,7 @@ impl Engine {
                         )));
                     };
                     properties.constraints[index].name =
-                        Some(crate::model::ident::display_ident(new_name));
+                        Some(crate::model::ident::resolved_ident(new_name));
                 }
                 AlterTableOperation::RenameTable { table_name } => {
                     let target = match table_name {
@@ -1035,7 +1035,7 @@ pub(crate) fn column_constraint_definitions(
     columns: &[DeclaredColumn],
 ) -> Result<Vec<ConstraintDefinition>, EmulatorError> {
     let key = column.name.value.to_lowercase();
-    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::resolved_ident);
     let mut constraints = Vec::new();
     for option in &column.options {
         match &option.option {
@@ -1157,7 +1157,7 @@ fn constraint_definition(
     constraint: &TableConstraint,
     columns: &[DeclaredColumn],
 ) -> Result<Option<ConstraintDefinition>, EmulatorError> {
-    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::resolved_ident);
     let definition = match constraint {
         TableConstraint::PrimaryKey(primary) => ConstraintDefinition {
             name: name(&primary.name),
@@ -1238,7 +1238,7 @@ fn normalize_check_sql(session: &Session, expression: &str) -> Result<String, Em
         return Ok(expression.to_string());
     };
     num_rewrite::rewrite_statement(statement)?;
-    crate::model::ident::lowercase_quoted_identifiers(statement);
+    crate::model::ident::resolve_identifiers(statement);
     str_rewrite::rewrite_statement(statement);
     dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
     cast_rewrite::rewrite_statement(statement);

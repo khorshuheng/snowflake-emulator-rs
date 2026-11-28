@@ -28,9 +28,9 @@ async fn harness(
 ) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(CatalogStore::open(dir.path().join("data")).await.unwrap());
-    catalog.ensure_database("emulator_db").await.unwrap();
+    catalog.ensure_database("EMULATOR_DB").await.unwrap();
     catalog
-        .ensure_schema("emulator_db", "public")
+        .ensure_schema("EMULATOR_DB", "PUBLIC")
         .await
         .unwrap();
     let engine = Arc::new(Engine::new(Arc::clone(&catalog)));

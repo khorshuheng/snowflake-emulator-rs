@@ -121,7 +121,7 @@ impl Engine {
             .map(|column| {
                 (
                     column.name.value.to_lowercase(),
-                    crate::model::ident::display_ident(&column.name),
+                    crate::model::ident::resolved_ident(&column.name),
                 )
             })
             .collect::<Vec<_>>();

@@ -54,14 +54,15 @@ pub(crate) fn call_arguments(function: &Function) -> Option<Vec<Expr>> {
         .collect()
 }
 
-/// Every identifier part of a name, lower-cased — the storage key of each part.
+/// Every identifier part of a name, resolved — the storage key of each part.
 ///
-/// Objects are stored under lower-case keys (`ident::key_ident`), so a name
-/// that has to match something in the catalog folds here.
+/// Objects are stored under the spelling they resolve under (`ident::key_ident`),
+/// so a name that has to match something in the catalog resolves here: an
+/// unquoted `MixedCase` part becomes `MIXEDCASE` and a `"MixedCase"` part stays.
 pub(crate) fn object_name_parts(name: &ObjectName) -> Vec<String> {
     ident::idents(name)
         .into_iter()
-        .map(|identifier| identifier.value.to_lowercase())
+        .map(ident::key_ident)
         .collect()
 }
 

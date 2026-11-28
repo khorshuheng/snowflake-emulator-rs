@@ -319,7 +319,7 @@ pub(crate) enum Unnamed {
 ///
 /// `fold` upper-cases an alias a rewrite restored from the expression text (see
 /// [`folded_name`]); a nested body is left alone, because its aliases are
-/// lower-cased by `lowercase_quoted_identifiers` and folded back up by
+/// lower-cased by `resolve_identifiers` and folded back up by
 /// [`snowflake_name`] at the wire.
 pub(crate) fn unique_projection(
     select: &mut Select,

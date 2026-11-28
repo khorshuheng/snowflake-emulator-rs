@@ -360,7 +360,7 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 for name in catalog.stage_names(&database.name, &schema.name).await {
@@ -375,8 +375,8 @@ impl InformationSchemaTable {
                         .map(|millis| Value::from(millis.saturating_mul(1000)));
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
+                            database.name.clone(),
+                            schema.name.clone(),
                             name,
                             definition.url.clone().unwrap_or_default(),
                             Value::Null,
@@ -414,7 +414,7 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 for definition in catalog
@@ -427,9 +427,9 @@ impl InformationSchemaTable {
                         .map(|millis| Value::from(millis.saturating_mul(1000)));
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
-                            definition.name.to_uppercase(),
+                            database.name.clone(),
+                            schema.name.clone(),
+                            definition.name.clone(),
                             "EMULATOR_USER",
                             format.file_type.as_str(),
                             format.record_delimiter(),
@@ -500,7 +500,7 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 // A temporary table shadows a permanent one of the same name for
@@ -550,7 +550,7 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 let mut definitions = self
@@ -587,7 +587,7 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
@@ -657,8 +657,8 @@ impl InformationSchemaTable {
             for schema in &database.schemas {
                 rows.push(
                     json!([
-                        database.name.to_uppercase(),
-                        schema.name.to_uppercase(),
+                        database.name.clone(),
+                        schema.name.clone(),
                         Value::Null,
                         yes_no(schema.is_transient),
                         "N",
@@ -687,15 +687,15 @@ impl InformationSchemaTable {
                 continue;
             }
             for schema in &database.schemas {
-                if schema.name == "information_schema" {
+                if schema.name == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
                     continue;
                 }
                 for view in &schema.views {
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
-                            view.name.to_uppercase(),
+                            database.name.clone(),
+                            schema.name.clone(),
+                            view.name.clone(),
                             Value::Null,
                             view.sql,
                             Value::Null,
@@ -717,7 +717,7 @@ impl InformationSchemaTable {
             for view in InfoSchemaView::ALL {
                 rows.push(
                     json!([
-                        database.name.to_uppercase(),
+                        database.name.clone(),
                         "INFORMATION_SCHEMA",
                         view.name(),
                         Value::Null,
@@ -747,7 +747,7 @@ impl InformationSchemaTable {
             .iter()
             .map(|database| {
                 json!([
-                    database.name.to_uppercase(),
+                    database.name.clone(),
                     Value::Null,
                     yes_no(database.is_transient),
                     Value::Null,
@@ -911,9 +911,9 @@ fn table_row(
         None => (Value::Null, Value::Null, Value::Null, Value::Null),
     };
     json!([
-        database.name.to_uppercase(),
-        schema.name.to_uppercase(),
-        table.to_uppercase(),
+        database.name.clone(),
+        schema.name.clone(),
+        table.clone(),
         Value::Null,
         kind.table_type(),
         kind.is_transient_flag(),
@@ -955,8 +955,8 @@ fn function_row(
     let (length, precision, scale) = return_type_details(definition);
     let yes_no = |value: bool| Value::String(if value { "YES" } else { "NO" }.to_string());
     vec![
-        Value::String(database.to_uppercase()),
-        Value::String(schema.to_uppercase()),
+        Value::String(database.to_string()),
+        Value::String(schema.to_string()),
         Value::String(definition.name.clone()),
         Value::String("EMULATOR_USER".to_string()),
         Value::String(definition.signature_display()),
@@ -1057,7 +1057,7 @@ fn return_type_details(
 
 fn information_schema_table_row(database: &DatabaseSnapshot, view: InfoSchemaView) -> Vec<Value> {
     json!([
-        database.name.to_uppercase(),
+        database.name.clone(),
         "INFORMATION_SCHEMA",
         view.name(),
         Value::Null,
@@ -1128,10 +1128,10 @@ fn column_row(
     };
     let identity_value = |value: Option<String>| value.map_or(Value::Null, Value::from);
     json!([
-        database.name.to_uppercase(), // 1 TABLE_CATALOG
-        schema.name.to_uppercase(),   // 2 TABLE_SCHEMA
-        table.to_uppercase(),         // 3 TABLE_NAME
-        column.name.to_uppercase(),   // 4 COLUMN_NAME
+        database.name.clone(), // 1 TABLE_CATALOG
+        schema.name.clone(),   // 2 TABLE_SCHEMA
+        table.clone(),         // 3 TABLE_NAME
+        column.name.clone(),   // 4 COLUMN_NAME
         ordinal as i64,               // 5 ORDINAL_POSITION
         // 6 COLUMN_DEFAULT: the declared `DEFAULT` expression. An auto-incremented
         // column is not defaulted, so its clause appears only in `IDENTITY_*`.
@@ -1199,10 +1199,10 @@ fn information_schema_column_row(
     // `INFORMATION_SCHEMA`'s own views: ordinary view columns (no default, no
     // identity), so the `IDENTITY_*` fields stay NULL.
     json!([
-        database.name.to_uppercase(),                        // 1 TABLE_CATALOG
+        database.name.clone(),                        // 1 TABLE_CATALOG
         "INFORMATION_SCHEMA",                                // 2 TABLE_SCHEMA
         view.name(),                                         // 3 TABLE_NAME
-        field.name().to_uppercase(),                         // 4 COLUMN_NAME
+        field.name().to_string(),                         // 4 COLUMN_NAME
         ordinal as i64,                                      // 5 ORDINAL_POSITION
         Value::Null,                                         // 6 COLUMN_DEFAULT
         "YES",                                               // 7 IS_NULLABLE
