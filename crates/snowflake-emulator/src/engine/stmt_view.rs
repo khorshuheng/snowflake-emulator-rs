@@ -1,0 +1,179 @@
+//! Statement handlers for views: CREATE and DROP.
+
+use super::*;
+
+impl Engine {
+    /// `CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`
+    /// (<https://docs.snowflake.com/en/sql-reference/sql/create-view>).
+    ///
+    /// The view's SQL is stored as text and expanded when it is referenced, so a
+    /// view sees its base tables as they are at query time. The body is planned
+    /// once here to reject a view that cannot be resolved, as Snowflake does.
+    pub(crate) async fn create_view(
+        &self,
+        session: &mut Session,
+        create: &datafusion::sql::sqlparser::ast::CreateView,
+        request: &ExecuteRequest<'_>,
+    ) -> Result<QueryResult, EmulatorError> {
+        let _ = request;
+        if create.materialized {
+            return Err(EmulatorError::Unsupported(
+                "materialized views are not implemented".to_string(),
+            ));
+        }
+        let (database, schema, name) = resolve_table_name(&create.name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let existing_view = self
+            .catalog
+            .view_definition(&database, &schema, &name)
+            .await
+            .is_some();
+        if existing_view && !(create.or_replace || create.or_alter) && !create.if_not_exists {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a VIEW"
+            )));
+        }
+        if self
+            .catalog
+            .lookup_table_provider(&database, &schema, &name)
+            .await
+            .is_some()
+        {
+            return Err(EmulatorError::Sql(format!(
+                "Object '{name}' already exists as a TABLE"
+            )));
+        }
+        if create.if_not_exists && existing_view {
+            return Ok(QueryResult::empty(
+                Uuid::new_v4().to_string(),
+                StatementKind::CreateView,
+            ));
+        }
+        // Validate the body and learn its column names without running it: the
+        // rewrite resolves every row source of the view, so an unknown table or
+        // column is reported here, and the view stays late-bound.
+        //
+        // The body is qualified to the view's own schema, as Snowflake resolves a
+        // view's unqualified references against the schema that holds the view
+        // rather than the caller's.
+        let mut query = (*create.query).clone();
+        select_rewrite::qualify_view_tables(&mut query, &database, &schema);
+        // The user's own aliases, before any rewrite invents one.
+        let alias_display = crate::model::ident::alias_display_in_query(&query);
+        let sql = query.to_string();
+        // Validate the body through the same rewrite chain a top-level `SELECT`
+        // runs (predicates, casts, the function families), so a definition
+        // Snowflake would reject at creation fails here too. The stored text is
+        // the one captured above, so the view stays exactly as written.
+        self.rewrite_statement_sql(session, &sql).await?;
+        let mut statement = Statement::Query(Box::new(query));
+        let registered =
+            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+        let planned_columns = match &statement {
+            Statement::Query(query) => {
+                match select_rewrite::query_output_columns(session, query, &Default::default())
+                    .await
+                {
+                    Some(columns) => columns,
+                    None => return Err(unresolved_view_query(&sql)),
+                }
+            }
+            _ => Vec::new(),
+        };
+        // `CREATE VIEW v (a, b) AS …`: the listed names *are* the view's columns,
+        // so they carry both the storage form and the spelling Snowflake reports.
+        let listed = create
+            .columns
+            .iter()
+            .map(|column| {
+                (
+                    column.name.value.to_lowercase(),
+                    crate::model::ident::display_ident(&column.name),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut columns = listed
+            .iter()
+            .map(|(storage, _)| storage.clone())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            columns = planned_columns;
+        } else if columns.len() != planned_columns.len() {
+            return Err(EmulatorError::Sql(format!(
+                "CREATE VIEW lists {} columns but the query returns {}",
+                columns.len(),
+                planned_columns.len()
+            )));
+        }
+        // Snowflake reports a quoted alias as written, so the visible spelling is
+        // captured here (the alias map is from the query *before* the rewrites,
+        // i.e. what the user wrote) and stored beside the storage names.
+        // A listed column keeps its own spelling; otherwise the body's alias, if
+        // any (empty means the column keeps whatever its source reports).
+        let column_display = if listed.is_empty() {
+            columns
+                .iter()
+                .map(|column| {
+                    alias_display
+                        .get(&column.to_lowercase())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            listed.iter().map(|(_, display)| display.clone()).collect()
+        };
+        // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
+        // (a catalog-side view) has no planner to derive them from the body.
+        // `columns` is already computed, so this only needs the types.
+        let mut type_query = (*create.query).clone();
+        select_rewrite::qualify_view_tables(&mut type_query, &database, &schema);
+        let mut type_statement = Statement::Query(Box::new(type_query));
+        let (typed, _) = Box::pin(self.planned_columns(session, &mut type_statement, None)).await?;
+        let column_types = typed
+            .iter()
+            .map(|column| crate::model::types::SnowflakeType::from_result_column(column).sql_type())
+            .collect::<Vec<_>>();
+        let definition = crate::catalog::ViewDefinition {
+            name: snowflake_name(&name),
+            sql,
+            columns_declared: !create.columns.is_empty(),
+            columns,
+            column_display,
+            comment: create.comment.clone(),
+            secure: create.secure,
+            created_on: Some(chrono::Utc::now().timestamp_millis()),
+            column_types,
+        };
+        self.catalog
+            .define_view(&database, &schema, definition)
+            .await?;
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::CreateView,
+            "View successfully created.",
+        ))
+    }
+
+    pub(crate) async fn drop_view(
+        &self,
+        session: &Session,
+        names: &[ObjectName],
+        if_exists: bool,
+    ) -> Result<QueryResult, EmulatorError> {
+        for name in names {
+            let (database, schema, view) = resolve_table_name(name, session)?;
+            if !self.catalog.drop_view(&database, &schema, &view).await && !if_exists {
+                return Err(EmulatorError::ObjectNotFound(format!(
+                    "{database}.{schema}.{view}"
+                )));
+            }
+        }
+        Ok(QueryResult::status(
+            Uuid::new_v4().to_string(),
+            StatementKind::DropView,
+            "Statement executed successfully.",
+        ))
+    }
+}
