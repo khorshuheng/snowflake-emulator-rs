@@ -671,7 +671,8 @@ impl CatalogStore {
                 continue;
             }
             let database = database_entry.file_name().to_string_lossy().to_string();
-            if database == USER_STAGE_ROOT || database == crate::catalog::INFORMATION_SCHEMA_SCHEMA {
+            if database == USER_STAGE_ROOT || database == crate::catalog::INFORMATION_SCHEMA_SCHEMA
+            {
                 continue;
             }
             for schema_entry in std::fs::read_dir(database_entry.path())? {

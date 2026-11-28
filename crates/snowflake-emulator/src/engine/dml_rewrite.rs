@@ -1006,7 +1006,8 @@ fn identity_predicates(
     batches: &[datafusion::arrow::array::RecordBatch],
     columns: &[String],
 ) -> Vec<datafusion::logical_expr::Expr> {
-    use datafusion::logical_expr::{Expr as Logical, col, lit};
+    use datafusion::common::Column;
+    use datafusion::logical_expr::{Expr as Logical, lit};
     let mut predicates = Vec::new();
     for batch in batches {
         for row in 0..batch.num_rows() {
@@ -1016,9 +1017,13 @@ fn identity_predicates(
                     datafusion::common::ScalarValue::try_from_array(batch.column(index), row)
                         .unwrap_or(datafusion::common::ScalarValue::Null);
                 matches.push(if value.is_null() {
-                    col(column.as_str()).is_null()
+                    // `Column::new_unqualified`, not `col`: the `&str` constructor
+                    // parses a qualified name and folds an unquoted one, which
+                    // turns the stored `ID` back into `id`.
+                    Logical::Column(Column::new_unqualified(column.clone())).is_null()
                 } else {
-                    col(column.as_str()).eq(Logical::Literal(value, None))
+                    Logical::Column(Column::new_unqualified(column.clone()))
+                        .eq(Logical::Literal(value, None))
                 });
             }
             predicates.push(

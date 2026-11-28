@@ -830,7 +830,6 @@ impl Engine {
             ) {
                 crate::model::ident::resolve_identifiers(statement);
             }
-            if std::env::var("ZZ").is_ok() { eprintln!("ZZ run_piece statement: {statement}"); }
         }
         if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
             && !request.describe_only

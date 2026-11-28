@@ -797,12 +797,15 @@ impl TableProvider for InformationSchemaTable {
     }
 }
 
+// The column names are the identifiers Snowflake publishes (`TABLE_NAME`,
+// `COLUMN_NAME`), so they are kept as written: folding them would make an
+// `INFORMATION_SCHEMA` reference miss the column it names.
 fn text(name: &str) -> Field {
-    Field::new(name.to_lowercase(), DataType::Utf8, true)
+    Field::new(name, DataType::Utf8, true)
 }
 
 fn number(name: &str) -> Field {
-    Field::new(name.to_lowercase(), DataType::Int64, true)
+    Field::new(name, DataType::Int64, true)
 }
 
 fn boolean(name: &str) -> Field {
@@ -1132,7 +1135,7 @@ fn column_row(
         schema.name.clone(),   // 2 TABLE_SCHEMA
         table.clone(),         // 3 TABLE_NAME
         column.name.clone(),   // 4 COLUMN_NAME
-        ordinal as i64,               // 5 ORDINAL_POSITION
+        ordinal as i64,        // 5 ORDINAL_POSITION
         // 6 COLUMN_DEFAULT: the declared `DEFAULT` expression. An auto-incremented
         // column is not defaulted, so its clause appears only in `IDENTITY_*`.
         column.default_sql.clone().map_or(Value::Null, Value::from),
@@ -1199,10 +1202,10 @@ fn information_schema_column_row(
     // `INFORMATION_SCHEMA`'s own views: ordinary view columns (no default, no
     // identity), so the `IDENTITY_*` fields stay NULL.
     json!([
-        database.name.clone(),                        // 1 TABLE_CATALOG
+        database.name.clone(),                               // 1 TABLE_CATALOG
         "INFORMATION_SCHEMA",                                // 2 TABLE_SCHEMA
         view.name(),                                         // 3 TABLE_NAME
-        field.name().to_string(),                         // 4 COLUMN_NAME
+        field.name().to_string(),                            // 4 COLUMN_NAME
         ordinal as i64,                                      // 5 ORDINAL_POSITION
         Value::Null,                                         // 6 COLUMN_DEFAULT
         "YES",                                               // 7 IS_NULLABLE

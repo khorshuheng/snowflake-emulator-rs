@@ -635,19 +635,19 @@ impl Engine {
                 )
                 .await?;
         }
-        // Storage keys are lower case; quoting them verbatim keeps a mixed-case
-        // session name from missing the registered table.
+        // Every name here is already the spelling it is registered under, so it
+        // is quoted verbatim: folding it would name a table that does not exist.
         let target_reference = format!(
             "{}.{}.{}",
-            sql_quoted(&database.to_lowercase()),
-            sql_quoted(&schema.to_lowercase()),
-            sql_quoted(&target.to_lowercase())
+            sql_quoted(database),
+            sql_quoted(schema),
+            sql_quoted(&target)
         );
         let source_reference = format!(
             "{}.{}.{}",
-            sql_quoted(&database.to_lowercase()),
-            sql_quoted(&schema.to_lowercase()),
-            sql_quoted(&table.to_lowercase())
+            sql_quoted(database),
+            sql_quoted(schema),
+            sql_quoted(table)
         );
         let column_list = columns
             .iter()

@@ -112,8 +112,8 @@ impl Engine {
                         when_then_expr: branches,
                         // The filter already restricts the update to the matched
                         // rows, so the fallback is never used.
-                        else_expr: Some(Box::new(datafusion::logical_expr::col(
-                            target.name.as_str(),
+                        else_expr: Some(Box::new(datafusion::logical_expr::Expr::Column(
+                            datafusion::common::Column::new_unqualified(&target.name),
                         ))),
                     });
                 (target.name.clone(), expression)

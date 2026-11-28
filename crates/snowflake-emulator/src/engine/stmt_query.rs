@@ -12,7 +12,6 @@ impl Engine {
         kind: StatementKind,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        if std::env::var("ZZ").is_ok() { eprintln!("ZZ execute_query in: {statement}"); }
         let mut statement = statement.clone();
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
@@ -50,7 +49,6 @@ impl Engine {
             &mut statement,
             &alias_display,
         )?);
-        if std::env::var("ZZ").is_ok() { eprintln!("ZZ execute_query out: {statement}"); }
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
@@ -284,7 +282,6 @@ impl Engine {
         handle: String,
         alias_display: &std::collections::HashMap<String, String>,
     ) -> Result<SqlOutput, EmulatorError> {
-        if std::env::var("ZZ").is_ok() { eprintln!("ZZ run_sql: {sql}"); }
         let frame = session.context.sql(sql).await?;
         // A set operation whose branches disagree on a column type is converted
         // rather than rejected: Snowflake resolves a common type per column

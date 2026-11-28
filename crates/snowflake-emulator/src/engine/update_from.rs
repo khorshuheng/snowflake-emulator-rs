@@ -32,7 +32,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
+use datafusion::logical_expr::{Expr as LogicalExpr, lit};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
@@ -40,6 +40,14 @@ use datafusion::sql::sqlparser::ast::{
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
 use crate::engine::{Engine, ExecuteRequest, resolve_table_name};
+
+/// A column reference that keeps the name exactly as the catalog stores it.
+///
+/// `datafusion::logical_expr::col("ID")` goes through `Column::from_qualified_name`,
+/// which folds an unquoted name to lower case; a stored `ID` then matches nothing.
+fn verbatim_column(name: &str) -> LogicalExpr {
+    LogicalExpr::Column(datafusion::common::Column::new_unqualified(name))
+}
 use crate::error::EmulatorError;
 use crate::model::types::{HIDDEN_OFFSET_PREFIX, is_hidden_column};
 
@@ -306,9 +314,9 @@ pub async fn rows_to_update(
         // A `NULL` current value needs `IS NULL`; equality covers the rest.
         for (column, value) in identity_columns.iter().zip(group.current.iter()) {
             let matches = if value.is_null() {
-                col(column.as_str()).is_null()
+                verbatim_column(column).is_null()
             } else {
-                col(column.as_str()).eq(LogicalExpr::Literal(value.clone(), None))
+                verbatim_column(column).eq(LogicalExpr::Literal(value.clone(), None))
             };
             filter = filter.and(matches);
         }

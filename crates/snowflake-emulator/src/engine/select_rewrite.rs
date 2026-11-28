@@ -918,7 +918,8 @@ async fn rewrite_table_function_inner(
             },
         )
         .map_err(|error| EmulatorError::Sql(error.to_string()))?;
-        let name = format!("__sf_hidden_result_scan_{}", uuid::Uuid::new_v4().simple());
+        let name =
+            format!("__SF_HIDDEN_RESULT_SCAN_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
         session
             .context
             .register_table(name.as_str(), Arc::new(table))?;
@@ -2124,9 +2125,11 @@ fn branch_select(branch: &mut SetExpr) -> Option<&mut Select> {
 /// definition is expanded, so reads and the lock planner agree on the base
 /// tables.
 pub fn qualify_view_tables(query: &mut Query, database: &str, schema: &str) {
+    // Both are already the spelling they resolve under; folding them here would
+    // write a qualified name that the catalog can no longer find.
     let mut qualifier = ViewTableQualifier {
-        database: database.to_lowercase(),
-        schema: schema.to_lowercase(),
+        database: database.to_string(),
+        schema: schema.to_string(),
         ctes: Vec::new(),
     };
     let _ = query.visit(&mut qualifier);
@@ -2153,7 +2156,7 @@ impl VisitorMut for ViewTableQualifier {
             .map(|with| {
                 with.cte_tables
                     .iter()
-                    .map(|cte| cte.alias.name.value.to_lowercase())
+                    .map(|cte| crate::model::ident::resolved_ident(&cte.alias.name))
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
@@ -2181,7 +2184,7 @@ impl VisitorMut for ViewTableQualifier {
                 .ctes
                 .iter()
                 .rev()
-                .any(|ctes| ctes.contains(&parts[0].value.to_lowercase()))
+                .any(|ctes| ctes.contains(&crate::model::ident::resolved_ident(parts[0])))
         {
             return ControlFlow::Continue(());
         }
@@ -2359,7 +2362,7 @@ async fn rewrite_time_travel(
                 time_travel::resolve_table(session, &snowflake, &clause).await?;
             let versioned = chosen.at_version(Some(resolved)).await?;
             (
-                format!("__sf_hidden_time_travel_{resolved}"),
+                format!("__SF_HIDDEN_TIME_TRAVEL_{resolved}"),
                 Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
             )
         }
@@ -2376,14 +2379,14 @@ async fn rewrite_time_travel(
             time_travel::check_retention(&snowflake, resolved).await?;
             let versioned = snowflake.at_version(Some(resolved)).await?;
             (
-                format!("__sf_hidden_time_travel_{resolved}"),
+                format!("__SF_HIDDEN_TIME_TRAVEL_{resolved}"),
                 Arc::new(versioned) as Arc<dyn datafusion::datasource::TableProvider>,
             )
         }
         TableVersion::Changes { at, end, .. } => {
             let provider =
                 super::time_travel::changes_view(session, &snowflake, at, end.as_ref()).await?;
-            ("__sf_hidden_changes".to_string(), provider)
+            ("__SF_HIDDEN_CHANGES".to_string(), provider)
         }
         other => {
             return Err(EmulatorError::Unsupported(format!(

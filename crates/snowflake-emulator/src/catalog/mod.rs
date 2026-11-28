@@ -1616,11 +1616,15 @@ impl CatalogStore {
         let Some(catalog) = self.databases.read().await.get(&key).cloned() else {
             return Ok(());
         };
-        if catalog.schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA).is_some() {
+        if catalog
+            .schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA)
+            .is_some()
+        {
             return Ok(());
         }
         let schema_provider = information_schema_provider(database, &store, None)?;
-        let _ = catalog.register_schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA, schema_provider)?;
+        let _ =
+            catalog.register_schema(crate::catalog::INFORMATION_SCHEMA_SCHEMA, schema_provider)?;
         Ok(())
     }
 
