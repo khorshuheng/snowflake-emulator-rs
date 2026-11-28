@@ -18,9 +18,13 @@ members = ["crates/snowflake-emulator"]
 # A dependency no target uses is dead weight in the lock file and the build, and
 # this is where the rule belongs — but it does not report for this crate: a
 # declared dependency that nothing references still compiles, with the flag
-# passed to rustc. `make machete` is what enforces it, so run that before
-# removing a dependency from a manifest and trusting a green build.
-unused_crate_dependencies = "deny"
+# passed to rustc. It is `warn` rather than `deny` because a level cannot make a
+# silent lint report: making it fatal only means that, if it ever does fire, a
+# `cargo check` on an otherwise unrelated change breaks instead of printing a
+# line. `make machete` is what enforces the rule, so run that before removing a
+# dependency from a manifest and trusting a green build; `make clippy` passes
+# `-D warnings`, so a report that does appear there still fails the lint gate.
+unused_crate_dependencies = "warn"
 
 [workspace.lints.clippy]
 # Suppression has to say why, or it rots into a permanent blanket.
