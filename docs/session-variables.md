@@ -142,9 +142,9 @@ loop, so its transform subquery is rewritten there instead [code].
   a table *function*, not a name, so it has its own small rewrite [backed].
 - Every part an `IDENTIFIER()` argument produces is resolved as a **quoted**
   identifier. The statement is re-serialised before it is planned, so an
-  unquoted name carrying `--`, `;` or `)` used to become syntax: `DELETE FROM
-  IDENTIFIER('<table> --') WHERE …` dropped its filter and emptied the table,
-  and `SELECT … WHERE` returned every row. Quoting makes the text inert, and
+  unquoted name carrying `--`, `;` or `)` would become syntax: `DELETE FROM
+  IDENTIFIER('<table> --') WHERE …` would drop its filter and empty the table,
+  and `SELECT … WHERE` would return every row. Quoting makes the text inert, and
   resolution is unchanged because this engine resolves quoted identifiers like
   any other name (including a qualified `IDENTIFIER('db.schema.table')`) [backed].
 - `GETVARIABLE('<NAME>')` becomes a text literal (or NULL) — the return type is

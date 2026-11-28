@@ -296,7 +296,7 @@ impl VisitorMut for Inliner {
 
     // Before the factor's children: `TABLE(f(1))` holds the call as an
     // expression, and the expression visitor would otherwise inline it first and
-    // leave a derived table where a call used to be.
+    // leave a derived table where the call was.
     fn pre_visit_table_factor(
         &mut self,
         table_factor: &mut datafusion::sql::sqlparser::ast::TableFactor,

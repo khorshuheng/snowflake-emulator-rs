@@ -1,0 +1,4 @@
+# Third-party names the prose cites by backticks: not ours, not in this tracked
+# tree (vendor/ is a submodule and holds the sources). Keep short and specific.
+GenericDialect
+RegexpMatch

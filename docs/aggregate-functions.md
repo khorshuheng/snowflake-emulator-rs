@@ -178,7 +178,7 @@ Messages are shaped like the emulator's other compile errors:
 
 The `ORDER BY` rule is keyed on the *documented* name rather than the one the
 planner will see: `str_rewrite` runs first and installs `sf_agg_listagg` and
-`sf_codec_hash_agg`, and the visitor used to bail out on those unknown names
+`sf_codec_hash_agg`, and an unknown name there must be skipped rather than
 before reaching the check — so `LISTAGG(x) OVER (PARTITION BY g ORDER BY y)` was
 accepted although `functions/listagg` says the window form has no `ORDER BY` in
 its `OVER` clause. `agg_rewrite::documented_name` maps the two back.

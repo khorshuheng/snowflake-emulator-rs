@@ -4,9 +4,8 @@ UV ?= uv
 # cache, so a fresh `.venv` costs ~2 MB of disk (a copied one is what breaks: the
 # console scripts keep the old path and the hardlinks become real copies).
 # Workers for the connector suite. Each worker starts its own emulator and pays
-# the connector's ~300 ms login, so `auto` (one per core) oversubscribes above a
-# handful of cores: measured 251 tests on 32 cores, `-n auto` 3.9-4.7 s against
-# 3.0-3.2 s at 8-16 workers. Default to half the cores, clamped to 4..16; pin it
+# the connector's login, so `auto` (one per core) oversubscribes above a handful
+# of cores. Default to half the cores, clamped to 4..16; pin it
 # with `make test-python PYTEST_WORKERS=8`.
 PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (n > 16) n = 16; print n}')
 # A spawned thread's stack defaults to 2 MiB — `cargo test` and `cargo-nextest`
@@ -34,6 +33,9 @@ NEXTEST ?= cargo nextest
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
 # The module form avoids a stale console-script shebang in a copied venv.
 PYTEST = $(if $(PYTHON),$(PYTHON) -m pytest,$(UV) run --frozen python -m pytest)
+# The prose checker. Plain python3: it reads tracked files through `git ls-files`
+# and needs nothing else, so `make check` does not depend on the test venv.
+DOCS_LINT ?= python3 tools/docs_lint.py
 # Machine-local targets live in a gitignored `Makefile.local`: anything that
 # needs a service, a path, or a binary this checkout cannot assume. `-include`
 # keeps a checkout without that file working, and `LOCAL_HELP` lets the local
@@ -57,7 +59,8 @@ help:
 	@echo "build-offline    build the binary from vendor/, no network (git submodule update --init vendor)"
 	@echo "release-offline  build the release binary from vendor/, no network"
 	@echo "vendor-init      check out the vendor/ submodule if it is empty"
-	@echo "check            cargo check all targets"
+	@echo "check            cargo check all targets, then docs-lint"
+	@echo "docs-lint        fail on prose that will go out of date"
 	@echo "test             run Rust tests (cargo-nextest; 4 MiB thread stack from .cargo/config.toml)"
 	@echo "setup-nextest    install cargo-nextest (pacman -S cargo-nextest is quicker)"
 	@echo "setup-python     create the connector test environment with uv"
@@ -94,8 +97,17 @@ vendor-init:
 		echo "vendor/ is empty: git submodule update --init vendor failed"; exit 1; \
 	}
 
-check:
+check: docs-lint
 	cargo check --all-targets --locked
+
+# Prose earns its place by being true now: a comment states an invariant, a doc
+# states what the emulator answers, and the measurement or the "we changed X
+# because Y" goes in the commit message, where nothing later claims it is
+# current. `tools/docs_lint.py` fails on a source-line reference, a build or test
+# measurement, a test count, a stale dependency path, a comment narrating the
+# previous implementation, and a backticked symbol the crate no longer has.
+docs-lint:
+	$(DOCS_LINT)
 
 test:
 	$(NEXTEST) run --locked

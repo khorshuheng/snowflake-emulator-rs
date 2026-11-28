@@ -1651,8 +1651,8 @@ async fn identity_columns_are_nullable_unless_declared_not_null() {
 
 /// `create-table`: "DEFAULT and AUTOINCREMENT are mutually exclusive; only one
 /// can be specified for a column" — a rule about the column, not about the
-/// statement that declares it. Attaching a default later used to leave the
-/// identity clause in place but never running, so every insert got the constant.
+/// statement that declares it. Attaching a default later must not leave the
+/// identity clause in place but never running, or every insert gets the constant.
 #[tokio::test]
 async fn a_default_cannot_be_attached_to_an_identity_column() {
     let mut harness = Harness::new().await;

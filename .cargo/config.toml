@@ -1,11 +1,10 @@
 # Link with mold.
 #
-# A test binary embeds the library plus DataFusion's debug info (~1.1 GB each at
-# `debug = "line-tables-only"`), so a one-file change spends its time in the
-# linker as much as in the compiler: `make test` on a warm tree measured 3m09s
-# with the default GNU ld, of which nearly all was linking. mold is a drop-in
-# ABI-compatible replacement for GNU ld and needs no `-Z` flag or nightly
-# toolchain. The suite is a single binary now (`tests/it/main.rs`), so this buys
+# A test binary embeds the library plus DataFusion's debug info, so a one-file
+# change spends its time in the linker as much as in the compiler. mold is a
+# drop-in ABI-compatible replacement for GNU ld and needs no `-Z` flag or nightly
+# toolchain; the comparison that chose it is in the commit that added this file.
+# The suite is a single binary (`tests/it/main.rs`), so this buys
 # less than it did when it was fifteen; keeping it costs nothing.
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"

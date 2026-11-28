@@ -89,7 +89,7 @@ pub enum ArrayFunction {
 }
 
 impl ArrayFunction {
-    /// Every function, in discriminant order (used to build signatures).
+    /// Every function, in discriminant order, which is the order signatures follow.
     const ALL: [ArrayFunction; 28] = [
         Self::ArrayConstruct,
         Self::ArrayConstructCompact,
@@ -1800,9 +1800,9 @@ mod tests {
         );
     }
 
-    /// The set operations used to compare every pair, i.e. quadratic. At this
-    /// size the old implementation would need ~4e8 deep comparisons; the bucket
-    /// index makes it linear, so the assertions are really "this finishes".
+    /// The set operations are quadratic if every pair is compared, which at this
+    /// size is the point of the test: the bucket index keeps the path linear, so the
+    /// assertions are really "this finishes".
     #[test]
     fn set_operations_are_linear_in_the_array_length() {
         let count = 20_000usize;
@@ -2279,7 +2279,8 @@ mod tests {
 
     #[test]
     fn element_budget_rejects_oversized_insert_and_repeat() {
-        // Both used to allocate until the process aborted / panicked.
+        // Both must refuse before allocating: the allocation failure aborts the
+        // process rather than raising.
         assert!(
             error(
                 ArrayFunction::ArrayInsert,
@@ -2347,8 +2348,8 @@ mod tests {
 
     #[test]
     fn array_sum_ignores_an_empty_partial_state() {
-        // A partition that saw only NULL arrays serialises as `[]`; merging it
-        // used to pin the length to 0 and reject the real state.
+        // A partition that saw only NULL arrays serialises as `[]`; merging it must
+        // keep the length it found rather than pinning it to 0.
         let mut accumulator = ArrayAccumulator {
             function: ArrayAggregate::ArraySum,
             distinct: false,

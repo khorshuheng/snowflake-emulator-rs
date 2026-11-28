@@ -811,8 +811,8 @@ async fn a_unicode_or_oversized_parameter_is_answered_not_fatal() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// A binary *expression* used to be declared `text` and then rendered by the
-/// text branch, so the cell came out as the array's `Debug` output
+/// A binary *expression* must not be declared `text` and then rendered by the
+/// text branch: the cell comes out as the array's `Debug` output
 /// (`BinaryArray[…]`) under a `text` column type. Only a `BINARY` column worked.
 #[tokio::test]
 async fn a_binary_expression_reports_its_type_and_renders_as_a_binary_cell() {

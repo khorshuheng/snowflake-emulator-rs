@@ -1263,8 +1263,8 @@ mod tests {
     use super::*;
 
     /// A row builder that emits the wrong number of values must fail the scan.
-    /// `build_batch` used to pad a short row with NULLs and drop the tail of a long
-    /// one, which is how a 48-value `COLUMNS` row went unnoticed.
+    /// Padding a short row with NULLs or dropping the tail of a long one hides a
+    /// 48-value `COLUMNS` row from the test that should catch it.
     #[test]
     fn a_row_of_the_wrong_width_is_refused() {
         let schema = Arc::new(Schema::new(vec![

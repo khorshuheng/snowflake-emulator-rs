@@ -251,7 +251,7 @@ impl TransactionIds {
 pub struct Session {
     /// Current session token. Rotated by `POST /session/token-request`.
     pub token: String,
-    /// Stable master token used to renew `token`.
+    /// Stable master token, which renews `token`.
     pub master_token: String,
     /// Stable numeric session id reported by the login response.
     pub session_id: u64,

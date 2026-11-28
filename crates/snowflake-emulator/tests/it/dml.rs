@@ -441,8 +441,8 @@ async fn multi_table_insert_overwrite_truncates_targets() {
 // `DELETE` predicates
 // ---------------------------------------------------------------------------
 
-/// A subquery predicate used to make DataFusion hand the provider no filter at
-/// all, which deleted every row. An `IN (SELECT …)` is folded into a literal
+/// A subquery predicate must not leave the provider with no filter at all: that
+/// deletes every row. An `IN (SELECT …)` is folded into a literal
 /// list, so only the matching rows go.
 #[tokio::test]
 async fn delete_in_subquery_removes_only_matching_rows() {
@@ -465,8 +465,8 @@ async fn delete_in_subquery_removes_only_matching_rows() {
         vec![vec!["3".to_string(), "c".to_string()]]
     );
 }
-/// A correlated `EXISTS` is planned as a join and used to leave the provider
-/// with no filter at all; the matched rows are now selected by their values.
+/// A correlated `EXISTS` is planned as a join, which leaves the provider with no
+/// filter at all; the matched rows are therefore selected by their values.
 #[tokio::test]
 async fn delete_with_an_exists_subquery_removes_matching_rows() {
     let mut h = Harness::new().await;
@@ -738,8 +738,8 @@ async fn update_from_self_join_needs_an_alias() {
 // Review regressions
 // ---------------------------------------------------------------------------
 
-/// Inlining the `USING` query into itself used to expand without bound and
-/// terminate the server with an allocation failure. The alias is now refused.
+/// Inlining the `USING` query into itself expands without bound and ends the
+/// server with an allocation failure, so the alias is refused.
 #[tokio::test]
 async fn conditional_overwrite_rejects_a_self_referencing_using() {
     let mut h = Harness::new().await;
@@ -755,8 +755,8 @@ async fn conditional_overwrite_rejects_a_self_referencing_using() {
     assert_eq!(select_all(&mut h, "cwu").await, vec![vec!["1".to_string()]]);
 }
 
-/// A rewritten statement used to swallow the statements after it, and only
-/// worked as the first statement of a request.
+/// A rewritten statement must not swallow the statements after it, and must work
+/// anywhere in a request, not only first.
 #[tokio::test]
 async fn rewrites_keep_the_surrounding_statements() {
     let mut h = Harness::new().await;
@@ -786,7 +786,7 @@ async fn rewrites_keep_the_surrounding_statements() {
 }
 
 /// `INSERT OVERWRITE ALL` counts inserted rows only; the `TRUNCATE` that
-/// `OVERWRITE` emits used to add one row per target table.
+/// `OVERWRITE` emits must not add a row per target table.
 #[tokio::test]
 async fn multi_table_insert_overwrite_reports_only_inserted_rows() {
     let mut h = Harness::new().await;
@@ -809,8 +809,8 @@ async fn multi_table_insert_overwrite_reports_only_inserted_rows() {
 }
 
 /// An empty `IN (SELECT …)` folds to `FALSE`, and `NOT IN` to `TRUE`. A
-/// predicate that DataFusion can fold to a constant used to lose its filter
-/// entirely, which deleted every row.
+/// predicate DataFusion folds to a constant must keep its filter: losing it
+/// deletes every row.
 #[tokio::test]
 async fn delete_with_an_empty_in_subquery_removes_nothing() {
     let mut h = Harness::new().await;
@@ -1413,8 +1413,8 @@ async fn delete_with_an_aliased_target_reaches_the_rows() {
 /// `querying-sequences`: "If the internal representation of a sequence's next
 /// value exceeds this range … an error results and the query fails." Handing
 /// out the boundary value is fine; the value past it is the error, and a failed
-/// reservation must not disturb any other table's sequence (it used to panic
-/// inside the shared map, leave it poisoned, and make every identity column
+/// reservation must not disturb any other table's sequence (panicking inside the
+/// shared map would poison it and make every identity column
 /// re-issue its `START` for the rest of the process).
 #[tokio::test]
 async fn an_exhausted_sequence_errors_without_disturbing_other_tables() {
@@ -1496,8 +1496,8 @@ async fn a_descending_sequence_continues_below_the_minimum_and_errors_at_the_bou
 
 /// A reserved block has to be representable in full: the per-row expansion
 /// (`first + step*row`) is plain integer arithmetic, so a block crossing the end
-/// of the range used to panic in a debug build and wrap to duplicates in a
-/// release one. The refusal happens before anything is written.
+/// of the range would panic in a debug build and wrap to duplicates in a release
+/// one. The refusal happens before anything is written.
 #[tokio::test]
 async fn a_block_that_would_cross_the_range_is_refused() {
     let mut h = Harness::new().await;
@@ -1581,8 +1581,8 @@ async fn a_block_that_would_cross_the_range_is_refused() {
 }
 
 /// A bind value is arbitrary text and the `UPDATE` write path parses a TIME
-/// text value itself. The parser used to take the fraction as `text[..9]`, so a
-/// multibyte fraction straddling byte 9 panicked the request and dropped the
+/// text value itself. The fraction is sliced on char boundaries: a fixed byte
+/// index lands inside a multibyte character and ends the request, dropping the
 /// connection instead of answering.
 #[tokio::test]
 async fn a_multibyte_time_bind_value_is_rejected_instead_of_panicking() {
@@ -1617,8 +1617,8 @@ async fn a_multibyte_time_bind_value_is_rejected_instead_of_panicking() {
 }
 
 /// The same parser owns TIMEs from a literal, a bind value and a stored value,
-/// so a text bind used to reach unchecked `i64` arithmetic: a component outside
-/// the documented range overflowed the multiply and panicked the request, and
+/// so a text bind reaches checked `i64` arithmetic: a component outside the
+/// documented range would overflow the multiply and end the request, and
 /// `99:99:99` was accepted where the literal path rejects it.
 #[tokio::test]
 async fn a_time_bind_value_outside_the_documented_range_is_rejected() {

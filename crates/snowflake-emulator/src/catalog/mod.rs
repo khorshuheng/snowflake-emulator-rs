@@ -73,8 +73,8 @@ pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
     }
 }
 
-/// Highest `NNNNN.json` commit in the transaction log; a directory scan, used to
-/// decide whether a statistics sidecar is current.
+/// Highest `NNNNN.json` commit in the transaction log; a directory scan, which
+/// decides whether a statistics sidecar is current.
 pub(crate) fn latest_log_version(path: &Path) -> Option<u64> {
     let mut latest = None;
     for entry in std::fs::read_dir(path.join("_delta_log")).ok()? {

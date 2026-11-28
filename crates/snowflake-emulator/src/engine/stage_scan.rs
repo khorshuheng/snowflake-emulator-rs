@@ -760,7 +760,7 @@ mod tests {
         );
 
         // An argument that is not a file format option is rejected by the one
-        // option table, by name: it used to be dropped on the floor.
+        // option table, by name, rather than dropped.
         let statement = parse("SELECT $1 FROM @s (PATTERN => 'x') AS t");
         let references = collect_references(&statement);
         let pairs = references[0].1.as_ref().expect("the argument is collected");

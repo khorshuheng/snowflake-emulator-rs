@@ -237,8 +237,8 @@ pub struct StageDefinition {
     /// [`StageFileFormat`] materializes every default, so the struct alone cannot
     /// tell `CREATE STAGE s` (nothing stated: a read infers the file type from the
     /// staged files' extensions) from `CREATE STAGE s FILE_FORMAT = (TYPE = CSV)`
-    /// (the stage pins CSV). A sidecar written before this field existed reads as
-    /// `false`, which is the documented Snowflake behaviour for a stage that was
+    /// (the stage pins CSV). A sidecar without the field reads as `false`, which is
+    /// the documented Snowflake behaviour for a stage that was
     /// created without a `TYPE`.
     #[serde(default)]
     pub file_type_stated: bool,

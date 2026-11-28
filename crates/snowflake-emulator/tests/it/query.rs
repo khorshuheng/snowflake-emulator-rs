@@ -18,7 +18,7 @@ async fn select_star_over_an_aliased_derived_table_uses_its_own_columns() {
     let mut harness = Harness::new().await;
     harness.setup_employee().await;
 
-    // Aliasing the derived table used to expand `*` to the base table's columns.
+    // Aliasing the derived table must not expand `*` to the base table's columns.
     let result = harness
         .exec("SELECT * FROM (SELECT employee_id, last_name FROM employee_table) q")
         .await;
@@ -706,8 +706,8 @@ async fn timestamp_tz_set_operations_compare_utc_times() {
 }
 
 /// `UNION`/`INTERSECT`/`EXCEPT` return their rows in no particular order, so a
-/// test that pins their content must compare a multiset. Assertions in this file
-/// used to depend on the planner's dedup order and failed intermittently.
+/// test that pins their content must compare a multiset. An assertion that
+/// depends on the planner's dedup order fails intermittently.
 fn sorted<I, R>(rows: I) -> Vec<Vec<String>>
 where
     I: IntoIterator<Item = R>,
@@ -1922,8 +1922,7 @@ async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
 
     // `functions/listagg` and `functions/hash_agg` both say the window form "does
     // not support an ORDER BY clause within the OVER clause". Both names are
-    // replaced before the aggregate rules run, which used to let the clause
-    // through.
+    // replaced before the aggregate rules run, which is what rejects the clause.
     for (sql, name) in [
         (
             "SELECT LISTAGG(v, ',') OVER (PARTITION BY g ORDER BY id) FROM reversed",
@@ -2367,7 +2366,7 @@ async fn view_output_columns_keep_their_spelling() {
     }
 }
 
-/// Statement text is arbitrary UTF-8 and two pre-parse scanners used to slice it
+/// Statement text is arbitrary UTF-8, so the pre-parse scanners must not slice it
 /// at a fixed byte index: `show_parameters::pattern` at byte 15 ("SHOW PARAMETERS")
 /// and `variables::strip_keyword` at byte 4 ("SHOW"). A multibyte character that
 /// straddled either offset panicked the request instead of answering.
@@ -2408,8 +2407,8 @@ async fn a_multibyte_character_at_a_scanner_offset_does_not_panic() {
     assert!(rows(&result).is_empty());
 }
 
-/// `SHOW … IN` must list the namespace it names. It used to answer the session
-/// schema's rows with a success status, which a client cannot tell apart from the
+/// `SHOW … IN` must list the namespace it names. Answering the session schema's
+/// rows with a success status is a failure a client cannot tell from the right
 /// right answer; a *missing* namespace is an error, while an existing empty one
 /// is the full header with zero rows.
 #[tokio::test]
@@ -2585,9 +2584,9 @@ async fn show_in_schema_hides_another_sessions_temporary_table() {
     );
 }
 
-/// `SHOW COLUMNS` describes a view. A view has no catalog column records, and the
-/// path used to answer "Object … does not exist" for an object `SHOW TABLES` was
-/// listing; its columns come from planning the view, as `DESCRIBE` does.
+/// `SHOW COLUMNS` describes a view. A view has no catalog column records, so its
+/// columns come from planning the view, as `DESCRIBE` does; answering "Object …
+/// does not exist" for an object `SHOW TABLES` lists is the failure to avoid.
 #[tokio::test]
 async fn show_columns_describes_a_view() {
     let mut harness = Harness::new().await;

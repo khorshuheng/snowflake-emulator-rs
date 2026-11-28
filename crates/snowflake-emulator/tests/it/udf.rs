@@ -372,7 +372,7 @@ async fn a_dropped_schema_takes_its_functions_with_it() {
         .await;
     harness.exec("DROP SCHEMA doomed").await;
     // The definition must be gone from the catalog, not only from disk: a stale
-    // entry used to answer SHOW/DESCRIBE and was written back by the next create.
+    // entry answers SHOW/DESCRIBE and is written back by the next create.
     harness.exec("CREATE SCHEMA doomed").await;
     assert!(rows(&harness.exec("SHOW USER FUNCTIONS IN SCHEMA doomed").await).is_empty());
     assert!(

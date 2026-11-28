@@ -57,7 +57,7 @@ use crate::model::types::HIDDEN_PREFIX;
 /// Columns of one row source, in the order `SELECT *` returns them.
 #[derive(Debug, Clone, Default)]
 pub struct Relation {
-    /// Alias (or table name) used to qualify the columns, when there is one.
+    /// Alias (or table name) that qualifies the columns, when there is one.
     pub qualifier: Option<String>,
     pub columns: Vec<String>,
 }

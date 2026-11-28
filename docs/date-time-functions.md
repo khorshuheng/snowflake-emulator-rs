@@ -1,108 +1,37 @@
 # Date and time functions
 
-Research + implementation plan for Snowflake's date/time surface: the 25 pages
+What this emulator answers for Snowflake's date/time surface — the 25 pages
 under `sql-reference/functions-date-time`, plus the conversion functions they
-depend on (`TO_DATE`, `TO_TIME`, `TO_TIMESTAMP_*`, the `TRY_` variants, and the
-`DATE()`/`TIME()` constructors).
+depend on (`TO_DATE`, `TO_TIME`, `TO_TIMESTAMP_*`, the `TRY_` variants and the
+`DATE()`/`TIME()` constructors) — and why each answer is where it is.
 
-Evidence markers used throughout:
+Citations name their source:
 
-- **[code]** — verified by reading this repository (file:line given).
-- **[docs]** — verified on `docs.snowflake.com` (page given).
-- **[backed]** — verified against a running build of this emulator (query + the
-  result it actually returned).
-- **[inferred]** — reading off doc examples/implications, not a stated rule.
-- **[open]** — not settled by the docs; needs a decision or a live probe.
-- **[conflict]** — two doc statements disagree.
+- `[docs]` — read on `docs.snowflake.com`, page named. Pages are read as
+  markdown through the repo's `snowflake-docs` skill (`.pi/skills/snowflake-docs`,
+  `sf-doc`/`sf-index`), never scraped from the HTML shell.
+- `[inferred]` — read off doc examples and implications, not a stated rule.
+- `[open]` — not settled by the docs; needs a decision or a live probe.
+- `[conflict]` — two doc statements disagree.
 
 Docs were read through the repo's `snowflake-docs` skill
 (`.pi/skills/snowflake-docs`, `sf-doc`/`sf-index`); every page below was read as
 markdown, never scraped from the HTML shell.
 
-Locked product decisions (see [§7](#7-locked-decisions)):
+Three product decisions shape the layer; §5 records each with its consequence:
 
 1. Snowflake's **default** week semantics (`WEEK_START = 0`,
-   `WEEK_OF_YEAR_POLICY = 0`) are what implement today, and both parameters
-   become settable session parameters.
+   `WEEK_OF_YEAR_POLICY = 0`) are what the emulator implements, and both are
+   settable session parameters.
 2. `TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` **casts work** (`::TIMESTAMP_NTZ`,
-   `CAST(x AS TIMESTAMP_LTZ)`); today they are a planner error.
+   `CAST(x AS TIMESTAMP_LTZ)`).
 3. Output **format parameters** (`DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT`,
-   `TIMESTAMP_*_OUTPUT_FORMAT`) stay out of scope for this pass.
+   `TIMESTAMP_*_OUTPUT_FORMAT`) are out of scope; the picture comes from the
+   caller or the documented default for the type.
 
 ---
 
-## 1. Where the emulator stands today
-
-Already implemented [code] [backed]:
-
-| Piece | Location |
-|---|---|
-| `SnowflakeType::{Date, Time, TimestampNtz, TimestampLtz, TimestampTz}` with precision | `crates/snowflake-emulator/src/model/types.rs:43-60` |
-| SQL → Snowflake type for `DATE`/`TIME`/`DATETIME`/`TIMESTAMP*` | `types.rs:113-135`, `types.rs:192-222` |
-| Arrow representation (`Date32`, `Time64(ns)`, `Timestamp(unit, None|UTC)`) | `types.rs:290-312` |
-| Wire type names (`date`, `time`, `timestamp_ntz`, `timestamp_ltz`, `timestamp_tz`) | `types.rs:326-334` |
-| `DESCRIBE` type strings (`TIMESTAMP_NTZ(9)`, …) | `types.rs:352-360` |
-| `TIMESTAMP_TYPE_MAPPING` and `TIMEZONE` as session parameters | `engine/mod.rs:318-332`, `engine/mod.rs:343-355` |
-| Default `TIMEZONE` / `TIMESTAMP_TYPE_MAPPING` | `config/mod.rs:16-17`, `config/mod.rs:57-69` |
-| Hidden-offset representation for `TIMESTAMP_TZ` (instant + offset columns) | `engine/tz_rewrite.rs:20-45`, `engine/tz_udf.rs` |
-| Timezone-aware `DATEADD`/`DATEDIFF`/`DATE_TRUNC`/`DATE_PART`/`EXTRACT`/`TO_CHAR` **only for `TIMESTAMP_TZ` columns** | `engine/tz_rewrite.rs:377-465` |
-| UDF registration point | `engine/session.rs:158-166` |
-| Declared-type recovery for UDF results (`function_type(name)`) | `engine/mod.rs:1030-1052` |
-
-Everything else in the family is missing or wrong at the planning stage
-[backed]. The 2026-11-21 baseline, taken on `feat/string-functions` + this
-branch (build `target/debug/snowflake-emulator`, `TIMESTAMP_NTZ` mapping,
-`TIMEZONE = America/Los_Angeles`):
-
-| Query | Result today | Snowflake | Verdict |
-|---|---|---|---|
-| `DATEADD(day, 1, '2024-01-01'::DATE)` | `Invalid function 'dateadd'` | `2024-01-02` (DATE) | missing |
-| `DATEDIFF(day, a, b)` | `Invalid function 'datediff'` | integer | missing |
-| `DATE_PART(year, x)` (unquoted part) | `Schema error: No field named year` | `2024` | missing |
-| `DATE_PART('year', x)` (quoted part) | `2024` | `2024` | works |
-| `EXTRACT(year FROM x)` | `2024` | `2024` | works |
-| `EXTRACT(dayofweek FROM x)` | `Date part 'DAYOFWEEK' not supported` | `0`–`6` | missing |
-| `EXTRACT(week FROM x)` | `7` | week number per `WEEK_*` | works only for ISO-ish default |
-| `EXTRACT(epoch FROM x)` | `1707955200.0` (`real`) | integer `1707955200` | wrong type |
-| `YEAR/MONTH/DAYOFWEEK/WEEK/WEEKISO/QUARTER/DAYOFYEAR(x)` | `Invalid function` | NUMBER | missing |
-| `ADD_MONTHS`, `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY`, `MONTHS_BETWEEN`, `DAYNAME`, `MONTHNAME` | `Invalid function` | — | missing |
-| `DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_FROM_PARTS` | `Invalid function` | — | missing |
-| `TIMEADD`/`TIMEDIFF`/`TIMESTAMPADD`/`TIMESTAMPDIFF` | `Invalid function` | alias of DATEADD/DATEDIFF | missing |
-| `TIME_SLICE` | `Invalid function` | — | missing |
-| `DATE_TRUNC('month', '2024-02-15'::DATE)` | `2024-02-01 00:00:00.000` as `timestamp_ntz` | `2024-02-01` as DATE | wrong type |
-| `DATE_TRUNC('week', '2024-02-15'::DATE)` | `2024-02-12` (Monday) | Monday under default policy | works by accident |
-| `TRUNC('2024-02-15'::DATE, 'month')` | `Function 'trunc' requires Decimal` | `2024-02-01` | missing |
-| `TRUNC('2024-02-15 11:22:33'::TIMESTAMP_NTZ, 'month')` | `Unsupported SQL type TIMESTAMP_NTZ` | `2024-02-01 00:00:00` | missing (cast) |
-| `TO_TIMESTAMP('2024-02-15 11:22:33')` | `timestamp_tz`, `… +0000` | `timestamp_ntz` (default mapping) | wrong type |
-| `TO_TIMESTAMP_NTZ` / `_LTZ` / `_TZ` | `Invalid function` | — | missing |
-| `TO_DATE('15000000')` | `Unable to cast to Date32 for converting from i64` | `1970-06-23` | wrong |
-| `TO_TIME('11:22:33')` | `11:22:33.000000000` (`time`) | `11:22:33` | works |
-| `DATE()` / `TIME()` constructors | `Invalid function` | alias of TO_DATE / TO_TIME | missing |
-| `TRY_TO_DATE` / `TRY_TO_TIME` / `TRY_TO_TIMESTAMP*` | `Invalid function` | NULL on failure | missing |
-| `GETDATE()`, `SYSDATE()`, `SYSTIMESTAMP()`, `LOCALTIMESTAMP()` | `Invalid function` | — | missing |
-| `CURRENT_TIMESTAMP()` | `timestamp_tz`, `… +0000` | `timestamp_ltz` | wrong type |
-| `CURRENT_DATE`, `CURRENT_TIME()` | correct value in session tz | — | works |
-| `CONVERT_TIMEZONE(...)` | `Invalid function` | — | missing |
-| `'2024-02-15 11:22:33'::TIMESTAMP_NTZ` / `AS TIMESTAMP_LTZ` | `Unsupported SQL type TIMESTAMP_NTZ` / `TIMESTAMP_LTZ` | cast | missing |
-| `'2024-02-15 11:22:33'::TIMESTAMP` / `::TIMESTAMP_TZ` | works (`timestamp_ntz` / `timestamp_tz`) | — | works |
-
-Two structural consequences:
-
-- **The gap is a name/typing gap, not an arithmetic gap.** DataFusion already
-  has correct calendar arithmetic underneath (`date_part`, `date_trunc`,
-  `to_timestamp`, `date_bin`, chrono); what is missing is Snowflake's names,
-  Snowflake's argument order, Snowflake's *return types*, and the parts and
-  week rules Snowflake documents.
-- **`TIMESTAMP_NTZ`/`TIMESTAMP_LTZ` casts are blocked in the SQL planner.**
-  `sqlparser` parses `TIMESTAMP_NTZ` into `DataType::TimestampNtz`
-  (`sqlparser-0.62.0/src/parser/mod.rs:12527`) and `TIMESTAMP_LTZ` into
-  `DataType::Custom`; DataFusion's planner rejects both. DDL and bind paths
-  already map these names (`types.rs:192-222`), so only the *expression* cast
-  path is missing — and it blocks every date/time literal in a probe query.
-
----
-
-## 2. The functions, and what the docs actually pin down
+## 1. The functions, and what the docs pin down
 
 ### 2.1 Construction
 
@@ -129,7 +58,7 @@ month is `day - 1` days (chrono handles the month rollover).
 `TIMEFROMPARTS`. Returns TIME(9). Out-of-range values carry, e.g.
 `TIME_FROM_PARTS(0, 100, 0)` = `01:40:00` and `TIME_FROM_PARTS(12, 0, 12345)` =
 `15:25:45` [docs]. What happens when the result leaves `00:00:00`–
-`23:59:59.999999999` is **not stated** [open] — see §7.
+`23:59:59.999999999` is **not stated** [open] — see §5.
 
 **`TIMESTAMP_FROM_PARTS(...)`** — aliases `TIMESTAMPFROMPARTS`,
 `TIMESTAMP_NTZ_FROM_PARTS`, `TIMESTAMP_LTZ_FROM_PARTS`,
@@ -144,7 +73,7 @@ only valid for NTZ [docs]. The bare name follows `TIMESTAMP_TYPE_MAPPING`
 
 **`DATE_PART(part, expr)` / `DATE_PART(part FROM expr)`** and
 **`EXTRACT(part FROM expr)`** are the same function [docs]; both accept the
-full part list of §2.9. Return type is NUMBER for all parts, including the
+full part list of §1.9. Return type is NUMBER for all parts, including the
 fractional-second and epoch parts.
 
 - `EXTRACT(epoch FROM date)` is a NUMBER, not a float [backed]: DataFusion
@@ -160,7 +89,7 @@ fractional-second and epoch parts.
 - `timezone_hour`/`timezone_minute` are `DATE_PART`-only and only meaningful
   for TZ values [docs].
 - `DATE_PART(dayofweek …)`/`yearofweek` follow `WEEK_START` and
-  `WEEK_OF_YEAR_POLICY`; `*_ISO` parts ignore both [docs] (§2.10).
+  `WEEK_OF_YEAR_POLICY`; `*_ISO` parts ignore both [docs] (§1.10).
 
 **Named part functions** — `YEAR`, `YEAROFWEEK`, `YEAROFWEEKISO`, `DAY`,
 `DAYOFMONTH`, `DAYOFWEEK`, `DAYOFWEEKISO`, `DAYOFYEAR`, `WEEK`, `WEEKOFYEAR`,
@@ -221,13 +150,13 @@ days-of-month are equal (even if times differ) or when both are last-day-of-mont
 **Date ± integer** (`date_expr + 1`, `date_expr - 4`) is a documented
 DATE-only shorthand for adding days; "TIME and TIMESTAMP values don't yet
 support simple arithmetic" [docs]. Whether it survives in the emulator depends
-on DataFusion's `Date32 ± Int` support [open → verified in §5].
+on DataFusion's `Date32 ± Int` support [open → verified in §4].
 
 ### 2.4 Truncation
 
 **`DATE_TRUNC(part, expr)`** returns *the same type as the input* [docs] —
 this is the concrete defect in today's build, where a DATE input comes back as
-`timestamp_ntz`. Parts: the full `DATE_TRUNC` column of §2.9. `week` follows
+`timestamp_ntz`. Parts: the full `DATE_TRUNC` column of §1.9. `week` follows
 `WEEK_START` (default Monday) [docs]. Truncating a TIME to `day` or larger is
 an error [docs].
 
@@ -254,7 +183,7 @@ date/time form is `TRUNC(date_or_time, part)` — an *argument-reversed*
 ### 2.5 Conversion
 
 The `format` argument is implemented for every conversion (see
-[§3.5](#35-format-parameters) for the supported tokens). Precedence is:
+[§2.5](#35-format-parameters) for the supported tokens). Precedence is:
 explicit argument → the session input-format parameter → `AUTO`, and a format
 argument wins over the integer-string epoch rule (a digit string parsed with
 `'YYYYMMDD'` is a date, not an epoch value).
@@ -323,7 +252,7 @@ CONVERT_TIMEZONE(target_tz, source_timestamp)                 -- returns TIMESTA
 The 2-arg form returns a *TZ* value, which in this emulator means two physical
 columns (instant + offset) [code]; that is the one place the new layer must
 cooperate with `tz_rewrite`'s hidden-offset machinery rather than just
-registering a UDF (§4).
+registering a UDF (§3).
 
 ### 2.8 Parts, aliases and which functions take them
 
@@ -389,12 +318,12 @@ the parameters, so that is what gets implemented; the example page is treated
 as stale.
 
 The emulator today accepts neither parameter: `ALTER SESSION SET WEEK_START`
-fails with `SET statement is not supported` [code] (`engine/mod.rs:344-357`
+fails with `SET statement is not supported` [code] (
 lists only `TIMEZONE` and `TIMESTAMP_TYPE_MAPPING`).
 
 ---
 
-## 3. Design
+## 2. Design
 
 Three new modules, mirroring the string layer, plus a small refactor of the
 projection-naming helper the string layer introduced:
@@ -406,16 +335,15 @@ engine/dt_rewrite.rs     Snowflake name/shape → sf_dt_* call, incl. CAST(TIMES
 engine/query_names.rs    (extracted from str_rewrite) keep the SQL the user wrote as the output column name
 ```
 
-`dt_rewrite` runs **after** `tz_rewrite` (`engine/mod.rs:1210-1215` order), so
+`dt_rewrite` runs **after** `tz_rewrite` ( order), so
 `TIMESTAMP_TZ` column arithmetic keeps going through the offset-aware
 `sf_tz_*` layer and only the remaining calls are rewritten. Every UDF is
-registered in `engine/session.rs` next to `tz_udf`/`str_udf`
-(`session.rs:158-166`).
+registered in `engine/session.rs` next to `tz_udf`/`str_udf`.
 
 ### 3.1 `dt_semantics.rs`
 
-- `Part` enum covering every row of §2.8, with `Part::parse(&str)`.
-- `allowed_parts(function, part)` — the boolean table of §2.8, so an
+- `Part` enum covering every row of §1.8, with `Part::parse(&str)`.
+- `allowed_parts(function, part)` — the boolean table of §1.8, so an
   unsupported part is a rewrite-time error naming the function (Snowflake's own
   error is at planning time, but a clear message beats a UDF panic).
 - Week helpers under explicit `WeekPolicy { start, of_year_policy }`:
@@ -424,12 +352,11 @@ registered in `engine/session.rs` next to `tz_udf`/`str_udf`
 - Month helpers: `add_months(date, n, preserve_end_of_month)`,
   `months_between(a, b)` with the 31-day rule.
 - `epoch` conversions shared by `epoch_*` parts and the integer-string
-  magnitude rule of §2.5 (`unit_from_magnitude`).
+  magnitude rule of §1.5 (`unit_from_magnitude`).
 
 ### 3.2 `dt_udf.rs`
 
-One `ScalarUDFImpl` over a `DtFunction` enum, exactly like `TzUdf`
-(`tz_udf.rs:24-70`). Return types are computed from argument types where
+One `ScalarUDFImpl` over a `DtFunction` enum, exactly like `TzUdf`. Return types are computed from argument types where
 Snowflake's result type follows the input:
 
 | UDF | Return type |
@@ -455,9 +382,9 @@ Snowflake's result type follows the input:
 
 `CURRENT_TIMESTAMP`/`GETDATE`/`SYSTIMESTAMP`/`LOCALTIMESTAMP` keep
 DataFusion's `now()`-based expression, but are rewritten to a distinct UDF name
-so `declared_expression` (`engine/mod.rs:1030-1052`) can declare
+so `declared_expression` can declare
 `SnowflakeType::TimestampLtz`; the arrow type alone cannot distinguish LTZ from
-TZ [code] (`types.rs:306-312`).
+TZ [code].
 
 ### 3.3 `dt_rewrite.rs`
 
@@ -549,7 +476,7 @@ Consequences worth knowing:
 
 ---
 
-## 4. What this pass does not do
+## 3. What this layer does not do
 
 - INTERVAL data types and interval constants (`INTERVAL '3' DAY`,
   `date + INTERVAL`): the emulator has no interval type; `DATEADD` covers the
@@ -557,7 +484,7 @@ Consequences worth knowing:
 - `VARIANT` inputs to `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP` (the JSON layer owns
   VARIANT representation; a VARIANT-to-timestamp conversion is a separate
   boundary).
-- Output formats (§3.4).
+- Output formats (§5).
 - `LAST_SUCCESSFUL_SCHEDULED_TIME` / `SCHEDULED_TIME` (task-scheduling context
   functions; there are no tasks in the emulator).
 - Non-default `WEEK_START` for `TIME_SLICE` week alignment beyond what the
@@ -565,66 +492,22 @@ Consequences worth knowing:
 
 ---
 
-## 5. Verification plan
+## 4. Test coverage
 
-1. Rust unit tests in `dt_semantics.rs` for: part aliases, `DATE_FROM_PARTS`
-   zero/negative normalisation (`2004, 0, 1` → `2003-12-01`), `MONTHS_BETWEEN`
-   exceptions, ISO week boundaries around 2016-12-30/2017-01-02, and
-   `TIME_SLICE` alignment.
-2. Connector-level tests in `tests/connector/test_date_time_functions.py`
-   mirroring the documented examples (a table per family member, exact values
-   and exact wire types), run against a live emulator.
-3. A `SELECT`-only probe pass re-running the §1 baseline table and recording
-   the post-change results in §6.
+Three layers, and each catches a different defect:
 
----
-
-## 6. Baseline → post-change
-
-Every row of the §1 table now answers correctly, with the documented *type*
-[backed] (build of this branch, `TIMESTAMP_NTZ` mapping,
-`TIMEZONE = America/Los_Angeles`):
-
-| Query | Before | After |
-|---|---|---|
-| `DATEADD(day, 1, '2024-01-01'::DATE)` | `Invalid function` | `2024-01-02` (DATE) |
-| `DATEADD(hour, 2, '2022-04-05'::DATE)` | `Invalid function` | `2022-04-05 02:00:00` (TIMESTAMP_NTZ) |
-| `DATEADD(week, 2, …)` / `(quarter, 1, …)` | `Invalid function` | `+14 days` / clamped month |
-| `DATEADD(hour, 3, TO_TIME('05:00:00'))` | `Invalid function` | `08:00:00` (TIME) |
-| `DATEDIFF(day, …)` / `(month, …)` / `(millisecond, …)` | `Invalid function` | `60` / `1` / `1123` |
-| `DATE_PART(year, x)` (bare part) | `No field named year` | `2024` |
-| `EXTRACT(dayofweek FROM x)` | `Date part not supported` | `4` (NUMBER) |
-| `EXTRACT(epoch FROM x)` | `1707955200.0` (real) | `1707955200` (NUMBER) |
-| `YEAR/MONTH/DAYOFWEEK/WEEK/WEEKISO/QUARTER/DAYOFYEAR` | `Invalid function` | values per §2.8/§2.9 |
-| `ADD_MONTHS`, `LAST_DAY`, `NEXT_DAY`, `PREVIOUS_DAY`, `MONTHS_BETWEEN`, `DAYNAME`, `MONTHNAME` | `Invalid function` | documented values |
-| `DATE_FROM_PARTS` / `TIME_FROM_PARTS` / `TIMESTAMP_FROM_PARTS` | `Invalid function` | documented values, incl. negative components |
-| `TIMEADD`/`TIMEDIFF`/`TIMESTAMPADD`/`TIMESTAMPDIFF` | `Invalid function` | aliases work |
-| `TIME_SLICE` | `Invalid function` | epoch-aligned slices, START/END |
-| `DATE_TRUNC('month', DATE)` | `timestamp_ntz` | `2024-02-01` (DATE) |
-| `TRUNC(date, 'month')` / `TRUNC(timestamp, 'month')` | `requires Decimal` / `Unsupported SQL type` | `2024-02-01` |
-| `TO_TIMESTAMP('…')` | `timestamp_tz` | `timestamp_ntz` (per mapping) |
-| `TO_TIMESTAMP_NTZ` / `_LTZ` / `_TZ`, `TRY_TO_*` | `Invalid function` | documented values and types |
-| `TO_DATE('15000000')` | cast error | `1970-06-23` (magnitude rule) |
-| `DATE()`, `TIME()` | `Invalid function` | aliases of `TO_DATE`/`TO_TIME` |
-| `GETDATE()`, `SYSDATE()`, `SYSTIMESTAMP()`, `LOCALTIMESTAMP()` | `Invalid function` | counted types (LTZ, and NTZ for `SYSDATE`) |
-| `CURRENT_TIMESTAMP()` | `timestamp_tz` | `timestamp_ltz` |
-| `CONVERT_TIMEZONE(...)` (3-arg) | `Invalid function` | same instant in the target zone, NTZ |
-| `CONVERT_TIMEZONE(...)` (2-arg) | `Invalid function` | `timestamp_tz` with the target offset |
-| `'…'::TIMESTAMP_NTZ`, `CAST(… AS TIMESTAMP_LTZ)` | `Unsupported SQL type` | casts |
-| `ALTER SESSION SET WEEK_START/WEEK_OF_YEAR_POLICY` | `SET statement is not supported` | applied to every week function |
-
-`TIMESTAMP_TZ` columns keep their offset through the whole family: with
-`'2024-01-31 23:59:59 +0200'`, `DATEADD(day, 1, ts)` is
-`2024-02-01 23:59:59 +0200`, `DATE_PART(hour, ts)` is `23`, and
-`DATE_TRUNC('day', ts)` is `2024-01-31 00:00:00 +0200` [backed].
-
-Test coverage added: 9 unit tests in `dt_semantics`/`dt_udf`/`dt_rewrite` and 48
-connector tests in `tests/connector/test_date_time_functions.py`, run against a
-live emulator.
+1. **`dt_semantics` unit tests** — part aliases, `DATE_FROM_PARTS` zero/negative
+   normalisation (`2004, 0, 1` → `2003-12-01`), `MONTHS_BETWEEN` exceptions, ISO
+   week boundaries around 2016-12-30 and 2017-01-02, `TIME_SLICE` alignment.
+2. **`tests/connector/test_date_time_functions.py`** — the documented examples
+   with their exact values *and* exact wire types, against a live emulator. This
+   is the only layer that sees what `cursor.description` declares.
+3. **`tests/it/functions.rs`** — a one-line table entry for a behaviour that
+   needs no wire assertion.
 
 ---
 
-## 7. Locked decisions
+## 5. Locked decisions
 
 1. **Week parameters are settable, formats are not.** `WEEK_START` and
    `WEEK_OF_YEAR_POLICY` change *values*, so without them half the family is
@@ -649,125 +532,49 @@ live emulator.
 
 ---
 
-## 7b. Second phase: `DATE_PART(part FROM x)`, `DATETIME`, formats
 
-Three fidelity gaps from the first cut are closed:
 
-| Item | Before | After |
+## 6. Boundaries with the other layers
+
+Three layers touch temporal values, and which one owns a given shape is a
+decision, not an accident. A shape that two layers both claim is where the
+regressions come from.
+
+### 8.1 Cast ownership
+
+| Cast | Owner | Behaviour |
 |---|---|---|
-| `DATE_PART(<part> FROM <expr>)` | `sqlparser` rejected it (`Expected: ), found: FROM`) | a SQL-text normaliser rewrites it to `DATE_PART(<part>, <expr>)` before parsing; it understands `'…'`, `"…"`, `$$…$$`/`$tag$…$tag$`, `--` and `/* */` |
-| `CAST(x AS DATETIME)` / `'…'::DATETIME` | planner error (`Unsupported SQL type DATETIME`) | mapped to `TIMESTAMP_NTZ`, as the docs' synonym rule says |
-| `CAST(x AS TIME(p))` | planner error | mapped to `TO_TIME` |
-| conversion `format` arguments | refused by design | implemented, with the session input-format parameters |
-| output formats | not applied; timestamps hardcoded to 3 fractional digits | `DATE/TIME/TIMESTAMP*_OUTPUT_FORMAT` applied to JSON rendering, `FF` without a digit count following the column's precision |
+| `TIMESTAMP_NTZ[(p)]`, `DATETIME[(p)]` | this layer | conversion with the session zone and epoch rules; `p` narrows the value, not just the rendering |
+| `TIMESTAMP_LTZ` | this layer | conversion; the wallclock is read in the session zone |
+| `TIMESTAMP_TZ` | `tz_rewrite` | keeps the hidden offset column |
+| `TIME[(p)]` | this layer | conversion; `p` narrows the value |
+| `NUMBER`/`NUMERIC`/`DECIMAL`, integer and float spellings | numeric layer | type normalisation and numeric semantics |
 
-A cast whose second argument is ambiguous is resolved in one place: for
-`TO_TIMESTAMP_TZ(<string>, <second>)`, a second argument that parses as an IANA
-zone is a zone, otherwise it is a format; when it is neither, the error names
-both possibilities. The hidden offset column takes the same resolution (the
-format is passed to the offset UDF, which is the only way to find the offset in
-a custom layout).
+`num_rewrite` keeps only the numeric spellings, and asserts in a unit test that
+temporal casts pass through untouched.
 
-## 8. Defects found in review, and what changed
+### 8.2 Conversion and formatting
 
-A correctness/performance review of the first cut of this layer found thirteen
-defects that the test suite did not catch. All are fixed here, each with a
-regression test in `tests/connector/test_date_time_functions.py` and a
-constructed-input reproduction below.
+This layer owns temporal conversion: the documented element set, the session
+input formats, the epoch-integer rule and the TZ offsets. `str_convert` keeps
+`TO_BOOLEAN`/`TRY_TO_BOOLEAN` and `FORMAT_STRING_TEMPLATE`, and does not map
+`TO_DATE`/`DATE`/`TO_TIME`/`TIME`/`TRY_TO_*`. `TO_CHAR`/`TO_VARCHAR` on a DATE,
+TIME or TIMESTAMP renders through `dt_format` with the picture the caller wrote,
+falling back to the documented default for the value's type; a *numeric* picture
+is rejected rather than ignored.
 
-| # | Defect | Cause | Fix |
-|---|---|---|---|
-| 1 | `TO_TIMESTAMP`/`TO_DATE`/`TO_TIME` on text whose last six *bytes* split a multibyte character killed the request (worker panic, no SQL error) | `str::split_at(len - 6)` in the offset scan | scan the string on char boundaries; strict `HHMM` / `HH:MM` body check |
-| 2 | `TIME_SLICE(date, <huge>, 'SECOND')` panicked (`TimeDelta::seconds out of bounds`) | caller-supplied length fed straight into `chrono::Duration` | `slice_length` bounded to `1..=1_000_000_000`, every duration built with `Duration::try_*` and added with `checked_add_signed` |
-| 3 | `DATEADD(hour, 2, date_column)` answered `1970-01-01` typed DATE | the declared type was inherited from the DATE argument although the result is TIMESTAMP_NTZ | `promotes_date_to_timestamp` promotes the inherited DATE for the sub-day variant |
-| 4 | `UPDATE tz_col = TO_TIMESTAMP_TZ(…)` stored the right instant with the row's **previous** offset | `insert_rewrite::is_offset_bearing` did not recognise the new conversions, so the stale hidden offset was reused | `dt_rewrite::tz_parts_from_snowflake` is consulted by the update/insert rewrites |
-| 5 | `SELECT DISTINCT <col>, TO_TIMESTAMP_TZ(…)` failed to plan | the hidden offset was appended as `MIN(offset)` to a still-`DISTINCT` projection | `DISTINCT` is converted to `GROUP BY` first (as the timezone layer does) |
-| 6 | bare `NULL` arguments were treated as **zero** (`DATEADD(day, NULL, x)` returned `x`), and `NULL` temporal arguments raised an internal error | Arrow's `NullArray::is_null(row)` is always `false` (the type is implicitly null), so every `is_null` guard missed `DataType::Null` | one `is_null_value` predicate used by every reader; `NULL` now propagates in all argument positions |
-| 7 | `DATEADD(day, 1, d)` over N rows was O(N²): 1.07 s at 6.5k rows | `number_at` cast the whole argument array *inside* the per-row loop | concrete-type readers (integers, floats, decimals), cast only as a last resort |
-| 8 | `TIMESTAMP_TZ_FROM_PARTS(…, '<zone>')` displayed `+0000` | the offset projection was emitted for only two of the three TZ-producing functions | `tz_parts` covers `sf_dt_timestamp_tz_from_parts` too |
-| 9 | `CONVERT_TIMEZONE('PDT', …)` silently used the session zone | an unparseable zone fell back to `session_tz` | an invalid zone is an error naming the zone |
-| 10 | `INSERT INTO tz_table SELECT <tz conversion>` was rejected | the offset column was named `__sf_offset_#<index>` rather than after the target | `rewrite_select_for_insert` decomposes the conversion to the target's hidden column |
-| 11 | `TIME_SLICE(x, 0|−1, …)` returned NULL | out-of-range length only produced `None` | bounded length is an error, like Snowflake's "greater than or equal to 1" |
-| 12 | `TO_DATE(TIME)` returned `1970-01-01`; `DATE_PART(year, TIME)` returned `1970` | a TIME was read as a wallclock on the epoch date | both are conversion/part errors |
-| 13 | `DATEADD(NULL, 1, x)` leaked `Invalid function 'dateadd'` | a NULL part left the call unrewritten | the rewrite reports "requires a date part, not NULL" |
+Two invariants hold across the text boundary, and both come from `str_lex`:
+literal escape decoding runs before every text-level normalisation, and
+`escape_literals` re-escapes backslashes at every `to_string()` → parse boundary.
 
-Two ordering constraints fell out of the fixes and are worth keeping in mind:
+### 8.3 `TIMESTAMP_TZ` through the rest of the family
 
-- `INSERT`/`UPDATE` run their hidden-offset rewrites **before** the statement
-  level date/time rewrite. They must therefore recognise the Snowflake
-  spellings (`TO_TIMESTAMP_TZ`, `TIMESTAMP_TZ_FROM_PARTS`, …) themselves, via
-  `dt_rewrite::tz_parts_from_snowflake`. Running the date/time rewrite first
-  instead is wrong: a `DATEADD(…, tz_column)` source has to stay visible to the
-  timezone layer, which is the only one that can read the column's offset.
-- `dt_rewrite` never appends its own hidden offset inside an `INSERT`, because
-  the insert rewrite owns that column and names it after the target.
-
-Known remaining gaps (deliberate, each with the reason):
-
-- **Timestamp precision on a cast** — `CAST(x AS TIMESTAMP_NTZ(3))` keeps
-  microsecond storage and the *rendering* truncates to the format's digits.
-  The docs do not say whether a cast to a lower precision rounds or truncates
-  [open]; truncation is what the format model does, and the value is never
-  rounded up.
-- **A TZ value nested inside a larger expression** (not a direct argument of a
-  supported function, e.g. `CASE … THEN tz_col END`) still renders in the
-  session zone: the offset column is added for a top-level projection and for a
-  TZ argument of the family, not for a value buried in arbitrary arithmetic.
-- **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
-  interval type [code]. `DATE ± integer` works.
-- **Output formats** §7.1.
-
-
----
-
-## 9. Second review pass: what it found and changed
-
-A review of the previous section's commit (constructed inputs first, suite
-second) found nine more defects; all are fixed with regression tests.
-
-| # | Defect | Cause | Fix |
-|---|---|---|---|
-| 1 | `$$…$$` string literals were rewritten (`SELECT $$ DATE_PART(year FROM x) $$` came back as `… year , x …`) — silent corruption of a literal | the DATE_PART normaliser skipped quotes but not dollar quoting | the normaliser understands `$$…$$` / `$tag$…$tag$`, `--` and `/* */`, and copies all of them verbatim |
-| 2 | an apostrophe in a *comment* disabled the `DATE_PART(part FROM x)` rewrite, so valid SQL failed with `Expected: ), found: FROM` | the `'` in `-- don't` opened a “string” that swallowed the real call | comments are lexical contexts now |
-| 3 | an unquoted word in a format rendered as text (`MMMM` → `1111`, `MO` → `MO`) | every unrecognised character became a literal | `MMMM`, `MO`, `D`, `H24`, `H12`, `H`, `P`, `ME`, `S`, `UUUU` are implemented; any other unquoted *word* is an error, quoted text is literal, single letters stay legal |
-| 4 | `FF` used the column precision instead of meaning `FF9`, and an input value without a fraction was rejected | bare `FF` defaulted to `digits.unwrap_or(precision)` and parsing required ≥1 digit | `FF` ≡ `FF9`; `FF0` is whole seconds; fractional seconds are optional on input (the separator goes with them) |
-| 5 | `HH` behaved as `HH12` (23:45 rendered `11:45`) | wrong entry in the token table | `HH` is a synonym for `HH24`, `H` for `H24`, per the element table |
-| 6 | `MON` rejected a full month name and `MMMM` rejected the abbreviation | fixed match width per token | names accept either form, longest match first |
-| 7 | a format parameter with no element for its type produced `""`/`"::"` for every value in the session | validation only checked that *some* element existed | per-family validation (`has_date`/`has_time`) at `ALTER SESSION` |
-| 8 | an invalid *explicit* format argument silently fell back to `AUTO` (`TO_DATE('2024-02-15','NOT-A-FORMAT')` succeeded) | the hoisted format cache used `.ok()` and dropped the error | the cache carries the error and reports it for every row |
-| 9 | the output format was parsed per cell, and an input format per row | `RenderFormats`/`FormatArgument` were introduced in this pass | formats are parsed once per result (encoder) and once per call (UDFs, with a per-row fallback for a format *column*); 19,683 dates: custom format 0.05 s (was 0.11 s), `TO_DATE` with a session format 0.09 s (was 0.20 s) |
-
-Also collapsed the duplicated session-argument count into one
-`dt_udf::SESSION_ARGS`, and the normaliser no longer allocates a `String` per
-input character.
-
-
----
-
-## 10. Third phase: integration, and offsets for the whole family
-
-### Merging `main`
-
-`main` had moved to the stage/COPY INTO work (8 commits). The merge is
-mechanical apart from two shared shapes — the statement pipeline (stage option
-normalisation, then the date/time text normalisations, then the transient
-rewrite) and `QueryResult` (both `date_time` and `extra`). It exposed one real
-defect that arrived with stages: `stage::parse_text_command` tokenises *every*
-statement before dispatch, and its tokenizer is not a SQL lexer, so a `'` inside
-a comment (or a `$$…$$` literal) produced `unterminated quoted string in stage
-command` for perfectly valid SQL. The detector now only tokenises a statement
-whose first word is `PUT`/`GET`/`DESC`/`DESCRIBE`, and the tokenizer skips
-comment runs while treating `file:///tmp/*.csv` as a path rather than a block
-comment.
-
-### `TIMESTAMP_TZ` through the rest of the family
-
-Previously only `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `DATE_PART`/`EXTRACT`,
-`TIMEZONE_HOUR/MINUTE` and `TO_CHAR` saw a TZ value's own offset; everything
-else read the UTC instant. The timezone layer now substitutes each TZ argument
-with `sf_tz_to_ntz(instant, offset)` (the wallclock in the value's zone) and,
-for a function that returns the same kind, converts the result back with
-`sf_tz_to_instant` and re-attaches the offset through `sf_tz_from_parts`:
+Only `DATEADD`, `DATEDIFF`, `DATE_TRUNC`, `DATE_PART`/`EXTRACT`,
+`TIMEZONE_HOUR`/`MINUTE` and `TO_CHAR` can read a TZ value's own offset. For the
+rest, `tz_rewrite` substitutes each TZ argument with `sf_tz_to_ntz(instant,
+offset)` — the wallclock in the value's own zone — and, when the function returns
+the same kind, converts the result back with `sf_tz_to_instant` and re-attaches
+the offset through `sf_tz_from_parts`:
 
 | Function | Result |
 |---|---|
@@ -777,84 +584,41 @@ for a function that returns the same kind, converts the result back with
 | `TO_DATE`, `TO_TIME`, `TO_TIMESTAMP_NTZ` | the value's wallclock |
 | `TO_TIMESTAMP_TZ` | the value itself (instant + offset) |
 
-`TO_TIMESTAMP_LTZ` keeps the instant by definition, and the bare
-`TO_TIMESTAMP` is left to the date/time layer, which resolves it through
-`TIMESTAMP_TYPE_MAPPING`.
+`TO_TIMESTAMP_LTZ` keeps the instant by definition, and a bare `TO_TIMESTAMP` is
+resolved through `TIMESTAMP_TYPE_MAPPING`.
 
-### Arrow: what a `TIMESTAMP_TZ` column looks like on the wire
+### 8.4 What a `TIMESTAMP_TZ` column looks like on the wire
 
-Verified with `snowflake-connector-python` 5.2:
-
-- `fetchall`/`fetchone` keep **each value's own offset** (`+02:00`, `+05:00`).
+- `fetchall`/`fetchone` keep **each value's own offset**.
 - `fetch_pandas_all` folds them into the session zone, because Arrow has one
-  time zone per column. The payload itself is Snowflake's struct layout
-  (`epoch`, `fraction`, `timezone` = offset minutes + 1440), so the offsets do
-  reach the client; the driver's pandas conversion drops them.
-- Shipping the column as Arrow *text* (which would keep the offsets in pandas)
-  is **not viable**: the connector fails with `InterfaceError 252005: Failed to
-  convert rows` when a field declares `logicalType=TIMESTAMP_TZ` but carries
-  `Utf8`. The struct layout stays.
+  time zone per column. The payload is Snowflake's struct layout (`epoch`,
+  `fraction`, `timezone` = offset minutes + 1440), so the offsets do reach the
+  client; the driver's pandas conversion drops them.
+- Shipping the column as Arrow *text* to keep the offsets in pandas is not
+  viable: the connector fails with `InterfaceError 252005: Failed to convert
+  rows` when a field declares `logicalType=TIMESTAMP_TZ` and carries `Utf8`. The
+  struct layout stays.
 
+### 8.5 Integration constraints
 
----
+- `INSERT`/`UPDATE` run their hidden-offset rewrites **before** the statement
+  level date/time rewrite, so they must recognise the Snowflake spellings
+  (`TO_TIMESTAMP_TZ`, `TIMESTAMP_TZ_FROM_PARTS`, …) themselves through
+  `dt_rewrite::tz_parts_from_snowflake`. Running the date/time rewrite first is
+  wrong: a `DATEADD(…, tz_column)` source has to stay visible to the timezone
+  layer, the only one that can read the column's offset.
+- `dt_rewrite` never appends its own hidden offset inside an `INSERT`, because
+  the insert rewrite owns that column and names it after the target.
 
-## 11. Fourth phase: merging the string layer, and one format model
+### 8.6 Known gaps
 
-`feat/string-functions` had moved 16 commits ahead and grown a second, chrono
-based conversion layer (`sf_conv_to_date/to_time/try_to_timestamp`, its own
-`chrono_format` translator, and a `TO_CHAR` that rendered dates with chrono
-directives). Merging it left two implementations of the same functions; the
-decision taken was that **this layer owns temporal conversion**, so:
-
-- `str_convert` keeps `TO_BOOLEAN`/`TRY_TO_BOOLEAN` and `FORMAT_STRING_TEMPLATE`;
-  its temporal conversions, `chrono_format`, `parse_date`, `parse_time` and
-  `parse_timestamp_nanos` are gone, and `str_rewrite` no longer maps
-  `TO_DATE`/`DATE`/`TO_TIME`/`TIME`/`TRY_TO_*` (they fall through to
-  `dt_rewrite`, which owns the documented element set, the session input
-  formats, the epoch-integer rule and the TZ offsets).
-- `TO_CHAR`/`TO_VARCHAR` on a DATE, TIME or TIMESTAMP renders through
-  `dt_format` with the Snowflake picture the caller wrote, and falls back to the
-  documented default for the value's type. Numbers keep the string layer's
-  dispatch (a numeric picture is still rejected rather than ignored).
-- The merge also brought two behaviours worth keeping: literal escape decoding
-  runs before every text-level normalisation (`str_lex::decode_literals`), and
-  `str_lex::escape_literals` re-escapes backslashes at every `to_string()` →
-  parse boundary.
-
-The merge caught a genuine bug in this layer that its own tests had missed:
-`FF<n>` parsing never scaled the digits to nanoseconds, so
-`TRY_TO_TIMESTAMP('…00.123', '…SS.FF3')` produced 123 *nanoseconds* instead of
-123 ms. Fractional parsing now scales by the digits actually consumed (`.1`
-under `FF3` is 100 ms), truncates extra precision, and is pinned by a unit test.
-
-
----
-
-## 12. Fifth phase: merging the numeric layer, and the cast boundary
-
-`main` then absorbed `feat/number-functions`, which had also claimed part of the
-cast path (`num_rewrite::normalize_temporal_type`: `TIMESTAMP_NTZ`/`DATETIME`
-→ a plain `TIMESTAMP` cast, and a hard *"CAST to TIMESTAMP_LTZ is not
-supported"* error). With this branch, that turned `CAST(… AS TIMESTAMP_LTZ)`
-into a regression and gave `TIMESTAMP_NTZ` two different semantics.
-
-The boundary is now explicit and enforced by a test:
-
-| Cast | Owner | Behaviour |
-|---|---|---|
-| `TIMESTAMP_NTZ[(p)]`, `DATETIME[(p)]` | date/time layer | conversion with the session zone and epoch rules; `p` narrows the value, not just the rendering |
-| `TIMESTAMP_LTZ` | date/time layer | conversion; the wallclock is read in the session zone |
-| `TIMESTAMP_TZ` | `tz_rewrite` | keeps the hidden offset column |
-| `TIME[(p)]` | date/time layer | conversion; `p` narrows the value |
-| `NUMBER`/`NUMERIC`/`DECIMAL`, integer and float spellings | numeric layer | type normalisation and numeric semantics |
-
-`num_rewrite` keeps only the numeric spellings; its unit test now asserts that
-temporal casts pass through untouched and that a numeric cast still names the
-numeric type.
-
-Applying the cast precision to the *value* closed the last fidelity gap this
-merge exposed: `CAST('…10:20:30.123456' AS TIMESTAMP_NTZ(3))` used to keep
-microseconds in the typed (Arrow) fetch while the JSON rendering showed `.123`,
-so the two fetch paths disagreed. The precision now travels with the cast as a
-numeric second argument and truncates the value (the docs are silent on rounding
-[open]; truncation matches what the format model does).
+- **Timestamp precision on a cast** — `CAST(x AS TIMESTAMP_NTZ(3))` truncates to
+  the format's digits. The docs do not say whether a cast to a lower precision
+  rounds or truncates, and truncation is what the format model does; a value is
+  never rounded up.
+- **A TZ value nested inside a larger expression** (not a direct argument of a
+  supported function, e.g. `CASE … THEN tz_col END`) renders in the session zone:
+  the offset column is added for a top-level projection and for a TZ argument of
+  the family, not for a value buried in arbitrary arithmetic.
+- **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
+  interval type. `DATE ± integer` works.

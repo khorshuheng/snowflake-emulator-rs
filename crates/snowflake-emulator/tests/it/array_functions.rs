@@ -342,8 +342,8 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
 #[tokio::test(flavor = "multi_thread")]
 async fn flatten_reads_aggregate_and_function_results() {
     let mut h = ArrayHarness::new().await;
-    // Used to fail with "Invalid qualifier __sf_base": the generated derived
-    // table had no alias.
+    // The generated derived table must carry an alias, or the qualifier is
+    // rejected as "Invalid qualifier __sf_base".
     let rows = h
         .rows(
             "SELECT f.value FROM (SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) a FROM (SELECT 1 x UNION ALL SELECT 2)), LATERAL FLATTEN(INPUT => a) f",
@@ -421,8 +421,8 @@ async fn insert_select_keeps_array_values_and_types() {
     assert_eq!(rows, vec![vec!["[1,3]".to_string(), "true".to_string()]]);
 }
 
-/// Regression tests for the review findings: each of these previously panicked,
-/// aborted the process, or reported an error for a valid query.
+/// Regression tests for inputs no driver would construct: each one must answer
+/// rather than panic, abort the process, or report an error for valid SQL.
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_element_counts_are_rejected_not_allocated() {
     let mut h = ArrayHarness::new().await;
@@ -610,8 +610,8 @@ async fn object_values_keep_their_sql_type() {
     }
 }
 
-/// `CREATE TABLE AS SELECT` re-enters the planner from text, so it used to miss
-/// every rewrite except the string/date/cast ones: array literals degraded to
+/// `CREATE TABLE AS SELECT` re-enters the planner from text, so it must run the
+/// same rewrite chain: otherwise array literals degrade to
 /// Arrow list text and `v:name` did not plan at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn ctas_applies_the_same_rewrites_as_select() {
@@ -669,8 +669,8 @@ async fn ctas_applies_the_same_rewrites_as_select() {
 }
 
 /// Snowflake rejects `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)`: the
-/// ordering must name the aggregated argument. Silently accepting it used to
-/// deduplicate by value while ordering by another column.
+/// ordering must name the aggregated argument. Accepting it would deduplicate by
+/// value while ordering by another column.
 #[tokio::test(flavor = "multi_thread")]
 async fn distinct_within_group_on_another_column_is_rejected() {
     let mut h = ArrayHarness::new().await;
@@ -789,8 +789,8 @@ async fn distinct_within_group_accepts_a_qualified_argument() {
     }
 }
 
-/// A `TIMESTAMP_TZ` column followed by another column used to lose that column
-/// through CTAS: the hidden offset was appended at the end of the batch while the
+/// A `TIMESTAMP_TZ` column followed by another column must keep that column
+/// through CTAS: the hidden offset goes directly after its own column, or the
 /// storage schema maps positionally, so the next column's slot received the
 /// offset minutes.
 #[tokio::test(flavor = "multi_thread")]
@@ -857,9 +857,8 @@ async fn ctas_keeps_columns_after_a_timestamp_tz() {
     );
 }
 
-/// The VARIANT semantics a live Snowflake account pins, which the emulator
-/// previously got wrong in both directions (accepting what live rejects, and
-/// ordering by text).
+/// The VARIANT semantics a live Snowflake account pins, in both directions:
+/// rejecting what live rejects, and ordering as live orders rather than by text.
 #[tokio::test(flavor = "multi_thread")]
 async fn variant_semantics_follow_a_live_account() {
     let mut h = ArrayHarness::new().await;

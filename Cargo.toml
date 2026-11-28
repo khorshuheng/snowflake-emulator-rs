@@ -32,32 +32,17 @@ panic_in_result_fn = "deny"
 float_cmp_const = "deny"
 
 [profile.dev]
-# A test binary embeds the whole library plus DataFusion's debug info: 1.74 GB
-# with full debug info, 1.1 GB with this setting, of which 181 MB is `.text`
-# (`.debug_str` alone is 716 MB). The suite was once eleven separate binaries, so
-# a rebuild wrote ~20 GB and spent ~50 s disk-bound on it; it is one binary now
-# (`tests/it/main.rs`), which is one more reason to keep its size down. Line
-# tables keep `panic!` file:line in backtraces at a fraction of the size;
-# variable values in a backtrace are the only thing given up.
+# A test binary embeds the whole library plus DataFusion's debug info. Line tables
+# keep `panic!` file:line in backtraces at a fraction of that size; variable values
+# in a backtrace are the only thing given up.
 debug = "line-tables-only"
 
-# This crate is deliberately left at the default `opt-level = 0`. A debug build
-# once aborted the suite with a 2 MiB stack overflow, and optimizing this crate
-# alone was one way to buy the margin back; raising the stack is the cheaper one,
-# so `.cargo/config.toml` sets `RUST_MIN_STACK` to 4 MiB instead.
+# This crate is deliberately left at the default `opt-level = 0`. An unoptimized
+# statement chain overflows the 2 MiB test stack, and optimizing this crate alone
+# is one way to buy the margin back; raising the stack is the cheaper one, so
+# `.cargo/config.toml` sets `RUST_MIN_STACK` to 4 MiB instead. The measurements
+# behind that trade are in the commit that set it (`git log --grep RUST_MIN_STACK`).
 #
-# Measured on a 32-core checkout with the lane pool busy, one comment line added
-# to `src/`, while the suite was still fifteen separate test binaries: `make test`
-# goes green in 1 m 16 s (2 m 07 CPU) at `opt-level = 0` and in 3 m 15 s
-# (12 m 49 CPU) at 1. Broken down, the crate's own `rustc` pass is 52 s
-# (1 m 29 CPU) against 2 m 41 s (4 m 33 CPU), and the fifteen test binaries
-# 1 m 14 s (2 m 31 CPU) against 3 m 23 s (5 m 39 CPU) — links included, which pay
-# for the larger code as well. The suite is one binary now, so only the first of
-# those two halves still applies and the trade is more favourable than measured.
-# The suite itself is ~1 s slower unoptimized (5.6 to
-# 6.2 s against 3.9 to 4.9 s), so the trade is ~2 min per edit for ~1 s of test
-# time; the earlier claim that the two levels cost the same to rebuild did not
-# reproduce on this tree.
 #
 # Unoptimized, the worst chain in the suite lands between 1 and 2 MiB (the suite
 # overflows at `RUST_MIN_STACK=1048576` and is green at 2 MiB; at `opt-level = 1`

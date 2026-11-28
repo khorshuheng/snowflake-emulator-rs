@@ -406,7 +406,7 @@ impl SnowflakeTable {
         Ok(table)
     }
 
-    /// Version currently visible, used to record statement history.
+    /// Version currently visible, which statement history records.
     pub async fn current_version(&self) -> Result<u64, EmulatorError> {
         Ok(self.load_delta().await?.version().unwrap_or(0))
     }
@@ -1444,8 +1444,8 @@ mod tests {
     use super::parse_time_nanos;
 
     /// A TIME value reaches this parser as arbitrary text (a literal, a bind
-    /// value, a `COPY INTO` field), so a multibyte fraction used to panic the
-    /// request at `text[..9]` - "end byte index 9 is not a char boundary".
+    /// value, a `COPY INTO` field), so the fraction is sliced on char boundaries:
+    /// a fixed byte index lands inside a multibyte character and ends the request.
     #[test]
     fn a_multibyte_fraction_is_not_a_time_instead_of_a_panic() {
         for not_a_time in [
@@ -1460,8 +1460,8 @@ mod tests {
     }
 
     /// Snowflake documents that all TIME values lie in
-    /// `00:00:00`..`23:59:59.999999999`. A component outside it used to be
-    /// accepted and renormalized (`99:99:99` answered `04:40:39`, `12:00:-1`
+    /// `00:00:00`..`23:59:59.999999999`. A component outside it is an error, not a
+    /// value to renormalize (`99:99:99` would otherwise answer `04:40:39`, `12:00:-1`
     /// answered `11:59:59`), and a component that parses as `i64` but overflows
     /// the multiply panicked the request instead of answering "not a time".
     #[test]
