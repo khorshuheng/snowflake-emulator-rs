@@ -402,6 +402,57 @@ pub async fn rewrite_insert_variant(
     }
 }
 
+/// Widen the source's `SELECT *` before the value rewrites read the projection
+/// by position.
+///
+/// `apply_insert_defaults` states an omitted column's fill as
+/// `SELECT *, <fills> FROM (…) AS __sf_defaults(<source columns>)`, and a user's
+/// own `SELECT *` source is a wildcard too. Either way the projection has fewer
+/// items than the insert has target columns, while the value rewrites that run
+/// after this pass address `projection[target_position]` — without the expansion
+/// they wrap the wildcard and then a fill instead, so a `VARIANT` target sends the
+/// fill's default through `sf_json_canon`.
+pub async fn expand_insert_source_wildcards(
+    session: &Session,
+    insert: &mut Insert,
+) -> Result<bool, EmulatorError> {
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    let mut scope = super::select_rewrite::scope_for_query(session, source).await;
+    expand_source_wildcards(session, &mut source.body, &mut scope).await
+}
+
+async fn expand_source_wildcards(
+    session: &Session,
+    body: &mut SetExpr,
+    scope: &mut super::select_rewrite::Scope,
+) -> Result<bool, EmulatorError> {
+    match body {
+        // Each arm is a projection of its own, and a wildcard widens the same way
+        // in either one: the arms' own widths have to agree for the set operation
+        // to plan at all, so widening cannot introduce a mismatch.
+        SetExpr::SetOperation { left, right, .. } => {
+            let left = Box::pin(expand_source_wildcards(session, left, scope)).await?;
+            let right = Box::pin(expand_source_wildcards(session, right, scope)).await?;
+            Ok(left || right)
+        }
+        SetExpr::Select(select) => {
+            Ok(super::select_rewrite::expand_plain_wildcards(session, select, scope).await)
+        }
+        SetExpr::Query(query) => {
+            // A wildcard over a CTE resolves to the binding's columns, which is
+            // the list the binding shadows a table of the same name with.
+            Box::pin(super::select_rewrite::register_query_ctes(
+                session, query, scope,
+            ))
+            .await;
+            Box::pin(expand_source_wildcards(session, &mut query.body, scope)).await
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Convert text values assigned by `UPDATE` into BINARY columns from Snowflake's
 /// default `BINARY_INPUT_FORMAT = HEX` representation to bytes, so an update
 /// stores the same bytes an equivalent `INSERT` would.

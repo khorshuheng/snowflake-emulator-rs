@@ -52,6 +52,12 @@ impl Engine {
         let defaults_applied = self
             .apply_insert_defaults(session, insert, request, reserve)
             .await?;
+        // The fill wrapper and a user's own `SELECT *` both leave a wildcard whose
+        // width only the row source knows, while the value rewrites below index the
+        // projection by target position. Widen it once here, before any of them
+        // reads a position.
+        let wildcards_expanded =
+            insert_rewrite::expand_insert_source_wildcards(session, insert).await?;
         let source_is_values = matches!(
             insert.source.as_ref().map(|source| source.body.as_ref()),
             Some(SetExpr::Values(_))
@@ -68,6 +74,7 @@ impl Engine {
         let length_guarded = self.guard_insert_text_lengths(session, insert).await?;
         Ok(PreparedInsert {
             rewritten: defaults_applied
+                || wildcards_expanded
                 || tz_rewritten
                 || binary_rewritten
                 || variant_rewritten
@@ -491,7 +498,20 @@ impl Engine {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let wrapped = format!("SELECT *, {projection} FROM ({source}) AS __sf_defaults");
+        // The derived table's output names are whatever the planner infers for the
+        // user's projection; only its positions are known here. Naming the columns
+        // positionally gives the wildcard a resolvable width, so the value rewrites
+        // can widen it and address each fill by its position instead of by a
+        // shifted index.
+        let aliases = (0..target_names.len())
+            .map(|index| format!("c{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let wrapped = if projection.is_empty() {
+            format!("SELECT * FROM ({source}) AS __sf_defaults({aliases})")
+        } else {
+            format!("SELECT *, {projection} FROM ({source}) AS __sf_defaults({aliases})")
+        };
         let statements = Parser::parse_sql(&SnowflakeDialect {}, &wrapped)?;
         if let Some(Statement::Query(query)) = statements.first() {
             **source = query.as_ref().clone();
