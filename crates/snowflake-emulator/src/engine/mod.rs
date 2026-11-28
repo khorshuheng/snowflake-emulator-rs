@@ -45,6 +45,7 @@ mod num_rewrite;
 mod num_semantics;
 mod num_udf;
 mod query_names;
+mod recursive_typing;
 mod resample;
 mod sample_udf;
 mod scalars;
@@ -1858,6 +1859,9 @@ impl Engine {
         dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(statement);
         type_rewrite::rewrite_statement(statement);
+        // After the rewrites, so the recursive branch's projection is in the form
+        // the planner sees when its type is read.
+        Box::pin(self.type_recursive_anchors(session, statement)).await?;
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);

@@ -104,7 +104,9 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
 }
 
 /// The DataFusion-planable replacement for a Snowflake-only type name.
-fn planable_type(data_type: &DataType) -> Option<DataType> {
+/// The planable type a Snowflake-only cast target stands for, or `None` for a
+/// type this pass does not know.
+pub(super) fn planable_type(data_type: &DataType) -> Option<DataType> {
     let DataType::Custom(name, arguments) = data_type else {
         return None;
     };

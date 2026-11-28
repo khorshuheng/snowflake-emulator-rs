@@ -57,6 +57,7 @@ impl Engine {
         // A recursive view is stored as the recursive CTE it stands for, so the
         // rest of creation (column derivation, qualification, validation) sees an
         // ordinary body that reads a CTE.
+        let mut derived_display: Vec<String> = Vec::new();
         if recursive_view {
             // The CTE maps its columns by position, and the rest of the engine
             // addresses a quoted name by its lower-case storage form, so the
@@ -66,7 +67,7 @@ impl Engine {
                 .iter()
                 .map(|column| column.name.value.to_lowercase())
                 .collect::<Vec<_>>();
-            query = select_rewrite::recursive_view_body(&name, &columns, query)?;
+            (query, derived_display) = select_rewrite::recursive_view_body(&name, &columns, query)?;
         }
         // The body is qualified to the view's own schema, as Snowflake resolves a
         // view's unqualified references against the schema that holds the view
@@ -127,7 +128,11 @@ impl Engine {
         // i.e. what the user wrote) and stored beside the storage names.
         // A listed column keeps its own spelling; otherwise the body's alias, if
         // any (empty means the column keeps whatever its source reports).
-        let column_display = if listed.is_empty() {
+        let column_display = if !derived_display.is_empty() {
+            // A recursive view without a column list is named by its anchor
+            // branch, whose spelling is the one Snowflake reports.
+            derived_display
+        } else if listed.is_empty() {
             columns
                 .iter()
                 .map(|column| {

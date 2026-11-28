@@ -34,6 +34,9 @@ impl Engine {
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         type_rewrite::rewrite_statement(&mut statement);
+        // A recursive CTE's anchor may leave a column untyped; the planner would
+        // type the whole recursion from it (`recursive_typing`).
+        Box::pin(self.type_recursive_anchors(session, &mut statement)).await?;
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
