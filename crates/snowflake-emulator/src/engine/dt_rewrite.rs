@@ -802,8 +802,14 @@ fn aggregate_expr(name: &str, expr: Expr) -> Expr {
 }
 
 fn plain_args(function: &Function) -> Option<Vec<Expr>> {
+    // A bare `CURRENT_TIMESTAMP`/`LOCALTIMESTAMP` is a call with no argument list
+    // at all, not a call with none; the names here are niladic apart from the
+    // ones whose arguments are validated below.
     let FunctionArguments::List(list) = &function.args else {
-        return None;
+        return match function.args {
+            FunctionArguments::None => Some(Vec::new()),
+            _ => None,
+        };
     };
     if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
         return None;

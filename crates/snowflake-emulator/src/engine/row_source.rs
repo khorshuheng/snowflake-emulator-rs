@@ -190,6 +190,7 @@ impl Engine {
         str_rewrite::rewrite_statement(statement);
         agg_rewrite::rewrite_statement(statement)?;
         window_rewrite::rewrite_statement(statement)?;
+        context_rewrite::rewrite_statement(statement);
         dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(statement);
         type_rewrite::rewrite_statement(statement);

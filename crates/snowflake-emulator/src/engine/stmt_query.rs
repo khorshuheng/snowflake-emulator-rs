@@ -37,6 +37,7 @@ impl Engine {
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
+        context_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         type_rewrite::rewrite_statement(&mut statement);
@@ -253,6 +254,7 @@ impl Engine {
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
             window_rewrite::rewrite_statement(statement)?;
+            context_rewrite::rewrite_statement(statement);
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
             type_rewrite::rewrite_statement(statement);

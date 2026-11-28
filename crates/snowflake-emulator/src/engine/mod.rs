@@ -25,8 +25,8 @@
 //! | pre-parse scanners that work on statement *text* | [`sql_text`] |
 //!
 //! Everything else is a layer the handlers call: `select_rewrite`,
-//! `dml_rewrite`, `str_*`, `num_*`, `dt_*`, `json_*`, `tz_*`, `agg_*`,
-//! `stage*`, `function_parse`, `bindings`, `session`, `variables`.
+//! `dml_rewrite`, `str_*`, `num_*`, `dt_*`, `context_rewrite`, `json_*`, `tz_*`,
+//! `agg_*`, `stage*`, `function_parse`, `bindings`, `session`, `variables`.
 //!
 //! One rule keeps the split honest: a helper with a single caller lives in that
 //! caller's module. A helper moves here when a second module needs it, and then
@@ -44,6 +44,7 @@ pub(crate) mod bool_rewrite;
 mod bool_semantics;
 mod bool_udf;
 mod cast_rewrite;
+mod context_rewrite;
 mod copy_into;
 mod ddl_rewrite;
 mod dml_rewrite;

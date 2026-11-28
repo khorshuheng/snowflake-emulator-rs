@@ -9,7 +9,7 @@
 //! Each expectation is the one the connector test asserted, transcribed by
 //! `tools/port_python_cases.py` (see that script for the extraction rules).
 
-use crate::common::{Harness, rows};
+use crate::common::{Harness, column_names, rows};
 
 /// Value equality, numerically for numbers.
 ///
@@ -915,4 +915,107 @@ async fn numeric_casts_and_pictures_stay_with_the_numeric_layer() {
         NUMERIC_CASTS_AND_PICTURES_STAY_WITH_THE_NUMERIC_LAYER_CASES,
     )
     .await;
+}
+
+/// The six context functions Snowflake accepts without parentheses answer the
+/// same as the parenthesised call, and report the name the user wrote.
+#[tokio::test]
+async fn context_functions_accept_the_bare_form() {
+    let mut harness = harness().await;
+    let user = harness.session().user.clone();
+    check(
+        &mut harness,
+        &[
+            ("SELECT CURRENT_USER", user.as_str()),
+            ("SELECT CURRENT_USER = CURRENT_USER()", "true"),
+            // `LOCALTIME` is the documented alias of `CURRENT_TIME`, so the two
+            // agree inside one statement (they share its timestamp).
+            ("SELECT LOCALTIME = CURRENT_TIME", "true"),
+            ("SELECT LOCALTIME() = CURRENT_TIME()", "true"),
+            ("SELECT LOCALTIMESTAMP IS NOT NULL", "true"),
+            ("SELECT LOCALTIMESTAMP() IS NOT NULL", "true"),
+            (
+                "SELECT SYSTEM$TYPEOF(LOCALTIMESTAMP) = SYSTEM$TYPEOF(LOCALTIMESTAMP())",
+                "true",
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(LOCALTIME) = SYSTEM$TYPEOF(CURRENT_TIME)",
+                "true",
+            ),
+        ],
+    )
+    .await;
+
+    // Snowflake names the column after what was written, not after the call the
+    // word stands for.
+    let result = harness
+        .exec("SELECT CURRENT_USER, LOCALTIME, LOCALTIMESTAMP")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["CURRENT_USER", "LOCALTIME", "LOCALTIMESTAMP"]
+    );
+    // The name survives a derived table, which is where an outer query resolves it.
+    let result = harness.exec("SELECT * FROM (SELECT CURRENT_USER)").await;
+    assert_eq!(column_names(&result), vec!["CURRENT_USER"]);
+
+    // Quoting still means "the column": the bare word is the function only when
+    // it is neither quoted nor qualified.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT x.\"CURRENT_USER\" FROM (SELECT 'col' AS \"CURRENT_USER\") x")
+                .await
+        ),
+        vec![vec!["col"]]
+    );
+
+    // The rest of the context functions do need the parentheses — in Snowflake
+    // too, where a bare `CURRENT_ROLE` is `invalid identifier 'CURRENT_ROLE'`.
+    assert!(
+        harness.try_exec("SELECT CURRENT_ROLE").await.is_err(),
+        "bare CURRENT_ROLE is not a context function in Snowflake"
+    );
+    harness.exec("SELECT CURRENT_ROLE()").await;
+}
+
+/// A definition keeps the statement's text and runs it later, so the bare forms
+/// have to work in a column default and in a `CREATE TABLE … AS` body as well.
+#[tokio::test]
+async fn context_functions_accept_the_bare_form_in_a_definition() {
+    let mut harness = harness().await;
+    let user = harness.session().user.clone();
+    harness
+        .exec(
+            "CREATE TABLE context_defaults \
+             (u VARCHAR DEFAULT CURRENT_USER, ts TIMESTAMP_LTZ DEFAULT LOCALTIMESTAMP)",
+        )
+        .await;
+    harness
+        .exec("INSERT INTO context_defaults VALUES (DEFAULT, DEFAULT)")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT u FROM context_defaults").await),
+        vec![vec![user.clone()]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT ts IS NOT NULL FROM context_defaults")
+                .await
+        ),
+        vec![vec!["true"]]
+    );
+
+    harness
+        .exec("CREATE TABLE context_as AS SELECT CURRENT_USER AS u, LOCALTIME AS t")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT u FROM context_as").await),
+        vec![vec![user]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT t IS NOT NULL FROM context_as").await),
+        vec![vec!["true"]]
+    );
 }

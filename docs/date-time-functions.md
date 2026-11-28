@@ -222,16 +222,27 @@ NULL on any conversion failure [docs].
 | Function | Returns | Notes |
 |---|---|---|
 | `CURRENT_DATE` / `CURRENT_DATE()` | DATE | session-timezone date [docs] |
-| `CURRENT_TIME([precision])` / `CURRENT_TIME` | TIME | alias `LOCALTIME` [docs] |
+| `CURRENT_TIME` / `CURRENT_TIME()` | TIME | alias `LOCALTIME`; no precision argument [backed] |
 | `CURRENT_TIMESTAMP([precision])` / bare | **TIMESTAMP_LTZ** | ignores `TIMESTAMP_TYPE_MAPPING` [docs] |
 | `LOCALTIMESTAMP([precision])` / bare | TIMESTAMP_LTZ | ANSI alias of the above [docs] |
-| `GETDATE()`, `SYSTIMESTAMP()` | TIMESTAMP_LTZ | must have parentheses, no precision argument [docs] |
+| `GETDATE()`, `SYSTIMESTAMP()` | TIMESTAMP_LTZ | must have parentheses, no precision argument [backed] |
 | `SYSDATE()` | **TIMESTAMP_NTZ** in UTC | "despite the name, not a DATE" [docs] |
 
-Today: `CURRENT_DATE`/`CURRENT_TIME` are correct; `CURRENT_TIMESTAMP()` returns
-`timestamp_tz` (wrong — should be LTZ); `GETDATE`/`SYSDATE`/`SYSTIMESTAMP`/
-`LOCALTIMESTAMP` do not exist [backed]. `CURRENT_*` without parentheses works
-because `sqlparser` parses them into `Expr::Function` with no arguments [code].
+Six context functions may be written without parentheses
+(`sql-reference/functions-context`): `CURRENT_DATE`, `CURRENT_TIME`,
+`CURRENT_TIMESTAMP`, `CURRENT_USER`, `LOCALTIME`, `LOCALTIMESTAMP`. Every other
+one — `CURRENT_ROLE`, `CURRENT_DATABASE`, `GETDATE`, `SYSDATE`, … — is an
+ordinary identifier there, so `SELECT CURRENT_ROLE` is `invalid identifier
+'CURRENT_ROLE'` [docs]. This emulator answers the same six bare [backed]:
+`sqlparser` already reads `CURRENT_DATE`/`CURRENT_TIME`/`CURRENT_TIMESTAMP` and
+`LOCALTIME`/`LOCALTIMESTAMP` as niladic calls, and `engine/context_rewrite.rs`
+turns the one word that does not — `CURRENT_USER` — into the call it stands for,
+keeping the written spelling as the output column name. `LOCALTIME` becomes
+`CURRENT_TIME`, so `LOCALTIME(3)` is refused exactly where `CURRENT_TIME(3)` is.
+A quoted or qualified name is still the column: `"CURRENT_USER"` and
+`t.CURRENT_USER` read it. The remaining names fail with the planner's wording
+(`Schema error: No field named current_role`) rather than Snowflake's
+`invalid identifier`.
 
 ### 2.7 `CONVERT_TIMEZONE`
 
