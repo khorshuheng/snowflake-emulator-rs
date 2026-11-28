@@ -45,11 +45,15 @@
 //! `a` and `t.a` are two different texts that plan to one qualified name.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
-use datafusion::sql::sqlparser::ast::{Expr, Ident, Query, Select, SelectItem, SetExpr, Statement};
+use datafusion::sql::sqlparser::ast::{
+    Expr, GroupByExpr, Ident, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, Visit,
+    visit_expressions,
+};
 
+use crate::error::EmulatorError;
 use crate::model::ident::quote;
-use crate::model::types::snowflake_name;
 
 /// Original text of every unnamed projection in `body`, in traversal order.
 ///
@@ -175,18 +179,35 @@ const INTERNAL_PREFIX: &str = "__sfproj_";
 pub fn unique_projection_aliases(
     statement: &mut Statement,
     alias_display: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut names = UniqueProjectionNames::default();
+) -> Result<HashMap<String, String>, EmulatorError> {
+    let mut names = HashMap::new();
+    let mut counter = 0usize;
     match statement {
-        Statement::Query(query) => names.body(&mut query.body, alias_display),
+        Statement::Query(query) => {
+            query_body(
+                query,
+                alias_display,
+                &mut names,
+                &mut counter,
+                Unnamed::Internal,
+                true,
+            )?;
+        }
         Statement::Insert(insert) => {
             if let Some(source) = insert.source.as_mut() {
-                names.body(&mut source.body, alias_display);
+                query_body(
+                    source,
+                    alias_display,
+                    &mut names,
+                    &mut counter,
+                    Unnamed::Internal,
+                    true,
+                )?;
             }
         }
         _ => {}
     }
-    names.display
+    Ok(names)
 }
 
 /// [`unique_projection_aliases`] for a bare query, which is what `CREATE TABLE
@@ -194,95 +215,268 @@ pub fn unique_projection_aliases(
 pub fn unique_query_projection_aliases(
     query: &mut Query,
     alias_display: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut names = UniqueProjectionNames::default();
-    names.body(&mut query.body, alias_display);
-    names.display
+) -> Result<HashMap<String, String>, EmulatorError> {
+    let mut names = HashMap::new();
+    let mut counter = 0usize;
+    query_body(
+        query,
+        alias_display,
+        &mut names,
+        &mut counter,
+        Unnamed::Internal,
+        true,
+    )?;
+    Ok(names)
 }
 
-#[derive(Debug, Default)]
-struct UniqueProjectionNames {
-    /// The name the client sees, keyed by the internal name the plan carries.
-    display: HashMap<String, String>,
-    /// Statement-wide, so a set operation's branches cannot reuse a name: the
-    /// union's output fields *are* its first branch's names.
-    counter: usize,
+/// Name the output columns of a body an outer query resolves before planning,
+/// accumulated into a statement's shared `names`.
+pub(crate) fn unique_nested_query(
+    query: &mut Query,
+    aliases: &HashMap<String, String>,
+    names: &mut HashMap<String, String>,
+    counter: &mut usize,
+) -> Result<(), EmulatorError> {
+    query_body(query, aliases, names, counter, Unnamed::Text, false)
 }
 
-impl UniqueProjectionNames {
-    fn body(&mut self, body: &mut SetExpr, alias_display: &HashMap<String, String>) {
-        match body {
-            SetExpr::Select(select) => self.select(select, alias_display),
-            // A parenthesised branch keeps its own query clauses, so it is walked
-            // for its body rather than planned: `(SELECT 1, 1 ORDER BY 1)`.
-            SetExpr::Query(query) => self.body(&mut query.body, alias_display),
-            SetExpr::SetOperation { left, right, .. } => {
-                self.body(left, alias_display);
-                self.body(right, alias_display);
-            }
-            _ => {}
-        }
+/// One query: its body's projection names, then the `ORDER BY` that refers to
+/// them.
+fn query_body(
+    query: &mut Query,
+    aliases: &HashMap<String, String>,
+    names: &mut HashMap<String, String>,
+    counter: &mut usize,
+    unnamed: Unnamed,
+    fold: bool,
+) -> Result<(), EmulatorError> {
+    let repeated = body(&mut query.body, aliases, names, counter, unnamed, fold)?;
+    let order_by = query
+        .order_by
+        .as_ref()
+        .and_then(|order_by| match &order_by.kind {
+            OrderByKind::Expressions(expressions) => Some(expressions),
+            OrderByKind::All(_) => None,
+        });
+    if let Some(expressions) = order_by
+        && let Some(name) = ambiguous_reference(expressions, &repeated)
+    {
+        return Err(ambiguous(name));
     }
+    Ok(())
+}
 
-    fn select(&mut self, select: &mut Select, alias_display: &HashMap<String, String>) {
-        let mut taken: HashSet<String> = HashSet::new();
-        // The rendered name of each bare column already seen. A bare column keeps
-        // its qualifier, so only a repeated name is known to collide: `a` and
-        // `t.a` render differently and are left to the planner.
-        let mut columns: HashSet<String> = HashSet::new();
-        for item in &mut select.projection {
-            // A rewrite restored the expression text as this projection's alias;
-            // Snowflake reports an expression-derived name upper-cased. A user's
-            // own alias is in `alias_display` and keeps its spelling.
-            if let SelectItem::ExprWithAlias { expr, alias } = item
-                && !is_internal_name(&alias.value)
-                && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-                && !alias_display.contains_key(&alias.value.to_lowercase())
-            {
-                alias.value = folded_name(&alias.value);
-            }
-            match item {
-                SelectItem::ExprWithAlias { alias, .. } => {
-                    let name = alias.value.clone();
-                    if taken.insert(name.clone()) {
-                        continue;
-                    }
-                    let unique = free_name(&mut taken, |suffix| format!("{name}:{suffix}"));
-                    *alias = quote(&unique);
-                    // The first copy's name is rendered by `ResultColumn::from_arrow`,
-                    // so the repeated copies are spelled the same way.
-                    let display = alias_display
-                        .get(&name.to_lowercase())
-                        .cloned()
-                        .unwrap_or_else(|| snowflake_name(&name));
-                    self.display.insert(unique, display);
+/// The statement-wide walk: one counter, so a set operation's branches cannot
+/// reuse an internal name — the union's output fields *are* its first branch's.
+///
+/// Returns the output names that repeat in the leftmost branch, which is the one
+/// a query-level `ORDER BY` refers to.
+fn body(
+    expr: &mut SetExpr,
+    aliases: &HashMap<String, String>,
+    names: &mut HashMap<String, String>,
+    counter: &mut usize,
+    unnamed: Unnamed,
+    fold: bool,
+) -> Result<HashMap<String, String>, EmulatorError> {
+    match expr {
+        SetExpr::Select(select) => {
+            unique_projection(select, aliases, names, counter, unnamed, fold)
+        }
+        // A parenthesised branch keeps its own query clauses, so it is walked for
+        // its body rather than planned: `(SELECT 1, 1 ORDER BY 1)`.
+        SetExpr::Query(query) => {
+            query_body(query, aliases, names, counter, unnamed, fold)?;
+            Ok(HashMap::new())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            let repeated = body(left, aliases, names, counter, unnamed, fold)?;
+            body(right, aliases, names, counter, unnamed, fold)?;
+            Ok(repeated)
+        }
+        _ => Ok(HashMap::new()),
+    }
+}
+
+/// How an unnamed projection is named in the plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unnamed {
+    /// `__sfproj_<n>`, with the SQL text as the name the client sees.
+    Internal,
+    /// The SQL text itself: a derived table, a CTE and a view body are named
+    /// before planning because an outer query resolves those names.
+    Text,
+}
+
+/// Give `select`'s output columns names that are unique within it, recording the
+/// name the client should see for every copy that needed a suffix.
+///
+/// `fold` upper-cases an alias a rewrite restored from the expression text (see
+/// [`folded_name`]); a nested body is left alone, because its aliases are
+/// lower-cased by `lowercase_quoted_identifiers` and folded back up by
+/// [`snowflake_name`] at the wire.
+pub(crate) fn unique_projection(
+    select: &mut Select,
+    aliases: &HashMap<String, String>,
+    names: &mut HashMap<String, String>,
+    counter: &mut usize,
+    unnamed: Unnamed,
+    fold: bool,
+) -> Result<HashMap<String, String>, EmulatorError> {
+    let mut taken: HashSet<String> = HashSet::new();
+    // The output names that occur more than once, by their case-folded spelling.
+    // Only an alias or a bare column can be referred to by name, so only those
+    // are collected.
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut repeated: HashMap<String, String> = HashMap::new();
+    // The rendered name of each bare column already seen. A bare column keeps its
+    // qualifier, so only a repeated name is known to collide: `a` and `t.a`
+    // render differently and are left to the planner.
+    let mut columns: HashSet<String> = HashSet::new();
+    for item in &mut select.projection {
+        if fold
+            && let SelectItem::ExprWithAlias { expr, alias } = item
+            && !is_internal_name(&alias.value)
+            && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            && !aliases.contains_key(&alias.value.to_lowercase())
+        {
+            alias.value = folded_name(&alias.value);
+        }
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => {
+                let name = alias.value.clone();
+                note_name(&name, aliases, &mut seen_names, &mut repeated);
+                if taken.insert(name.clone()) {
+                    continue;
                 }
-                SelectItem::UnnamedExpr(expr) => {
-                    if let Some(text) = bare_column(expr)
-                        && columns.insert(text.clone())
-                    {
-                        taken.insert(last_part(&text).to_lowercase());
+                let unique = free_name(&mut taken, |suffix| format!("{name}:{suffix}"));
+                *alias = quote(&unique);
+                names.insert(unique.to_lowercase(), display_of(&name, aliases));
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                if let Some(text) = bare_column(expr) {
+                    let column = last_part(&text);
+                    note_name(&column, aliases, &mut seen_names, &mut repeated);
+                    if columns.insert(text.clone()) {
+                        taken.insert(column.to_lowercase());
                         continue;
                     }
-                    let internal = loop {
-                        let candidate = format!("{INTERNAL_PREFIX}{}", self.counter);
-                        self.counter += 1;
-                        if taken.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                    };
-                    self.display.insert(internal.clone(), expression_text(expr));
+                    // A repeated column keeps its qualifier nowhere, so it takes an
+                    // internal name: an alias made of its own name would collide
+                    // again once the storage spelling is lower-cased.
+                    let internal = next_internal(counter, &mut taken);
+                    names.insert(internal.to_lowercase(), display_of(&column, aliases));
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),
                         alias: quote(&internal),
                     };
+                    continue;
                 }
-                // `*` and `t.*` are expanded before this pass, and a wildcard's
-                // columns carry their own qualifiers.
-                _ => {}
+                let (unique, display) = match unnamed {
+                    Unnamed::Internal => {
+                        (next_internal(counter, &mut taken), expression_text(expr))
+                    }
+                    Unnamed::Text => {
+                        let text = expression_text(expr);
+                        let unique = if taken.insert(text.clone()) {
+                            text.clone()
+                        } else {
+                            free_name(&mut taken, |suffix| format!("{text}:{suffix}"))
+                        };
+                        (unique, text)
+                    }
+                };
+                names.insert(unique.to_lowercase(), display);
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: quote(&unique),
+                };
+            }
+            // `*` and `t.*` are expanded before this pass, and a wildcard's
+            // columns carry their own qualifiers.
+            _ => {}
+        }
+    }
+    // A repeated name is legal until something refers to it by name, which
+    // Snowflake rejects: `SELECT 1 AS x, 2 AS x ORDER BY x` is `002028 (42601)
+    // ambiguous column name 'X'`. `GROUP BY ALL` and `ORDER BY ALL` take
+    // positions, so they never appear here as references.
+    if !repeated.is_empty() {
+        if let GroupByExpr::Expressions(expressions, _) = &select.group_by
+            && let Some(name) = ambiguous_reference(expressions, &repeated)
+        {
+            return Err(ambiguous(name));
+        }
+        for clause in [select.having.as_ref(), select.qualify.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = ambiguous_reference(clause, &repeated) {
+                return Err(ambiguous(name));
             }
         }
     }
+    Ok(repeated)
+}
+
+/// The next `__sfproj_<n>` that `taken` does not already hold, inserted into it.
+fn next_internal(counter: &mut usize, taken: &mut HashSet<String>) -> String {
+    loop {
+        let candidate = format!("{INTERNAL_PREFIX}{}", *counter);
+        *counter += 1;
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+/// Record one output name, keeping the spelling of the first repeat.
+fn note_name(
+    name: &str,
+    aliases: &HashMap<String, String>,
+    seen: &mut HashSet<String>,
+    repeated: &mut HashMap<String, String>,
+) {
+    let key = name.to_lowercase();
+    if seen.insert(key.clone()) {
+        return;
+    }
+    repeated
+        .entry(key)
+        .or_insert_with(|| display_of(name, aliases));
+}
+
+/// The first bare identifier in `clause` that names a repeated output column.
+///
+/// A qualified reference (`t.a`) is a column, not an output name, so it is left
+/// alone.
+fn ambiguous_reference<V: Visit>(clause: &V, repeated: &HashMap<String, String>) -> Option<String> {
+    visit_expressions(clause, |expr| match expr {
+        Expr::Identifier(ident) => match repeated.get(&ident.value.to_lowercase()) {
+            Some(display) => ControlFlow::Break(display.clone()),
+            None => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    })
+    .break_value()
+}
+
+fn ambiguous(name: String) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002028",
+        sql_state: "42601",
+        message: format!("ambiguous column name '{name}'"),
+    }
+}
+
+/// The name the client sees for a copy of `name`: the user's own spelling when
+/// they wrote one, otherwise the expression text upper-cased, which is what live
+/// reports (`SELECT 'hello world'` is `'HELLO WORLD'`).
+fn display_of(name: &str, aliases: &HashMap<String, String>) -> String {
+    aliases
+        .get(&name.to_lowercase())
+        .cloned()
+        .unwrap_or_else(|| folded_name(name))
 }
 
 /// The first name `candidate` yields that is not in `taken`, inserted before

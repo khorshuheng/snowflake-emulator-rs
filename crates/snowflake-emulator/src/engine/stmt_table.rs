@@ -228,9 +228,11 @@ impl Engine {
             // `upper(t.g)`, so the statement failed with "No field named upper".
             let mut statement = Statement::Query(query.clone());
             let mut alias_display = crate::model::ident::alias_display(&statement);
-            let registered =
+            let rewrites =
                 Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
-            let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+            let _temporary =
+                select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
+            alias_display.extend(rewrites.names);
             let Statement::Query(mut query) = statement else {
                 unreachable!("a CREATE TABLE AS query rewrites to a query")
             };
@@ -252,7 +254,7 @@ impl Engine {
             alias_display.extend(query_names::unique_query_projection_aliases(
                 &mut query,
                 &alias_display,
-            ));
+            )?);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(
                     session,

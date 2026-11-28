@@ -179,8 +179,10 @@ impl Engine {
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
         let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
-        let registered = Box::pin(select_rewrite::rewrite_statement(session, statement)).await?;
-        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+        let rewrites = Box::pin(select_rewrite::rewrite_statement(session, statement)).await?;
+        let _temporary =
+            select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
+        alias_display.extend(rewrites.names);
         crate::model::ident::lowercase_quoted_identifiers(statement);
         self.rewrite_row_sources(session, statement).await;
         Box::pin(udf_rewrite::expand(session, statement)).await?;
@@ -197,7 +199,7 @@ impl Engine {
         alias_display.extend(query_names::unique_projection_aliases(
             statement,
             &alias_display,
-        ));
+        )?);
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);

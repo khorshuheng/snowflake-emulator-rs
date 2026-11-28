@@ -96,7 +96,13 @@ impl Engine {
                     ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
             };
-            if let Some(display) = alias_display.get(field.name()) {
+            // A name a body invented for the plan is keyed by its storage
+            // (lower-cased) spelling, while a top-level one keeps the case the
+            // rewrite wrote, so both spellings are tried.
+            if let Some(display) = alias_display
+                .get(field.name())
+                .or_else(|| alias_display.get(&field.name().to_lowercase()))
+            {
                 column.name = display.clone();
             } else if let Some(display) = self
                 .view_output_display(session, qualifier, field.name())

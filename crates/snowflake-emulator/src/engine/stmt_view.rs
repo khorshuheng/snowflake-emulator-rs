@@ -87,7 +87,7 @@ impl Engine {
         };
         let query = *query;
         // The user's own aliases, before any rewrite invents one.
-        let alias_display = crate::model::ident::alias_display_in_query(&query);
+        let mut alias_display = crate::model::ident::alias_display_in_query(&query);
         let sql = query.to_string();
         // Validate the body through the same rewrite chain a top-level `SELECT`
         // runs (predicates, casts, the function families), so a definition
@@ -97,9 +97,10 @@ impl Engine {
         // Kept for the type pass below, which records the same body's types.
         let validated_query = query.clone();
         let mut statement = Statement::Query(Box::new(query));
-        let registered =
-            Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
-        let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
+        let rewrites = Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
+        let _temporary =
+            select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
+        alias_display.extend(rewrites.names);
         let planned_columns = match &statement {
             Statement::Query(query) => {
                 match select_rewrite::query_output_columns(session, query, &Default::default())

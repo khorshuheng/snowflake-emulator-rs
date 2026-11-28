@@ -1282,12 +1282,16 @@ rewrites follow the documentation under `sql-reference/constructs`:
   the source text exactly (`SELECT 1+1` reports `1+1`), while this reads the
   expression back from the parsed statement and re-renders it (`1 + 1`).
 - A select list may repeat a name (`SELECT 1, 1`, `SELECT a, a FROM t`,
-  `SELECT SUM(1), SUM(1)`), and every copy is reported under that name. The plan
+  `SELECT SUM(1), SUM(1)`), and every copy is reported under that name. A derived
+  table, a CTE and a view body may too (`SELECT * FROM (SELECT 1, 1)`). The plan
   carries an internal name instead — `__sfproj_0`, `a:1` — because DataFusion
   rejects a projection whose expression names repeat, and `engine/query_names.rs`
-  restores the client-visible name from a map alongside `cursor.description`.
-  One gap remains: a bare column against a qualified one (`SELECT a, t.a`) is
-  still rejected as a duplicate.
+  restores the client-visible name from a map alongside `cursor.description`. A
+  reference to a repeated name is refused, as live refuses it:
+  `SELECT 1 AS a, 2 AS a ORDER BY a` is `002028 (42601) ambiguous column name
+  'A'` (`ORDER BY ALL` and a positional `ORDER BY` name no column, so both are
+  fine). One gap remains: a bare column against a qualified one (`SELECT a, t.a`
+  from a single table) is still rejected as a duplicate.
 - `CREATE TABLE … AS` and `CREATE VIEW` store one column per name, so they take
   the names from an explicit column list or from the select list, and reject a
   select list that does not supply them: an unaliased expression is
