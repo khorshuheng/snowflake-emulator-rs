@@ -233,9 +233,15 @@ impl Engine {
             // decimal whose precision equals its scale.
             LogicalExpr::Literal(value, _) => literal_value_type(value)
                 .map(|snowflake_type| DeclaredColumn::new("literal", snowflake_type)),
-            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
-                Box::pin(self.declared_expression(session, &cast.expr)).await
-            }
+            // A cast to text re-declares its own type. Inheriting the argument's
+            // made `CAST(1 AS VARCHAR)` report `NUMBER` — `fixed` on the wire —
+            // while the Arrow array carried text, so the result was rejected
+            // instead of returned. A declared length comes from the
+            // `sf_str_check_length` wrapper `CAST(x AS VARCHAR(n))` becomes, which
+            // is a scalar function, not this arm.
+            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => Some(
+                DeclaredColumn::new("cast", SnowflakeType::Text { length: None }),
+            ),
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
                 // The `VARCHAR(n)` guard keeps the declared length: it is the

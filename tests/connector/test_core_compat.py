@@ -132,6 +132,26 @@ def test_wide_number_arrow_keeps_precision(connection):
 
 
 
+def test_a_cast_to_text_declares_text(connection):
+    """`CAST(<non-text> AS VARCHAR)` reports TEXT, not the argument's type.
+
+    The declared type is what the driver parses the value string with, so
+    inheriting the argument's `NUMBER` declared a `fixed` column that carried
+    text — the result was rejected instead of returned (`CAST(1 AS VARCHAR)` and
+    `CAST(1.5 AS VARCHAR)` both failed).
+    """
+    cursor = connection.cursor()
+    for sql in ("SELECT CAST(1 AS VARCHAR)", "SELECT CAST(1.5 AS VARCHAR)"):
+        cursor.execute(sql)
+        assert cursor.fetchall() == [("1" if "1.5" not in sql else "1.5",)], sql
+        assert cursor.description[0][1] == 2, sql  # TEXT
+    # A bounded cast keeps its declared length.
+    cursor.execute("SELECT CAST(1 AS VARCHAR(5))")
+    assert cursor.fetchall() == [("1",)]
+    assert cursor.description[0][1] == 2
+    assert cursor.description[0][3] == 5
+
+
 def test_duplicate_projection_names_reach_the_client(connection):
     """A select list may repeat a name, and every copy reaches the client.
 
