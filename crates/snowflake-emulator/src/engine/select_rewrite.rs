@@ -1693,7 +1693,7 @@ async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
 ///   SELECT t.id …` would return NULL for every row instead of failing.
 pub fn recursive_view_body(
     view: &str,
-    columns: &[Ident],
+    columns: &[String],
     query: Query,
 ) -> Result<Query, EmulatorError> {
     if columns.is_empty() {
@@ -1751,7 +1751,10 @@ pub fn recursive_view_body(
             )));
         }
     };
-    if let SetExpr::Select(select) = anchor.as_ref() {
+    let cte_name = ident::quote(view);
+    // A branch may itself be parenthesised (`AS ((SELECT …) UNION ALL …)`), and
+    // the checks below are per `SELECT`: look through the nesting.
+    if let Some(select) = branch_select(anchor.as_mut()) {
         for (index, item) in select.projection.iter().enumerate() {
             let expr = match item {
                 SelectItem::UnnamedExpr(expr) => expr,
@@ -1761,7 +1764,7 @@ pub fn recursive_view_body(
             if matches!(expr, Expr::Value(value) if value.value == Value::Null) {
                 let column = columns
                     .get(index)
-                    .map(|column| column.value.clone())
+                    .cloned()
                     .unwrap_or_else(|| format!("#{index}"));
                 return Err(EmulatorError::Unsupported(format!(
                     "the anchor branch of recursive view '{view}' leaves column '{column}' untyped \
@@ -1771,19 +1774,20 @@ pub fn recursive_view_body(
             }
         }
     }
-    if let SetExpr::Select(select) = recursive.as_mut() {
+    if let Some(select) = branch_select(recursive.as_mut()) {
         for (index, item) in select.projection.iter_mut().enumerate() {
             let Some(column) = columns.get(index) else {
                 break;
             };
+            let column = ident::quote(column);
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),
-                        alias: column.clone(),
+                        alias: column,
                     };
                 }
-                SelectItem::ExprWithAlias { alias, .. } => *alias = column.clone(),
+                SelectItem::ExprWithAlias { alias, .. } => *alias = column,
                 _ => {}
             }
         }
@@ -1795,7 +1799,6 @@ pub fn recursive_view_body(
         .take()
         .map(|with| with.cte_tables)
         .unwrap_or_default();
-    let cte_name = Ident::new(view);
     let mut outer = plain_select();
     outer.projection = vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
     outer.from = vec![TableWithJoins {
@@ -1819,9 +1822,8 @@ pub fn recursive_view_body(
             name: cte_name,
             columns: columns
                 .iter()
-                .cloned()
                 .map(|name| TableAliasColumnDef {
-                    name,
+                    name: ident::quote(name),
                     data_type: None,
                 })
                 .collect(),
@@ -1848,6 +1850,16 @@ pub fn recursive_view_body(
         format_clause: None,
         pipe_operators: Vec::new(),
     })
+}
+
+/// The `SELECT` a branch of a recursive view's body amounts to, looking through
+/// the parentheses the body may wrap it in.
+fn branch_select(branch: &mut SetExpr) -> Option<&mut Select> {
+    match branch {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query) => branch_select(query.body.as_mut()),
+        _ => None,
+    }
 }
 
 /// Replace a reference to a view with the view's own query.
@@ -1953,8 +1965,10 @@ async fn expand_view(
     };
     // A `WITH` binding shadows a view of the same name, which is how a recursive
     // view is stored: `WITH RECURSIVE v (…) AS (…) SELECT * FROM v`. Expanding the
-    // name against the catalog would expand the view into itself.
-    if scope.cte_columns(&last_ident_key(name)).is_some() {
+    // name against the catalog would expand the view into itself. Only an
+    // unqualified name can be a binding: `db.sch.v` is the view, whatever `v`
+    // names in the enclosing `WITH`.
+    if name.0.len() == 1 && scope.cte_columns(&last_ident_key(name)).is_some() {
         return Ok(false);
     }
     let parts = object_name_parts(name);
@@ -1998,7 +2012,10 @@ async fn expand_view(
     let mut alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
-            name: Ident::new(last_ident_key(name)),
+            // Quoted: the inlined body is re-serialised for the planner, and a
+            // view whose name is not a bare identifier (`"my view"`) would
+            // otherwise produce a derived-table alias that does not parse.
+            name: ident::quote(&last_ident_key(name)),
             columns: Vec::new(),
             at: None,
         })

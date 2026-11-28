@@ -1354,6 +1354,29 @@ async fn a_view_body_can_define_and_read_a_cte() {
         vec![vec!["e"], vec!["s"]]
     );
 
+    // A qualified reference is never a binding: `db.sch.v` is the view even when
+    // the query also binds `v`.
+    harness
+        .exec("CREATE OR REPLACE VIEW real_view AS SELECT region FROM sales")
+        .await;
+    let result = harness
+        .exec(
+            "WITH real_view AS (SELECT 'x' AS region) \
+             SELECT * FROM emulator_db.public.real_view ORDER BY region",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        // Every `sales` row, including the second `n`.
+        vec![vec!["e"], vec!["n"], vec!["n"], vec!["s"]],
+        "a qualified name must not be read as the CTE"
+    );
+    // The unqualified one is the CTE, as in Snowflake.
+    let result = harness
+        .exec("WITH real_view AS (SELECT 'x' AS region) SELECT * FROM real_view")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["x"]]);
+
     // A CTE whose name is also a table's: the binding wins, in the view body and
     // in a plain query alike (`sql-reference/constructs/with`).
     harness
@@ -1455,6 +1478,32 @@ async fn recursive_views_are_recursive_ctes() {
     assert_eq!(
         rows(&harness.exec("SELECT * FROM batch_chain ORDER BY n").await),
         vec![vec!["1"], vec!["2"]]
+    );
+
+    // A name that needs quoting survives: the stored definition is re-parsed on
+    // every read, so both the view's name and the CTE's column names are quoted.
+    harness
+        .exec(
+            "CREATE RECURSIVE VIEW \"My View\" (\"N\") AS \
+             (SELECT 1 UNION ALL SELECT \"N\" + 1 FROM \"My View\" WHERE \"N\" < 2)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"My View\" ORDER BY 1").await),
+        vec![vec!["1"], vec!["2"]]
+    );
+
+    // The anchor check looks through the parentheses a branch may be wrapped in.
+    let error = harness
+        .try_exec(
+            "CREATE RECURSIVE VIEW paren_null (n, m) AS \
+             ((SELECT 1, NULL) UNION ALL SELECT n + 1, m FROM paren_null WHERE n < 2)",
+        )
+        .await
+        .expect_err("a parenthesised bare NULL anchor must be rejected too");
+    assert!(
+        error.to_string().contains("cast it"),
+        "unexpected error: {error}"
     );
 
     // The view is replaced like any other, and a column list that disagrees with

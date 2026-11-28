@@ -2077,10 +2077,13 @@ impl Engine {
         // rest of creation (column derivation, qualification, validation) sees an
         // ordinary body that reads a CTE.
         if recursive_view {
+            // The CTE maps its columns by position, and the rest of the engine
+            // addresses a quoted name by its lower-case storage form, so the
+            // wrapper is built from that form rather than the spelling.
             let columns = create
                 .columns
                 .iter()
-                .map(|column| column.name.clone())
+                .map(|column| column.name.value.to_lowercase())
                 .collect::<Vec<_>>();
             query = select_rewrite::recursive_view_body(&name, &columns, query)?;
         }
@@ -5582,9 +5585,12 @@ impl Engine {
         // A row source bound by `WITH` is not the catalog table of the same name:
         // its offsets would have to come from the CTE's own body, which this pass
         // does not visit, so it is left alone rather than expanded from the table.
-        if scope
-            .cte_columns(&ast_helpers::last_ident_key(&name))
-            .is_some()
+        // Only an unqualified name can be a binding, so `db.sch.t` is the table
+        // whatever `t` names in the enclosing `WITH`.
+        if name.0.len() == 1
+            && scope
+                .cte_columns(&ast_helpers::last_ident_key(&name))
+                .is_some()
         {
             return context;
         }
