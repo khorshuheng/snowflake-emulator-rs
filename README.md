@@ -1296,7 +1296,7 @@ rewrites follow the documentation under `sql-reference/constructs`:
 
 ## Tests
 
-Rust-side (engine in-process, ~1015 tests in ~4 s):
+Rust-side (engine in-process, 1037 tests in ~4 s):
 
 ```bash
 make setup-nextest   # once per machine; `pacman -S cargo-nextest` is quicker
@@ -1304,12 +1304,16 @@ make test            # cargo-nextest
 cargo test --all-targets
 ```
 
-`make test` runs the suite under [cargo-nextest](https://nexte.st), which
-schedules individual tests across the sixteen integration binaries instead of
-running one binary after another: ~4 s against ~8 s, because `cargo test` pays
-each binary's slowest test in turn. Neither runner sees a doctest here — every
-fence in the source is tagged `sql` — so nothing moved out of the suite, and
-`cargo test --all-targets` remains the plain-runner reference.
+`make test` runs the suite under [cargo-nextest](https://nexte.st), which runs
+each test in its own process. The suite is a single integration binary
+(`tests/it/main.rs` plus one module per topic), so the two runners are now within
+noise of each other — `cargo test --all-targets` 3.5 s against nextest's 4.0 s —
+and nextest's remaining advantage is isolation: a hard crash costs one test
+rather than the run. Before the merge it was one binary per topic file, and
+`cargo test` paid each binary's slowest test in turn: 42 s against ~4 s. Neither
+runner sees a doctest here — every fence in the source is tagged `sql` — so
+nothing moved out of the suite, and `cargo test --all-targets` remains the
+plain-runner reference.
 
 Both runners give a test thread the default 2 MiB stack, and a debug build needs
 more than that: a `MERGE` or an `ALTER TABLE` chain reached ~2.0 MB of planner
@@ -1368,13 +1372,13 @@ error mapping, and multi-session temporary tables. `pytest-xdist` runs one worke
 `AGENTS.md` records which behaviour belongs in which suite; the short version is
 that SQL semantics go in Rust and the client side of the wire goes in Python.
 
-Session coverage lives in `crates/snowflake-emulator/tests/session.rs`
+Session coverage lives in `crates/snowflake-emulator/tests/it/session.rs`
 (token validation, renewal, idle and absolute expiry, capacity eviction,
 ephemeral sessions, path-component validation, namespace cascades) and
-`tests/http_session.rs` (credential check, token gating over HTTP, result
+`tests/it/http_session.rs` (credential check, token gating over HTTP, result
 ownership, SQL API auth and per-request sessions).
 
-Stage coverage lives in `crates/snowflake-emulator/tests/stage.rs` and drives the
+Stage coverage lives in `crates/snowflake-emulator/tests/it/stage.rs` and drives the
 engine directly: it asserts the `PUT`/`GET` transfer payloads, plays the driver's
 part by copying files in and out of `stageInfo.location`, and covers `LIST`,
 `REMOVE`, `COPY INTO` (CSV, gzipped CSV, Parquet, `FILES`/`PATTERN`/`ON_ERROR`,

@@ -173,7 +173,7 @@ lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
 | Signature parsing for `DROP`/`DESCRIBE`/`ALTER` | `engine/function_parse.rs` |
 | `StatementKind` entries | `model/result.rs:63` (`CreateFunction`, `DropFunction`, `ShowFunctions`, `DescribeFunction`) |
 | `INFORMATION_SCHEMA` rows | `catalog/information_schema.rs:25` (the `InfoSchemaView` enum) |
-| Tests | `crates/snowflake-emulator/tests/udf.rs` (DDL/metadata), module unit tests in each new file |
+| Tests | `crates/snowflake-emulator/tests/it/udf.rs` (DDL/metadata), module unit tests in each new file |
 | This document | `docs/user-defined-functions.md` |
 
 Reused rather than rebuilt: `ast_helpers::function_expr` (`engine/ast_helpers.rs:18`)
@@ -552,7 +552,7 @@ missing, not a parser error and not silence:
 
 ## 10. Tests
 
-Rust only (`crates/snowflake-emulator/tests/udf.rs`), driving `Engine::execute`
+Rust only (`crates/snowflake-emulator/tests/it/udf.rs`), driving `Engine::execute`
 as the other suites do. Sixty engine-level cases are in place for P1–P5,
 including the state-lifecycle ones the review asked for (dropped schema, reserved
 dot-name, trailing comment, current-schema default, missing namespace, quoted

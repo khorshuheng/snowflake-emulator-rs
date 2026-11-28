@@ -10,11 +10,10 @@
 //! The rules themselves, and which of them come from the documentation rather
 //! than a live account, are in `docs/transactions.md`.
 
-mod common;
 
 use std::time::Duration;
 
-use common::{Harness, column_names, exec_on, rows, try_exec_on};
+use crate::common::{Harness, column_names, exec_on, rows, try_exec_on};
 use snowflake_emulator::model::result::QueryResult;
 
 /// Snowflake answers every TCL statement with one `status` row.

@@ -4,9 +4,8 @@
 //! trip per statement. The wire-level halves of those tests (cursor.description
 //! types, driver error mapping, rowcount) stay in Python.
 
-mod common;
 
-use common::{Harness, rows};
+use crate::common::{Harness, rows};
 
 /// Compare one result cell, numerically for numbers.
 fn same_cell(actual: &str, expected: &str) -> bool {

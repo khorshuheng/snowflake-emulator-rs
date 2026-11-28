@@ -4,10 +4,11 @@
 //! millisecond. Wire behaviour (types, error mapping, sessions, file transfer)
 //! lives in `tests/connector/` instead.
 
-// Each test binary compiles this module, so not every helper is used everywhere.
+// The suite is one binary, so every helper here is compiled by every run, and
+// the topic modules use different subsets of it.
 #![allow(
     dead_code,
-    reason = "every test binary compiles this module and uses a different subset"
+    reason = "the topic modules share this module and use different subsets"
 )]
 
 use std::sync::Arc;

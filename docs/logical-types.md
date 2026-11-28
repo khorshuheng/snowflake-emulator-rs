@@ -9,7 +9,7 @@ Sources and evidence markers:
 - **[docs]** — verified on `docs.snowflake.com` (page named; every page cited was
   fetched with `.pi/skills/snowflake-docs/scripts/sf-doc` and read).
 - **[probe]** — observed by running a statement through the engine in
-  `crates/snowflake-emulator/tests/logical_types.rs`, which is the regression
+  `crates/snowflake-emulator/tests/it/logical_types.rs`, which is the regression
   test for the claim.
 - **[live]** — observed on a live Snowflake account (key-pair auth, `PUBLIC`
   role, `COMPUTE_WH`), by running the same statements the tests run and diffing
@@ -153,7 +153,7 @@ list, so `BOOLAND_AGG('yes')` is `TRUE` (`docs/aggregate-functions.md`).
 
 The three-valued logic of the *operators* is already DataFusion's, and every row
 of `sql-reference/ternary-logic`'s tables is exercised in
-`tests/logical_types.rs`: `TRUE AND NULL` → NULL, `FALSE AND NULL` → FALSE,
+`tests/it/logical_types.rs`: `TRUE AND NULL` → NULL, `FALSE AND NULL` → FALSE,
 `TRUE OR NULL` → TRUE, `FALSE OR NULL` → NULL, `NOT (C OR NULL)` → FALSE/TRUE/NULL
 for TRUE/FALSE/NULL, and `IFF(NULL, …)` → the else branch.
 
@@ -361,7 +361,7 @@ The temporal class follows the *fractional precision*, also measured live:
 An aggregate's output is a derived column, so `SYSTEM$TYPEOF(COUNT(*))`,
 `(COUNT_IF(...))`, `(SUM(x))` and `(AVG(x))` resolve through the aggregate's own
 rule (`NUMBER(18,0)`, `NUMBER(13,0)`, `NUMBER(22,2)`, `NUMBER(28,8)` for the
-columns used in `tests/logical_types.rs`). Their `SB` class is the accumulator's
+columns used in `tests/it/logical_types.rs`). Their `SB` class is the accumulator's
 width in live (`SB8`/`SB16`), which the emulator reports as `SB1` — same
 limitation as a column read.
 
@@ -456,7 +456,7 @@ the live run.
 
 ## 10. Tests
 
-- `crates/snowflake-emulator/tests/logical_types.rs` — the pages' examples and
+- `crates/snowflake-emulator/tests/it/logical_types.rs` — the pages' examples and
   the live run's rows as tables: truth tables, rounding, the accept list applied
   both ways, the rejected positions (`WHERE`, `CASE`, `IFF`, `SUM`, `BOOL*` with
   BOOLEAN), casts in both directions, the `||` predicate/value split, and
@@ -464,7 +464,7 @@ the live run.
 - `crates/snowflake-emulator/src/engine/bool_semantics.rs` and `bool_udf.rs` —
   unit tests for the value rules, including the decimal rounding and the
   per-row tolerance of `TRY_*`.
-- `crates/snowflake-emulator/tests/aggregates.rs` — `BOOL*_AGG`, unchanged.
+- `crates/snowflake-emulator/tests/it/aggregates.rs` — `BOOL*_AGG`, unchanged.
 - `tests/connector/test_string_functions.py` — the numeric `TO_BOOLEAN` inputs,
   the `||` compile error, and the `errno`/`sqlstate` of the boolean errors, which
   only the driver's decoding can observe.

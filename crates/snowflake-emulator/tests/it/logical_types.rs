@@ -20,9 +20,8 @@
 //!
 //! Deviations that remain are collected in `docs/logical-types.md` §8.
 
-mod common;
 
-use common::{Harness, column_names, rows};
+use crate::common::{Harness, column_names, rows};
 
 /// Assert every `(sql, expected)` case, where `expected` is one row of values.
 async fn check(harness: &mut Harness, cases: &[(&str, &[&str])]) {

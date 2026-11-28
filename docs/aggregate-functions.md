@@ -50,7 +50,7 @@ Evidence markers, as in `docs/string-functions.md`:
 | `AGG(<metric>)` over a semantic view | `engine/semantic_view.rs::rewrite_metric_aggregates` |
 | `WITHIN GROUP (…) OVER (…)` lowering, and the whole-window default frame of `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` | `engine/window_rewrite.rs` |
 | Declared types (`s + 3` for the statistics, `ARRAY`, `OBJECT`, `BINARY`) | `engine/mod.rs::declared_from_plan`, `align_declared_numerics` |
-| Tests | `crates/snowflake-emulator/tests/aggregates.rs` |
+| Tests | `crates/snowflake-emulator/tests/it/aggregates.rs` |
 
 Two implementation layers are in play. A call whose *shape* DataFusion cannot
 plan is changed at rewrite time (`agg_rewrite`, the same `VisitorMut` pattern as
@@ -300,7 +300,7 @@ the pages alone; where the two disagreed the account won.
 
 ## 7. Tests
 
-`crates/snowflake-emulator/tests/aggregates.rs` holds every aggregate case: 33
+`crates/snowflake-emulator/tests/it/aggregates.rs` holds every aggregate case: 33
 tests, table-driven where the expectation is one value (`check`) and explicit
 where the wire type matters. Semantics only — the Rust suite cannot see
 `cursor.description`, so the `ARRAY`/`OBJECT`/`BINARY` declarations are asserted

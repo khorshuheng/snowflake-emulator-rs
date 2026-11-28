@@ -9,9 +9,8 @@
 //! that a Java handler or an external function says what is missing instead of
 //! failing as `expected an object type after CREATE`.
 
-mod common;
 
-use common::{Harness, column_names, rows};
+use crate::common::{Harness, column_names, rows};
 use snowflake_emulator::error::EmulatorError;
 
 /// Run `sql` and return the error message, failing when it succeeds.

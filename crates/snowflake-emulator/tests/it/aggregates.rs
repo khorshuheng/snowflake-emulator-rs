@@ -10,9 +10,8 @@
 //!
 //! Deviations from the pages are collected in `docs/aggregate-functions.md`.
 
-mod common;
 
-use common::{Harness, rows};
+use crate::common::{Harness, rows};
 
 /// Assert every `(sql, expected single value)` case.
 async fn check(harness: &mut Harness, cases: &[(&str, &str)]) {

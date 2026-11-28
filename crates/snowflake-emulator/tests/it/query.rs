@@ -4,13 +4,12 @@
 //! These tests drive the engine directly, so a case costs a millisecond. The
 //! wire-level behaviour lives in `tests/connector/`.
 
-mod common;
 
 fn rows_of(result: &snowflake_emulator::model::result::QueryResult, index: usize) -> Vec<String> {
     rows(result).into_iter().map(|row| row[index].clone()).collect()
 }
 
-use common::{Harness, column_names, exec_on, now_rfc3339, rows, tick};
+use crate::common::{Harness, column_names, exec_on, now_rfc3339, rows, tick};
 
 #[tokio::test]
 async fn select_star_over_an_aliased_derived_table_uses_its_own_columns() {
@@ -2919,3 +2918,4 @@ async fn show_warehouses_reports_the_configured_warehouse() {
         );
     }
 }
+// scratch

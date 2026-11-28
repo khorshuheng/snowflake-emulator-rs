@@ -1,6 +1,6 @@
 """Session variables over the real driver.
 
-The SQL behaviour is pinned in `crates/snowflake-emulator/tests/session_variables.rs`;
+The SQL behaviour is pinned in `crates/snowflake-emulator/tests/it/session_variables.rs`;
 what is only visible over the wire is here:
 
 * `SHOW VARIABLES` column types, which the driver parses per declared type.

@@ -17,10 +17,12 @@ PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (
 # `RUST_MIN_STACK=1048576 make test` still lowers it to check whether a new
 # failure is about stack (the suite overflows there and is green at 2 MiB).
 # `cargo test` runs one test binary after another, and a binary's wall time is its
-# own slowest test, so sixteen targets pay sixteen maxima. cargo-nextest schedules
-# individual tests across the binaries instead: ~4 s against ~8 s here. `make test`
-# uses it; `cargo test --all-targets` remains the plain-runner reference and has no
-# doctests to lose (there are none).
+# own slowest test, so a suite split into many targets pays one maximum each. The
+# suite is one binary now (`tests/it/main.rs`), so the two runners are within
+# noise of each other: `cargo test --all-targets` 3.5 s against nextest's 4.0 s,
+# where one binary per topic file made `cargo test` 42 s. `make test` uses nextest
+# for its process-per-test isolation; `cargo test --all-targets` remains the
+# plain-runner reference and has no doctests to lose (there are none).
 # The crates.io replacement used by `build-offline`: every dependency for the
 # pinned `Cargo.lock` is in the `vendor` submodule, so the build reads no
 # registry. Passed with `--config` rather than installed as the default, which

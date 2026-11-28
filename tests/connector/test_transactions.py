@@ -1,7 +1,7 @@
 """The transaction surface as a driver sees it.
 
 The engine-level cases live in
-``crates/snowflake-emulator/tests/transactions.rs``. What is left here is the
+``crates/snowflake-emulator/tests/it/transactions.rs``. What is left here is the
 part only the driver can observe: the declared type and nullability it parses
 out of ``cursor.description``, and the login parameter round-trip — the one way a
 client asks for ``AUTOCOMMIT`` before any SQL runs.
@@ -67,7 +67,7 @@ def test_transaction_context_functions_are_text_and_null(connector_factory):
 def test_connection_commit_and_rollback_discard_or_keep_the_writes(connection):
     """`Connection.rollback()` and `commit()` reach the engine's transaction.
 
-    The engine-level cases in `tests/transactions.rs` cover what a transaction
+    The engine-level cases in `tests/it/transactions.rs` cover what a transaction
     does; this one covers the client's own handle on it, which is a different
     code path in the driver (`ROLLBACK`/`COMMIT` as a connection method rather
     than a statement).

@@ -6,9 +6,8 @@
 //! functions, `WITHIN GROUP (ORDER BY …)`, wire types, and `FLATTEN` over an
 //! aggregate.
 
-mod common;
 
-use common::{Harness, rows as harness_rows};
+use crate::common::{Harness, rows as harness_rows};
 
 /// The array tests need the shared harness plus wire types and error text, so
 /// they wrap it rather than duplicating the engine setup.

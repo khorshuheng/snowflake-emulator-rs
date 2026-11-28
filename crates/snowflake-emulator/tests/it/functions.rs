@@ -9,9 +9,8 @@
 //! Each expectation is the one the connector test asserted, transcribed by
 //! `tools/port_python_cases.py` (see that script for the extraction rules).
 
-mod common;
 
-use common::{Harness, rows};
+use crate::common::{Harness, rows};
 
 /// Value equality, numerically for numbers.
 ///

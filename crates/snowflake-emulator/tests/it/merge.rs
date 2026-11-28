@@ -5,9 +5,8 @@
 //! update/delete cases. Wire-level shape (row-count columns, driver mapping)
 //! stays in `tests/connector/`.
 
-mod common;
 
-use common::{Harness, column_names, rows};
+use crate::common::{Harness, column_names, rows};
 
 /// Run `sql` and compare its rows with `expected`.
 async fn check(harness: &mut Harness, sql: &str, expected: &[&[&str]]) {
