@@ -2775,7 +2775,7 @@ async fn a_projection_may_repeat_a_name() {
     // expressions collide.
     let cases: [(&str, &[&str], &[&str]); 7] = [
         ("SELECT 1, 1", &["1", "1"], &["1", "1"]),
-        ("SELECT 'x', 'x'", &["'X'", "'X'"], &["x", "x"]),
+        ("SELECT 'x', 'x'", &["'x'", "'x'"], &["x", "x"]),
         ("SELECT 1 AS a, 2 AS a", &["A", "A"], &["1", "2"]),
         ("SELECT a, a FROM repeated", &["A", "A"], &["1", "1"]),
         // The same column spelled two ways is one output name, as live reports it.
@@ -2864,19 +2864,22 @@ async fn a_top_level_expression_is_named_after_its_text() {
         .await;
     harness.exec("INSERT INTO named VALUES (1, 'a')").await;
 
-    // An unaliased expression is named after the text the user wrote, upper-cased
-    // in full — live reports `'HELLO WORLD'` and `UPPER('A')` — rather than after
-    // the planned expression (`T.V`, `Int64(1)`, `1 + 1`).
+    // An unaliased expression is named after the text the user wrote, with every
+    // unquoted word upper-cased — live reports `UPPER( g )` for `select upper( g )`
+    // — rather than after the planned expression (`T.V`, `Int64(1)`, `1 + 1`). A
+    // string literal and a quoted identifier keep their spelling, which is what
+    // Snowflake reports (`sql-reference/functions/array_repeat` prints its
+    // `ARRAY_REPEAT('hello', 2)` header with the `'hello'` as written).
     let cases: [(&str, &[&str]); 8] = [
         ("SELECT v + 1 FROM named", &["V + 1"]),
         ("SELECT UPPER(g) FROM named", &["UPPER(G)"]),
         ("SELECT 1", &["1"]),
-        ("SELECT 'x'", &["'X'"]),
-        ("SELECT 'hello world'", &["'HELLO WORLD'"]),
-        ("SELECT UPPER('a')", &["UPPER('A')"]),
+        ("SELECT 'x'", &["'x'"]),
+        ("SELECT 'hello world'", &["'hello world'"]),
+        ("SELECT UPPER('a')", &["UPPER('a')"]),
         (
             "SELECT COALESCE(g, 'none') FROM named",
-            &["COALESCE(G, 'NONE')"],
+            &["COALESCE(G, 'none')"],
         ),
         (
             "SELECT CAST(v AS INTEGER) FROM named",
@@ -2902,6 +2905,78 @@ async fn a_top_level_expression_is_named_after_its_text() {
         .exec("SELECT * FROM (SELECT v  +  1 FROM named) q")
         .await;
     assert_eq!(column_names(&result), vec!["V  +  1"]);
+}
+
+/// A string literal and a quoted identifier are reported as written, and a
+/// session function keeps its own name rather than the literal it is planned as.
+///
+/// `SELECT 'hello'` reports `'hello'`: the fold upper-cases an unquoted word, not
+/// the contents of a literal (`sql-reference/functions/array_repeat` prints its
+/// own `ARRAY_REPEAT('hello', 2)` header that way). The session functions are the
+/// one shape where the *planned* expression is a literal of the session's value,
+/// so a name taken after the rewrite would report the value.
+#[tokio::test]
+async fn a_literal_and_a_quoted_identifier_keep_their_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE spelled (\"MiXeD\" INTEGER, g VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO spelled VALUES (1, 'a')").await;
+
+    let cases: [(&str, &str); 6] = [
+        ("SELECT \"MiXeD\" + 1 FROM spelled", "\"MiXeD\" + 1"),
+        (
+            "SELECT COALESCE(\"MiXeD\", 0) FROM spelled",
+            "COALESCE(\"MiXeD\", 0)",
+        ),
+        ("SELECT CURRENT_SCHEMA()", "CURRENT_SCHEMA()"),
+        ("SELECT CURRENT_DATABASE()", "CURRENT_DATABASE()"),
+        ("SELECT CURRENT_USER()", "CURRENT_USER()"),
+        ("SELECT CURRENT_WAREHOUSE()", "CURRENT_WAREHOUSE()"),
+    ];
+    for (sql, expected) in cases {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        assert_eq!(column_names(&result), vec![expected], "{sql}");
+    }
+
+    // `NVL` is planned as `COALESCE`, but the name is still the user's text.
+    let result = harness.exec("SELECT NVL(\"MiXeD\", 0) FROM spelled").await;
+    assert_eq!(column_names(&result), vec!["NVL(\"MiXeD\", 0)"]);
+}
+
+/// The session-function substitution is a text rewrite, so it has to leave a
+/// literal that merely spells the call alone — `sql_text`'s own rule for every
+/// scanner in it.
+///
+/// Before the scan was quote-aware, `SELECT 'NVL(x)'` came back as `COALESCE(x)`
+/// and `SELECT 'CURRENT_SCHEMA()'` did not parse once the session's schema was
+/// substituted into the surrounding quotes.
+#[tokio::test]
+async fn the_session_function_rewrite_leaves_literals_alone() {
+    let mut harness = Harness::new().await;
+    let cases: [(&str, &str); 4] = [
+        ("SELECT 'NVL(x)'", "NVL(x)"),
+        ("SELECT 'CURRENT_SCHEMA()'", "CURRENT_SCHEMA()"),
+        ("SELECT 'current_database()'", "current_database()"),
+        ("SELECT 'NVL(' || 'x)'", "NVL(x)"),
+    ];
+    for (sql, expected) in cases {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        assert_eq!(rows(&result), vec![vec![expected.to_string()]], "{sql}");
+    }
+
+    // The call itself still resolves, including inside a larger expression.
+    let result = harness.exec("SELECT CURRENT_SCHEMA() || 'x'").await;
+    assert_eq!(rows(&result), vec![vec!["PUBLICx".to_string()]]);
+    // A name that merely ends in the call is a different function.
+    let result = harness.exec("SELECT NVL(NULL, 7)").await;
+    assert_eq!(rows(&result), vec![vec!["7".to_string()]]);
 }
 
 #[tokio::test]

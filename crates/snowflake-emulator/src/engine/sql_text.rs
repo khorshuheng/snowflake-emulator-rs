@@ -637,6 +637,13 @@ fn is_identifier_part(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
 }
 
+/// The session functions that are planned as a literal of the session's value.
+///
+/// A scan rather than a search: `replace` over the raw text also rewrites a
+/// needle that sits inside a string literal or a quoted identifier
+/// (`SELECT 'NVL(x)'` came back as `'COALESCE(x)'`, and `SELECT 'CURRENT_SCHEMA()'`
+/// stopped parsing once the session's schema was substituted into the quotes), so
+/// this walks the characters and copies every quoted run verbatim.
 pub(crate) fn rewrite_session_functions(sql: &str, session: &Session) -> String {
     let replacements = [
         ("CURRENT_DATABASE()", quote_literal(&session.database)),
@@ -644,29 +651,67 @@ pub(crate) fn rewrite_session_functions(sql: &str, session: &Session) -> String 
         ("CURRENT_USER()", quote_literal(&session.user)),
         ("CURRENT_ROLE()", quote_literal(&session.role)),
         ("CURRENT_WAREHOUSE()", quote_literal(&session.warehouse)),
+        ("NVL(", "COALESCE(".to_string()),
     ];
-    let mut output = sql.to_string();
-    for (needle, replacement) in replacements {
-        output = replace_case_insensitive(&output, needle, &replacement);
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        let next = characters.get(index + 1).copied();
+        if current == '\'' || current == '"' {
+            index = copy_quoted(&characters, index, current, &mut output);
+            continue;
+        }
+        if current == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        if current == '-' && next == Some('-') {
+            while index < characters.len() && characters[index] != '\n' {
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if current == '/' && next == Some('*') {
+            output.push('/');
+            output.push('*');
+            index += 2;
+            while index < characters.len() {
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push('*');
+                    output.push('/');
+                    index += 2;
+                    break;
+                }
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        // A call that is part of a longer name or a qualified reference is a
+        // different function (`my_current_schema()`), so the character before it
+        // decides.
+        let at_name_start = index == 0
+            || !(is_identifier_part(characters[index - 1]) || characters[index - 1] == '.');
+        if at_name_start
+            && let Some((needle, replacement)) = replacements
+                .iter()
+                .find(|(needle, _)| matches_word_at(&characters, index, needle))
+        {
+            output.push_str(replacement);
+            index += needle.chars().count();
+            continue;
+        }
+        output.push(current);
+        index += 1;
     }
-    replace_case_insensitive(&output, "NVL(", "COALESCE(")
+    output
 }
 
 fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
-}
-
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let upper_haystack = haystack.to_ascii_uppercase();
-    let upper_needle = needle.to_ascii_uppercase();
-    let mut output = String::with_capacity(haystack.len());
-    let mut cursor = 0;
-    while let Some(relative) = upper_haystack[cursor..].find(&upper_needle) {
-        let start = cursor + relative;
-        output.push_str(&haystack[cursor..start]);
-        output.push_str(replacement);
-        cursor = start + needle.len();
-    }
-    output.push_str(&haystack[cursor..]);
-    output
 }
