@@ -352,3 +352,49 @@ impl Engine {
         ))
     }
 }
+
+fn session_option_value(option: &KeyValueOption) -> Option<String> {
+    match &option.option_value {
+        KeyValueOptionKind::Single(value) => Some(sql_value_string(&value.value)),
+        _ => None,
+    }
+}
+
+fn session_value_from_expr(expr: &SqlExpr) -> Option<String> {
+    match expr {
+        SqlExpr::Value(value) => Some(sql_value_string(&value.value)),
+        SqlExpr::Identifier(identifier) => Some(identifier.value.clone()),
+        _ => None,
+    }
+}
+
+/// "The command returns a maximum of ten thousand records" — the limit every
+/// `SHOW` shares (`sql-reference/sql/show-variables`, usage notes).
+const SHOW_ROW_LIMIT: usize = 10_000;
+
+/// The upper-cased name a `SET`/`UNSET` assignment targets.
+///
+/// An unqualified name is a session variable; a qualified one is a schema
+/// variable, which this emulator does not have
+/// (<https://docs.snowflake.com/en/sql-reference/session-variables>).
+fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError> {
+    let parts = ast_helpers::object_name_parts(variable);
+    if parts.len() != 1 {
+        return Err(EmulatorError::Unsupported(format!(
+            "schema variables (`{variable}`) are not implemented"
+        )));
+    }
+    // `$<name>` cannot carry a quoted name (`$"Mixed Case"` is not a placeholder),
+    // so accepting `SET "Mixed Case" = 1` would define a variable nothing can
+    // read. Reject it instead of storing an unreachable one.
+    if variable.0.iter().any(
+        |part| matches!(part, ObjectNamePart::Identifier(ident) if ident.quote_style.is_some()),
+    ) {
+        return Err(EmulatorError::Unsupported(format!(
+            "quoted session variable names are not implemented: `{variable}` could not be referenced"
+        )));
+    }
+    let name = parts[0].to_uppercase();
+    variables::check_variable_name(&name)?;
+    Ok(name)
+}

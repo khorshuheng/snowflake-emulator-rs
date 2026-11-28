@@ -1,5 +1,7 @@
 //! Query execution: planning, the dispatch to DataFusion, and the SQL-text rewrites that precede it.
 
+use super::sql_text::normalize_date_time_sql;
+use super::sql_text::rewrite_session_functions;
 use super::*;
 
 impl Engine {
@@ -326,4 +328,202 @@ impl Engine {
             })
         }
     }
+}
+
+struct SqlOutput {
+    columns: Vec<ResultColumn>,
+    batches: Vec<RecordBatch>,
+    tz_offsets: HashMap<usize, ArrayRef>,
+}
+
+/// Reject a result whose data does not match the plan's schema.
+///
+/// A set operation with incompatible column types plans against the first
+/// branch's schema, but can still yield Arrow arrays of the other branch's type.
+/// Encoding those values would put text into a numeric column, so the mismatch is
+/// reported instead (Snowflake rejects the statement at compile time).
+fn validate_batch_schemas(
+    batches: &[RecordBatch],
+    schema: &datafusion::common::DFSchema,
+) -> Result<(), EmulatorError> {
+    let fields = schema.fields();
+    for batch in batches {
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let Some(expected) = fields.get(index) else {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column {} is not part of the query's schema",
+                    index + 1
+                )));
+            };
+            if field.data_type() != expected.data_type() {
+                return Err(EmulatorError::Sql(format!(
+                    "Result column '{}' has incompatible types {} and {}; set operation branches \
+                     must select compatible types",
+                    expected.name(),
+                    expected.data_type(),
+                    field.data_type()
+                )));
+            }
+        }
+        if batch.num_columns() != fields.len() {
+            return Err(EmulatorError::Sql(format!(
+                "Result row has {} columns but the query declares {}",
+                batch.num_columns(),
+                fields.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Make numeric batch columns match the declared `NUMBER(p, s)`.
+///
+/// `cursor.description` reports the declared type while the driver parses the
+/// value string against that scale, so the two must agree. `AVG` is the case
+/// that needs the widening: Snowflake declares `NUMBER(38, s + 6)` but
+/// DataFusion returns scale `s + 4`, and widening is exact (padding zeros).
+/// `PERCENTILE_CONT` and `MEDIAN` need the other direction: Snowflake declares a
+/// fixed-point type where DataFusion returns a double (or the narrower input
+/// scale), and the docs' own examples print the extra decimals.
+fn align_declared_numerics(
+    columns: &[ResultColumn],
+    batches: &mut [RecordBatch],
+) -> Result<(), EmulatorError> {
+    for (index, column) in columns.iter().enumerate() {
+        let target = &column.arrow_type;
+        if !matches!(target, DataType::Decimal128(..)) {
+            continue;
+        }
+        for batch in batches.iter_mut() {
+            if index >= batch.num_columns() {
+                break;
+            }
+            let array = batch.column(index);
+            if array.data_type() == target
+                || !matches!(
+                    array.data_type(),
+                    DataType::Decimal128(..) | DataType::Float32 | DataType::Float64
+                )
+            {
+                continue;
+            }
+            let casted = datafusion::arrow::compute::cast(array, target)?;
+            let mut arrays = batch.columns().to_vec();
+            arrays[index] = casted;
+            let fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(position, field)| {
+                    if position == index {
+                        Arc::new(Field::new(
+                            field.name(),
+                            target.clone(),
+                            field.is_nullable(),
+                        ))
+                    } else {
+                        Arc::clone(field)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                batch.schema().metadata().clone(),
+            ));
+            *batch = RecordBatch::try_new(schema, arrays)?;
+        }
+    }
+    Ok(())
+}
+
+fn strip_hidden_columns(
+    batches: Vec<RecordBatch>,
+) -> Result<(Vec<RecordBatch>, HashMap<usize, ArrayRef>), EmulatorError> {
+    if batches.is_empty() {
+        return Ok((batches, HashMap::new()));
+    }
+    let schema = batches[0].schema();
+    let hidden_indices = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| is_hidden_column(field.name()))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if hidden_indices.is_empty() {
+        return Ok((batches, HashMap::new()));
+    }
+    let combined = if batches.len() == 1 {
+        batches[0].clone()
+    } else {
+        concat_batches(&schema, &batches)?
+    };
+    let visible_indices = (0..schema.fields().len())
+        .filter(|index| !hidden_indices.contains(index))
+        .collect::<Vec<_>>();
+    let visible_schema = Arc::new(Schema::new(
+        visible_indices
+            .iter()
+            .map(|index| schema.field(*index).clone())
+            .collect::<Vec<_>>(),
+    ));
+    let visible_arrays = visible_indices
+        .iter()
+        .map(|index| combined.column(*index).clone())
+        .collect::<Vec<_>>();
+    let visible_batch = RecordBatch::try_new(visible_schema, visible_arrays)?;
+    let mut offsets = HashMap::new();
+    for hidden_index in hidden_indices {
+        let name = schema.field(hidden_index).name();
+        let Some(suffix) = name.strip_prefix(HIDDEN_OFFSET_PREFIX) else {
+            // Other hidden columns (for example the `TOP ... WITH TIES` ranking
+            // keys) are dropped without further interpretation.
+            continue;
+        };
+        if let Some(position) = suffix
+            .strip_prefix('#')
+            .and_then(|position| position.parse::<usize>().ok())
+        {
+            if position < visible_indices.len() {
+                offsets.insert(position, combined.column(hidden_index).clone());
+            }
+            continue;
+        }
+        if let Some(visible_index) = visible_indices
+            .iter()
+            .position(|index| schema.field(*index).name().eq_ignore_ascii_case(suffix))
+        {
+            offsets.insert(visible_index, combined.column(hidden_index).clone());
+        }
+    }
+    Ok((vec![visible_batch], offsets))
+}
+
+fn with_sql_output(
+    mut result: QueryResult,
+    tz_offsets: HashMap<usize, ArrayRef>,
+    bind_count: usize,
+) -> QueryResult {
+    result.tz_offsets = tz_offsets;
+    result.number_of_binds = bind_count;
+    result
+}
+
+fn with_binds(mut result: QueryResult, bind_count: usize) -> QueryResult {
+    result.number_of_binds = bind_count;
+    result
+}
+
+fn dml_count_batch(counts: Vec<u64>, kind: StatementKind) -> RecordBatch {
+    let names = kind.dml_columns().unwrap_or_default();
+    let fields = names
+        .iter()
+        .map(|name| Field::new(*name, DataType::UInt64, false))
+        .collect::<Vec<_>>();
+    let arrays = counts
+        .into_iter()
+        .map(|count| Arc::new(datafusion::arrow::array::UInt64Array::from(vec![count])) as ArrayRef)
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("DML count batch is valid")
 }

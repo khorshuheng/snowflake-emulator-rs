@@ -177,3 +177,23 @@ impl Engine {
         ))
     }
 }
+
+/// Name the object a `CREATE VIEW` body could not resolve, so the error matches
+/// Snowflake's "object does not exist or not authorized".
+fn unresolved_view_query(sql: &str) -> EmulatorError {
+    let mut names = Vec::new();
+    if let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, sql)
+        && let Some(statement) = statements.first()
+    {
+        let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+            names.push(name.to_string());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    match names.last() {
+        Some(name) => EmulatorError::ObjectNotFound(name.clone()),
+        None => EmulatorError::Sql(
+            "the view's query cannot be resolved: it references an unknown object".to_string(),
+        ),
+    }
+}

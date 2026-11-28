@@ -165,10 +165,10 @@ fn parameter_update<'a>(
             )?;
             ParameterUpdate::TwoDigitCenturyStart(start as i32)
         }
-        name if crate::engine::date_time_format_parameter(name).is_some() => {
+        name if date_time_format_parameter(name).is_some() => {
             let input = matches!(
-                crate::engine::date_time_format_parameter(name),
-                Some(crate::engine::DateTimeFormatKind::Input)
+                date_time_format_parameter(name),
+                Some(DateTimeFormatKind::Input)
             );
             check_date_time_format(name, value, input)?;
             ParameterUpdate::DateTimeFormat {
@@ -918,7 +918,7 @@ impl Session {
                 | "WEEK_OF_YEAR_POLICY"
                 | "ERROR_ON_NONDETERMINISTIC_MERGE"
                 | "TWO_DIGIT_CENTURY_START"
-        ) || crate::engine::date_time_format_parameter(name).is_some()
+        ) || date_time_format_parameter(name).is_some()
     }
 
     fn apply_update(
@@ -979,7 +979,7 @@ impl Session {
             "ERROR_ON_NONDETERMINISTIC_MERGE" => {
                 self.set_error_on_nondeterministic_merge("TRUE")?;
             }
-            name if crate::engine::date_time_format_parameter(name).is_some() => {
+            name if date_time_format_parameter(name).is_some() => {
                 let defaults = crate::engine::dt_format::DateTimeSettings::default();
                 let value = match name {
                     "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
@@ -1200,4 +1200,26 @@ fn register_transaction_id(
         }),
     );
     context.register_udf(function);
+}
+
+/// Which kind of date/time format parameter a name is, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateTimeFormatKind {
+    Input,
+    Output,
+}
+
+pub(crate) fn date_time_format_parameter(name: &str) -> Option<DateTimeFormatKind> {
+    Some(match name {
+        "DATE_OUTPUT_FORMAT"
+        | "TIME_OUTPUT_FORMAT"
+        | "TIMESTAMP_OUTPUT_FORMAT"
+        | "TIMESTAMP_LTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_NTZ_OUTPUT_FORMAT"
+        | "TIMESTAMP_TZ_OUTPUT_FORMAT" => DateTimeFormatKind::Output,
+        "DATE_INPUT_FORMAT" | "TIME_INPUT_FORMAT" | "TIMESTAMP_INPUT_FORMAT" => {
+            DateTimeFormatKind::Input
+        }
+        _ => return None,
+    })
 }

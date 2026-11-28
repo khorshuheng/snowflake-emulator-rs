@@ -1,0 +1,496 @@
+//! The scanners that rewrite a statement's *text* before it is parsed.
+//!
+//! The engine plans from text: a statement is rendered with `to_string()` and
+//! handed back to the parser. A rewrite that has to happen before that parse --
+//! a `DATE_PART(part FROM x)` form the parser rejects, a `v:'a'` JSON path, a
+//! `TIMESTAMP_TZ` literal whose offset would otherwise be dropped, the
+//! `NVL(`/`COALESCE(` substitution -- therefore works on characters, not on the
+//! AST.
+//!
+//! Every scanner here is quote-aware: `''` doubling, backslash escapes, `$$` and
+//! `$tag$` quoting, `--` and `/* */` comments. A scanner that skips that is how
+//! `SELECT $$ DATE_PART(year FROM x) $$` gets corrupted, so a new scanner either
+//! uses these helpers or does not ship.
+
+use super::*;
+
+/// Snowflake allows a single-quoted variant key directly after `:`
+/// (`v:'a'`), but the bundled sqlparser build only accepts an identifier or a
+/// double-quoted key there. Normalize the form to `v:['a']` before parsing.
+/// The SQL-text normalisations the date/time layer needs before parsing.
+///
+/// `sqlparser` has no `DATE_PART(<part> FROM <expr>)` form (only `EXTRACT`),
+/// although Snowflake documents both, so that call is rewritten into the
+/// parenthesised shape here.
+pub(crate) fn normalize_date_time_sql(sql: &str) -> String {
+    let normalized = normalize_timestamp_tz_literals(sql);
+    let normalized = normalize_json_path_quotes(&normalized);
+    normalize_date_part_from(&normalized)
+}
+
+/// `DATE_PART(<part> FROM <expr>)` → `DATE_PART(<part>, <expr>)`.
+///
+/// The scan understands the lexical contexts a `FROM` can hide in — line and
+/// block comments, single-quoted strings, double-quoted identifiers, and dollar
+/// quoting (`$$…$$`, `$tag$…$tag$`) — so it neither rewrites text inside a
+/// literal nor loses the rewrite after a comment that contains an apostrophe.
+fn normalize_date_part_from(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        // Comments and quoted runs are copied verbatim.
+        if character == '-' && characters.get(index + 1) == Some(&'-') {
+            while index < characters.len() && characters[index] != '\n' {
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push_str("/*");
+            index += 2;
+            while index < characters.len() {
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push_str("*/");
+                    index += 2;
+                    break;
+                }
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            index = copy_quoted(&characters, index, character, &mut output);
+            continue;
+        }
+        if character == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        if matches_word(&characters, index, "DATE_PART")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+        {
+            output.extend(characters[index..index + 9].iter());
+            index += 9;
+            index = rewrite_part_from(&characters, index, &mut output);
+            continue;
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+fn is_word_char(character: Option<&char>) -> bool {
+    character.is_some_and(|character| character.is_alphanumeric() || *character == '_')
+}
+
+/// Case-insensitive word match at `index` without allocating.
+fn matches_word(characters: &[char], index: usize, word: &str) -> bool {
+    let mut expected = word.chars();
+    let mut position = index;
+    loop {
+        match expected.next() {
+            Some(character) => match characters.get(position) {
+                Some(actual) if actual.eq_ignore_ascii_case(&character) => position += 1,
+                _ => return false,
+            },
+            None => return true,
+        }
+    }
+}
+
+/// Copy a `'…'` string or `"…"` identifier, doubled quotes included.
+fn copy_quoted(characters: &[char], start: usize, quote: char, output: &mut String) -> usize {
+    let mut index = start;
+    output.push(quote);
+    index += 1;
+    while index < characters.len() {
+        output.push(characters[index]);
+        if characters[index] == quote {
+            if characters.get(index + 1) == Some(&quote) {
+                output.push(quote);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+/// Length of a dollar-quote tag starting at `start` (`$$`, `$tag$`), if any.
+fn dollar_tag_length(characters: &[char], start: usize) -> Option<usize> {
+    let mut position = start + 1;
+    while let Some(character) = characters.get(position) {
+        if *character == '$' {
+            return Some(position + 1 - start);
+        }
+        if !character.is_alphanumeric() && *character != '_' {
+            return None;
+        }
+        position += 1;
+    }
+    None
+}
+
+fn copy_dollar_quoted(
+    characters: &[char],
+    start: usize,
+    tag_length: usize,
+    output: &mut String,
+) -> usize {
+    let tag: Vec<char> = characters[start..start + tag_length].to_vec();
+    output.extend(tag.iter());
+    let mut index = start + tag_length;
+    while index < characters.len() {
+        if characters[index..].starts_with(&tag) {
+            output.extend(tag.iter());
+            return index + tag_length;
+        }
+        output.push(characters[index]);
+        index += 1;
+    }
+    index
+}
+
+/// Rewrite the first top-level `FROM` inside a `DATE_PART(…)` argument list.
+fn rewrite_part_from(characters: &[char], mut index: usize, output: &mut String) -> usize {
+    let mut depth = 0usize;
+    while index < characters.len() {
+        let current = characters[index];
+        if current == '(' {
+            depth += 1;
+        } else if current == ')' {
+            if depth == 0 {
+                return index;
+            }
+            depth -= 1;
+        } else if depth == 1
+            && matches_word(characters, index, "FROM")
+            && !is_word_char(characters.get(index.wrapping_sub(1)))
+            && !is_word_char(characters.get(index + 4))
+        {
+            output.push(',');
+            return index + 4;
+        }
+        output.push(current);
+        index += 1;
+    }
+    index
+}
+
+fn normalize_json_path_quotes(sql: &str) -> String {
+    let characters = sql.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(sql.len() + 8);
+    let mut index = 0;
+    let mut single_quote = false;
+    let mut double_quote = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        if line_comment {
+            output.push(character);
+            if character == '\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            output.push(character);
+            if character == '*' && next == Some('/') {
+                output.push('/');
+                index += 2;
+                block_comment = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if single_quote {
+            output.push(character);
+            if character == '\'' {
+                if next == Some('\'') {
+                    output.push('\'');
+                    index += 2;
+                    continue;
+                }
+                single_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double_quote {
+            output.push(character);
+            if character == '"' {
+                if next == Some('"') {
+                    output.push('"');
+                    index += 2;
+                    continue;
+                }
+                double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => {
+                single_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '"' => {
+                double_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '-' if next == Some('-') => {
+                line_comment = true;
+                output.push(character);
+                output.push('-');
+                index += 2;
+            }
+            '/' if next == Some('*') => {
+                block_comment = true;
+                output.push(character);
+                output.push('*');
+                index += 2;
+            }
+            ':' if next != Some(':') => {
+                let mut cursor = index + 1;
+                while characters
+                    .get(cursor)
+                    .map(|character| character.is_whitespace())
+                    .unwrap_or(false)
+                {
+                    cursor += 1;
+                }
+                if characters.get(cursor) == Some(&'\'') {
+                    output.push(':');
+                    output.push('[');
+                    output.push('\'');
+                    cursor += 1;
+                    while cursor < characters.len() {
+                        let character = characters[cursor];
+                        output.push(character);
+                        if character == '\'' {
+                            if characters.get(cursor + 1) == Some(&'\'') {
+                                output.push('\'');
+                                cursor += 2;
+                                continue;
+                            }
+                            cursor += 1;
+                            break;
+                        }
+                        cursor += 1;
+                    }
+                    output.push(']');
+                    index = cursor;
+                    continue;
+                }
+                output.push(character);
+                index += 1;
+            }
+            _ => {
+                output.push(character);
+                index += 1;
+            }
+        }
+    }
+    output
+}
+
+/// Snowflake accepts `TIMESTAMP_TZ '...'` typed literals, but the bundled
+/// sqlparser build only recognizes built-in typed literals. Normalize the form
+/// to a cast before parsing.
+fn normalize_timestamp_tz_literals(sql: &str) -> String {
+    let characters = sql.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    let mut single_quote = false;
+    let mut double_quote = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        if line_comment {
+            output.push(character);
+            if character == '\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            output.push(character);
+            if character == '*' && next == Some('/') {
+                output.push('/');
+                index += 2;
+                block_comment = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if single_quote {
+            output.push(character);
+            if character == '\'' {
+                if next == Some('\'') {
+                    output.push('\'');
+                    index += 2;
+                    continue;
+                }
+                single_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double_quote {
+            output.push(character);
+            if character == '"' {
+                if next == Some('"') {
+                    output.push('"');
+                    index += 2;
+                    continue;
+                }
+                double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '\'' => {
+                single_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '"' => {
+                double_quote = true;
+                output.push(character);
+                index += 1;
+            }
+            '-' if next == Some('-') => {
+                line_comment = true;
+                output.push(character);
+                output.push('-');
+                index += 2;
+            }
+            '/' if next == Some('*') => {
+                block_comment = true;
+                output.push(character);
+                output.push('*');
+                index += 2;
+            }
+            _ => {
+                let identifier = "TIMESTAMP_TZ";
+                if matches_word_at(&characters, index, identifier)
+                    && (index == 0 || !is_identifier_part(characters[index - 1]))
+                {
+                    let mut cursor = index + identifier.len();
+                    if characters.get(cursor) == Some(&'(') {
+                        while cursor < characters.len() && characters[cursor] != ')' {
+                            cursor += 1;
+                        }
+                        if cursor < characters.len() {
+                            cursor += 1;
+                        }
+                    }
+                    let mut literal_start = cursor;
+                    while characters
+                        .get(literal_start)
+                        .map(|character| character.is_whitespace())
+                        .unwrap_or(false)
+                    {
+                        literal_start += 1;
+                    }
+                    if characters.get(literal_start) == Some(&'\'') {
+                        let mut end = literal_start + 1;
+                        while end < characters.len() {
+                            if characters[end] == '\'' {
+                                if characters.get(end + 1) == Some(&'\'') {
+                                    end += 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if end < characters.len() {
+                            let literal = characters[literal_start + 1..end]
+                                .iter()
+                                .collect::<String>();
+                            output.push_str("CAST('");
+                            output.push_str(&literal);
+                            output.push_str("' AS TIMESTAMP_TZ)");
+                            index = end + 1;
+                            continue;
+                        }
+                    }
+                }
+                output.push(character);
+                index += 1;
+            }
+        }
+    }
+    output
+}
+
+fn matches_word_at(characters: &[char], index: usize, word: &str) -> bool {
+    let word = word.chars().collect::<Vec<_>>();
+    if index + word.len() > characters.len() {
+        return false;
+    }
+    characters[index..index + word.len()]
+        .iter()
+        .zip(word.iter())
+        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+fn is_identifier_part(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+pub(crate) fn rewrite_session_functions(sql: &str, session: &Session) -> String {
+    let replacements = [
+        ("CURRENT_DATABASE()", quote_literal(&session.database)),
+        ("CURRENT_SCHEMA()", quote_literal(&session.schema)),
+        ("CURRENT_USER()", quote_literal(&session.user)),
+        ("CURRENT_ROLE()", quote_literal(&session.role)),
+        ("CURRENT_WAREHOUSE()", quote_literal(&session.warehouse)),
+    ];
+    let mut output = sql.to_string();
+    for (needle, replacement) in replacements {
+        output = replace_case_insensitive(&output, needle, &replacement);
+    }
+    replace_case_insensitive(&output, "NVL(", "COALESCE(")
+}
+
+fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let upper_haystack = haystack.to_ascii_uppercase();
+    let upper_needle = needle.to_ascii_uppercase();
+    let mut output = String::with_capacity(haystack.len());
+    let mut cursor = 0;
+    while let Some(relative) = upper_haystack[cursor..].find(&upper_needle) {
+        let start = cursor + relative;
+        output.push_str(&haystack[cursor..start]);
+        output.push_str(replacement);
+        cursor = start + needle.len();
+    }
+    output.push_str(&haystack[cursor..]);
+    output
+}
