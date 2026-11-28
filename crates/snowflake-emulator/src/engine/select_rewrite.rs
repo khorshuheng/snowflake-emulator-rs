@@ -3755,7 +3755,7 @@ async fn select_output_columns(
     scope: &Scope,
 ) -> Option<Vec<String>> {
     let mut columns = Vec::new();
-    for (index, item) in select.projection.iter().enumerate() {
+    for item in &select.projection {
         match item {
             SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
                 let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
@@ -3774,9 +3774,9 @@ async fn select_output_columns(
                     .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))?;
                 columns.extend(relation.columns);
             }
-            SelectItem::UnnamedExpr(expr) => {
-                columns.push(expr_output_name(expr).unwrap_or_else(|| format!("column_{index}")));
-            }
+            SelectItem::UnnamedExpr(expr) => columns.push(
+                expr_output_name(expr).unwrap_or_else(|| super::query_names::expression_text(expr)),
+            ),
             SelectItem::ExprWithAlias { alias, .. } => columns.push(alias.value.clone()),
             SelectItem::ExprWithAliases { aliases, .. } => {
                 columns.extend(aliases.iter().map(|alias| alias.value.clone()));

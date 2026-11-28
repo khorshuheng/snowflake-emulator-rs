@@ -2563,6 +2563,152 @@ async fn derived_tables_and_views_name_an_expression() {
 }
 
 #[tokio::test]
+async fn a_projection_may_repeat_a_name() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE repeated (a INTEGER)")
+        .await;
+    harness.exec("INSERT INTO repeated VALUES (1)").await;
+
+    // Snowflake accepts a repeated name and reports it twice; the plan carries an
+    // internal name instead, because DataFusion rejects a projection whose
+    // expressions collide.
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        ("SELECT 1, 1", &["1", "1"], &["1", "1"]),
+        ("SELECT 'x', 'x'", &["'x'", "'x'"], &["x", "x"]),
+        ("SELECT 1 AS a, 2 AS a", &["A", "A"], &["1", "2"]),
+        ("SELECT a, a FROM repeated", &["A", "A"], &["1", "1"]),
+        (
+            "SELECT COUNT(*), COUNT(*)",
+            &["COUNT(*)", "COUNT(*)"],
+            &["1", "1"],
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (), ROW_NUMBER() OVER ()",
+            &["ROW_NUMBER() OVER ()", "ROW_NUMBER() OVER ()"],
+            &["1", "1"],
+        ),
+    ];
+    for (sql, expected_names, expected_values) in cases {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        assert_eq!(column_names(&result), expected_names, "{sql}");
+        assert_eq!(rows(&result), vec![expected_values], "{sql}");
+    }
+
+    // A quoted alias keeps its spelling on both copies.
+    let result = harness
+        .exec("SELECT 1 AS \"Mixed Case\", 2 AS \"Mixed Case\"")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["Mixed Case", "Mixed Case"],
+        "quoted alias"
+    );
+
+    // A set operation names its columns after the first branch.
+    let result = harness.exec("SELECT 1, 1 UNION ALL SELECT 2, 3").await;
+    assert_eq!(column_names(&result), vec!["1", "1"]);
+    assert_eq!(rows(&result), vec![vec!["1", "1"], vec!["2", "3"]]);
+}
+
+#[tokio::test]
+async fn an_insert_select_may_repeat_a_projection_name() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ins (a BOOLEAN, b BOOLEAN, c NUMBER, d NUMBER)")
+        .await;
+    // The values are taken by position, so only the *names* ever collided.
+    harness
+        .exec("INSERT INTO ins SELECT FALSE, FALSE, 1, 2")
+        .await;
+    harness
+        .exec("INSERT INTO ins SELECT TRUE, FALSE, 7, 7")
+        .await;
+    harness
+        .exec("INSERT INTO ins SELECT FALSE AS A, FALSE AS B, 1 AS C, 1 AS D")
+        .await;
+    let result = harness.exec("SELECT * FROM ins").await;
+    // A table's row order is its storage order, so the three inserts are compared
+    // as a set.
+    let mut stored = rows(&result);
+    stored.sort();
+    assert_eq!(
+        stored,
+        vec![
+            vec!["false", "false", "1", "1"],
+            vec!["false", "false", "1", "2"],
+            vec!["true", "false", "7", "7"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_top_level_expression_is_named_after_its_text() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE named (v INTEGER, g VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO named VALUES (1, 'a')").await;
+
+    // An unaliased expression is named after the text the user wrote, with
+    // identifiers folded, rather than after the planned expression (`T.V`,
+    // `Int64(1)`, `1 + 1`), which is what `cursor.description` reports.
+    let cases: [(&str, &[&str]); 5] = [
+        ("SELECT v + 1 FROM named", &["V + 1"]),
+        ("SELECT UPPER(g) FROM named", &["UPPER(G)"]),
+        ("SELECT 1", &["1"]),
+        ("SELECT 'x'", &["'x'"]),
+        (
+            "SELECT CAST(v AS INTEGER) FROM named",
+            &["CAST(V AS INTEGER)"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        assert_eq!(column_names(&result), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn ctas_and_views_reject_a_duplicate_column_name() {
+    let mut harness = Harness::new().await;
+    // Legal in a `SELECT`, not as a table's or a view's column list: both are
+    // keyed by the name.
+    for sql in [
+        "CREATE OR REPLACE TABLE dup AS SELECT 1, 1",
+        "CREATE OR REPLACE VIEW dup_view AS SELECT 1, 1",
+        "CREATE OR REPLACE VIEW dup_view (a, a) AS SELECT 1, 2",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("a duplicate output name was accepted");
+        assert!(
+            error.to_string().contains("Duplicate column name"),
+            "{sql}\n  got {error}"
+        );
+    }
+    // A unique list still creates the object, named as the query reports it.
+    harness
+        .exec("CREATE OR REPLACE TABLE dup_ok AS SELECT 1, 2")
+        .await;
+    let result = harness.exec("SELECT * FROM dup_ok").await;
+    assert_eq!(column_names(&result), vec!["1", "2"]);
+
+    harness
+        .exec("CREATE OR REPLACE VIEW dup_ok_view AS SELECT 1, 2")
+        .await;
+    let result = harness.exec("SELECT * FROM dup_ok_view").await;
+    assert_eq!(column_names(&result), vec!["1", "2"]);
+}
+
+#[tokio::test]
 async fn qualify_is_rejected_in_a_row_source_alias() {
     let mut harness = Harness::new().await;
     harness

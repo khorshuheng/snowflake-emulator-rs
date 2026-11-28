@@ -132,6 +132,37 @@ def test_wide_number_arrow_keeps_precision(connection):
 
 
 
+def test_duplicate_projection_names_reach_the_client(connection):
+    """A select list may repeat a name, and every copy reaches the client.
+
+    The name is on the wire twice — in `rowtype` and in the arrow stream's schema
+    — so the query is not a plan-time error, and a client that addresses a column
+    by name sees the same label on both.
+    """
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1, 1")
+    assert [column.name for column in cursor.description] == ["1", "1"]
+    assert cursor.fetchall() == [(1, 1)]
+
+    cursor.execute("SELECT 1 AS a, 2 AS a")
+    assert [column.name for column in cursor.description] == ["A", "A"]
+    assert cursor.fetchall() == [(1, 2)]
+
+    # The arrow path rebuilds its schema from those names.
+    cursor.execute("SELECT 1 AS a, 2 AS a")
+    table = cursor.fetch_arrow_all()
+    assert table is not None
+    assert table.column_names == ["A", "A"]
+    # By position: a dict row cannot hold both columns under one key.
+    assert [table.column(i).to_pylist() for i in range(2)] == [[1], [2]]
+
+    # A repeated name in an `INSERT … SELECT` is a positional write.
+    cursor.execute("CREATE OR REPLACE TABLE dup_insert (a BOOLEAN, b BOOLEAN, c INT, d INT)")
+    cursor.execute("INSERT INTO dup_insert SELECT FALSE, FALSE, 1, 2")
+    cursor.execute("SELECT * FROM dup_insert")
+    assert cursor.fetchall() == [(False, False, 1, 2)]
+
+
 def test_invalid_sql_raises_programming_error(connection):
     cursor = connection.cursor()
     with pytest.raises(snowflake.connector.errors.ProgrammingError):

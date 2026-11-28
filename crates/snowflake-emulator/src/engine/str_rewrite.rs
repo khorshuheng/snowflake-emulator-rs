@@ -46,9 +46,10 @@ impl VisitorMut for StrVisitor {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        // A cast keeps its own text as the column name, so two spellings of the
-        // same cast do not collide at plan time.
-        self.names.leave_with_casts(query.body.as_mut());
+        // A projection this pass rewrote keeps the text the user wrote; the ones
+        // it left alone are named by `query_names::unique_projection_aliases`
+        // (`SELECT CAST(TRUE AS VARCHAR), TRUE::VARCHAR` included).
+        self.names.leave(query.body.as_mut());
         ControlFlow::Continue(())
     }
 

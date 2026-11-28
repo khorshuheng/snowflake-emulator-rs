@@ -131,6 +131,9 @@ impl Engine {
                 planned_columns.len()
             )));
         }
+        // A repeated output name is legal in a `SELECT` but not as a view's
+        // column list, which is keyed by name.
+        reject_duplicate_names(columns.iter().map(String::as_str))?;
         // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
         // (a catalog-side view) has no planner to derive them from the body.
         // `columns` is already computed, so this only needs the types.

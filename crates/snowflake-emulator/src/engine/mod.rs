@@ -170,6 +170,7 @@ use self::stage::format_created_on;
 use self::stmt_alter_table::apply_column_option;
 use self::stmt_alter_table::check_default_and_identity;
 use self::stmt_alter_table::table_comment;
+use self::stmt_columns::reject_duplicate_names;
 use self::stmt_function::function_kind;
 use self::stmt_insert::signed_integer_literal;
 use self::stmt_show::SHOW_LIKE_MARKER;

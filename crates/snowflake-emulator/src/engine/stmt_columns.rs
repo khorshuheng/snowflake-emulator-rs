@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Reject two output columns that carry one name.
+///
+/// A `SELECT` may repeat a name (see [`query_names::unique_projection_aliases`]),
+/// but a table's or a view's column list is keyed by it, so `CREATE TABLE … AS`
+/// and `CREATE VIEW` report the repeat here instead of creating an object the
+/// catalog cannot address.
+pub(crate) fn reject_duplicate_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), EmulatorError> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if !seen.insert(name.to_lowercase()) {
+            return Err(EmulatorError::Sql(format!(
+                "Duplicate column name '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// The wire columns of a planned query.
     ///

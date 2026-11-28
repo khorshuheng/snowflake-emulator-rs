@@ -16,7 +16,7 @@ impl Engine {
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
         // (`SELECT *` has to keep the table's display names).
-        let alias_display = crate::model::ident::alias_display(&statement);
+        let mut alias_display = crate::model::ident::alias_display(&statement);
         // User-defined calls are expanded twice around the view pass: once
         // before, so a body that reads a view is expanded by it, and once after,
         // so a call written inside a view is expanded too (§5.7).
@@ -39,6 +39,12 @@ impl Engine {
         // A recursive CTE's anchor may leave a column untyped; the planner would
         // type the whole recursion from it (`recursive_typing`).
         Box::pin(self.type_recursive_anchors(session, &mut statement)).await?;
+        // Last, so the names it sees are the ones the planner would have been
+        // given: every rewrite has already restored the user's text.
+        alias_display.extend(query_names::unique_projection_aliases(
+            &mut statement,
+            &alias_display,
+        ));
         tracing::debug!("rewritten query: {statement}");
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));

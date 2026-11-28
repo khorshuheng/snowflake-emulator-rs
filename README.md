@@ -859,9 +859,11 @@ Known limitations:
   the elements already exist.
 - `ARRAY_SUM` over a group whose arrays are all empty returns NULL (Snowflake
   does not document that case); a group of only NULL arrays is also NULL.
-- DataFusion requires unique projection expression names, so the same expression
-  cannot appear twice in one select list (`SELECT 1, 1` fails too). Alias
-  equivalent variant accesses, e.g. `SELECT v['a'] AS x, v["a"] AS y`.
+- A select list may repeat a name (`SELECT 1, 1`, `SELECT 1 AS a, 2 AS a`), but
+  a table's or a view's column list may not: `CREATE TABLE … AS` and
+  `CREATE VIEW` reject one that does, where Snowflake's own wording is not
+  reproduced. A bare column keeps its qualifier, so `SELECT a, t.a FROM t` still
+  fails as a duplicate projection name.
 - Not implemented over array **columns**: `FILTER`/`TRANSFORM`/`REDUCE` work over
   array literals (see below); a `VARIANT`/`ARRAY` column and a NULL array are recorded
   defects, `engine/lambda.rs`, not silently degraded, the typed-VARIANT predicates and casts
@@ -1272,17 +1274,20 @@ rewrites follow the documentation under `sql-reference/constructs`:
   so `SELECT *` over such a source — and therefore every view over an expression
   — failed with "No field named upper". A bare column reference keeps the column's
   own name.
-- Output column names: an explicit alias wins, and a projection a rewrite changed
-  keeps the text the user wrote (`COUNT_IF(v > 0)`, `LISTAGG(v, ',')`,
-  `MIN(v) OVER ()`). **Known gap:** a *top-level* expression that no rewrite
-  touches reaches the planner without an alias, so its column is named after
-  DataFusion's own expression instead of the SQL — `SELECT v + 1` reports
-  `t.v + Int64(1)`, `SELECT CAST(v AS INTEGER)` reports `T.V`,
-  `SELECT PARSE_JSON('{}')` reports `parse_json(Utf8("{}"))`, where Snowflake
-  reports the expression text. The values and types are unaffected, an explicit
-  alias pins the name, and the same expression inside a view, CTE or derived
-  table is named correctly. `engine/query_names.rs` records the rule and the gap;
-  closing it renames every such column, so it is left as a deliberate change.
+- Output column names: an explicit alias wins, and an unaliased expression is
+  named after the text the user wrote with identifiers folded (`SELECT v + 1`
+  reports `V + 1`, `SELECT UPPER(g)` reports `UPPER(G)`, `SELECT 1` reports `1`).
+  A bare column reference keeps the column's own name. Whitespace is the parser's
+  re-rendering rather than the source's (`1 + 1`, not `1+1`), and nothing folds a
+  quoted identifier back to the case it was written in.
+- A select list may repeat a name (`SELECT 1, 1`, `SELECT a, a FROM t`,
+  `SELECT SUM(1), SUM(1)`), and every copy is reported under that name. The plan
+  carries an internal name instead — `__sfproj_0`, `a:1` — because DataFusion
+  rejects a projection whose expression names repeat, and `engine/query_names.rs`
+  restores the client-visible name from a map alongside `cursor.description`.
+  Two gaps remain: a bare column against a qualified one (`SELECT a, t.a`) is
+  still rejected as a duplicate, and `CREATE TABLE … AS`/`CREATE VIEW` reject a
+  repeated name, because a table's or a view's columns are keyed by it.
 - `QUALIFY` filters after the window functions and before `DISTINCT` and
   `ORDER BY`, and may name a select-list alias. The same module settles the two
   points DataFusion gets wrong: it rejects a query whose only window function is

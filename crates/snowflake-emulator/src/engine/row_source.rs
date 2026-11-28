@@ -177,7 +177,7 @@ impl Engine {
         statement: &mut Statement,
         bindings: Option<&Value>,
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
-        let alias_display = crate::model::ident::alias_display(statement);
+        let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
         let registered = Box::pin(select_rewrite::rewrite_statement(session, statement)).await?;
         let _temporary = select_rewrite::TempTables::new(session.context.clone(), registered);
@@ -194,6 +194,10 @@ impl Engine {
         // After the rewrites, so the recursive branch's projection is in the form
         // the planner sees when its type is read (`recursive_typing`).
         Box::pin(self.type_recursive_anchors(session, statement)).await?;
+        alias_display.extend(query_names::unique_projection_aliases(
+            statement,
+            &alias_display,
+        ));
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);

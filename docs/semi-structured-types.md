@@ -455,8 +455,9 @@ never rely on it alone.
    nulls), and `ARRAY_INSERT` pads with JSON null where Snowflake uses
    `undefined`.
 5. `FLATTEN` with SQL NULL input yields no rows — the docs do not specify it.
-6. DataFusion requires unique projection expression names, so the same expression
-   cannot be selected twice without aliases (this also applies to `SELECT 1, 1`).
+6. A select list may repeat a name (`SELECT 1, 1`), except for a bare column
+   against a qualified one (`SELECT v, t.v FROM t`), which is still reported as a
+   duplicate projection name.
 7. Structured types (`ARRAY(INTEGER)`, `MAP`) are not modelled, so
    `ARRAY_CONSTRUCT_STRUCTURED` returns a semi-structured array and `ARRAY_SUM`
    accepts any numeric array rather than requiring `ARRAY(FLOAT)`.
