@@ -524,6 +524,23 @@ pub fn is_row_source_factor(factor: &TableFactor) -> bool {
     row_source_spec(factor).is_some()
 }
 
+/// The columns a row-generating table function exposes, in Snowflake's order, or
+/// `None` when the factor is not one.
+///
+/// The rewrite turns the call into a derived table whose one column is a struct,
+/// so these names exist only here: [`select_rewrite`](super::select_rewrite) reads
+/// them for the references it resolves before this rewrite runs.
+pub fn row_source_columns(factor: &TableFactor) -> Option<Vec<String>> {
+    let spec = row_source_spec(factor)?;
+    Some(
+        spec.kind
+            .outputs
+            .iter()
+            .map(|output| output.to_string())
+            .collect(),
+    )
+}
+
 fn row_source_spec(factor: &TableFactor) -> Option<Spec> {
     let (name, args, alias) = match factor {
         TableFactor::Function {

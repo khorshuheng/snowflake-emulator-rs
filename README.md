@@ -1309,6 +1309,23 @@ rewrites follow the documentation under `sql-reference/constructs`:
   `sql-reference/reserved-keywords` reserves the word — every alias position is
   checked, and a double-quoted `"qualify"` stays legal. A query with no window
   function in either place is still rejected, as documented.
+- `WHERE` reads the select list as lateral aliases: a bare name means a row
+  source's column when one has that name and the projection aliased to it
+  otherwise, whose expression takes the name's place (`a + 1 AS b … WHERE b > 2`
+  filters on `a + 1`, in one operand, so `b * 2` is `(a + 1) * 2`). Snowflake
+  documents the form from the select list's side — the similarity value is aliased
+  in the `SELECT` list and filtered on in the predicate
+  (`user-guide/snowflake-cortex/vector-embeddings`) — and the precedence from the
+  other, in `sql-reference/sql/select`'s warning against aliasing a column with
+  the name of another column the query references. DataFusion resolves the
+  aliases of `GROUP BY`, `HAVING`, `QUALIFY` and `ORDER BY` but plans `WHERE`
+  against the row sources alone, so `engine/select_rewrite.rs` writes the
+  predicate out. A qualified name never reads the select list, a name inside a
+  subquery belongs to that subquery, and a `SELECT` whose row source's columns
+  cannot be known before planning (`UNNEST`, `JSON_TABLE`, a table function no
+  rewrite here handles) keeps its predicate as written. The names `* RENAME` and
+  `* REPLACE` give a column are not in it either: they are invented by the
+  wildcard expansion, which runs after.
 - `$<col_position>` reads the n-th column of the `FROM` clause.
 - `$<name>` reads a session variable (`SET <name> = <expr>`); the substitution
   happens after parsing, so a variable's value is a value and never syntax, and

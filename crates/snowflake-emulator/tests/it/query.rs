@@ -2458,6 +2458,119 @@ async fn qualify_filters_after_window_functions() {
     assert_eq!(column_names(&result)[0].to_lowercase(), "qualify");
 }
 
+/// `WHERE` resolves a bare name against the row sources first and the select
+/// list's aliases second. The alias form is what
+/// `user-guide/snowflake-cortex/vector-embeddings` asks for — the similarity is
+/// aliased in the `SELECT` list and filtered on in the predicate — and the
+/// precedence is the other half of that page's advice: `sql-reference/sql/select`
+/// says not to alias a column with the name of another column the query
+/// references.
+#[tokio::test]
+async fn where_reads_the_select_list_as_lateral_aliases() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE wq (a INTEGER, b INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO wq VALUES (1, 10), (2, 20), (3, 30)")
+        .await;
+
+    // The alias stands for its expression, in every position of the predicate.
+    let result = harness
+        .exec("SELECT a * b AS total FROM wq WHERE total > 20 ORDER BY a")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["40"], vec!["90"]]);
+
+    // The expression goes in as one operand: `c * 2` is `(a + 1) * 2`, not
+    // `a + 1 * 2`.
+    let result = harness
+        .exec("SELECT a + 1 AS c FROM wq WHERE c * 2 > 6 ORDER BY a")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["4"]]);
+
+    // A row source's own column wins over an alias of the same name: `b` is the
+    // table's column, so the filters are 20 and 30 and not every row (which is
+    // what `a * 100 > 10` would select).
+    let result = harness
+        .exec("SELECT a * 100 AS b FROM wq WHERE b > 10 ORDER BY a")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["200"], vec!["300"]]);
+
+    // A boolean alias is a predicate, as a boolean column would be.
+    let result = harness
+        .exec("SELECT a, a > 1 AS big FROM wq WHERE big ORDER BY a")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["2", "true"], vec!["3", "true"]]);
+
+    // An alias may be written out of a row source the pass has to ask the
+    // `FLATTEN` rewrite about, because the derived table does not exist yet.
+    harness
+        .exec("CREATE OR REPLACE TABLE wq_v (id INT, v VARIANT)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO wq_v VALUES (1, '{\"tags\": [\"a\", \"b\"]}'), \
+             (2, '{\"tags\": [\"b\"]}')",
+        )
+        .await;
+    let result = harness
+        .exec(
+            "SELECT id, f.value::VARCHAR AS tag FROM wq_v, LATERAL FLATTEN(INPUT => v, PATH => 'tags') f \
+             WHERE tag = 'b' ORDER BY id",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "b"], vec!["2", "b"]]);
+
+    // An alias over a row source the pass cannot plan yet: `SPLIT_TO_TABLE` is a
+    // derived table only after its own rewrite, which is what answers for the
+    // columns it will expose.
+    harness
+        .exec("CREATE OR REPLACE TABLE wq_s (s VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO wq_s VALUES ('a,b'), ('b,c')")
+        .await;
+    let result = harness
+        .exec(
+            "SELECT x.value AS token FROM wq_s, LATERAL SPLIT_TO_TABLE(s, ',') x \
+             WHERE token = 'b' ORDER BY x.index",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["b"], vec!["b"]]);
+
+    // A CTE's columns are in scope before the body is rewritten, so a name it
+    // exposes is a column and not an alias.
+    let result = harness
+        .exec(
+            "WITH c AS (SELECT a, b FROM wq) \
+             SELECT a * b AS total FROM c WHERE total > 20 ORDER BY a",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["40"], vec!["90"]]);
+
+    // A name inside a subquery belongs to the subquery: the inner `b` is the
+    // table's column, not the outer alias `a + 1` (which would select nothing).
+    let result = harness
+        .exec("SELECT a + 1 AS b FROM wq WHERE a IN (SELECT a FROM wq WHERE b = 30)")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["4"]]);
+
+    // A derived table's own `SELECT` resolves its own aliases, and only its own:
+    // the inner `c` is the inner list's, whatever the outer query aliases.
+    let result = harness
+        .exec("SELECT q.c FROM (SELECT a * b AS c FROM wq WHERE c > 20) q ORDER BY q.c")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["40"], vec!["90"]]);
+
+    // Only a bare name reads the select list; a qualified one still names a row
+    // source's column, and there is no `wq.c`.
+    let error = harness
+        .try_exec("SELECT a + 1 AS c FROM wq WHERE wq.c > 1")
+        .await
+        .expect_err("a qualified reference names a row source");
+    assert!(error.to_string().contains("c"), "{error}");
+}
+
 #[tokio::test]
 async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
     let mut harness = Harness::new().await;

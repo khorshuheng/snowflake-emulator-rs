@@ -507,6 +507,9 @@ async fn rewrite_select(
     super::semantic_view::rewrite_metric_aggregates(select);
     let hoisted = rewrite_from(session, &mut select.from, scope).await?;
     rewrite_lateral_join(select)?;
+    // Before the hoisted filters are merged in: those are this pass's own
+    // predicates, written against the row sources rather than the select list.
+    resolve_where_aliases(session, select, scope).await;
     if !hoisted.is_empty() {
         let combined = hoisted.into_iter().reduce(|left, right| {
             binary(
@@ -558,6 +561,139 @@ async fn rewrite_from(
         }
     }
     Ok(filters)
+}
+
+// ---------------------------------------------------------------------------
+// WHERE and the select list
+// ---------------------------------------------------------------------------
+
+/// `WHERE` reads the select list as lateral aliases: a bare name means a row
+/// source's column when one has that name, and the projection aliased to it
+/// otherwise, whose expression takes the name's place. Snowflake documents the
+/// form from the select list's side — the alias is defined in the `SELECT` list
+/// and filtered on in the predicate
+/// (<https://docs.snowflake.com/en/user-guide/snowflake-cortex/vector-embeddings>)
+/// — and from the other side it warns against aliasing a column with the name of
+/// another column the query references ("Do not assign a column alias that is the
+/// same as the name of another column referenced in the query",
+/// <https://docs.snowflake.com/en/sql-reference/sql/select>), so a row source's
+/// column is what such a name denotes.
+///
+/// DataFusion resolves the projection aliases of `GROUP BY`, `HAVING`, `QUALIFY`
+/// and `ORDER BY` (and removes a row source's own column names from that map for
+/// `GROUP BY`), but plans `WHERE` against the row sources alone, so the predicate
+/// is written out here.
+///
+/// This runs before the boolean, semi-structured, string, aggregate and window
+/// passes, so a substituted expression is rewritten exactly like the projection
+/// it was copied from. Only the aliases written as `<expr> AS <name>` are read —
+/// the names `* RENAME` and `* REPLACE` give a column appear when the wildcard
+/// is expanded, which is after this pass. Two more cases are left alone: a name
+/// inside a subquery belongs to that subquery, and a `SELECT` with a row source
+/// whose columns cannot be known before planning keeps its predicate as written.
+async fn resolve_where_aliases(session: &Session, select: &mut Select, scope: &Scope) {
+    let mut aliases: HashMap<String, Expr> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            // `SELECT … AS <alias>`. A repeated alias keeps the last one, as
+            // DataFusion's own alias map does for the other clauses.
+            SelectItem::ExprWithAlias { expr, alias } => {
+                Some((alias.value.to_lowercase(), expr.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if aliases.is_empty() || select.selection.is_none() {
+        return;
+    }
+    let Some(columns) = where_source_columns(session, select, scope).await else {
+        return;
+    };
+    // A row source's own column wins.
+    aliases.retain(|name, _| !columns.contains(name));
+    if aliases.is_empty() {
+        return;
+    }
+    let Some(predicate) = select.selection.as_mut() else {
+        return;
+    };
+    let _ = predicate.visit(&mut WhereAliases {
+        aliases: &aliases,
+        nesting: 0,
+    });
+}
+
+/// The names this `SELECT`'s row sources expose, lower-cased, or `None` when one
+/// of them has no columns this pass can know before planning (an `UNNEST`, a
+/// `JSON_TABLE`, a table function other than the three
+/// [`super::flatten_rewrite`] rewrites).
+///
+/// A name that is one of these must not be substituted: it is the column, not the
+/// alias. `None` therefore keeps the whole predicate as written, which leaves the
+/// plan to fail the way it did before rather than resolving a name against the
+/// wrong source.
+async fn where_source_columns(
+    session: &Session,
+    select: &Select,
+    scope: &Scope,
+) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    for element in &select.from {
+        let factors = std::iter::once(&element.relation)
+            .chain(element.joins.iter().map(|join| &join.relation));
+        for factor in factors {
+            let columns = match Box::pin(relation_columns(session, factor, scope)).await {
+                Some(relation) => relation.columns,
+                // `FLATTEN`, `SPLIT_TO_TABLE` and `STRTOK_SPLIT_TO_TABLE` are
+                // derived tables only after their own rewrite, which knows the
+                // columns they will expose.
+                None => super::flatten_rewrite::row_source_columns(factor)?,
+            };
+            names.extend(columns.into_iter().map(|name| name.to_lowercase()));
+        }
+    }
+    Some(names)
+}
+
+struct WhereAliases<'a> {
+    aliases: &'a HashMap<String, Expr>,
+    /// How many queries in the predicate the walk is inside. A name there is
+    /// resolved by that subquery's own `FROM` (and its own select list), so the
+    /// outer aliases do not reach it.
+    nesting: usize,
+}
+
+impl VisitorMut for WhereAliases<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    /// After the children, so the copy of the projection this installs is not
+    /// walked again: the names inside it are the select list's own.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.nesting > 0 {
+            return ControlFlow::Continue(());
+        }
+        let Expr::Identifier(ident) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(expression) = self.aliases.get(&ident.value.to_lowercase()) else {
+            return ControlFlow::Continue(());
+        };
+        // The name stood for one operand, so its expression goes in one:
+        // `a + 1 AS b … WHERE b * 2` has to stay `(a + 1) * 2`.
+        *expr = Expr::Nested(Box::new(expression.clone()));
+        ControlFlow::Continue(())
+    }
 }
 
 /// `JOIN LATERAL FLATTEN(...)` is a lateral table function, which DataFusion only
