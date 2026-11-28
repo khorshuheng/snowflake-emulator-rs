@@ -9,6 +9,8 @@ use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem,
     Statement, TableAlias, Visit, VisitMut, Visitor, VisitorMut,
 };
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -241,6 +243,112 @@ pub fn lowercase_quoted_identifiers(statement: &mut Statement) {
 
 pub fn lowercase_quoted_identifiers_in_query(query: &mut Query) {
     let _ = query.visit(&mut LowercaseQuotedIdentifiers);
+}
+
+/// Whether a token is something Snowflake reports exactly as written: a string
+/// literal or a quoted identifier.
+///
+/// The dialect tokenizes a quoted identifier as a `Word` carrying the quote
+/// style, not as a `DoubleQuotedString`.
+pub fn keeps_its_case(token: &Token) -> bool {
+    if let Token::Word(word) = token {
+        return word.quote_style.is_some();
+    }
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+    )
+}
+
+/// `text` with every character outside a string literal or a quoted identifier
+/// upper-cased.
+///
+/// This is how Snowflake folds a name it derives from SQL text: an unquoted word
+/// goes up (`select upper( g )` reports `UPPER( G )`) while a literal and a
+/// quoted identifier stay as written — `ARRAY_REPEAT('hello', 2)` reports its own
+/// `'hello'` (`sql-reference/functions/array_repeat`) and `\"MiXeD\" + 1` its own
+/// `\"MiXeD\"`. One implementation, because a caller that repeats the rule folds
+/// a literal somewhere.
+pub fn fold_outside_literals(text: &str) -> String {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location() else {
+        // Unparseable text keeps the plain fold rather than dropping the name.
+        return text.to_uppercase();
+    };
+    let line_starts = line_starts(text);
+    let mut protected = Vec::new();
+    for token in &tokens {
+        if keeps_its_case(&token.token)
+            && let (Some(from), Some(to)) = (
+                byte_offset(text, &line_starts, token.span.start),
+                byte_offset(text, &line_starts, token.span.end),
+            )
+        {
+            protected.push((from, to));
+        }
+    }
+    fold_ranges(text, &protected, 0, text.len())
+}
+
+/// [`fold_outside_literals`] over one slice, with the protected byte ranges the
+/// caller already has from its own token pass.
+pub fn fold_ranges(text: &str, protected: &[(usize, usize)], from: usize, to: usize) -> String {
+    let mut output = String::with_capacity(to - from);
+    let mut cursor = from;
+    for &(start, end) in protected {
+        if end <= cursor || start >= to {
+            continue;
+        }
+        let start = start.max(cursor);
+        let end = end.min(to);
+        output.push_str(&text[cursor..start].to_uppercase());
+        output.push_str(&text[start..end]);
+        cursor = end;
+    }
+    output.push_str(&text[cursor..to].to_uppercase());
+    output
+}
+
+/// The byte offset of each line's first character; line 1 is `line_starts[0]`.
+pub(crate) fn line_starts(sql: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(sql.match_indices('\n').map(|(index, _)| index + 1));
+    starts
+}
+
+/// A `Location` is a 1-based line and a **character** column (the tokenizer counts
+/// `char`s, not bytes), so the offset is found by walking that line.
+pub(crate) fn byte_offset(sql: &str, line_starts: &[usize], location: Location) -> Option<usize> {
+    let line = usize::try_from(location.line).ok()?;
+    if line == 0 {
+        return None;
+    }
+    let line_start = *line_starts.get(line - 1)?;
+    let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
+    let rest = sql.get(line_start..)?;
+    let within = rest
+        .char_indices()
+        .nth(column)
+        .map(|(index, _)| index)
+        .unwrap_or(rest.len());
+    Some(line_start + within)
 }
 
 /// Build an identifier that is always safe to render into SQL text.

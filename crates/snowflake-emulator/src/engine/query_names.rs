@@ -19,10 +19,10 @@
 //!
 //! A top-level expression no rewrite touches is named by
 //! [`unique_projection_aliases`], which runs last and gives it its own SQL text,
-//! upper-cased, as the *client-visible* name: `SELECT v + 1` reports `V + 1` and
-//! `SELECT 'hello world'` reports `'HELLO WORLD'`, which is what Snowflake
-//! reports. A bare column reference keeps its column's name (`SELECT t.v`
-//! reports `v`).
+//! folded, as the *client-visible* name: `SELECT v + 1` reports `V + 1` while
+//! `SELECT 'hello world'` reports `'hello world'`, a literal keeping its spelling
+//! as Snowflake reports it. A bare column reference keeps its column's name
+//! (`SELECT t.v` reports `v`).
 //!
 //! # Why the plan cannot carry that name
 //!
@@ -479,8 +479,8 @@ pub(crate) fn ambiguous(name: String) -> EmulatorError {
 }
 
 /// The name the client sees for a copy of `name`: the user's own spelling when
-/// they wrote one, otherwise the expression text upper-cased, which is what live
-/// reports (`SELECT 'hello world'` is `'HELLO WORLD'`).
+/// they wrote one, otherwise the expression text folded — an unquoted word
+/// upper-cased, a literal and a quoted identifier as written.
 fn display_of(name: &str, aliases: &HashMap<String, String>) -> String {
     aliases
         .get(&name.to_lowercase())
@@ -523,21 +523,23 @@ fn is_internal_name(name: &str) -> bool {
     name.starts_with(crate::model::types::HIDDEN_PREFIX) || name.starts_with(INTERNAL_PREFIX)
 }
 
-/// The expression as Snowflake reports it in a column name: the text, upper-cased
-/// in full.
+/// The expression as Snowflake reports it in a column name.
 ///
-/// Live folds more than identifiers — `SELECT 'hello world'` reports
-/// `'HELLO WORLD'`, `select upper('a')` reports `UPPER('A')` and a quoted
-/// identifier is reported as `"WEIRD COL"` — so the whole rendering is folded,
-/// not just its identifier parts. This sees a projection the planner re-rendered;
-/// one that came straight from a statement's text keeps the source's own spacing,
-/// because [`super::source_text`] names it before any rewrite.
+/// An unquoted word is folded — `select upper(g)` reports `UPPER(G)` — while a
+/// string literal and a quoted identifier keep their spelling, which is what
+/// Snowflake reports (`ARRAY_REPEAT('hello', 2)` carries its own `'hello'`). The
+/// fold is [`crate::model::ident::fold_outside_literals`], the one rule the
+/// source-text path uses too: a second copy of it folded a literal here.
+///
+/// This sees a projection the planner re-rendered; one that came straight from a
+/// statement's text keeps the source's own spacing, because
+/// [`super::source_text`] names it before any rewrite.
 pub(crate) fn expression_text(expr: &Expr) -> String {
-    expr.to_string().to_uppercase()
+    crate::model::ident::fold_outside_literals(&expr.to_string())
 }
 
 /// The same folding for a projection name a rewrite restored from the text the
 /// user wrote.
 pub(crate) fn folded_name(text: &str) -> String {
-    text.to_uppercase()
+    crate::model::ident::fold_outside_literals(text)
 }

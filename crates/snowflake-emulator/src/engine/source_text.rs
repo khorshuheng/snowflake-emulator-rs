@@ -25,7 +25,7 @@ use datafusion::sql::sqlparser::ast::{Expr, Select, SelectItem, Statement, Visit
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
-use crate::model::ident::quote;
+use crate::model::ident::{byte_offset, fold_ranges, keeps_its_case, line_starts, quote};
 
 /// Alias every unaliased expression projection in `statement` to the source text
 /// the user wrote, so no rewrite re-renders it.
@@ -281,20 +281,7 @@ impl Namer<'_> {
     /// `sql[from..to]` with every character outside a string literal or a quoted
     /// identifier upper-cased.
     fn fold(&self, from: usize, to: usize) -> String {
-        let mut output = String::with_capacity(to - from);
-        let mut cursor = from;
-        for &(start, end) in self.protected {
-            if end <= cursor || start >= to {
-                continue;
-            }
-            let start = start.max(cursor);
-            let end = end.min(to);
-            output.push_str(&self.sql[cursor..start].to_uppercase());
-            output.push_str(&self.sql[start..end]);
-            cursor = end;
-        }
-        output.push_str(&self.sql[cursor..to].to_uppercase());
-        output
+        fold_ranges(self.sql, self.protected, from, to)
     }
 
     /// The index of the first non-whitespace token at or after `index`.
@@ -325,41 +312,6 @@ impl Namer<'_> {
         }
         index
     }
-}
-
-/// Whether a token is something Snowflake reports exactly as written: a string
-/// literal or a quoted identifier.
-///
-/// The dialect tokenizes a quoted identifier as a `Word` carrying the quote
-/// style, not as a `DoubleQuotedString`.
-fn keeps_its_case(token: &Token) -> bool {
-    // The dialect tokenizes a quoted identifier as a `Word` carrying the quote
-    // style, not as a `DoubleQuotedString`.
-    if let Token::Word(word) = token {
-        return word.quote_style.is_some();
-    }
-    matches!(
-        token,
-        Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::TripleSingleQuotedString(_)
-            | Token::TripleDoubleQuotedString(_)
-            | Token::DollarQuotedString(_)
-            | Token::SingleQuotedByteStringLiteral(_)
-            | Token::DoubleQuotedByteStringLiteral(_)
-            | Token::TripleSingleQuotedByteStringLiteral(_)
-            | Token::TripleDoubleQuotedByteStringLiteral(_)
-            | Token::SingleQuotedRawStringLiteral(_)
-            | Token::DoubleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::TripleDoubleQuotedRawStringLiteral(_)
-            | Token::NationalStringLiteral(_)
-            | Token::QuoteDelimitedStringLiteral(_)
-            | Token::NationalQuoteDelimitedStringLiteral(_)
-            | Token::EscapedStringLiteral(_)
-            | Token::UnicodeStringLiteral(_)
-            | Token::HexStringLiteral(_)
-    )
 }
 
 /// The word a token spells, when it is one.
@@ -406,31 +358,6 @@ fn ends_projection(word: &str) -> bool {
     )
 }
 
-/// The byte offset of each line's first character; line 1 is `line_starts[0]`.
-fn line_starts(sql: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    starts.extend(sql.match_indices('\n').map(|(index, _)| index + 1));
-    starts
-}
-
-/// A `Location` is a 1-based line and a **character** column (the tokenizer counts
-/// `char`s, not bytes), so the offset is found by walking that line.
-fn byte_offset(sql: &str, line_starts: &[usize], location: Location) -> Option<usize> {
-    let line = usize::try_from(location.line).ok()?;
-    if line == 0 {
-        return None;
-    }
-    let line_start = *line_starts.get(line - 1)?;
-    let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
-    let rest = sql.get(line_start..)?;
-    let within = rest
-        .char_indices()
-        .nth(column)
-        .map(|(index, _)| index)
-        .unwrap_or(rest.len());
-    Some(line_start + within)
-}
-
 #[cfg(test)]
 mod tests {
     use super::name_from_source;
@@ -449,11 +376,19 @@ mod tests {
     fn a_projection_keeps_the_source_spacing() {
         assert!(named("SELECT 1+1").ends_with("AS \"1+1\""));
         assert!(named("SELECT   1   +   1").ends_with("AS \"1   +   1\""));
-        // Upper-cased, and the newline the source had is still there.
+        // An unquoted word is upper-cased and the newline the source had is
+        // still there; a literal keeps its spelling, as Snowflake reports it.
         assert!(named("SELECT a\n  + 1 FROM t").contains("AS \"A\n  + 1\""));
         // A literal is the user's to spell: Snowflake reports `UPPER('hello')`
         // with the `'hello'` as typed, not folded.
         assert!(named("SELECT 'mixed'").ends_with("AS \"'mixed'\""));
+        // The rendered alias is quoted, and `Ident`'s Display doubles its inner
+        // quotes, so the source's `"MiXeD"` arrives as `""MiXeD""` inside it.
+        assert!(
+            named("SELECT \"MiXeD\" + 1").ends_with("AS \"\"\"MiXeD\"\" + 1\""),
+            "{}",
+            named("SELECT \"MiXeD\" + 1")
+        );
     }
 
     #[test]
