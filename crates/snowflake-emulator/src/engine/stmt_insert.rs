@@ -834,3 +834,126 @@ impl Engine {
         Ok(guarded)
     }
 }
+
+/// Does this VALUES expression call a function that yields a semi-structured
+/// value?
+///
+/// `unsupported_anywhere` is set for the functions live rejects even into a
+/// `VARCHAR` (`PARSE_JSON`, `TO_VARIANT`); the other constructors are rejected
+/// only by a semi-structured target column.
+fn has_values_forbidden_call(expr: &SqlExpr, unsupported_anywhere: bool) -> bool {
+    use datafusion::sql::sqlparser::ast::visit_expressions;
+    let mut found = false;
+    let _ = visit_expressions(expr, |expr| {
+        let SqlExpr::Function(function) = expr else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        let Some(name) = function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .map(|ident| ident.value.to_ascii_lowercase())
+        else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        // The insert rewrites add their own `sf_json_*` calls; only the user's
+        // spelling is checked.
+        if name.starts_with("sf_") {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if matches!(
+            name.as_str(),
+            "parse_json" | "try_parse_json" | "to_variant" | "as_variant"
+        ) || (unsupported_anywhere
+            && json_udf::function_type(&name)
+                .or_else(|| array_udf::function_type(&name))
+                .is_some_and(|snowflake_type| {
+                    matches!(
+                        snowflake_type,
+                        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array
+                    )
+                }))
+        {
+            found = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
+}
+
+/// What [`Engine::prepare_insert`] changed, so the caller knows whether the
+/// rewritten statement has to replace the original and whether the bindings were
+/// inlined into it.
+struct PreparedInsert {
+    rewritten: bool,
+    bindings_inlined: bool,
+}
+
+fn sequence_literal(value: i64) -> SqlExpr {
+    SqlExpr::Value(datafusion::sql::sqlparser::ast::ValueWithSpan::from(
+        SqlValue::Number(value.to_string(), false),
+    ))
+}
+
+/// Is this expression the `DEFAULT` keyword of a `VALUES` row?
+///
+/// `sqlparser` has no DEFAULT expression, so the keyword arrives as an unquoted
+/// identifier; a column named `default` has to be quoted, so this cannot shadow
+/// a real column reference.
+fn is_default_marker(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Identifier(ident)
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
+}
+
+/// How many `VALUES` rows spell `DEFAULT` for `column`.
+fn marker_occurrences(markers: &[Vec<bool>], target_names: &[String], column: &str) -> i64 {
+    markers
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .filter(|(index, marker)| {
+                    **marker
+                        && target_names
+                            .get(*index)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(column))
+                })
+                .count() as i64
+        })
+        .sum()
+}
+
+/// Parse a column's declared `DEFAULT` so it can be inlined into an `INSERT`.
+fn parse_column_default(column: &DeclaredColumn) -> Result<SqlExpr, EmulatorError> {
+    let Some(default) = &column.default_sql else {
+        return Ok(SqlExpr::Value(SqlValue::Null.into()));
+    };
+    Parser::new(&SnowflakeDialect {})
+        .try_with_sql(default)
+        .and_then(|mut parser| parser.parse_expr())
+        .map_err(|error| {
+            EmulatorError::Unsupported(format!(
+                "column '{}' has a DEFAULT that the emulator cannot evaluate: {error}",
+                column.display_name()
+            ))
+        })
+}
+
+pub(crate) fn signed_integer_literal(expr: &SqlExpr) -> Option<i128> {
+    match expr {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::Number(number, _) => number.parse().ok(),
+            _ => None,
+        },
+        SqlExpr::UnaryOp { op, expr } => {
+            let value = signed_integer_literal(expr)?;
+            match op {
+                datafusion::sql::sqlparser::ast::UnaryOperator::Minus => value.checked_neg(),
+                _ => Some(value),
+            }
+        }
+        _ => None,
+    }
+}

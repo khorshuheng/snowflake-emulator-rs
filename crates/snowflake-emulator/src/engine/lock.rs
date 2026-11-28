@@ -404,3 +404,27 @@ impl Engine {
         }
     }
 }
+
+/// The tables a statement writes to.
+/// Await one statement-scoped lock, bounded by `LOCK_TIMEOUT`.
+///
+/// A timeout the clock cannot represent means no deadline rather than a panic in
+/// the instant arithmetic (the parameter is documented as "0 to any integer, no
+/// limit").
+async fn bounded_lock<Guard>(
+    timeout: std::time::Duration,
+    key: &str,
+    attempt: impl std::future::Future<Output = Guard>,
+) -> Result<Guard, EmulatorError> {
+    match tokio::time::Instant::now().checked_add(timeout) {
+        Some(deadline) => tokio::time::timeout_at(deadline, attempt)
+            .await
+            .map_err(|_| {
+                EmulatorError::Sql(format!(
+                    "Lock timeout on {key} after {} seconds",
+                    timeout.as_secs()
+                ))
+            }),
+        None => Ok(attempt.await),
+    }
+}

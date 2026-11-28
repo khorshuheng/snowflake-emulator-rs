@@ -596,3 +596,311 @@ impl Engine {
         )
     }
 }
+
+/// The stored integer form of a constant expression and its scale, which is what
+/// `SYSTEM$TYPEOF`'s `SB` class follows: `10000` is `(10000, 0)`, `1.25` at
+/// scale 2 is `(125, 2)`, and `1.35::NUMBER(13,12)` is `(1350000000000, 12)`.
+///
+/// A `CAST` of a literal is folded by the planner but is still a `Cast` node
+/// here, so the rescale is applied explicitly.
+/// Strip the aliases around an expression, which a rewritten aggregate carries
+/// (`COUNT(*)` arrives as `Alias(count(Int64(1)), "COUNT(*)")`).
+fn strip_aliases(expr: &LogicalExpr) -> &LogicalExpr {
+    let mut current = expr;
+    while let LogicalExpr::Alias(alias) = current {
+        current = &alias.expr;
+    }
+    current
+}
+
+fn constant_scaled_value(expr: &LogicalExpr) -> Option<(i128, i32)> {
+    match expr {
+        LogicalExpr::Literal(value, _) => match value {
+            ScalarValue::Decimal128(Some(scaled), _, scale) => Some((*scaled, i32::from(*scale))),
+            other => literal_scaled_value(other).map(|scaled| (scaled, 0)),
+        },
+        LogicalExpr::Cast(cast) => {
+            let (scaled, scale) = constant_scaled_value(&cast.expr)?;
+            let DataType::Decimal128(_, target) = cast.field.data_type() else {
+                return None;
+            };
+            rescale_decimal(scaled, scale, i32::from(*target))
+                .map(|scaled| (scaled, i32::from(*target)))
+        }
+        _ => None,
+    }
+}
+
+/// Move a scaled integer from one scale to another, rounding half away from zero
+/// when the scale shrinks (Snowflake's decimal rounding).
+fn rescale_decimal(scaled: i128, from: i32, to: i32) -> Option<i128> {
+    if to >= from {
+        let factor = 10i128.checked_pow(u32::try_from(to - from).ok()?)?;
+        return scaled.checked_mul(factor);
+    }
+    let divisor = 10i128.checked_pow(u32::try_from(from - to).ok()?)?;
+    let half = divisor / 2;
+    let rounded = if scaled >= 0 {
+        scaled.checked_add(half)?
+    } else {
+        scaled.checked_sub(half)?
+    };
+    Some(rounded / divisor)
+}
+
+/// The literal's stored integer form, which is what `SYSTEM$TYPEOF`'s `SB`
+/// class follows: `10000` is 10000 and `1.25` at scale 2 is 125.
+fn literal_scaled_value(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
+        ScalarValue::Decimal128(Some(item), _, _) => Some(*item),
+        _ => None,
+    }
+}
+
+/// The Snowflake type of a literal, which is the literal's own shape rather than
+/// the planner's default.
+fn literal_value_type(value: &ScalarValue) -> Option<SnowflakeType> {
+    let digits = |value: i128| -> u8 {
+        value
+            .unsigned_abs()
+            .checked_ilog10()
+            .map_or(1, |exponent| {
+                u8::try_from(exponent + 1).unwrap_or(MAX_PRECISION)
+            })
+            .min(MAX_PRECISION)
+    };
+    let number = |precision: u8, scale: u8| SnowflakeType::Number { precision, scale };
+    match value {
+        ScalarValue::Int8(_)
+        | ScalarValue::Int16(_)
+        | ScalarValue::Int32(_)
+        | ScalarValue::Int64(_)
+        | ScalarValue::UInt8(_)
+        | ScalarValue::UInt16(_)
+        | ScalarValue::UInt32(_)
+        | ScalarValue::UInt64(_) => {
+            let value = match value {
+                ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
+                ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
+                _ => None,
+            };
+            Some(match value {
+                Some(value) => number(digits(value), 0),
+                None => number(MAX_PRECISION, 0),
+            })
+        }
+        ScalarValue::Decimal128(_, precision, scale) => {
+            let precision = (*precision).max(1);
+            let scale = u8::try_from((*scale).max(0)).unwrap_or(0);
+            // A value below one keeps a leading zero digit (`0.5` is
+            // `NUMBER(2,1)`), which Arrow does not count when the value has no
+            // integer digit left over.
+            if precision == scale {
+                Some(number(
+                    precision.saturating_add(1).min(MAX_PRECISION),
+                    scale,
+                ))
+            } else {
+                Some(number(precision, scale))
+            }
+        }
+        ScalarValue::Float32(_) | ScalarValue::Float64(_) => Some(SnowflakeType::Float),
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => Some(SnowflakeType::Text {
+            length: Some(
+                u64::try_from(text.chars().count().max(1)).unwrap_or(MAX_PRECISION.into()),
+            ),
+        }),
+        ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Utf8View(None) => {
+            Some(SnowflakeType::Text { length: Some(1) })
+        }
+        ScalarValue::Boolean(_) => Some(SnowflakeType::Boolean),
+        ScalarValue::Date32(_) | ScalarValue::Date64(_) => Some(SnowflakeType::Date),
+        _ => None,
+    }
+}
+
+/// How a text function's declared `VARCHAR(n)` relates to its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextLengthRule {
+    /// The argument at this index, unchanged.
+    Same(usize),
+    /// Three times the argument at this index, Snowflake's headroom for a
+    /// character that expands to several bytes.
+    Triple(usize),
+    /// The sum of every argument's length (`||`, `CONCAT`).
+    Sum,
+}
+
+fn text_length_rule(name: &str) -> Option<TextLengthRule> {
+    Some(match name {
+        "sf_str_substr" | "sf_str_left" | "sf_str_right" | "sf_str_split_part" | "trim"
+        | "ltrim" | "rtrim" | "btrim" | "lower" | "substr" | "substring" => TextLengthRule::Same(0),
+        "upper" | "sf_str_initcap" | "initcap" => TextLengthRule::Triple(0),
+        "sf_str_concat" | "concat" => TextLengthRule::Sum,
+        _ => return None,
+    })
+}
+
+/// The declared type of one aggregate call, which every aggregate family owns
+/// for itself and which the numeric ones derive from the argument.
+fn aggregate_function_type(
+    function: &datafusion::logical_expr::expr::AggregateFunction,
+    schema: &DFSchema,
+) -> Option<SnowflakeType> {
+    let name = function.func.name();
+    // The array aggregates return ARRAY whatever their argument is.
+    if let Some(snowflake_type) = array_udf::aggregate_type(name) {
+        return Some(snowflake_type);
+    }
+    if let Some(snowflake_type) = agg_udf::aggregate_type(name, function.params.args.len()) {
+        return Some(snowflake_type);
+    }
+    if let Some(snowflake_type) = agg_sketch::aggregate_type(name) {
+        return Some(snowflake_type);
+    }
+    // `OBJECT_AGG` is the semi-structured aggregate.
+    if let Some(snowflake_type) = json_udf::function_type(name) {
+        return Some(snowflake_type);
+    }
+    // The aggregates whose declared type is fixed or derived from the *argument
+    // type* rather than from a family rule above.
+    if let Some(argument_type) = function
+        .params
+        .args
+        .first()
+        .and_then(|argument| argument.get_type(schema).ok())
+    {
+        match name.to_ascii_lowercase().as_str() {
+            "sf_agg_bit_and" | "sf_agg_bit_or" | "sf_agg_bit_xor" => {
+                return Some(SnowflakeType::Number {
+                    precision: agg_udf::integer_digits(&argument_type),
+                    scale: 0,
+                });
+            }
+            "sf_agg_skew" => return Some(SnowflakeType::Float),
+            "sf_agg_kurtosis" => {
+                return Some(
+                    if matches!(argument_type, DataType::Float32 | DataType::Float64) {
+                        SnowflakeType::Float
+                    } else {
+                        SnowflakeType::Number {
+                            precision: crate::model::types::MAX_PRECISION,
+                            scale: 12,
+                        }
+                    },
+                );
+            }
+            "sf_codec_hash_agg" => {
+                return Some(SnowflakeType::Number {
+                    precision: 19,
+                    scale: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    // `COUNT` and `COUNT_IF` are counters, not derived from their argument
+    // (live: `COUNT(*)` and `COUNT(x)` are `NUMBER(18,0)`, `COUNT_IF` is
+    // `NUMBER(13,0)`).
+    if name.eq_ignore_ascii_case("count") {
+        return Some(SnowflakeType::Number {
+            precision: 18,
+            scale: 0,
+        });
+    }
+    if name.eq_ignore_ascii_case("sf_agg_count_if") {
+        return Some(SnowflakeType::Number {
+            precision: 13,
+            scale: 0,
+        });
+    }
+    numeric_aggregate_type(name, function.params.args.first()?, schema)
+}
+
+fn is_text_arrow_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// The declared Snowflake type of `SUM`/`AVG`/`MEDIAN`/`PERCENTILE_CONT`, which
+/// the argument decides.
+///
+/// `SUM` keeps the argument's scale where DataFusion widens the precision and
+/// `AVG` adds six digits (docs example tables: `AVG(INT)` prints six decimals,
+/// `AVG(DECIMAL(10,5))` prints eleven). `MEDIAN` and `PERCENTILE_CONT` declare
+/// `s + 3` for a fixed-point argument (`functions/median` prints `20.00000` for
+/// `DECIMAL(10,2)`); DataFusion keeps the input scale for the median and returns
+/// a double for the percentile. Both the aggregate and the window form of these
+/// functions report this type, so the two call sites share the rule.
+fn numeric_aggregate_type(
+    name: &str,
+    argument: &LogicalExpr,
+    schema: &DFSchema,
+) -> Option<SnowflakeType> {
+    let is_sum = name.eq_ignore_ascii_case("sum");
+    let is_avg = name.eq_ignore_ascii_case("avg");
+    let is_statistic =
+        name.eq_ignore_ascii_case("median") || name.eq_ignore_ascii_case("percentile_cont");
+    if !is_sum && !is_avg && !is_statistic {
+        return None;
+    }
+    let data_type = match argument {
+        LogicalExpr::Column(column) => schema
+            .qualified_field_from_column(column)
+            .ok()?
+            .1
+            .data_type()
+            .clone(),
+        // `AVG(a + b)` and friends: ask the planner for the argument's type
+        // instead of giving up.
+        other => other.get_type(schema).ok()?,
+    };
+    if matches!(data_type, DataType::Float32 | DataType::Float64) {
+        return Some(SnowflakeType::Float);
+    }
+    // Live Snowflake derives all three from the argument's own precision and
+    // scale (measured with `SYSTEM$TYPEOF`): `NUMBER(10,2)` gives `SUM` →
+    // `NUMBER(22,2)`, `AVG` → `NUMBER(28,8)`, `MEDIAN`/`PERCENTILE_CONT` →
+    // `NUMBER(13,5)` — that is `p + 12`, `p + 18` and `p + 3`, with the scale
+    // `s`, `s + 6` and `s + 3`, all capped at 38.
+    let (precision, scale) = match data_type {
+        DataType::Decimal128(precision, scale) => {
+            (precision, u8::try_from(scale.max(0)).unwrap_or(0))
+        }
+        _ => (crate::model::types::MAX_PRECISION, 0),
+    };
+    let (precision, scale) = if is_avg {
+        (precision.saturating_add(18), scale.saturating_add(6))
+    } else if is_statistic {
+        (
+            precision.saturating_add(3),
+            agg_udf::statistics_scale(i8::try_from(scale).unwrap_or(i8::MAX)),
+        )
+    } else {
+        (precision.saturating_add(12), scale)
+    };
+    Some(SnowflakeType::Number {
+        precision: precision.min(crate::model::types::MAX_PRECISION),
+        scale: scale
+            .min(crate::model::types::MAX_SCALE)
+            .min(precision.min(crate::model::types::MAX_PRECISION)),
+    })
+}

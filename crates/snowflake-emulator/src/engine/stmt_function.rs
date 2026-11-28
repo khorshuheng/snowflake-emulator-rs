@@ -423,3 +423,18 @@ impl Engine {
         ))
     }
 }
+
+/// The statement kind of a function command, for a describe-only request.
+pub(crate) fn function_kind(command: function_parse::FunctionCommand) -> StatementKind {
+    match command {
+        function_parse::FunctionCommand::Create => StatementKind::CreateFunction,
+        function_parse::FunctionCommand::Drop => StatementKind::DropFunction,
+        function_parse::FunctionCommand::Show | function_parse::FunctionCommand::ShowUser => {
+            StatementKind::ShowFunctions
+        }
+        function_parse::FunctionCommand::Describe => StatementKind::DescribeFunction,
+        function_parse::FunctionCommand::Alter | function_parse::FunctionCommand::CommentOn => {
+            StatementKind::AlterFunction
+        }
+    }
+}

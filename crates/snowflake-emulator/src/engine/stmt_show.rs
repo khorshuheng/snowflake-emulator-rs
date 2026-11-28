@@ -746,3 +746,303 @@ impl Engine {
         Ok(describe_result(rows))
     }
 }
+
+/// One row of `DESCRIBE TABLE`, in Snowflake's 13-column shape.
+struct DescribeColumnRow {
+    name: String,
+    sql_type: String,
+    kind: String,
+    nullable: String,
+    default: Option<String>,
+    primary_key: String,
+    unique: String,
+    check: Option<String>,
+    expression: Option<String>,
+    comment: Option<String>,
+    policy_name: Option<String>,
+    privacy_domain: Option<String>,
+    write_default: Option<String>,
+}
+
+fn describe_result(rows: Vec<DescribeColumnRow>) -> QueryResult {
+    let required = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let optional =
+        |values: Vec<Option<String>>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let arrays: Vec<ArrayRef> = vec![
+        required(rows.iter().map(|row| row.name.clone()).collect()),
+        required(rows.iter().map(|row| row.sql_type.clone()).collect()),
+        required(rows.iter().map(|row| row.kind.clone()).collect()),
+        required(rows.iter().map(|row| row.nullable.clone()).collect()),
+        optional(rows.iter().map(|row| row.default.clone()).collect()),
+        required(rows.iter().map(|row| row.primary_key.clone()).collect()),
+        required(rows.iter().map(|row| row.unique.clone()).collect()),
+        optional(rows.iter().map(|row| row.check.clone()).collect()),
+        optional(rows.iter().map(|row| row.expression.clone()).collect()),
+        optional(rows.iter().map(|row| row.comment.clone()).collect()),
+        optional(rows.iter().map(|row| row.policy_name.clone()).collect()),
+        optional(rows.iter().map(|row| row.privacy_domain.clone()).collect()),
+        optional(rows.iter().map(|row| row.write_default.clone()).collect()),
+    ];
+    let names = [
+        "name",
+        "type",
+        "kind",
+        "null?",
+        "default",
+        "primary key",
+        "unique key",
+        "check",
+        "expression",
+        "comment",
+        "policy name",
+        "privacy domain",
+        "write default",
+    ];
+    let fields = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let columns = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| ResultColumn::from_arrow_verbatim(name, array.data_type(), true))
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("describe batch is valid");
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Describe,
+        columns,
+        vec![batch],
+    )
+}
+
+struct ShowColumnRow {
+    table_name: String,
+    schema_name: String,
+    column_name: String,
+    data_type: String,
+    /// `NOT_NULL` for a `NOT NULL` column, `true` otherwise — as text.
+    nullable: String,
+    default: String,
+    kind: String,
+    expression: String,
+    comment: String,
+    database_name: String,
+    autoincrement: String,
+    schema_evolution_record: Option<String>,
+    write_default: Option<String>,
+}
+
+fn show_columns_result(rows: Vec<ShowColumnRow>) -> QueryResult {
+    let text = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let arrays: Vec<ArrayRef> = vec![
+        text(rows.iter().map(|row| row.table_name.clone()).collect()),
+        text(rows.iter().map(|row| row.schema_name.clone()).collect()),
+        text(rows.iter().map(|row| row.column_name.clone()).collect()),
+        text(rows.iter().map(|row| row.data_type.clone()).collect()),
+        text(rows.iter().map(|row| row.nullable.clone()).collect()),
+        text(rows.iter().map(|row| row.default.clone()).collect()),
+        text(rows.iter().map(|row| row.kind.clone()).collect()),
+        text(rows.iter().map(|row| row.expression.clone()).collect()),
+        text(rows.iter().map(|row| row.comment.clone()).collect()),
+        text(rows.iter().map(|row| row.database_name.clone()).collect()),
+        text(rows.iter().map(|row| row.autoincrement.clone()).collect()),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|row| row.schema_evolution_record.clone())
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            rows.iter()
+                .map(|row| row.write_default.clone())
+                .collect::<Vec<_>>(),
+        )),
+    ];
+    let names = [
+        "table_name",
+        "schema_name",
+        "column_name",
+        "data_type",
+        "null?",
+        "default",
+        "kind",
+        "expression",
+        "comment",
+        "database_name",
+        "autoincrement",
+        "schema_evolution_record",
+        "write_default",
+    ];
+    let fields = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let columns = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, array)| ResultColumn::from_arrow_verbatim(name, array.data_type(), true))
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("show columns batch is valid");
+    QueryResult::new(
+        Uuid::new_v4().to_string(),
+        StatementKind::Show,
+        columns,
+        vec![batch],
+    )
+}
+
+/// The `LIKE` pattern of `SHOW COLUMNS`, tolerating the clauses live Snowflake
+/// ignores there.
+///
+/// A filter that is silently dropped returns *everything*, which is the one
+/// outcome a pattern must never produce, so an unsupported spelling (`WHERE`, a
+/// suffix-position filter this dialect parses) is an error rather than a no-op.
+/// The scope and pagination clauses of the other `SHOW` statements live in
+/// [`show_scope`].
+///
+/// `SHOW COLUMNS IN TABLE <t> STARTS WITH 'x'` and `… LIMIT n` return every
+/// column of the named table on a live account — the clauses filter *object*
+/// names, and the object is already named exactly. Accepting them can therefore
+/// only produce the right rows, which is why this is a tolerance rather than a
+/// silent drop: with a named table there is no wider set to fall back to.
+fn show_like_filter_impl(
+    options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+    what: &str,
+    ignore_unimplemented: bool,
+) -> Result<Option<String>, EmulatorError> {
+    use datafusion::sql::sqlparser::ast::{ShowStatementFilter, ShowStatementFilterPosition};
+    if (options.starts_with.is_some() || options.limit.is_some()) && !ignore_unimplemented {
+        return Err(EmulatorError::Unsupported(format!(
+            "SHOW {what} STARTS WITH/LIMIT is not implemented"
+        )));
+    }
+    match &options.filter_position {
+        None => Ok(None),
+        Some(
+            ShowStatementFilterPosition::Infix(filter)
+            | ShowStatementFilterPosition::Suffix(filter),
+        ) => match filter {
+            ShowStatementFilter::Like(pattern) => Ok(Some(pattern.clone())),
+            other => Err(EmulatorError::Unsupported(format!(
+                "SHOW {what} {other} is not implemented"
+            ))),
+        },
+    }
+}
+
+/// Whether a `SHOW … LIKE '<pattern>'` filter keeps a name.
+///
+/// "The filter uses case-insensitive pattern matching, with support for SQL
+/// wildcard characters (`%` and `_`)" (`sql-reference/sql/show-tables`).
+pub(crate) fn keeps_name(pattern: Option<&str>, name: &str) -> bool {
+    pattern.is_none_or(|pattern| str_semantics::like_match(name, pattern, None, true))
+}
+
+/// Marker ident that carries a `SHOW STAGES … LIKE` pattern.
+///
+/// `<https://docs.snowflake.com/en/sql-reference/sql/show-stages>` documents
+/// `LIKE`, but this dialect has no `SHOW STAGES` node — it parses as
+/// `SHOW VARIABLE STAGES`, and `parse_identifiers` keeps only the word `STAGES`
+/// (the pattern is dropped), so the statement is read from the text and the
+/// pattern travels in an internal ident. That is the same convention
+/// `ddl_rewrite` uses for `OR ALTER` and the `SET`/`UNSET` property clauses.
+pub(crate) const SHOW_LIKE_MARKER: &str = "__sf_show_like__";
+
+/// `SHOW [TERSE] STAGES [ LIKE '<pattern>' ]` → the pattern, or `None` when the
+/// text is not a `SHOW STAGES`.
+pub(crate) fn parse_show_stages(sql: &str) -> Result<Option<Option<String>>, EmulatorError> {
+    let text = variables::strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
+    let Some(rest) = variables::strip_keyword(text, "SHOW") else {
+        return Ok(None);
+    };
+    let rest = variables::strip_keyword(rest, "TERSE").unwrap_or(rest);
+    let Some(rest) = variables::strip_keyword(rest, "STAGES") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(None));
+    }
+    let Some(pattern) = variables::strip_keyword(rest, "LIKE") else {
+        // `SHOW STAGES IN SCHEMA …` and friends keep their documented behaviour
+        // (the session schema's stages); only `LIKE` is handled here.
+        return Ok(None);
+    };
+    let pattern = pattern.trim();
+    let inner = pattern
+        .strip_prefix('\'')
+        .and_then(|pattern| pattern.strip_suffix('\''))
+        .ok_or_else(|| {
+            EmulatorError::Sql("SHOW STAGES LIKE expects a pattern in single quotes".to_string())
+        })?;
+    Ok(Some(Some(inner.replace("''", "'"))))
+}
+
+/// `SHOW WAREHOUSES [ LIKE '<pattern>' ]` -> the `LIKE` pattern.
+///
+/// `sqlparser` has no `SHOW WAREHOUSES` node (the statement would reach DataFusion
+/// as an unsupported `SHOW VARIABLE`), so it is recognised from the text and
+/// answered from the emulator's static warehouse model, like `SHOW STAGES`.
+pub(crate) fn parse_show_warehouses(sql: &str) -> Result<Option<Option<String>>, EmulatorError> {
+    let text = variables::strip_comments(sql);
+    let text = text.trim().trim_end_matches(';').trim();
+    let Some(rest) = variables::strip_keyword(text, "SHOW") else {
+        return Ok(None);
+    };
+    let Some(rest) = variables::strip_keyword(rest, "WAREHOUSES") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(None));
+    }
+    let Some(pattern) = variables::strip_keyword(rest, "LIKE") else {
+        return Ok(None);
+    };
+    let pattern = pattern.trim();
+    let inner = pattern
+        .strip_prefix('\'')
+        .and_then(|pattern| pattern.strip_suffix('\''))
+        .ok_or_else(|| {
+            EmulatorError::Sql(
+                "SHOW WAREHOUSES LIKE expects a pattern in single quotes".to_string(),
+            )
+        })?;
+    Ok(Some(Some(inner.replace("''", "'"))))
+}
+
+/// The statement [`parse_show_stages`] produces.
+pub(crate) fn show_stages_statement(pattern: Option<String>) -> Statement {
+    let mut variable = vec![Ident::new("STAGES")];
+    if let Some(pattern) = pattern {
+        let marker = format!("{SHOW_LIKE_MARKER}{pattern}");
+        variable.push(Ident::new(marker));
+    }
+    Statement::ShowVariable { variable }
+}
+
+/// The pattern [`show_stages_statement`] carried, if any.
+pub(crate) fn show_stages_pattern(variable: &[Ident]) -> Option<String> {
+    variable
+        .get(1)
+        .and_then(|ident| ident.value.strip_prefix(SHOW_LIKE_MARKER))
+        .map(str::to_string)
+}
+
+/// One object as `SHOW TABLES` and `SHOW OBJECTS` describe it.
+pub(crate) struct ShowObjectRow {
+    name: String,
+    database: String,
+    schema: String,
+    kind: String,
+    comment: String,
+    cluster_by: String,
+    row_count: Option<i64>,
+    bytes: Option<i64>,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, in days.
+    retention: Option<i64>,
+    created_micros: Option<i64>,
+}

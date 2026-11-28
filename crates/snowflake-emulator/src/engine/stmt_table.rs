@@ -1,5 +1,15 @@
 //! Statement handlers for table DDL: CREATE TABLE (CTAS/LIKE/CLONE), the namespace checks a create needs, and DROP.
 
+use super::stmt_alter_table::added_column_needs_rewrite;
+use super::stmt_alter_table::added_column_projection;
+use super::stmt_alter_table::apply_constraint_flags;
+use super::stmt_alter_table::column_constraint_definitions;
+use super::stmt_alter_table::column_expr_ident;
+use super::stmt_alter_table::expr_column_keys;
+use super::stmt_alter_table::expression_columns;
+use super::stmt_alter_table::foreign_key_target;
+use super::stmt_alter_table::normalize_check_constraints;
+use super::stmt_alter_table::sql_quoted;
 use super::*;
 
 impl Engine {
@@ -669,4 +679,274 @@ impl Engine {
             "Statement executed successfully.",
         ))
     }
+}
+
+/// Re-attach the hidden `TIMESTAMP_TZ` offset columns that
+/// [`strip_hidden_columns`] removed, in *storage* order.
+///
+/// Each offset goes directly after the column it belongs to, because
+/// [`DeclaredColumn::storage_fields`] lays a table out that way and
+/// [`cast_batches_to_schema`] maps the batch onto that schema **positionally**.
+/// Appending the offsets at the end instead put the offset of the first
+/// `TIMESTAMP_TZ` column into the next column's slot, so
+/// `CREATE TABLE g AS SELECT ts, v FROM src` stored the offset minutes as `v`.
+fn attach_tz_offsets(
+    batches: Vec<RecordBatch>,
+    columns: &[ResultColumn],
+    offsets: &HashMap<usize, ArrayRef>,
+) -> Result<Vec<RecordBatch>, EmulatorError> {
+    if offsets.is_empty() {
+        return Ok(batches);
+    }
+    let mut output = Vec::with_capacity(batches.len());
+    for batch in batches {
+        // `batch` is the visible projection, positionally matching `columns`.
+        // Anything else (a batch that still carries hidden columns) keeps the
+        // old append-at-the-end behaviour rather than being silently reordered.
+        let positional = batch.num_columns() == columns.len();
+        let mut fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        let mut arrays = batch.columns().to_vec();
+        let mut ordered = offsets.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(index, _)| **index);
+        let mut shift = 0usize;
+        for (index, offset) in ordered {
+            let Some(column) = columns.get(*index) else {
+                continue;
+            };
+            let name = format!("{HIDDEN_OFFSET_PREFIX}{}", column.name.to_lowercase());
+            if batch.column_by_name(&name).is_some() {
+                continue;
+            }
+            let field = Field::new(name, offset.data_type().clone(), true);
+            if positional {
+                // Directly after its column; `shift` accounts for the offsets
+                // already inserted to the left.
+                let at = index + 1 + shift;
+                fields.insert(at, field);
+                arrays.insert(at, offset.clone());
+                shift += 1;
+            } else {
+                fields.push(field);
+                arrays.push(offset.clone());
+            }
+        }
+        output.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
+    }
+    Ok(output)
+}
+
+pub(crate) fn is_inferred_type(data_type: &datafusion::sql::sqlparser::ast::DataType) -> bool {
+    use datafusion::sql::sqlparser::ast::DataType;
+    matches!(
+        data_type,
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty()
+                && name.to_string().eq_ignore_ascii_case(ddl_rewrite::INFERRED_TYPE)
+    )
+}
+
+/// Mark columns covered by out-of-line constraints (table-level `PRIMARY KEY`,
+/// `UNIQUE`, `CHECK`, `FOREIGN KEY`).
+fn apply_table_constraints(
+    mut columns: Vec<DeclaredColumn>,
+    constraints: &[TableConstraint],
+) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+    fn position(columns: &[DeclaredColumn], name: &str) -> Option<usize> {
+        columns.iter().position(|column| column.name == name)
+    }
+    for constraint in constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(primary) => {
+                for column in &primary.columns {
+                    let key = column_expr_ident(column)?.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
+                        columns[index].primary_key = true;
+                        columns[index].nullable = false;
+                    }
+                }
+            }
+            TableConstraint::Unique(unique) => {
+                for column in &unique.columns {
+                    let key = column_expr_ident(column)?.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
+                        columns[index].unique = true;
+                    }
+                }
+            }
+            TableConstraint::Check(check) => {
+                // A table-level CHECK can cover several columns; report it on
+                // each column the expression names, not on the first one.
+                let expression = check.expr.to_string();
+                for key in expr_column_keys(&check.expr) {
+                    if let Some(index) = position(&columns, &key)
+                        && columns[index].check_sql.is_none()
+                    {
+                        columns[index].check_sql = Some(expression.clone());
+                    }
+                }
+            }
+            TableConstraint::ForeignKey(foreign) => {
+                let references = foreign_key_target(foreign);
+                for column in &foreign.columns {
+                    let key = column.value.to_lowercase();
+                    if let Some(index) = position(&columns, &key) {
+                        columns[index].references = Some(references.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(columns)
+}
+
+/// Every constraint a `CREATE TABLE` declares, inline and out-of-line.
+///
+/// The per-column flags remain what `DESCRIBE` and the NOT NULL path read; this
+/// list keeps the constraint identity that `ALTER TABLE ... CONSTRAINT` and
+/// `CHECK` enforcement need.
+fn collect_constraints(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+    columns: &[DeclaredColumn],
+) -> Result<Vec<ConstraintDefinition>, EmulatorError> {
+    let mut constraints = Vec::new();
+    let name = |ident: &Option<Ident>| ident.as_ref().map(crate::model::ident::display_ident);
+    for column in &create.columns {
+        constraints.extend(column_constraint_definitions(column, columns)?);
+    }
+    for constraint in &create.constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(primary) => constraints.push(ConstraintDefinition {
+                name: name(&primary.name),
+                kind: ConstraintKind::PrimaryKey,
+                columns: primary
+                    .columns
+                    .iter()
+                    .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                expression: None,
+                enforced_sql: None,
+                references: None,
+                rely: false,
+            }),
+            TableConstraint::Unique(unique) => constraints.push(ConstraintDefinition {
+                name: name(&unique.name),
+                kind: ConstraintKind::Unique,
+                columns: unique
+                    .columns
+                    .iter()
+                    .map(|column| column_expr_ident(column).map(|ident| ident.value.to_lowercase()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                expression: None,
+                enforced_sql: None,
+                references: None,
+                rely: false,
+            }),
+            TableConstraint::Check(check) => {
+                let mut covered = expr_column_keys(&check.expr);
+                covered.retain(|key| columns.iter().any(|column| &column.name == key));
+                constraints.push(ConstraintDefinition::check(
+                    name(&check.name),
+                    check.expr.to_string(),
+                    covered,
+                ));
+            }
+            TableConstraint::ForeignKey(foreign) => constraints.push(ConstraintDefinition {
+                name: name(&foreign.name),
+                kind: ConstraintKind::ForeignKey,
+                columns: foreign
+                    .columns
+                    .iter()
+                    .map(|column| column.value.to_lowercase())
+                    .collect(),
+                expression: None,
+                enforced_sql: None,
+                references: Some(foreign_key_target(foreign)),
+                rely: false,
+            }),
+            _ => {}
+        }
+    }
+    Ok(constraints)
+}
+
+/// Column definitions for `CREATE TABLE ... AS SELECT`.
+///
+/// Types come from the query unless the statement declares them explicitly.
+fn ctas_columns(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+    result: &[ResultColumn],
+    timestamp_mapping: TimestampTypeMapping,
+) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+    let declared = create
+        .columns
+        .iter()
+        .map(|column| declared_column(column, timestamp_mapping))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !declared.is_empty() && declared.len() != result.len() {
+        return Err(EmulatorError::Sql(format!(
+            "CREATE TABLE AS SELECT declares {} columns but the query returns {}",
+            declared.len(),
+            result.len()
+        )));
+    }
+    Ok(result
+        .iter()
+        .enumerate()
+        .map(|(index, column_result)| {
+            let display = column_result.name.clone();
+            let key = display.to_lowercase();
+            match declared.get(index) {
+                // A declared column list wins over the query's own column names
+                // and types: `CREATE TABLE t (p, q) AS SELECT 1, 'a'` creates
+                // columns P and Q.
+                Some(explicit) => {
+                    let mut column = explicit.clone();
+                    column.nullable = true;
+                    if column.inferred_type {
+                        column.snowflake_type = SnowflakeType::from_result_column(column_result);
+                        column.inferred_type = false;
+                    }
+                    column
+                }
+                None => {
+                    let mut column =
+                        DeclaredColumn::new(key, SnowflakeType::from_result_column(column_result));
+                    column.display = Some(display);
+                    column
+                }
+            }
+        })
+        .collect())
+}
+
+fn create_like(
+    create: &datafusion::sql::sqlparser::ast::CreateTable,
+) -> Result<Option<ObjectName>, EmulatorError> {
+    let Some(like) = &create.like else {
+        return Ok(None);
+    };
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    Ok(Some(like.name.clone()))
+}
+
+/// `CREATE TABLE ... LIKE src EXCLUDING DEFAULTS` drops the copied defaults.
+fn like_excludes_defaults(create: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
+    let Some(like) = &create.like else {
+        return false;
+    };
+    let like = match like {
+        CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => like,
+    };
+    matches!(
+        like.defaults,
+        Some(datafusion::sql::sqlparser::ast::CreateTableLikeDefaults::Excluding)
+    )
 }
