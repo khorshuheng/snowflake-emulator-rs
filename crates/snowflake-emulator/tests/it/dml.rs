@@ -1232,31 +1232,99 @@ async fn wildcard_inserts_still_enforce_the_declared_length() {
     }
 }
 
-/// `apply_insert_defaults` rewrites an `INSERT … SELECT` that omits columns into
-/// `SELECT *, <fills> FROM (…) AS __sf_defaults`, so the projection opens with a
-/// wildcard that only the planner can widen. The length guard stops there and
-/// the fills are checked by the write itself, since their positions are only
-/// known after the wildcard is expanded.
+/// `apply_insert_defaults` states an omitted column's fill as
+/// `SELECT *, <fills> FROM (…) AS __sf_defaults(<source columns>)`, and the value
+/// rewrites address the projection by target position. Widening the wrapper's
+/// wildcard first is what keeps that position the *target's* position: with the
+/// wildcard still there, the fill sits at the index of the column before it, and a
+/// `VARIANT` target sends the fill's default through `sf_json_canon`.
 #[tokio::test]
-async fn a_default_fill_after_the_wildcard_is_not_length_guarded() {
+async fn an_omitted_default_keeps_the_shapes_of_the_columns_before_it() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE shp (a VARCHAR, v VARIANT, b BINARY, w VARCHAR DEFAULT 'P')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO shp (a, v, b) SELECT 'x', PARSE_JSON('1'), '0102'",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO shp (a, v, b) SELECT 'y', '{ \"b\" : 1, \"a\" : 2 }', 'ff'",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "shp").await,
+        vec![
+            vec![
+                "x".to_string(),
+                "1".to_string(),
+                "0102".to_string(),
+                "P".to_string()
+            ],
+            vec![
+                "y".to_string(),
+                "{\"a\":2,\"b\":1}".to_string(),
+                "ff".to_string(),
+                "P".to_string(),
+            ],
+        ]
+    );
+}
+
+/// A `SELECT *` source leaves the column shapes to the projection's width, so the
+/// wildcard is widened before the writes are rewritten: JSON text stored into a
+/// `VARIANT` column is canonicalised rather than copied verbatim.
+#[tokio::test]
+async fn a_wildcard_source_is_canonicalised_into_a_variant_column() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE wv_target (a VARCHAR, v VARIANT)").await;
+    exec(&mut h, "CREATE TABLE wv_source (a VARCHAR, v VARCHAR)").await;
+    exec(
+        &mut h,
+        "INSERT INTO wv_source VALUES ('x', '{ \"b\" : 1, \"a\" : 2 }')",
+    )
+    .await;
+    exec(&mut h, "INSERT INTO wv_target SELECT * FROM wv_source").await;
+    assert_eq!(
+        select_all(&mut h, "wv_target").await,
+        vec![vec!["x".to_string(), "{\"a\":2,\"b\":1}".to_string()]]
+    );
+}
+
+/// The fill a wrapper appends is the projection's last item and the target list's
+/// last column, so once the wildcard is widened the length guard reaches each
+/// position with the limit of the column that position fills.
+#[tokio::test]
+async fn a_default_fill_is_length_guarded_at_its_own_position() {
     let mut h = Harness::new().await;
     exec(
         &mut h,
         "CREATE TABLE dfw (a VARCHAR(4), b VARCHAR(2), flag BOOLEAN DEFAULT TRUE)",
     )
     .await;
-    // The `flag` fill is the second projection item but the third column, so a
+    // The `flag` fill is the projection's third item and the third column, so a
     // guard placed by item index would reach `sf_str_check_length(TRUE, 2)`.
     exec(&mut h, "INSERT INTO dfw (a, b) SELECT 'x', 'y'").await;
     assert_eq!(
         select_all(&mut h, "dfw").await,
         vec![vec!["x".to_string(), "y".to_string(), "true".to_string()]]
     );
-    // Dropping the guard moves the limit to the write itself, which still names
-    // the right column.
     let error = failure(&mut h, "INSERT INTO dfw (a, b) SELECT 'x', 'toolong'").await;
     assert_eq!(error.code(), "100078", "{error}");
     assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dfw").await[0][0], "1");
+    // A default that overflows its own column is rejected too, before the write.
+    exec(
+        &mut h,
+        "CREATE TABLE dfx (a VARCHAR(4), b VARCHAR(2), label VARCHAR(2) DEFAULT 'long')",
+    )
+    .await;
+    let error = failure(&mut h, "INSERT INTO dfx (a, b) SELECT 'x', 'y'").await;
+    assert_eq!(error.code(), "100078", "{error}");
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dfx").await[0][0], "0");
 }
 
 /// A joined target (`DELETE FROM t JOIN s ON …`) refers to the other table

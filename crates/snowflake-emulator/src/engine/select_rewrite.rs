@@ -4179,6 +4179,92 @@ async fn expand_wildcards(
     Ok(())
 }
 
+/// Widen a `SELECT`'s plain wildcards into the columns they stand for.
+///
+/// A pass that indexes the projection by output position — the `INSERT … SELECT`
+/// value shapes and the text-length guard — needs one item per column, but
+/// `SELECT *` leaves the width to the planner. The resolved row source is the same
+/// list a `SELECT *` returns, so such a pass sees the columns it will actually
+/// receive instead of stopping at the wildcard.
+///
+/// Only what can be resolved without planning is expanded: an unresolvable row
+/// source, or a qualified wildcard whose qualifier matches no source, is left in
+/// place and `false` comes back. The caller must then treat the projection as
+/// non-positional rather than shifting its indices.
+pub async fn expand_plain_wildcards(session: &Session, select: &mut Select, scope: &Scope) -> bool {
+    if !select.projection.iter().any(is_plain_wildcard_item) {
+        return false;
+    }
+    let Some(relations) = from_columns(session, &select.from, scope).await else {
+        return false;
+    };
+    if relations.is_empty() || relations.iter().all(|relation| relation.columns.is_empty()) {
+        return false;
+    }
+    let multiple_relations = relations.len() > 1;
+    let mut expanded = Vec::with_capacity(select.projection.len());
+    let mut changed = false;
+    for item in std::mem::take(&mut select.projection) {
+        match item {
+            SelectItem::Wildcard(options) if is_plain_wildcard(&options) => {
+                changed = true;
+                for relation in &relations {
+                    expanded.extend(
+                        relation.columns.iter().map(|column| {
+                            wildcard_column_item(relation, column, multiple_relations)
+                        }),
+                    );
+                }
+            }
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if is_plain_wildcard(&options) => {
+                let qualifier = last_ident_key(&name);
+                match relations
+                    .iter()
+                    .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))
+                {
+                    Some(relation) => {
+                        changed = true;
+                        expanded.extend(relation.columns.iter().map(|column| {
+                            wildcard_column_item(relation, column, multiple_relations)
+                        }));
+                    }
+                    None => expanded.push(SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(name),
+                        options,
+                    )),
+                }
+            }
+            other => expanded.push(other),
+        }
+    }
+    if changed {
+        select.projection = expanded;
+    }
+    changed
+}
+
+/// One column of a widened wildcard: a bare reference unless the `FROM` has more
+/// than one source, where the output has to keep its own qualifier.
+fn wildcard_column_item(relation: &Relation, column: &str, multiple_relations: bool) -> SelectItem {
+    SelectItem::UnnamedExpr(column_ident(
+        relation.qualifier.as_deref(),
+        column,
+        multiple_relations,
+    ))
+}
+
+fn is_plain_wildcard_item(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+            is_plain_wildcard(options)
+        }
+        _ => false,
+    }
+}
+
 fn unresolvable_rename() -> EmulatorError {
     EmulatorError::Unsupported(
         "SELECT * with ILIKE / EXCLUDE / REPLACE / RENAME needs the row source's column list, \
