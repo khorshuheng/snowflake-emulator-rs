@@ -759,6 +759,43 @@ impl BinaryOutput {
         }
     }
 
+    /// Parse the format argument of `TO_VARCHAR`/`TO_CHAR` on a binary value.
+    ///
+    /// Same two encodings as the parameter, but the reason a value is refused is
+    /// worth naming: `UTF-8` is a conversion *into* BINARY only, because not
+    /// every BINARY value is a valid UTF-8 string
+    /// (`sql-reference/binary-input-output`).
+    pub fn parse_argument(format: &str) -> Result<Self, String> {
+        if matches!(
+            format.trim().to_ascii_uppercase().as_str(),
+            "UTF-8" | "UTF8"
+        ) {
+            return Err(format!(
+                "'{format}' is not a supported binary output format: UTF-8 converts text to \
+                 BINARY, and not every BINARY value is a valid UTF-8 string; expected HEX or \
+                 BASE64"
+            ));
+        }
+        Self::parse(format).ok_or_else(|| {
+            format!("'{format}' is not a supported binary output format; expected HEX or BASE64")
+        })
+    }
+
+    /// The text form of one BINARY value, in this format.
+    ///
+    /// Both renderers of a binary value go through here: the SQL API's text
+    /// rowset and `TO_VARCHAR`'s explicit format argument, so the two cannot
+    /// drift on case or padding.
+    pub fn encode(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Hex => hex::encode_upper(bytes),
+            Self::Base64 => {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            }
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hex => "HEX",

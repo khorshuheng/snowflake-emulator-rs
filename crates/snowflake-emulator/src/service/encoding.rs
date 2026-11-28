@@ -600,10 +600,7 @@ fn binary_text(array: &ArrayRef, row: usize, format: BinaryOutput) -> String {
     } else {
         return string_value(array, row);
     };
-    match format {
-        BinaryOutput::Hex => hex::encode_upper(bytes),
-        BinaryOutput::Base64 => base64::engine::general_purpose::STANDARD.encode(bytes),
-    }
+    format.encode(bytes)
 }
 
 fn string_value(array: &ArrayRef, row: usize) -> String {

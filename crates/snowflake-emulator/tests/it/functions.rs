@@ -476,12 +476,43 @@ const TO_CHAR_CASES: &[(&str, &str)] = &[
         "SELECT TO_CHAR(TO_DATE('2024-03-05'), 'YYYY/MM/DD')",
         "2024/03/05",
     ),
+    // A binary value renders in an encoding, not a picture: `HEX` is the
+    // default and uppercase on output, `BASE64` is standard with padding.
+    ("SELECT TO_VARCHAR(TO_BINARY('414243'))", "414243"),
+    ("SELECT TO_VARCHAR(TO_BINARY('414243'), 'HEX')", "414243"),
+    ("SELECT TO_VARCHAR(TO_BINARY('414243'), 'hex')", "414243"),
+    ("SELECT TO_CHAR(TO_BINARY('4142'), 'BASE64')", "QUI="),
+    ("SELECT TO_VARCHAR(TO_BINARY('4142'), NULL)", "4142"),
+    ("SELECT TO_VARCHAR(TO_BINARY(NULL), 'HEX')", ""),
 ];
 
 #[tokio::test]
 async fn to_char() {
     let mut harness = harness().await;
     check(&mut harness, TO_CHAR_CASES).await;
+}
+
+/// A binary value has no picture, only the two encodings; `UTF-8` converts the
+/// other way, into BINARY (`sql-reference/binary-input-output`).
+#[tokio::test]
+async fn to_char_rejects_an_unsupported_binary_format() {
+    let mut harness = harness().await;
+    for (sql, fragment) in [
+        (
+            "SELECT TO_VARCHAR(TO_BINARY('4142'), 'UTF-8')",
+            "not every BINARY value is a valid UTF-8 string",
+        ),
+        (
+            "SELECT TO_VARCHAR(TO_BINARY('4142'), 'RAW')",
+            "expected HEX or BASE64",
+        ),
+    ] {
+        let error = match harness.try_exec(sql).await {
+            Ok(result) => panic!("{sql} was accepted, returned {:?}", rows(&result)),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(fragment), "{sql}: {error}");
+    }
 }
 
 /// `test_to_binary` from `test_string_functions.py`.

@@ -557,6 +557,36 @@ impl ScalarUDFImpl for StrUdf {
                             });
                         }
                     }
+                    // `binary_expr`: the format names an encoding of the bytes,
+                    // not a picture. `HEX` is the documented default, and it is
+                    // the constant rather than the session's
+                    // `BINARY_OUTPUT_FORMAT`, the same way the arms above use the
+                    // documented date/time defaults.
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                        let values = datafusion::arrow::compute::cast(value, &DataType::Binary)?;
+                        let values = values
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+                            .ok_or_else(|| type_error(value))?;
+                        for row in 0..length {
+                            if values.is_null(row) {
+                                output.push(None);
+                                continue;
+                            }
+                            let format = optional_value(&formats, row)
+                                .unwrap_or(None)
+                                .map(str::trim)
+                                .filter(|format| !format.is_empty());
+                            let encoding = match format {
+                                Some(format) => {
+                                    super::dt_format::BinaryOutput::parse_argument(format)
+                                        .map_err(DataFusionError::Execution)?
+                                }
+                                None => super::dt_format::BinaryOutput::default(),
+                            };
+                            output.push(Some(encoding.encode(values.value(row))));
+                        }
+                    }
                     // Numbers render as their plain decimal text. Snowflake's
                     // numeric format models are a subsystem of their own; a
                     // format argument here is rejected rather than ignored.

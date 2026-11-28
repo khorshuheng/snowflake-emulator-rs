@@ -315,7 +315,16 @@ input the function serialises the document. The emulator rewrites
 `TO_CHAR`/`TO_VARCHAR` to `sf_tz_to_char` when the argument is timestamp-shaped,
 with a 9-token format subset, and `json_rewrite` handles the VARIANT case
 (`sf_json_text`). A numeric argument without a format model works; a numeric
-format model is rejected by name rather than ignored.
+format model is rejected by name rather than ignored. A binary argument renders
+through `dt_format::BinaryOutput` — `HEX` (uppercase, the documented default
+when no format is given) or `BASE64` (standard, padded) — the same encoder the
+SQL API's text rowset uses, so a `BINARY` column reads the same in a result and
+through `TO_VARCHAR`. `UTF-8` is refused by name: it converts text *into*
+BINARY, and not every BINARY value is valid UTF-8
+[`sql-reference/binary-input-output`]. The default is the documented `HEX`, not
+the session's `BINARY_OUTPUT_FORMAT`, for the reason
+`docs/date-time-functions.md` §"Format parameters" gives for the date/time
+defaults.
 
 `VARCHAR(n)` is retained as metadata but not enforced on a cast —
 `validate_text_length` only rejects `n > 134_217_728`. Snowflake raises error
