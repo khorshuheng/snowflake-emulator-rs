@@ -23,7 +23,7 @@ use datafusion::sql::sqlparser::ast::{Expr, TableFactor};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
-use super::text_scan::{self, byte_offset};
+use super::text_scan::{self, Cursor, byte_offset};
 use crate::catalog::CatalogStore;
 use crate::catalog::{LogicalTable, NamedDefinition, Relationship, SemanticViewDefinition};
 use crate::engine::session::Session;
@@ -31,39 +31,62 @@ use crate::error::EmulatorError;
 use crate::model::ident;
 
 /// `true` when the statement creates a semantic view. `sqlparser` has no grammar
-/// for it, so it is recognised from the text.
+/// for it, so it is recognised from the text: `CREATE`, the optional `OR
+/// REPLACE`, then the object kind. Every token is read in order, so a
+/// `CREATE OR REPLACE VIEW` whose body merely mentions a `semantic_*` name is
+/// left to the parser.
 pub fn is_create(sql: &str) -> bool {
-    let words = leading_words(sql, 3);
-    matches!(words.as_slice(), [first, second, third]
-        if first.eq_ignore_ascii_case("create")
-            && second.eq_ignore_ascii_case("semantic")
-            && third.eq_ignore_ascii_case("view"))
-        || matches!(words.as_slice(), [first, second, third]
-            if first.eq_ignore_ascii_case("create")
-                && second.eq_ignore_ascii_case("or")
-                && third.eq_ignore_ascii_case("replace"))
-            && contains_words(sql, &["semantic", "view"])
+    let mut cursor = Cursor::new(sql);
+    if !take_keyword(&mut cursor, "CREATE") {
+        return false;
+    }
+    let _ = take_keywords(&mut cursor, &["OR", "REPLACE"]);
+    at_keywords(&mut cursor, &["SEMANTIC", "VIEW"])
 }
 
 /// `true` when the statement drops a semantic view.
 pub fn is_drop(sql: &str) -> bool {
-    let words = leading_words(sql, 3);
-    matches!(words.as_slice(), [first, second, third]
-        if first.eq_ignore_ascii_case("drop")
-            && second.eq_ignore_ascii_case("semantic")
-            && third.eq_ignore_ascii_case("view"))
+    let mut cursor = Cursor::new(sql);
+    take_keyword(&mut cursor, "DROP") && at_keywords(&mut cursor, &["SEMANTIC", "VIEW"])
 }
 
-fn leading_words(sql: &str, count: usize) -> Vec<String> {
-    sql.split_whitespace()
-        .take(count)
-        .map(str::to_string)
-        .collect()
+/// Take `keyword` when it is the next one, rewinding otherwise so the caller can
+/// try a different spelling. Trivia is re-skipped by the next attempt.
+fn take_keyword(cursor: &mut Cursor<'_>, keyword: &str) -> bool {
+    let start = cursor.at;
+    cursor.skip_trivia();
+    if matches!(cursor.keyword(), Some((_, word)) if word == keyword) {
+        return true;
+    }
+    cursor.at = start;
+    false
 }
 
-fn contains_words(sql: &str, words: &[&str]) -> bool {
-    let lower = sql.to_lowercase();
-    words.iter().all(|word| lower.contains(word))
+fn take_keywords(cursor: &mut Cursor<'_>, keywords: &[&str]) -> bool {
+    let start = cursor.at;
+    if keywords.iter().all(|keyword| take_keyword(cursor, keyword)) {
+        return true;
+    }
+    cursor.at = start;
+    false
+}
+
+fn at_keywords(cursor: &mut Cursor<'_>, keywords: &[&str]) -> bool {
+    let start = cursor.at;
+    let matched = take_keywords(cursor, keywords);
+    cursor.at = start;
+    matched
+}
+
+fn expect_keywords(
+    cursor: &mut Cursor<'_>,
+    keywords: &[&str],
+    sql: &str,
+) -> Result<(), EmulatorError> {
+    if take_keywords(cursor, keywords) {
+        return Ok(());
+    }
+    Err(invalid(sql))
 }
 
 /// Parse and store a `CREATE SEMANTIC VIEW` statement.
@@ -72,18 +95,20 @@ pub async fn create(
     session: &Session,
     sql: &str,
 ) -> Result<(), EmulatorError> {
-    let definition = parse_create(sql)?;
+    let ParsedCreate {
+        or_replace,
+        mut definition,
+    } = parse_create(sql)?;
     let (database, schema, name) = resolve(&definition.name, session)?;
     let exists = catalog
         .semantic_view_definition(&database, &schema, &name)
         .await
         .is_some();
-    if exists && !or_replace(sql) {
+    if exists && !or_replace {
         return Err(EmulatorError::Sql(format!(
             "Object '{name}' already exists as a SEMANTIC VIEW"
         )));
     }
-    let mut definition = definition;
     reject_semantic_references(session, &definition).await?;
     definition.name = name;
     definition.created_on = Some(chrono::Utc::now().timestamp_millis());
@@ -98,10 +123,16 @@ pub async fn drop_view(
     session: &Session,
     sql: &str,
 ) -> Result<(), EmulatorError> {
-    let mut rest = strip_keywords(sql, &["drop", "semantic", "view", "if", "exists"])
-        .or_else(|| strip_keywords(sql, &["drop", "semantic", "view"]))
-        .unwrap_or_default();
-    rest = rest.trim().trim_end_matches(';').trim().to_string();
+    let mut cursor = Cursor::new(sql);
+    expect_keywords(&mut cursor, &["DROP", "SEMANTIC", "VIEW"], sql)?;
+    let if_exists = take_keywords(&mut cursor, &["IF", "EXISTS"]);
+    cursor.skip_trivia();
+    let rest = cursor
+        .rest()
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_string();
     if rest.is_empty() {
         return Err(EmulatorError::Sql(
             "DROP SEMANTIC VIEW requires a name".to_string(),
@@ -109,7 +140,7 @@ pub async fn drop_view(
     }
     let (database, schema, name) = resolve(&rest, session)?;
     let removed = catalog.drop_semantic_view(&database, &schema, &name).await;
-    if !removed && !sql.to_lowercase().contains("if exists") {
+    if !removed && !if_exists {
         return Err(EmulatorError::ObjectNotFound(format!(
             "{database}.{schema}.{name}"
         )));
@@ -117,37 +148,25 @@ pub async fn drop_view(
     Ok(())
 }
 
-fn or_replace(sql: &str) -> bool {
-    sql.to_lowercase().contains("or replace")
-}
-
-fn strip_keywords(sql: &str, keywords: &[&str]) -> Option<String> {
-    let mut rest = sql.trim();
-    for keyword in keywords {
-        let rest_lower = rest.to_lowercase();
-        if !rest_lower.starts_with(keyword) {
-            return None;
-        }
-        rest = rest[keyword.len()..].trim_start();
-    }
-    Some(rest.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // CREATE SEMANTIC VIEW parsing
 // ---------------------------------------------------------------------------
 
+/// The modifiers and the definition a `CREATE SEMANTIC VIEW` carries.
+struct ParsedCreate {
+    or_replace: bool,
+    definition: SemanticViewDefinition,
+}
+
 /// Parse the statement into a definition (the name is resolved by the caller).
-pub fn parse_create(sql: &str) -> Result<SemanticViewDefinition, EmulatorError> {
-    let mut rest = strip_keywords(sql, &["create"]).ok_or_else(|| invalid(sql))?;
-    if rest.to_lowercase().starts_with("or replace") {
-        rest = rest["or replace".len()..].trim_start().to_string();
-    }
-    rest = strip_keywords(&rest, &["semantic", "view"]).ok_or_else(|| invalid(sql))?;
-    if rest.to_lowercase().starts_with("if not exists") {
-        rest = rest["if not exists".len()..].trim_start().to_string();
-    }
-    let (name, body) = take_identifier(&rest).ok_or_else(|| invalid(sql))?;
+fn parse_create(sql: &str) -> Result<ParsedCreate, EmulatorError> {
+    let mut cursor = Cursor::new(sql);
+    expect_keywords(&mut cursor, &["CREATE"], sql)?;
+    let or_replace = take_keywords(&mut cursor, &["OR", "REPLACE"]);
+    expect_keywords(&mut cursor, &["SEMANTIC", "VIEW"], sql)?;
+    let _ = take_keywords(&mut cursor, &["IF", "NOT", "EXISTS"]);
+    cursor.skip_trivia();
+    let (name, body) = take_identifier(cursor.rest()).ok_or_else(|| invalid(sql))?;
 
     let tables = find_block(body, "TABLES").ok_or_else(|| {
         EmulatorError::Sql("CREATE SEMANTIC VIEW requires TABLES (...)".to_string())
@@ -228,7 +247,10 @@ pub fn parse_create(sql: &str) -> Result<SemanticViewDefinition, EmulatorError> 
             }
         }
     }
-    Ok(definition)
+    Ok(ParsedCreate {
+        or_replace,
+        definition,
+    })
 }
 
 enum Kind {

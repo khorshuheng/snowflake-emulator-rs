@@ -1,4 +1,4 @@
-//! Character-slice scanning that more than one parser needs.
+//! Text scanning that more than one parser needs.
 //!
 //! Several clauses are parsed out of raw SQL text before the AST exists —
 //! `RESAMPLE`, `COPY INTO`, the stage file format, the semantic-view body — and
@@ -8,6 +8,15 @@
 //! literal as an escaped quote, so `RESAMPLE (… 'it''s' …)` ended the block at
 //! the wrong place. There is one scan now, with the quoting rules Snowflake
 //! documents.
+//!
+//! [`Cursor`] is the other shape: a byte cursor over the statement text that
+//! steps over whitespace, `--` lines and `/* */` blocks without rewriting the
+//! text it reads. Statement heads are recognised before the parser sees them,
+//! so a head scan that copied the statement would copy every request twice
+//! over — the cursor leaves the text untouched, which also keeps a literal's
+//! contents intact for the parse that follows.
+
+use crate::error::EmulatorError;
 
 /// Index of the `)` that closes the `(` at `open`.
 ///
@@ -158,10 +167,165 @@ fn skip_dollar_quoted(characters: &[char], start: usize) -> usize {
     characters.len()
 }
 
+/// A byte cursor over one statement's text.
+///
+/// `at` always lands on a `char` boundary, so [`Cursor::rest`] can slice the
+/// original `&str`. Recognising a statement head therefore costs no allocation
+/// and no copy: `--` and `/* */` are stepped over in place rather than removed,
+/// which also leaves a literal's contents exactly as written for the parse that
+/// follows.
+pub(crate) struct Cursor<'a> {
+    text: &'a str,
+    pub(crate) at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self { text, at: 0 }
+    }
+
+    /// The unconsumed text.
+    pub(crate) fn rest(&self) -> &'a str {
+        self.text.get(self.at..).unwrap_or("")
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.rest().trim().is_empty()
+    }
+
+    /// Skip whitespace, `-- …` lines, and `/* … */` blocks.
+    pub(crate) fn skip_trivia(&mut self) {
+        loop {
+            let rest = self.rest();
+            let trimmed = rest.trim_start();
+            if trimmed.len() != rest.len() {
+                self.at += rest.len() - trimmed.len();
+                continue;
+            }
+            if let Some(comment) = rest.strip_prefix("--") {
+                self.at += 2 + comment
+                    .find('\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(comment.len());
+                continue;
+            }
+            if let Some(comment) = rest.strip_prefix("/*") {
+                self.at += 2 + comment
+                    .find("*/")
+                    .map(|index| index + 2)
+                    .unwrap_or(comment.len());
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Read an unquoted word (`[A-Za-z_][A-Za-z0-9_$]*`), upper-cased.
+    pub(crate) fn keyword(&mut self) -> Option<(usize, String)> {
+        let start = self.at;
+        let rest = self.rest();
+        let mut characters = rest.char_indices();
+        let (_, first) = characters.next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let mut end = first.len_utf8();
+        for (index, character) in characters {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+                end = index + character.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.at = start + end;
+        Some((start, rest[..end].to_ascii_uppercase()))
+    }
+
+    /// The `NAME` argument: an identifier or a quoted identifier.
+    ///
+    /// Snowflake upper-cases an unquoted name and keeps a double-quoted one as
+    /// written; a string literal and anything else is a syntax error.
+    pub(crate) fn name(&mut self) -> Result<String, EmulatorError> {
+        let start = self.at;
+        let rest = self.rest();
+        let Some(first) = rest.chars().next() else {
+            return Err(syntax_error(start, "<EOF>"));
+        };
+        match first {
+            '\'' => Err(syntax_error(start, &first_token(rest))),
+            '"' => self.quoted_identifier(),
+            character if character.is_ascii_alphabetic() || character == '_' => {
+                let (_, word) = self.keyword().expect("a leading identifier character");
+                Ok(word)
+            }
+            _ => Err(syntax_error(start, &first_token(rest))),
+        }
+    }
+
+    /// Read `"…"`, where `""` is an escaped quote.
+    fn quoted_identifier(&mut self) -> Result<String, EmulatorError> {
+        let start = self.at;
+        let rest = self.rest();
+        let mut value = String::new();
+        let mut characters = rest.char_indices().skip(1).peekable();
+        while let Some((index, character)) = characters.next() {
+            if character == '"' {
+                if let Some((_, '"')) = characters.peek() {
+                    value.push('"');
+                    characters.next();
+                    continue;
+                }
+                self.at = start + index + 1;
+                return Ok(value);
+            }
+            value.push(character);
+        }
+        Err(syntax_error(start, &first_token(rest)))
+    }
+}
+
+/// Snowflake reports a rejected statement as a position and the offending token.
+pub(crate) fn syntax_error(position: usize, token: &str) -> EmulatorError {
+    EmulatorError::Sql(format!(
+        "SQL compilation error:\nsyntax error line 1 at position {position} unexpected '{token}'."
+    ))
+}
+
+/// The token a parser would echo back, from the start of `rest`.
+///
+/// A quoted token is echoed whole — Snowflake reports `BEGIN NAME 'bar baz'` as
+/// `unexpected ''bar baz''` — while an unquoted one stops at whitespace.
+pub(crate) fn first_token(rest: &str) -> String {
+    let Some(first) = rest.chars().next() else {
+        return "<EOF>".to_string();
+    };
+    if first == '\'' || first == '"' {
+        let mut characters = rest.char_indices().skip(1).peekable();
+        while let Some((index, character)) = characters.next() {
+            if character == first {
+                if characters.peek().map(|(_, next)| *next) == Some(first) {
+                    characters.next();
+                    continue;
+                }
+                return rest[..index + 1].to_string();
+            }
+        }
+        return rest.to_string();
+    }
+    let token: String = rest
+        .chars()
+        .take_while(|character| !character.is_whitespace() && *character != ';')
+        .collect();
+    if token.is_empty() {
+        "<EOF>".to_string()
+    } else {
+        token
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{byte_offset, matching_paren, split_top_level_commas};
-
     fn chars(text: &str) -> Vec<char> {
         text.chars().collect()
     }

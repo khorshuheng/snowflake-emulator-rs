@@ -1654,6 +1654,94 @@ async fn semantic_view_definitions_are_validated() {
     assert!(error.to_string().contains("does not exist"), "{error}");
 }
 
+/// The statement is classified from its head, token by token. Matching the words
+/// anywhere in the text would claim `CREATE OR REPLACE VIEW` (whose body can name
+/// a `semantic_*` object or hold the words in a literal), and would read a
+/// `COMMENT = 'or replace'` as the modifier.
+#[tokio::test]
+async fn semantic_view_detection_reads_only_the_statement_head() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sv_head_orders (id INTEGER)")
+        .await;
+
+    // `semantic_orders` puts the word "semantic" in a plain view's name.
+    harness
+        .exec("CREATE OR REPLACE VIEW semantic_orders AS SELECT 1 AS id")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM semantic_orders").await),
+        vec![vec!["1"]]
+    );
+
+    // Both words in a literal, in a statement that creates a table.
+    harness
+        .exec("CREATE OR REPLACE TABLE sv_head_text AS SELECT 'semantic view' AS note")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT note FROM sv_head_text").await),
+        vec![vec!["semantic view"]]
+    );
+
+    // The comment is part of the body, so it does not make the statement a
+    // replacement: an existing view still blocks a plain `CREATE`.
+    harness
+        .exec("CREATE SEMANTIC VIEW sv_head_base TABLES (o AS sv_head_orders)")
+        .await;
+    let error = harness
+        .try_exec(
+            "CREATE SEMANTIC VIEW sv_head_base TABLES (o AS sv_head_orders) \
+             COMMENT = 'or replace'",
+        )
+        .await
+        .expect_err("the view exists and the statement has no OR REPLACE");
+    assert!(error.to_string().contains("already exists"), "{error}");
+
+    // A quoted name that spells `if exists` is a name, not the modifier.
+    let error = harness
+        .try_exec("DROP SEMANTIC VIEW \"if exists\"")
+        .await
+        .expect_err("the view does not exist and IF EXISTS was not written");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+
+    // `IF EXISTS` still suppresses the missing-object error.
+    harness
+        .exec("DROP SEMANTIC VIEW IF EXISTS absent_view")
+        .await;
+
+    // Trivia before the head is skipped, not treated as a statement of its own.
+    harness
+        .exec("/* app */ CREATE SEMANTIC VIEW sv_head_prefixed TABLES (o AS sv_head_orders)")
+        .await;
+    harness
+        .exec("-- app\nDROP SEMANTIC VIEW sv_head_prefixed")
+        .await;
+}
+
+/// The definition is read from the statement as written. A literal that happens
+/// to contain a comment marker must not truncate the clauses after it: stripping
+/// comments first would end the statement at the `--` inside `'a "--" b'`.
+#[tokio::test]
+async fn semantic_view_body_survives_a_literal_that_looks_like_a_comment() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sv_body (id INTEGER)")
+        .await;
+    harness
+        .exec(
+            "CREATE SEMANTIC VIEW sv_marker TABLES (b AS sv_body) \
+             COMMENT = 'a \"--\" b' METRICS (b.n AS COUNT(*))",
+        )
+        .await;
+
+    // The metric after the comment is part of the definition, so it resolves and
+    // the aggregate answers one row.
+    let result = harness
+        .exec("SELECT * FROM SEMANTIC_VIEW(sv_marker METRICS n)")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["0"]]);
+}
+
 #[tokio::test]
 async fn lateral_join_rewrites_the_top_n_shape() {
     let mut harness = Harness::new().await;
