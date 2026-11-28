@@ -492,19 +492,21 @@ async fn create_table_clone_copies_rows() {
     .await;
 }
 
-/// `test_ctas_unaliased_expression` from `test_create_table.py`.
-const CTAS_UNALIASED_EXPRESSION_STEPS: &[(&str, &[&[&str]])] = &[
-    ("CREATE OR REPLACE TABLE unaliased_t AS SELECT 1", &[]),
-    ("SELECT * FROM unaliased_t", &[&["1"]]),
+/// A CTAS column takes its name from the select list, and live wants one: an
+/// unaliased expression is `002022 (42601)` "Missing column specification", so
+/// an expression column carries an alias.
+const CTAS_EXPRESSION_COLUMN_STEPS: &[(&str, &[&[&str]])] = &[
+    ("CREATE OR REPLACE TABLE named_t AS SELECT 1 AS one", &[]),
+    ("SELECT * FROM named_t", &[&["1"]]),
 ];
 
 #[tokio::test]
-async fn ctas_unaliased_expression() {
+async fn ctas_expression_column() {
     let mut harness = Harness::new().await;
     replay(
         &mut harness,
-        "test_ctas_unaliased_expression",
-        CTAS_UNALIASED_EXPRESSION_STEPS,
+        "ctas_expression_column",
+        CTAS_EXPRESSION_COLUMN_STEPS,
     )
     .await;
 }

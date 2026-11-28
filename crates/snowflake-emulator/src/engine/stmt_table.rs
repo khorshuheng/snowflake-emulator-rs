@@ -121,6 +121,14 @@ impl Engine {
             ));
         }
 
+        // A named column list supplies the names; without one, every column the
+        // query produces has to name itself.
+        if create.columns.is_empty()
+            && let Some(query) = &create.query
+        {
+            require_named_output(query)?;
+        }
+
         if let Some(clone) = &create.clone {
             let (source_database, source_schema, source_table) =
                 resolve_table_name(clone, session)?;
@@ -255,7 +263,7 @@ impl Engine {
                 .await?;
             // The select list may repeat a name, but a table's columns cannot:
             // the name is the column's key.
-            reject_duplicate_names(columns.iter().map(|column| column.name.as_str()))?;
+            reject_duplicate_names(columns.iter().map(|column| column.name.clone()))?;
             let declared = ctas_columns(create, &columns, session.timestamp_type_mapping)?;
             let batches = attach_tz_offsets(batches, &columns, &tz_offsets)?;
             self.create_table_from_batches_target(

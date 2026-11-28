@@ -50,6 +50,11 @@ impl Engine {
                 StatementKind::CreateView,
             ));
         }
+        // A named column list supplies the names; without one, every column the
+        // body produces has to name itself.
+        if create.columns.is_empty() {
+            require_named_output(&create.query)?;
+        }
         // Validate the body and learn its column names without running it: the
         // rewrite resolves every row source of the view, so an unknown table or
         // column is reported here, and the view stays late-bound.
@@ -131,9 +136,6 @@ impl Engine {
                 planned_columns.len()
             )));
         }
-        // A repeated output name is legal in a `SELECT` but not as a view's
-        // column list, which is keyed by name.
-        reject_duplicate_names(columns.iter().map(String::as_str))?;
         // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
         // (a catalog-side view) has no planner to derive them from the body.
         // `columns` is already computed, so this only needs the types.
@@ -169,6 +171,22 @@ impl Engine {
                 })
                 .collect()
         };
+        // A repeated output name is legal in a `SELECT` but not as a view's
+        // column list, which is keyed by name. The display spelling is what live
+        // names in the message (`duplicate column name 'A'`); a column whose
+        // spelling is not recorded falls back to the unquoted-identifier fold.
+        reject_duplicate_names(
+            columns
+                .iter()
+                .zip(&column_display)
+                .map(|(storage, display)| {
+                    if display.is_empty() {
+                        snowflake_name(storage)
+                    } else {
+                        display.clone()
+                    }
+                }),
+        )?;
         let definition = crate::catalog::ViewDefinition {
             name: snowflake_name(&name),
             sql,

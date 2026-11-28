@@ -2527,17 +2527,28 @@ async fn derived_tables_and_views_name_an_expression() {
         .await;
     assert_eq!(column_names(&result), vec!["MIN(V) OVER (PARTITION BY G)"]);
 
+    // A view stores one column per name, so live refuses an unaliased expression
+    // in its body (`002022 Missing column specification`).
+    let error = harness
+        .try_exec(
+            "CREATE OR REPLACE VIEW unnamed AS \
+             SELECT g, UPPER(g), MIN(v) OVER (PARTITION BY g) FROM src",
+        )
+        .await
+        .expect_err("a view's expression column needs a name");
+    assert!(
+        error.to_string().contains("Missing column specification"),
+        "{error}"
+    );
+
     harness
         .exec(
             "CREATE OR REPLACE VIEW named AS \
-             SELECT g, UPPER(g), MIN(v) OVER (PARTITION BY g) FROM src",
+             SELECT g, UPPER(g) AS u, MIN(v) OVER (PARTITION BY g) AS m FROM src",
         )
         .await;
     let result = harness.exec("SELECT * FROM named ORDER BY g").await;
-    assert_eq!(
-        column_names(&result),
-        vec!["G", "UPPER(G)", "MIN(V) OVER (PARTITION BY G)"]
-    );
+    assert_eq!(column_names(&result), vec!["G", "U", "M"]);
     assert_eq!(
         rows(&result),
         vec![vec!["A", "A", "1"], vec!["A", "A", "1"]]
@@ -2692,36 +2703,71 @@ async fn a_top_level_expression_is_named_after_its_text() {
 }
 
 #[tokio::test]
-async fn ctas_and_views_reject_a_duplicate_column_name() {
+async fn ctas_and_views_require_named_unique_columns() {
     let mut harness = Harness::new().await;
-    // Legal in a `SELECT`, not as a table's or a view's column list: both are
-    // keyed by the name.
-    for sql in [
-        "CREATE OR REPLACE TABLE dup AS SELECT 1, 1",
-        "CREATE OR REPLACE VIEW dup_view AS SELECT 1, 1",
-        "CREATE OR REPLACE VIEW dup_view (a, a) AS SELECT 1, 2",
+    harness
+        .exec("CREATE OR REPLACE TABLE src (a INTEGER, g VARCHAR)")
+        .await;
+    // A table's or a view's column list is keyed by name, so live wants one name
+    // per column: an unaliased expression is `002022 Missing column
+    // specification`, a repeated name is `002025 duplicate column name`.
+    for (sql, code, message) in [
+        (
+            "CREATE OR REPLACE TABLE dup AS SELECT 1, 1",
+            "002022",
+            "Missing column specification",
+        ),
+        (
+            "CREATE OR REPLACE TABLE dup AS SELECT 1",
+            "002022",
+            "Missing column specification",
+        ),
+        (
+            "CREATE OR REPLACE TABLE dup AS SELECT a + 1 FROM src",
+            "002022",
+            "Missing column specification",
+        ),
+        (
+            "CREATE OR REPLACE VIEW dup_view AS SELECT a + 1 FROM src",
+            "002022",
+            "Missing column specification",
+        ),
+        (
+            "CREATE OR REPLACE TABLE dup AS SELECT 1 AS a, 2 AS a",
+            "002025",
+            "duplicate column name 'A'",
+        ),
+        (
+            "CREATE OR REPLACE TABLE dup AS SELECT a, a FROM src",
+            "002025",
+            "duplicate column name 'A'",
+        ),
+        (
+            "CREATE OR REPLACE VIEW dup_view (a, a) AS SELECT 1, 2",
+            "002025",
+            "duplicate column name 'A'",
+        ),
     ] {
         let error = harness
             .try_exec(sql)
             .await
-            .expect_err("a duplicate output name was accepted");
-        assert!(
-            error.to_string().contains("Duplicate column name"),
-            "{sql}\n  got {error}"
-        );
+            .expect_err("the definition was accepted");
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert!(error.to_string().contains(message), "{sql}\n  got {error}");
     }
-    // A unique list still creates the object, named as the query reports it.
+    // A named, unique list still creates the object: the declared list supplies
+    // the names when the select list does not.
     harness
-        .exec("CREATE OR REPLACE TABLE dup_ok AS SELECT 1, 2")
+        .exec("CREATE OR REPLACE TABLE named_ok (p, q) AS SELECT 1, 2")
         .await;
-    let result = harness.exec("SELECT * FROM dup_ok").await;
-    assert_eq!(column_names(&result), vec!["1", "2"]);
+    let result = harness.exec("SELECT * FROM named_ok").await;
+    assert_eq!(column_names(&result), vec!["P", "Q"]);
 
     harness
-        .exec("CREATE OR REPLACE VIEW dup_ok_view AS SELECT 1, 2")
+        .exec("CREATE OR REPLACE VIEW named_ok_view (p, q) AS SELECT 1, 2")
         .await;
-    let result = harness.exec("SELECT * FROM dup_ok_view").await;
-    assert_eq!(column_names(&result), vec!["1", "2"]);
+    let result = harness.exec("SELECT * FROM named_ok_view").await;
+    assert_eq!(column_names(&result), vec!["P", "Q"]);
 }
 
 #[tokio::test]

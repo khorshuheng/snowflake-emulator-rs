@@ -587,7 +587,7 @@ async fn a_view_body_is_validated_when_the_view_is_created() {
                 "Invalid data type [NUMBER(1,0)] for predicate [1]",
             ),
             (
-                "CREATE OR REPLACE VIEW broken AS SELECT CASE WHEN 1 THEN 1 END",
+                "CREATE OR REPLACE VIEW broken AS SELECT CASE WHEN 1 THEN 1 END AS x",
                 "001038",
                 "Can not convert parameter '1' of type [NUMBER(1,0)]",
             ),

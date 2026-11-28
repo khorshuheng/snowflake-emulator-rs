@@ -1286,9 +1286,14 @@ rewrites follow the documentation under `sql-reference/constructs`:
   carries an internal name instead — `__sfproj_0`, `a:1` — because DataFusion
   rejects a projection whose expression names repeat, and `engine/query_names.rs`
   restores the client-visible name from a map alongside `cursor.description`.
-  Two gaps remain: a bare column against a qualified one (`SELECT a, t.a`) is
-  still rejected as a duplicate, and `CREATE TABLE … AS`/`CREATE VIEW` reject a
-  repeated name, because a table's or a view's columns are keyed by it.
+  One gap remains: a bare column against a qualified one (`SELECT a, t.a`) is
+  still rejected as a duplicate.
+- `CREATE TABLE … AS` and `CREATE VIEW` store one column per name, so they take
+  the names from an explicit column list or from the select list, and reject a
+  select list that does not supply them: an unaliased expression is
+  `002022 (42601) Missing column specification` and a repeated name is
+  `002025 (42S21) duplicate column name`, both as live reports them. A plain
+  `SELECT` is unaffected.
 - `QUALIFY` filters after the window functions and before `DISTINCT` and
   `ORDER BY`, and may name a select-list alias. The same module settles the two
   points DataFusion gets wrong: it rejects a query whose only window function is
