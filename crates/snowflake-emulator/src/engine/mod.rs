@@ -188,11 +188,13 @@ use crate::catalog::TransactionRecord;
 /// The SQL API does not implement file transfer, so the REST handlers use this
 /// to reject those statements before execution.
 pub fn file_transfer_statement(sql: &str) -> Result<Option<&'static str>, EmulatorError> {
-    Ok(match stage::parse_text_command(sql)? {
-        Some(stage::TextStageCommand::Put(_)) => Some("PUT"),
-        Some(stage::TextStageCommand::Get(_)) => Some("GET"),
-        _ => None,
-    })
+    Ok(
+        match stage::parse_text_command(sql)?.map(|parsed| parsed.command) {
+            Some(stage::TextStageCommand::Put(_)) => Some("PUT"),
+            Some(stage::TextStageCommand::Get(_)) => Some("GET"),
+            _ => None,
+        },
+    )
 }
 
 thread_local! {
@@ -292,14 +294,30 @@ impl Engine {
             session.discard_aborted_transaction();
             return Err(EmulatorError::TransactionAborted);
         }
-        if let Some(command) = stage::parse_text_command(request.sql)? {
+        if let Some(parsed) = stage::parse_text_command(request.sql)? {
             if request.describe_only {
                 return Ok(QueryResult::empty(
                     Uuid::new_v4().to_string(),
                     StatementKind::Unknown,
                 ));
             }
-            return self.execute_text_stage_command(session, command).await;
+            // The client's own count comes first: a request holding two statements
+            // while one was declared is the mismatch Snowflake reports
+            // (`000008`). A file transfer is never part of a multi-statement
+            // request, so an undeclared count — or `0`, the client's "any" — is one.
+            let declared = match request.multi_statement_count {
+                Some(count) if count > 1 => count,
+                _ => 1,
+            };
+            check_multi_statement_count(parsed.statements, Some(declared))?;
+            if parsed.statements > 1 {
+                return Err(EmulatorError::Unsupported(
+                    "a file transfer cannot share a request with another statement".to_string(),
+                ));
+            }
+            return self
+                .execute_text_stage_command(session, parsed.command)
+                .await;
         }
         // `SHOW PARAMETERS` keeps its `LIKE` filter only in the text; a batch
         // cannot be answered correctly, so the filter's presence is checked here.
@@ -1500,9 +1518,10 @@ fn check_multi_statement_count(
     if requested == 0 || requested == actual {
         return Ok(());
     }
-    Err(EmulatorError::Sql(format!(
-        "MULTI_STATEMENT_COUNT is {requested}, but the request contains {actual} statements."
-    )))
+    Err(EmulatorError::StatementCount {
+        actual,
+        desired: requested,
+    })
 }
 
 fn resolve_table_name(

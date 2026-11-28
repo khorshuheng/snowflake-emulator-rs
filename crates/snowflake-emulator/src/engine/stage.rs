@@ -70,7 +70,18 @@ impl FileTransferText {
     }
 }
 
-pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, EmulatorError> {
+/// A stage command read from the statement text, and the statements the request
+/// around it declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedStageCommand {
+    pub command: TextStageCommand,
+    /// `1`, or more when a `;` is followed by another statement. A file transfer
+    /// cannot share a request with one, and this count is what the client's
+    /// `MULTI_STATEMENT_COUNT` is compared against.
+    pub statements: usize,
+}
+
+pub(crate) fn parse_text_command(sql: &str) -> Result<Option<ParsedStageCommand>, EmulatorError> {
     let stripped = strip_leading_comments(sql).trim();
     if stripped.is_empty() {
         return Ok(None);
@@ -81,18 +92,28 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
     if !starts_with_stage_command(stripped) {
         return Ok(None);
     }
-    let tokens = tokenize(stripped)?;
+    let mut tokens = tokenize(stripped)?;
+    // A semicolon terminates the statement it follows; it separates statements
+    // only when something comes after it. The terminator is dropped here so
+    // `PUT …;` is the one statement it is, and `PUT …; SELECT 1` still reads as
+    // two.
+    while tokens.last().is_some_and(|token| token == ";") {
+        tokens.pop();
+    }
     let Some(head) = tokens.first() else {
         return Ok(None);
     };
     let head = head.to_uppercase();
-    match head.as_str() {
+    // `;` only separates statements when something follows it; the count is what
+    // a transfer command reports so the caller can compare it with the client's
+    // `MULTI_STATEMENT_COUNT`.
+    let statements = 1 + tokens
+        .iter()
+        .skip(1)
+        .filter(|token| token.as_str() == ";")
+        .count();
+    let command = match head.as_str() {
         "PUT" | "GET" => {
-            if tokens.iter().skip(1).any(|token| token == ";") {
-                return Err(EmulatorError::Unsupported(format!(
-                    "{head} must be the only statement in a request"
-                )));
-            }
             if tokens.len() < 3 {
                 return Err(EmulatorError::Sql(format!(
                     "{head} requires a source and a destination"
@@ -111,17 +132,17 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
                 target,
                 options,
             };
-            Ok(Some(if head == "PUT" {
+            if head == "PUT" {
                 TextStageCommand::Put(command)
             } else {
                 TextStageCommand::Get(command)
-            }))
+            }
         }
         "ALTER" => match tokens.get(1).map(|token| token.to_uppercase()) {
             Some(second) if second == "STAGE" => {
-                Ok(Some(TextStageCommand::AlterStage(parse_alter_stage(sql)?)))
+                TextStageCommand::AlterStage(parse_alter_stage(sql)?)
             }
-            _ => Ok(None),
+            _ => return Ok(None),
         },
         "DESC" | "DESCRIBE" => {
             let Some(second) = tokens.get(1) else {
@@ -135,12 +156,25 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
                     "DESC STAGE requires a stage name".to_string(),
                 ));
             };
-            Ok(Some(TextStageCommand::DescribeStage {
+            // Anything else is text this command does not read, which the parser
+            // reports rather than ignoring: `DESC STAGE st; SELECT 1` drops a
+            // statement otherwise.
+            if tokens.len() > 3 {
+                return Err(EmulatorError::Sql(format!(
+                    "DESC STAGE takes one stage name, found '{}' as well",
+                    tokens[3..].join(" ")
+                )));
+            }
+            TextStageCommand::DescribeStage {
                 target: target.clone(),
-            }))
+            }
         }
-        _ => Ok(None),
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some(ParsedStageCommand {
+        command,
+        statements,
+    }))
 }
 
 /// `ALTER STAGE [ IF EXISTS ] <name> SET { FILE_FORMAT = ( … ) | COMMENT = '…' }`.
@@ -934,8 +968,10 @@ impl Engine {
         })?;
         std::fs::create_dir_all(&local_dir)?;
         // `snowflake-connector-python` joins `stageInfo.location` with each of
-        // these names, so they are relative to the stage directory.
-        let sources = staged_file_names(&stage.directory, None)?
+        // these names, so they are relative to the stage's *root*, as Snowflake's
+        // own payload carries them. A location that named the file itself would be
+        // taken for a directory the client may create, which it is not.
+        let sources = selected_files(&stage, None)?
             .into_iter()
             .map(|(relative, _)| relative)
             .collect::<Vec<_>>();
@@ -951,7 +987,7 @@ impl Engine {
             "localLocation": local_dir.to_string_lossy(),
             "stageInfo": {
                 "locationType": "LOCAL_FS",
-                "location": stage.directory.to_string_lossy(),
+                "location": stage.root.to_string_lossy(),
                 "creds": {},
             },
         });
@@ -973,7 +1009,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let target = object_name_text(stage);
         let resolved = self.resolve_stage(session, &target).await?;
-        let entries = staged_file_names(&resolved.directory, pattern.map(String::as_str))?;
+        let entries = selected_files(&resolved, pattern.map(String::as_str))?;
         let mut rows = Vec::with_capacity(entries.len());
         for (relative, path) in entries {
             let (size, modified) = file_metadata(&path);
@@ -999,7 +1035,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let target = object_name_text(stage);
         let resolved = self.resolve_stage(session, &target).await?;
-        let entries = staged_file_names(&resolved.directory, pattern.map(String::as_str))?;
+        let entries = selected_files(&resolved, pattern.map(String::as_str))?;
         let mut rows = Vec::with_capacity(entries.len());
         for (relative, path) in entries {
             let (size, modified) = file_metadata(&path);
@@ -1100,9 +1136,35 @@ fn expand_local_files(source: &str) -> Result<Vec<PathBuf>, EmulatorError> {
     Ok(files)
 }
 
+/// The files a stage reference selects: its path is a *prefix*, not a directory.
+///
+/// "`<path>` is an optional case-sensitive path for files in the cloud storage
+/// location (i.e. files have names that begin with a common string)"
+/// (`sql-reference/sql/list`, and the same wording on the `COPY INTO` page, which
+/// adds that the path "performs a prefix match against the file name"), so
+/// `@stage/x.json` reads `x.json.gz` as well as `x.json`.
+pub(crate) fn selected_files(
+    stage: &ResolvedStage,
+    pattern: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
+    let prefix = stage
+        .reference
+        .sub_path()
+        .to_string_lossy()
+        .replace('\\', "/");
+    staged_file_names(&stage.root, &prefix, pattern)
+}
+
 /// Files under a stage directory, relative to it, sorted by name.
+///
+/// `prefix` keeps only the names that begin with it. Snowflake's `<path>` on a
+/// stage reference is such a prefix — "files have names that begin with a common
+/// string" (`sql-reference/sql/get`) — so `@stage/report` selects
+/// `report.csv` as well as `report/2024.csv`, and a `GET` reports the survivors
+/// relative to the stage root.
 pub(crate) fn staged_file_names(
     directory: &Path,
+    prefix: &str,
     pattern: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
     // A stage path may name a single file (`LIST @stage/file.csv`).
@@ -1126,7 +1188,7 @@ pub(crate) fn staged_file_names(
         })
         .transpose()?;
     let mut entries = Vec::new();
-    collect_stage_files(directory, directory, matcher.as_ref(), &mut entries)?;
+    collect_stage_files(directory, directory, prefix, matcher.as_ref(), &mut entries)?;
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(entries)
 }
@@ -1134,6 +1196,7 @@ pub(crate) fn staged_file_names(
 fn collect_stage_files(
     root: &Path,
     directory: &Path,
+    prefix: &str,
     matcher: Option<&regex::Regex>,
     entries: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), EmulatorError> {
@@ -1141,7 +1204,7 @@ fn collect_stage_files(
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            collect_stage_files(root, &path, matcher, entries)?;
+            collect_stage_files(root, &path, prefix, matcher, entries)?;
             continue;
         }
         let relative = path.strip_prefix(root).unwrap_or(&path);
@@ -1153,6 +1216,9 @@ fn collect_stage_files(
             continue;
         }
         let name = relative.to_string_lossy().replace('\\', "/");
+        if !name.starts_with(prefix) {
+            continue;
+        }
         if matcher.is_some_and(|matcher| !matcher.is_match(&name)) {
             continue;
         }
@@ -1180,19 +1246,13 @@ fn file_metadata(path: &Path) -> (u64, String) {
     (size, modified)
 }
 
-/// `STAGE/file.csv` display name for a file of a resolved stage.
+/// `STAGE/path/file.csv` display name for a file of a resolved stage.
 ///
-/// A reference that already names the file (`@stage/file.csv`) must not repeat
-/// it.
+/// The name is the stage's own name followed by the file's path relative to the
+/// stage root, whatever the reference's prefix was: `LIST @stage/x.json` reports
+/// the file `x.json.gz` as `STAGE/x.json.gz`, not as `STAGE/x.json/x.json.gz`.
 pub(crate) fn staged_display_name(stage: &ResolvedStage, relative: &str) -> String {
-    let base = stage.reference.display_name();
-    if stage.reference.path == relative.trim_start_matches('/')
-        || base.ends_with(&format!("/{relative}"))
-    {
-        base
-    } else {
-        format!("{base}/{relative}")
-    }
+    format!("{}/{relative}", stage.reference.name)
 }
 
 /// Files of a resolved stage that match its file format.
@@ -1200,7 +1260,7 @@ pub(crate) fn stage_files(
     stage: &ResolvedStage,
     format: &StageFileFormat,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
-    let entries = staged_file_names(&stage.directory, None)?;
+    let entries = selected_files(stage, None)?;
     let matched = entries
         .iter()
         .filter(|(name, _)| format_matches_file(format, name))
@@ -1231,7 +1291,7 @@ pub(crate) fn stage_candidates(
     pattern: Option<&String>,
 ) -> Result<Vec<(String, PathBuf)>, EmulatorError> {
     let Some(names) = files else {
-        return staged_file_names(&stage.directory, pattern.map(String::as_str));
+        return selected_files(stage, pattern.map(String::as_str));
     };
     Ok(names
         .iter()
@@ -1260,7 +1320,8 @@ mod tests {
     fn parses_put_and_get_text() {
         let put = parse_text_command("PUT file:///tmp/*.csv @stage/sub AUTO_COMPRESS=FALSE")
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .command;
         match put {
             TextStageCommand::Put(command) => {
                 assert_eq!(command.source, "file:///tmp/*.csv");
@@ -1272,19 +1333,43 @@ mod tests {
 
         let get = parse_text_command("/* c */ get @stage/sub file:///tmp/out")
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .command;
         assert!(matches!(get, TextStageCommand::Get(_)));
 
-        let describe = parse_text_command("DESC STAGE my_stage").unwrap().unwrap();
+        let describe = parse_text_command("DESC STAGE my_stage")
+            .unwrap()
+            .unwrap()
+            .command;
         assert!(matches!(describe, TextStageCommand::DescribeStage { .. }));
 
         assert!(parse_text_command("SELECT 1").unwrap().is_none());
-        assert!(
-            parse_text_command("PUT file:///tmp/a.csv @s; SELECT 1")
-                .unwrap_err()
-                .to_string()
-                .contains("only statement")
-        );
+        // A second statement is counted, and reported by the count check, not by
+        // this parser.
+        let two = parse_text_command("PUT file:///tmp/a.csv @s; SELECT 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.statements, 2);
+        // The terminator of a single statement is not a second statement.
+        for terminated in [
+            "PUT file:///tmp/a.csv @s;",
+            "PUT file:///tmp/a.csv @s; ",
+            "PUT file:///tmp/a.csv @s;;",
+            "GET @s file:///tmp/out;",
+        ] {
+            let parsed = parse_text_command(terminated)
+                .unwrap_or_else(|error| panic!("{terminated}: {error}"))
+                .unwrap_or_else(|| panic!("{terminated}: not a stage command"));
+            assert_eq!(parsed.statements, 1, "{terminated}");
+            assert!(
+                matches!(
+                    parsed.command,
+                    TextStageCommand::Put(_) | TextStageCommand::Get(_)
+                ),
+                "{terminated}: {:?}",
+                parsed.command
+            );
+        }
     }
 
     #[test]

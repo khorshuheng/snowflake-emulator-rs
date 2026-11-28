@@ -27,7 +27,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::catalog::{CatalogStore, ResolvedStage, StageFileFormat, StageFileType};
 use crate::engine::session::Session;
-use crate::engine::stage::{stage_files, staged_file_names};
+use crate::engine::stage::{selected_files, stage_files};
 use crate::engine::stage_file_format;
 use crate::engine::stage_reader;
 use crate::error::EmulatorError;
@@ -212,7 +212,7 @@ async fn register_reference(
     let mut format = read.format.clone();
     // A stage reference has no `FILES` list: the location, plus `PATTERN` when the
     // statement gave one, is what the extension is inferred from.
-    let candidates = staged_file_names(&stage.directory, None)?;
+    let candidates = selected_files(&stage, None)?;
     if !read.type_stated
         && let Some(file_type) = stage_file_format::infer_file_type(&stage, &candidates)?
     {

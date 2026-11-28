@@ -90,6 +90,10 @@ pub enum EmulatorError {
     },
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
+    /// `000008 (0A000)`: the client's `MULTI_STATEMENT_COUNT` does not match the
+    /// statements the request holds.
+    #[error("Actual statement count {actual} did not match the desired statement count {desired}.")]
+    StatementCount { actual: usize, desired: usize },
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,
     /// `000624 (57014)`: a statement issued while the transaction is aborted.
@@ -219,7 +223,7 @@ impl EmulatorError {
             Self::DataFusion(error) if is_too_long(error) => "22000",
             Self::TableExists(_) => "42S01",
             Self::StageExists(_) => "42S01",
-            Self::Unsupported(_) => "0A000",
+            Self::Unsupported(_) | Self::StatementCount { .. } => "0A000",
             Self::NumberOutOfRange(_) => "22003",
             Self::IntegerLiteralOutOfRange(_) => "42601",
             Self::NullInNonNullableColumn | Self::CheckViolation(_) => "22000",
@@ -269,6 +273,7 @@ impl EmulatorError {
             Self::TableExists(_) => "002002",
             Self::StageExists(_) => "002002",
             Self::Unsupported(_) => "001001",
+            Self::StatementCount { .. } => "000008",
             Self::NumberOutOfRange(_) => "100046",
             Self::IntegerLiteralOutOfRange(_) => "001067",
             // Snowflake's "NULL result in a non-nullable column" and

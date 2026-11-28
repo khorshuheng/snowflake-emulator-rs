@@ -470,6 +470,13 @@ fn validate_sub_path(path: &str) -> Result<String, EmulatorError> {
 #[derive(Debug, Clone)]
 pub struct ResolvedStage {
     pub reference: StageReference,
+    /// The stage's own directory, without the reference's path. A `GET` reports
+    /// this as the transfer location and names files relative to it, because the
+    /// client joins the two and creates the location as a directory when it
+    /// cannot see one.
+    pub root: PathBuf,
+    /// `root` with the reference's path appended: what a read of
+    /// `@stage/path` lists.
     pub directory: PathBuf,
     pub file_format: StageFileFormat,
     /// Whether the stage itself pinned a `TYPE`; when it did not, a read infers
@@ -651,9 +658,19 @@ impl CatalogStore {
                 definition.file_type_stated,
             )
         };
-        let directory = directory.join(reference.sub_path());
+        let root = directory;
+        // `Path::join("")` appends a separator, and a stage without a path must
+        // report the root it already is: both payloads to a client name the same
+        // directory.
+        let sub_path = reference.sub_path();
+        let directory = if sub_path.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            root.join(sub_path)
+        };
         Ok(ResolvedStage {
             reference,
+            root,
             directory,
             file_format,
             file_type_stated,
