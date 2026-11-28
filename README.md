@@ -984,10 +984,17 @@ A recursive column's type comes from both branches, so a bare `NULL` in the anch
 takes the type the recursive branch produces. The type is inferred before the
 statement is planned (`engine/recursive_typing`), because the planner types a
 recursive column from the anchor alone, which would answer NULL for every row
-instead. A column that neither branch types — the recursive branch only re-emits
-the anchor's `NULL` — is reported rather than answered as NULL, as is one whose
-type has no plain planable spelling (`TIMESTAMP_LTZ`, `TIMESTAMP_TZ`); cast the
-anchor's `NULL` (`CAST(NULL AS INTEGER)`) in those cases.
+instead. It covers every statement that can hold a recursive CTE — a query, an
+`INSERT` source, an `UPDATE`/`DELETE`/`MERGE` row source or subquery, a CTAS body
+— and the numbers, text, boolean, date, time and `TIMESTAMP_NTZ` types. A view is
+typed once when it is created and stores the cast, so reading it plans its body
+once.
+
+A column is reported rather than answered as NULL when no type can be read from
+the recursive branch (it only re-emits the anchor's `NULL`) or when the type has
+no cast target this engine plans (`BINARY`, `TIMESTAMP_LTZ`, `TIMESTAMP_TZ`, the
+semi-structured types); cast the anchor's `NULL` (`CAST(NULL AS INTEGER)`) in
+those cases.
 
 Materialized views and `ALTER VIEW` are not implemented.
 

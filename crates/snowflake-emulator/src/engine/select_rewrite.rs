@@ -1746,8 +1746,8 @@ pub fn recursive_view_body(
             )));
         }
     };
-    // Without a column list the names come from the anchor branch, which is also
-    // where the reported spelling comes from.
+    // Without a column list the names, and the spelling Snowflake reports for
+    // them, come from the anchor branch.
     let (columns, display): (Vec<String>, Vec<String>) = if columns.is_empty() {
         let named = anchor_column_names(anchor).ok_or_else(|| {
             EmulatorError::Unsupported(format!(
