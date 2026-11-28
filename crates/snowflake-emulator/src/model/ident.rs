@@ -248,6 +248,13 @@ pub fn lowercase_quoted_identifiers_in_query(query: &mut Query) {
 /// Wildcard expansion and other rewrites copy stored column names back into the
 /// statement, and stored names can contain characters a bare identifier cannot
 /// carry (`Int64(1)`, `order id`).
+///
+/// The value is the name as it reads, not its escaped form: `Ident`'s `Display`
+/// escapes the quote on the way out, and `quote_style`-carrying `Ident`s are
+/// compared by `value` all the way to the client-visible name. Doubling here
+/// would double twice — `SELECT "MiXeD" + 1` reported `"MIXED" + 1`, because the
+/// escaped value `""MiXeD"" + 1` never matched the plan's `"mixed" + 1` key and
+/// the name fell back to [crate::model::types::snowflake_name].
 pub fn quote(name: &str) -> Ident {
-    Ident::with_quote('"', name.replace('"', "\"\""))
+    Ident::with_quote('"', name)
 }

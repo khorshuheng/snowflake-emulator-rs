@@ -1,8 +1,10 @@
 //! The text the user wrote, for the column names only the source carries.
 //!
 //! Snowflake names an unaliased projection after the source text of the
-//! expression, upper-cased: `SELECT 1+1` reports `1+1` (not `1 + 1`) and
-//! `SELECT a`, a newline, `+ 1` reports `A`, newline, `  + 1`. `sqlparser` cannot
+//! expression, folded: `SELECT 1+1` reports `1+1` (not `1 + 1`) and `SELECT a`,
+//! a newline, `+ 1` reports `A`, newline, `  + 1` — but a string literal or a
+//! quoted identifier keeps its case, so `ARRAY_REPEAT('hello', 2)` reports its
+//! own `'hello'` and `"MiXeD" + 1` its own `"MiXeD"`. `sqlparser` cannot
 //! reproduce that: printing an expression re-renders it, and its `Spanned` has
 //! holes — `Expr::Nested(expr) => expr.span()` drops parentheses, and a function's
 //! `arguments`/`over` are a documented `todo` in `ast/spans.rs` — so an AST node
@@ -26,9 +28,15 @@ use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Toke
 use crate::model::ident::quote;
 
 /// Alias every unaliased expression projection in `statement` to the source text
-/// the user wrote, upper-cased, so no rewrite re-renders it.
+/// the user wrote, so no rewrite re-renders it.
 ///
 /// `sql` is the text the statement was parsed from: the spans point into it.
+///
+/// The text is folded the way Snowflake folds it: an unquoted word is upper-cased
+/// (`UPPER( g )` reports `UPPER( G )`), while a string literal and a quoted
+/// identifier are reported exactly as written — `ARRAY_REPEAT('hello', 2)` keeps
+/// its `'hello'` and `"MiXeD" + 1` keeps its `"MiXeD"`, which is the spelling each
+/// one is stored and resolved under.
 ///
 /// Returns whether the *outermost* query had such a projection — the one thing a
 /// `CREATE TABLE … AS`/`CREATE VIEW` needs and the AST no longer shows, because
@@ -49,10 +57,23 @@ pub fn name_from_source(sql: &str, statement: &mut Statement) -> bool {
             .entry((token.span.start.line, token.span.start.column))
             .or_insert(index);
     }
+    // The byte ranges the case fold must not touch, in token order.
+    let mut protected = Vec::new();
+    for token in &tokens {
+        if keeps_its_case(&token.token)
+            && let (Some(from), Some(to)) = (
+                byte_offset(sql, &line_starts, token.span.start),
+                byte_offset(sql, &line_starts, token.span.end),
+            )
+        {
+            protected.push((from, to));
+        }
+    }
     let mut namer = Namer {
         sql,
         tokens: &tokens,
         line_starts: &line_starts,
+        protected: &protected,
         indices,
         outermost: outermost_query(statement).and_then(leftmost_select),
         named_outermost: false,
@@ -89,6 +110,8 @@ struct Namer<'a> {
     sql: &'a str,
     tokens: &'a [TokenWithSpan],
     line_starts: &'a [usize],
+    /// Byte ranges of the string literals and quoted identifiers, in token order.
+    protected: &'a [(usize, usize)],
     indices: HashMap<(u64, u64), usize>,
     /// The `SELECT` token of the statement's outermost query, when it has one.
     outermost: Option<Location>,
@@ -110,22 +133,18 @@ impl VisitorMut for Namer<'_> {
         let Some(texts) = texts.filter(|texts| texts.len() == select.projection.len()) else {
             return std::ops::ControlFlow::Continue(());
         };
-        for (item, text) in select.projection.iter_mut().zip(texts) {
+        for (item, (from, to)) in select.projection.iter_mut().zip(texts) {
             let SelectItem::UnnamedExpr(expr) = item else {
                 continue;
             };
             // A bare column keeps its own name (and its qualifier, which the
             // declared-type lookup and a view's column spelling read).
-            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) || text.is_empty()
-            {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) || from == to {
                 continue;
             }
             *item = SelectItem::ExprWithAlias {
                 expr: expr.clone(),
-                // Live reports the source text upper-cased, which is also what the
-                // alias has to say for the plan to be unique and for the reported
-                // name to survive a storage spelling that is lower-cased.
-                alias: quote(&text.to_uppercase()),
+                alias: quote(&self.fold(from, to)),
             };
             if self.outermost == Some(start) {
                 self.named_outermost = true;
@@ -188,7 +207,9 @@ impl Namer<'_> {
 
     /// The text of each projection item from `index` (the first item's token) to
     /// the end of the list.
-    fn segments(&self, index: usize) -> Option<Vec<String>> {
+    /// Each projection item's byte range in `sql`, from `index` (the first item's
+    /// token) to the end of the list.
+    fn segments(&self, index: usize) -> Option<Vec<(usize, usize)>> {
         let mut texts = Vec::new();
         let mut index = index;
         loop {
@@ -201,7 +222,8 @@ impl Namer<'_> {
             let (end, stop) = self.scan_item(current)?;
             let from = byte_offset(self.sql, self.line_starts, start)?;
             let to = byte_offset(self.sql, self.line_starts, end)?;
-            texts.push(self.sql.get(from..to)?.to_string());
+            self.sql.get(from..to)?;
+            texts.push((from, to));
             if !self
                 .tokens
                 .get(stop)
@@ -256,6 +278,25 @@ impl Namer<'_> {
         Some((end?, index))
     }
 
+    /// `sql[from..to]` with every character outside a string literal or a quoted
+    /// identifier upper-cased.
+    fn fold(&self, from: usize, to: usize) -> String {
+        let mut output = String::with_capacity(to - from);
+        let mut cursor = from;
+        for &(start, end) in self.protected {
+            if end <= cursor || start >= to {
+                continue;
+            }
+            let start = start.max(cursor);
+            let end = end.min(to);
+            output.push_str(&self.sql[cursor..start].to_uppercase());
+            output.push_str(&self.sql[start..end]);
+            cursor = end;
+        }
+        output.push_str(&self.sql[cursor..to].to_uppercase());
+        output
+    }
+
     /// The index of the first non-whitespace token at or after `index`.
     fn significant(&self, index: usize) -> Option<usize> {
         self.tokens
@@ -284,6 +325,41 @@ impl Namer<'_> {
         }
         index
     }
+}
+
+/// Whether a token is something Snowflake reports exactly as written: a string
+/// literal or a quoted identifier.
+///
+/// The dialect tokenizes a quoted identifier as a `Word` carrying the quote
+/// style, not as a `DoubleQuotedString`.
+fn keeps_its_case(token: &Token) -> bool {
+    // The dialect tokenizes a quoted identifier as a `Word` carrying the quote
+    // style, not as a `DoubleQuotedString`.
+    if let Token::Word(word) = token {
+        return word.quote_style.is_some();
+    }
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+    )
 }
 
 /// The word a token spells, when it is one.
