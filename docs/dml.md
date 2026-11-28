@@ -13,7 +13,7 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 
 | Rule | Where it is enforced |
 |---|---|
-| `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); a wildcard source leaves no expression to guard, so the provider checks the projected columns on the write itself (`TextLengthCheckExec`); CTAS and other writes are caught in `catalog::write_batches` |
+| `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); the guard stops at the first wildcard in a `SELECT` source, because the columns after it are unknown, so the provider checks the projected columns on the write itself (`TextLengthCheckExec`); CTAS and other writes are caught in `catalog::write_batches` |
 | `NOT NULL` | `INSERT` via `NotNullCheckExec`; `UPDATE` via the Delta table's own not-null constraint (the error text is Delta's, not Snowflake's `100072`); `UPDATE … FROM` checks the computed row before the first write |
 | `NUMBER(p,s)` precision/scale | Arrow casts inside the write path |
 | text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | every value written to a `BINARY` column goes through `sf_binary_from_hex`, which decodes text and passes binary through: `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES`/`INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM` |

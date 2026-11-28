@@ -1232,6 +1232,33 @@ async fn wildcard_inserts_still_enforce_the_declared_length() {
     }
 }
 
+/// `apply_insert_defaults` rewrites an `INSERT … SELECT` that omits columns into
+/// `SELECT *, <fills> FROM (…) AS __sf_defaults`, so the projection opens with a
+/// wildcard that only the planner can widen. The length guard stops there and
+/// the fills are checked by the write itself, since their positions are only
+/// known after the wildcard is expanded.
+#[tokio::test]
+async fn a_default_fill_after_the_wildcard_is_not_length_guarded() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE dfw (a VARCHAR(4), b VARCHAR(2), flag BOOLEAN DEFAULT TRUE)",
+    )
+    .await;
+    // The `flag` fill is the second projection item but the third column, so a
+    // guard placed by item index would reach `sf_str_check_length(TRUE, 2)`.
+    exec(&mut h, "INSERT INTO dfw (a, b) SELECT 'x', 'y'").await;
+    assert_eq!(
+        select_all(&mut h, "dfw").await,
+        vec![vec!["x".to_string(), "y".to_string(), "true".to_string()]]
+    );
+    // Dropping the guard moves the limit to the write itself, which still names
+    // the right column.
+    let error = failure(&mut h, "INSERT INTO dfw (a, b) SELECT 'x', 'toolong'").await;
+    assert_eq!(error.code(), "100078", "{error}");
+    assert_eq!(exec(&mut h, "SELECT COUNT(*) FROM dfw").await[0][0], "1");
+}
+
 /// A joined target (`DELETE FROM t JOIN s ON …`) refers to the other table
 /// through the join, the same way `USING` does.
 #[tokio::test]

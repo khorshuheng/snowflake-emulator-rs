@@ -811,21 +811,23 @@ impl Engine {
             }
             SetExpr::Select(select) => {
                 for (index, item) in select.projection.iter_mut().enumerate() {
-                    let Some(limit) = limit_for(index) else {
-                        continue;
-                    };
                     match item {
-                        SelectItem::UnnamedExpr(expr) => {
+                        // A wildcard spreads an unknown number of columns, so
+                        // every position after it is unknown and a limit looked
+                        // up by projection index would land on the wrong
+                        // column. Stop here and leave the rest to the write's
+                        // own check.
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => break,
+                        // One expression, several aliases: it fills more than
+                        // one column, the same problem as a wildcard.
+                        SelectItem::ExprWithAliases { .. } => break,
+                        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                            let Some(limit) = limit_for(index) else {
+                                continue;
+                            };
                             *expr = length_guard(expr.clone(), limit);
                             guarded = true;
                         }
-                        SelectItem::ExprWithAlias { expr, .. } => {
-                            *expr = length_guard(expr.clone(), limit);
-                            guarded = true;
-                        }
-                        // A wildcard or qualified wildcard spreads an unknown
-                        // number of columns; leave it to the planner.
-                        _ => {}
                     }
                 }
             }
