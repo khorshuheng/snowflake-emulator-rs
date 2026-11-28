@@ -82,6 +82,7 @@ mod num_rewrite;
 mod num_semantics;
 mod num_udf;
 mod query_names;
+mod recursive_typing;
 mod resample;
 mod sample_udf;
 mod scalars;
@@ -229,7 +230,7 @@ pub struct Engine {
 /// keeps none of `CLONE … AT|BEFORE`, `ADD COLUMN IF NOT EXISTS` or `BEGIN … NAME`
 /// in the AST, so each is recovered from the raw statement text and carried here.
 #[derive(Debug, Clone, Default)]
-struct StatementText {
+pub(crate) struct StatementText {
     /// `CREATE OR ALTER TABLE`.
     or_alter: bool,
     /// `CREATE RECURSIVE VIEW`.

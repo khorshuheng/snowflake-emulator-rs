@@ -229,6 +229,15 @@ impl Engine {
             let scope = select_rewrite::scope_for_query(session, &query).await;
             self.rewrite_set_expr(session, &mut query.body, &scope)
                 .await?;
+            // The CTAS path hands `execute_query_data` text, so the anchor typing
+            // that `execute_query` performs has to happen here — on the statement
+            // that is then serialised, not on a copy of it.
+            let mut typed = Statement::Query(query);
+            Box::pin(self.type_recursive_anchors(session, &mut typed)).await?;
+            let Statement::Query(query) = typed else {
+                unreachable!("a CREATE TABLE AS source is a query")
+            };
+            let mut query = *query;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(

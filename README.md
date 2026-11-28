@@ -977,10 +977,24 @@ binding shadows a base table of the same name, as it does in Snowflake.
 `CREATE RECURSIVE VIEW v (a, b) AS (anchor UNION ALL recursive)` is stored as the
 recursive CTE it stands for — `WITH RECURSIVE v (a, b) AS (…) SELECT * FROM v` —
 so the body may name the view itself (`sql-reference/sql/create-view`, "Recursive
-views"). The column list is required, and the anchor branch's columns must be
-typed: the planner takes the recursive column's type from the anchor, so a bare
-`NULL` there would answer NULL for every row instead of failing. It is rejected
-with `cast it`; write `CAST(NULL AS INTEGER)`.
+views"). The column list is optional: without one the view takes the anchor
+branch's names, and its spelling.
+
+A recursive column's type comes from both branches, so a bare `NULL` in the anchor
+takes the type the recursive branch produces. The type is inferred before the
+statement is planned (`engine/recursive_typing`), because the planner types a
+recursive column from the anchor alone, which would answer NULL for every row
+instead. It covers every statement that can hold a recursive CTE — a query, an
+`INSERT` source, an `UPDATE`/`DELETE`/`MERGE` row source or subquery, a CTAS body
+— and the numbers, text, boolean, date, time and `TIMESTAMP_NTZ` types. A view is
+typed once when it is created and stores the cast, so reading it plans its body
+once.
+
+A column is reported rather than answered as NULL when no type can be read from
+the recursive branch (it only re-emits the anchor's `NULL`) or when the type has
+no cast target this engine plans (`BINARY`, `TIMESTAMP_LTZ`, `TIMESTAMP_TZ`, the
+semi-structured types); cast the anchor's `NULL` (`CAST(NULL AS INTEGER)`) in
+those cases.
 
 Materialized views and `ALTER VIEW` are not implemented.
 

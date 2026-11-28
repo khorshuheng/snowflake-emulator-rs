@@ -1447,22 +1447,75 @@ async fn recursive_views_are_recursive_ctes() {
         vec![vec!["1"], vec!["2"], vec!["3"]]
     );
 
-    // An untyped anchor column would make the planner type the whole recursion
-    // from the anchor, so every row below it would come back NULL. It is rejected
-    // instead of answering wrongly (README, Deviations).
-    let error = harness
-        .try_exec(
-            "CREATE RECURSIVE VIEW untyped (title, mgr_id) AS (\n  \
-             SELECT title, NULL FROM employees WHERE manager_id IS NULL\n  \
-             UNION ALL\n  \
-             SELECT e.title, p.employee_id FROM employees e INNER JOIN untyped p \
-             ON p.employee_id = e.manager_id\n)",
+    // The documented example verbatim (`sql-reference/sql/create-view`, "Recursive
+    // views"): the anchor's `NULL` takes the type the recursive branch produces, so
+    // the rows below it carry a manager instead of NULL (`recursive_typing`).
+    harness
+        .exec(
+            "CREATE VIEW doc_hierarchy \
+             (title, employee_id, manager_id, mgr_employee_id, mgr_title) AS (\n  \
+             WITH RECURSIVE h \
+             (title, employee_id, manager_id, mgr_employee_id, mgr_title) AS (\n    \
+               SELECT title, employee_id, manager_id, NULL, 'President' \
+               FROM employees WHERE manager_id IS NULL\n    \
+               UNION ALL\n    \
+               SELECT e.title, e.employee_id, e.manager_id, h.employee_id, h.title \
+               FROM employees e INNER JOIN h ON h.employee_id = e.manager_id\n  \
+             )\n  \
+             SELECT * FROM h\n)",
         )
-        .await
-        .expect_err("an untyped anchor column must be rejected");
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT title, mgr_employee_id, mgr_title FROM doc_hierarchy \
+                     ORDER BY employee_id"
+                )
+                .await
+        ),
+        vec![
+            vec!["President", "", "President"],
+            vec!["VP Engineering", "1", "President"],
+            vec!["Programmer", "10", "VP Engineering"],
+        ]
+    );
+    // The inferred type is written into the stored definition once, at creation,
+    // so reading the view plans its body once (`recursive_typing`).
+    let definition = rows(
+        &harness
+            .exec(
+                "SELECT view_definition FROM information_schema.views \
+                 WHERE table_name = 'DOC_HIERARCHY'",
+            )
+            .await,
+    );
     assert!(
-        error.to_string().contains("cast it"),
-        "unexpected error: {error}"
+        definition[0][0].contains("CAST(NULL AS"),
+        "stored definition keeps the untyped anchor: {}",
+        definition[0][0]
+    );
+
+    // No column list: the view takes the anchor branch's names.
+    harness
+        .exec(
+            "CREATE RECURSIVE VIEW unnamed AS \
+             (SELECT 1 AS n UNION ALL SELECT n + 1 FROM unnamed WHERE n < 2)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM unnamed ORDER BY n").await),
+        vec![vec!["1"], vec!["2"]]
+    );
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM unnamed").await),
+        vec!["N"]
+    );
+    // The anchor's spelling is the one `DESCRIBE` reports, as it is for a plain
+    // view's unquoted alias.
+    assert_eq!(
+        rows(&harness.exec("DESCRIBE VIEW unnamed").await)[0][0],
+        "N"
     );
 
     // A `WITH` of the view's own moves out of the recursive CTE, which the planner
@@ -1493,16 +1546,20 @@ async fn recursive_views_are_recursive_ctes() {
         vec![vec!["1"], vec!["2"]]
     );
 
-    // The anchor check looks through the parentheses a branch may be wrapped in.
+    // A column no branch can type is reported, not answered as NULL: here the
+    // recursive branch only re-emits the anchor's `NULL`, so there is nothing to
+    // infer from. The check looks through the parentheses the branches are in.
     let error = harness
         .try_exec(
             "CREATE RECURSIVE VIEW paren_null (n, m) AS \
              ((SELECT 1, NULL) UNION ALL SELECT n + 1, m FROM paren_null WHERE n < 2)",
         )
         .await
-        .expect_err("a parenthesised bare NULL anchor must be rejected too");
+        .expect_err("a column neither branch types must be reported");
     assert!(
-        error.to_string().contains("cast it"),
+        error
+            .to_string()
+            .contains("cannot infer the type of column 1"),
         "unexpected error: {error}"
     );
 
@@ -1526,6 +1583,182 @@ async fn recursive_views_are_recursive_ctes() {
         .await
         .expect_err("a mismatched column list must be rejected");
     assert!(error.to_string().contains("columns"), "{error}");
+}
+
+/// A recursive CTE's column takes its type from both branches, as in Snowflake: a
+/// bare `NULL` in the anchor takes the type the recursive branch produces
+/// (`engine/recursive_typing`). The planner types it from the anchor alone, which
+/// would answer NULL for every row below it.
+#[tokio::test]
+async fn recursive_anchor_nulls_take_the_branch_type() {
+    let mut harness = Harness::new().await;
+
+    for (sql, expected) in [
+        (
+            // The aliases are the planner's: two unaliased `NULL`s collide on
+            // their expression name, in any projection.
+            "WITH RECURSIVE r (n, label, flag) AS (\
+               SELECT 1, NULL AS label, NULL AS flag \
+               UNION ALL SELECT n + 1, 'x', n > 1 FROM r WHERE n < 2) \
+             SELECT * FROM r ORDER BY n",
+            vec![vec!["1", "", ""], vec!["2", "x", "false"]],
+        ),
+        (
+            "WITH RECURSIVE r (n, f) AS (\
+               SELECT 1, NULL \
+               UNION ALL SELECT n + 1, n / 2.0 FROM r WHERE n < 2) \
+             SELECT * FROM r ORDER BY n",
+            vec![vec!["1", ""], vec!["2", "0.500000"]],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
+
+    // A declared timestamp column is inferred too.
+    harness
+        .exec("CREATE OR REPLACE TABLE stamps (id INTEGER, at TIMESTAMP_NTZ)")
+        .await;
+    harness
+        .exec("INSERT INTO stamps VALUES (1, '2024-01-01 00:00:00'), (2, '2024-01-02 00:00:00')")
+        .await;
+    let result = harness
+        .exec(
+            "WITH RECURSIVE r (n, at) AS (\
+               SELECT MIN(id), NULL FROM stamps \
+               UNION ALL SELECT e.id, e.at FROM stamps e INNER JOIN r p ON e.id > p.n \
+               WHERE p.n < 2) \
+             SELECT * FROM r ORDER BY n",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", ""], vec!["2", "2024-01-02T00:00:00"],]
+    );
+
+    // A column neither branch types is reported instead of answered as NULL.
+    let error = harness
+        .try_exec(
+            "WITH RECURSIVE r (n, m) AS (\
+               SELECT 1, NULL UNION ALL SELECT n + 1, m FROM r WHERE n < 2) \
+             SELECT * FROM r",
+        )
+        .await
+        .expect_err("a column with no type must be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot infer the type of column 1"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The anchor typing reaches every shape a statement can take, not just a
+/// top-level `SELECT`: a CTAS body, an `UPDATE`'s scalar subquery, a `VALUES`
+/// anchor, and a query inside an expression.
+#[tokio::test]
+async fn recursive_anchor_typing_reaches_every_statement_shape() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sink (label VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO sink VALUES ('old')").await;
+
+    // `CREATE TABLE AS` hands its body to the planner as text, so it types the
+    // anchor itself.
+    harness
+        .exec(
+            "CREATE TABLE ctas AS WITH RECURSIVE r (n, m) AS (\
+               SELECT 1, NULL UNION ALL SELECT n + 1, 'x' FROM r WHERE n < 2) \
+             SELECT * FROM r",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM ctas ORDER BY n").await),
+        vec![vec!["1", ""], vec!["2", "x"]]
+    );
+
+    // A recursive CTE inside a scalar subquery of an `UPDATE`.
+    harness
+        .exec(
+            "UPDATE sink SET label = (\
+               WITH RECURSIVE r (n, m) AS (\
+                 SELECT 1, NULL UNION ALL SELECT n + 1, 'y' FROM r WHERE n < 2) \
+               SELECT m FROM r WHERE n = 2)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT label FROM sink").await),
+        vec![vec!["y"]]
+    );
+
+    // A `VALUES` anchor, whose NULL columns are the ones every row leaves NULL.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "WITH RECURSIVE r (n, m) AS (VALUES (1, NULL) \
+                     UNION ALL SELECT n + 1, 'z' FROM r WHERE n < 2) \
+                     SELECT * FROM r ORDER BY n"
+                )
+                .await
+        ),
+        vec![vec!["1", ""], vec!["2", "z"]]
+    );
+
+    // A recursive CTE held by an expression rather than a `FROM` clause.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT (SELECT m FROM (WITH RECURSIVE r (n, m) AS (\
+                       SELECT 1, NULL UNION ALL SELECT n + 1, 'w' FROM r WHERE n < 2) \
+                       SELECT * FROM r) q WHERE n = 2)"
+                )
+                .await
+        ),
+        vec![vec!["w"]]
+    );
+}
+
+/// The anchor's type is spelled for the planner when it can be, and reported when
+/// it cannot — never answered as NULL.
+#[tokio::test]
+async fn recursive_anchor_type_is_spelled_or_reported() {
+    let mut harness = Harness::new().await;
+
+    // `TIME` has a planable target; the branch's value survives.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "WITH RECURSIVE r (n, t) AS (SELECT 1, NULL \
+                     UNION ALL SELECT n + 1, TO_TIME('10:11:12') FROM r WHERE n < 2) \
+                     SELECT * FROM r ORDER BY n"
+                )
+                .await
+        ),
+        vec![vec!["1", ""], vec!["2", "10:11:12"]]
+    );
+
+    // A binary column has no cast target this engine plans, and an offset
+    // timestamp keeps its offset beside the value: both are reported.
+    for projection in ["TO_BINARY('ab')", "'2024-01-01 00:00:00'::TIMESTAMP_LTZ"] {
+        let sql = format!(
+            "WITH RECURSIVE r (n, v) AS (SELECT 1, NULL \
+             UNION ALL SELECT n + 1, {projection} FROM r WHERE n < 2) SELECT * FROM r"
+        );
+        let error = harness
+            .try_exec(&sql)
+            .await
+            .expect_err("a column with no cast target must be reported");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot infer the type of column 1"),
+            "{projection}: unexpected error: {error}"
+        );
+    }
 }
 
 #[tokio::test]

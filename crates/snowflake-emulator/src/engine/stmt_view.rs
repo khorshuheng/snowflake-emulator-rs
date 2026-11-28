@@ -57,6 +57,7 @@ impl Engine {
         // A recursive view is stored as the recursive CTE it stands for, so the
         // rest of creation (column derivation, qualification, validation) sees an
         // ordinary body that reads a CTE.
+        let mut derived_display: Vec<String> = Vec::new();
         if recursive_view {
             // The CTE maps its columns by position, and the rest of the engine
             // addresses a quoted name by its lower-case storage form, so the
@@ -66,12 +67,20 @@ impl Engine {
                 .iter()
                 .map(|column| column.name.value.to_lowercase())
                 .collect::<Vec<_>>();
-            query = select_rewrite::recursive_view_body(&name, &columns, query)?;
+            (query, derived_display) = select_rewrite::recursive_view_body(&name, &columns, query)?;
         }
         // The body is qualified to the view's own schema, as Snowflake resolves a
         // view's unqualified references against the schema that holds the view
         // rather than the caller's.
         select_rewrite::qualify_view_tables(&mut query, &database, &schema);
+        // A recursive anchor left untyped is typed once, here, so the stored
+        // definition carries the cast and reading the view plans its body once.
+        let mut typed_body = Statement::Query(Box::new(query));
+        Box::pin(self.type_recursive_anchors(session, &mut typed_body)).await?;
+        let Statement::Query(query) = typed_body else {
+            unreachable!("a view body is a query")
+        };
+        let query = *query;
         // The user's own aliases, before any rewrite invents one.
         let alias_display = crate::model::ident::alias_display_in_query(&query);
         let sql = query.to_string();
@@ -122,24 +131,6 @@ impl Engine {
                 planned_columns.len()
             )));
         }
-        // Snowflake reports a quoted alias as written, so the visible spelling is
-        // captured here (the alias map is from the query *before* the rewrites,
-        // i.e. what the user wrote) and stored beside the storage names.
-        // A listed column keeps its own spelling; otherwise the body's alias, if
-        // any (empty means the column keeps whatever its source reports).
-        let column_display = if listed.is_empty() {
-            columns
-                .iter()
-                .map(|column| {
-                    alias_display
-                        .get(&column.to_lowercase())
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .collect()
-        } else {
-            listed.iter().map(|(_, display)| display.clone()).collect()
-        };
         // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
         // (a catalog-side view) has no planner to derive them from the body.
         // `columns` is already computed, so this only needs the types.
@@ -152,10 +143,35 @@ impl Engine {
             .iter()
             .map(|column| crate::model::types::SnowflakeType::from_result_column(column).sql_type())
             .collect::<Vec<_>>();
+        // Snowflake reports a quoted alias as written, so the visible spelling is
+        // captured here (the alias map is from the query *before* the rewrites,
+        // i.e. what the user wrote) and stored beside the storage names.
+        // A listed column keeps its own spelling. A recursive view without a list
+        // is named by its anchor branch, and the plan carries the spelling
+        // Snowflake reports for it (an unquoted alias folded to upper case);
+        // anything else keeps whatever its source reports.
+        let named_by_anchor = !derived_display.is_empty();
+        let column_display = if !listed.is_empty() {
+            listed.iter().map(|(_, display)| display.clone()).collect()
+        } else if named_by_anchor {
+            derived_display
+        } else {
+            columns
+                .iter()
+                .map(|column| {
+                    alias_display
+                        .get(&column.to_lowercase())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
         let definition = crate::catalog::ViewDefinition {
             name: snowflake_name(&name),
             sql,
-            columns_declared: !create.columns.is_empty(),
+            // A recursive view without a list is named by its anchor branch, so
+            // its names are declared ones too (`DESCRIBE`, `SHOW COLUMNS`).
+            columns_declared: !create.columns.is_empty() || named_by_anchor,
             columns,
             column_display,
             comment: create.comment.clone(),
