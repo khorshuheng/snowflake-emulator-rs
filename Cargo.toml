@@ -6,13 +6,20 @@ members = ["crates/snowflake-emulator"]
 # is deliberately small: each entry is here because it catches a defect class
 # this repository has already shipped, and each one is currently clean, so
 # `make clippy` (`-D warnings`) stays green and a new finding is attributable.
+# "Clean" is not the same as "enforced": a lint can be configured correctly and
+# still not report, which is why the unused-dependency rule below names the
+# target that does catch it.
 #
 # Deferred until the module that owns them is cleaned up: `unwrap_used`,
 # `expect_used` and `panic` (the ~61 production sites in `src/` are mostly
 # infallible constants and lock poisoning, so their value is a module-by-module
 # decision) and the `cast_*` family (606 sites, enable per module).
 [workspace.lints.rust]
-# A dependency no target uses is dead weight in the lock file and the build.
+# A dependency no target uses is dead weight in the lock file and the build, and
+# this is where the rule belongs — but it does not report for this crate: a
+# declared dependency that nothing references still compiles, with the flag
+# passed to rustc. `make machete` is what enforces it, so run that before
+# removing a dependency from a manifest and trusting a green build.
 unused_crate_dependencies = "deny"
 
 [workspace.lints.clippy]

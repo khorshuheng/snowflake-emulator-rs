@@ -47,7 +47,12 @@ DOCS_LINT ?= python3 tools/docs_lint.py
 # with an edit. `deny` fetches the RustSec database on its first run, so it is not
 # part of `test`; `deny.toml` records what this workspace accepts and why.
 DENY ?= cargo deny
-MACHETE ?= cargo machete
+# Scoped to the crate: cargo-machete walks the `vendor/` submodule as well, and an
+# upstream crate's optional dependency is not ours to remove, so the unscoped run
+# fails on a clean tree. This is the check that catches a declared dependency
+# nothing references; the workspace's `unused_crate_dependencies` does not report
+# it (see the note in `Cargo.toml`).
+MACHETE ?= cargo machete crates/snowflake-emulator
 # Secret scanning is `gitleaks`, not a cargo tool: it reads git objects, not the
 # crate graph. `.gitleaks.toml` extends the maintained ruleset with a
 # low-entropy password rule (see that file). `make secrets` scans every commit;
