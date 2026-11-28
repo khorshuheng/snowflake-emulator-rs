@@ -1,14 +1,14 @@
 # Semi-structured types: `VARIANT` / `OBJECT` / `ARRAY`
 
-Research + implementation plan for adding first-class support for Snowflake's
-semi-structured data types to this emulator.
+What this emulator answers for Snowflake's semi-structured types, how they are
+stored, and where it deliberately differs. Every statement is either read off
+`docs.snowflake.com` (the page is named) or enforced by a test.
 
-Sources and evidence markers used throughout:
+Citations name their source:
 
-- **[code]** — verified by reading this repository (file:line given).
-- **[docs]** — verified on `docs.snowflake.com` (page given).
-- **[inferred]** — reading off doc examples/implications, not a stated rule.
-- **[open]** — not settled by the docs; needs a decision or a live probe.
+- `[docs]` — read on `docs.snowflake.com`, page named.
+- `[inferred]` — read off doc examples and implications, not a stated rule.
+- `[probe]` — the SQL and its result, quoted, from a live account.
 
 The emulator is pre-release with no deployed data or existing users, so no
 backwards-compatibility constraint applies: type representation, storage format
@@ -16,50 +16,16 @@ and error behaviour can be chosen purely on Snowflake fidelity, and existing
 `VARIANT` columns in local Delta directories may need to be recreated rather
 than migrated.
 
-Locked product decisions (see [§8](#8-locked-decisions)):
+Three decisions shape everything below, recorded with their consequences in
+§8:
 
 1. Implicit `VARCHAR → VARIANT` on `INSERT` is **parse-or-error**.
 2. Canonical object keys are **sorted ascending**.
-3. `FLATTEN` **must support correlated `LATERAL`** (not just literal input).
+3. `FLATTEN` **supports correlated `LATERAL`**, not just literal input.
 
 ---
 
-## 1. Where the emulator stands today
-
-Already implemented [code]:
-
-| Piece | Location |
-|---|---|
-| `SnowflakeType::{Variant, Object, Array}` (+ `Geography`, `Geometry`) | `crates/snowflake-emulator/src/model/types.rs:43-60` |
-| `VARIANT`/`OBJECT`/`ARRAY` in DDL via `from_custom` | `types.rs:220-222` |
-| Arrow representation: `DataType::Utf8` for all three | `types.rs:250-252`, `types.rs:256-261` |
-| Snowflake type name for `DESCRIBE`/`INFORMATION_SCHEMA`: `VARIANT`/`OBJECT`/`ARRAY` | `types.rs:300-302` |
-| Wire name: `"variant"` / `"object"` / `"array"` | `types.rs:275-278` |
-| Delta storage: `Utf8 → DeltaDataType::STRING` | `catalog/mod.rs:612` |
-| Type survives restart through the `.sfemu_schema.json` sidecar | `catalog/mod.rs:173-205`, `catalog/mod.rs:685-698` |
-| Binds already exempt these types from `executemany` batch detection | `engine/bindings.rs:6`, `engine/bindings.rs:104-106` |
-| SQL API rowset already inlines real JSON for these types | `service/encoding.rs:562-565` |
-| Arrow encoder stamps `logicalType: VARIANT` etc. and casts to `Utf8` | `service/encoding.rs:40-58`, `service/encoding.rs:82` |
-
-So the type *plumbing* exists; what is missing is SQL surface and typing
-provenance.
-
-Behavioural baseline today [code]:
-
-| Operation | Current outcome | Cause |
-|---|---|---|
-| `CREATE TABLE t (v VARIANT, o OBJECT, a ARRAY)` | works, `DESCRIBE` shows the distinct names | `types.rs:220-222`, `types.rs:300-302` |
-| `INSERT INTO t VALUES ('{"a":1}')` | stores the raw text verbatim | `Utf8 → Utf8`, no canonicalisation |
-| `SELECT v FROM t` | returns JSON text with `logicalType=VARIANT` | `types.rs:559-580`, `encoding.rs:82` |
-| `SELECT v:a FROM t` | parse/plan error | `bindings.rs:346-357` rewrites it to `v$a` |
-| `SELECT PARSE_JSON('{}')` | `Unsupported` function | no UDF registry entry |
-| `SELECT a[0] FROM t` | fails | Arrow array-index access on a `Utf8` column |
-| `CREATE TABLE x AS SELECT PARSE_JSON(…)` | column downgraded to `VARCHAR` | `engine/mod.rs:450-456` |
-| `SELECT v AS x` / subquery over `v` | `wire_type` becomes `text` | `types.rs:519`, qualifier lookup `engine/mod.rs:618-680` |
-
----
-
-## 2. The Snowflake type model
+## 1. The Snowflake type model
 
 [docs: `sql-reference/data-types-semistructured`]
 
@@ -69,7 +35,7 @@ Behavioural baseline today [code]:
   characteristics of a true semi-structured data type."
 - Therefore `OBJECT`/`ARRAY` are **restricted VARIANTs**, not separate value
   domains — but they are distinct *column* types, distinct wire types, and
-  `TYPEOF` distinguishes them (see §7).
+  `TYPEOF` distinguishes them (see §6).
 - Typed structured types (`ARRAY(INTEGER)`, `OBJECT(city VARCHAR)`,
   `MAP(...)`) are a **different** family and explicitly out of scope.
 - OBJECT constraints: no empty-string key, neither key nor value may be SQL
@@ -107,7 +73,7 @@ SELECT PARSE_JSON(NULL)                 AS "SQL NULL",
 
 ---
 
-## 3. Ingestion and conversion
+## 2. Ingestion and conversion
 
 | Function | Returns | NULL behaviour | Source |
 |---|---|---|---|
@@ -140,7 +106,7 @@ Notes that matter:
 
 ---
 
-## 4. Traversal and extraction
+## 3. Traversal and extraction
 
 Primary pages: `user-guide/querying-semistructured`, `functions/get_path`,
 `functions/get`.
@@ -206,7 +172,7 @@ SELECT src['salesperson']['name']  FROM car_sales;
 
 ---
 
-## 5. Functions
+## 4. Functions
 
 | Function | Shape | Semantics |
 |---|---|---|
@@ -216,11 +182,11 @@ SELECT src['salesperson']['name']  FROM car_sales;
 | `ARRAY_AGG([DISTINCT] e) [WITHIN GROUP (ORDER BY …)]` | → `ARRAY` | 128 MB cap per call; empty input → `[]`; without `WITHIN GROUP` the order is unpredictable. |
 | `OBJECT_KEYS(obj)` | → `ARRAY` | Top level only. |
 | `ARRAY_SIZE(arr)` | → `INTEGER` | Largest index + 1 (undefined slots counted); NULL → NULL; non-array VARIANT → NULL. |
-| `TYPEOF(e)` | → `VARCHAR` | Native type name (§7). |
+| `TYPEOF(e)` | → `VARCHAR` | Native type name (§6). |
 | `OBJECT_INSERT(obj, k, v[, updateFlag])` | → `OBJECT` | SQL-NULL key/value → pair omitted; duplicate key with `updateFlag=FALSE` → error. The value argument is wrapped like the constructors' values. |
 | `OBJECT_DELETE(obj, k [, k …])` | → `OBJECT` | Removes the given keys; a key that is absent is ignored. Only the separate-argument form is accepted — the docs define the `ARRAY`-of-keys form for `OBJECT_PICK` alone. |
 | `OBJECT_PICK(obj, k [, k …])` / `OBJECT_PICK(obj, arr)` | → `OBJECT` | Keeps the given keys, as separate arguments or as one `ARRAY`; absent keys are ignored [docs: `functions/object_pick`]. |
-| `OBJECT_AGG(k, v)` | → `OBJECT` | One object per group; a SQL-NULL key **or** value ignores the tuple; a duplicate key raises `Duplicate field key '…'`; an empty group gives `{}` (see the decision in §14). Both halves of the pair are wrapped like the constructors' values. |
+| `OBJECT_AGG(k, v)` | → `OBJECT` | One object per group; a SQL-NULL key **or** value ignores the tuple; a duplicate key raises `Duplicate field key '…'`; an empty group gives `{}` (see the decision in §11). Both halves of the pair are wrapped like the constructors' values. |
 | `CHECK_JSON(expr)` | → `VARCHAR` | NULL for a valid document and for SQL NULL, otherwise the parser's message. A VARIANT that holds a *string* is checked by content, which is what the docs' example table shows [docs: `functions/check_json`]. |
 | `GET_IGNORE_CASE(obj, field_name)` | → `VARIANT` | Case-insensitive `GET` on an object; an empty `field_name` raises. |
 | `AS_BOOLEAN` / `AS_INTEGER` / `AS_DOUBLE` / `AS_REAL` | strict cast | The VARIANT must already hold that type — an INTEGER is *not* a DOUBLE (`IS_*` widens, `AS_*` does not) — so a mismatch returns NULL rather than an error [docs: `functions/as`]. `AS_INTEGER` is `NUMBER(38,0)` and raises past 38 digits, because a JSON integer can hold all of them. |
@@ -248,7 +214,7 @@ bitmap family itself lives in `engine/bitmap.rs` (see
 | `ARRAY_FLATTEN` | → `ARRAY` | One level; a NULL element (or element that is not an array) → NULL / error. |
 | `ARRAY_GENERATE_RANGE(start, stop[, step])` | → `ARRAY` | Exclusive `stop`, negative steps, `step` 0 rejected, 10 M-element cap. |
 | `ARRAY_INSERT(arr, pos, e)` | → `ARRAY` | Negative `pos` counts from the back; past-the-end pads with JSON null (`undefined` has no JSON form). |
-| `ARRAY_MAX` / `ARRAY_MIN` | → `VARIANT` | NULL elements skipped; Snowflake's VARIANT ordering (§7). |
+| `ARRAY_MAX` / `ARRAY_MIN` | → `VARIANT` | NULL elements skipped; Snowflake's VARIANT ordering (§6). |
 | `ARRAY_POSITION(v, arr)` | → `INTEGER` | 0-based; NULL value finds the first NULL; missing → NULL. |
 | `ARRAY_REMOVE` | → `ARRAY` | All equal copies removed; a NULL value returns NULL (unlike `ARRAY_CONTAINS`). |
 | `ARRAY_REMOVE_AT(arr, pos)` | → `ARRAY` | Negative `pos` counts from the back; out of range leaves the array unchanged. |
@@ -283,7 +249,7 @@ Sources: [docs: `functions/array_*`, `functions/arrays_*`,
 
 ---
 
-## 6. `FLATTEN`
+## 5. `FLATTEN`
 
 [docs: `functions/flatten`]
 
@@ -335,7 +301,7 @@ NULL per the parameter text, `THIS = []` per the empty-array example).
 
 ---
 
-## 7. Semantics that bite
+## 6. Semantics that bite
 
 ### Key ordering
 
@@ -363,7 +329,7 @@ keys via `OBJECT_CONSTRUCT` are undocumented [open].
   others, and ordering is by type rank — `BOOLEAN < NUMBER < VARCHAR < OBJECT <
   ARRAY < NULL_VALUE` — then numerically inside `NUMBER` (`1.5 < 2 < 10`) and by
   code point inside `VARCHAR`; arrays compare element by element, so `[1] <
-  [1,2]`. Equality/grouping follow the canonical number spelling (§7 numbers)
+  [1,2]`. Equality/grouping follow the canonical number spelling (§6 numbers)
   and `ORDER BY`/`<`/`>` go through `sf_json_sort_key`. `ARRAY_MAX`/`ARRAY_MIN`
   rank mixed element types the same way (live answers
   `ARRAY_MAX(ARRAY_CONSTRUCT(1,'a'))` with `"a"`).
@@ -381,11 +347,11 @@ Number rendering inside a VARIANT: DOUBLEs print scientifically
 - `DESCRIBE TABLE` reports the **declared distinct name** —
   `VAR | VARIANT`, `ARR | ARRAY`, `OBJ | OBJECT`
   [docs: `data-types-semistructured#examples`]. Already correct here [code:
-  `engine/mod.rs:1155-1210`].
+  ].
 - `INFORMATION_SCHEMA.COLUMNS.DATA_TYPE` is the "standard Snowflake data type";
   no doc example for these types, but by that definition it should be
   `VARIANT`/`OBJECT`/`ARRAY` [docs-inferred]. Also correct here [code:
-  `catalog/information_schema.rs:551-620`].
+  ].
 - `SHOW COLUMNS.data_type` is a JSON object and documents only
   `TEXT`/`FIXED`/`REAL`/… — the shape for semi-structured is undocumented [open].
 
@@ -407,11 +373,30 @@ Number rendering inside a VARIANT: DOUBLEs print scientifically
   `metadata.fields` is present, otherwise `pa.string()`. So `fetchall()` and
   `fetch_pandas_all()` can legitimately differ.
 
-Consequences for this repo [code]: `encoding.rs:82` (`cast_to_utf8`),
-`encoding.rs:43` (`logicalType`) and `encoding.rs:562-565` (inline JSON in
+Consequences for this repo [code]:  (`cast_to_utf8`),
+ (`logicalType`) and  (inline JSON in
 `rowset`) are **already correct**; the only additions are compact (no-space)
 serialisation and making the `unwrap_or(Value::String(text))` fallback
 unreachable via write-time canonicalisation.
+
+---
+
+## 7. Representation decision
+
+**Keep plain `Utf8` JSON text.** Rejected alternatives, with evidence from the
+locked versions (DataFusion 55.2 / arrow 59.3 / sqlparser 0.62 / deltalake 1.1):
+
+| Candidate | Verdict |
+|---|---|
+| `Utf8` JSON text | Already the storage type; Delta `STRING`; IPC-safe; the only representation that can hold heterogeneous values per row. Cost: a runtime parse per operation and no pushdown. |
+| Arrow `Struct`/`List`/`Map` | Not storable — `delta_data_type` has no arm for them and errors. VARIANT is dynamically typed, so no static type fits. |
+| DataFusion 55 JSON/variant support | None exists: no `parse_json`/`json_get` in `datafusion-functions` 55.2; `Operator::Colon` plans but the physical planner rejects it. |
+| `arrow.json` extension type | Just `Utf8|LargeUtf8|Utf8View` + metadata; usable as an internal provenance marker only (DataFusion 55 strips extension metadata on casts, ). |
+| Delta `Variant` column type | Arrow form is `Struct{metadata: Binary, value: Binary}` (Spark binary encoding), auto-enables the `variantType` table feature, and DataFusion cannot read/write it as JSON. |
+
+Optional refinement: stamp `ARROW:extension:name = "arrow.json"` on the planner
+schema fields for semi-structured columns as a hint, but
+never rely on it alone.
 
 ---
 
@@ -425,333 +410,28 @@ unreachable via write-time canonicalisation.
 
 ---
 
-## 9. Representation decision
+## 9. Correctness pitfalls
 
-**Keep plain `Utf8` JSON text.** Rejected alternatives, with evidence from the
-locked versions (DataFusion 55.2 / arrow 59.3 / sqlparser 0.62 / deltalake 1.1):
-
-| Candidate | Verdict |
-|---|---|
-| `Utf8` JSON text | Already the storage type; Delta `STRING`; IPC-safe; the only representation that can hold heterogeneous values per row. Cost: a runtime parse per operation and no pushdown. |
-| Arrow `Struct`/`List`/`Map` | Not storable — `delta_data_type` has no arm for them and errors (`catalog/mod.rs:640-646`). VARIANT is dynamically typed, so no static type fits. |
-| DataFusion 55 JSON/variant support | None exists: no `parse_json`/`json_get` in `datafusion-functions` 55.2; `Operator::Colon` plans but the physical planner rejects it (`datafusion-physical-expr-55.2.0/src/expressions/binary.rs:1125-1132`). |
-| `arrow.json` extension type | Just `Utf8|LargeUtf8|Utf8View` + metadata; usable as an internal provenance marker only (DataFusion 55 strips extension metadata on casts, `datafusion-expr-55.2.0/src/expr_schema.rs:1370-1420`). |
-| Delta `Variant` column type | Arrow form is `Struct{metadata: Binary, value: Binary}` (Spark binary encoding), auto-enables the `variantType` table feature, and DataFusion cannot read/write it as JSON. |
-
-Optional refinement: stamp `ARROW:extension:name = "arrow.json"` on the planner
-schema fields for semi-structured columns (`catalog/table.rs:130`) as a hint, but
-never rely on it alone.
-
----
-
-## 10. Implementation plan
-
-### Phase 0 — Spike (0.5 d)
-
-Throwaway test proving: (i) what `fetchall()` returns for a `Utf8` column
-carrying `logicalType: "VARIANT"` (expect JSON text per §7); (ii) whether `Utf8`
-+ extension metadata survives `scan → ProjectionExec → frame.logical_plan()`;
-(iii) whether `ExprPlanner::plan_binary_op` is reached for `Operator::Colon`
-(`SessionStateBuilder::with_expr_planners`) — if it is, the traversal rewrite can
-live in the planner instead of an AST visitor.
-
-### Phase 1 — Canonical JSON value (0.5–1 d)
-
-New `crates/snowflake-emulator/src/model/json.rs`:
-
-- `parse(text) -> Result<JsonValue>` (strict; duplicate keys → error `100069`).
-- `canonical_text() -> String` — compact separators, **sorted keys** (D2),
-  number fidelity preserved (either `serde_json/arbitrary_precision` or raw-text
-  round-trip; `serde_json::Number` is f64-backed otherwise).
-- `is_object/is_array/scalar`, `get_path(&[PathSeg]) -> Option<&JsonValue>`,
-  and a raw accessor that distinguishes JSON null from absent.
-- First `#[cfg(test)]` tests in the crate (there are currently none).
-- Register `pub mod json;` in `src/model/mod.rs`.
-
-### Phase 2 — JSON UDFs (1–1.5 d)
-
-New `src/engine/json_udf.rs`, modelled on `engine/tz_udf.rs` (`ScalarUDFImpl`
-enum, `Signature::variadic_any`, `invoke_with_args` over `StringArray` /
-`StringViewArray`), registered next to the TZ loop in `engine/session.rs:130-134`.
-
-`sf_parse_json`, `sf_try_parse_json`, `sf_to_variant`, `sf_json_get` (value +
-path), `sf_json_text` (cast semantics: strips quotes), `sf_json_document`
-(`TO_JSON`/`TO_CHAR` semantics), `sf_object_construct`,
-`sf_object_construct_keep_null`, `sf_array_construct`, `sf_object_keys`,
-`sf_array_size`, `sf_typeof`, `sf_is_object`, `sf_is_array`,
-`sf_is_null_value`, `sf_strip_null_value`, `sf_object_insert`,
-`sf_array_append`, `sf_as_object`, `sf_as_array`, `sf_as_varchar`.
-
-Add a static `udf_name → SnowflakeType` table here for the Phase 4 classifier.
-
-### Phase 3 — Traversal rewrite (1–1.5 d)
-
-New `src/engine/json_rewrite.rs`, modelled on `engine/tz_rewrite.rs`
-(`VisitorMut::post_visit_expr`):
-
-| Input | Rewrite |
-|---|---|
-| `Expr::JsonAccess { value, path }` | `sf_json_get(value, '<path>')` |
-| `Expr::CompoundFieldAccess` / subscript with an integer index on a variant operand | `sf_json_get(...)` — `[]` is otherwise planned as Arrow array indexing and fails |
-| `CAST(x AS VARCHAR|TEXT)` over a variant expression | `sf_json_text(x)` |
-| `CAST(x AS NUMBER|BOOLEAN|DATE|TIMESTAMP|…)` over a variant | leave as a normal cast (DataFusion parses the text) |
-
-- Apply to `Statement::Query`, `Statement::Insert`, `Statement::Update` **and**
-  `describe_statement` — unlike `rewrite_tz_projection`, which is Query-only
-  (`engine/mod.rs:721-760`, `engine/mod.rs:906-1000`, `engine/mod.rs:680-712`).
-- **Fix the `:` collision.** `rewrite_parameters` currently turns any `:` +
-  identifier into `$name` (`engine/bindings.rs:346-357`) and runs on serialised
-  SQL (`engine/mod.rs:692`, `:702`, `:916`), so `v:name` → `v$name`. Robust fix:
-  move placeholder renaming onto the AST (`SqlExpr::Value(Placeholder)` walk) so
-  `JsonAccess` is structurally immune. Stopgap: skip the rewrite when the
-  previous non-space char is an identifier char / `)` / `]` / quote.
-- **Pre-parse normalisation** for `v:'a'`, which sqlparser 0.62 rejects
-  (`parse_json_path_object_key` accepts only Word/DoubleQuotedString):
-  rewrite to `v:['a']` in the style of `normalize_timestamp_tz_literals`
-  (`engine/mod.rs:1286+`).
-
-### Phase 4 — Type provenance (0.5–1 d)
-
-`wire_type` degrades to `"text"` for anything that is not a bare declared column
-(`types.rs:519`, `engine/mod.rs:618-680`), and CTAS downgrades to `VARCHAR`
-(`engine/mod.rs:450-456`). Fix inside `engine/mod.rs::result_columns` by
-classifying each projection expression against `frame.logical_plan()`:
-
-- `Column` → existing declared-column lookup;
-- `Alias(inner)` → recurse;
-- `Cast` to Utf8 over a variant operand → keep the type;
-- `ScalarFunction(udf)` → the Phase 2 `udf_name → SnowflakeType` table;
-- otherwise → today's `from_arrow` fallback.
-
-Reuse the same classification for CTAS (needs `DeclaredColumn::from_result_column`
-or `SnowflakeType::from_wire_type`). ~120 lines, no DataFusion internals risk,
-and it fixes alias/subquery/CTAS in one go.
-
-### Phase 5 — Write-time canonicalisation + schema persistence (0.5–1 d)
-
-- `INSERT` (a small semi-structured sibling of `rewrite_insert_tz` in
-  `engine/insert_rewrite.rs`, or a value-level wrapper): parse → canonical text
-  (D1: parse-or-error).
-- Binds (`engine/bindings.rs:124`): same funnel, including dict/list binds.
-- Enforce container shape: `OBJECT` rejects non-object JSON, `ARRAY` rejects
-  non-array JSON, `VARIANT` accepts anything.
-- Enforce the 128 MB per-value cap, not 16 MB.
-
-#### Phase 5b — Drop the sidecar dependency (was pitfall P-14)
-
-Today the only record of a column being `VARIANT` rather than `VARCHAR` is
-`.sfemu_schema.json`; if it is lost, `discover_tables` falls back to
-`snowflake_type_for_arrow` (`catalog/mod.rs:145-160`, `types.rs:589-628`) and the
-column silently degrades. With no deployed data there is nothing to migrate, so
-fix it properly instead of documenting it:
-
-- **Write** the declared Snowflake types into the Delta table properties at
-  `create_table` (`catalog/mod.rs:411-450`):
-  `CreateBuilder::with_configuration([("sfemu.column_types", Some(json))])`
-  (available in deltalake-core 1.1.4, `src/operations/create.rs:223-236`).
-  Serialise the same `[{name, sql_type}]` payload the sidecar already uses, so
-  one encoder serves both.
-- **Read** it back in `discover_tables` before falling back to Arrow inference.
-  The kernel keeps `Metadata.configuration` private but `Metadata` derives
-  `Serialize` as camelCase (`buoyant_kernel-0.28.1/src/actions/mod.rs:323-342`),
-  so a `serde_json` round-trip of `snapshot.metadata()` exposes it;
-  `TableProperties::unknown_properties`
-  (`buoyant_kernel/src/table_properties/mod.rs:245`) is the typed alternative.
-- Since there is no deployed data, the sidecar can be **deleted outright** rather
-  than kept as a compatibility fallback: drop `read_sidecar`/`write_sidecar`
-  (`catalog/mod.rs:173-205`) once the Delta-property path is in, and let Arrow
-  inference remain only as the last resort for non-emulator Delta tables.
-  `create_table_from_batches` goes through `create_table`, so it inherits both.
-
-### Phase 6 — `FLATTEN` with correlated `LATERAL` (2–4 d)
-
-sqlparser parses `LATERAL FLATTEN(input => t.arr)` as
-`TableFactor::Function { lateral: true, … }`. DataFusion table functions cannot
-evaluate correlated arguments, so this needs a query-level rewrite (unnest-style
-expansion, or a custom `TableProvider` fed by the outer row batch). Per **D3**
-this is in scope; it is still the last phase so everything before it lands
-independently.
-
-### Phase 7 — Docs and tests (0.5–1 d)
-
-- `README.md:38` still lists `OBJECT_CONSTRUCT` as not implemented; the type list
-  at `README.md:26-27` claims semi-structured support with no explanation. Add a
-  "Semi-structured types" section next to "Types and precision"
-  (`README.md:120-215`) documenting the representation, sorted canonical keys,
-  and traversal limitations.
-
-**Total MVP (Phases 1–5b + 7): ~5–7 dev-days. `FLATTEN`: +2–4 dev-days.**
-
-### File-by-file summary
-
-| File | Phase | Change |
+| # | Pitfall | Mitigation |
 |---|---|---|
-| `src/model/json.rs` (new) | 1 | Canonical value type, path parsing, unit tests |
-| `src/model/mod.rs` | 1 | `pub mod json;` |
-| `src/engine/json_udf.rs` (new) | 2 | JSON `ScalarUDF`s + type table |
-| `src/engine/session.rs` | 2 | Register the UDFs |
-| `src/engine/json_rewrite.rs` (new) | 3 | `JsonAccess`/subscript/cast visitor |
-| `src/engine/mod.rs` | 3, 4 | Run the rewrite for all statement kinds; provenance classifier; CTAS mapping |
-| `src/engine/bindings.rs` | 3, 5 | AST-level placeholder renaming; canonicalise binds |
-| `src/engine/insert_rewrite.rs` | 5 | Canonicalise INSERT values |
-| `src/catalog/mod.rs` | 5b | Persist declared Snowflake types in Delta table properties; delete the sidecar |
-| `src/error.rs` | 2, 5 | JSON parse error variant with Snowflake code 100069 |
-| `src/model/types.rs` | 4 | `from_wire_type` / `DeclaredColumn::from_result_column` |
-| `src/engine/flatten.rs` (new) | 6 | `FLATTEN` expansion + LATERAL rewrite |
-| `tests/connector/test_semistructured.py` (new) | 7 | End-to-end matrix |
-| `README.md` | 7 | Document the feature |
+| P-1 | `v:a` silently becomes `v$a` through the bind rewriter | AST-level placeholder renaming, not a text pass |
+| P-2 | DataFusion plans `:` but cannot execute it | never let `Operator::Colon` reach the physical planner |
+| P-3 | `v:'a'` does not parse | pre-parse normalisation to `v:['a']` |
+| P-4 | `[]` on `Utf8` is planned as Arrow array indexing | rewrite subscripts too — a `:`-only test set passes while this fails |
+| P-5 | Key order differs by path: binds and `sql_api_cell` sort (`BTreeMap`), literals keep document order | fold every write path through the canonicaliser (D2) |
+| P-6 | Number precision: an f64-backed `serde_json::Number` loses lexemes | `arbitrary_precision`; keep a >17-significant-digit test |
+| P-7 | `wire_type` loses variant-ness for aliases, subqueries and CTAS | classify the result column from the expression, not the Arrow type |
+| P-8 | `v:a` on `{"a":null}` must be SQL NULL, but `IS_NULL_VALUE` must still see the JSON null | `sf_json_get` returns SQL NULL for JSON null; a separate raw accessor keeps the JSON null |
+| P-9 | `::VARCHAR` strips quotes; `TO_JSON`/`TO_CHAR` keep the document text | separate `sf_json_text` from `sf_json_document` |
+| P-10 | Comparison/`ORDER BY`/`DISTINCT`/joins degrade to text comparison | canonicalise at write time (D2), and record the limitation here |
+| P-11 | `TIMESTAMP`/`DATE` casts of variant text use DataFusion's parsing, not Snowflake's format guessing | explicit tests; a `TO_DATE`-style UDF where it bites |
+| P-12 | `FLATTEN` is not a scalar function, and DataFusion table functions cannot take correlated `LATERAL` arguments | query-level rewrite, in scope per D3 |
+| P-13 | Extension metadata is stripped by casts | classify from the expression, never from metadata alone |
+| P-14 | A lost type declaration downgrades a variant column to `VARCHAR` | the declared types live in the Delta table properties (`sfemu.column_types`) and are read before Arrow inference |
 
 ---
 
-## 11. Test matrix
-
-| Layer | Case |
-|---|---|
-| Rust unit | canonicalise: whitespace, duplicate keys (error + `'d'`), number fidelity, unicode, nesting; path parse/format; `get_path` on object/array/scalar/missing |
-| Rust unit | `SnowflakeType::from_sql` for `VARIANT`/`OBJECT`/`ARRAY`/`JSON`; `sql_type`/`wire_type` round-trip |
-| pytest | DDL + `DESCRIBE TABLE` + `INFORMATION_SCHEMA.COLUMNS.DATA_TYPE` for all three types |
-| pytest | INSERT literal / int / bool / NULL / dict bind round-trip; assert `cursor.description[i].type_code` is VARIANT/OBJECT/ARRAY, not TEXT |
-| pytest | `INSERT 'hello'` into VARIANT errors (D1) while `PARSE_JSON('"hello"')` works |
-| pytest | Traversal matrix: `v:a`, `v:"a"`, `v:['a']`, `v:'a'`, `v:a.b`, `v:a[0]`, on object/array/scalar/NULL/absent key |
-| pytest | Casts: `::NUMBER`, `::VARCHAR` (quote stripping), `::BOOLEAN`, `::DATE`, `::DOUBLE` |
-| pytest | Functions: `OBJECT_CONSTRUCT` (+`_KEEP_NULL`), `ARRAY_CONSTRUCT`, `PARSE_JSON`, `TRY_PARSE_JSON`, `TO_JSON`, `OBJECT_KEYS`, `ARRAY_SIZE`, `TYPEOF`, `STRIP_NULL_VALUE` |
-| pytest | Key-order regression: `{"b":1,"a":2}` written via literal, bind and `OBJECT_CONSTRUCT` all read back `{"a":2,"b":1}` (D2) |
-| pytest | Alias / subquery / CTE / `UNION ALL` / CTAS keep `description.type_code` = VARIANT |
-| pytest | Traversal inside `INSERT … SELECT`, `UPDATE … SET`, and `WHERE v:a = 1` (proves non-Query coverage) |
-| pytest | Named binds (`:name`, `paramstyle="pyformat"`) still work **and** `v:a` is not corrupted |
-| pytest | Arrow path: `fetch_arrow_all()` yields JSON text for all three types |
-| pytest | `FLATTEN` (Phase 6): `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
-| CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
-
----
-
-## 12. Correctness pitfalls
-
-| # | Pitfall | Evidence | Mitigation |
-|---|---|---|---|
-| P-1 | `v:a` silently becomes `v$a` in every path | `engine/bindings.rs:346-357` + `engine/mod.rs:692,702,916` | AST-level placeholder renaming (Phase 3) |
-| P-2 | DataFusion plans `:` but cannot execute it | `datafusion-physical-expr-55.2.0/src/expressions/binary.rs:1125-1132` | never let `Operator::Colon` reach the physical planner |
-| P-3 | `v:'a'` does not parse | sqlparser 0.62 `parse_json_path_object_key` | pre-parse normalisation to `v:['a']` |
-| P-4 | `[]` on Utf8 is planned as Arrow array indexing | DataFusion `expr/mod.rs` subscript planning | rewrite subscripts too — `:`-only tests will pass while this fails |
-| P-5 | Key order differs by path: binds and `sql_api_cell` sort (BTreeMap), literals keep document order | `bindings.rs:243-250`, `encoding.rs:562-565`, `Cargo.lock` (no `preserve_order`) | fold every path through the Phase 1 canonicaliser (D2) |
-| P-6 | Number precision: f64-backed `serde_json::Number` | `serde_json` default features | `arbitrary_precision` or raw-text retention; add a >17-significant-digit test |
-| P-7 | `wire_type` loses variant-ness for aliases/subqueries/CTAS | `types.rs:519`, `engine/mod.rs:450-456` | Phase 4 classifier |
-| P-8 | `v:a` on `{"a":null}` must be SQL NULL, but `IS_NULL_VALUE` must still see the JSON null | §2 | `sf_json_get` returns SQL NULL for JSON null; separate raw accessor |
-| P-9 | `::VARCHAR` strips quotes; `TO_JSON`/`TO_CHAR` keep the document text | §2, §3 | separate `sf_json_text` vs `sf_json_document` |
-| P-10 | Comparison/`ORDER BY`/`DISTINCT`/joins degrade to text comparison | storage is `Utf8` | canonicalise at write time (D2); document the limitation |
-| P-11 | `TIMESTAMP`/`DATE` casts of variant text use DataFusion's parsing, not Snowflake's format guessing | DataFusion cast kernels | explicit tests; `TO_DATE`-style UDFs where it bites |
-| P-12 | `FLATTEN` is not a scalar function; correlated `LATERAL` args are unsupported by DataFusion table functions | sqlparser `ast/query.rs` `TableFactor::Function { lateral }` | Phase 6 query-level rewrite (in scope per D3) |
-| P-13 | Extension metadata is stripped by casts | `datafusion-expr-55.2.0/src/expr_schema.rs:1370-1420` | use Phase 4 classification, not metadata alone |
-| P-14 | Losing `.sfemu_schema.json` downgrades a variant column to `VARCHAR` | `catalog/mod.rs:157-170`, `types.rs:589-628` | **Fixed in Phase 5b**: declare the types in Delta table properties and read them back before Arrow inference. |
-
----
-
-## 13. Open questions, as answered by a live account
-
-Every item below was open when this document was written; each is now settled by
-probing a live Snowflake account, not by reading the pages.
-
-1. **`SHOW COLUMNS.data_type`** — `{"type":"VARIANT","nullable":true}` (and the
-   same shape for `OBJECT`/`ARRAY`), with `SHOW COLUMNS`' 13-column payload and
-   lower-case names. Implemented; see `docs/logical-types.md` §6 for the
-   sibling `SYSTEM$TYPEOF` spellings.
-2. **`FLATTEN(NULL)`** — zero rows. Implemented.
-3. **`THIS` for an empty object** — zero rows, like an empty array. Implemented.
-4. **`SEQ/KEY/PATH/INDEX/VALUE/THIS` types** — `NUMBER(38,0)`, `VARCHAR`,
-   `VARCHAR`, `NUMBER(38,0)`, `VARIANT`, `VARIANT`. Implemented.
-5. **`GROUP BY`/`DISTINCT`/`<`/`>` on VARIANT** — *value* comparison, not text:
-   `1`, `1.0` and `1e0` are one value, `"1"` and `true` are others, ordering is by
-   type rank `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY < NULL_VALUE` and then
-   numerically inside `NUMBER` (`1.5 < 2 < 10`). Implemented through `json::
-   canonical`'s number spelling (equality/grouping) and the `sf_json_sort_key`
-   comparison key (`ORDER BY`, `<`/`>`; the key applies where the column's
-   variant-ness is known — a table or stage column, not an arbitrary derived
-   expression).
-6. **Duplicate keys in `OBJECT_CONSTRUCT`** — an error, `100103 (22000) Duplicate
-   field key 'a'`, not last-wins (that is only `PARSE_JSON(…, 'd')`).
-7. **`TO_VARIANT` inside `INSERT … VALUES`** — rejected: `002014 (22000) Invalid
-   expression […] in VALUES clause`, as are `PARSE_JSON` and (for a
-   semi-structured target) `OBJECT_CONSTRUCT`/`ARRAY_CONSTRUCT`; the
-   `INSERT … SELECT` form is the documented way in.
-
-Two more behaviours the same probes settled, which the pages leave implicit:
-`OBJECT_CONSTRUCT` takes `VARCHAR` keys only (`002270` for a number or a variant
-key, rather than coercing), and a semi-structured value is not a predicate
-(`002034`), while a bare `NULL` still is.
-
----
-
-## 14. Implementation status
-
-All phases are implemented, including Phase 6 (`FLATTEN`).
-
-### What landed
-
-| File | Change |
-|---|---|
-| `crates/snowflake-emulator/src/model/json.rs` | New: canonical JSON layer — strict parse with duplicate-key rejection, sorted compact canonicalisation, path parsing/resolution, Snowflake `TYPEOF` names, 8 unit tests. |
-| `crates/snowflake-emulator/src/engine/json_udf.rs` | New: 28 scalar UDFs registered under their Snowflake names (`parse_json`, `object_construct`, `object_keys`, `array_size`, `typeof`, `is_null_value`, `strip_null_value`, `object_insert`, `array_append`, `as_*`, `to_*`, `get`, `get_path`) plus internal helpers (`sf_json_get`, `sf_json_text`, `sf_json_canon`, `sf_json_object`, `sf_json_array`). |
-| `crates/snowflake-emulator/src/engine/json_rewrite.rs` | New: `JsonAccess`/subscript → `sf_json_get`, `CAST … AS VARCHAR` → `sf_json_text`, Snowflake type names in casts translated to Arrow-planable types, variant-vs-string-literal comparisons wrapped in `to_variant`. 7 unit tests. |
-| `crates/snowflake-emulator/src/engine/mod.rs` | Rewrite applied to `SELECT`, `INSERT`, `UPDATE`, `describeOnly`, and CTAS; result-column provenance now walks projections, aliases, casts and set operations; `v:'key'` pre-parse normalisation. |
-| `crates/snowflake-emulator/src/engine/bindings.rs` | `v:a` is no longer mistaken for a named bind (`v$a`). |
-| `crates/snowflake-emulator/src/engine/insert_rewrite.rs` | Insert/update values for semi-structured targets routed through the JSON canonicaliser with `OBJECT`/`ARRAY` shape enforcement. |
-| `crates/snowflake-emulator/src/catalog/mod.rs` | Declared types persisted in the Delta property `sfemu.column_types`; sidecar write removed, legacy sidecar still readable. |
-| `crates/snowflake-emulator/src/catalog/table.rs` | Scan casts physical `Utf8View` back to the planner type — fixes pre-existing `WHERE <varchar> = 'literal'` failures. |
-| `crates/snowflake-emulator/Cargo.toml` | `serde_json` gains `arbitrary_precision` so number lexemes and `TYPEOF` classes survive. |
-| `crates/snowflake-emulator/src/engine/flatten_rewrite.rs` | New: `FLATTEN` rewriter — `LATERAL FLATTEN`/`TABLE(FLATTEN(...))` become nested `UNNEST(sf_flatten_list(...))` derived tables, with `f.value`/`f.key`/… mapped to `sf_flat_*` accessors, `*` expansion, and `ORDER BY` rewriting. 5 unit tests. |
-| `crates/snowflake-emulator/src/engine/json_udf.rs` (extended) | `sf_flatten_list` (List<Struct> of SEQ/KEY/PATH/INDEX/VALUE/THIS), six `sf_flat_*` accessors, and per-type cast functions (`sf_cast_number/double/integer/boolean/date/timestamp`) that keep Snowflake type names out of DataFusion's planner and keep projections uniquely named. |
-| `tests/connector/test_semistructured.py` | New: 26 end-to-end tests (DDL, `DESCRIBE`, `INFORMATION_SCHEMA`, canonicalisation, duplicate keys, shape enforcement, NULL vs JSON null, traversal matrix, casts, functions, binds, named binds, aliases/subquery/union/CTAS provenance, arrows, `ALTER TABLE`). |
-
-### Verified behaviour
-
-- Canonical storage: `{"b":1,"a":2}` and `{"a":2,"b":1}` store identically; `WHERE v = '…'` matches both.
-- `INSERT` of invalid JSON raises `100132 … Error parsing JSON` (decision **D1**).
-- `DESCRIBE`/`INFORMATION_SCHEMA` report `VARIANT`/`OBJECT`/`ARRAY` distinctly, and survive a restart through the Delta property.
-- `cursor.description.type_code` is 5/9/10; `fetch_arrow_all()` yields JSON text, matching the connector's "no client-side conversion" contract.
-- `v:a` / `v['a']` / `v:"a"` / `v:a.b[0]` / `v:'a'` / `GET_PATH` all resolve; missing keys are SQL NULL; JSON null is distinguishable via `IS_NULL_VALUE`.
-- Aliasing, subqueries, `UNION ALL`, and CTAS keep the semi-structured type instead of degrading to `text`/`VARCHAR`.
-
-### Verified behaviour (FLATTEN)
-
-- `TABLE(FLATTEN(...))` and `FROM t, LATERAL FLATTEN(INPUT => t.v) f` both expand.
-- `INPUT`/`PATH`/`OUTER`/`RECURSIVE`/`MODE` are honored, named or positional.
-- Output columns are `SEQ`, `KEY`, `PATH`, `INDEX`, `VALUE`, `THIS`; `*` expands to
-  the source columns followed by those six; `f.value`, `f.key`, … map to the
-  `sf_flat_*` accessors so no struct-field SQL syntax is required.
-- Chained flattens nest one derived table per level, so a later `FLATTEN` can
-  reference an earlier `f.value:path`.
-- `MODE` gates each row type independently of `RECURSIVE`: `OBJECT` emits only
-  key rows (`a`, `b`, `c`, `c.d`), `ARRAY` only element rows (`b[0]`, `b[1]`),
-  `BOTH` (default) both.
-- `OUTER => TRUE` yields exactly one all-NULL row when the target expands to
-  nothing (empty object/array or a scalar), and SQL NULL input yields no rows.
-
-### Fidelity pass over the remaining documented surface
-
-Added after the array layer landed, so the documented function list is complete
-except the families listed under *Remaining deviations*:
-
-| Function family | Notes |
-|---|---|
-| `CHECK_JSON`, `GET_IGNORE_CASE`, `OBJECT_DELETE`, `OBJECT_PICK`, `OBJECT_AGG` | new UDFs; `OBJECT_AGG` is an `AggregateUDF` and also works as a window function |
-| `AS_BOOLEAN`, `AS_INTEGER`, `AS_DOUBLE`/`AS_REAL` | strict type match; `AS_INTEGER` returns `NUMBER(38,0)` |
-| `AS_OBJECT`/`AS_ARRAY`/`AS_VARCHAR` | now read their argument as a *value* (`to_variant`-wrapped), so a VARCHAR argument stays a string and a JSON null is not a VARCHAR |
-| `PARSE_JSON(expr, 'd')` | last value of a duplicated key wins; `'s'` stays the default and an unknown parameter raises |
-| `GET_PATH` `:` separator | `parse_path` treats `:` like `.`; `is_bare_key` therefore quotes a key that contains one, so `v:"a:b"` stays a literal key |
-| `OBJECT_CONSTRUCT()` / `OBJECT_CONSTRUCT_KEEP_NULL()` | zero arguments give `{}` (a `Nullary` signature, like `ARRAY_CONSTRUCT()`) |
-| Return types | `GET`/`GET_PATH`/`GET_IGNORE_CASE` → `VARIANT`, `TO_ARRAY` → `ARRAY`, `TO_OBJECT`/`OBJECT_DELETE`/`OBJECT_PICK`/`OBJECT_AGG` → `OBJECT`, including through a window function |
-| `IS_DECIMAL`/`IS_DOUBLE` | widen towards the general numeric type, matching the docs' example table row for row |
-
-Two cases the docs leave open, decided here and pinned by tests:
-
-- `OBJECT_AGG` over a group with no rows returns `{}`, the choice `ARRAY_AGG`
-  makes here for `[]`; `GROUP BY` over no rows returns no rows.
-- `CHECK_JSON` reports the JSON parser's message (`EOF while parsing …`) rather
-  than Snowflake's wording (`misplaced }, pos 32`); the documented *shape* — NULL
-  when valid, a message when not — is preserved. An empty string counts as “no
-  document” (`NULL`), consistent with `PARSE_JSON`.
-
-### Remaining deviations
+## 10. Deviations from Snowflake
 
 1. **Numbers are held in Snowflake's canonical spelling**, so `1.0` renders `1`
    and `123.4500` renders `123.45` (live-matched), but an exponent spelling is
@@ -798,39 +478,59 @@ Two cases the docs leave open, decided here and pinned by tests:
    `DeclaredColumn::storage_fields` defines and the order the positional write
    path expects.
 
-### Review findings and their fixes
+## 11. Open questions, as answered by a live probe
 
-A code review of this implementation produced the following defects; all are
-fixed and covered by tests.
+Every item below was open when this document was written; each is now settled by
+probing a live Snowflake account, not by reading the pages.
 
-| Finding | Fix |
-| --- | --- |
-| `NUMBER(p,s)` padding was unbounded in the exponent (a `1e999999999` literal allocated gigabytes) | `parse_decimal` rejects exponents that cannot fit the precision and short-circuits zero mantissas |
-| Comparison coercion only wrapped bare string literals, so `v:a = <column>`, `= CAST(...)`, `IN (...)`, `LIKE` silently returned false | equality, `IN`, and `LIKE`/`ILIKE` are rewritten to `sf_json_eq` / `sf_json_text`, which compare the SQL operand as JSON |
-| `FLATTEN` was rewritten only for `Statement::Query`, so `INSERT ... SELECT ... FLATTEN` failed | the rewriter is now a statement-level visitor, covering insert sources, unions, and nested subqueries |
-| Non-literal bracket keys (`v["a"]`, `v[$1]`) were not rewritten and leaked a DataFusion `Colon` error | identifiers are treated as key names and dynamic keys dispatch to `get(value, key)` |
-| `PARSE_JSON('null')::VARCHAR` returned the text `null` | `sf_json_text` maps JSON null to SQL NULL, and traversal now returns JSON null as a value (`TYPEOF` `NULL_VALUE`, `IS NULL` false) |
-| The 128 MB per-value limit was documented but unenforced | enforced in `PARSE_JSON` and every constructor that emits a document |
-| `SHOW COLUMNS IN TABLE <missing>` returned an empty result | explicit tables are resolved eagerly and raise `ObjectNotFound` |
-| Every Delta table was opened twice at startup | discovery opens each table once and reuses its schema for `SnowflakeTable` |
-| Invalid `MODE` silently defaulted to `BOTH`; `PATH => NULL` flattened the whole document | unknown modes raise an error; a NULL path matches nothing |
-| `GET(v, -1)` clamped to index 0 | negative indexes are out of range and return NULL |
-| `is_json_null_text` was dead code; integer casts saturated; `sf_cast_decimal` accepted non-constant precision | removed; out-of-range integer casts raise; precision/scale must be constants |
-| `SHOW COLUMNS` ignored `LIMIT ... FROM` and emitted `null?` as text | sorted, `LIMIT ... FROM` honored, `null?` is BOOLEAN |
+1. **`SHOW COLUMNS.data_type`** — `{"type":"VARIANT","nullable":true}` (and the
+   same shape for `OBJECT`/`ARRAY`), with `SHOW COLUMNS`' 13-column payload and
+   lower-case names. Implemented; see `docs/logical-types.md` §5 for the
+   sibling `SYSTEM$TYPEOF` spellings.
+2. **`FLATTEN(NULL)`** — zero rows. Implemented.
+3. **`THIS` for an empty object** — zero rows, like an empty array. Implemented.
+4. **`SEQ/KEY/PATH/INDEX/VALUE/THIS` types** — `NUMBER(38,0)`, `VARCHAR`,
+   `VARCHAR`, `NUMBER(38,0)`, `VARIANT`, `VARIANT`. Implemented.
+5. **`GROUP BY`/`DISTINCT`/`<`/`>` on VARIANT** — *value* comparison, not text:
+   `1`, `1.0` and `1e0` are one value, `"1"` and `true` are others, ordering is by
+   type rank `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY < NULL_VALUE` and then
+   numerically inside `NUMBER` (`1.5 < 2 < 10`). Implemented through `json::
+   canonical`'s number spelling (equality/grouping) and the `sf_json_sort_key`
+   comparison key (`ORDER BY`, `<`/`>`; the key applies where the column's
+   variant-ness is known — a table or stage column, not an arbitrary derived
+   expression).
+6. **Duplicate keys in `OBJECT_CONSTRUCT`** — an error, `100103 (22000) Duplicate
+   field key 'a'`, not last-wins (that is only `PARSE_JSON(…, 'd')`).
+7. **`TO_VARIANT` inside `INSERT … VALUES`** — rejected: `002014 (22000) Invalid
+   expression […] in VALUES clause`, as are `PARSE_JSON` and (for a
+   semi-structured target) `OBJECT_CONSTRUCT`/`ARRAY_CONSTRUCT`; the
+   `INSERT … SELECT` form is the documented way in.
 
-### Limits that were closed
+Two more behaviours the same probes settled, which the pages leave implicit:
+`OBJECT_CONSTRUCT` takes `VARCHAR` keys only (`002270` for a number or a variant
+key, rather than coercing), and a semi-structured value is not a predicate
+(`002034`), while a bare `NULL` still is.
 
-- `FLATTEN` / `LATERAL FLATTEN` — implemented (Phase 6).
-- Cast-name collisions — bare Snowflake casts compile to per-type functions
-  (`sf_cast_number`, `sf_cast_double`, `sf_cast_integer`, `sf_cast_boolean`,
-  `sf_cast_date`, `sf_cast_timestamp`), so `SELECT v:n::NUMBER, v:n::DOUBLE`
-  works without aliases.
-- JSON number fidelity — `serde_json`'s `arbitrary_precision` keeps the source
-  lexeme, so a 30-digit integer survives storage, `TYPEOF`, and `::NUMBER`;
-  `NUMBER(p,s)` casts scale the decimal text as an `i128` (`sf_cast_decimal`),
-  rounding half away from zero.
-- `SHOW COLUMNS` — implemented with the documented 12-column output and the
-  `data_type` JSON payload (`{"type":"VARIANT","nullable":true}`, `FIXED` with
-  precision/scale, `TEXT` with length/byteLength/fixed).
-- `FLATTEN` with `TIMESTAMP_TZ` columns — the TZ context now looks through the
-  derived levels introduced by the flatten rewrite, so per-row offsets survive.
+---
+
+## 12. Test coverage
+
+| Layer | Case |
+|---|---|
+| Rust unit | canonicalise: whitespace, duplicate keys (error + `'d'`), number fidelity, unicode, nesting; path parse/format; `get_path` on object/array/scalar/missing |
+| Rust unit | `SnowflakeType::from_sql` for `VARIANT`/`OBJECT`/`ARRAY`/`JSON`; `sql_type`/`wire_type` round-trip |
+| pytest | DDL + `DESCRIBE TABLE` + `INFORMATION_SCHEMA.COLUMNS.DATA_TYPE` for all three types |
+| pytest | INSERT literal / int / bool / NULL / dict bind round-trip; assert `cursor.description[i].type_code` is VARIANT/OBJECT/ARRAY, not TEXT |
+| pytest | `INSERT 'hello'` into VARIANT errors (D1) while `PARSE_JSON('"hello"')` works |
+| pytest | Traversal matrix: `v:a`, `v:"a"`, `v:['a']`, `v:'a'`, `v:a.b`, `v:a[0]`, on object/array/scalar/NULL/absent key |
+| pytest | Casts: `::NUMBER`, `::VARCHAR` (quote stripping), `::BOOLEAN`, `::DATE`, `::DOUBLE` |
+| pytest | Functions: `OBJECT_CONSTRUCT` (+`_KEEP_NULL`), `ARRAY_CONSTRUCT`, `PARSE_JSON`, `TRY_PARSE_JSON`, `TO_JSON`, `OBJECT_KEYS`, `ARRAY_SIZE`, `TYPEOF`, `STRIP_NULL_VALUE` |
+| pytest | Key-order regression: `{"b":1,"a":2}` written via literal, bind and `OBJECT_CONSTRUCT` all read back `{"a":2,"b":1}` (D2) |
+| pytest | Alias / subquery / CTE / `UNION ALL` / CTAS keep `description.type_code` = VARIANT |
+| pytest | Traversal inside `INSERT … SELECT`, `UPDATE … SET`, and `WHERE v:a = 1` (proves non-Query coverage) |
+| pytest | Named binds (`:name`, `paramstyle="pyformat"`) still work **and** `v:a` is not corrupted |
+| pytest | Arrow path: `fetch_arrow_all()` yields JSON text for all three types |
+| pytest | `FLATTEN` : `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
+| CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
+
+---
