@@ -19,6 +19,7 @@ impl Engine {
         create: &datafusion::sql::sqlparser::ast::CreateTable,
         request: &ExecuteRequest<'_>,
         clone_clause: Option<&str>,
+        source_named: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(&create.name, session)?;
         if create.or_replace && create.if_not_exists {
@@ -125,7 +126,7 @@ impl Engine {
         // query produces has to name itself.
         if create.columns.is_empty() {
             if let Some(query) = &create.query {
-                require_named_output(query)?;
+                require_named_output(query, source_named)?;
             }
         } else {
             // The list is the table's column list, so it is what live compares.
@@ -377,7 +378,9 @@ impl Engine {
             let mut create = create.clone();
             create.or_replace = false;
             create.if_not_exists = false;
-            return self.create_table(session, &create, request, None).await;
+            return self
+                .create_table(session, &create, request, None, false)
+                .await;
         }
         let provider = self
             .table_provider(session, &database, &schema, &table)

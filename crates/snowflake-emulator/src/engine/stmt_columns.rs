@@ -24,6 +24,14 @@ pub(crate) fn reject_duplicate_names(
     Ok(())
 }
 
+fn missing_column_specification() -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002022",
+        sql_state: "42601",
+        message: "Missing column specification".to_string(),
+    }
+}
+
 /// Require a name for every column a `CREATE TABLE … AS`/`CREATE VIEW` body
 /// produces.
 ///
@@ -35,14 +43,21 @@ pub(crate) fn reject_duplicate_names(
 /// leftmost branch, which is the one checked.
 pub(crate) fn require_named_output(
     query: &datafusion::sql::sqlparser::ast::Query,
+    source_named: bool,
 ) -> Result<(), EmulatorError> {
+    // A statement parsed from text has already had its unaliased expressions
+    // named by `source_text`, so the AST no longer shows them; a statement the
+    // engine built itself has not.
+    if source_named {
+        return Err(missing_column_specification());
+    }
     let mut body = query.body.as_ref();
     while let SetExpr::SetOperation { left, .. } = body {
         body = left.as_ref();
     }
     let select = match body {
         SetExpr::Select(select) => select,
-        SetExpr::Query(inner) => return require_named_output(inner),
+        SetExpr::Query(inner) => return require_named_output(inner, source_named),
         _ => return Ok(()),
     };
     for item in &select.projection {
@@ -52,11 +67,7 @@ pub(crate) fn require_named_output(
                 SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_)
             )
         {
-            return Err(EmulatorError::Compile {
-                code: "002022",
-                sql_state: "42601",
-                message: "Missing column specification".to_string(),
-            });
+            return Err(missing_column_specification());
         }
     }
     Ok(())

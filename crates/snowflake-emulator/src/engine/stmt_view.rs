@@ -15,6 +15,7 @@ impl Engine {
         create: &datafusion::sql::sqlparser::ast::CreateView,
         request: &ExecuteRequest<'_>,
         recursive_view: bool,
+        source_named: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let _ = request;
         if create.materialized {
@@ -53,7 +54,7 @@ impl Engine {
         // A named column list supplies the names; without one, every column the
         // body produces has to name itself.
         if create.columns.is_empty() {
-            require_named_output(&create.query)?;
+            require_named_output(&create.query, source_named)?;
         }
         // Validate the body and learn its column names without running it: the
         // rewrite resolves every row source of the view, so an unknown table or
