@@ -396,6 +396,20 @@ async fn unset_of_a_qualified_name_is_rejected_like_the_assignment() {
 }
 
 #[tokio::test]
+async fn a_quoted_variable_name_is_accepted_when_folding_cannot_lose_it() {
+    let mut harness = Harness::new().await;
+    // `$<name>` folds the name it reads, so an upper-case quoted name is
+    // reachable and accepted; a spelling folding would change is refused.
+    harness.exec("SET \"IDENTIFIER\" = 7").await;
+    assert_eq!(value(&mut harness, "SELECT $identifier").await, "7");
+    harness.exec("UNSET identifier").await;
+    assert_eq!(
+        error(&mut harness, "SET \"Mixed Case\" = 1").await,
+        "Unsupported feature: quoted session variable names are not implemented: `\"Mixed Case\"` could not be referenced"
+    );
+}
+
+#[tokio::test]
 async fn identifier_text_is_a_name_and_never_syntax() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE ident_target (i INTEGER)").await;

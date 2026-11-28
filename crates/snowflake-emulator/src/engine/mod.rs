@@ -165,7 +165,7 @@ use self::txn::{opens_transaction, with_undo_failure};
 // Re-exported for callers outside `engine` (`handler/`, `service/`), which reach
 // this by path rather than through a statement handler.
 pub(crate) use self::session::date_time_format_parameter;
-use self::sql_text::normalize_date_time_sql;
+use self::sql_text::normalize_statement_sql;
 use self::sql_text::rewrite_session_functions;
 use self::stage::format_created_on;
 use self::stmt_alter_table::apply_column_option;
@@ -476,8 +476,9 @@ impl Engine {
         // options are comma-filled before parsing, and `sqlparser` has no
         // `CREATE TRANSIENT SCHEMA`, so the keyword is blanked out and the
         // intent is handed to the engine. The date/time normalisations
-        // (`DATE_PART(part FROM …)`, timezone literals) run last and are
-        // text-preserving.
+        // (`DATE_PART(part FROM …)`, timezone literals) and the quoting of a
+        // name that is also a syntax word (`identifier`, `trim`, `top`,
+        // `interval`) run last and are text-preserving.
         let decoded = str_lex::decode_literals(&resampled);
         // `FILTER`/`TRANSFORM`/`REDUCE` become calls to a registered lambda function:
         // the planner cannot evaluate a body whose variable is an array element.
@@ -486,7 +487,7 @@ impl Engine {
         // marker it becomes is expanded once the merge's relations are known.
         let decoded = merge::rewrite_all_by_name(&decoded).unwrap_or(decoded);
         let normalized_sql =
-            normalize_date_time_sql(&stage_file_format::normalize_file_format_arrow(
+            normalize_statement_sql(&stage_file_format::normalize_file_format_arrow(
                 &stage_file_format::normalize_inline_options(
                     &select_rewrite::strip_limit_from_clause(&decoded),
                 ),
@@ -813,6 +814,23 @@ impl Engine {
         kind: Option<dml_rewrite::SplitKind>,
     ) -> Result<Vec<QueryResult>, EmulatorError> {
         let mut results = Vec::with_capacity(statements.len());
+        // Every column name a plan reads is its lower-cased key. `DELETE`'s
+        // predicate, `MERGE`'s clauses and an `UPDATE … FROM` source are planned
+        // before `execute_query` applies the same fold, and each names a column
+        // the way the table stores it (`sql-reference/identifiers-syntax`), so a
+        // quoted spelling the text pass produced never reaches them. DDL is left
+        // alone: a quoted object name is reported as written.
+        for statement in statements.iter_mut() {
+            if matches!(
+                statement,
+                Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::Merge { .. }
+            ) {
+                crate::model::ident::lowercase_quoted_identifiers(statement);
+            }
+        }
         if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)
             && !request.describe_only
             && let Some((delete, insert)) = self

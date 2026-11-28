@@ -28,6 +28,182 @@ pub(crate) fn normalize_date_time_sql(sql: &str) -> String {
     normalize_date_part_from(&normalized)
 }
 
+/// Every text normalisation a statement needs before it is parsed.
+///
+/// The engine applies this to each statement's text, and the `CREATE TABLE AS`
+/// path re-applies it to the text it hands back for planning, so both parse the
+/// same shape.
+pub(crate) fn normalize_statement_sql(sql: &str) -> String {
+    normalize_reserved_word_names(&normalize_date_time_sql(sql))
+}
+
+/// The words whose plain-name meaning the parser overwrites with syntax.
+///
+/// None of the four is a reserved word (`sql-reference/reserved-keywords`), and a
+/// live account takes every one of them as a column, a table name and an
+/// `UPDATE` target. Each is syntax only when a particular shape follows:
+///
+/// | word | syntax | otherwise |
+/// |---|---|---|
+/// | `IDENTIFIER` | `IDENTIFIER('t')` | any object or column name |
+/// | `TRIM` | `TRIM(s)` | a column |
+/// | `TOP` | `TOP <n>`, leading the projection | a column |
+/// | `INTERVAL` | `INTERVAL '1' DAY`, or the datatype | a column |
+///
+/// `sqlparser`'s Snowflake dialect decides from the word instead: a name part
+/// spelled `IDENTIFIER` becomes `IDENTIFIER(…)` and demands its parenthesis, a
+/// `TRIM` that is not a call is refused, `TOP` is read as the row limit wherever
+/// it leads a projection, and `SELECT interval FROM t` parses as
+/// `SELECT INTERVAL FROM AS t`. Quoting the word where its syntax is absent
+/// keeps it a name, and quoting renames nothing: this engine reports a quoted
+/// identifier as written and folds an unquoted one to upper case, so `"TRIM"`
+/// is the column `trim` under the name `TRIM` it already had.
+fn normalize_reserved_word_names(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len() + 8);
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        // Comments and quoted runs are copied verbatim, as in every scanner here.
+        if character == '-' && characters.get(index + 1) == Some(&'-') {
+            while index < characters.len() && characters[index] != '\n' {
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push_str("/*");
+            index += 2;
+            while index < characters.len() {
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push_str("*/");
+                    index += 2;
+                    break;
+                }
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            index = copy_quoted(&characters, index, character, &mut output);
+            continue;
+        }
+        if character == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        // A stage path is not SQL: the directory in `COPY INTO @stage/identifier`
+        // is a path component, not a name.
+        let in_path = index > 0 && matches!(characters[index - 1], '/' | '@');
+        if !in_path
+            && !characters
+                .get(index.wrapping_sub(1))
+                .is_some_and(|previous| is_name_char(*previous))
+            && let Some(word) = name_word_at(&characters, index)
+            && !is_syntax_form(&characters, index + word.len(), word)
+        {
+            output.push('"');
+            output.push_str(word);
+            output.push('"');
+            index += word.len();
+            continue;
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+const NAME_WORDS: [&str; 4] = ["IDENTIFIER", "INTERVAL", "TOP", "TRIM"];
+
+/// The units that make `INTERVAL` a datatype (`INTERVAL DAY TO SECOND`).
+const INTERVAL_UNITS: [&str; 10] = [
+    "YEAR",
+    "QUARTER",
+    "MONTH",
+    "WEEK",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "MILLISECOND",
+    "MICROSECOND",
+];
+
+/// One of [`NAME_WORDS`] at `index`, as its canonical upper-case spelling.
+fn name_word_at(characters: &[char], index: usize) -> Option<&'static str> {
+    NAME_WORDS
+        .into_iter()
+        .find(|word| word_at(characters, index, word))
+}
+
+/// `word` at `index`, followed by something that cannot continue a name.
+fn word_at(characters: &[char], index: usize, word: &str) -> bool {
+    matches_word(characters, index, word)
+        && !characters
+            .get(index + word.len())
+            .is_some_and(|character| is_name_char(*character))
+}
+
+fn is_name_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_' || character == '$'
+}
+
+/// Whether the shape that makes `word` syntax rather than a name follows it.
+fn is_syntax_form(characters: &[char], index: usize, word: &str) -> bool {
+    let index = skip_whitespace(characters, index);
+    let Some(next) = characters.get(index).copied() else {
+        return false;
+    };
+    match word {
+        // `IDENTIFIER(<name argument>)`. The parenthesis alone does not say so:
+        // `CREATE TABLE identifier (i INT)` opens a column list, and reading
+        // that as a call is what the dialect does wrongly. Only a sigil inside
+        // the parenthesis makes it the name syntax.
+        "IDENTIFIER" => {
+            next == '('
+                && matches!(
+                    characters.get(skip_whitespace(characters, index + 1)),
+                    Some('\'' | '$' | '?' | ':')
+                )
+        }
+        // `TRIM(s)` has no form without the parenthesis.
+        "TRIM" => next == '(',
+        // The row limit is `TOP <n>` or `TOP (<n>)`.
+        "TOP" => next == '(' || next.is_ascii_digit(),
+        // A literal operand (`INTERVAL '1' DAY`, `INTERVAL 1 DAY`, `$` for the
+        // dollar-quoted form), a signed one (`INTERVAL -1 DAY`), or the
+        // datatype's unit. A bare `+` is arithmetic on a column named
+        // `interval`, so a sign counts only when an operand follows it.
+        _ => {
+            matches!(next, '(' | '\'' | '$')
+                || next.is_ascii_digit()
+                || (matches!(next, '+' | '-')
+                    && matches!(
+                        characters.get(skip_whitespace(characters, index + 1)),
+                        Some('\'' | '$' | '(' | '0'..='9')
+                    ))
+                || INTERVAL_UNITS
+                    .into_iter()
+                    .any(|unit| word_at(characters, index, unit))
+        }
+    }
+}
+
+fn skip_whitespace(characters: &[char], mut index: usize) -> usize {
+    while characters
+        .get(index)
+        .is_some_and(|character| character.is_whitespace())
+    {
+        index += 1;
+    }
+    index
+}
+
 /// `DATE_PART(<part> FROM <expr>)` → `DATE_PART(<part>, <expr>)`.
 ///
 /// The scan understands the lexical contexts a `FROM` can hide in — line and

@@ -480,6 +480,79 @@ async fn generator_and_identifier_are_queryable() {
     assert_eq!(rows(&result), vec![vec!["4"]]);
 }
 
+/// `IDENTIFIER`, `TRIM`, `TOP` and `INTERVAL` are none of them reserved words
+/// (`sql-reference/reserved-keywords`), so a column may carry any of those names
+/// wherever an expression is read, and each stays syntax in its own shape only:
+/// `IDENTIFIER('t')`, `TRIM(s)`, `TOP <n>`, `INTERVAL '1' DAY`.
+#[tokio::test]
+async fn syntax_shaped_words_are_column_names() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE named_words (identifier INTEGER, trim INTEGER, top INTEGER, interval INTEGER)",
+        )
+        .await;
+    harness
+        .exec("INSERT INTO named_words VALUES (1, 2, 3, 4)")
+        .await;
+
+    let result = harness
+        .exec("SELECT identifier, trim, top, interval FROM named_words")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["IDENTIFIER", "TRIM", "TOP", "INTERVAL"]
+    );
+    assert_eq!(rows(&result), vec![vec!["1", "2", "3", "4"]]);
+
+    // Every expression position reads the word as the column it names.
+    let result = harness
+        .exec(
+            "SELECT MAX(trim), MAX(interval) FROM named_words \
+             WHERE trim > 1 GROUP BY top ORDER BY top",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["2", "4"]]);
+
+    let result = harness
+        .exec("SELECT identifier + trim + top + interval FROM named_words")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["10"]]);
+
+    let result = harness
+        .exec("SELECT a.trim FROM (SELECT 1 AS trim) a")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"]]);
+
+    // The syntax each word also spells is untouched.
+    let result = harness.exec("SELECT TRIM('  x  ')").await;
+    assert_eq!(rows(&result), vec![vec!["x"]]);
+    // So is a literal that merely spells them.
+    let result = harness.exec("SELECT 'trim interval top identifier'").await;
+    assert_eq!(rows(&result), vec![vec!["trim interval top identifier"]]);
+    let result = harness.exec("SELECT INTERVAL '1 DAY'").await;
+    assert_eq!(rows(&result), vec![vec!["1 days"]]);
+    let result = harness
+        .exec("SELECT TOP 1 identifier FROM named_words ORDER BY identifier DESC")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"]]);
+}
+
+/// A table may be named `identifier`, and `IDENTIFIER('…')` still names it.
+#[tokio::test]
+async fn a_table_named_identifier_is_a_name() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE identifier (i INTEGER)").await;
+    harness.exec("INSERT INTO identifier VALUES (5)").await;
+
+    let result = harness.exec("SELECT * FROM identifier").await;
+    assert_eq!(column_names(&result), vec!["I"]);
+    assert_eq!(rows(&result), vec![vec!["5"]]);
+
+    let result = harness.exec("SELECT * FROM IDENTIFIER('identifier')").await;
+    assert_eq!(rows(&result), vec![vec!["5"]]);
+}
+
 #[tokio::test]
 async fn join_lateral_flatten_is_a_row_source() {
     let mut harness = Harness::new().await;
