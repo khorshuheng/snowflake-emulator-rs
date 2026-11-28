@@ -2584,11 +2584,17 @@ async fn a_projection_may_repeat_a_name() {
     // Snowflake accepts a repeated name and reports it twice; the plan carries an
     // internal name instead, because DataFusion rejects a projection whose
     // expressions collide.
-    let cases: [(&str, &[&str], &[&str]); 6] = [
+    let cases: [(&str, &[&str], &[&str]); 7] = [
         ("SELECT 1, 1", &["1", "1"], &["1", "1"]),
         ("SELECT 'x', 'x'", &["'X'", "'X'"], &["x", "x"]),
         ("SELECT 1 AS a, 2 AS a", &["A", "A"], &["1", "2"]),
         ("SELECT a, a FROM repeated", &["A", "A"], &["1", "1"]),
+        // The same column spelled two ways is one output name, as live reports it.
+        (
+            "SELECT a, repeated.a FROM repeated",
+            &["A", "A"],
+            &["1", "1"],
+        ),
         (
             "SELECT COUNT(*), COUNT(*)",
             &["COUNT(*)", "COUNT(*)"],

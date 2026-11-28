@@ -40,9 +40,11 @@
 //! compares expressions: aliasing makes each projection's `schema_name` its own
 //! alias, so uniqueness no longer depends on how DataFusion renders anything.
 //!
-//! Two cases stay with the planner's own error, because a bare column keeps its
-//! qualifier (which a view's column display and the declared-type lookup read):
-//! `a` and `t.a` are two different texts that plan to one qualified name.
+//! A repeated bare column is keyed by the column's own name rather than by its
+//! text, so `a` and `t.a` are one projection name: live reports the pair as
+//! `A`, `A`. One reference stays with the planner: a name written into a row
+//! source whose duplicate it cannot see (`SELECT q.x FROM (SELECT a AS x, g AS x
+//! FROM t) q` resolves to the first copy, where live reports it ambiguous).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -357,7 +359,10 @@ pub(crate) fn unique_projection(
                 if let Some(text) = bare_column(expr) {
                     let column = last_part(&text);
                     note_name(&column, aliases, &mut seen_names, &mut repeated);
-                    if columns.insert(text.clone()) {
+                    // Keyed by the column's own name: `a` and `t.a` are one column,
+                    // and DataFusion names both of them `t.a`, so live reports the
+                    // pair as `A`, `A` and so does this.
+                    if columns.insert(column.to_lowercase()) {
                         taken.insert(column.to_lowercase());
                         continue;
                     }
