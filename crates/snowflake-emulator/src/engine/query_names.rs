@@ -42,9 +42,14 @@
 //!
 //! A repeated bare column is keyed by the column's own name rather than by its
 //! text, so `a` and `t.a` are one projection name: live reports the pair as
-//! `A`, `A`. One reference stays with the planner: a name written into a row
-//! source whose duplicate it cannot see (`SELECT q.x FROM (SELECT a AS x, g AS x
-//! FROM t) q` resolves to the first copy, where live reports it ambiguous).
+//! `A`, `A`.
+//!
+//! A row source's repeated name is then addressable by nothing:
+//! `super::select_rewrite` records the repeats per source and refuses a reference
+//! to one (`SELECT q.x FROM (SELECT a AS x, g AS x FROM t) q` is `002028 (42601)
+//! ambiguous column name 'X'`), while `*` and `q.*` still report both. Naming a
+//! repeated *output* name in the same select list is refused here, in
+//! [`ambiguous_reference`].
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -233,12 +238,14 @@ pub fn unique_query_projection_aliases(
 
 /// Name the output columns of a body an outer query resolves before planning,
 /// accumulated into a statement's shared `names`.
+/// Returns the output names that repeat in the query's leftmost branch, keyed by
+/// the spelling a reference would use, so a caller can refuse one.
 pub(crate) fn unique_nested_query(
     query: &mut Query,
     aliases: &HashMap<String, String>,
     names: &mut HashMap<String, String>,
     counter: &mut usize,
-) -> Result<(), EmulatorError> {
+) -> Result<HashMap<String, String>, EmulatorError> {
     query_body(query, aliases, names, counter, Unnamed::Text, false)
 }
 
@@ -251,7 +258,7 @@ fn query_body(
     counter: &mut usize,
     unnamed: Unnamed,
     fold: bool,
-) -> Result<(), EmulatorError> {
+) -> Result<HashMap<String, String>, EmulatorError> {
     let repeated = body(&mut query.body, aliases, names, counter, unnamed, fold)?;
     let order_by = query
         .order_by
@@ -265,7 +272,7 @@ fn query_body(
     {
         return Err(ambiguous(name));
     }
-    Ok(())
+    Ok(repeated)
 }
 
 /// The statement-wide walk: one counter, so a set operation's branches cannot
@@ -287,10 +294,7 @@ fn body(
         }
         // A parenthesised branch keeps its own query clauses, so it is walked for
         // its body rather than planned: `(SELECT 1, 1 ORDER BY 1)`.
-        SetExpr::Query(query) => {
-            query_body(query, aliases, names, counter, unnamed, fold)?;
-            Ok(HashMap::new())
-        }
+        SetExpr::Query(query) => query_body(query, aliases, names, counter, unnamed, fold),
         SetExpr::SetOperation { left, right, .. } => {
             let repeated = body(left, aliases, names, counter, unnamed, fold)?;
             body(right, aliases, names, counter, unnamed, fold)?;
@@ -466,7 +470,7 @@ fn ambiguous_reference<V: Visit>(clause: &V, repeated: &HashMap<String, String>)
     .break_value()
 }
 
-fn ambiguous(name: String) -> EmulatorError {
+pub(crate) fn ambiguous(name: String) -> EmulatorError {
     EmulatorError::Compile {
         code: "002028",
         sql_state: "42601",

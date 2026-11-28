@@ -2761,6 +2761,85 @@ async fn a_derived_table_may_repeat_a_column_name() {
 }
 
 #[tokio::test]
+async fn a_reference_into_a_repeated_row_source_is_ambiguous() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ref_src (a INTEGER, g VARCHAR)")
+        .await;
+    harness.exec("INSERT INTO ref_src VALUES (1, 'x')").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ref_other (x INTEGER)")
+        .await;
+    harness.exec("INSERT INTO ref_other VALUES (9)").await;
+
+    // A row source's repeated name is legal until something addresses it, which
+    // live reports the same way for a qualified and an unqualified reference.
+    for (sql, name) in [
+        (
+            "SELECT q.x FROM (SELECT a AS x, g AS x FROM ref_src) q",
+            "X",
+        ),
+        ("SELECT x FROM (SELECT a AS x, g AS x FROM ref_src) q", "X"),
+        (
+            "SELECT q.x FROM (SELECT a AS x, g AS x FROM ref_src) q WHERE q.x > 0",
+            "X",
+        ),
+        (
+            "SELECT 1 FROM (SELECT a AS x, g AS x FROM ref_src) q WHERE q.x > 0",
+            "X",
+        ),
+        (
+            "SELECT q.x FROM (SELECT a AS x, g AS x FROM ref_src) q ORDER BY q.x",
+            "X",
+        ),
+        (
+            "WITH c AS (SELECT a AS x, g AS x FROM ref_src) SELECT c.x FROM c",
+            "X",
+        ),
+        (
+            "SELECT * FROM ref_src JOIN (SELECT a AS x, g AS x FROM ref_src) q \
+             ON q.x = ref_src.a",
+            "X",
+        ),
+        ("SELECT q.a FROM (SELECT a, a FROM ref_src) q", "A"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("a reference to a repeated name was accepted");
+        assert_eq!(error.code(), "002028", "{sql}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("ambiguous column name '{name}'")),
+            "{sql}\n  got {error}"
+        );
+    }
+
+    // Neither wildcard names a column, one copy is not ambiguous, and another
+    // source's repeated name does not taint this one's reference.
+    for sql in [
+        "SELECT * FROM (SELECT a AS x, g AS x FROM ref_src) q",
+        "SELECT q.* FROM (SELECT a AS x, g AS x FROM ref_src) q",
+        "SELECT q.x FROM (SELECT a AS x FROM ref_src) q",
+        "SELECT * FROM (SELECT a AS x, g AS x FROM ref_src) q, (SELECT x FROM ref_other) r",
+    ] {
+        harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+    }
+    // A bare reference that both sources can answer is ambiguous, as live says.
+    let error = harness
+        .try_exec(
+            "SELECT x FROM (SELECT x FROM ref_other) r, (SELECT a AS x, g AS x FROM ref_src) q",
+        )
+        .await
+        .expect_err("an ambiguous cross-source reference was accepted");
+    assert_eq!(error.code(), "002028", "{error}");
+}
+
+#[tokio::test]
 async fn a_reference_to_a_repeated_name_is_ambiguous() {
     let mut harness = Harness::new().await;
     harness

@@ -1290,9 +1290,9 @@ rewrites follow the documentation under `sql-reference/constructs`:
   reference to a repeated name is refused, as live refuses it:
   `SELECT 1 AS a, 2 AS a ORDER BY a` is `002028 (42601) ambiguous column name
   'A'` (`ORDER BY ALL` and a positional `ORDER BY` name no column, so both are
-  fine). One gap remains: a reference into a row source whose duplicate the
-  outer query cannot see — `SELECT q.x FROM (SELECT a AS x, g AS x FROM t) q`
-  resolves to the first copy, where live reports it ambiguous.
+  fine). A row source's repeated name is addressable by nothing —
+  `SELECT q.x FROM (SELECT a AS x, g AS x FROM t) q` is the same `002028`, and
+  `q.*` still reports both columns.
 - `CREATE TABLE … AS` and `CREATE VIEW` store one column per name, so they take
   the names from an explicit column list or from the select list, and reject a
   select list that does not supply them: an unaliased expression is
