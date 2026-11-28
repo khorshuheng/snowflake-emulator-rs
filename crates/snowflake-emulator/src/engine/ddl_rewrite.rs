@@ -150,10 +150,7 @@ pub fn rewrite_describe_view(sql: &str) -> Option<String> {
     let trimmed = text.trim_start();
     let rest = crate::engine::variables::strip_keyword(trimmed, "DESCRIBE")
         .or_else(|| crate::engine::variables::strip_keyword(trimmed, "DESC"))?;
-    let rest = match crate::engine::variables::strip_keyword(rest, "VIEW") {
-        Some(rest) => rest,
-        None => return None,
-    };
+    let rest = crate::engine::variables::strip_keyword(rest, "VIEW")?;
     if rest.is_empty() {
         return None;
     }

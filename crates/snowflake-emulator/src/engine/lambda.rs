@@ -18,7 +18,6 @@
 //! `REDUCE` is a left fold with the documented NULL rules: a NULL array, a NULL
 //! `init`, or a body that evaluates to NULL anywhere makes the whole result NULL.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -52,15 +51,6 @@ impl Kind {
             Self::Reduce => "REDUCE",
         }
     }
-
-    fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_uppercase().as_str() {
-            "FILTER" => Some(Self::Filter),
-            "TRANSFORM" => Some(Self::Transform),
-            "REDUCE" => Some(Self::Reduce),
-            _ => None,
-        }
-    }
 }
 
 /// The argument shapes a body is compiled for: the accumulator's type (REDUCE) and
@@ -73,7 +63,6 @@ struct LambdaUdf {
     name: String,
     kind: Kind,
     params: Vec<String>,
-    body: String,
     shapes: HashMap<Shape, Arc<dyn PhysicalExpr>>,
     /// Why the other shapes failed, when every shape failed.
     plan_error: Option<String>,
@@ -332,7 +321,7 @@ fn infer(elements: &[Element]) -> DataType {
     if integral {
         return DataType::Int64;
     }
-    if fraction && strings == false && is_all_numeric(elements) {
+    if fraction && !strings && is_all_numeric(elements) {
         return DataType::Float64;
     }
     if strings {
@@ -380,20 +369,6 @@ fn typed_scalar(element: &Element, element_type: &DataType) -> ScalarValue {
         )),
         _ => ScalarValue::Utf8(Some(text.clone())),
     }
-}
-
-/// Each element's canonical JSON text, quoted again when the result is VARCHAR.
-fn json_of(elements: &[Element], element_type: &DataType) -> Vec<String> {
-    elements
-        .iter()
-        .map(|element| {
-            if element_type == &DataType::Utf8 {
-                json_value(&element.json, true)
-            } else {
-                element.json.clone()
-            }
-        })
-        .collect()
 }
 
 /// `text` as a JSON value: quoted when it is a plain string.
@@ -782,7 +757,6 @@ async fn register(
         name: name.clone(),
         kind,
         params: params.to_vec(),
-        body: body.to_string(),
         shapes,
         plan_error: first_error.map(|error| error.to_string()),
     };

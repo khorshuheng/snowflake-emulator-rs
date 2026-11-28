@@ -193,7 +193,7 @@ pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorErr
         if let Some(index) = upper.find("FILE_FORMAT") {
             let before = remainder[..index].trim();
             if !before.is_empty() {
-                return Err(unsupported_alter_option(&before));
+                return Err(unsupported_alter_option(before));
             }
             let after = remainder[index + "FILE_FORMAT".len()..].trim_start();
             let after = after.strip_prefix('=').ok_or_else(|| {
@@ -210,7 +210,7 @@ pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorErr
         if let Some(index) = upper.find("COMMENT") {
             let before = remainder[..index].trim();
             if !before.is_empty() {
-                return Err(unsupported_alter_option(&before));
+                return Err(unsupported_alter_option(before));
             }
             let after = remainder[index + "COMMENT".len()..].trim_start();
             let after = after.strip_prefix('=').ok_or_else(|| {
