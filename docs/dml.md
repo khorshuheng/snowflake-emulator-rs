@@ -224,6 +224,38 @@ multi-table insert therefore works anywhere in a request, and the statements
 around it are not dropped. `MULTI_STATEMENT_COUNT` is checked against the
 statement count the client sent, not against the number a rewrite produced.
 
+## Names the parser reads as syntax
+
+`identifier`, `trim`, `top` and `interval` are none of them reserved words
+(`sql-reference/reserved-keywords`), and a live account takes each of them as a
+column, a table name, an alias and an `UPDATE` target. `sqlparser`'s Snowflake
+dialect decides from the word instead of from the shape around it: a name part
+spelled `IDENTIFIER` becomes the `IDENTIFIER(…)` name syntax and demands its
+parenthesis, a `TRIM` that is not a call is refused in an expression, `TOP`
+leading a projection is read as the row limit, and `SELECT interval FROM t`
+parses as an interval literal whose argument is the `FROM`.
+
+`engine::sql_text::normalize_statement_sql` therefore quotes each of those words
+before the statement is parsed, unless the shape that makes it syntax follows:
+`IDENTIFIER(` with a name argument inside, `TRIM(`, `TOP <n>` or `TOP (<n>)`, and
+`INTERVAL` before a literal, a signed literal or a unit. The name does not
+change: the engine reports a quoted identifier as written and folds an unquoted
+one to upper case, so `"TRIM"` is the column `trim` under the name `TRIM` it
+already had. Every name position is covered — `CREATE TABLE identifier (i INT)`,
+`INSERT INTO t (identifier)`, `UPDATE t SET trim = 1`, `WHERE interval > 0`,
+`MAX(trim)`, an alias, and a common table expression.
+
+Three consequences worth knowing:
+
+- A stage path is not SQL, so the word is left as written after `@` and `/`:
+  `COPY INTO @stage/identifier` still names that directory.
+- A write resolves the column the way the table stores it, so the fold that
+  lower-cases quoted identifiers (`model::ident::lowercase_quoted_identifiers`)
+  covers `INSERT`'s column list, an assignment target, a table alias and a
+  `WITH` name, so a quoted alias and its reference fold to the same key.
+- `SET identifier = 1` keeps its variable: a quoted name that is already upper
+  case is accepted, since `$identifier` reaches it.
+
 ## Still missing
 
 A restore-based undo is not a transaction: between a failed commit and the

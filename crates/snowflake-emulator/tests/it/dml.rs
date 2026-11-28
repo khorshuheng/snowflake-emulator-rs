@@ -1749,3 +1749,66 @@ async fn a_time_bind_value_outside_the_documented_range_is_rejected() {
             .unwrap_or_else(|error| panic!("{in_range} must be a TIME: {error}"));
     }
 }
+
+/// A column list and an assignment target are names, not syntax: `identifier`,
+/// `trim` and `top` are not reserved words (`sql-reference/reserved-keywords`),
+/// so a write names them like any other column — quoted in the same spelling the
+/// projection uses, and folded to the lower-cased field the table stores.
+#[tokio::test]
+async fn insert_and_update_target_syntax_shaped_columns() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE named_targets (identifier INTEGER, trim INTEGER, top INTEGER, a INTEGER)",
+    )
+    .await;
+
+    exec(
+        &mut h,
+        "INSERT INTO named_targets (identifier, trim, top, a) VALUES (1, 2, 3, 4)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO named_targets (a, identifier) VALUES (5, 6)",
+    )
+    .await;
+    // A quoted spelling of the same name reaches the same column.
+    exec(
+        &mut h,
+        "INSERT INTO named_targets (\"TRIM\", a) VALUES (7, 8)",
+    )
+    .await;
+
+    assert_eq!(
+        exec(
+            &mut h,
+            "SELECT identifier, trim, top, a FROM named_targets ORDER BY a"
+        )
+        .await,
+        vec![
+            vec!["1", "2", "3", "4"],
+            vec!["6", "", "", "5"],
+            vec!["", "7", "", "8"],
+        ]
+    );
+
+    exec(
+        &mut h,
+        "UPDATE named_targets SET identifier = 10, trim = 20 WHERE a = 4",
+    )
+    .await;
+    let result = exec(
+        &mut h,
+        "SELECT identifier, trim FROM named_targets WHERE a = 4",
+    )
+    .await;
+    assert_eq!(result, vec![vec!["10", "20"]]);
+
+    // The predicate and the order clause read the same names.
+    exec(&mut h, "DELETE FROM named_targets WHERE trim = 20").await;
+    assert_eq!(
+        exec(&mut h, "SELECT COUNT(*) FROM named_targets").await,
+        vec![vec!["2"]]
+    );
+}

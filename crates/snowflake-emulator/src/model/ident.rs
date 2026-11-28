@@ -6,8 +6,8 @@
 //! the same object) and keeps the Snowflake-visible *display* name alongside it.
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, Statement, Visit, VisitMut,
-    Visitor, VisitorMut,
+    AssignmentTarget, Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+    Statement, TableAlias, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -112,14 +112,96 @@ fn lower(ident: &mut Ident) {
     }
 }
 
+fn lower_object_name(name: &mut ObjectName) {
+    for part in name.0.iter_mut() {
+        if let ObjectNamePart::Identifier(ident) = part {
+            lower(ident);
+        }
+    }
+}
+
+/// A table alias and the column names it renames: a name declared here and the
+/// reference to it are folded together, or `SELECT "Q".i FROM t AS "Q"` would
+/// look for a field the alias never declared under that spelling.
+fn lower_table_alias(alias: &mut TableAlias) {
+    lower(&mut alias.name);
+    for column in &mut alias.columns {
+        lower(&mut column.name);
+    }
+}
+
+fn lower_optional_alias(alias: &mut Option<TableAlias>) {
+    if let Some(alias) = alias {
+        lower_table_alias(alias);
+    }
+}
+
 impl VisitorMut for LowercaseQuotedIdentifiers {
     type Break = ();
 
     fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<()> {
-        for part in relation.0.iter_mut() {
-            if let ObjectNamePart::Identifier(ident) = part {
-                lower(ident);
+        lower_object_name(relation);
+        ControlFlow::Continue(())
+    }
+
+    /// Every table-factor variant declares its alias the same way.
+    fn pre_visit_table_factor(
+        &mut self,
+        factor: &mut datafusion::sql::sqlparser::ast::TableFactor,
+    ) -> ControlFlow<()> {
+        use datafusion::sql::sqlparser::ast::TableFactor;
+        if let TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::XmlTable { alias, .. } = factor
+        {
+            lower_optional_alias(alias);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A common table expression's name is declared here and referenced in a
+    /// relation, which the hook above already folds.
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let Some(with) = &mut query.with {
+            for cte in &mut with.cte_tables {
+                lower_table_alias(&mut cte.alias);
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The two write positions no hook above reaches: an `INSERT`'s column list
+    /// is not a relation, and an assignment target is not an expression. They
+    /// name columns like any other position does, and the planner matches them
+    /// against the lower-cased field names, so `INSERT INTO t ("Trim")` has to
+    /// arrive as `"trim"` for the column it names.
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Insert(insert) => {
+                for name in &mut insert.columns {
+                    lower_object_name(name);
+                }
+            }
+            Statement::Update(update) => {
+                for assignment in &mut update.assignments {
+                    match &mut assignment.target {
+                        AssignmentTarget::ColumnName(name) => lower_object_name(name),
+                        AssignmentTarget::Tuple(names) => {
+                            names.iter_mut().for_each(lower_object_name);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }

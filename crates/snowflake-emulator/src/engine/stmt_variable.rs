@@ -386,10 +386,13 @@ fn session_variable_name(variable: &ObjectName) -> Result<String, EmulatorError>
     }
     // `$<name>` cannot carry a quoted name (`$"Mixed Case"` is not a placeholder),
     // so accepting `SET "Mixed Case" = 1` would define a variable nothing can
-    // read. Reject it instead of storing an unreachable one.
-    if variable.0.iter().any(
-        |part| matches!(part, ObjectNamePart::Identifier(ident) if ident.quote_style.is_some()),
-    ) {
+    // read. A quoted name that is already upper case is reachable through
+    // `$<name>` all the same — the placeholder folds its name — so only the
+    // spellings that folding would lose are refused.
+    if variable.0.iter().any(|part| {
+        matches!(part, ObjectNamePart::Identifier(ident)
+            if ident.quote_style.is_some() && ident.value != ident.value.to_uppercase())
+    }) {
         return Err(EmulatorError::Unsupported(format!(
             "quoted session variable names are not implemented: `{variable}` could not be referenced"
         )));

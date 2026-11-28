@@ -1,6 +1,6 @@
 //! Query execution: planning, the dispatch to DataFusion, and the SQL-text rewrites that precede it.
 
-use super::sql_text::normalize_date_time_sql;
+use super::sql_text::normalize_statement_sql;
 use super::sql_text::rewrite_session_functions;
 use super::*;
 
@@ -240,7 +240,7 @@ impl Engine {
         sql: &str,
     ) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
-        let normalized = normalize_date_time_sql(&str_lex::decode_literals(sql));
+        let normalized = normalize_statement_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             tracing::debug!("statement rewrite skipped; SQL does not parse: {sql}");
             return Ok(sql.to_string());
