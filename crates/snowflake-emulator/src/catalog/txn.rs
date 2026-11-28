@@ -487,6 +487,46 @@ mod tests {
             }
         }
     }
+
+    /// A running transaction nobody has ended, registered like `BEGIN` does.
+    fn register_open(registry: &Arc<TxnRegistry>, id: i64) -> Arc<TransactionRecord> {
+        let record = Arc::new(TransactionRecord::new(
+            id,
+            "user",
+            1,
+            format!("txn-{id}"),
+            chrono::Utc::now(),
+        ));
+        registry.register(Arc::clone(&record));
+        record
+    }
+
+    /// Registering past the retention window makes `evict_ended` take the
+    /// writable side of `records`, and a snapshot still sees every open
+    /// transaction and stops seeing an ended one.
+    #[test]
+    fn open_reports_transactions_past_the_retention_window() {
+        let registry = Arc::new(TxnRegistry::new());
+        let records = (0..RETENTION as i64 + 8)
+            .map(|id| register_open(&registry, id))
+            .collect::<Vec<_>>();
+
+        let open = registry.open();
+        assert_eq!(
+            open.len(),
+            records.len(),
+            "every transaction is still running"
+        );
+        assert!(
+            open.iter()
+                .all(|record| record.state() == TransactionState::Running)
+        );
+
+        records[3].end(TransactionState::Committed);
+        let open = registry.open();
+        assert_eq!(open.len(), records.len() - 1);
+        assert!(open.iter().all(|record| record.id != 3));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +757,15 @@ struct Held {
 
 /// Every transaction of this emulator, for `SHOW`/`DESCRIBE TRANSACTION`,
 /// `SYSTEM$ABORT_TRANSACTION`, and the per-table holds.
+///
+/// Lock order: `order` and `held` both come before `records`, never after it and
+/// never with each other, so `records` is the innermost of the three maps.
+/// `open` reads `order` and then `records`, `evict_ended` writes both in the same
+/// order, and `locks` holds `held` across `records` reads. `records` first is the
+/// order that deadlocks the pair: a reader waiting for `order` against
+/// `evict_ended` waiting for `records` writable is a cycle neither lock breaks
+/// out of — they are `std` locks, so no `LOCK_TIMEOUT` and no wait-for graph
+/// covers them, and both threads block for the life of the process.
 #[derive(Debug)]
 pub struct TxnRegistry {
     records: std::sync::RwLock<HashMap<i64, Arc<TransactionRecord>>>,
@@ -919,14 +968,17 @@ impl TxnRegistry {
     }
 
     /// The transactions that have not ended, oldest first.
+    ///
+    /// `order` is taken before `records`, which is the order `evict_ended`
+    /// writes them in; see the type's lock order.
     pub fn open(&self) -> Vec<Arc<TransactionRecord>> {
-        let records = self
-            .records
-            .read()
-            .expect("transaction registry is not poisoned");
         let order = self
             .order
             .lock()
+            .expect("transaction registry is not poisoned");
+        let records = self
+            .records
+            .read()
             .expect("transaction registry is not poisoned");
         order
             .iter()
