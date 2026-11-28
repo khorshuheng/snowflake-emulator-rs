@@ -123,10 +123,18 @@ impl Engine {
 
         // A named column list supplies the names; without one, every column the
         // query produces has to name itself.
-        if create.columns.is_empty()
-            && let Some(query) = &create.query
-        {
-            require_named_output(query)?;
+        if create.columns.is_empty() {
+            if let Some(query) = &create.query {
+                require_named_output(query)?;
+            }
+        } else {
+            // The list is the table's column list, so it is what live compares.
+            reject_duplicate_names(
+                create
+                    .columns
+                    .iter()
+                    .map(|column| crate::model::ident::display_ident(&column.name)),
+            )?;
         }
 
         if let Some(clone) = &create.clone {

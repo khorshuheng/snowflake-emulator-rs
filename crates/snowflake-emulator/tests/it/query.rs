@@ -2848,6 +2848,11 @@ async fn ctas_and_views_require_named_unique_columns() {
             "002025",
             "duplicate column name 'A'",
         ),
+        (
+            "CREATE OR REPLACE TABLE dup (a, a) AS SELECT 1, 2",
+            "002025",
+            "duplicate column name 'A'",
+        ),
     ] {
         let error = harness
             .try_exec(sql)
