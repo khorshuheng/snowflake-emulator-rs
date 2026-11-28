@@ -1,0 +1,16 @@
+# crates.io replaced by the `vendor` submodule, so a build reads no registry
+# and no network. It is a separate configuration rather than the default in
+# `config.toml` on purpose: the checkout builds from crates.io day to day, and a
+# dependency added without re-vendoring should fail here (in `build-offline`)
+# instead of failing every build. `make build-offline` passes this file with
+# `--config`, which merges with `config.toml`, so mold and the 4 MiB thread
+# stack still apply.
+#
+# The submodule holds the crates for the pinned `Cargo.lock` only. `--locked` is
+# what keeps the two in step: a lock that moved ahead of `vendor/` resolves to a
+# package cargo cannot find, and the build stops rather than fetching it.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

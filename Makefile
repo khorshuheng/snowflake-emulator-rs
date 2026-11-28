@@ -21,6 +21,12 @@ PYTEST_WORKERS ?= $(shell nproc | awk '{n = int($$1 / 2); if (n < 4) n = 4; if (
 # individual tests across the binaries instead: ~4 s against ~8 s here. `make test`
 # uses it; `cargo test --all-targets` remains the plain-runner reference and has no
 # doctests to lose (there are none).
+# The crates.io replacement used by `build-offline`: every dependency for the
+# pinned `Cargo.lock` is in the `vendor` submodule, so the build reads no
+# registry. Passed with `--config` rather than installed as the default, which
+# keeps an ordinary `make build` on crates.io and makes a stale vendor tree a
+# `build-offline` failure instead of a whole-checkout one.
+OFFLINE_CFG ?= .cargo/config.vendored.toml
 NEXTEST ?= cargo nextest
 # `uv run --frozen` uses the locked environment from pyproject.toml/uv.lock;
 # `make test-python PYTHON=/path/to/python` runs against another interpreter.
@@ -46,6 +52,9 @@ GITLEAKS ?= gitleaks
 
 help:
 	@echo "build            build the binary"
+	@echo "build-offline    build the binary from vendor/, no network (git submodule update --init vendor)"
+	@echo "release-offline  build the release binary from vendor/, no network"
+	@echo "vendor-init      check out the vendor/ submodule if it is empty"
 	@echo "check            cargo check all targets"
 	@echo "test             run Rust tests (cargo-nextest; 4 MiB thread stack from .cargo/config.toml)"
 	@echo "setup-nextest    install cargo-nextest (pacman -S cargo-nextest is quicker)"
@@ -62,11 +71,35 @@ help:
 build:
 	cargo build --locked
 
+# `--offline` is the assertion, not an optimization: with the source replaced it
+# confirms nothing reaches for the index, and a missing crate fails here rather
+# than being fetched quietly.
+build-offline: vendor-init
+	cargo --config $(OFFLINE_CFG) build --locked --offline
+
+release-offline: vendor-init
+	cargo --config $(OFFLINE_CFG) build --release --locked --offline
+
+# `git submodule update` is a no-op when vendor/ already sits at the commit this
+# checkout records, and it is what moves it there after a reset — the lane pool
+# resets a slot to `main`, so a slot can hold a previous snapshot, which
+# `--locked` refuses. It is allowed to fail: a tree where vendor/ was copied in
+# rather than checked out has no submodule to update, and the check that follows
+# decides either way.
+vendor-init:
+	@git submodule update --init vendor >/dev/null 2>&1 || true
+	@ls vendor/*/.cargo-checksum.json >/dev/null 2>&1 || { \
+		echo "vendor/ is empty: git submodule update --init vendor failed"; exit 1; \
+	}
+
 check:
 	cargo check --all-targets --locked
 
 test:
 	$(NEXTEST) run --locked
+
+test-offline: vendor-init
+	$(NEXTEST) run --locked --offline --config $(OFFLINE_CFG)
 
 setup-python:
 	$(UV) sync

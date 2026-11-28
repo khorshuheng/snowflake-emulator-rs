@@ -275,6 +275,34 @@ cur.execute("SELECT * FROM t")
 print(cur.fetchall())
 ```
 
+## Building without network access
+
+Every crates.io dependency is vendored in the `vendor` submodule
+([snowflake-emulator-rs-vendor](https://github.com/khorshuheng/snowflake-emulator-rs-vendor)),
+so the build needs no index and no network:
+
+```bash
+make build-offline   # git submodule update --init vendor, then build from it
+make release-offline # the same, in release
+make test-offline    # cargo-nextest against the vendored sources
+```
+
+`build-offline` is `cargo --config .cargo/config.vendored.toml build --locked
+--offline`: the config file, not the default `config.toml`, is what points
+crates.io at `vendor/`, so an ordinary `make build` still resolves from the
+index and a dependency added without re-vendoring fails `build-offline` instead
+of every build. `--locked` ties `vendor/` to `Cargo.lock` — the submodule holds
+exactly the graph of the committed lock (465 crates, 712 MB, 78 MB to clone) and
+is regenerated with `cargo vendor --locked`.
+
+What an offline machine still needs is toolchain and system packages, not
+crates: the Rust toolchain `rust-toolchain.toml` selects, `clang` and `mold`
+(`.cargo/config.toml` links the test binaries with `-fuse-ld=mold`), a C/C++
+compiler and `cmake` (`aws-lc-sys`, `zstd-sys`, `bzip2`, `liblzma-sys` compile
+C), and `cargo-nextest` for any `test` target. Two targets stay online-only:
+`make test-python` resolves its wheels from PyPI through `uv`, and `make deny`
+fetches the RustSec database on first run.
+
 ## Configuration
 
 On first run a config file is created at
