@@ -451,7 +451,9 @@ mod tests {
         assert!(named("SELECT   1   +   1").ends_with("AS \"1   +   1\""));
         // Upper-cased, and the newline the source had is still there.
         assert!(named("SELECT a\n  + 1 FROM t").contains("AS \"A\n  + 1\""));
-        assert!(named("SELECT 'mixed'").ends_with("AS \"'MIXED'\""));
+        // A literal is the user's to spell: Snowflake reports `UPPER('hello')`
+        // with the `'hello'` as typed, not folded.
+        assert!(named("SELECT 'mixed'").ends_with("AS \"'mixed'\""));
     }
 
     #[test]
