@@ -1,17 +1,16 @@
 # User-defined functions: the SQL handler surface
 
-Plan of record. §1 is the starting point and what the branch answers today;
-§5–§6 are the semantics and the order they land in.
+What this emulator answers for Snowflake's user-defined functions, how the layer
+is built, and where it deliberately differs.
 
-**Landed so far (P1, P2, the metadata half of P3, P4 and P5):** `CREATE [OR REPLACE]
-[SECURE] FUNCTION`, `DROP FUNCTION`, `SHOW [USER] FUNCTIONS`, `DESCRIBE
-FUNCTION`, the storage sidecar, and the named rejections for everything outside
+`CREATE [OR REPLACE] [SECURE] FUNCTION`, `DROP FUNCTION`, `SHOW [USER]
+FUNCTIONS`, `DESCRIBE FUNCTION`, and the named rejections for everything outside
 the SQL handler. A created function is stored, listed, described and dropped —
-and a call now runs the body: `SELECT f(1)` inlines the definition, so a scalar
-SQL UDF works in a projection, `WHERE`, `ORDER BY`, `INSERT … VALUES`,
+and a call runs the body: `SELECT f(1)` inlines the definition, so a scalar SQL
+UDF works in a projection, `WHERE`, `ORDER BY`, `INSERT … VALUES`,
 `INSERT … SELECT`, `UPDATE`, `DELETE` and `MERGE`, and a `RETURNS TABLE`
 function runs in a `FROM` clause as a derived table. A **correlated** table
-function argument is refused by name (§5.8, §9.1).
+function argument is refused by name (§5.8, §8.1).
 
 **Scope.** SQL handlers only: a scalar SQL UDF and a tabular SQL UDF (UDTF).
 Every other variation is *rejected by name*, not left to fail as a parse error:
@@ -25,49 +24,16 @@ Evidence markers, as in `docs/string-functions.md` and `docs/aggregate-functions
 
 - **[docs]** — read on `docs.snowflake.com` (page named).
 - **[live]** — run against a live Snowflake account (`SELECT CURRENT_VERSION()`
-  returned `10.42.104`); the statement is in §11.
+  returned `10.42.104`); the statement is in §10.
 - **[code]** — read in this repository (`file:line`).
 - **[inferred]** — read off a doc *example* rather than a stated rule.
 - **[open]** — not settled by the docs; the choice is stated here.
 
 ---
 
-## 1. Current state (probed against a running emulator)
+## 1. What the emulator answers
 
-### 1.1 Before this branch
 
-Everything below failed at the `sqlparser` stage, so the emulator could not even
-report what it was missing.
-
-| Statement | Result today |
-|---|---|
-| `CREATE [OR REPLACE] [SECURE] FUNCTION f(x NUMBER) RETURNS NUMBER AS 'x+1'` | `001003` `expected an object type after CREATE, found: FUNCTION` |
-| `CREATE AGGREGATE FUNCTION …` | same, `found: AGGREGATE` |
-| `CREATE EXTERNAL FUNCTION …` | `001003` `Expected: TABLE, found: FUNCTION` |
-| `CREATE FUNCTION … LANGUAGE JAVA\|SCALA …` | same as the first row |
-| `CREATE FUNCTION tf(x NUMBER) RETURNS TABLE (a NUMBER) …` | same as the first row |
-| `ALTER FUNCTION f SET COMMENT = 'c'` | `100132` `Unsupported SQL statement` (sqlparser parses, engine does not) |
-| `DESCRIBE FUNCTION f(NUMBER)` | `001003` `Expected: end of statement, found: f` |
-| `COMMENT ON FUNCTION f(NUMBER) IS 'c'` | `001003` `Expected: IS, found: (` |
-| `SHOW USER FUNCTIONS` | `100132` `SHOW [VARIABLE] is not supported unless information_schema is enabled` |
-| `SHOW FUNCTIONS` | `100132` `table '…information_schema.parameters' not found` |
-| `DROP FUNCTION f(NUMBER)` | `100132` `Execution error: Function does not exist` (DataFusion, not Snowflake) |
-| `DROP FUNCTION IF EXISTS f(NUMBER)` | `200`, no rows — DataFusion accepts and forgets |
-| `SELECT f(1)` | `100132` `Invalid function 'f'.` + a DataFusion "did you mean" hint |
-| `SELECT * FROM TABLE(f(1))` | `100132` `Unsupported ast node TableFunction … in create_relation` |
-| `SELECT * FROM INFORMATION_SCHEMA.FUNCTIONS` | `100132` `table … functions not found` |
-| `SELECT sf_str_substr('abcdef',1,2)` | `'ab'` — the internal UDF namespace is user-reachable |
-
-The `DROP FUNCTION` rows are the only ones that reach DataFusion's own
-function DDL, and only because the name is unknown to the parser's object-type
-branch. `handler/statements.rs:64` rebuilds the `SessionContext` on every
-statement, so the DataFusion function registry is per statement and a
-`DROP FUNCTION` of an internal `sf_*` name has no lasting effect [code].
-
-`README.md:131` already lists "User-defined functions, stored procedures,
-tasks, pipes" as not implemented.
-
-### 1.2 On this branch
 
 | Statement | Result now |
 |---|---|
@@ -77,10 +43,10 @@ tasks, pipes" as not implemented.
 | `CREATE OR REPLACE FUNCTION …` | replaces that signature's body |
 | `DROP FUNCTION f(NUMBER)` / `IF EXISTS` | removes one overload / succeeds quietly |
 | `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | the 21 live columns, user functions only; the default scope is the current schema, as the service behaves |
-| `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §9.3) |
+| `SHOW FUNCTIONS` | same list; the built-ins are not modelled ([open], §8.3) |
 | `DESCRIBE FUNCTION f(NUMBER)` | `signature` / `returns` / `language` / `body` rows, `(X NUMBER)` and the declared return type |
 | `CREATE FUNCTION … LANGUAGE JAVA\|SCALA\|PYTHON\|JAVASCRIPT` | `Java UDFs are not supported by this emulator; only a SQL handler is` |
-| `CREATE [AGGREGATE\|EXTERNAL] FUNCTION …` | rejected by name (§7) |
+| `CREATE [AGGREGATE\|EXTERNAL] FUNCTION …` | rejected by name (§6) |
 | `CREATE TEMP FUNCTION …` | stored in the session's namespace: listed and described in that session, invisible to another, gone when it ends (§5.6) |
 | `STRICT` / `RETURNS NULL ON NULL INPUT` | accepted and ignored, as the service does (§5.4) |
 | `MEMOIZABLE` | accepted and reported as `is_memoizable = 'Y'`; no result cache (§5.5) |
@@ -102,10 +68,9 @@ tasks, pipes" as not implemented.
 
 `CREATE FUNCTION` never reaches the engine. `sqlparser` 0.62's
 `Parser::parse_create_function` dispatches only for Hive, Postgres, Generic,
-DuckDB and BigQuery dialects (`sqlparser-0.62.0/src/parser/mod.rs:5584`), so
+DuckDB and BigQuery dialects, so
 `SnowflakeDialect` falls through to "expected an object type after CREATE".
-`Statement::CreateFunction` exists in the AST and DataFusion can plan it
-(`datafusion-sql-55.2.0/src/statement.rs:1328`), but this dialect cannot produce
+`Statement::CreateFunction` exists in the AST and DataFusion can plan it, but this dialect cannot produce
 it [code].
 
 Two options were considered:
@@ -129,31 +94,30 @@ The scanner has to know four lexical facts from the page [docs
 - the definition is limited to 1 MB;
 - `OR REPLACE` and `IF NOT EXISTS` are mutually exclusive.
 
-## 3. Target surface
+## 3. What is supported
 
-| Surface | Phase | State |
-|---|---|---|
-| `CREATE [OR REPLACE] [SECURE] FUNCTION name(args…) RETURNS <type>` | P1–P2 | **done** |
-| `… RETURNS TABLE (col type, …)` | P5 | **done** — called as a derived table (§5.8) |
-| `arg type [DEFAULT <literal\|expression>]` | P2 | **done** (defaults stored, applied at the call site in P4) |
-| `[NOT] NULL`, `VOLATILE`, `IMMUTABLE`, `COMMENT =`, `COPY GRANTS` | P2 | **done** — `NOT NULL` and the volatility hints are accepted and ignored (§5.1, §5.5) |
-| `AS '<body>'` / `AS $$body$$` | P2 | **done**, body kept as text |
-| `DROP FUNCTION name(arg_types…)` / `IF EXISTS` | P3 | **done** |
-| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | P3 | **done**; `SHOW FUNCTIONS` answers from the same list |
-| `DESCRIBE FUNCTION name(arg_types…)` | P3 | **done** |
-| `CREATE OR ALTER FUNCTION` | P3 | **done**, treated as `OR REPLACE` for the same signature |
-| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | P3 | **done**; other `SET` properties are accepted and ignored |
-| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | P3 | **done** |
-| `INFORMATION_SCHEMA.FUNCTIONS` | P3 | **done** (there is no `INFORMATION_SCHEMA.PARAMETERS` in Snowflake) |
-| `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | P4 | **done** |
-| named arguments at the call site (`f(x => 1)`) | P4 | **done** |
-| `SELECT … FROM TABLE(f(…))`, `FROM f(…) [AS t]` | P5 | **done**; uncorrelated arguments only, §5.8 |
-| `TEMP` / `TEMPORARY FUNCTION` | P2 | **done** — session-scoped, beside the temporary tables (§5.6) |
-| `MEMOIZABLE` | P2 | **done** — accepted and reported (§5.5) |
-| `AGGREGATE`, any `LANGUAGE` other than `SQL`, `EXTERNAL` | — | **rejected**, §7 |
+| Surface | State |
+|---|---|
+| `CREATE [OR REPLACE] [SECURE] FUNCTION name(args…) RETURNS <type>` | **done** |
+| `… RETURNS TABLE (col type, …)` | **done** — called as a derived table (§5.8) |
+| `arg type [DEFAULT <literal\|expression>]` | **done** — defaults are stored and applied at the call site |
+| `[NOT] NULL`, `VOLATILE`, `IMMUTABLE`, `COMMENT =`, `COPY GRANTS` | **done** — `NOT NULL` and the volatility hints are accepted and ignored (§5.1, §5.5) |
+| `AS '<body>'` / `AS $$body$$` | **done**, body kept as text |
+| `DROP FUNCTION name(arg_types…)` / `IF EXISTS` | **done** |
+| `SHOW USER FUNCTIONS [LIKE] [IN SCHEMA\|DATABASE\|ACCOUNT]` | **done**; `SHOW FUNCTIONS` answers from the same list |
+| `DESCRIBE FUNCTION name(arg_types…)` | **done** |
+| `CREATE OR ALTER FUNCTION` | **done**, treated as `OR REPLACE` for the same signature |
+| `ALTER FUNCTION … SET COMMENT\|SECURE` / `RENAME TO` | **done**; other `SET` properties are accepted and ignored |
+| `COMMENT ON FUNCTION name(arg_types…) IS '…'` | **done** |
+| `INFORMATION_SCHEMA.FUNCTIONS` | **done** (there is no `INFORMATION_SCHEMA.PARAMETERS` in Snowflake) |
+| `SELECT f(…)`, `f(…)` in `WHERE`/`ORDER BY`/`HAVING`, nested calls | **done** |
+| named arguments at the call site (`f(x => 1)`) | **done** |
+| `SELECT … FROM TABLE(f(…))`, `FROM f(…) [AS t]` | **done**; uncorrelated arguments only, §5.8 |
+| `TEMP` / `TEMPORARY FUNCTION` | **done** — session-scoped, beside the temporary tables (§5.6) |
+| `MEMOIZABLE` | **done** — accepted and reported (§5.5) |
+| `AGGREGATE`, any `LANGUAGE` other than `SQL`, `EXTERNAL` | **rejected**, §6 |
 
-The SHOW column list is 20 columns, not the 21 the first draft claimed; the page
-lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
+The SHOW column list is 20 columns; the page lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
 `is_ansi`, `min_num_arguments`, `max_num_arguments`, `arguments`, `description`,
 `catalog_name`, `is_table_function`, `valid_for_clustering`, `is_secure`,
 `secrets`, `external_access_integrations`, `is_external_function`, `language`,
@@ -167,24 +131,22 @@ lists `created_on`, `name`, `schema_name`, `is_builtin`, `is_aggregate`,
 | Stored definition + sidecar | new `catalog/function.rs`, beside `catalog/view.rs` |
 | Load/list/drop over the catalog | `catalog/mod.rs` (next to `define_view`/`view_definitions`) |
 | `TEMP FUNCTION` storage | `catalog/temp.rs` (the session's namespace, beside the temporary tables) |
-| DDL and metadata statements | `engine/mod.rs` (`execute_statement`; the view arms at `:1241` are the template) |
-| `CREATE`-time body validation | `engine/mod.rs:1446`, beside the view validation |
+| DDL and metadata statements | `engine/mod.rs` (`execute_statement`; the view arms at  are the template) |
+| `CREATE`-time body validation | , beside the view validation |
 | Call-site inlining | new `engine/udf_rewrite.rs` |
 | Signature parsing for `DROP`/`DESCRIBE`/`ALTER` | `engine/function_parse.rs` |
-| `StatementKind` entries | `model/result.rs:63` (`CreateFunction`, `DropFunction`, `ShowFunctions`, `DescribeFunction`) |
-| `INFORMATION_SCHEMA` rows | `catalog/information_schema.rs:25` (the `InfoSchemaView` enum) |
+| `StatementKind` entries |  (`CreateFunction`, `DropFunction`, `ShowFunctions`, `DescribeFunction`) |
+| `INFORMATION_SCHEMA` rows |  (the `InfoSchemaView` enum) |
 | Tests | `crates/snowflake-emulator/tests/it/udf.rs` (DDL/metadata), module unit tests in each new file |
 | This document | `docs/user-defined-functions.md` |
 
-Reused rather than rebuilt: `ast_helpers::function_expr` (`engine/ast_helpers.rs:18`)
-for building calls, `select_rewrite::qualify_view_tables`
-(`engine/select_rewrite.rs:1648`) for resolving a body's unqualified table
-names against the function's schema, `expand_view`
-(`engine/select_rewrite.rs:1730`) and `Scope`'s depth guard
-(`engine/select_rewrite.rs:81`, limit 32) for nesting, and
+Reused rather than rebuilt: `ast_helpers::function_expr`
+for building calls, `select_rewrite::qualify_view_tables` for resolving a body's unqualified table
+names against the function's schema, `expand_view` and `Scope`'s depth guard
+(, limit 32) for nesting, and
 `declared_from_plan` for the projection's declared type.
 
-## 5. Semantics to implement
+## 5. Semantics
 
 ### 5.1 Body
 
@@ -195,8 +157,7 @@ names against the function's schema, `expand_view`
   time.
 - `CURRENT_DATABASE()` / `CURRENT_SCHEMA()` inside a body return the database
   and schema **that contain the function**, not the caller's [docs
-  `create-function`]. The emulator registers both as session constants
-  (`engine/session.rs:415`), so expansion rewrites them in the body to the
+  `create-function`]. The emulator registers both as session constants, so expansion rewrites them in the body to the
   function's namespace.
 - DDL and DML are not supported inside a UDF [docs `sql-reference/ddl-udf`], and
   dynamic SQL referring to objects (`IDENTIFIER(…)`) is not supported [docs
@@ -246,7 +207,7 @@ allowed at the point of resolution: the docs' own example is
 renders `NUMBER`/`VARCHAR`/`BINARY`/`TIME`/`TIMESTAMP_*` without their
 precision, scale or length.
 
-Resolution algorithm (P4):
+Resolution algorithm:
 
 1. Candidates are the functions in the resolved namespace with that name
    (schema-qualified if given; otherwise the session's database/schema).
@@ -290,7 +251,7 @@ results are unaffected and only the performance is missing. Storing the flag is
 the compatible choice — the clause changes no answer — and a cache, if it is
 ever wanted, is a query-scoped map keyed by the constant argument tuple.
 
-### 5.6 Temporary functions (implemented)
+### 5.6 Temporary functions
 
 `CREATE [OR REPLACE] TEMP|TEMPORARY FUNCTION` stores the definition in the
 session's namespace, beside the temporary tables (`catalog/temp.rs`), not in the
@@ -303,12 +264,11 @@ the function nor its row in `SHOW USER FUNCTIONS` [live]. Consequences:
 - `DROP SCHEMA`/`DROP DATABASE` take it with the schema, like a temporary table;
 - nothing is written to the storage root, and it is gone when the session ends.
 
-### 5.7 Scalar inlining (P4)
+### 5.7 Scalar inlining
 
 `f(args)` is replaced at rewrite time with the stored body, arguments
 substituted, defaults filled, and the body's table references qualified against
-the function's schema — the mechanism `select_rewrite` already uses for views
-(`engine/select_rewrite.rs:1730`), not a `ScalarUDFImpl`. That choice is what
+the function's schema — the mechanism `select_rewrite` already uses for views, not a `ScalarUDFImpl`. That choice is what
 makes the documented shapes work without new machinery:
 
 - a subquery body (`AS 'select count(*) from users'`) becomes a scalar
@@ -330,7 +290,7 @@ through the existing `declared_from_plan` path so `cursor.description` reports
 it; the inlined expression is not cast, per §5.1's "type constraints are
 ignored".
 
-### 5.8 UDTFs (implemented, uncorrelated)
+### 5.8 UDTFs (uncorrelated)
 
 `RETURNS TABLE (col type, …) AS '<select>'`, called in `FROM` as
 `TABLE(f(x))` or `f(x)`, optionally aliased [docs
@@ -349,83 +309,14 @@ ignored".
 **Correlated arguments are refused by name.** The docs' own example passes a
 join column (`from fashion f join table(favorite_colors(f.year)) fav`) [docs
 `udf-sql-tabular-functions`, inferred], and DataFusion cannot plan a correlated
-`TableFactor::Function` — the limitation already recorded for `FLATTEN`
-(`docs/semi-structured-types.md:564`); `flatten_rewrite` escapes it with a
+`TableFactor::Function` — the limitation already recorded for `FLATTEN`; `flatten_rewrite` escapes it with a
 projection-level `UNNEST`, which does not generalize to an arbitrary SELECT
 body. An argument that reads a column of the outer query therefore returns
 `Unsupported feature: a correlated table function argument is not implemented …
 (NUMBERS(X NUMBER)): x.a reads a column of the outer query`. The general escape
-is §9 entry 1.
+is §8 entry 1.
 
-## 6. Phases
-
-**P1 — scanner.** ✅ `engine/function_parse.rs`: head, argument list with
-defaults, `RETURNS` (scalar type or table column list), property clauses, body
-with both delimiters; `LANGUAGE` other than `SQL`, `AGGREGATE`, `EXTERNAL`,
-`TEMP`, `MEMOIZABLE` and `STRICT` produce named rejections. The comma splitter
-moved to `engine/text_scan.rs` (`split_top_level_commas`) and `semantic_view.rs`
-now uses that one, which also fixes its `''` handling. 14 module tests plus the
-engine-level cases in §10.
-
-**P2 — catalog.** ✅ `catalog/function.rs` (one sidecar per function *name*,
-holding every overload, under `.sfemu_functions/<name>/`; the dot-prefix keeps
-the table, view and semantic-view loaders out), loaded where views load, keyed by
-`name(arg_type,…)` lower-cased. Declared types go through
-`SnowflakeType::from_sql`, so `f(BANANA)` is rejected exactly as `CREATE TABLE`
-rejects it. A created function survives a restart. **Not** done here: the
-`CREATE`-time body *plan* (the body is parsed when it is called, §8), the
-DML/DDL-inside-a-body rejection, and the dynamic-SQL rejection.
-
-**P3 — DDL and metadata.** ✅ `CREATE`/`DROP`/`ALTER`/`COMMENT ON`/`SHOW USER
-FUNCTIONS`/`SHOW FUNCTIONS`/`DESCRIBE FUNCTION`/`CREATE OR ALTER`, the
-`StatementKind` entries and the `INFORMATION_SCHEMA.FUNCTIONS` view are all in.
-A review of this phase fixed five things it exposed:
-`DROP SCHEMA`/`DROP DATABASE` forget functions, views and semantic views with
-their stages (a dropped function used to answer `SHOW`/`DESCRIBE` and was
-written back to disk by the next create); dot-prefixed object names are rejected
-so a table cannot claim the function store; a trailing comment no longer makes
-`CREATE FUNCTION` "a second statement"; the sidecar read-modify-write is
-serialized per function name and written through a temporary file with a
-rename; and a describe-only request answers with an empty result instead of a
-parser error. `SHOW FUNCTIONS` is emulator output — it has to be, because
-DataFusion's version reads `information_schema.parameters` and reports the wrong
-shape anyway. A second review found and fixed four more: an ignored `SET`
-property (the logging/batching ones) was recorded as `SECURE`; a body's *quoted*
-identifier was substituted by an argument of the same name; the create-time
-return-type check rejected a `NULL` body; and `rename_function` locked only the
-source name. It also added the missing rule that a required argument may not
-follow an optional one.
-
-**§9.0 — a body whose expression holds a subquery.** ✅ fixed in the same
-release: the function pass lifts each scalar subquery out of the expression,
-rewrites it as its own statement (views expanded, calls inlined) and puts it
-back, so `AS '(SELECT a FROM one_view) + 1'` works. The view pass still does not
-walk projection subqueries — that remains the general limitation, worked around
-here rather than in `select_rewrite`.
-
-**P4 — scalar calls.** ✅ `engine/udf_rewrite.rs`: argument-type resolution
-(§5.3), defaults, named arguments, inlining, namespace qualification, recursion
-guard. The pass runs on both sides of the view pass, and on `DELETE` and `MERGE`
-before their planners run (a `DELETE` predicate is evaluated to choose the
-delete's shape). A body is prepared **once per definition** — parsed, pinned to
-the function's namespace, its tables qualified there, then the same rewrites a
-hand-written query gets — and substituting the call's arguments is a pure syntax
-step at the call site. No cast is applied: a live account reports the *body's*
-type for a call (`RETURNS NUMBER AS 'x'` describes as precision 1 for `f(1)`)
-and rejects a body whose type does not match the declaration at `CREATE`
-(`090207 Declared return type … is incompatible with actual return type …`), so
-the declaration constrains the body, it does not convert the result.
-
-**P5 — UDTF.** ✅ `RETURNS TABLE` inlining for uncorrelated calls, `TABLE(f(x))`
-and `f(x)` in `FROM`, declared output columns (via the derived table's column
-alias, so a `UNION` body and a caller's own column aliases both work). A
-correlated argument is refused by name; that is §9.1.
-
-**P6 — record.** This document gains its "what landed" sections (coverage table,
-fixes, deviations, tests) in the shape of `docs/aggregate-functions.md`, and
-`README.md`'s not-implemented list shrinks.
-
-## 7. Rejected by name
+## 6. Rejected by name
 
 Each of these must produce an `EmulatorError::Unsupported` that says what is
 missing, not a parser error and not silence:
@@ -439,7 +330,7 @@ missing, not a parser error and not silence:
 | `STRICT` / `RETURNS NULL ON NULL INPUT` on a SQL handler | §5.4 |
 | `CREATE PROCEDURE`, `CALL` | stored procedures, a separate feature |
 
-## 8. Deliberate deviations
+## 7. Deliberate deviations
 
 - **The return-type check is best effort, and only at `CREATE`.** Snowflake
   refuses a body whose type family does not match the declaration
@@ -459,7 +350,7 @@ missing, not a parser error and not silence:
   early binding needs a planner context at `CREATE` that views deliberately do
   not use.
 - **No privilege model.** `SECURE` is stored and reported; it hides nothing,
-  because there are no roles to hide it from (`README.md:132`). The owner
+  because there are no roles to hide it from. The owner
   column in `INFORMATION_SCHEMA.FUNCTIONS` reports the session role.
   `COPY GRANTS` is accepted and ignored.
 - **SHOW column headers are upper-cased.** `StringArray` results go through
@@ -473,7 +364,7 @@ missing, not a parser error and not silence:
   `user-defined function` [live].
 - **`SHOW FUNCTIONS` lists user functions only**, with `is_builtin = 'N'`; the
   emulator has no authoritative list of the built-ins it exposes
-  [open] — see §9 entry 3.
+  [open] — see §8 entry 3.
 - **`SHOW USER FUNCTIONS` has 21 columns, and min/max are integers.** The
   live command ends with `is_ai_function` (reported `N` here) and types
   `min_num_arguments`/`max_num_arguments` as numbers; every SHOW in this
@@ -513,10 +404,10 @@ missing, not a parser error and not silence:
   table, stage and user names. Snowflake has no such rule; the namespace is the
   emulator's.
 
-## 9. Open questions
+## 8. Open questions
 
-1. **Correlated UDTF arguments — deliberately not implemented yet.** P5 shipped
-   the uncorrelated case and refuses the correlated one by name (§5.8). The
+1. **Correlated UDTF arguments — deliberately not implemented.** The uncorrelated
+   case works and the correlated one is refused by name (§5.8). The
    escape that is *not* available is `flatten_rewrite`'s: `UNNEST` expands an
    array in a projection, which does not generalize to an arbitrary SELECT body.
 
@@ -550,15 +441,15 @@ missing, not a parser error and not silence:
    VARCHAR and BINARY only; whether `TIME(3)` and `TIME(9)` identify different
    overloads is untested, so the key keeps their precision.
 
-## 10. Tests
+## 9. Tests
 
 Rust only (`crates/snowflake-emulator/tests/it/udf.rs`), driving `Engine::execute`
-as the other suites do. Sixty engine-level cases are in place for P1–P5,
-including the state-lifecycle ones the review asked for (dropped schema, reserved
-dot-name, trailing comment, current-schema default, missing namespace, quoted
-name), the live-verified signature rules (`INT` ≡ `NUMBER`, constraints not
-part of the signature, `STRICT` accepted, `SHOW … arguments` shape), and the
-session scope of `TEMP FUNCTION`/`MEMOIZABLE`, and the call site (positional,
+as the other suites do. The cases cover the state lifecycle (a dropped schema, a
+reserved dot-name, a trailing comment, the current-schema default, a missing
+namespace, a quoted name), the live-verified signature rules (`INT` ≡ `NUMBER`,
+constraints not part of the signature, `STRICT` accepted, the `SHOW … arguments`
+shape), the session scope of `TEMP FUNCTION`/`MEMOIZABLE`, and the call site
+(positional,
 named and defaulted arguments, overloads by literal type, a body that calls a
 rewritten built-in, a query body as a scalar subquery, a body reading a view,
 `CURRENT_SCHEMA()` inside a body, an argument shadowing a column, a temporary
@@ -576,7 +467,7 @@ another overload:
 - a `&[(&str, &str)]` table of `(call, expected value)` for inlining: argument
   substitution, defaults, named arguments, nesting, a body that calls a
   rewritten built-in;
-- one case per accepted `CREATE` shape and per rejection in §7, asserting the
+- one case per accepted `CREATE` shape and per rejection in §6, asserting the
   error text;
 - overload resolution: exact match, coercion, ambiguous → error, optional
   arguments cannot disambiguate;
@@ -590,7 +481,7 @@ the declared `RETURNS` type in `cursor.description`, and the driver exception
 (`errno`, `sqlstate`) for an unknown function and for `SELECT * FROM v` over a
 view that calls one.
 
-## 11. The live probes
+## 10. The live probes
 
 Run against a live account (`CURRENT_VERSION()` = `10.42.104`) in a scratch
 database that was dropped afterwards. Each line is a statement, and the
