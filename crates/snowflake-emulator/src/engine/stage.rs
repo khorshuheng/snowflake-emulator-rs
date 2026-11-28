@@ -143,7 +143,6 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
     }
 }
 
-
 /// `ALTER STAGE [ IF EXISTS ] <name> SET { FILE_FORMAT = ( … ) | COMMENT = '…' }`.
 ///
 /// `sqlparser` has no `ALTER STAGE` grammar, so the statement is read from the
@@ -158,7 +157,8 @@ pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorErr
         .ok_or_else(|| EmulatorError::Sql("expected ALTER STAGE".to_string()))?;
     let after_stage = crate::engine::variables::strip_keyword(after_alter, "STAGE")
         .ok_or_else(|| EmulatorError::Sql("expected ALTER STAGE".to_string()))?;
-    let (if_exists, rest) = match crate::engine::variables::strip_keyword(after_stage, "IF EXISTS") {
+    let (if_exists, rest) = match crate::engine::variables::strip_keyword(after_stage, "IF EXISTS")
+    {
         Some(rest) => (true, rest),
         None => (false, after_stage),
     };
@@ -173,7 +173,11 @@ pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorErr
         Some(rest) => rest.trim(),
         None => {
             // `RENAME TO …`, `UNSET …` and anything else are named as written.
-            let clause = rest.split_whitespace().next().unwrap_or_default().to_uppercase();
+            let clause = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_uppercase();
             return Err(EmulatorError::Unsupported(format!(
                 "ALTER STAGE {name} {clause} is not supported"
             )));
@@ -237,9 +241,7 @@ pub(crate) fn parse_alter_stage(sql: &str) -> Result<AlterStageText, EmulatorErr
 /// The option the statement asked for, named as written.
 fn unsupported_alter_option(option: &str) -> EmulatorError {
     let option = option.split('=').next().unwrap_or(option).trim();
-    EmulatorError::Unsupported(format!(
-        "ALTER STAGE … SET {option} is not supported"
-    ))
+    EmulatorError::Unsupported(format!("ALTER STAGE … SET {option} is not supported"))
 }
 
 /// The index of the `)` matching the `(` at the start of `text`.
@@ -315,7 +317,9 @@ fn starts_with_stage_command(sql: &str) -> bool {
     let first = words.next().unwrap_or_default().to_uppercase();
     match first.as_str() {
         "PUT" | "GET" | "DESC" | "DESCRIBE" => true,
-        "ALTER" => words.next().is_some_and(|word| word.eq_ignore_ascii_case("STAGE")),
+        "ALTER" => words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("STAGE")),
         _ => false,
     }
 }

@@ -329,7 +329,10 @@ mod tests {
         ] {
             assert_eq!(pattern(sql), None, "{sql}");
         }
-        assert_eq!(pattern("SHOW PARAMETERS LIKE 'é%'"), Some(Some("é%".to_string())));
+        assert_eq!(
+            pattern("SHOW PARAMETERS LIKE 'é%'"),
+            Some(Some("é%".to_string()))
+        );
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //! These tests drive the engine directly, so a case costs a millisecond. The
 //! wire-level behaviour lives in `tests/connector/`.
 
-
 fn rows_of(result: &snowflake_emulator::model::result::QueryResult, index: usize) -> Vec<String> {
-    rows(result).into_iter().map(|row| row[index].clone()).collect()
+    rows(result)
+        .into_iter()
+        .map(|row| row[index].clone())
+        .collect()
 }
 
 use crate::common::{Harness, column_names, exec_on, now_rfc3339, rows, tick};
@@ -2380,10 +2382,7 @@ async fn a_multibyte_character_at_a_scanner_offset_does_not_panic() {
 
     // Byte 4 falls inside the 'é' of `SHOé`: the SHOW STAGES / SHOW VARIABLES
     // scanners run on every statement too.
-    let error = harness
-        .try_exec("SHOé")
-        .await
-        .expect_err("not a statement");
+    let error = harness.try_exec("SHOé").await.expect_err("not a statement");
     assert!(
         error.to_string().to_lowercase().contains("statement")
             || error.to_string().contains("001003"),
@@ -2431,8 +2430,16 @@ async fn show_in_resolves_the_named_scope() {
     // `IN SCHEMA` names that schema, not the session's.
     let scoped = harness.exec("SHOW TABLES IN SCHEMA other").await;
     assert_eq!(names(&scoped, 0), vec!["OTHER_T"]);
-    assert_eq!(names(&scoped, 2), vec!["OTHER"], "schema_name reports the scope");
-    assert_eq!(names(&scoped, 1), vec!["EMULATOR_DB"], "database_name reports the database");
+    assert_eq!(
+        names(&scoped, 2),
+        vec!["OTHER"],
+        "schema_name reports the scope"
+    );
+    assert_eq!(
+        names(&scoped, 1),
+        vec!["EMULATOR_DB"],
+        "database_name reports the database"
+    );
 
     // A bare name is the documented shorthand for TABLES (`show-tables`).
     assert_eq!(
@@ -2470,7 +2477,10 @@ async fn show_in_resolves_the_named_scope() {
     let schemas = harness.exec("SHOW SCHEMAS IN DATABASE EMULATOR_DB").await;
     let listed = names(&schemas, 0);
     for schema in ["PUBLIC", "OTHER", "EMPTY_S"] {
-        assert!(listed.iter().any(|name| name == schema), "{schema}: {listed:?}");
+        assert!(
+            listed.iter().any(|name| name == schema),
+            "{schema}: {listed:?}"
+        );
     }
 }
 
@@ -2494,14 +2504,22 @@ async fn show_limit_and_from_page_lexicographically() {
         vec!["PAGE_A", "PAGE_B"]
     );
     assert_eq!(
-        names(&harness.exec("SHOW TABLES LIKE 'PAGE_%' LIMIT 5 FROM 'PAGE_A'").await),
+        names(
+            &harness
+                .exec("SHOW TABLES LIKE 'PAGE_%' LIMIT 5 FROM 'PAGE_A'")
+                .await
+        ),
         vec!["PAGE_B", "PAGE_C"]
     );
     // `STARTS WITH 'PAGE_A' … FROM 'PAGE_B'` cannot match anything: the prefix
     // ends before the cursor does.
     assert!(
-        names(&harness.exec("SHOW TABLES STARTS WITH 'PAGE_A' LIMIT 5 FROM 'PAGE_B'").await)
-            .is_empty()
+        names(
+            &harness
+                .exec("SHOW TABLES STARTS WITH 'PAGE_A' LIMIT 5 FROM 'PAGE_B'")
+                .await
+        )
+        .is_empty()
     );
     assert_eq!(
         names(&harness.exec("SHOW DATABASES LIMIT 1").await).len(),
@@ -2530,12 +2548,20 @@ async fn show_output_flags_are_rejected_by_name() {
             .err()
             .unwrap_or_else(|| panic!("{sql} should be rejected"))
             .to_string();
-        assert!(error.contains("not implemented") || error.contains("not supported"), "{sql}: {error}");
+        assert!(
+            error.contains("not implemented") || error.contains("not supported"),
+            "{sql}: {error}"
+        );
     }
     // `HISTORY` adds nothing (no dropped object is retained) and is accepted.
     assert!(harness.try_exec("SHOW TABLES HISTORY").await.is_ok());
     // `SHOW DATABASES` documents no `IN` clause.
-    assert!(harness.try_exec("SHOW DATABASES IN DATABASE EMULATOR_DB").await.is_err());
+    assert!(
+        harness
+            .try_exec("SHOW DATABASES IN DATABASE EMULATOR_DB")
+            .await
+            .is_err()
+    );
 }
 
 /// A resolved scope still hides another session's temporary tables.
@@ -2565,9 +2591,7 @@ async fn show_in_schema_hides_another_sessions_temporary_table() {
 #[tokio::test]
 async fn show_columns_describes_a_view() {
     let mut harness = Harness::new().await;
-    harness
-        .exec("CREATE TABLE v_src (a INT, b INT)")
-        .await;
+    harness.exec("CREATE TABLE v_src (a INT, b INT)").await;
     harness
         .exec("CREATE VIEW v_show AS SELECT a AS id, CAST(b AS VARCHAR(7)) AS label, 'x' AS \"Mixed\" FROM v_src")
         .await;
@@ -2595,7 +2619,11 @@ async fn show_columns_describes_a_view() {
 
     // `LIKE` filters the column name, exactly as for a table.
     assert_eq!(
-        columns(&harness.exec("SHOW COLUMNS LIKE 'LAB%' IN VIEW v_show").await),
+        columns(
+            &harness
+                .exec("SHOW COLUMNS LIKE 'LAB%' IN VIEW v_show")
+                .await
+        ),
         vec![("LABEL".to_string(), "VARCHAR(7)".to_string())]
     );
 
@@ -2649,10 +2677,17 @@ async fn show_views_lists_definitions() {
     // `"ViewTwo"` loses its spelling at creation (recorded as a separate defect).
     assert_eq!(names, vec!["VIEWTWO", "VIEW_ONE"]);
 
-    let two = rows(&result).into_iter().find(|row| row[1] == "VIEWTWO").expect("ViewTwo");
+    let two = rows(&result)
+        .into_iter()
+        .find(|row| row[1] == "VIEWTWO")
+        .expect("ViewTwo");
     assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
     assert_eq!(two[3], "VIEW");
-    assert!(two[8].to_uppercase().contains("VIEWS_SRC"), "text holds the definition: {}", two[8]);
+    assert!(
+        two[8].to_uppercase().contains("VIEWS_SRC"),
+        "text holds the definition: {}",
+        two[8]
+    );
 
     // The scope and the filters are the ones SHOW TABLES already had.
     assert_eq!(
@@ -2660,7 +2695,12 @@ async fn show_views_lists_definitions() {
         1
     );
     assert_eq!(
-        rows(&harness.exec("SHOW VIEWS IN SCHEMA PUBLIC STARTS WITH 'VIEW_O'").await).len(),
+        rows(
+            &harness
+                .exec("SHOW VIEWS IN SCHEMA PUBLIC STARTS WITH 'VIEW_O'")
+                .await
+        )
+        .len(),
         1
     );
     assert!(
@@ -2692,16 +2732,25 @@ async fn show_metadata_survives_quoted_names_and_comments() {
         harness.exec(&format!("CREATE TABLE {name} (i INT)")).await;
     }
     let names = |result: &snowflake_emulator::model::result::QueryResult| {
-        rows(result).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>()
+        rows(result)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
     };
     assert_eq!(
-        names(&harness.exec("/* app */ SHOW TABLES STARTS WITH 'PAGE_' LIMIT 5 FROM 'PAGE_B'").await),
+        names(
+            &harness
+                .exec("/* app */ SHOW TABLES STARTS WITH 'PAGE_' LIMIT 5 FROM 'PAGE_B'")
+                .await
+        ),
         vec!["PAGE_C"],
         "the cursor must survive a leading comment"
     );
 
     // 3. A view whose body no longer resolves is invalid, not a planner error.
-    harness.exec("CREATE VIEW broken_v AS SELECT a FROM base_t").await;
+    harness
+        .exec("CREATE VIEW broken_v AS SELECT a FROM base_t")
+        .await;
     harness.exec("DROP TABLE base_t").await;
     let error = harness
         .try_exec("SHOW COLUMNS IN VIEW broken_v")
@@ -2727,7 +2776,9 @@ async fn show_metadata_survives_quoted_names_and_comments() {
 async fn information_schema_stages_and_describe_view() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE d_src (a INT, b INT)").await;
-    harness.exec("CREATE STAGE stage_one COMMENT = 'first'").await;
+    harness
+        .exec("CREATE STAGE stage_one COMMENT = 'first'")
+        .await;
     harness.exec("CREATE SCHEMA other_s").await;
     harness.exec("CREATE STAGE other_s.stage_two").await;
 
@@ -2737,8 +2788,18 @@ async fn information_schema_stages_and_describe_view() {
     assert_eq!(
         rows(&stages),
         vec![
-            vec!["STAGE_ONE".to_string(), "PUBLIC".to_string(), "Internal Named".to_string(), "first".to_string()],
-            vec!["STAGE_TWO".to_string(), "OTHER_S".to_string(), "Internal Named".to_string(), String::new()],
+            vec![
+                "STAGE_ONE".to_string(),
+                "PUBLIC".to_string(),
+                "Internal Named".to_string(),
+                "first".to_string()
+            ],
+            vec![
+                "STAGE_TWO".to_string(),
+                "OTHER_S".to_string(),
+                "Internal Named".to_string(),
+                String::new()
+            ],
         ]
     );
     // The same rows `SHOW STAGES` reports for the session schema.
@@ -2758,12 +2819,26 @@ async fn information_schema_stages_and_describe_view() {
     assert_eq!(
         column_names(&described),
         vec![
-            "name", "type", "kind", "null?", "default", "primary key", "unique key", "check",
-            "expression", "comment", "policy name", "privacy domain", "write default",
+            "name",
+            "type",
+            "kind",
+            "null?",
+            "default",
+            "primary key",
+            "unique key",
+            "check",
+            "expression",
+            "comment",
+            "policy name",
+            "privacy domain",
+            "write default",
         ]
     );
     let rows = rows(&described);
-    assert_eq!(rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(), vec!["FIRST", "SECOND"]);
+    assert_eq!(
+        rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+        vec!["FIRST", "SECOND"]
+    );
     assert_eq!(rows[0][1], "NUMBER(38,0)");
     assert_eq!(rows[0][2], "COLUMN");
     // An invalid view is still reported as invalid, not as a planner message.
@@ -2812,8 +2887,13 @@ async fn information_schema_columns_and_describe_view() {
         vec!["FIRST", "SECOND"]
     );
     // A quoted view name reaches the same path.
-    harness.exec("CREATE VIEW \"m w\" AS SELECT a FROM m_src").await;
-    assert_eq!(rows(&harness.exec("DESCRIBE VIEW \"m w\"").await)[0][0], "A");
+    harness
+        .exec("CREATE VIEW \"m w\" AS SELECT a FROM m_src")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("DESCRIBE VIEW \"m w\"").await)[0][0],
+        "A"
+    );
     // And a table is still described by the table path.
     assert_eq!(rows(&harness.exec("DESCRIBE VIEW m_src").await)[0][0], "A");
 }
@@ -2824,23 +2904,41 @@ async fn information_schema_columns_and_describe_view() {
 async fn show_objects_lists_tables_and_views() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE obj_table (a INT)").await;
-    harness.exec("CREATE VIEW obj_view AS SELECT a FROM obj_table").await;
+    harness
+        .exec("CREATE VIEW obj_view AS SELECT a FROM obj_table")
+        .await;
     harness.exec("CREATE SCHEMA obj_other").await;
-    harness.exec("CREATE TABLE obj_other.same_name (a INT)").await;
+    harness
+        .exec("CREATE TABLE obj_other.same_name (a INT)")
+        .await;
     harness.exec("CREATE TABLE same_name (a INT)").await;
 
     let objects = harness.exec("SHOW OBJECTS").await;
     assert_eq!(
         column_names(&objects),
         vec![
-            "created_on", "name", "database_name", "schema_name", "kind", "comment",
-            "cluster_by", "rows", "bytes", "owner", "retention_time", "owner_role_type",
-            "is_hybrid", "is_dynamic", "is_iceberg", "is_interactive",
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "kind",
+            "comment",
+            "cluster_by",
+            "rows",
+            "bytes",
+            "owner",
+            "retention_time",
+            "owner_role_type",
+            "is_hybrid",
+            "is_dynamic",
+            "is_iceberg",
+            "is_interactive",
         ]
     );
     let object_rows = rows(&objects);
     let kind_of = |name: &str| {
-        object_rows.iter()
+        object_rows
+            .iter()
             .find(|row| row[1] == name)
             .map(|row| row[4].clone())
             .unwrap_or_default()
@@ -2849,12 +2947,21 @@ async fn show_objects_lists_tables_and_views() {
     assert_eq!(kind_of("OBJ_VIEW"), "VIEW");
     // With no `IN` clause the session schema is the scope, so the PUBLIC
     // `same_name` appears once and `obj_other`'s copy does not.
-    let same: Vec<&Vec<String>> = object_rows.iter().filter(|row| row[1] == "SAME_NAME").collect();
+    let same: Vec<&Vec<String>> = object_rows
+        .iter()
+        .filter(|row| row[1] == "SAME_NAME")
+        .collect();
     assert_eq!(same.len(), 1, "{same:?}");
     assert_eq!(same[0][3], "PUBLIC");
     // `created_on` is a TIMESTAMP_LTZ, and `owner`/`owner_role_type` are constant.
-    let table = object_rows.iter().find(|row| row[1] == "OBJ_TABLE").expect("OBJ_TABLE");
-    assert!(table[0].ends_with(" -0800") || table[0].ends_with(" -0700"), "{table:?}");
+    let table = object_rows
+        .iter()
+        .find(|row| row[1] == "OBJ_TABLE")
+        .expect("OBJ_TABLE");
+    assert!(
+        table[0].ends_with(" -0800") || table[0].ends_with(" -0700"),
+        "{table:?}"
+    );
     assert_eq!(table[9], "EMULATOR_USER");
     assert_eq!(table[11], "ROLE");
 
@@ -2868,8 +2975,14 @@ async fn show_objects_lists_tables_and_views() {
         .collect::<Vec<_>>();
     assert_eq!(same_named.len(), 2, "{same_named:?}");
     // Filters share SHOW TABLES' clauses.
-    assert_eq!(rows_of(&harness.exec("SHOW OBJECTS LIKE 'obj_%'").await, 1).len(), 2);
-    assert_eq!(rows_of(&harness.exec("SHOW OBJECTS LIMIT 1").await, 1).len(), 1);
+    assert_eq!(
+        rows_of(&harness.exec("SHOW OBJECTS LIKE 'obj_%'").await, 1).len(),
+        2
+    );
+    assert_eq!(
+        rows_of(&harness.exec("SHOW OBJECTS LIMIT 1").await, 1).len(),
+        1
+    );
 }
 
 /// `SHOW WAREHOUSES` answers from the static warehouse model in the documented
@@ -2881,13 +2994,40 @@ async fn show_warehouses_reports_the_configured_warehouse() {
     assert_eq!(
         column_names(&result),
         vec![
-            "name", "state", "type", "size", "min_cluster_count", "max_cluster_count",
-            "started_clusters", "running", "queued", "is_default", "is_current",
-            "auto_suspend", "auto_resume", "available", "provisioning", "quiescing",
-            "other", "created_on", "resumed_on", "updated_on", "owner", "comment",
-            "enable_query_acceleration", "query_acceleration_max_scale_factor",
-            "resource_monitor", "actives", "pendings", "failed", "suspended", "uuid",
-            "scaling_policy", "owner_role_type", "resource_constraint", "generation",
+            "name",
+            "state",
+            "type",
+            "size",
+            "min_cluster_count",
+            "max_cluster_count",
+            "started_clusters",
+            "running",
+            "queued",
+            "is_default",
+            "is_current",
+            "auto_suspend",
+            "auto_resume",
+            "available",
+            "provisioning",
+            "quiescing",
+            "other",
+            "created_on",
+            "resumed_on",
+            "updated_on",
+            "owner",
+            "comment",
+            "enable_query_acceleration",
+            "query_acceleration_max_scale_factor",
+            "resource_monitor",
+            "actives",
+            "pendings",
+            "failed",
+            "suspended",
+            "uuid",
+            "scaling_policy",
+            "owner_role_type",
+            "resource_constraint",
+            "generation",
         ]
     );
     let warehouse = rows(&result);
@@ -2897,13 +3037,19 @@ async fn show_warehouses_reports_the_configured_warehouse() {
     assert_eq!(warehouse[0][10], "Y", "is_current");
     assert_eq!(warehouse[0][20], "EMULATOR_USER", "owner");
     // `LIKE` filters the name; a pattern that cannot match yields no rows.
-    assert_eq!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'EMULATOR%'").await).len(), 1);
+    assert_eq!(
+        rows(&harness.exec("SHOW WAREHOUSES LIKE 'EMULATOR%'").await).len(),
+        1
+    );
     assert!(rows(&harness.exec("SHOW WAREHOUSES LIKE 'nope%'").await).is_empty());
 
     // Only `LIKE` is documented: a clause the statement does not have is named,
     // not accepted with the clause dropped.
     for (sql, clause) in [
-        ("SHOW WAREHOUSES WITH PRIVILEGES MONITOR", "WITH PRIVILEGES MONITOR"),
+        (
+            "SHOW WAREHOUSES WITH PRIVILEGES MONITOR",
+            "WITH PRIVILEGES MONITOR",
+        ),
         ("SHOW WAREHOUSES IN ACCOUNT", "IN ACCOUNT"),
     ] {
         let error = harness

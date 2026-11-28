@@ -4,7 +4,6 @@
 //! trip per statement. The wire-level halves of those tests (cursor.description
 //! types, driver error mapping, rowcount) stay in Python.
 
-
 use crate::common::{Harness, rows};
 
 /// Compare one result cell, numerically for numbers.

@@ -7,7 +7,6 @@
 //! column types, a variable surviving in one connection and not another, login
 //! `session_parameters`) is in `tests/connector/test_session_variables.py`.
 
-
 use crate::common::{Harness, column_names, rows};
 
 /// The `value` of the single cell a query returns.

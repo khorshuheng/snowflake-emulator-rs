@@ -9,7 +9,6 @@
 //! that a Java handler or an external function says what is missing instead of
 //! failing as `expected an object type after CREATE`.
 
-
 use crate::common::{Harness, column_names, rows};
 use snowflake_emulator::error::EmulatorError;
 

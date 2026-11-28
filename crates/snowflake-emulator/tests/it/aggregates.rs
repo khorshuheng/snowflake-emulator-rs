@@ -10,7 +10,6 @@
 //!
 //! Deviations from the pages are collected in `docs/aggregate-functions.md`.
 
-
 use crate::common::{Harness, rows};
 
 /// Assert every `(sql, expected single value)` case.

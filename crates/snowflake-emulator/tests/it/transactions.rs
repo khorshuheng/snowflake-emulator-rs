@@ -10,7 +10,6 @@
 //! The rules themselves, and which of them come from the documentation rather
 //! than a live account, are in `docs/transactions.md`.
 
-
 use std::time::Duration;
 
 use crate::common::{Harness, column_names, exec_on, rows, try_exec_on};

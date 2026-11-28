@@ -12,7 +12,6 @@
 //! millisecond. Wire behaviour (types, error mapping, sessions, file transfer)
 //! lives in `tests/connector/` instead.
 
-
 mod common;
 
 mod aggregates;

@@ -6,7 +6,6 @@
 //! functions, `WITHIN GROUP (ORDER BY …)`, wire types, and `FLATTEN` over an
 //! aggregate.
 
-
 use crate::common::{Harness, rows as harness_rows};
 
 /// The array tests need the shared harness plus wire types and error text, so
@@ -1064,7 +1063,10 @@ async fn higher_order_functions_evaluate_per_element() {
         ("SELECT TRANSFORM([1, 2, 3], x -> x * 2)", "[2,4,6]"),
         ("SELECT FILTER([1, 2, 3], x -> x > 1)", "[2,3]"),
         ("SELECT TRANSFORM([1.5, 2.5], x -> x + 1)", "[2.5,3.5]"),
-        ("SELECT TRANSFORM(['a', 'b'], x -> UPPER(x))", "[\"A\",\"B\"]"),
+        (
+            "SELECT TRANSFORM(['a', 'b'], x -> UPPER(x))",
+            "[\"A\",\"B\"]",
+        ),
         ("SELECT FILTER(['a', 'bb'], x -> LENGTH(x) > 1)", "[\"bb\"]"),
         ("SELECT REDUCE([1, 2, 3], 0, (a, x) -> a + x)", "6"),
         // Empty arrays: `[]` for the element-wise functions, `init` for the fold.
@@ -1073,21 +1075,29 @@ async fn higher_order_functions_evaluate_per_element() {
         ("SELECT TRANSFORM([], x -> x)", "[]"),
         ("SELECT REDUCE([], 5, (a, x) -> a + x)", "5"),
         // A NULL predicate drops the element; a NULL accumulator is the whole result.
-        ("SELECT FILTER([1, 2, 3], x -> CASE WHEN x = 2 THEN NULL ELSE TRUE END)", "[1,3]"),
+        (
+            "SELECT FILTER([1, 2, 3], x -> CASE WHEN x = 2 THEN NULL ELSE TRUE END)",
+            "[1,3]",
+        ),
         // A body that returns NULL makes the whole result SQL NULL (rendered empty).
-        ("SELECT REDUCE([1, 2, 3], 0, (a, x) -> CASE WHEN x = 2 THEN NULL ELSE a + x END)", ""),
+        (
+            "SELECT REDUCE([1, 2, 3], 0, (a, x) -> CASE WHEN x = 2 THEN NULL ELSE a + x END)",
+            "",
+        ),
         // The result is an array: it chains into the array family.
         ("SELECT ARRAY_SIZE(TRANSFORM([1, 2], x -> x))", "2"),
     ] {
         assert_eq!(harness.value(sql).await, expected, "{sql}");
     }
 
-
     // The documented argument shapes are enforced rather than guessed.
     for (sql, message) in [
         ("SELECT TRANSFORM([1, 2], (a, b) -> a)", "takes"),
         ("SELECT REDUCE([1, 2], 0, x -> x)", "takes"),
-        ("SELECT FILTER([1, 2], x -> TRANSFORM([1], y -> y))", "nested lambda"),
+        (
+            "SELECT FILTER([1, 2], x -> TRANSFORM([1], y -> y))",
+            "nested lambda",
+        ),
         ("SELECT FILTER([1, 2], x -> x)", "must be BOOLEAN"),
     ] {
         let error = harness

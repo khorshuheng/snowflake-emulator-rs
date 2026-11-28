@@ -24,13 +24,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, Result as DfResult, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, Expr as LogicalExpr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::common::tree_node::TreeNode;
 
 use crate::engine::session::Session;
 use crate::error::EmulatorError;
@@ -125,13 +125,16 @@ impl LambdaUdf {
     fn evaluate(&self, arguments: &[ArrayRef], rows: usize) -> DfResult<ColumnarValue> {
         let array = arguments[0].clone();
         if rows == 0 {
-            return Ok(ColumnarValue::Array(Arc::new(StringArray::from(
-                Vec::<Option<String>>::new(),
-            ))));
+            return Ok(ColumnarValue::Array(Arc::new(StringArray::from(Vec::<
+                Option<String>,
+            >::new(
+            )))));
         }
         if matches!(array.data_type(), DataType::Null) || array.len() < rows {
             return Ok(ColumnarValue::Array(Arc::new(StringArray::from(vec![
-                None::<String>;
+                None::<
+                    String,
+                >;
                 rows
             ]))));
         }
@@ -153,10 +156,7 @@ impl LambdaUdf {
                 continue;
             }
             let elements = parse_elements(text.value(row)).map_err(|error| {
-                datafusion::error::DataFusionError::Plan(format!(
-                    "{}: {error}",
-                    self.kind.name()
-                ))
+                datafusion::error::DataFusionError::Plan(format!("{}: {error}", self.kind.name()))
             })?;
             let shape: Shape = match self.kind {
                 Kind::Reduce => {
@@ -191,15 +191,22 @@ impl LambdaUdf {
                 Kind::Transform => {
                     let mut values = Vec::with_capacity(elements.len());
                     for element in &elements {
-                        values.push(self.evaluate_row(compiled, &shape, std::slice::from_ref(&element.scalar))?);
+                        values.push(self.evaluate_row(
+                            compiled,
+                            &shape,
+                            std::slice::from_ref(&element.scalar),
+                        )?);
                     }
                     Some(json_array(&values, shape.1 == DataType::Utf8))
                 }
                 Kind::Filter => {
                     let mut kept: Vec<String> = Vec::new();
                     for element in &elements {
-                        let verdict =
-                            self.evaluate_row(compiled, &shape, std::slice::from_ref(&element.scalar))?;
+                        let verdict = self.evaluate_row(
+                            compiled,
+                            &shape,
+                            std::slice::from_ref(&element.scalar),
+                        )?;
                         // "If the filter condition evaluates to NULL, the corresponding
                         // array element is filtered out."
                         if truthy(&verdict)? {
@@ -513,9 +520,8 @@ pub(crate) async fn rewrite_sql(session: &Session, sql: &str) -> Result<String, 
             index += 1;
             continue;
         }
-        let end = matching_paren(&characters, cursor).ok_or_else(|| {
-            EmulatorError::Sql(format!("{} call is not closed", kind.name()))
-        })?;
+        let end = matching_paren(&characters, cursor)
+            .ok_or_else(|| EmulatorError::Sql(format!("{} call is not closed", kind.name())))?;
         let arguments: String = characters[cursor + 1..end].iter().collect();
         let args = split_arguments(&arguments);
         let (array, init, lambda) = match (kind, args.len()) {
@@ -523,14 +529,14 @@ pub(crate) async fn rewrite_sql(session: &Session, sql: &str) -> Result<String, 
             (Kind::Reduce, _) => {
                 return Err(EmulatorError::Sql(
                     "REDUCE(array, init, (acc, value) -> …) takes three arguments".to_string(),
-                ))
+                ));
             }
             (_, 2) => (args[0].clone(), None, args[1].clone()),
             _ => {
                 return Err(EmulatorError::Sql(format!(
                     "{}(array, value -> …) takes two arguments",
                     kind.name()
-                )))
+                )));
             }
         };
         let (params, body) = split_lambda(kind, &lambda)?;
@@ -722,12 +728,22 @@ async fn register(
     params.hash(&mut hasher);
     body.hash(&mut hasher);
     let name = format!("__sf_lambda_{:x}", hasher.finish());
-    if session.context.state().scalar_functions().contains_key(&name) {
+    if session
+        .context
+        .state()
+        .scalar_functions()
+        .contains_key(&name)
+    {
         return Ok(name);
     }
 
     // Every shape the element type can take, in the order a row is likely to need.
-    let element_shapes = [DataType::Int64, DataType::Float64, DataType::Utf8, DataType::LargeUtf8];
+    let element_shapes = [
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::LargeUtf8,
+    ];
     let mut shapes: HashMap<Shape, Arc<dyn PhysicalExpr>> = HashMap::new();
     let mut first_error: Option<EmulatorError> = None;
     for element in element_shapes {
@@ -749,9 +765,8 @@ async fn register(
         }
     }
     if shapes.is_empty() {
-        return Err(first_error.unwrap_or_else(|| {
-            EmulatorError::Sql(format!("{} body did not plan", kind.name()))
-        }));
+        return Err(first_error
+            .unwrap_or_else(|| EmulatorError::Sql(format!("{} body did not plan", kind.name()))));
     }
     let udf = LambdaUdf {
         name: name.clone(),
@@ -760,9 +775,7 @@ async fn register(
         shapes,
         plan_error: first_error.map(|error| error.to_string()),
     };
-    session
-        .context
-        .register_udf(ScalarUDF::new_from_impl(udf));
+    session.context.register_udf(ScalarUDF::new_from_impl(udf));
     Ok(name)
 }
 
@@ -782,14 +795,14 @@ async fn plan_body(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("SELECT ({body}) AS __sf_lambda_ok FROM (SELECT {source}) __sf_lambda_source");
+    let sql =
+        format!("SELECT ({body}) AS __sf_lambda_ok FROM (SELECT {source}) __sf_lambda_source");
     let dataframe = session
         .context
         .sql(&sql)
         .await
         .map_err(|error| EmulatorError::Sql(format!("lambda body '{body}': {error}")))?;
-    let datafusion::logical_expr::LogicalPlan::Projection(projection) =
-        dataframe.logical_plan()
+    let datafusion::logical_expr::LogicalPlan::Projection(projection) = dataframe.logical_plan()
     else {
         return Err(EmulatorError::Sql(
             "lambda body did not plan to a projection".to_string(),

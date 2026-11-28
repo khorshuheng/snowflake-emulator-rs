@@ -15,7 +15,8 @@
 //! caller needs to tell "nothing here" from "wrong name".
 
 use datafusion::sql::sqlparser::ast::{
-    ShowStatementFilter, ShowStatementFilterPosition, ShowStatementInParentType, ShowStatementOptions,
+    ShowStatementFilter, ShowStatementFilterPosition, ShowStatementInParentType,
+    ShowStatementOptions,
 };
 
 use crate::engine::session::Session;
@@ -196,7 +197,10 @@ pub(crate) struct Filters {
 /// Parse the clauses a [`Policy`] allows. A clause the statement does not
 /// document, or a `LIKE`-shaped filter this emulator does not implement, is an
 /// error naming it.
-pub(crate) fn filters(policy: &Policy, options: &ShowStatementOptions) -> Result<Filters, EmulatorError> {
+pub(crate) fn filters(
+    policy: &Policy,
+    options: &ShowStatementOptions,
+) -> Result<Filters, EmulatorError> {
     let what = policy.what;
     if options.starts_with.is_some() && !policy.starts_with {
         return Err(EmulatorError::Unsupported(format!(
@@ -223,17 +227,15 @@ pub(crate) fn filters(policy: &Policy, options: &ShowStatementOptions) -> Result
             other => {
                 return Err(EmulatorError::Unsupported(format!(
                     "SHOW {what} {other} is not implemented"
-                )))
+                )));
             }
         },
     };
     let limit = match &options.limit {
         None => None,
-        Some(expr) => Some(
-            literal_usize(expr).ok_or_else(|| {
-                EmulatorError::Sql(format!("SHOW {what} LIMIT expects a non-negative integer"))
-            })?,
-        ),
+        Some(expr) => Some(literal_usize(expr).ok_or_else(|| {
+            EmulatorError::Sql(format!("SHOW {what} LIMIT expects a non-negative integer"))
+        })?),
     };
     Ok(Filters {
         like,
@@ -333,7 +335,7 @@ pub(crate) async fn resolve(
         None => {
             return Err(EmulatorError::Unsupported(format!(
                 "SHOW {what} IN <name> is not documented"
-            )))
+            )));
         }
     };
     if !policy.parents.contains(&parent) {
@@ -422,9 +424,8 @@ mod tests {
     /// what it is handed.
     #[test]
     fn pagination_clauses_parse_into_the_options() {
-        let options = tables_options(
-            "SHOW TABLES LIKE 'A%' IN SCHEMA s STARTS WITH 'B' LIMIT 5 FROM 'C'",
-        );
+        let options =
+            tables_options("SHOW TABLES LIKE 'A%' IN SCHEMA s STARTS WITH 'B' LIMIT 5 FROM 'C'");
         assert!(options.starts_with.is_some(), "STARTS WITH");
         assert!(options.limit.is_some(), "LIMIT");
         assert!(options.limit_from.is_some(), "LIMIT … FROM");

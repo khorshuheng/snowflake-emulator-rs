@@ -5,7 +5,6 @@
 //! (`sql-reference/constraints`), so the cases here are the observable behaviour
 //! rather than the parser's.
 
-
 use crate::common::{Harness, column_names, rows};
 
 fn cells(result: &snowflake_emulator::model::result::QueryResult) -> Vec<Vec<String>> {

@@ -7,7 +7,6 @@
 //! `sql-reference/binary-input-output`, and the documented error example
 //! `100038 (22018): … Numeric value 'd' is not recognized`.
 
-
 use crate::common::{Harness, rows};
 use snowflake_emulator::error::EmulatorError;
 

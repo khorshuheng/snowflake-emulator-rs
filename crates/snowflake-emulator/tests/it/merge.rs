@@ -5,7 +5,6 @@
 //! update/delete cases. Wire-level shape (row-count columns, driver mapping)
 //! stays in `tests/connector/`.
 
-
 use crate::common::{Harness, column_names, rows};
 
 /// Run `sql` and compare its rows with `expected`.

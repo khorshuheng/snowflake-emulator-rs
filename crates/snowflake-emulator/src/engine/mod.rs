@@ -22,8 +22,8 @@ mod flatten_rewrite;
 mod function_parse;
 mod insert_rewrite;
 mod json_rewrite;
-mod lambda;
 mod json_udf;
+mod lambda;
 mod match_recognize;
 mod merge;
 mod num_format;
@@ -1779,7 +1779,11 @@ impl Engine {
                 show_options,
             } => {
                 show_scope::reject_output_flags(
-                    &show_scope::TABLES, *terse, *extended, *full, *external,
+                    &show_scope::TABLES,
+                    *terse,
+                    *extended,
+                    *full,
+                    *external,
                 )?;
                 show_scope::reject_history(*history)?;
                 // Boxed: the resolved scope and the per-table metadata give this
@@ -1851,7 +1855,13 @@ impl Engine {
                 history,
                 show_options,
             } => {
-                show_scope::reject_output_flags(&show_scope::DATABASES, *terse, false, false, false)?;
+                show_scope::reject_output_flags(
+                    &show_scope::DATABASES,
+                    *terse,
+                    false,
+                    false,
+                    false,
+                )?;
                 show_scope::reject_history(*history)?;
                 // Boxed: the resolved scope and the per-table metadata give this
                 // branch a large future, and a debug build overflows the test
@@ -1905,7 +1915,13 @@ impl Engine {
                 full,
                 show_options,
             } => {
-                show_scope::reject_output_flags(&show_scope::COLUMNS, false, *extended, *full, false)?;
+                show_scope::reject_output_flags(
+                    &show_scope::COLUMNS,
+                    false,
+                    *extended,
+                    *full,
+                    false,
+                )?;
                 self.show_columns(session, show_options).await
             }
             Statement::ExplainTable { table_name, .. } => {
@@ -2153,9 +2169,7 @@ impl Engine {
         let (typed, _) = Box::pin(self.planned_columns(session, &mut type_statement, None)).await?;
         let column_types = typed
             .iter()
-            .map(|column| {
-                crate::model::types::SnowflakeType::from_result_column(column).sql_type()
-            })
+            .map(|column| crate::model::types::SnowflakeType::from_result_column(column).sql_type())
             .collect::<Vec<_>>();
         let definition = crate::catalog::ViewDefinition {
             name: snowflake_name(&name),
@@ -5457,12 +5471,8 @@ impl Engine {
             return Ok(QueryResult::empty(Uuid::new_v4().to_string(), kind));
         }
         let mut statement = statement.clone();
-        let (columns, bind_count) = Box::pin(self.planned_columns(
-            session,
-            &mut statement,
-            request.bindings,
-        ))
-        .await?;
+        let (columns, bind_count) =
+            Box::pin(self.planned_columns(session, &mut statement, request.bindings)).await?;
         let mut result = QueryResult::new(Uuid::new_v4().to_string(), kind, columns, Vec::new());
         result.number_of_binds = bind_count;
         Ok(result)
@@ -7033,9 +7043,18 @@ impl Engine {
                     object.kind,
                     object.comment,
                     object.cluster_by,
-                    object.row_count.map(|count| count.to_string()).unwrap_or_default(),
-                    object.bytes.map(|bytes| bytes.to_string()).unwrap_or_default(),
-                    object.retention.map(|days| days.to_string()).unwrap_or_default(),
+                    object
+                        .row_count
+                        .map(|count| count.to_string())
+                        .unwrap_or_default(),
+                    object
+                        .bytes
+                        .map(|bytes| bytes.to_string())
+                        .unwrap_or_default(),
+                    object
+                        .retention
+                        .map(|days| days.to_string())
+                        .unwrap_or_default(),
                 ]
             })
             .collect();
@@ -7057,7 +7076,6 @@ impl Engine {
             rows,
         ))
     }
-
 
     /// The objects of one (database, schema): tables, views, and the session's
     /// temporary tables.
@@ -7158,7 +7176,9 @@ impl Engine {
                 cluster_by: properties.cluster_by_display(),
                 row_count: stats.as_ref().and_then(|stats| stats.row_count),
                 bytes: stats.as_ref().and_then(|stats| stats.bytes),
-                retention: properties.data_retention_time_in_days.map(|days| days as i64),
+                retention: properties
+                    .data_retention_time_in_days
+                    .map(|days| days as i64),
                 created_micros: stats
                     .as_ref()
                     .and_then(|stats| stats.created_micros)
@@ -7195,7 +7215,9 @@ impl Engine {
             // "Objects with the same name are only displayed once if no IN clause
             // is used." The survivor is the first in (database, schema, name)
             // order, so the kept row is deterministic.
-            objects.sort_by(|a, b| (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name)));
+            objects.sort_by(|a, b| {
+                (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name))
+            });
             let mut seen = std::collections::HashSet::new();
             objects.retain(|object| seen.insert(object.name.clone()));
         }
@@ -7215,10 +7237,19 @@ impl Engine {
                     object.kind,
                     object.comment,
                     object.cluster_by,
-                    object.row_count.map(|count| count.to_string()).unwrap_or_default(),
-                    object.bytes.map(|bytes| bytes.to_string()).unwrap_or_default(),
+                    object
+                        .row_count
+                        .map(|count| count.to_string())
+                        .unwrap_or_default(),
+                    object
+                        .bytes
+                        .map(|bytes| bytes.to_string())
+                        .unwrap_or_default(),
                     "EMULATOR_USER".to_string(),
-                    object.retention.map(|days| days.to_string()).unwrap_or_default(),
+                    object
+                        .retention
+                        .map(|days| days.to_string())
+                        .unwrap_or_default(),
                     "ROLE".to_string(),
                     "N".to_string(), // is_hybrid
                     "N".to_string(), // is_dynamic
@@ -7567,9 +7598,9 @@ impl Engine {
         use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
 
         let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &view.sql)?;
-        let mut statement = statements.pop().ok_or_else(|| {
-            EmulatorError::Sql("the view definition did not parse".to_string())
-        })?;
+        let mut statement = statements
+            .pop()
+            .ok_or_else(|| EmulatorError::Sql("the view definition did not parse".to_string()))?;
         let columns = match Box::pin(self.planned_columns(session, &mut statement, None)).await {
             Ok((columns, _)) => columns,
             // A view whose body no longer resolves is *invalid*, and Snowflake
@@ -7578,7 +7609,7 @@ impl Engine {
                 return Err(EmulatorError::Sql(format!(
                     "View '{}' is invalid.",
                     view.name.to_uppercase()
-                )))
+                )));
             }
         };
         Ok(columns
@@ -10478,15 +10509,15 @@ fn show_warehouses(session: &Session, pattern: Option<&str>) -> QueryResult {
             String::new(),             // resumed_on
             String::new(),             // updated_on
             "EMULATOR_USER".to_string(),
-            String::new(), // comment
-            "N".to_string(),  // enable_query_acceleration
-            "8".to_string(),  // query_acceleration_max_scale_factor
-            String::new(),    // resource_monitor
-            "0".to_string(),  // actives
-            "0".to_string(),  // pendings
-            "0".to_string(),  // failed
-            "0".to_string(),  // suspended
-            String::new(),    // uuid
+            String::new(),          // comment
+            "N".to_string(),        // enable_query_acceleration
+            "8".to_string(),        // query_acceleration_max_scale_factor
+            String::new(),          // resource_monitor
+            "0".to_string(),        // actives
+            "0".to_string(),        // pendings
+            "0".to_string(),        // failed
+            "0".to_string(),        // suspended
+            String::new(),          // uuid
             "STANDARD".to_string(), // scaling_policy
             "ROLE".to_string(),     // owner_role_type
             String::new(),          // resource_constraint
@@ -10865,7 +10896,9 @@ fn parse_show_warehouses(sql: &str) -> Result<Option<Option<String>>, EmulatorEr
         .strip_prefix('\'')
         .and_then(|pattern| pattern.strip_suffix('\''))
         .ok_or_else(|| {
-            EmulatorError::Sql("SHOW WAREHOUSES LIKE expects a pattern in single quotes".to_string())
+            EmulatorError::Sql(
+                "SHOW WAREHOUSES LIKE expects a pattern in single quotes".to_string(),
+            )
         })?;
     Ok(Some(Some(inner.replace("''", "'"))))
 }

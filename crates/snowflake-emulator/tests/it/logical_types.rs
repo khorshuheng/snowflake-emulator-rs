@@ -20,7 +20,6 @@
 //!
 //! Deviations that remain are collected in `docs/logical-types.md` §8.
 
-
 use crate::common::{Harness, column_names, rows};
 
 /// Assert every `(sql, expected)` case, where `expected` is one row of values.

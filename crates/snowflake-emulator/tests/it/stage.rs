@@ -1696,7 +1696,10 @@ async fn alter_stage_rewrites_the_sidecar() {
             .map(|row| row[3].clone())
             .unwrap_or_default()
     };
-    assert_eq!(value_of(&harness.exec("DESCRIBE STAGE alter_s").await, "TYPE"), "CSV");
+    assert_eq!(
+        value_of(&harness.exec("DESCRIBE STAGE alter_s").await, "TYPE"),
+        "CSV"
+    );
 
     // The sidecar is rewritten in place: the new format replaces the old one, and
     // it survives a restart because the sidecar is what the catalog reloads.
@@ -1705,7 +1708,11 @@ async fn alter_stage_rewrites_the_sidecar() {
         .await;
     let described = harness.exec("DESCRIBE STAGE alter_s").await;
     assert_eq!(value_of(&described, "TYPE"), "JSON");
-    assert_eq!(value_of(&described, "SKIP_HEADER"), "0", "the old options are gone");
+    assert_eq!(
+        value_of(&described, "SKIP_HEADER"),
+        "0",
+        "the old options are gone"
+    );
 
     let mut restarted = harness.restart().await;
     let after_restart = restarted.exec("DESCRIBE STAGE alter_s").await;
