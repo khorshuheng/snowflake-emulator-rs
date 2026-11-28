@@ -1107,8 +1107,7 @@ fn copy_source_files(
         return Ok(files);
     }
     if pattern.is_some() {
-        let entries =
-            crate::engine::stage::staged_file_names(&stage.directory, pattern.map(String::as_str))?;
+        let entries = crate::engine::stage::selected_files(stage, pattern.map(String::as_str))?;
         return Ok(entries
             .into_iter()
             .filter(|(name, _)| format.file_type.matches_file(name))

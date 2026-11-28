@@ -287,6 +287,56 @@ async fn put_list_copy_get_remove_roundtrip() {
     assert_eq!(rows(&counted), vec![vec!["4".to_string()]]);
 }
 
+/// A stage path is a name prefix, not a directory: `@stage/data_1` selects
+/// `data_10.csv` as well as `data_1.csv`. "`<path>` is an optional case-sensitive
+/// path for files in the cloud storage location (i.e. files have names that begin
+/// with a common string)" — `sql-reference/sql/list`, with the same wording on the
+/// `COPY INTO` page, which spells out that the path "performs a prefix match".
+#[tokio::test]
+async fn a_stage_path_is_a_name_prefix() {
+    let mut harness = Harness::new().await;
+    let source_dir = harness.dir.path().join("prefix_incoming");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    write_csv(&source_dir.join("data_1.csv"), "id,name\n1,alpha\n");
+    write_csv(&source_dir.join("data_10.csv"), "id,name\n10,beta\n");
+
+    harness
+        .exec("CREATE TABLE prefix_load (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness
+        .exec("CREATE STAGE prefix_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let put = harness
+        .exec(&format!(
+            "PUT file://{}/*.csv @prefix_stage AUTO_COMPRESS=FALSE",
+            source_dir.display()
+        ))
+        .await;
+    // The driver performs the upload: copy every source the payload lists.
+    let stage_location = location(&put);
+    for source in extra(&put)["src_locations"].as_array().unwrap() {
+        let source = PathBuf::from(source.as_str().unwrap());
+        std::fs::copy(&source, stage_location.join(source.file_name().unwrap())).unwrap();
+    }
+
+    // The prefix selects both files, and each is named relative to the stage root
+    // rather than under the prefix.
+    let list = harness.exec("LIST @prefix_stage/data_1").await;
+    assert_eq!(
+        file_list(&list),
+        vec!["PREFIX_STAGE/data_1.csv", "PREFIX_STAGE/data_10.csv"]
+    );
+
+    let copied = harness
+        .exec("COPY INTO prefix_load FROM @prefix_stage/data_1")
+        .await;
+    assert_eq!(rows(&copied).len(), 2, "both files are staged for the load");
+    let selected = harness
+        .exec("SELECT name FROM prefix_load ORDER BY id")
+        .await;
+    assert_eq!(rows(&selected), vec![vec!["alpha"], vec!["beta"]]);
+}
+
 #[tokio::test]
 async fn copy_into_parquet_matches_columns_by_name() {
     let mut harness = Harness::new().await;
