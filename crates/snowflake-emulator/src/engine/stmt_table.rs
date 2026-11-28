@@ -216,7 +216,9 @@ impl Engine {
             let Statement::Query(mut query) = statement else {
                 unreachable!("a CREATE TABLE AS query rewrites to a query")
             };
-            self.rewrite_set_expr(session, &mut query.body).await?;
+            let scope = select_rewrite::scope_for_query(session, &query).await;
+            self.rewrite_set_expr(session, &mut query.body, &scope)
+                .await?;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(

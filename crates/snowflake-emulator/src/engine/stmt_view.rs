@@ -14,6 +14,7 @@ impl Engine {
         session: &mut Session,
         create: &datafusion::sql::sqlparser::ast::CreateView,
         request: &ExecuteRequest<'_>,
+        recursive_view: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let _ = request;
         if create.materialized {
@@ -52,11 +53,24 @@ impl Engine {
         // Validate the body and learn its column names without running it: the
         // rewrite resolves every row source of the view, so an unknown table or
         // column is reported here, and the view stays late-bound.
-        //
+        let mut query = (*create.query).clone();
+        // A recursive view is stored as the recursive CTE it stands for, so the
+        // rest of creation (column derivation, qualification, validation) sees an
+        // ordinary body that reads a CTE.
+        if recursive_view {
+            // The CTE maps its columns by position, and the rest of the engine
+            // addresses a quoted name by its lower-case storage form, so the
+            // wrapper is built from that form rather than the spelling.
+            let columns = create
+                .columns
+                .iter()
+                .map(|column| column.name.value.to_lowercase())
+                .collect::<Vec<_>>();
+            query = select_rewrite::recursive_view_body(&name, &columns, query)?;
+        }
         // The body is qualified to the view's own schema, as Snowflake resolves a
         // view's unqualified references against the schema that holds the view
         // rather than the caller's.
-        let mut query = (*create.query).clone();
         select_rewrite::qualify_view_tables(&mut query, &database, &schema);
         // The user's own aliases, before any rewrite invents one.
         let alias_display = crate::model::ident::alias_display_in_query(&query);
@@ -66,6 +80,8 @@ impl Engine {
         // Snowflake would reject at creation fails here too. The stored text is
         // the one captured above, so the view stays exactly as written.
         self.rewrite_statement_sql(session, &sql).await?;
+        // Kept for the type pass below, which records the same body's types.
+        let validated_query = query.clone();
         let mut statement = Statement::Query(Box::new(query));
         let registered =
             Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
@@ -127,7 +143,8 @@ impl Engine {
         // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
         // (a catalog-side view) has no planner to derive them from the body.
         // `columns` is already computed, so this only needs the types.
-        let mut type_query = (*create.query).clone();
+        // The same body, so a recursive view's types come from its wrapper.
+        let mut type_query = validated_query;
         select_rewrite::qualify_view_tables(&mut type_query, &database, &schema);
         let mut type_statement = Statement::Query(Box::new(type_query));
         let (typed, _) = Box::pin(self.planned_columns(session, &mut type_statement, None)).await?;

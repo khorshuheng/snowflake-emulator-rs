@@ -74,7 +74,8 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn cte(&self, name: &str) -> Option<&Vec<String>> {
+    /// Columns of the `WITH` binding `name`, matched case-insensitively.
+    pub fn cte_columns(&self, name: &str) -> Option<&Vec<String>> {
         self.ctes.get(&name.to_lowercase())
     }
 
@@ -331,19 +332,24 @@ fn rewrite_query<'a>(
         let mut scope = outer_scope.clone();
         if let Some(with) = query.with.as_mut() {
             for cte in &mut with.cte_tables {
+                let name = cte.alias.name.value.clone();
+                let declared = declared_cte_columns(cte);
+                // A CTE with a column list can refer to itself
+                // (`WITH RECURSIVE r (n) AS (... FROM r ...)`, which is also how a
+                // recursive view is stored), so its own name is in scope while its
+                // body is rewritten. Without a column list the columns are only
+                // known after the body has been rewritten.
+                if !declared.is_empty() {
+                    scope.ctes.insert(name.to_lowercase(), declared.clone());
+                }
                 rewrite_query(session, &mut cte.query, &scope).await?;
                 name_output_columns(&mut cte.query.body);
-                let name = cte.alias.name.value.clone();
-                let columns = if cte.alias.columns.is_empty() {
+                let columns = if declared.is_empty() {
                     query_output_columns(session, &cte.query, &scope)
                         .await
                         .unwrap_or_default()
                 } else {
-                    cte.alias
-                        .columns
-                        .iter()
-                        .map(|column| column.name.value.clone())
-                        .collect()
+                    declared
                 };
                 scope.ctes.insert(name.to_lowercase(), columns);
             }
@@ -1663,6 +1669,199 @@ async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
 // Views
 // ---------------------------------------------------------------------------
 
+/// The body of a `CREATE RECURSIVE VIEW`, as the recursive CTE it stands for.
+///
+/// `CREATE RECURSIVE VIEW v (a, b) AS (anchor UNION ALL recursive)` is documented
+/// as a view whose body may name the view itself (`sql-reference/sql/create-view`,
+/// "Recursive views"), which is exactly a recursive CTE over the view's name:
+///
+/// ```sql
+/// CREATE VIEW v (a, b) AS (
+///   WITH RECURSIVE v (a, b) AS (anchor UNION ALL recursive) SELECT * FROM v
+/// )
+/// ```
+///
+/// Two normalisations make the recursion plan:
+///
+/// * the recursive branch's projections are renamed to the declared columns. The
+///   CTE maps its columns by position anyway, and the planner takes the recursive
+///   term's output names from that projection: a bare `t.col` there makes the
+///   union's schema ambiguous (`Schema contains qualified field name t.col and
+///   unqualified field name col`).
+/// * a bare `NULL` in the anchor branch is rejected rather than run. The planner
+///   types a recursive column from the anchor alone, so `SELECT NULL … UNION ALL
+///   SELECT t.id …` would return NULL for every row instead of failing.
+pub fn recursive_view_body(
+    view: &str,
+    columns: &[String],
+    query: Query,
+) -> Result<Query, EmulatorError> {
+    if columns.is_empty() {
+        return Err(EmulatorError::Unsupported(format!(
+            "a recursive view needs a column list: CREATE RECURSIVE VIEW {view} (a, b) AS …"
+        )));
+    }
+    // `AS ( … )` arrives as a nested query; the CTE that replaces it is that
+    // query, so a `WITH` of the view's own survives. Which side of the nesting
+    // the parser puts that `WITH` on depends on the body (`… AS ( WITH … SELECT …
+    // UNION ALL … )` keeps it outside), so both are carried over.
+    let Query {
+        with,
+        body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = query;
+    let mut inner = match *body {
+        SetExpr::Query(mut inner) => {
+            if inner.with.is_none() {
+                inner.with = with;
+            }
+            *inner
+        }
+        body => Query {
+            with,
+            body: Box::new(body),
+            order_by,
+            limit_clause,
+            fetch,
+            locks,
+            for_clause,
+            settings,
+            format_clause,
+            pipe_operators,
+        },
+    };
+    let (anchor, recursive) = match inner.body.as_mut() {
+        SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left,
+            right,
+        } => (left, right),
+        _ => {
+            return Err(EmulatorError::Sql(format!(
+                "a recursive view's body must be <anchor> UNION ALL <recursive>: \
+                 CREATE RECURSIVE VIEW {view} (…)"
+            )));
+        }
+    };
+    let cte_name = ident::quote(view);
+    // A branch may itself be parenthesised (`AS ((SELECT …) UNION ALL …)`), and
+    // the checks below are per `SELECT`: look through the nesting.
+    if let Some(select) = branch_select(anchor.as_mut()) {
+        for (index, item) in select.projection.iter().enumerate() {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) => expr,
+                SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => continue,
+            };
+            if matches!(expr, Expr::Value(value) if value.value == Value::Null) {
+                let column = columns
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{index}"));
+                return Err(EmulatorError::Unsupported(format!(
+                    "the anchor branch of recursive view '{view}' leaves column '{column}' untyped \
+                     (a bare NULL): cast it (CAST(NULL AS INTEGER)) so the recursive column has a \
+                     type"
+                )));
+            }
+        }
+    }
+    if let Some(select) = branch_select(recursive.as_mut()) {
+        for (index, item) in select.projection.iter_mut().enumerate() {
+            let Some(column) = columns.get(index) else {
+                break;
+            };
+            let column = ident::quote(column);
+            match item {
+                SelectItem::UnnamedExpr(expr) => {
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: column,
+                    };
+                }
+                SelectItem::ExprWithAlias { alias, .. } => *alias = column,
+                _ => {}
+            }
+        }
+    }
+    // A `WITH` written inside the body is hoisted to the wrapper: a CTE declared
+    // inside a recursive CTE is not bound when the recursion is planned.
+    let mut ctes = inner
+        .with
+        .take()
+        .map(|with| with.cte_tables)
+        .unwrap_or_default();
+    let mut outer = plain_select();
+    outer.projection = vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
+    outer.from = vec![TableWithJoins {
+        relation: TableFactor::Table {
+            name: ObjectName::from(vec![cte_name.clone()]),
+            alias: None,
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+            json_path: None,
+            sample: None,
+            index_hints: Vec::new(),
+        },
+        joins: Vec::new(),
+    }];
+    ctes.push(Cte {
+        alias: TableAlias {
+            explicit: false,
+            name: cte_name,
+            columns: columns
+                .iter()
+                .map(|name| TableAliasColumnDef {
+                    name: ident::quote(name),
+                    data_type: None,
+                })
+                .collect(),
+            at: None,
+        },
+        query: Box::new(inner),
+        from: None,
+        materialized: None,
+        closing_paren_token: AttachedToken::empty(),
+    });
+    Ok(Query {
+        with: Some(With {
+            with_token: AttachedToken::empty(),
+            recursive: true,
+            cte_tables: ctes,
+        }),
+        body: Box::new(SetExpr::Select(Box::new(outer))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    })
+}
+
+/// The `SELECT` a branch of a recursive view's body amounts to, looking through
+/// the parentheses the body may wrap it in.
+fn branch_select(branch: &mut SetExpr) -> Option<&mut Select> {
+    match branch {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query) => branch_select(query.body.as_mut()),
+        _ => None,
+    }
+}
+
 /// Replace a reference to a view with the view's own query.
 ///
 /// Views are stored as text and expanded here, so a view sees its base tables as
@@ -1764,6 +1963,14 @@ async fn expand_view(
     let TableFactor::Table { name, alias, .. } = factor else {
         return Ok(false);
     };
+    // A `WITH` binding shadows a view of the same name, which is how a recursive
+    // view is stored: `WITH RECURSIVE v (…) AS (…) SELECT * FROM v`. Expanding the
+    // name against the catalog would expand the view into itself. Only an
+    // unqualified name can be a binding: `db.sch.v` is the view, whatever `v`
+    // names in the enclosing `WITH`.
+    if name.0.len() == 1 && scope.cte_columns(&last_ident_key(name)).is_some() {
+        return Ok(false);
+    }
     let parts = object_name_parts(name);
     let (database, schema, view) = match parts.as_slice() {
         [view] => (
@@ -1805,7 +2012,10 @@ async fn expand_view(
     let mut alias = alias.clone().or_else(|| {
         Some(TableAlias {
             explicit: false,
-            name: Ident::new(last_ident_key(name)),
+            // Quoted: the inlined body is re-serialised for the planner, and a
+            // view whose name is not a bare identifier (`"my view"`) would
+            // otherwise produce a derived-table alias that does not parse.
+            name: ident::quote(&last_ident_key(name)),
             columns: Vec::new(),
             at: None,
         })
@@ -3245,7 +3455,7 @@ pub async fn relation_columns(
             if args.is_some() {
                 return None;
             }
-            let columns = match scope.cte(&last_ident_key(name)) {
+            let columns = match scope.cte_columns(&last_ident_key(name)) {
                 Some(columns) => columns.clone(),
                 None => table_columns(session, name).await?,
             };
@@ -3362,8 +3572,9 @@ pub async fn from_columns(
 pub async fn visible_relation_columns(
     session: &Session,
     factor: &TableFactor,
+    scope: &Scope,
 ) -> Option<Vec<String>> {
-    relation_columns(session, factor, &Scope::default())
+    relation_columns(session, factor, scope)
         .await
         .map(|relation| relation.columns)
 }
@@ -3413,6 +3624,46 @@ async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<Strin
     )
 }
 
+/// The column list a CTE declares explicitly (`WITH c (a, b) AS ...`).
+fn declared_cte_columns(cte: &Cte) -> Vec<String> {
+    cte.alias
+        .columns
+        .iter()
+        .map(|column| column.name.value.clone())
+        .collect()
+}
+
+/// A [`Scope`] holding the `WITH` bindings `query` declares.
+///
+/// The passes that run after the rewrite chain (`TIMEZONE` projection handling)
+/// resolve row sources against the catalog and would otherwise read a table where
+/// the query reads a CTE binding.
+pub async fn scope_for_query(session: &Session, query: &Query) -> Scope {
+    let mut scope = Scope::default();
+    register_query_ctes(session, query, &mut scope).await;
+    scope
+}
+
+/// Register the `WITH` bindings a query declares, in order, so `cte_name2` can
+/// read `cte_name1`'s columns and a binding shadows a table of the same name.
+pub async fn register_query_ctes(session: &Session, query: &Query, scope: &mut Scope) {
+    let Some(with) = query.with.as_ref() else {
+        return;
+    };
+    for cte in &with.cte_tables {
+        let columns = if cte.alias.columns.is_empty() {
+            Box::pin(query_output_columns(session, &cte.query, scope))
+                .await
+                .unwrap_or_default()
+        } else {
+            declared_cte_columns(cte)
+        };
+        scope
+            .ctes
+            .insert(cte.alias.name.value.to_lowercase(), columns);
+    }
+}
+
 /// Columns a view exposes, from its stored definition.
 async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
     let parts = object_name_parts(name);
@@ -3446,6 +3697,14 @@ pub async fn query_output_columns(
     query: &Query,
     scope: &Scope,
 ) -> Option<Vec<String>> {
+    // The query's own `WITH` bindings are visible to its body, and a binding
+    // shadows a table of the same name (`WITH t AS (...) SELECT * FROM t`), so
+    // they are registered here and not only by the rewrite chain: `CREATE VIEW`
+    // derives its column list from the rewritten statement alone, and read those
+    // columns off the table otherwise.
+    let mut scope = scope.clone();
+    Box::pin(register_query_ctes(session, query, &mut scope)).await;
+    let scope = &scope;
     match query.body.as_ref() {
         SetExpr::Select(select) => select_output_columns(session, select, scope).await,
         SetExpr::SetOperation { left, .. } => match left.as_ref() {

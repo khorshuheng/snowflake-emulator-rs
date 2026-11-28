@@ -1,13 +1,15 @@
 //! Text-level rewrites for DDL that sqlparser cannot represent.
 //!
-//! Two Snowflake constructs are lost before the AST is built:
+//! Three Snowflake constructs are lost before the AST is built:
 //!
 //! * `CREATE OR ALTER TABLE` — the parser consumes `OR ALTER` and discards it
 //!   for tables, so the statement is indistinguishable from a plain `CREATE`.
 //! * `CREATE TABLE t (a, b) AS SELECT ...` — a CTAS column list without types,
 //!   which the parser rejects because it insists on a data type per column.
+//! * `CREATE RECURSIVE VIEW` — the parser has no grammar for the `RECURSIVE`
+//!   keyword, and the statement is a self-referencing view, i.e. a recursive CTE.
 //!
-//! Both are recovered from the raw statement text before parsing.
+//! Each is recovered from the raw statement text before parsing.
 
 /// Placeholder type injected into a CTAS column list without types. It is
 /// recognised by `declared_column` and replaced by the query's own type.
@@ -137,6 +139,98 @@ fn starts_with_create_or_alter(statement: &str) -> bool {
         .map(|word| word.to_ascii_uppercase())
         .collect();
     words.len() == 3 && words[0] == "CREATE" && words[1] == "OR" && words[2] == "ALTER"
+}
+
+/// The header words that may stand between `CREATE` and `RECURSIVE`.
+const RECURSIVE_VIEW_HEADER_WORDS: &[&str] = &[
+    "OR",
+    "REPLACE",
+    "SECURE",
+    "TEMPORARY",
+    "TEMP",
+    "VOLATILE",
+    "LOCAL",
+    "GLOBAL",
+];
+
+/// Rewrite `CREATE [OR REPLACE] [SECURE] RECURSIVE VIEW …` into the same statement
+/// without the keyword, which is all `sqlparser` needs to parse it.
+///
+/// The statement is documented (`sql-reference/sql/create-view`, "Recursive
+/// views") and means a view whose body may name the view itself, i.e. a
+/// recursive CTE over the view's name. The wrapper is built from the AST in
+/// `select_rewrite::recursive_view_body`; here only the keyword goes.
+///
+/// ```sql
+/// CREATE RECURSIVE VIEW v (a, b) AS (anchor UNION ALL recursive);
+/// -- parses as
+/// CREATE VIEW v (a, b) AS (anchor UNION ALL recursive);
+/// ```
+pub fn rewrite_create_recursive_view(sql: &str) -> Option<String> {
+    let text = crate::engine::variables::strip_comments(sql);
+    let text = text.trim();
+    let (recursive_start, after_recursive) = recursive_view_header(text)?;
+    Some(format!(
+        "{} {}",
+        text[..recursive_start].trim_end(),
+        text[after_recursive..].trim_start()
+    ))
+}
+
+/// One flag per statement: `true` when the statement was written
+/// `CREATE … RECURSIVE VIEW`. [`rewrite_create_recursive_view`] removes the
+/// keyword before parsing, so the flag has to be carried separately. Returns
+/// `None` if the statement count does not match `expected`, so a flag is never
+/// attached to the wrong statement.
+pub fn create_recursive_view_flags(sql: &str, expected: usize) -> Option<Vec<bool>> {
+    let statements = split_statements(sql)?;
+    if statements.len() != expected {
+        return None;
+    }
+    Some(
+        statements
+            .iter()
+            .map(|statement| {
+                let text = crate::engine::variables::strip_comments(statement);
+                recursive_view_header(text.trim()).is_some()
+            })
+            .collect(),
+    )
+}
+
+/// The byte ranges of `CREATE … RECURSIVE`, when the word after the keyword is
+/// `VIEW`: the start of the keyword, and the offset just past it.
+fn recursive_view_header(text: &str) -> Option<(usize, usize)> {
+    let (word, mut index) = read_word(text, 0)?;
+    if !word.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    loop {
+        let start = skip_spaces(text, index);
+        let (word, next) = read_word(text, start)?;
+        let upper = word.to_ascii_uppercase();
+        if upper == "RECURSIVE" {
+            let after = skip_spaces(text, next);
+            let (keyword, _) = read_word(text, after)?;
+            return keyword
+                .eq_ignore_ascii_case("VIEW")
+                .then_some((start, next));
+        }
+        if !RECURSIVE_VIEW_HEADER_WORDS.contains(&upper.as_str()) {
+            return None;
+        }
+        index = next;
+    }
+}
+
+/// The offset of the first non-whitespace character at or after `index`.
+fn skip_spaces(text: &str, index: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = index;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index
 }
 
 /// Rewrite `DESC[RIBE] VIEW <name>` into the `DESCRIBE TABLE` spelling.
@@ -950,6 +1044,43 @@ mod tests {
         assert!(rewrite_alter_set("ALTER TABLE t ADD COLUMN a INT").is_none());
         assert!(rewrite_alter_set("ALTER TABLE t ALTER COLUMN a SET DEFAULT 1").is_none());
         assert!(rewrite_alter_set("SELECT 1").is_none());
+    }
+
+    #[test]
+    fn drops_the_recursive_view_keyword_and_recovers_the_flag() {
+        assert_eq!(
+            rewrite_create_recursive_view(
+                "CREATE RECURSIVE VIEW v (a, b) AS (SELECT 1 UNION ALL SELECT a FROM v)"
+            )
+            .as_deref(),
+            Some("CREATE VIEW v (a, b) AS (SELECT 1 UNION ALL SELECT a FROM v)")
+        );
+        assert_eq!(
+            rewrite_create_recursive_view(
+                "create or replace secure recursive view \"My View\" (a) as (select 1)"
+            )
+            .as_deref(),
+            Some("create or replace secure view \"My View\" (a) as (select 1)")
+        );
+        // Everything else is left alone.
+        assert!(rewrite_create_recursive_view("CREATE VIEW v AS SELECT 1").is_none());
+        assert!(
+            rewrite_create_recursive_view("CREATE RECURSIVE TABLE t (a INT)").is_none(),
+            "RECURSIVE without VIEW is not a recursive view"
+        );
+        assert!(rewrite_create_recursive_view("SELECT 1").is_none());
+
+        assert_eq!(
+            create_recursive_view_flags(
+                "CREATE RECURSIVE VIEW v (a) AS (SELECT 1); CREATE VIEW w AS SELECT 1",
+                2
+            ),
+            Some(vec![true, false])
+        );
+        // A flag is never attached to the wrong statement.
+        assert!(
+            create_recursive_view_flags("CREATE RECURSIVE VIEW v (a) AS (SELECT 1)", 2).is_none()
+        );
     }
 
     #[test]
