@@ -464,6 +464,7 @@ impl Engine {
             clone_clause,
             add_column_if_not_exists,
             transaction_name,
+            source_named,
             ..
         } = text;
         let clone_clause = clone_clause.as_deref();
@@ -517,12 +518,12 @@ impl Engine {
                 .await
             }
             Statement::CreateTable(create) => {
-                self.create_table(session, create, request, clone_clause)
+                self.create_table(session, create, request, clone_clause, *source_named)
                     .await
             }
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
             Statement::CreateView(create) => {
-                self.create_view(session, create, request, *recursive_view)
+                self.create_view(session, create, request, *recursive_view, *source_named)
                     .await
             }
             Statement::List(staging) => {

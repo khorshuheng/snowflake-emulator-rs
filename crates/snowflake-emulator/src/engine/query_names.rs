@@ -529,9 +529,9 @@ fn is_internal_name(name: &str) -> bool {
 /// Live folds more than identifiers — `SELECT 'hello world'` reports
 /// `'HELLO WORLD'`, `select upper('a')` reports `UPPER('A')` and a quoted
 /// identifier is reported as `"WEIRD COL"` — so the whole rendering is folded,
-/// not just its identifier parts. The whitespace is the parser's re-rendering
-/// rather than the source's (`SELECT 1+1` reports `1 + 1`, live reports `1+1`),
-/// because the statement the planner sees has been rewritten.
+/// not just its identifier parts. This sees a projection the planner re-rendered;
+/// one that came straight from a statement's text keeps the source's own spacing,
+/// because [`super::source_text`] names it before any rewrite.
 pub(crate) fn expression_text(expr: &Expr) -> String {
     expr.to_string().to_uppercase()
 }

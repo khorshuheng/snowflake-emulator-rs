@@ -221,7 +221,9 @@ async fn column_position_reads_the_from_columns() {
     let result = harness
         .exec("SELECT $2 FROM employee_table ORDER BY $2")
         .await;
-    assert_eq!(column_names(&result), vec!["LAST_NAME"]);
+    // Live reports the positional reference as written; the value is still the
+    // column it resolves to.
+    assert_eq!(column_names(&result), vec!["$2"]);
     assert_eq!(
         rows(&result)
             .into_iter()
@@ -461,7 +463,8 @@ async fn generator_and_identifier_are_queryable() {
     let result = harness
         .exec("SELECT SEQ4() FROM TABLE(GENERATOR(ROWCOUNT => 3))")
         .await;
-    assert_eq!(column_names(&result), vec!["SEQ4"]);
+    // Live names the generator function by its call text.
+    assert_eq!(column_names(&result), vec!["SEQ4()"]);
     assert_eq!(rows(&result), vec![vec!["0"], vec!["1"], vec!["2"]]);
 
     let result = harness
@@ -2275,8 +2278,8 @@ async fn percentile_window_forms_match_the_aggregate_form() {
     // (`functions/percentile_cont`), linear interpolation between neighbours.
     let result = harness
         .exec(
-            "SELECT id, PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v) \
-             OVER (PARTITION BY g) FROM spread ORDER BY id",
+            "SELECT id, PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY g) \
+             FROM spread ORDER BY id",
         )
         .await;
     assert_eq!(
@@ -2702,10 +2705,17 @@ async fn a_top_level_expression_is_named_after_its_text() {
         assert_eq!(column_names(&result), expected, "{sql}");
     }
 
-    // The whitespace is the parser's re-rendering, not the source's: live keeps
-    // the text exactly (`SELECT 1+1` reports `1+1`, `1    +   1` as written).
+    // The whitespace is the source's, as live keeps it: `SELECT 1+1` reports
+    // `1+1`, and what was written between the operands stays written.
     let result = harness.exec("SELECT   1   +   1").await;
-    assert_eq!(column_names(&result), vec!["1 + 1"]);
+    assert_eq!(column_names(&result), vec!["1   +   1"]);
+    let result = harness.exec("SELECT 1+1").await;
+    assert_eq!(column_names(&result), vec!["1+1"]);
+    // A row source keeps the source's spacing as well.
+    let result = harness
+        .exec("SELECT * FROM (SELECT v  +  1 FROM named) q")
+        .await;
+    assert_eq!(column_names(&result), vec!["V  +  1"]);
 }
 
 #[tokio::test]

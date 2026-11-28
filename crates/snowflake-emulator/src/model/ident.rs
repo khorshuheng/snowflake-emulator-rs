@@ -74,7 +74,9 @@ pub fn alias_display_in_query(query: &Query) -> HashMap<String, String> {
 /// Keyed by the *storage* spelling (lower-cased), because that is what the plan
 /// and a view's column list carry. A quoted alias keeps its case
 /// (`SELECT 1 AS "Mixed Case"` → `Mixed Case`) and an unquoted one is folded
-/// (`SELECT 1 AS mixed` → `MIXED`) — [`display_ident`] is the rule.
+/// (`SELECT 1 AS mixed` → `MIXED`) — [`display_ident`] is the rule. A projection
+/// `engine::source_text` named after its own expression is an alias here too, and
+/// its spelling is already the one Snowflake reports.
 ///
 /// Every `SELECT` is walked, not just the top one: an alias inside a derived table
 /// or a view body is still an output label, and both reach the wire through the

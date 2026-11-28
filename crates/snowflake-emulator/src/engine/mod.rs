@@ -92,6 +92,7 @@ pub mod session;
 mod set_operations;
 mod show_parameters;
 mod show_scope;
+mod source_text;
 mod stage;
 mod stage_file_format;
 mod stage_reader;
@@ -242,6 +243,10 @@ pub(crate) struct StatementText {
     add_column_if_not_exists: Vec<String>,
     /// The `NAME` of a `BEGIN`.
     transaction_name: Option<String>,
+    /// Whether the outermost query projected an unaliased expression, which
+    /// `source_text` has since named: `CREATE TABLE … AS` and `CREATE VIEW` need
+    /// the names and demand them.
+    source_named: bool,
 }
 
 pub struct ExecuteRequest<'a> {
@@ -574,13 +579,20 @@ impl Engine {
             // `CREATE RECURSIVE VIEW` has no `sqlparser` grammar either; it is
             // rewritten into the self-referencing CTE it stands for.
             let piece = ddl_rewrite::rewrite_create_recursive_view(&piece).unwrap_or(piece);
+            // The text each statement was parsed from: its spans point into it, so
+            // it is also what a projection's own text is read back from.
+            let mut source = std::borrow::Cow::Borrowed(piece.as_str());
             let parsed = match Parser::parse_sql(&dialect, &piece) {
                 Ok(parsed) => parsed,
                 Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&piece) {
                     // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
                     // rewrite adds a placeholder type so the statement can be parsed.
-                    Some(rewritten) => Parser::parse_sql(&dialect, &rewritten)
-                        .map_err(|_| EmulatorError::Parser(original))?,
+                    Some(rewritten) => {
+                        let parsed = Parser::parse_sql(&dialect, &rewritten)
+                            .map_err(|_| EmulatorError::Parser(original))?;
+                        source = std::borrow::Cow::Owned(rewritten);
+                        parsed
+                    }
                     None => return Err(EmulatorError::Parser(original)),
                 },
             };
@@ -593,8 +605,12 @@ impl Engine {
             let recursive =
                 ddl_rewrite::create_recursive_view_flags(&written, count).unwrap_or_default();
             let clones = ddl_rewrite::clone_time_travel_clauses(&piece, count).unwrap_or_default();
-            for (index, statement) in parsed.into_iter().enumerate() {
+            for (index, mut statement) in parsed.into_iter().enumerate() {
+                // The column name Snowflake reports for an unaliased expression is
+                // its source text, which only the token stream still has.
+                let source_named = source_text::name_from_source(&source, &mut statement);
                 texts.push(StatementText {
+                    source_named,
                     or_alter: flags.get(index).copied().unwrap_or(false),
                     recursive_view: recursive.get(index).copied().unwrap_or(false),
                     clone_clause: clones.get(index).cloned().flatten(),
