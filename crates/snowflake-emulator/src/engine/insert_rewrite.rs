@@ -74,6 +74,10 @@ pub async fn rewrite_insert_tz(
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
+    // The source's own `WITH` bindings decide whether a row source is a CTE or
+    // the catalog table of the same name, which is what the wildcard expansion
+    // below resolves against.
+    let scope = super::select_rewrite::scope_for_query(session, source).await;
     match source.body.as_mut() {
         SetExpr::Values(values) => {
             let decoded = decode_bindings(bindings)?;
@@ -129,7 +133,7 @@ pub async fn rewrite_insert_tz(
                 })
                 .map(|(index, column)| (index, format!("{HIDDEN_OFFSET_PREFIX}{}", column.name)))
                 .collect::<Vec<_>>();
-            rewrite_insert_source(engine, session, body, &positions).await?;
+            rewrite_insert_source(engine, session, body, &positions, &scope).await?;
             insert.columns = target_names
                 .iter()
                 .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
@@ -149,16 +153,23 @@ async fn rewrite_insert_source(
     session: &Session,
     body: &mut SetExpr,
     positions: &[(usize, String)],
+    scope: &super::select_rewrite::Scope,
 ) -> Result<(), EmulatorError> {
     if let SetExpr::SetOperation { left, right, .. } = body {
-        Box::pin(rewrite_insert_source(engine, session, left, positions)).await?;
-        Box::pin(rewrite_insert_source(engine, session, right, positions)).await?;
+        Box::pin(rewrite_insert_source(
+            engine, session, left, positions, scope,
+        ))
+        .await?;
+        Box::pin(rewrite_insert_source(
+            engine, session, right, positions, scope,
+        ))
+        .await?;
         crate::engine::tz_rewrite::normalize_union_distinct(body);
         return Ok(());
     }
     match body {
         SetExpr::Select(select) => {
-            let context = engine.tz_context_for_select(session, select).await;
+            let context = engine.tz_context_for_select(session, select, scope).await;
             crate::engine::tz_rewrite::rewrite_select_for_insert(
                 select,
                 &context,
@@ -167,11 +178,17 @@ async fn rewrite_insert_source(
             )
         }
         SetExpr::Query(query) => {
+            let mut inner = scope.clone();
+            Box::pin(super::select_rewrite::register_query_ctes(
+                session, query, &mut inner,
+            ))
+            .await;
             Box::pin(rewrite_insert_source(
                 engine,
                 session,
                 &mut query.body,
                 positions,
+                &inner,
             ))
             .await
         }

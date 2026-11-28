@@ -1305,6 +1305,181 @@ async fn view_definitions_are_validated() {
 }
 
 #[tokio::test]
+async fn a_view_body_can_define_and_read_a_cte() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE sales (region VARCHAR, amount INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO sales VALUES ('n', 1), ('n', 2), ('s', 10)")
+        .await;
+
+    // The CTE is read with `*`, which is the documented shape
+    // (`sql-reference/sql/create-view`: "Create a view using a recursive CTE,
+    // and then query the view"): the create statement has to derive the view's
+    // columns from the CTE, not from a base table of the same name.
+    harness
+        .exec(
+            "CREATE OR REPLACE VIEW totals AS \
+             WITH per_region AS (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) \
+             SELECT * FROM per_region",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM totals ORDER BY region").await;
+    assert_eq!(column_names(&result), vec!["REGION", "TOTAL"]);
+    assert_eq!(
+        rows(&result),
+        vec![vec!["n", "3"], vec!["s", "10"]],
+        "a CTE in the view body resolves against the view's own tables"
+    );
+
+    // Late binding holds through the CTE.
+    harness.exec("INSERT INTO sales VALUES ('e', 100)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM totals ORDER BY region").await),
+        vec![vec!["e", "100"], vec!["n", "3"], vec!["s", "10"]]
+    );
+
+    // A CTE in a derived table, and a CTE read from another CTE.
+    harness
+        .exec(
+            "CREATE OR REPLACE VIEW nested AS \
+             WITH first AS (SELECT region, amount FROM sales), \
+                  second AS (SELECT region FROM first WHERE amount > 2) \
+             SELECT * FROM (SELECT region FROM second) q",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM nested ORDER BY region").await),
+        vec![vec!["e"], vec!["s"]]
+    );
+
+    // A CTE whose name is also a table's: the binding wins, in the view body and
+    // in a plain query alike (`sql-reference/constructs/with`).
+    harness
+        .exec(
+            "CREATE OR REPLACE VIEW shadows AS WITH sales AS (SELECT 42 AS x) SELECT * FROM sales",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM shadows").await;
+    assert_eq!(column_names(&result), vec!["X"]);
+    assert_eq!(rows(&result), vec![vec!["42"]]);
+    let result = harness
+        .exec("WITH sales AS (SELECT 42 AS x) SELECT * FROM sales")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["42"]]);
+}
+
+#[tokio::test]
+async fn recursive_views_are_recursive_ctes() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE employees (title VARCHAR, employee_id INTEGER, manager_id INTEGER)",
+        )
+        .await;
+    harness
+        .exec(
+            "INSERT INTO employees VALUES \
+             ('President', 1, NULL), ('VP Engineering', 10, 1), \
+             ('Programmer', 100, 10)",
+        )
+        .await;
+
+    // The documented example: the recursive clause names the view itself
+    // (`sql-reference/sql/create-view`, "Recursive views"). The anchor's NULL is
+    // cast because the planner types the column from the anchor alone.
+    harness
+        .exec(
+            "CREATE RECURSIVE VIEW hierarchy (title, employee_id, manager_id, mgr_id) AS (\n  \
+             SELECT title, employee_id, manager_id, CAST(NULL AS INTEGER) \
+             FROM employees WHERE manager_id IS NULL\n  \
+             UNION ALL\n  \
+             SELECT e.title, e.employee_id, e.manager_id, h.employee_id \
+             FROM employees e INNER JOIN hierarchy h ON h.employee_id = e.manager_id\n)",
+        )
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT * FROM hierarchy ORDER BY employee_id")
+                .await
+        ),
+        vec![
+            vec!["President", "1", "", ""],
+            vec!["VP Engineering", "10", "1", "1"],
+            vec!["Programmer", "100", "10", "10"],
+        ]
+    );
+
+    // The same statement with the flags Snowflake documents around it.
+    harness
+        .exec(
+            "CREATE OR REPLACE SECURE RECURSIVE VIEW IF NOT EXISTS chain (n) AS \
+             (SELECT 1 UNION ALL SELECT n + 1 FROM chain WHERE n < 3)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM chain ORDER BY n").await),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+
+    // An untyped anchor column would make the planner type the whole recursion
+    // from the anchor, so every row below it would come back NULL. It is rejected
+    // instead of answering wrongly (README, Deviations).
+    let error = harness
+        .try_exec(
+            "CREATE RECURSIVE VIEW untyped (title, mgr_id) AS (\n  \
+             SELECT title, NULL FROM employees WHERE manager_id IS NULL\n  \
+             UNION ALL\n  \
+             SELECT e.title, p.employee_id FROM employees e INNER JOIN untyped p \
+             ON p.employee_id = e.manager_id\n)",
+        )
+        .await
+        .expect_err("an untyped anchor column must be rejected");
+    assert!(
+        error.to_string().contains("cast it"),
+        "unexpected error: {error}"
+    );
+
+    // A `WITH` of the view's own moves out of the recursive CTE, which the planner
+    // would not bind, and the flag is recovered per statement, so a batch works.
+    harness
+        .exec(
+            "CREATE TABLE batch_base (n INTEGER); \
+             CREATE RECURSIVE VIEW batch_chain (n) AS (\
+               WITH seed AS (SELECT 1 AS n) SELECT n FROM seed \
+               UNION ALL SELECT n + 1 FROM batch_chain WHERE n < 2)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM batch_chain ORDER BY n").await),
+        vec![vec!["1"], vec!["2"]]
+    );
+
+    // The view is replaced like any other, and a column list that disagrees with
+    // the body is still rejected at creation.
+    harness
+        .exec(
+            "CREATE OR REPLACE RECURSIVE VIEW chain (n) AS \
+             (SELECT 1 UNION ALL SELECT n + 1 FROM chain WHERE n < 2)",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM chain ORDER BY n").await),
+        vec![vec!["1"], vec!["2"]]
+    );
+    let error = harness
+        .try_exec(
+            "CREATE RECURSIVE VIEW broken (a, b) AS \
+             (SELECT 1 UNION ALL SELECT n + 1 FROM broken WHERE n < 2)",
+        )
+        .await
+        .expect_err("a mismatched column list must be rejected");
+    assert!(error.to_string().contains("columns"), "{error}");
+}
+
+#[tokio::test]
 async fn views_survive_a_restart() {
     let mut harness = Harness::new().await;
     harness

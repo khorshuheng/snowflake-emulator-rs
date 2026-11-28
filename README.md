@@ -972,6 +972,17 @@ written, an unquoted alias folded to upper case, an unaliased column with its
 source's spelling. Views appear in `SHOW TABLES` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
+A view body may use a `WITH` clause (`sql-reference/constructs/with`): the bindings
+are resolved when the view is created and again each time it is expanded, and a
+binding shadows a base table of the same name, as it does in Snowflake.
+`CREATE RECURSIVE VIEW v (a, b) AS (anchor UNION ALL recursive)` is stored as the
+recursive CTE it stands for — `WITH RECURSIVE v (a, b) AS (…) SELECT * FROM v` —
+so the body may name the view itself (`sql-reference/sql/create-view`, "Recursive
+views"). The column list is required, and the anchor branch's columns must be
+typed: the planner takes the recursive column's type from the anchor, so a bare
+`NULL` there would answer NULL for every row instead of failing. It is rejected
+with `cast it`; write `CAST(NULL AS INTEGER)`.
+
 Materialized views and `ALTER VIEW` are not implemented.
 
 ## Schema changes and constraints

@@ -203,6 +203,25 @@ pub struct Engine {
     catalog: Arc<CatalogStore>,
 }
 
+/// What a statement's text says that `sqlparser` cannot represent.
+///
+/// The parser drops `OR ALTER`, has no grammar for `CREATE RECURSIVE VIEW` and
+/// keeps none of `CLONE … AT|BEFORE`, `ADD COLUMN IF NOT EXISTS` or `BEGIN … NAME`
+/// in the AST, so each is recovered from the raw statement text and carried here.
+#[derive(Debug, Clone, Default)]
+struct StatementText {
+    /// `CREATE OR ALTER TABLE`.
+    or_alter: bool,
+    /// `CREATE RECURSIVE VIEW`.
+    recursive_view: bool,
+    /// The `AT | BEFORE (…)` clause of a `CREATE … CLONE`.
+    clone_clause: Option<String>,
+    /// The column names of an `ADD COLUMN IF NOT EXISTS`.
+    add_column_if_not_exists: Vec<String>,
+    /// The `NAME` of a `BEGIN`.
+    transaction_name: Option<String>,
+}
+
 pub struct ExecuteRequest<'a> {
     pub sql: &'a str,
     pub bindings: Option<&'a Value>,
@@ -803,18 +822,17 @@ impl Engine {
         // first statement would drop the rest.
         let pieces = dml_rewrite::statement_texts(&normalized);
         let mut statements: Vec<Statement> = Vec::new();
-        // Per statement, aligned with `statements`: the `OR ALTER` recovery, the
-        // `CLONE` Time Travel clause, and the `ADD COLUMN IF NOT EXISTS` names.
-        let mut or_alter_flags: Vec<bool> = Vec::new();
-        let mut clone_clauses: Vec<Option<String>> = Vec::new();
-        let mut add_columns: Vec<Vec<String>> = Vec::new();
+        // Per statement, aligned with `statements`: what the statement text says
+        // and the AST does not (see [`StatementText`]).
+        let mut texts: Vec<StatementText> = Vec::new();
         // One entry per request statement: the range of generated statements and
         // whether they came from a multi-table insert.
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
-        // Per statement, aligned with `statements`: the `NAME` of a `BEGIN`.
-        let mut transaction_names: Vec<Option<String>> = Vec::new();
         for piece in &pieces {
             let start = statements.len();
+            // The text as written, before the parse fixes below: `CREATE RECURSIVE
+            // VIEW` loses its keyword there, and the flag has to be recovered.
+            let written = piece.clone();
             // `UNSET <variable>` has no `sqlparser` grammar (Snowflake's `UNSET`
             // drops a session variable, Postgres' resets a parameter), so it is
             // recognised from the statement text and becomes the engine-internal
@@ -822,10 +840,7 @@ impl Engine {
             if let Some(names) = variables::parse_unset(piece)? {
                 for name in names {
                     statements.push(variables::unset_statement(&name));
-                    or_alter_flags.push(false);
-                    clone_clauses.push(None);
-                    add_columns.push(Vec::new());
-                    transaction_names.push(None);
+                    texts.push(StatementText::default());
                 }
                 piece_ranges.push((start, statements.len(), None));
                 continue;
@@ -839,19 +854,13 @@ impl Engine {
                     variable.push(Ident::new(format!("{SHOW_LIKE_MARKER}{pattern}")));
                 }
                 statements.push(Statement::ShowVariable { variable });
-                or_alter_flags.push(false);
-                clone_clauses.push(None);
-                add_columns.push(Vec::new());
-                transaction_names.push(None);
+                texts.push(StatementText::default());
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
             if let Some(pattern) = parse_show_stages(piece)? {
                 statements.push(show_stages_statement(pattern));
-                or_alter_flags.push(false);
-                clone_clauses.push(None);
-                add_columns.push(Vec::new());
-                transaction_names.push(None);
+                texts.push(StatementText::default());
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
@@ -859,10 +868,7 @@ impl Engine {
             // so the filter is read from the text and the statement is built.
             if let Some(pattern) = variables::parse_show_variables(piece)? {
                 statements.push(variables::show_variables_statement(pattern));
-                or_alter_flags.push(false);
-                clone_clauses.push(None);
-                add_columns.push(Vec::new());
-                transaction_names.push(None);
+                texts.push(StatementText::default());
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
@@ -881,16 +887,16 @@ impl Engine {
             if let Some(split) = dml_rewrite::split(&piece)? {
                 let kind = Some(split.kind);
                 statements.extend(split.statements);
-                or_alter_flags.resize(statements.len(), false);
-                clone_clauses.resize(statements.len(), None);
-                add_columns.resize(statements.len(), Vec::new());
-                transaction_names.resize(statements.len(), None);
+                texts.resize(statements.len(), StatementText::default());
                 piece_ranges.push((start, statements.len(), kind));
                 continue;
             }
             // `DESCRIBE VIEW <name>` has no `sqlparser` grammar; it describes the
             // same object `DESCRIBE TABLE` does.
             let piece = ddl_rewrite::rewrite_describe_view(&piece).unwrap_or(piece);
+            // `CREATE RECURSIVE VIEW` has no `sqlparser` grammar either; it is
+            // rewritten into the self-referencing CTE it stands for.
+            let piece = ddl_rewrite::rewrite_create_recursive_view(&piece).unwrap_or(piece);
             let parsed = match Parser::parse_sql(&dialect, &piece) {
                 Ok(parsed) => parsed,
                 Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&piece) {
@@ -905,15 +911,22 @@ impl Engine {
             // `CLONE`, so both are recovered from the statement text.
             let count = parsed.len();
             let flags = ddl_rewrite::create_or_alter_flags(&piece, count).unwrap_or_default();
+            // `sqlparser` has no grammar for `CREATE RECURSIVE VIEW`, so the
+            // keyword is dropped before parsing and recovered here from the text.
+            let recursive =
+                ddl_rewrite::create_recursive_view_flags(&written, count).unwrap_or_default();
             let clones = ddl_rewrite::clone_time_travel_clauses(&piece, count).unwrap_or_default();
             for (index, statement) in parsed.into_iter().enumerate() {
-                or_alter_flags.push(flags.get(index).copied().unwrap_or(false));
-                clone_clauses.push(clones.get(index).cloned().flatten());
-                add_columns.push(names.get(index).cloned().unwrap_or_default());
-                transaction_names.push(if index == 0 {
-                    transaction_name.clone()
-                } else {
-                    None
+                texts.push(StatementText {
+                    or_alter: flags.get(index).copied().unwrap_or(false),
+                    recursive_view: recursive.get(index).copied().unwrap_or(false),
+                    clone_clause: clones.get(index).cloned().flatten(),
+                    add_column_if_not_exists: names.get(index).cloned().unwrap_or_default(),
+                    transaction_name: if index == 0 {
+                        transaction_name.clone()
+                    } else {
+                        None
+                    },
                 });
                 statements.push(statement);
             }
@@ -1004,10 +1017,7 @@ impl Engine {
             let outcome = Box::pin(self.run_piece(
                 session,
                 &mut statements[start..end],
-                &or_alter_flags[start..end],
-                &clone_clauses[start..end],
-                &add_columns[start..end],
-                &transaction_names[start..end],
+                &texts[start..end],
                 &request,
                 &transient_schemas,
                 kind,
@@ -1162,12 +1172,9 @@ impl Engine {
         statement: &mut Statement,
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
-        or_alter: bool,
-        clone_clause: Option<&str>,
-        add_column_if_not_exists: &[String],
-        transaction_name: Option<&str>,
+        text: &StatementText,
     ) -> Result<QueryResult, EmulatorError> {
-        if or_alter
+        if text.or_alter
             && !request.describe_only
             && let Statement::CreateTable(create) = statement
         {
@@ -1178,16 +1185,9 @@ impl Engine {
         let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
         // Boxed: the statement planner's future is large in debug builds and the
         // chain already holds the parsed statement set.
-        let outcome = Box::pin(self.execute_statement(
-            session,
-            statement,
-            request,
-            transient_schemas,
-            clone_clause,
-            add_column_if_not_exists,
-            transaction_name,
-        ))
-        .await;
+        let outcome =
+            Box::pin(self.execute_statement(session, statement, request, transient_schemas, text))
+                .await;
         stage_tables.cleanup(session);
         outcome
     }
@@ -1198,10 +1198,7 @@ impl Engine {
         &self,
         session: &mut Session,
         statements: &mut [Statement],
-        or_alter_flags: &[bool],
-        clone_clauses: &[Option<String>],
-        add_columns: &[Vec<String>],
-        transaction_names: &[Option<String>],
+        texts: &[StatementText],
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
         kind: Option<dml_rewrite::SplitKind>,
@@ -1239,30 +1236,17 @@ impl Engine {
             // after the substitution, so a value the substitution inserts (a
             // `TIMESTAMP_NTZ` cast, for example) is normalised like a written one.
             num_rewrite::rewrite_statement(statement)?;
-            let or_alter = or_alter_flags.get(offset).copied().unwrap_or(false);
-            let clone_clause = clone_clauses
-                .get(offset)
-                .and_then(|clause| clause.as_deref());
-            let add_column = add_columns.get(offset).map(Vec::as_slice).unwrap_or(&[]);
-            let transaction_name = transaction_names
-                .get(offset)
-                .and_then(|name| name.as_deref());
+            let default_text = StatementText::default();
+            let text = texts.get(offset).unwrap_or(&default_text);
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {
-                self.lock_statement(session, statement, or_alter).await?
+                self.lock_statement(session, statement, text.or_alter)
+                    .await?
             };
-            let result = Box::pin(self.run_statement(
-                session,
-                statement,
-                request,
-                transient_schemas,
-                or_alter,
-                clone_clause,
-                add_column,
-                transaction_name,
-            ))
-            .await?;
+            let result =
+                Box::pin(self.run_statement(session, statement, request, transient_schemas, text))
+                    .await?;
             results.push(result);
         }
         Ok(results)
@@ -1514,10 +1498,7 @@ impl Engine {
                     insert_statement,
                     request,
                     transient_schemas,
-                    false,
-                    None,
-                    &[],
-                    None,
+                    &StatementText::default(),
                 ))
                 .await?;
                 let deleted =
@@ -1530,10 +1511,7 @@ impl Engine {
                     insert_statement,
                     request,
                     transient_schemas,
-                    false,
-                    None,
-                    &[],
-                    None,
+                    &StatementText::default(),
                 ))
                 .await?;
                 let deleted = self
@@ -1552,10 +1530,7 @@ impl Engine {
                     delete_statement,
                     request,
                     transient_schemas,
-                    false,
-                    None,
-                    &[],
-                    None,
+                    &StatementText::default(),
                 ))
                 .await?;
                 let inserted = Box::pin(self.run_statement(
@@ -1563,10 +1538,7 @@ impl Engine {
                     insert_statement,
                     request,
                     transient_schemas,
-                    false,
-                    None,
-                    &[],
-                    None,
+                    &StatementText::default(),
                 ))
                 .await?;
                 Ok(Some((deleted, inserted)))
@@ -1650,10 +1622,17 @@ impl Engine {
         statement: &Statement,
         request: &ExecuteRequest<'_>,
         transient_schemas: &std::collections::HashSet<String>,
-        clone_clause: Option<&str>,
-        add_column_if_not_exists: &[String],
-        transaction_name: Option<&str>,
+        text: &StatementText,
     ) -> Result<QueryResult, EmulatorError> {
+        let StatementText {
+            recursive_view,
+            clone_clause,
+            add_column_if_not_exists,
+            transaction_name,
+            ..
+        } = text;
+        let clone_clause = clone_clause.as_deref();
+        let transaction_name = transaction_name.as_deref();
         // `INTERSECT` and `MINUS`/`EXCEPT` take no `ALL` or `BY NAME` in
         // Snowflake's grammar (`sql-reference/operators-query`); DataFusion
         // would happily run them.
@@ -1707,7 +1686,10 @@ impl Engine {
                     .await
             }
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
-            Statement::CreateView(create) => self.create_view(session, create, request).await,
+            Statement::CreateView(create) => {
+                self.create_view(session, create, request, *recursive_view)
+                    .await
+            }
             Statement::List(staging) => {
                 self.list_stage(session, &staging.stage, staging.pattern.as_ref())
                     .await
@@ -2050,6 +2032,7 @@ impl Engine {
         session: &mut Session,
         create: &datafusion::sql::sqlparser::ast::CreateView,
         request: &ExecuteRequest<'_>,
+        recursive_view: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let _ = request;
         if create.materialized {
@@ -2089,10 +2072,21 @@ impl Engine {
         // rewrite resolves every row source of the view, so an unknown table or
         // column is reported here, and the view stays late-bound.
         //
+        let mut query = (*create.query).clone();
+        // A recursive view is stored as the recursive CTE it stands for, so the
+        // rest of creation (column derivation, qualification, validation) sees an
+        // ordinary body that reads a CTE.
+        if recursive_view {
+            let columns = create
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            query = select_rewrite::recursive_view_body(&name, &columns, query)?;
+        }
         // The body is qualified to the view's own schema, as Snowflake resolves a
         // view's unqualified references against the schema that holds the view
         // rather than the caller's.
-        let mut query = (*create.query).clone();
         select_rewrite::qualify_view_tables(&mut query, &database, &schema);
         // The user's own aliases, before any rewrite invents one.
         let alias_display = crate::model::ident::alias_display_in_query(&query);
@@ -2102,6 +2096,8 @@ impl Engine {
         // Snowflake would reject at creation fails here too. The stored text is
         // the one captured above, so the view stays exactly as written.
         self.rewrite_statement_sql(session, &sql).await?;
+        // Kept for the type pass below, which records the same body's types.
+        let validated_query = query.clone();
         let mut statement = Statement::Query(Box::new(query));
         let registered =
             Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
@@ -2163,7 +2159,8 @@ impl Engine {
         // The column types are recorded because `INFORMATION_SCHEMA.COLUMNS`
         // (a catalog-side view) has no planner to derive them from the body.
         // `columns` is already computed, so this only needs the types.
-        let mut type_query = (*create.query).clone();
+        // The same body, so a recursive view's types come from its wrapper.
+        let mut type_query = validated_query;
         select_rewrite::qualify_view_tables(&mut type_query, &database, &schema);
         let mut type_statement = Statement::Query(Box::new(type_query));
         let (typed, _) = Box::pin(self.planned_columns(session, &mut type_statement, None)).await?;
@@ -3437,7 +3434,9 @@ impl Engine {
             let Statement::Query(mut query) = statement else {
                 unreachable!("a CREATE TABLE AS query rewrites to a query")
             };
-            self.rewrite_set_expr(session, &mut query.body).await?;
+            let scope = select_rewrite::scope_for_query(session, &query).await;
+            self.rewrite_set_expr(session, &mut query.body, &scope)
+                .await?;
             crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(
@@ -5526,28 +5525,38 @@ impl Engine {
         let Statement::Query(query) = statement else {
             return Ok(());
         };
-        self.rewrite_set_expr(session, &mut query.body).await
+        let scope = select_rewrite::scope_for_query(session, query).await;
+        self.rewrite_set_expr(session, &mut query.body, &scope)
+            .await
     }
 
     async fn rewrite_set_expr(
         &self,
         session: &Session,
         body: &mut SetExpr,
+        scope: &select_rewrite::Scope,
     ) -> Result<(), EmulatorError> {
         if let SetExpr::SetOperation { left, right, .. } = body {
-            Box::pin(self.rewrite_set_expr(session, left)).await?;
-            Box::pin(self.rewrite_set_expr(session, right)).await?;
+            Box::pin(self.rewrite_set_expr(session, left, scope)).await?;
+            Box::pin(self.rewrite_set_expr(session, right, scope)).await?;
             tz_rewrite::normalize_set_operation(body);
             return Ok(());
         }
         match body {
             SetExpr::Select(select) => {
-                let context = self.tz_context_for_select(session, select).await;
+                let context = self.tz_context_for_select(session, select, scope).await;
                 tz_rewrite::rewrite_select(select, &context);
                 Ok(())
             }
             SetExpr::Query(query) => {
-                Box::pin(self.rewrite_set_expr(session, &mut query.body)).await
+                // A nested query brings its own `WITH` bindings, so a name bound
+                // there is not read as the catalog table of the same name.
+                let mut inner = scope.clone();
+                Box::pin(select_rewrite::register_query_ctes(
+                    session, query, &mut inner,
+                ))
+                .await;
+                Box::pin(self.rewrite_set_expr(session, &mut query.body, &inner)).await
             }
             _ => Ok(()),
         }
@@ -5559,6 +5568,7 @@ impl Engine {
         &self,
         session: &Session,
         select: &datafusion::sql::sqlparser::ast::Select,
+        scope: &select_rewrite::Scope,
     ) -> tz_rewrite::TzContext {
         let context = tz_context(session);
         if select.from.len() != 1 || !select.from[0].joins.is_empty() {
@@ -5569,6 +5579,15 @@ impl Engine {
         let Some((table_key, name)) = row_source_identity(&select.from[0].relation) else {
             return context;
         };
+        // A row source bound by `WITH` is not the catalog table of the same name:
+        // its offsets would have to come from the CTE's own body, which this pass
+        // does not visit, so it is left alone rather than expanded from the table.
+        if scope
+            .cte_columns(&ast_helpers::last_ident_key(&name))
+            .is_some()
+        {
+            return context;
+        }
         let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
             return context;
         };
@@ -5587,7 +5606,7 @@ impl Engine {
         // For an aliased derived table that is the subquery's own projection, not
         // the base table's catalog columns.
         let visible_columns =
-            select_rewrite::visible_relation_columns(session, &select.from[0].relation)
+            select_rewrite::visible_relation_columns(session, &select.from[0].relation, scope)
                 .await
                 .unwrap_or_default();
         tz_rewrite::TzContext {
