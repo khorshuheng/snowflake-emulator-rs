@@ -649,9 +649,9 @@ mod tests {
         assert_eq!(canonicalise_numbers("1e999999999"), "1e999999999");
     }
 
-    /// Stripping leading zeros must stay linear: a zero-padded number is
-    /// ordinary JSON, and a 20 000-digit one used to take a second per pass
-    /// because each zero was removed from the front of a buffer.
+    /// Stripping leading zeros must stay linear: a zero-padded number is ordinary
+    /// JSON, and removing each zero from the front of a buffer makes a
+    /// 20 000-digit one take a second per pass.
     #[test]
     fn zero_padded_numbers_are_canonicalised_in_linear_time() {
         let zeros = "0".repeat(20_000);

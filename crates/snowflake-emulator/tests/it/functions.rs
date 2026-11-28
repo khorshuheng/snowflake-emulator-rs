@@ -1,7 +1,7 @@
 //! Snowflake function semantics, exercised through the engine.
 //!
-//! These cases used to live in `tests/connector/test_string_functions.py` and
-//! `tests/connector/test_date_time_functions.py`, where every assertion paid an
+//! These cases live here rather than in `tests/connector/`'s string and date-time
+//! suites, where every assertion would pay an
 //! HTTP round trip (~60 ms). The value layer belongs here (~1 ms per case); the
 //! wire types, error mapping, session parameters and file transfer stay in the
 //! Python suite, which is the only place the driver's decoding is exercised.

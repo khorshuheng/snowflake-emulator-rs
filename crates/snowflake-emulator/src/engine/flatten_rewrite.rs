@@ -331,8 +331,8 @@ fn base_table_name(select: &Select) -> Option<String> {
 
 /// Rewrite the `FLATTEN` table functions of one `SELECT`.
 ///
-/// `base_columns` supplies the columns of the single base relation, used to
-/// expand `*` without leaking the generated struct column.
+/// `base_columns` supplies the columns of the single base relation, which is what
+/// expands `*` without leaking the generated struct column.
 pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenContext {
     let (specs, mut base) = match classify(&select.from) {
         Some(result) => result,
@@ -344,8 +344,8 @@ pub fn rewrite_select(select: &mut Select, base_columns: &[String]) -> FlattenCo
 
     // A derived base table without an alias would leave the generated
     // projection's `<alias>.*` unbound ("Invalid qualifier __sf_base"), which
-    // is what `FLATTEN` over an unaliased subquery — including one that
-    // aggregates, e.g. `FLATTEN(INPUT => ARRAY_AGG(x))` — used to hit.
+    // is what `FLATTEN` over an unaliased subquery hits, including one that
+    // aggregates, e.g. `FLATTEN(INPUT => ARRAY_AGG(x))`.
     if let Some(factor) = base.as_mut()
         && factor_alias(factor).is_none()
     {

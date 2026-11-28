@@ -479,7 +479,7 @@ impl TempStore {
         }
     }
 
-    /// A name for this session's temporary namespace, used to keep a temporary
+    /// A name for this session's temporary namespace, which keeps a temporary
     /// table's transaction claim apart from a permanent table of the same name.
     /// No database name can contain `/`, so the two can never be equal.
     pub fn claim_namespace(&self) -> String {

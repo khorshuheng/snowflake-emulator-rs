@@ -395,7 +395,7 @@ def test_try_to_timestamp(session):
 
 
 def test_timestamp_ntz_and_ltz_casts(session):
-    # The planner used to reject both casts outright.
+    # Both casts must plan, and report the type each one names.
     assert type_code(session, "SELECT '2024-02-15 11:22:33'::TIMESTAMP_NTZ") == TIMESTAMP_NTZ
     assert type_code(session, "SELECT CAST('2024-02-15 11:22:33' AS TIMESTAMP_LTZ)") == (
         TIMESTAMP_LTZ
@@ -580,12 +580,12 @@ def test_ltz_column_keeps_its_type_through_arithmetic(session):
         assert type_code(session, f"SELECT {expression} FROM ltz_cols") == TIMESTAMP_LTZ, expression
 
 
-# --- regressions: inputs that used to panic the request ----------------------
+# --- regressions: inputs that must answer, not take the request down ---------
 
 
 def test_timestamp_parsing_of_multibyte_text_does_not_kill_the_request(session):
-    # The offset scan used to slice the last six *bytes*, which panics when a
-    # multibyte character straddles the boundary and drops the HTTP connection.
+    # The offset scan must not slice the last six *bytes*: a multibyte character
+    # straddling the boundary panics and drops the HTTP connection.
     for text in ("€ü€ü€", "2024-01-01 €ü€ü€", "áéíóú"):
         with pytest.raises(Exception) as error:
             one(session, f"SELECT TO_TIMESTAMP('{text}')")
@@ -593,7 +593,8 @@ def test_timestamp_parsing_of_multibyte_text_does_not_kill_the_request(session):
 
 
 def test_time_slice_length_is_bounded(session):
-    # A huge length used to overflow `chrono::Duration` and panic the worker.
+    # A huge length must not reach `chrono::Duration` unchecked: the overflow
+    # panics the worker.
     for length in ("9223372036854775807", "4294967296", "0", "-1"):
         with pytest.raises(Exception) as error:
             one(session, f"SELECT TIME_SLICE('2024-01-01'::DATE, {length}, 'SECOND')")
@@ -607,8 +608,8 @@ def test_time_slice_length_is_bounded(session):
 
 
 def test_dateadd_sub_day_part_on_a_date_column_returns_a_timestamp(session):
-    # This used to answer 1970-01-01 typed DATE: the declared type was inherited
-    # from the DATE argument although the result is a TIMESTAMP_NTZ.
+    # The declared type must follow the result, not the argument: inheriting the
+    # DATE argument answers 1970-01-01 typed DATE.
     session.execute("CREATE OR REPLACE TABLE dt_col (d DATE)")
     session.execute("INSERT INTO dt_col VALUES ('2024-02-15')")
     session.execute("SELECT DATEADD(hour, 2, d), DATEADD(minute, 30, d) FROM dt_col")
@@ -622,8 +623,8 @@ def test_dateadd_sub_day_part_on_a_date_column_returns_a_timestamp(session):
 
 
 def test_null_arguments_yield_null(session):
-    # A bare NULL is implicitly-null in arrow: `is_null` answers false for it, so
-    # the numeric readers used to see a zero.
+    # A bare NULL is implicitly-null in arrow: `is_null` answers false for it, so a
+    # numeric reader that trusts it sees a zero.
     assert one(session, "SELECT DATEADD(day, NULL, '2024-02-15'::DATE)") is None
     assert one(session, "SELECT ADD_MONTHS('2024-01-31'::DATE, NULL)") is None
     assert one(session, "SELECT DATE_FROM_PARTS(NULL, 1, 1)") is None
@@ -683,7 +684,7 @@ def test_timestamp_tz_from_parts_carries_its_zone(session):
 
 
 def test_distinct_over_a_tz_conversion(session):
-    # `DISTINCT` used to fail to plan once the hidden offset became an aggregate.
+    # `DISTINCT` must still plan once the hidden offset becomes an aggregate.
     session.execute("CREATE OR REPLACE TABLE tz_distinct (v VARCHAR)")
     session.execute(
         "INSERT INTO tz_distinct VALUES ('2024-02-15 11:22:33 +0200'), "
@@ -710,7 +711,7 @@ def test_insert_select_and_update_store_the_converted_offset(session):
     session.execute("CREATE OR REPLACE TABLE tz_io_src (id INT)")
     session.execute("INSERT INTO tz_io_src VALUES (1), (2)")
 
-    # INSERT … SELECT used to be rejected outright.
+    # INSERT … SELECT must reach the hidden offset column of its target.
     session.execute(
         "INSERT INTO tz_io (id, ts) SELECT id, TO_TIMESTAMP_TZ('2024-02-15 11:22:33 +0200') "
         "FROM tz_io_src"
@@ -721,7 +722,8 @@ def test_insert_select_and_update_store_the_converted_offset(session):
     )
     assert [row[1] for row in session.fetchall()] == [expected, expected]
 
-    # UPDATE used to keep each row's previous offset.
+    # UPDATE must store the offset that comes with the new value, not the row's
+    # previous one.
     session.execute("UPDATE tz_io SET ts = TO_TIMESTAMP_TZ('2024-04-01 10:00:00 +0400')")
     session.execute("SELECT ts FROM tz_io")
     updated = datetime.datetime(

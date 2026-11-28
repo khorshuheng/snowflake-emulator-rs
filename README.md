@@ -420,7 +420,7 @@ one value the same way.
 | Parameter | Effect | Default |
 | --- | --- | --- |
 | `MULTI_STATEMENT_COUNT` | Number of statements the request may carry; `0` accepts any number | unset (any number) |
-| `TIMEZONE` | Zone used to execute the statement | the session's `TIMEZONE` (`America/Los_Angeles`) |
+| `TIMEZONE` | Zone the statement executes in | the session's `TIMEZONE` (`America/Los_Angeles`) |
 | `DATE_OUTPUT_FORMAT` | Picture for `DATE` cells in `data[]` | `YYYY-MM-DD` |
 | `TIME_OUTPUT_FORMAT` | Picture for `TIME` cells | `HH24:MI:SS` |
 | `TIMESTAMP_OUTPUT_FORMAT` | Fallback picture for `TIMESTAMP_*` cells | `YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` |
@@ -469,12 +469,11 @@ creation/changed timestamps. Those numbers are kept in a sidecar next to the tab
 sidecar is rewritten whenever a statement writes to the table and while the catalog
 loads at startup (where the table handle is already open).
 
-They used to be derived by parsing the table's Delta transaction log on every
-metadata query, which cost ~5 ms per table and grew with the number of commits: 20
-tables made `SHOW TABLES` take 104 ms and `INFORMATION_SCHEMA.TABLES` 133 ms. The
-sidecar brings that to 15 ms / 7 ms, and a per-process map keyed on the sidecar file
-it read makes repeat queries 2 ms. A sidecar whose version does not match the log
-is recomputed, so a missed refresh costs speed rather than correctness.
+Parsing each table's Delta transaction log on every metadata query would make
+those queries grow with the number of commits; the sidecar is what keeps them
+flat, and a per-process map keyed on the sidecar file it read keeps repeat
+queries cheap. A sidecar whose version does not match the log is recomputed, so a
+missed refresh costs speed rather than correctness.
 
 ## Table kinds
 
@@ -1296,7 +1295,7 @@ rewrites follow the documentation under `sql-reference/constructs`:
 
 ## Tests
 
-Rust-side (engine in-process, 1037 tests in ~4 s):
+Rust-side (engine in-process):
 
 ```bash
 make setup-nextest   # once per machine; `pacman -S cargo-nextest` is quicker
@@ -1306,48 +1305,35 @@ cargo test --all-targets
 
 `make test` runs the suite under [cargo-nextest](https://nexte.st), which runs
 each test in its own process. The suite is a single integration binary
-(`tests/it/main.rs` plus one module per topic), so the two runners are now within
-noise of each other — `cargo test --all-targets` 3.5 s against nextest's 4.0 s —
-and nextest's remaining advantage is isolation: a hard crash costs one test
-rather than the run. Before the merge it was one binary per topic file, and
-`cargo test` paid each binary's slowest test in turn: 42 s against ~4 s. Neither
-runner sees a doctest here — every fence in the source is tagged `sql` — so
-nothing moved out of the suite, and `cargo test --all-targets` remains the
-plain-runner reference.
+(`tests/it/main.rs` plus one module per topic), so the two runners are within
+noise of each other and nextest's remaining advantage is isolation: a hard crash
+costs one test rather than the run. Neither runner sees a doctest here — every
+fence in the source is tagged `sql` — so `cargo test --all-targets` remains the
+plain-runner reference. The measurements that chose one binary over one per topic
+file are in the commit that merged them (`git log --grep it-binary`).
 
-Both runners give a test thread the default 2 MiB stack, and a debug build needs
-more than that: a `MERGE` or an `ALTER TABLE` chain reached ~2.0 MB of planner
-and engine frames and aborted the suite, which is why `make test` used to export
-`RUST_MIN_STACK=32MB`. Two of the three causes were taken apart in the code.
-`parse_sql_type` recovers a column's type directly instead of parsing a wrapping
-`CREATE TABLE t (c …)` statement (it ran once per column on every sidecar read,
-and the statement grammar's frames were ~400 KB), and `Engine::execute` boxes its
-future, so a caller no longer embeds the statement chain's state machine per call
-site (that alone was ~800 KB of a test function's frame). What is left is bought
-with stack rather than with optimization: the crate stays at `opt-level = 0` and
-`.cargo/config.toml` sets `RUST_MIN_STACK = 4 MiB` through cargo's `[env]`, which
-`make test`, a bare `cargo test` and `cargo run` all inherit. Unoptimized, the
-worst chain in the suite lands between 1 and 2 MiB — it overflows at
-`RUST_MIN_STACK=1048576` and is green at 2 MiB — so 4 MiB keeps the margin that
-`opt-level = 1` used to provide, for ~6x less CPU per source change (`make test`
-green in 1 m 16 s against 3 m 15 s; see `Cargo.toml` for the breakdown). Because
-the value is not `force`d, an exported `RUST_MIN_STACK` wins, so
-`RUST_MIN_STACK=1048576 make test` is still the quickest way to tell a stack
-regression from an ordinary failure.
+The build links with mold (`.cargo/config.toml`), because the test binary embeds
+the library and DataFusion's debug info and a `src/` change relinks it.
 
-The remaining stack goes to DataFusion's planner, which recurses once per
-nesting level of the query: unoptimized, ~12 levels of `SELECT * FROM (…)` cost
-enough to fill a 2 MiB thread, which is what the tokio workers behind `cargo run`
-are, and `[env]` is what gives them the 4 MiB. A binary started outside cargo — a
-release build, a container entrypoint — gets the 2 MiB default back, since a
-thread's stack size is not something optimization changes. Nothing in the suite
-nests that deep.
+A test thread gets 2 MiB of stack by default and an unoptimized statement chain
+needs more, so the crate stays at `opt-level = 0` and `.cargo/config.toml` sets
+`RUST_MIN_STACK = 4 MiB` through cargo's `[env]`, which `make test`, a bare
+`cargo test` and `cargo run` all inherit. The value is not `force`d, so an
+exported `RUST_MIN_STACK` wins and `RUST_MIN_STACK=1048576 make test` is the
+quickest way to tell a stack regression from an ordinary failure — the suite
+overflows there and is green at 2 MiB. A binary started outside cargo (a release
+build, a container entrypoint) gets the 2 MiB default back, since a thread's
+stack size is not something optimization changes; the engine's own frame was
+reduced for that reason, not only to lower the requirement.
+
+The remaining stack goes to DataFusion's planner, which recurses once per nesting
+level of the query; nothing in the suite nests deep enough to matter.
 
 Connector compatibility, managed with [uv](https://docs.astral.sh/uv/):
 `pyproject.toml` declares the dev group and `uv.lock` pins it.
 
 ```bash
-make setup-python    # uv sync: creates .venv from the lock (~2 MB, it hardlinks the cache)
+make setup-python    # uv sync: creates .venv from the lock (uv hardlinks its cache)
 make test-python     # uv run --frozen python -m pytest tests/connector -n auto
 uv run pytest        # the same, for anything that types `pytest` directly
 ```
@@ -1365,8 +1351,8 @@ The suite starts the compiled binary on a free port with a temporary storage
 directory, then exercises what only a real driver can see: login and session
 parameters, `cursor.description` wire types, Arrow results, bind-parameter shapes,
 error mapping, and multi-session temporary tables. `pytest-xdist` runs one worker
-(and therefore one emulator) per core, which takes the suite from ~18 s serially to
-~3.7 s; `make test-python PYTEST_WORKERS=8` pins the count, and
+(and therefore one emulator) per worker; `make test-python PYTEST_WORKERS=8` pins
+the count, and
 `make test-python PYTHON=/path/to/python` runs against another interpreter.
 
 `AGENTS.md` records which behaviour belongs in which suite; the short version is

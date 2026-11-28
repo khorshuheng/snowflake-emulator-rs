@@ -247,8 +247,8 @@ The matrix on `sql-reference/data-type-conversion`:
 | `DECFLOAT` | yes | yes | `TO_DECFLOAT` | excluded: DECFLOAT is unsupported (`docs/number-functions.md`) |
 | `VARIANT` | yes | yes | `TO_VARIANT` | `TO_VARIANT(TRUE)` |
 
-`CAST(TRUE AS NUMBER)` used to fail inside DataFusion's optimizer with
-`Unsupported CAST from Boolean to Decimal128(38,0)` — the cast is now spelled as
+`CAST(TRUE AS NUMBER)` cannot be planned by DataFusion on its own; it answers
+`Unsupported CAST from Boolean to Decimal128(38,0)`. The cast is spelled as
 `CAST(sf_bool_to_integer(x) AS <target>)`, so the target's precision/scale is
 whatever the user declared and the BOOLEAN contributes `1`/`0` [code:
 `bool_rewrite::boolean_to_number`]. `TO_NUMBER(TRUE)` and `TO_NUMBER(b)` take the
@@ -396,8 +396,8 @@ wire carries Snowflake's `code`/`sqlState` next to the plain message — the
 connector renders the `code (sqlstate): ` prefix itself. `errno`/`sqlstate` are
 pinned by
 `tests/connector/test_string_functions.py::test_to_boolean_reads_numbers_and_reports_snowflakes_error_code`.
-The `BOOL*_AGG` accumulator used to bake `100037 (22018): ` into its message; it
-now raises the typed error like every other boolean conversion.
+The `BOOL*_AGG` accumulator raises the typed error like every other boolean
+conversion, rather than baking `100037 (22018): ` into its message.
 
 ## 8. Still different
 

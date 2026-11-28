@@ -76,8 +76,8 @@ pub(crate) fn parse_text_command(sql: &str) -> Result<Option<TextStageCommand>, 
         return Ok(None);
     }
     // This runs before `sqlparser` on *every* statement, so a query is not
-    // tokenized at all: the tokenizer is not a SQL lexer, and a `'` inside a
-    // comment used to make it reject the statement outright.
+    // tokenized at all: the tokenizer is not a SQL lexer, so a `'` inside a
+    // comment makes it reject the statement outright.
     if !starts_with_stage_command(stripped) {
         return Ok(None);
     }

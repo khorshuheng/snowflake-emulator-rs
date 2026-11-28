@@ -143,8 +143,8 @@ pub(crate) enum PositionalNumber {
 }
 
 /// Whether `text` is a plain decimal literal: optional sign, digits, optional
-/// fraction and exponent. Used to tell "malformed" from "too large" before a
-/// literal is fed to the positional rewrite.
+/// fraction and exponent. It separates "malformed" from "too large" before a
+/// literal reaches the positional rewrite.
 pub(crate) fn is_numeric_literal(text: &str) -> bool {
     let digits_only = |value: &str| value.chars().all(|character| character.is_ascii_digit());
     let body = text.trim().trim_start_matches(['+', '-']);

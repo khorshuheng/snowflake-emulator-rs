@@ -25,8 +25,8 @@ use crate::model::types::ResultColumn;
 pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
     // Statements with no columns at all (`USE`, `CREATE`, `SET`, …) carry no
     // reader payload; anything with columns does, even when it matched no rows.
-    // A 0-row `SHOW TABLES` used to return an empty body, and the connector's
-    // arrow reader then failed with "must either specify a row count or at least
+    // An empty body from a 0-row `SHOW TABLES` makes the connector's arrow reader
+    // fail with "must either specify a row count or at least
     // one column".
     if result.columns.is_empty() {
         return Ok(String::new());
@@ -843,7 +843,7 @@ mod tests {
     use datafusion::arrow::record_batch::RecordBatch;
 
     /// A `NULL`-typed column is every row NULL. Its wire type is `text`, so the
-    /// text branch used to stringify the array itself and a client received the
+    /// text branch must not stringify the array itself: a client would receive the
     /// literal `NullArray(1)` for `SELECT NULL`.
     #[test]
     fn a_null_typed_column_ships_json_nulls() {
@@ -866,8 +866,8 @@ mod tests {
 
     /// A zero-row result must still ship its schema: the connector's arrow reader
     /// builds the result schema from this stream, and an empty body fails with
-    /// "must either specify a row count or at least one column" (an empty
-    /// `SHOW TABLES` used to break every client).
+    /// "must either specify a row count or at least one column" (an empty body
+    /// from a 0-row `SHOW TABLES` breaks every client).
     #[test]
     fn empty_result_still_carries_its_schema() {
         let names = ["name", "database_name", "schema_name"];

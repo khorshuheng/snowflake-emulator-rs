@@ -504,7 +504,7 @@ async fn a_comment_does_not_hide_unset_or_show_variables() {
     let mut harness = Harness::new().await;
     harness.exec("SET commented = 1").await;
     // Both statements are recognised from the text, so a client that prefixes a
-    // comment used to fall through to the parser / DataFusion.
+    // comment must still be recognised rather than falling through to the parser.
     let shown = rows(
         &harness
             .exec("/* app */ SHOW VARIABLES LIKE 'COMMENT%'")

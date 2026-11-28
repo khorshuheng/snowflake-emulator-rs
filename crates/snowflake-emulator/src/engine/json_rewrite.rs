@@ -33,8 +33,8 @@ use crate::engine::{array_udf, json_udf};
 use crate::error::EmulatorError;
 
 /// Names of semi-structured columns visible to the statement being rewritten.
-/// Only used to recognise bare column references; every other form is detected
-/// structurally.
+/// They exist only to recognise a bare column reference; every other form is
+/// detected structurally.
 #[derive(Debug, Clone, Default)]
 pub struct JsonContext {
     pub variant_columns: HashSet<String>,

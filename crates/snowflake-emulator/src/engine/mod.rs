@@ -3499,7 +3499,7 @@ impl Engine {
     }
 
     /// Snowflake requires the database and schema to exist before a table can be
-    /// created inside them; the emulator used to create them on demand.
+    /// created inside them; nothing is created on demand here.
     async fn require_namespace(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
         self.require_namespace_database(database).await?;
         let schema_key = crate::catalog::normalize(schema);
@@ -5132,8 +5132,8 @@ impl Engine {
         session: &Session,
         expression: LogicalExpr,
         schema: Option<&DFSchema>,
-        // The node's input, used to type a column reference that names a derived
-        // column (an aggregate's output, say).
+        // The node's input, which types a column reference naming a derived column
+        // (an aggregate's output, say).
         derived_from: Option<&LogicalPlan>,
     ) -> Result<(LogicalExpr, bool), EmulatorError> {
         use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -5554,7 +5554,7 @@ impl Engine {
     }
 
     /// Build the row-source context for a `SELECT`, including the user-visible
-    /// column list used to expand wildcards before hidden offsets are added.
+    /// column list that expands wildcards before hidden offsets are added.
     pub(crate) async fn tz_context_for_select(
         &self,
         session: &Session,

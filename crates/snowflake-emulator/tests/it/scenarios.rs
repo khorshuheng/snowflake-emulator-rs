@@ -598,8 +598,8 @@ async fn autoincrement_generates_values() {
 #[tokio::test]
 async fn table_statistics_follow_writes() {
     // `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES` report row counts from a
-    // sidecar that the write path refreshes; it used to parse every table's Delta
-    // transaction log on each metadata query (100 ms with a few dozen tables).
+    // sidecar that the write path refreshes: parsing every table's Delta
+    // transaction log on each metadata query is what that sidecar avoids.
     let mut harness = Harness::new().await;
     harness
         .exec("CREATE OR REPLACE TABLE stats_t (a INTEGER)")

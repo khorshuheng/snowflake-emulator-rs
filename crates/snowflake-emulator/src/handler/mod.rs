@@ -20,8 +20,8 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// SQL API authorization. A configured `api_token` is checked directly; when
-/// only login credentials are configured, a valid session token is accepted so
-/// the SQL API cannot be used to bypass the login requirement.
+/// only login credentials are configured, a valid session token is accepted, so
+/// the SQL API is not a way around the login requirement.
 pub async fn sql_api_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     if let Some(expected) = state.config.auth.api_token() {
         return extract_token(headers).is_some_and(|token| constant_time_eq(&token, expected));

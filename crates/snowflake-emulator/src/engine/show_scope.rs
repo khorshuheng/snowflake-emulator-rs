@@ -1,9 +1,9 @@
 //! The `[ IN … ] [ STARTS WITH … ] [ LIMIT n [ FROM '…' ] ]` clauses of the
 //! `SHOW` family.
 //!
-//! `sqlparser` parses all of these into `ShowStatementOptions`, and the engine
-//! used to drop them on the floor: `SHOW TABLES IN SCHEMA other` answered the
-//! *session* schema's rows with a success status, which a client cannot tell
+//! `sqlparser` parses all of these into `ShowStatementOptions`, and dropping them
+//! on the floor would answer `SHOW TABLES IN SCHEMA other` with the *session*
+//! schema's rows and a success status, which a client cannot tell
 //! apart from the right answer. The documented clause set differs per statement
 //! (`sql-reference/sql/show-tables`, `show-schemas`, `show-databases`,
 //! `show-columns`, `show-stages`), so each statement passes a [`Policy`] and
