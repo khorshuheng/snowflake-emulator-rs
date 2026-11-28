@@ -1275,11 +1275,12 @@ rewrites follow the documentation under `sql-reference/constructs`:
   — failed with "No field named upper". A bare column reference keeps the column's
   own name.
 - Output column names: an explicit alias wins, and an unaliased expression is
-  named after the text the user wrote with identifiers folded (`SELECT v + 1`
-  reports `V + 1`, `SELECT UPPER(g)` reports `UPPER(G)`, `SELECT 1` reports `1`).
-  A bare column reference keeps the column's own name. Whitespace is the parser's
-  re-rendering rather than the source's (`1 + 1`, not `1+1`), and nothing folds a
-  quoted identifier back to the case it was written in.
+  named after the text the user wrote, upper-cased in full (`SELECT v + 1`
+  reports `V + 1`, `SELECT UPPER(g)` reports `UPPER(G)`, `SELECT 'hello world'`
+  reports `'HELLO WORLD'`), which is Snowflake's rule. A bare column reference
+  keeps the column's own name. The one difference is whitespace: Snowflake keeps
+  the source text exactly (`SELECT 1+1` reports `1+1`), while this reads the
+  expression back from the parsed statement and re-renders it (`1 + 1`).
 - A select list may repeat a name (`SELECT 1, 1`, `SELECT a, a FROM t`,
   `SELECT SUM(1), SUM(1)`), and every copy is reported under that name. The plan
   carries an internal name instead — `__sfproj_0`, `a:1` — because DataFusion

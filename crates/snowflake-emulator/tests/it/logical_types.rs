@@ -775,7 +775,7 @@ async fn a_cast_projection_is_named_after_its_own_text() {
         .await;
     assert_eq!(
         column_names(&result),
-        vec!["CAST(true AS VARCHAR)", "true::VARCHAR"]
+        vec!["CAST(TRUE AS VARCHAR)", "TRUE::VARCHAR"]
     );
     assert_eq!(rows(&result), vec![vec!["true", "true"]]);
     // A cast with an alias keeps the alias.

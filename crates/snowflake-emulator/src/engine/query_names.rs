@@ -11,17 +11,18 @@
 //!
 //! * it has an explicit alias — the alias is the name;
 //! * a rewrite changed it: [`apply_projection_names_when`] restores the text it
-//!   had before the rewrite (`COUNT_IF(v > 0)` rather than `sf_agg_count_if(…)`);
+//!   had before the rewrite (`COUNT_IF(V > 0)` rather than `sf_agg_count_if(…)`);
 //! * it contains a window function ([`super::window_rewrite`]), or it sits in a
 //!   view body, a CTE or a derived table
 //!   (`super::select_rewrite::name_output_columns`). Those two cover every
 //!   expression whose name an *outer* query has to know before planning.
 //!
 //! A top-level expression no rewrite touches is named by
-//! [`unique_projection_aliases`], which runs last and gives it its own SQL text
-//! as the *client-visible* name: `SELECT v + 1` reports `V + 1`, not
-//! `t.v + Int64(1)`. A bare column reference keeps its column's name (`SELECT
-//! t.v` reports `v`).
+//! [`unique_projection_aliases`], which runs last and gives it its own SQL text,
+//! upper-cased, as the *client-visible* name: `SELECT v + 1` reports `V + 1` and
+//! `SELECT 'hello world'` reports `'HELLO WORLD'`, which is what Snowflake
+//! reports. A bare column reference keeps its column's name (`SELECT t.v`
+//! reports `v`).
 //!
 //! # Why the plan cannot carry that name
 //!
@@ -44,13 +45,10 @@
 //! `a` and `t.a` are two different texts that plan to one qualified name.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
-use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, Query, Select, SelectItem, SetExpr, Statement, VisitMut, VisitorMut,
-};
+use datafusion::sql::sqlparser::ast::{Expr, Ident, Query, Select, SelectItem, SetExpr, Statement};
 
-use crate::model::ident::{display_ident, quote};
+use crate::model::ident::quote;
 use crate::model::types::snowflake_name;
 
 /// Original text of every unnamed projection in `body`, in traversal order.
@@ -121,7 +119,7 @@ impl ProjectionNamer {
 ///
 /// The window rewrite is the reason this is a parameter: it aliases an
 /// expression it left alone when that expression contains a window function, so
-/// `MIN(v) OVER (…)` reports the text the user wrote instead of the plan's
+/// `MIN(V) OVER (…)` reports the text the user wrote instead of the plan's
 /// rendering.
 pub fn apply_projection_names_when<F>(
     body: &mut SetExpr,
@@ -233,6 +231,16 @@ impl UniqueProjectionNames {
         // `t.a` render differently and are left to the planner.
         let mut columns: HashSet<String> = HashSet::new();
         for item in &mut select.projection {
+            // A rewrite restored the expression text as this projection's alias;
+            // Snowflake reports an expression-derived name upper-cased. A user's
+            // own alias is in `alias_display` and keeps its spelling.
+            if let SelectItem::ExprWithAlias { expr, alias } = item
+                && !is_internal_name(&alias.value)
+                && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !alias_display.contains_key(&alias.value.to_lowercase())
+            {
+                alias.value = folded_name(&alias.value);
+            }
             match item {
                 SelectItem::ExprWithAlias { alias, .. } => {
                     let name = alias.value.clone();
@@ -253,7 +261,7 @@ impl UniqueProjectionNames {
                     if let Some(text) = bare_column(expr)
                         && columns.insert(text.clone())
                     {
-                        taken.insert(last_part(&text));
+                        taken.insert(last_part(&text).to_lowercase());
                         continue;
                     }
                     let internal = loop {
@@ -304,30 +312,29 @@ fn last_part(text: &str) -> String {
     text.rsplit('.').next().unwrap_or(text).to_string()
 }
 
-/// The expression as Snowflake renders it in a column name: identifiers folded
-/// to their display spelling (`SELECT upper(g)` reports `UPPER(G)`), everything
-/// else as the parser re-renders it.
+/// A name the engine invented for the plan rather than for the client: a hidden
+/// storage column, or this pass's own unique alias. Folding one would hide it
+/// from `is_hidden_column` (which matches `__sf_` case-sensitively) or lose its
+/// display-map entry.
+fn is_internal_name(name: &str) -> bool {
+    name.starts_with(crate::model::types::HIDDEN_PREFIX) || name.starts_with(INTERNAL_PREFIX)
+}
+
+/// The expression as Snowflake reports it in a column name: the text, upper-cased
+/// in full.
+///
+/// Live folds more than identifiers — `SELECT 'hello world'` reports
+/// `'HELLO WORLD'`, `select upper('a')` reports `UPPER('A')` and a quoted
+/// identifier is reported as `"WEIRD COL"` — so the whole rendering is folded,
+/// not just its identifier parts. The whitespace is the parser's re-rendering
+/// rather than the source's (`SELECT 1+1` reports `1 + 1`, live reports `1+1`),
+/// because the statement the planner sees has been rewritten.
 pub(crate) fn expression_text(expr: &Expr) -> String {
-    let mut folded = expr.clone();
-    let _ = folded.visit(&mut FoldIdentifiers);
-    folded.to_string()
+    expr.to_string().to_uppercase()
 }
 
-struct FoldIdentifiers;
-
-impl VisitorMut for FoldIdentifiers {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        match expr {
-            Expr::Identifier(ident) => fold(ident),
-            Expr::CompoundIdentifier(idents) => idents.iter_mut().for_each(fold),
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn fold(ident: &mut Ident) {
-    ident.value = display_ident(ident);
+/// The same folding for a projection name a rewrite restored from the text the
+/// user wrote.
+pub(crate) fn folded_name(text: &str) -> String {
+    text.to_uppercase()
 }

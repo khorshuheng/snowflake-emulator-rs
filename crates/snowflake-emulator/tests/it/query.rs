@@ -2189,14 +2189,14 @@ async fn ranking_window_functions_default_to_the_whole_window() {
         .await;
     assert_eq!(
         column_names(&result),
-        vec!["ID", "LAST_VALUE(v) OVER (PARTITION BY g ORDER BY o)"]
+        vec!["ID", "LAST_VALUE(V) OVER (PARTITION BY G ORDER BY O)"]
     );
     let result = harness
         .exec("SELECT MIN(v) OVER (PARTITION BY g ORDER BY o) FROM ranked")
         .await;
     assert_eq!(
         column_names(&result),
-        vec!["MIN(v) OVER (PARTITION BY g ORDER BY o)"]
+        vec!["MIN(V) OVER (PARTITION BY G ORDER BY O)"]
     );
     // An explicit alias still wins, and lowering does not disturb it.
     let result = harness
@@ -2302,7 +2302,7 @@ async fn percentile_window_forms_match_the_aggregate_form() {
     // became (`percentile_cont(v, Decimal128(0.25,1,1)) PARTITION BY [g] ...`).
     assert_eq!(
         column_names(&result)[1],
-        "PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY g)"
+        "PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY V) OVER (PARTITION BY G)"
     );
 
     // A descending ordering counts the percentile from the other end.
@@ -2575,7 +2575,7 @@ async fn a_projection_may_repeat_a_name() {
     // expressions collide.
     let cases: [(&str, &[&str], &[&str]); 6] = [
         ("SELECT 1, 1", &["1", "1"], &["1", "1"]),
-        ("SELECT 'x', 'x'", &["'x'", "'x'"], &["x", "x"]),
+        ("SELECT 'x', 'x'", &["'X'", "'X'"], &["x", "x"]),
         ("SELECT 1 AS a, 2 AS a", &["A", "A"], &["1", "2"]),
         ("SELECT a, a FROM repeated", &["A", "A"], &["1", "1"]),
         (
@@ -2584,8 +2584,13 @@ async fn a_projection_may_repeat_a_name() {
             &["1", "1"],
         ),
         (
-            "SELECT ROW_NUMBER() OVER (), ROW_NUMBER() OVER ()",
-            &["ROW_NUMBER() OVER ()", "ROW_NUMBER() OVER ()"],
+            // `ROW_NUMBER` rejects an empty window in Snowflake, so the spec
+            // carries the `ORDER BY` one copy needs to be legal at all.
+            "SELECT ROW_NUMBER() OVER (ORDER BY 1), ROW_NUMBER() OVER (ORDER BY 1)",
+            &[
+                "ROW_NUMBER() OVER (ORDER BY 1)",
+                "ROW_NUMBER() OVER (ORDER BY 1)",
+            ],
             &["1", "1"],
         ),
     ];
@@ -2653,14 +2658,20 @@ async fn a_top_level_expression_is_named_after_its_text() {
         .await;
     harness.exec("INSERT INTO named VALUES (1, 'a')").await;
 
-    // An unaliased expression is named after the text the user wrote, with
-    // identifiers folded, rather than after the planned expression (`T.V`,
-    // `Int64(1)`, `1 + 1`), which is what `cursor.description` reports.
-    let cases: [(&str, &[&str]); 5] = [
+    // An unaliased expression is named after the text the user wrote, upper-cased
+    // in full — live reports `'HELLO WORLD'` and `UPPER('A')` — rather than after
+    // the planned expression (`T.V`, `Int64(1)`, `1 + 1`).
+    let cases: [(&str, &[&str]); 8] = [
         ("SELECT v + 1 FROM named", &["V + 1"]),
         ("SELECT UPPER(g) FROM named", &["UPPER(G)"]),
         ("SELECT 1", &["1"]),
-        ("SELECT 'x'", &["'x'"]),
+        ("SELECT 'x'", &["'X'"]),
+        ("SELECT 'hello world'", &["'HELLO WORLD'"]),
+        ("SELECT UPPER('a')", &["UPPER('A')"]),
+        (
+            "SELECT COALESCE(g, 'none') FROM named",
+            &["COALESCE(G, 'NONE')"],
+        ),
         (
             "SELECT CAST(v AS INTEGER) FROM named",
             &["CAST(V AS INTEGER)"],
@@ -2673,6 +2684,11 @@ async fn a_top_level_expression_is_named_after_its_text() {
             .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
         assert_eq!(column_names(&result), expected, "{sql}");
     }
+
+    // The whitespace is the parser's re-rendering, not the source's: live keeps
+    // the text exactly (`SELECT 1+1` reports `1+1`, `1    +   1` as written).
+    let result = harness.exec("SELECT   1   +   1").await;
+    assert_eq!(column_names(&result), vec!["1 + 1"]);
 }
 
 #[tokio::test]
