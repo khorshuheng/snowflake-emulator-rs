@@ -576,7 +576,7 @@ is rejected rather than ignored.
 
 Two invariants hold across the text boundary, and both come from `str_lex`:
 literal escape decoding runs before every text-level normalisation, and
-`escape_literals` re-escapes backslashes at every `to_string()` → parse boundary.
+`escape_quoted` re-escapes backslashes at every `to_string()` → parse boundary.
 
 ### 8.3 `TIMESTAMP_TZ` through the rest of the family
 

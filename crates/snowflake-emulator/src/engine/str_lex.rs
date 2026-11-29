@@ -14,17 +14,46 @@
 //! ```
 //!
 //! Same class of loss for `\x41`, `\101`, `\u…`, and anything else where the
-//! second pass sees a different escape than the first. [`escape_literals`]
+//! second pass sees a different escape than the first. [`escape_quoted`]
 //! restores the invariant by doubling every backslash inside a single-quoted
 //! literal, so exactly one unescape happens per value.
+//!
+//! "Only doubles quotes" has one exception: a quote whose previous character is
+//! a backslash is written once, not twice, because it is taken to be an escape
+//! already (`sqlparser`'s `EscapeQuotedString`). Two different values therefore
+//! reach this pass as `\'`: a value ending in a backslash (`C:\` is written
+//! `'C:\'`, whose closing quote reads as an escaped quote) and a value holding
+//! both characters (`['a\'b']` is written `'[''a\'b'']'`). Doubling the
+//! backslash — what this pass does — resolves both to the first reading, which is
+//! the one that occurs outside generated paths, and the second becomes a literal
+//! that never terminates. So the rule for producers: a rewrite must not put a
+//! backslash immediately before a quote in a literal value. `json_rewrite`'s path
+//! builder picks the segment quote that keeps the pair out, and the cost of
+//! breaking the rule is a parse error rather than a wrong value.
 //!
 //! This is the outbound counterpart of the inbound passes in `engine::mod`
 //! (`normalize_timestamp_tz_literals`, `normalize_json_path_quotes`): all three
 //! are quote- and comment-aware text scanners and must stay that way.
+//!
+//! Double-quoted identifiers cross the same boundary and `Display` applies the
+//! same convention to them (`escape_double_quote_string` skips doubling a quote
+//! that follows a backslash). An identifier decodes no escapes at all — only `""`
+//! doubling — so there the pair is simply lost: `SELECT $$a\"b$$` names its
+//! column `$$a\"b$$`, and the identifier written that way ends at the quote and
+//! takes the rest of the statement with it. [`escape_quoted`] doubles that quote,
+//! which is the whole identifier-side rule; a rendered identifier cannot end in a
+//! backslash, so there is no trailing-quote reading to weigh against it.
 
-/// Double backslashes inside single-quoted literals so the text can be parsed
-/// again without changing any literal's value.
-pub fn escape_literals(sql: &str) -> String {
+/// Re-encode the quoted runs `Display` writes, so the text can be parsed again
+/// without changing any name or value.
+///
+/// Single-quoted literal: every backslash is doubled, so one unescape happens per
+/// value instead of two, and a quote `Display` left single after a backslash stays
+/// a character of the value rather than becoming the literal's end.
+///
+/// Double-quoted identifier: a quote directly after a backslash is doubled. An
+/// identifier decodes no escapes, so the single quote would end the name.
+pub fn escape_quoted(sql: &str) -> String {
     let characters: Vec<char> = sql.chars().collect();
     let mut output = String::with_capacity(sql.len() + 16);
     let mut index = 0;
@@ -57,16 +86,34 @@ pub fn escape_literals(sql: &str) -> String {
             continue;
         }
         if double_quote {
-            output.push(character);
-            if character == '"' {
-                if next == Some('"') {
-                    output.push('"');
-                    index += 2;
-                    continue;
+            match character {
+                '\\' => {
+                    output.push('\\');
+                    index += 1;
+                    // `Display` skipped doubling the quote that follows a
+                    // backslash, and an identifier decodes no escapes, so double
+                    // it here or it ends the name.
+                    if characters.get(index) == Some(&'"') {
+                        output.push('"');
+                        output.push('"');
+                        index += 1;
+                    }
                 }
-                double_quote = false;
+                '"' => {
+                    output.push('"');
+                    if next == Some('"') {
+                        output.push('"');
+                        index += 2;
+                        continue;
+                    }
+                    double_quote = false;
+                    index += 1;
+                }
+                _ => {
+                    output.push(character);
+                    index += 1;
+                }
             }
-            index += 1;
             continue;
         }
         if single_quote {
@@ -359,7 +406,7 @@ fn take_digits(characters: &[char], from: usize, radix: u32, maximum: usize) -> 
 
 /// `\xhh` / `\ooo` are documented as *byte* values; code points above 127 are
 /// read as that code point rather than as a raw byte, which keeps the value
-/// valid UTF-8 (see `docs/string-functions.md` §12).
+/// valid UTF-8 (deviation 26 in `docs/string-functions.md`).
 fn decode_code_point(text: &str, radix: u32, next: usize) -> Option<(char, usize)> {
     if text.is_empty() {
         return None;
@@ -370,14 +417,61 @@ fn decode_code_point(text: &str, radix: u32, next: usize) -> Option<(char, usize
 
 #[cfg(test)]
 mod tests {
+    use datafusion::sql::sqlparser::ast::{Ident, Value};
+
     use super::*;
 
+    /// The literal `Display` writes for `value`: the real one, not a model, so a
+    /// change in `sqlparser`'s escaping shows up here rather than in a plan.
+    fn display(value: &str) -> String {
+        Value::SingleQuotedString(value.to_string()).to_string()
+    }
+
+    #[test]
+    fn display_leaves_a_quote_after_a_backslash_single() {
+        // The exception the module note describes: the quote is not doubled, so
+        // the pair is a value's two characters, not an escape.
+        assert_eq!(display("a\\'b"), "'a\\'b'");
+    }
+
+    #[test]
+    fn a_trailing_backslash_is_displayed_like_a_backslash_before_a_quote() {
+        // The text that makes the pair unrecoverable: `'C:\'` is a value that
+        // ends in a backslash, and `\\'` is all this pass sees of it too.
+        assert_eq!(display("C:\\"), "'C:\\'");
+        // Doubling is what closes that literal — the closing quote would
+        // otherwise read as an escaped quote and the value would run on.
+        assert_eq!(escape_quoted(&display("C:\\")), "'C:\\\\'");
+        assert_eq!(round_trip("C:\\"), "C:\\");
+    }
+
     fn round_trip(value: &str) -> String {
-        // Render the value the way `Display` would, then re-encode and decode
-        // with the same rules the tokenizer applies.
-        let rendered = format!("'{}'", value.replace('\'', "''"));
-        let escaped = escape_literals(&rendered);
-        decode(&escaped)
+        decode(&escape_quoted(&display(value)))
+    }
+
+    /// The quoted identifier `Display` writes for `name`, and the name the real
+    /// tokenizer reads back from it.
+    fn display_identifier(name: &str) -> String {
+        Ident::with_quote('"', name).to_string()
+    }
+
+    fn read_identifier(text: &str) -> String {
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
+
+        let tokens = Tokenizer::new(&SnowflakeDialect {}, text)
+            .tokenize()
+            .expect("tokenizes");
+        match tokens.as_slice() {
+            [
+                Token::Word(Word {
+                    value,
+                    quote_style: Some('"'),
+                    ..
+                }),
+            ] => value.clone(),
+            other => panic!("not one quoted identifier: {other:?}"),
+        }
     }
 
     /// Minimal model of `SnowflakeDialect`'s literal unescaping.
@@ -432,6 +526,29 @@ mod tests {
     }
 
     #[test]
+    fn an_identifier_holding_a_backslash_before_a_quote_survives_the_round_trip() {
+        // `Display` writes the pair single and an identifier decodes no escapes
+        // (only `""` doubles), so the quote has to be doubled for the name to
+        // come back. Two quotes in a row after a backslash stay broken: nothing
+        // renders one today, since a generated alias ends with the expression's
+        // own terminator.
+        for name in ["a\\\"b", "x\\\"\\\"y", "\\\"", "a\"b", "a b", "a'b"] {
+            assert_eq!(
+                read_identifier(&escape_quoted(&display_identifier(name))),
+                name,
+                "identifier {name:?} did not come back"
+            );
+        }
+    }
+
+    #[test]
+    fn display_leaves_a_quote_after_a_backslash_single_in_an_identifier() {
+        // The identifier side of the same convention.
+        assert_eq!(display_identifier("a\\\"b"), "\"a\\\"b\"");
+        assert_eq!(escape_quoted(&display_identifier("a\\\"b")), "\"a\\\"\"b\"");
+    }
+
+    #[test]
     fn control_characters_are_left_alone() {
         assert_eq!(round_trip("a\nb"), "a\nb");
         assert_eq!(round_trip("a\u{0000}b"), "a\u{0000}b");
@@ -440,21 +557,21 @@ mod tests {
 
     #[test]
     fn doubled_backslash_is_the_only_change() {
-        assert_eq!(escape_literals("SELECT 'a\\b'"), "SELECT 'a\\\\b'");
-        assert_eq!(escape_literals("SELECT 'a''b'"), "SELECT 'a''b'");
-        assert_eq!(escape_literals("SELECT 1"), "SELECT 1");
+        assert_eq!(escape_quoted("SELECT 'a\\b'"), "SELECT 'a\\\\b'");
+        assert_eq!(escape_quoted("SELECT 'a''b'"), "SELECT 'a''b'");
+        assert_eq!(escape_quoted("SELECT 1"), "SELECT 1");
     }
 
     #[test]
     fn identifiers_and_comments_are_not_touched() {
         let sql = "SELECT \"weird\\name\" FROM t -- a 'quote \\ here\n/* and 'more\\ */";
-        assert_eq!(escape_literals(sql), sql);
+        assert_eq!(escape_quoted(sql), sql);
     }
 
     #[test]
     fn dollar_quoted_bodies_are_opaque() {
         let sql = "SELECT $$a'b\\c$$, $tag$x'y\\z$tag$, $1";
-        assert_eq!(escape_literals(sql), sql);
+        assert_eq!(escape_quoted(sql), sql);
     }
 
     #[test]
@@ -488,7 +605,7 @@ mod tests {
     fn unterminated_literals_are_left_for_the_parser() {
         assert_eq!(decode_literals("SELECT 'abc"), "SELECT 'abc");
         assert_eq!(decode_literals("SELECT 'a\\'"), "SELECT 'a\\'");
-        assert_eq!(escape_literals("SELECT 'abc"), "SELECT 'abc");
+        assert_eq!(escape_quoted("SELECT 'abc"), "SELECT 'abc");
     }
 
     #[test]
@@ -500,6 +617,6 @@ mod tests {
 
     #[test]
     fn placeholders_are_not_mistaken_for_dollar_quotes() {
-        assert_eq!(escape_literals("SELECT $1, $2"), "SELECT $1, $2");
+        assert_eq!(escape_quoted("SELECT $1, $2"), "SELECT $1, $2");
     }
 }

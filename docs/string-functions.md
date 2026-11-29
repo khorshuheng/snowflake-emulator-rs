@@ -418,6 +418,9 @@ is a decision, and one that is not is a bug waiting to be reported.
 25. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
     are rejected with a clear error; they are a subsystem of their own and nothing
     else in the surface depends on them.
+26. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
+    ASCII byte values, and an escape above 127 here produces U+0080–U+00FF rather
+    than a raw byte that would leave the value invalid UTF-8.
 
 ## 7. Not yet settled
 
@@ -447,6 +450,13 @@ one that can observe it:
 - **`tests/connector/test_string_functions.py`** — the wire half: `charLength`,
   `logicalType` and the Arrow schema, which an in-process test cannot see.
 
+A literal also crosses the AST → SQL-text boundary on its way to the planner, and
+that half is covered next to the code that re-encodes it: `str_lex` pins the
+re-encoding and `Display`'s own convention (with the real `Display`, not a model
+of it), `json_rewrite` checks that a path segment decodes back to the key it was
+built from, and `tests/it/functions.rs` holds the SQL-level shape plus the same
+statement through `CREATE TABLE AS`, which crosses that boundary twice.
+
 ## 9. Pitfalls a change here must not repeat
 
 1. **Wrapping a correct builtin.** `TRIM`, `LPAD`, `SPLIT_PART` and `CONCAT_WS`
@@ -460,3 +470,12 @@ one that can observe it:
    copy is a bug even when both answers agree today.
 5. **Trusting the builtin's return type.** `LENGTH` is `Int32` on the wire where
    Snowflake reports `NUMBER(38,0)` (§4.9).
+6. **Putting a backslash immediately before a quote in a literal value.**
+   `Display` writes that pair single (`\'`), the tokenizer reads it as a bare
+   quote, and `escape_quoted` then doubles the backslash so the quote ends the
+   literal; the statement fails to parse, far from the rewrite that built the
+   value. A rewrite that produces a literal quotes with the character the value
+   does not hold — `json_rewrite::push_key` writes `["a'b"]` rather than
+   `['a\'b']`. The pass cannot recover the pair, because `'C:\'` (a value ending
+   in a backslash) is the same text and there doubling is the correct answer.
+

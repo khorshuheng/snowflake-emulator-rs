@@ -167,7 +167,11 @@ Unquoted path elements are **not** upper-folded like SQL identifiers. `SRC:Sales
 
 - Dot/colon: `v:l1.l2`, optionally quoted: `v:"l1"."l2"`, required when the key
   is not a legal identifier (`src:"company name"`, `m[:'94987']`).
-- Bracket: `v['l1']['l2']` — single quotes.
+- Bracket: `v['l1']['l2']` — single quotes. The rewrite quotes a key that holds
+  a `'` with `"` instead of a backslash escape (`v['a''b']` becomes
+  `sf_json_get(v, '["a''b"]')`): a backslash immediately before a quote in a
+  literal value cannot be read back, so a path segment never carries that pair
+  (`escape_quoted`, and pitfall 6 in `docs/string-functions.md`).
 - Array: 0-based `v:customer[0].name`, `v[0][0]`; slices only via
   `ARRAY_SLICE(arr, from, to)` (to-exclusive), no `[a:b]` syntax.
 - `:` and subsequent `.`/`[]` **always return VARIANT** — "the VARIANT values are

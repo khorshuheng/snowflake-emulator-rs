@@ -857,7 +857,7 @@ const RANDSTR_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 ///
 /// Snowflake seeds a Mersenne twister from `gen`; this uses a small xorshift
 /// instead, so results are deterministic per `gen` (testable) without matching
-/// Snowflake's exact sequence — see `docs/string-functions.md` §12.
+/// Snowflake's exact sequence — deviation 13 in `docs/string-functions.md`.
 fn randstr(length: usize, generator: i64) -> String {
     let mut state = (generator as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..length)
