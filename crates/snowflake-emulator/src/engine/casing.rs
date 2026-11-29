@@ -434,15 +434,21 @@ impl Visitor for RelationNames {
 ///
 /// Nothing is rewritten in the ordinary case: a key that *is* the folded name needs
 /// no help, which keeps the plan byte-identical for every existing statement.
+///
+/// A spelling a `WITH` clause or a table alias declares is left alone: that name
+/// reaches the CTE or the alias, not an object, so rewriting it would resolve the
+/// statement against the wrong rows.
 pub(crate) fn rewrite_colliding_relations(session: &Session, statement: &mut Statement) {
     let mut spellings = RelationSpellings {
         session,
         names: Vec::new(),
+        scopes: Vec::new(),
+        shadows: HashSet::new(),
     };
     let _ = Visit::visit(&*statement, &mut spellings);
     let mut rewritten = HashMap::new();
     for (database, schema, display) in spellings.names {
-        if rewritten.contains_key(&display) {
+        if rewritten.contains_key(&display) || spellings.shadows.contains(&display) {
             continue;
         }
         let key = session
@@ -463,6 +469,10 @@ pub(crate) fn rewrite_colliding_relations(session: &Session, statement: &mut Sta
 struct RelationSpellings<'a> {
     session: &'a Session,
     names: Vec<(String, String, String)>,
+    /// The CTE names declared by each enclosing query, innermost last.
+    scopes: Vec<HashSet<String>>,
+    /// Every spelling a `WITH` clause or a table alias declares.
+    shadows: HashSet<String>,
 }
 
 impl RelationSpellings<'_> {
@@ -484,8 +494,49 @@ impl RelationSpellings<'_> {
 impl Visitor for RelationSpellings<'_> {
     type Break = ();
 
+    fn pre_visit_query(
+        &mut self,
+        query: &datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        let declared = query
+            .with
+            .as_ref()
+            .map(|with| {
+                with.cte_tables
+                    .iter()
+                    .map(|cte| {
+                        let display = display_ident(&cte.alias.name);
+                        self.shadows.insert(display);
+                        key_ident(&cte.alias.name)
+                    })
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        self.scopes.push(declared);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(
+        &mut self,
+        _query: &datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let Some(alias) = table_alias(factor) {
+            self.shadows.insert(display_ident(&alias.name));
+            for column in &alias.columns {
+                self.shadows.insert(display_ident(&column.name));
+            }
+        }
         if let TableFactor::Table { name, .. } = factor {
+            // A one-part name bound by an enclosing `WITH` is the CTE, not a table.
+            let parts = super::ast_helpers::object_name_parts(name);
+            if parts.len() == 1 && self.scopes.iter().any(|scope| scope.contains(&parts[0])) {
+                return ControlFlow::Continue(());
+            }
             self.record(name);
         }
         ControlFlow::Continue(())
@@ -498,6 +549,25 @@ impl Visitor for RelationSpellings<'_> {
             self.record(name);
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The alias a table factor declares, whatever shape the factor has.
+fn table_alias(factor: &TableFactor) -> Option<&datafusion::sql::sqlparser::ast::TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_ref(),
     }
 }
 

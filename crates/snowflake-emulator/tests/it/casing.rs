@@ -588,3 +588,49 @@ async fn namespaces_still_hold_one_spelling() {
         "Database 'dba' already exists."
     );
 }
+
+/// A spelling that a `WITH` clause or a table alias declares reaches that binding,
+/// not the object whose name folds to the same key.
+///
+/// The planner folds both to one name, so the resolution pass must leave a
+/// declared spelling alone: rewriting `FROM MIXED` inside a CTE called `MIXED`
+/// would read the table instead of the CTE.
+#[tokio::test]
+async fn a_declared_spelling_beats_a_colliding_table() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness.exec("CREATE TABLE MIXED (i INTEGER)").await;
+    harness.exec("INSERT INTO MIXED VALUES (5)").await;
+
+    // The CTE wins over the table, as it does for any shadowed name.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("WITH MIXED AS (SELECT 3 AS i) SELECT i FROM MIXED")
+                .await
+        ),
+        vec![vec!["3".to_string()]]
+    );
+    // An alias that folds onto the same spelling resolves to the derived table.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT mixed.i FROM (SELECT 2 AS i) AS mixed")
+                .await
+        ),
+        vec![vec!["2".to_string()]]
+    );
+    // The table itself still resolves when the statement does not shadow it.
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT MIXED.i, q.i FROM MIXED, (SELECT 4 AS i) q")
+                .await
+        ),
+        vec![vec!["5".to_string(), "4".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT m.i FROM MIXED m").await),
+        vec![vec!["5".to_string()]]
+    );
+}
