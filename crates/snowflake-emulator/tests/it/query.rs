@@ -4680,8 +4680,8 @@ async fn show_schemas_reports_the_live_column_set() {
             "is_nested",
         ]
     );
-    let rows = rows(&result);
-    let public = rows
+    let cells = rows(&result);
+    let public = cells
         .iter()
         .find(|row| row[1] == "PUBLIC")
         .expect("the session schema");
@@ -4696,7 +4696,7 @@ async fn show_schemas_reports_the_live_column_set() {
         public[14], "false",
         "is_nested is a string, as on a live account"
     );
-    let info = rows
+    let info = cells
         .iter()
         .find(|row| row[1] == "INFORMATION_SCHEMA")
         .expect("the information schema");
@@ -4718,6 +4718,25 @@ async fn show_schemas_reports_the_live_column_set() {
         }
     }
     assert!(!batch.column(1).is_null(0), "a schema always has a name");
+
+    // `STARTS WITH` and `LIMIT … FROM` compare the row's `name` cell, which this
+    // shape puts at index 1.
+    harness.exec("CREATE SCHEMA page_a").await;
+    harness.exec("CREATE SCHEMA page_b").await;
+    let first = rows(
+        &harness
+            .exec("SHOW SCHEMAS STARTS WITH 'PAGE' LIMIT 1")
+            .await,
+    );
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0][1], "PAGE_A");
+    let paged = rows(
+        &harness
+            .exec("SHOW SCHEMAS STARTS WITH 'PAGE' LIMIT 1 FROM 'PAGE_A'")
+            .await,
+    );
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0][1], "PAGE_B", "the cursor skips the rows up to it");
 }
 
 /// `is_current` follows the session, not the scope: the same schema is marked in
