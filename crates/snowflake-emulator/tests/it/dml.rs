@@ -1354,6 +1354,66 @@ async fn text_columns_are_decoded_when_written_to_binary() {
     );
 }
 
+/// A text value written to a fixed-point column is read with Snowflake's
+/// grammar rather than Arrow's string-to-decimal cast: a zero mantissa is zero
+/// whatever the exponent says, surrounding whitespace is trimmed, and a
+/// fractional value rounds half away from zero into the declared scale.
+#[tokio::test]
+async fn a_text_write_reads_a_number_with_snowflake_grammar() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE txtnum (v NUMBER(10,5), i INTEGER)").await;
+    exec(
+        &mut h,
+        "INSERT INTO txtnum VALUES ('0e-10', '1.6'), ('  1.5e2 ', '0e5'), ('1e-3', '-2.5')",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT v, i FROM txtnum").await,
+        vec![
+            vec!["0.00000".to_string(), "2".to_string()],
+            vec!["150.00000".to_string(), "0".to_string()],
+            vec!["0.00100".to_string(), "-3".to_string()],
+        ]
+    );
+
+    // A text *column* converts the same way, through both write forms.
+    exec(&mut h, "CREATE TABLE txtsrc (s VARCHAR)").await;
+    exec(&mut h, "INSERT INTO txtsrc VALUES ('2e2'), ('-0.5e1')").await;
+    exec(&mut h, "INSERT INTO txtnum (v) SELECT s FROM txtsrc").await;
+    assert_eq!(
+        exec(&mut h, "SELECT v FROM txtnum WHERE v IN (200, -5)").await,
+        vec![vec!["200.00000".to_string()], vec!["-5.00000".to_string()]]
+    );
+    exec(
+        &mut h,
+        "UPDATE txtnum SET i = s FROM txtsrc WHERE txtnum.v = 200",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT i FROM txtnum WHERE v = 200").await,
+        vec![vec!["200".to_string()]]
+    );
+
+    // The two failure codes split on the declared precision exactly as the cast
+    // does, so a value the exponent carries past it is still refused.
+    for (sql, code, message) in [
+        (
+            "INSERT INTO txtnum (v) VALUES ('1e10')",
+            "100039",
+            "Numeric value '1e10' is out of range",
+        ),
+        (
+            "INSERT INTO txtnum (v) VALUES ('abc')",
+            "100038",
+            "Numeric value 'abc' is not recognized",
+        ),
+    ] {
+        let error = failure(&mut h, sql).await;
+        assert_eq!(error.code(), code, "{sql}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+}
+
 /// Identical target rows cannot be told apart by their values, so the row count
 /// of a repeated value decides how many source rows each physical row matched.
 #[tokio::test]

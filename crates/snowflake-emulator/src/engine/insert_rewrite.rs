@@ -755,7 +755,7 @@ fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
     super::ast_helpers::function_expr(name, vec![expr])
 }
 
-/// Convert a semi-structured value to the type of the column it is written to.
+/// Convert a written value to the type of the column it is written to.
 ///
 /// A write stores the *converted* value, not the document text: inserting
 /// `PARSE_JSON('{"a":"Bob"}'):a` into a `VARCHAR` column stores `Bob`, and the
@@ -764,19 +764,17 @@ fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
 /// `sql-reference/data-type-conversion` makes `VARIANT` coercible to every SQL
 /// type through the `TO_*` function `json_rewrite::coerce_write_value` builds.
 ///
-/// Only an `INSERT … SELECT` can carry such an expression: `VALUES` cannot
-/// (`reject_values_semi_structured` refuses it before this runs).
-pub async fn rewrite_insert_semi_sources(
+/// The same call converts text written to a fixed-point column, because Arrow's
+/// string-to-decimal cast is not Snowflake's grammar (`'0e-10'` is zero to
+/// Snowflake and unreadable to Arrow).
+///
+/// A `VALUES` row cannot read a column, so only a literal there has a type this
+/// pass can see, and it is converted without resolving any source.
+pub async fn coerce_insert_values(
     engine: &Engine,
     session: &Session,
     insert: &mut Insert,
 ) -> Result<bool, EmulatorError> {
-    if matches!(
-        insert.source.as_ref().map(|source| source.body.as_ref()),
-        Some(SetExpr::Values(_))
-    ) {
-        return Ok(false);
-    }
     let TableObject::TableName(table_name) = &insert.table else {
         return Ok(false);
     };
@@ -805,6 +803,25 @@ pub async fn rewrite_insert_semi_sources(
         .collect::<Vec<_>>();
     if typed.is_empty() {
         return Ok(false);
+    }
+    if let Some(source) = insert.source.as_mut()
+        && let SetExpr::Values(values) = source.body.as_mut()
+    {
+        let mut rewritten = false;
+        for row in &mut values.rows {
+            for (position, column) in &typed {
+                let Some(expr) = row.get_mut(*position) else {
+                    continue;
+                };
+                if let Some(converted) =
+                    super::json_rewrite::fixed_point_text_write(expr, &column.snowflake_type)
+                {
+                    *expr = converted;
+                    rewritten = true;
+                }
+            }
+        }
+        return Ok(rewritten);
     }
     let statement = Statement::Insert(insert.clone());
     let (mut json, _) = engine.column_context(session, &statement).await;
@@ -879,11 +896,11 @@ fn rewrite_semi_projection(
     }
 }
 
-/// The `UPDATE` counterpart of [`rewrite_insert_semi_sources`].
+/// The `UPDATE` counterpart of [`coerce_insert_values`].
 ///
 /// `UPDATE … FROM` reads the assignments back out of a generated `SELECT`, so the
 /// conversion is applied to the assignments themselves and both forms see it.
-pub async fn rewrite_update_semi_sources(
+pub async fn coerce_update_values(
     engine: &Engine,
     session: &Session,
     update: &mut Update,

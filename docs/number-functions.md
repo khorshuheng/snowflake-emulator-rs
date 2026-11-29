@@ -430,6 +430,14 @@ not by Arrow's decimal cast, because Snowflake's grammar is its own:
 - Snowflake's integer family is `NUMBER(38,0)`, so a string cast to `INT` rounds
   and range-checks identically (`'1.6'::INT` is 2).
 
+A text value **written** to a fixed-point column is read the same way, because
+the write path knows the column's declared type: `INSERT INTO t (n) VALUES
+('0e-10')`, `INSERT INTO t (n) SELECT s FROM src` over a `VARCHAR` source and
+`UPDATE t SET n = s` all store 0, and `'1.6'` written to an `INTEGER` column
+stores 2 (`docs/dml.md`). A text *expression* the write pass cannot type — a
+`CAST(… AS VARCHAR)` in the source, whose type only planning knows — still
+reaches Arrow's cast.
+
 ### 4.4b `FLOAT` text
 
 `FLOAT` is IEEE 754 double precision whatever the spelling — `FLOAT`, `FLOAT4`,
@@ -927,7 +935,9 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
   cast, which rejects exponent notation: `s::NUMBER(10,2)` on a column holding
   `'1e3'` fails where the same *string literal* converts. A literal is rewritten
   to `TO_NUMBER`; a column would need the same UDF behind the cast, which is a
-  plan-level rewrite (the column's type is only known after planning).
+  plan-level rewrite (the column's type is only known after planning). Writing
+  that column to a fixed-point column converts it (§4.4a), because the write path
+  has both types in hand.
 - **`TYPEOF` of a `NUMBER` cast** follows the folded value, not the declared
   scale: `TYPEOF(1.0::NUMBER(10,1))` answers `INTEGER` where a live account
   answers `DECIMAL`. A literal answers by value on a live account too
