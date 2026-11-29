@@ -337,7 +337,7 @@ fn split_conditional_overwrite(sql: &str) -> Result<Option<Split>, EmulatorError
         inline_relation(&mut predicate, &delta.value, query)?;
     }
 
-    let predicate_text = predicate.to_string();
+    let predicate_text = super::str_lex::render(&mut predicate);
     let delete = parse_one(&format!("DELETE FROM {} WHERE ({predicate_text})", target))?;
     let mut insert = parse_one(&format!(
         "INSERT INTO {}{} {}",
@@ -500,7 +500,7 @@ fn split_multi_table_insert(sql: &str) -> Result<Option<Split>, EmulatorError> {
     // Snowflake's default alias for an expression is the expression text.
     let mut named_source = source.clone();
     alias_source_projections(&mut named_source);
-    let source_sql = named_source.to_string();
+    let source_sql = super::str_lex::render(&mut named_source);
     // An `INTO` clause that lists no values takes the source columns in order.
     // They are named explicitly rather than with `*`, because the value rules
     // that run later (the declared length, hex text, JSON canonicalisation) are
@@ -1081,7 +1081,7 @@ async fn plan_delete_mode(
         } => alias.name.value.clone(),
         _ => String::new(),
     };
-    let mut from_sql = tables[0].to_string();
+    let mut from_sql = super::str_lex::render(&mut tables[0].clone());
     // A joined target or a `USING` clause means the predicate may refer to
     // another relation, so the matched rows are found through that join.
     // Repeating the target's reference would make it ambiguous.
@@ -1093,7 +1093,7 @@ async fn plan_delete_mode(
         for relation in using {
             collect_relations(relation, &mut relations);
             from_sql.push_str(", ");
-            from_sql.push_str(&relation.to_string());
+            from_sql.push_str(&super::str_lex::render(&mut relation.clone()));
         }
     }
     if relations
@@ -1107,7 +1107,7 @@ async fn plan_delete_mode(
                 .to_string(),
         ));
     }
-    let target_sql = target.to_string();
+    let target_sql = super::str_lex::render(&mut target.clone());
     let Some(selection) = &delete.selection else {
         // `DELETE … USING` without a `WHERE` removes every row of the target
         // (the page's default for `WHERE`). A joined target is an extension, so
@@ -1161,7 +1161,10 @@ async fn plan_delete_mode(
         engine,
         session,
         request,
-        &format!("SELECT COUNT(*) FROM {target_sql} WHERE ({selection})"),
+        &format!(
+            "SELECT COUNT(*) FROM {target_sql} WHERE ({})",
+            super::str_lex::render(&mut selection.clone())
+        ),
     )
     .await?;
     if matched == 0 {
@@ -1313,7 +1316,7 @@ async fn identity_delete(
         "TRUE".to_string()
     } else {
         match &delete.selection {
-            Some(selection) => format!("({selection})"),
+            Some(selection) => format!("({})", super::str_lex::render(&mut selection.clone())),
             None => "TRUE".to_string(),
         }
     };

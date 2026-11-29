@@ -1336,7 +1336,11 @@ async fn planned_types(
     super::str_rewrite::rewrite_statement(statement);
     super::dt_rewrite::rewrite_statement(statement, &super::dt_context(session)).ok()?;
     super::cast_rewrite::rewrite_statement(statement);
-    let frame = session.context.sql(&statement.to_string()).await.ok()?;
+    let frame = session
+        .context
+        .sql(&super::str_lex::render(statement))
+        .await
+        .ok()?;
     Some(
         frame
             .schema()

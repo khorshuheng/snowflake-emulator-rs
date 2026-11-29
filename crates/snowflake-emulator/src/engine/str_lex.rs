@@ -21,15 +21,18 @@
 //! "Only doubles quotes" has one exception: a quote whose previous character is
 //! a backslash is written once, not twice, because it is taken to be an escape
 //! already (`sqlparser`'s `EscapeQuotedString`). Two different values therefore
-//! reach this pass as `\'`: a value ending in a backslash (`C:\` is written
-//! `'C:\'`, whose closing quote reads as an escaped quote) and a value holding
-//! both characters (`['a\'b']` is written `'[''a\'b'']'`). Doubling the
-//! backslash — what this pass does — resolves both to the first reading, which is
-//! the one that occurs outside generated paths, and the second becomes a literal
-//! that never terminates. So the rule for producers: a rewrite must not put a
-//! backslash immediately before a quote in a literal value. `json_rewrite`'s path
-//! builder picks the segment quote that keeps the pair out, and the cost of
-//! breaking the rule is a parse error rather than a wrong value.
+//! render as `\'`: a value ending in a backslash (`C:\` is written `'C:\'`,
+//! whose closing quote reads as an escaped quote) and a value holding both
+//! characters (`a\'b` is written `'a\'b'`). Doubling the backslash — what
+//! [`escape_quoted`] does — is the right answer for the first and ends the second
+//! at the wrong quote, so the text alone cannot be repaired. [`render`] therefore
+//! re-writes the second shape as a dollar-quoted literal, which holds its text
+//! raw, before [`escape_quoted`] reads it; by the time this pass runs, `\'` only
+//! ever means the trailing backslash.
+//!
+//! A rewrite may put a backslash immediately before a quote in a value — [`render`]
+//! covers it — but `json_rewrite`'s path builder still picks the segment quote the
+//! key does not hold, because the path is also read as text.
 //!
 //! This is the outbound counterpart of the inbound passes in `engine::mod`
 //! (`normalize_timestamp_tz_literals`, `normalize_json_path_quotes`): all three
@@ -43,6 +46,96 @@
 //! takes the rest of the statement with it. [`escape_quoted`] doubles that quote,
 //! which is the whole identifier-side rule; a rendered identifier cannot end in a
 //! backslash, so there is no trailing-quote reading to weigh against it.
+
+use std::ops::ControlFlow;
+
+use datafusion::sql::sqlparser::ast::{DollarQuotedString, Expr, Value, VisitMut, VisitorMut};
+
+/// Render an AST node as text the planner can parse.
+///
+/// Every text boundary takes both steps: [`Literals`] first, so a literal
+/// `Display` would write ambiguously is re-encoded before the text is read,
+/// then [`escape_quoted`] for the backslashes `Display` leaves in place. A
+/// caller that collects a node's `to_string()` instead gets the planner's parse
+/// decoding each backslash a second time.
+pub fn render<T>(node: &mut T) -> String
+where
+    T: VisitMut + std::fmt::Display,
+{
+    let _ = node.visit(&mut Literals);
+    escape_quoted(&node.to_string())
+}
+
+/// Re-encode the string literals whose `Display` form cannot be read back.
+///
+/// `Display` writes a quote that follows a backslash once, which is also what a
+/// value ending in a backslash looks like once the closing quote is added:
+///
+/// ```text
+/// value    a, backslash, quote, b          C, :, backslash
+/// Display  'a\'b'                          'C:\'
+/// ```
+///
+/// Read back, the pair is an escaped quote in both, so the first value's quote
+/// reads as its own closing quote and the statement fails with "Unterminated
+/// string literal" ([`escape_quoted`] doubles the backslash, which is the other
+/// reading). A dollar-quoted literal holds its text raw — no escapes and no quote
+/// doubling — so a value that holds the pair is written that way instead, and both
+/// shapes survive the round trip.
+struct Literals;
+
+impl VisitorMut for Literals {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let Expr::Value(value) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Value::SingleQuotedString(text) = &value.value else {
+            return ControlFlow::Continue(());
+        };
+        if !holds_quote_after_backslash(text) {
+            return ControlFlow::Continue(());
+        }
+        if let Some(tag) = free_tag(text) {
+            value.value = Value::DollarQuotedString(DollarQuotedString {
+                value: text.clone(),
+                tag,
+            });
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether a value holds a quote directly after a backslash, the pair `Display`
+/// writes without doubling the quote.
+fn holds_quote_after_backslash(text: &str) -> bool {
+    let mut backslash = false;
+    for character in text.chars() {
+        if backslash && character == '\'' {
+            return true;
+        }
+        backslash = character == '\\';
+    }
+    false
+}
+
+/// A dollar-quote tag the value does not contain: `None` for `$$…$$`, then
+/// `$sfN$`. `None` when every candidate occurs in the value, which leaves the
+/// literal as written rather than producing one that ends early.
+fn free_tag(text: &str) -> Option<Option<String>> {
+    let candidates = std::iter::once(None).chain((0..16).map(|index| Some(format!("sf{index}"))));
+    for tag in candidates {
+        let delimiter = match &tag {
+            Some(tag) => format!("${tag}$"),
+            None => "$$".to_string(),
+        };
+        if !text.contains(&delimiter) {
+            return Some(tag);
+        }
+    }
+    None
+}
 
 /// Re-encode the quoted runs `Display` writes, so the text can be parsed again
 /// without changing any name or value.
@@ -417,7 +510,7 @@ fn decode_code_point(text: &str, radix: u32, next: usize) -> Option<(char, usize
 
 #[cfg(test)]
 mod tests {
-    use datafusion::sql::sqlparser::ast::{Ident, Value};
+    use datafusion::sql::sqlparser::ast::{Ident, Statement, Value};
 
     use super::*;
 
@@ -447,6 +540,98 @@ mod tests {
 
     fn round_trip(value: &str) -> String {
         decode(&escape_quoted(&display(value)))
+    }
+
+    /// A statement whose one projection is `value`. Built from the AST rather than
+    /// from `display(value)`, which is the text that loses the pair.
+    fn value_statement(value: &str) -> Statement {
+        use datafusion::sql::sqlparser::ast::{Expr, SelectItem, SetExpr};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT 1").expect("parses");
+        let Some(Statement::Query(query)) = statements.pop() else {
+            panic!("a query")
+        };
+        let mut query = *query;
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            panic!("a select")
+        };
+        select.projection = vec![SelectItem::UnnamedExpr(Expr::Value(
+            Value::SingleQuotedString(value.to_string()).into(),
+        ))];
+        Statement::Query(Box::new(query))
+    }
+
+    /// [`render`] for a one-value statement.
+    fn render_value(value: &str) -> String {
+        let mut statement = value_statement(value);
+        render(&mut statement)
+    }
+
+    /// The literal value in the text `render_value` wrote, read back by the real
+    /// parser.
+    fn parsed_value(sql: &str) -> String {
+        use datafusion::sql::sqlparser::ast::{Expr, SelectItem, SetExpr};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("renders to SQL");
+        let Some(Statement::Query(query)) = statements.pop() else {
+            panic!("a query")
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("a select")
+        };
+        let SelectItem::UnnamedExpr(Expr::Value(value)) = &select.projection[0] else {
+            panic!("a literal projection")
+        };
+        match &value.value {
+            Value::SingleQuotedString(text)
+            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) => text.clone(),
+            other => panic!("not a string literal: {other}"),
+        }
+    }
+
+    /// A literal holding a backslash immediately before a quote is written
+    /// dollar-quoted, because `Display`'s form for it is also the text of a value
+    /// that ends in a backslash and cannot be read back.
+    #[test]
+    fn a_literal_holding_a_quote_after_a_backslash_is_dollar_quoted() {
+        for value in ["a\\'b", "\\'", "a\\'b\\'c", "['a\\'b']", "a\\\\'b"] {
+            let text = render_value(value);
+            assert!(text.contains("$$"), "{value:?} rendered as {text}");
+            assert_eq!(parsed_value(&text), value, "{value:?} rendered as {text}");
+        }
+    }
+
+    /// A value that already holds the `$$` delimiter takes a tag `$$` cannot end.
+    #[test]
+    fn a_value_holding_the_dollar_delimiter_takes_a_tag() {
+        let text = render_value("a\\'b$$c");
+        assert!(text.contains("$sf0$"), "{text}");
+        assert_eq!(parsed_value(&text), "a\\'b$$c");
+    }
+
+    /// A value that *ends* in a backslash renders as the ambiguous-looking pair
+    /// too, and there doubling the backslash is the right reading: it keeps its
+    /// single-quoted form.
+    #[test]
+    fn a_trailing_backslash_keeps_its_single_quotes() {
+        let text = render_value("C:\\");
+        assert_eq!(text, "SELECT 'C:\\\\'");
+        assert_eq!(parsed_value(&text), "C:\\");
+    }
+
+    /// Nothing else changes shape.
+    #[test]
+    fn an_ordinary_literal_is_left_as_written() {
+        for value in ["", "abc", "it's", "a\\\\b", "a'b'c"] {
+            let text = render_value(value);
+            assert!(text.starts_with("SELECT '"), "{value:?} rendered as {text}");
+            assert!(!text.contains('$'), "{value:?} rendered as {text}");
+            assert_eq!(parsed_value(&text), value, "{value:?} rendered as {text}");
+        }
     }
 
     /// The quoted identifier `Display` writes for `name`, and the name the real

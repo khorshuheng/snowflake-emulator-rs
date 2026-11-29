@@ -76,6 +76,8 @@ use crate::model::ident::quote;
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
+use super::str_lex;
+
 use super::ast_helpers::last_ident_key;
 use super::bindings::{DecodedBindings, decode_bindings};
 use super::session::Session;
@@ -459,10 +461,10 @@ pub async fn execute(
     let source_snapshot = format!(
         "(SELECT *, TRUE AS {} FROM {}) AS {source_key}",
         quote(&present),
-        merge.source
+        str_lex::render(&mut merge.source.clone())
     );
 
-    let on = merge.on.to_string();
+    let on = str_lex::render(&mut merge.on.clone());
 
     // ---- which clause wins -------------------------------------------------
     //
@@ -511,7 +513,9 @@ pub async fn execute(
                 let assigned = assignments
                     .iter()
                     .find(|(assigned, _)| assigned == column)
-                    .map(|(_, value)| target.arm_value(index, &value.to_string()));
+                    .map(|(_, value)| {
+                        target.arm_value(index, &str_lex::render(&mut (*value).clone()))
+                    });
                 assigned.unwrap_or_else(|| current.clone())
             } else {
                 let owner = target
@@ -656,7 +660,7 @@ pub async fn execute(
 
 fn predicate(predicate: Option<&Expr>) -> String {
     predicate
-        .map(|predicate| format!("({predicate})"))
+        .map(|predicate| format!("({})", str_lex::render(&mut predicate.clone())))
         .unwrap_or_else(|| "TRUE".to_string())
 }
 
@@ -834,7 +838,7 @@ async fn insert_branch(
                 .find(|(assigned, _)| assigned == column)
                 .map(|(_, value)| value)
             {
-                Some(value) => value.to_string(),
+                Some(value) => str_lex::render(&mut (*value).clone()),
                 None => {
                     omitted_value(
                         engine,

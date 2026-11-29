@@ -1283,10 +1283,11 @@ async fn context_functions_accept_the_bare_form_in_a_definition() {
 
 /// A JSON key holding a quote reaches the planner.
 ///
-/// The path is planned as a literal value, and `Display` writes a backslash
-/// immediately before a quote in a form that cannot be decoded back, so the
-/// rewrite quotes the path segment with the other quote instead of escaping it
-/// (`json_rewrite::push_key`). A live account answers every case here with the
+/// The path is planned as a literal value; `json_rewrite::push_key` quotes the
+/// segment with the quote the key does not hold, which keeps the path readable
+/// rather than escaped. A key holding a backslash immediately before a quote is
+/// the case `Display` writes ambiguously, and `str_lex::escape_literals` ships
+/// that literal dollar-quoted. A live account answers every case here with the
 /// value shown.
 const QUOTED_JSON_KEY_CASES: &[(&str, &str)] = &[
     (r#"SELECT PARSE_JSON('{"a''b": 1}'):"a'b""#, "1"),
@@ -1303,6 +1304,10 @@ const QUOTED_JSON_KEY_CASES: &[(&str, &str)] = &[
         r#"SELECT PARSE_JSON('{"x": [{"a''b": 3}]}'):x[0]:"a'b""#,
         "3",
     ),
+    // A key holding a backslash immediately before a quote: the generated path
+    // literal holds the pair, which the render pass writes dollar-quoted, and the
+    // key itself reaches the statement the same way.
+    (r#"SELECT PARSE_JSON($${"a\\'b": 1}$$)[$$a\'b$$] AS v"#, "1"),
     // Both quote characters in one key: the segment escapes the double quote.
     // Aliased, because the generated name of an unaliased projection carries the
     // dollar-quoted text itself and would hit the identifier-side Display bug
@@ -1317,6 +1322,60 @@ const QUOTED_JSON_KEY_CASES: &[(&str, &str)] = &[
 async fn a_json_key_with_a_quote_survives_planning() {
     let mut harness = harness().await;
     check(&mut harness, QUOTED_JSON_KEY_CASES).await;
+}
+
+/// A literal holding a backslash immediately before a quote.
+///
+/// Snowflake decodes `\\` to a backslash and `\'` to a quote, so `'a\\\'b'` holds
+/// four characters. `Display` writes the pair single, which is also the text of a
+/// value ending in a backslash once its closing quote is added, so the rendered
+/// statement cannot be read back as written: `str_lex::escape_literals` writes the
+/// literal dollar-quoted instead. A live account answers every case below with the
+/// value shown.
+const BACKSLASH_QUOTE_CASES: &[(&str, &str)] = &[
+    (r"SELECT 'a\\\'b'", r"a\'b"),
+    (r"SELECT LENGTH('a\\\'b')", "4"),
+    (r"SELECT 'a\\\'b\\\'c'", r"a\'b\'c"),
+    // The same value written dollar-quoted, which is what the pass produces.
+    (r"SELECT $$a\'b$$", r"a\'b"),
+    // A value that ends in a backslash keeps its single-quoted form.
+    (r"SELECT 'C:\\'", r"C:\"),
+    // The pair in a predicate, which crosses the boundary the same way.
+    (r"SELECT 1 AS x WHERE 'a\\\'b' = $$a\'b$$", "1"),
+];
+
+#[tokio::test]
+async fn a_literal_with_a_backslash_before_a_quote_survives_planning() {
+    let mut harness = harness().await;
+    check(&mut harness, BACKSLASH_QUOTE_CASES).await;
+}
+
+/// A view stores the body it plans and parses it again on every read, so the same
+/// literal crosses the boundary when the view is created.
+#[tokio::test]
+async fn a_literal_with_a_backslash_before_a_quote_survives_a_view() {
+    let mut harness = harness().await;
+    harness
+        .exec(r"CREATE OR REPLACE VIEW bs_view AS SELECT 'a\\\'b' AS v")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT v, LENGTH(v) FROM bs_view").await),
+        vec![vec![r"a\'b".to_string(), "4".to_string()]]
+    );
+}
+
+/// `CREATE TABLE AS` plans the source query from its rendered text, so the same
+/// literal crosses the AST → text boundary twice.
+#[tokio::test]
+async fn a_literal_with_a_backslash_before_a_quote_survives_ctas() {
+    let mut harness = harness().await;
+    harness
+        .exec(r"CREATE TABLE bs_quoted AS SELECT 'a\\\'b' AS v")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT v, LENGTH(v) FROM bs_quoted").await),
+        vec![vec![r"a\'b".to_string(), "4".to_string()]]
+    );
 }
 
 /// `CREATE TABLE AS` re-renders the statement it plans (`rewrite_statement_sql`),

@@ -25,6 +25,7 @@
 //! `TIMESTAMP_TZ` offsets, so the slow-but-faithful path wins.
 
 use super::ast_helpers::last_ident_value;
+use super::str_lex;
 use std::collections::{HashMap, HashSet};
 
 use datafusion::arrow::array::{Array, ArrayRef};
@@ -182,7 +183,7 @@ pub async fn rows_to_update(
                 storage_type: column.snowflake_type.storage_arrow_type(),
                 nullable: column.nullable,
             });
-            projections.push(assignment.value.to_string());
+            projections.push(str_lex::render(&mut assignment.value.clone()));
             offset_projection.push(false);
             continue;
         }
@@ -211,7 +212,7 @@ pub async fn rows_to_update(
                 &source_tz,
             )?
         } else {
-            assignment.value.to_string()
+            str_lex::render(&mut assignment.value.clone())
         };
         targets.push(Target {
             name: column.hidden_offset_name(),
@@ -228,8 +229,8 @@ pub async fn rows_to_update(
     };
     let condition = update
         .selection
-        .as_ref()
-        .map(|selection| selection.to_string())
+        .clone()
+        .map(|mut selection| str_lex::render(&mut selection))
         .unwrap_or_else(|| "TRUE".to_string());
     let mut identity_columns = columns.clone();
     identity_columns.extend(tz_columns.iter().map(|column| column.hidden_offset_name()));
@@ -272,7 +273,8 @@ pub async fn rows_to_update(
         .join(", ");
     let from_sql = from_tables
         .iter()
-        .map(|relation| relation.to_string())
+        .cloned()
+        .map(|mut relation| str_lex::render(&mut relation))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {projection} FROM {target_from}, {from_sql} WHERE ({condition})");

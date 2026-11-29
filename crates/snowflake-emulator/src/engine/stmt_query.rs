@@ -55,7 +55,7 @@ impl Engine {
             &alias_display,
         )?);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, bind_count) = rewrite_parameters(&str_lex::escape_quoted(&statement.to_string()));
+        let (sql, bind_count) = rewrite_parameters(&str_lex::render(&mut statement));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();
@@ -263,13 +263,11 @@ impl Engine {
             type_rewrite::rewrite_statement(statement);
             correlated_rewrite::rewrite_statement(statement)?;
         }
-        Ok(str_lex::escape_quoted(
-            &statements
-                .iter()
-                .map(|statement| statement.to_string())
-                .collect::<Vec<_>>()
-                .join("; "),
-        ))
+        let mut rendered = Vec::with_capacity(statements.len());
+        for statement in &mut statements {
+            rendered.push(str_lex::render(statement));
+        }
+        Ok(rendered.join("; "))
     }
 
     async fn run_sql(

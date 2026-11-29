@@ -1100,3 +1100,76 @@ async fn information_schema_row_count_tracks_a_merge() {
     )
     .await;
 }
+
+/// A literal holding a backslash immediately before a quote reaches every
+/// statement a builder assembles itself — the assignment of an `UPDATE … FROM`
+/// and of a `MERGE`, and the predicate of a `DELETE`.
+///
+/// The value is `a\'b` (four characters: Snowflake decodes `\\` to a backslash and
+/// `\'` to a quote). Each of these plans SQL text it renders from the AST, so a
+/// boundary that skips `str_lex::render` answers the wrong value or fails to
+/// parse; a live account stores and matches the four characters.
+#[tokio::test]
+async fn a_quoted_backslash_survives_the_built_dml_statements() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE quoted_target (id INTEGER, c VARCHAR(8))")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE quoted_source (id INTEGER, c VARCHAR)")
+        .await;
+    harness
+        .exec(r"INSERT INTO quoted_target VALUES (1, 'a'), (2, 'b')")
+        .await;
+    harness
+        .exec(r"INSERT INTO quoted_source VALUES (1, 'x')")
+        .await;
+
+    // The length guard rewrites this insert, which is the path that evaluates the
+    // source through its rendered text.
+    harness
+        .exec(r"INSERT INTO quoted_target SELECT 3, 'a\\\'b'")
+        .await;
+    check(
+        &mut harness,
+        "SELECT id, c, LENGTH(c) FROM quoted_target WHERE id = 3",
+        &[&["3", r"a\'b", "4"]],
+    )
+    .await;
+
+    harness
+        .exec(r"UPDATE quoted_target SET c = 'o\\\'p' FROM quoted_source s WHERE s.id = quoted_target.id")
+        .await;
+    check(
+        &mut harness,
+        "SELECT id, c, LENGTH(c) FROM quoted_target WHERE id = 1",
+        &[&["1", r"o\'p", "4"]],
+    )
+    .await;
+
+    harness
+        .exec(r"MERGE INTO quoted_target t USING quoted_source s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.c = 'm\\\'n'")
+        .await;
+    check(
+        &mut harness,
+        "SELECT id, c, LENGTH(c) FROM quoted_target WHERE id = 1",
+        &[&["1", r"m\'n", "4"]],
+    )
+    .await;
+
+    // The predicate is compared as text, so a degraded literal matches nothing.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(r"DELETE FROM quoted_target WHERE c = 'm\\\'n'")
+                .await
+        ),
+        vec![vec!["1".to_string()]]
+    );
+    check(
+        &mut harness,
+        "SELECT id FROM quoted_target ORDER BY id",
+        &[&["2"], &["3"]],
+    )
+    .await;
+}

@@ -1,5 +1,6 @@
 //! Statement handlers for INSERT: the value checks, defaults, identity reservations, and the statement shapes that copy rows.
 
+use super::str_lex;
 use super::*;
 
 impl Engine {
@@ -175,10 +176,13 @@ impl Engine {
         let mut prepared = insert.clone();
         self.prepare_insert(session, &mut prepared, request, false)
             .await?;
-        let Some(source) = prepared.source.as_deref() else {
+        let Some(mut source) = prepared.source.clone() else {
             return Ok(());
         };
-        let sql = format!("SELECT * FROM ({source}) AS __sf_validate");
+        let sql = format!(
+            "SELECT * FROM ({}) AS __sf_validate",
+            str_lex::render(&mut source)
+        );
         let (_, _, _) = self
             .execute_query_data(session, &sql, request, &Default::default())
             .await?;
@@ -370,8 +374,12 @@ impl Engine {
                 Some(count) => count,
                 None => match insert.source.as_deref() {
                     Some(source) => {
-                        self.count_query_rows(session, request, &source.to_string())
-                            .await?
+                        self.count_query_rows(
+                            session,
+                            request,
+                            &str_lex::render(&mut source.clone()),
+                        )
+                        .await?
                     }
                     None => return Ok(false),
                 },

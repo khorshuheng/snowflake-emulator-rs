@@ -452,12 +452,18 @@ one that can observe it:
 - **`tests/connector/test_string_functions.py`** — the wire half: `charLength`,
   `logicalType` and the Arrow schema, which an in-process test cannot see.
 
-A literal also crosses the AST → SQL-text boundary on its way to the planner, and
-that half is covered next to the code that re-encodes it: `str_lex` pins the
-re-encoding and `Display`'s own convention (with the real `Display`, not a model
-of it), `json_rewrite` checks that a path segment decodes back to the key it was
-built from, and `tests/it/functions.rs` holds the SQL-level shape plus the same
-statement through `CREATE TABLE AS`, which crosses that boundary twice.
+A literal also crosses the AST → SQL-text boundary on its way to the planner, in
+two steps: `render` re-encodes a value `Display` cannot write back — a quote
+directly after a backslash is written as a dollar-quoted literal — and
+`escape_quoted` doubles the backslashes `Display` leaves raw. Every boundary takes
+both, including the ones a builder assembles itself (a view's stored body, the
+query `UPDATE … FROM` and `MERGE` plan, a `MATCH_RECOGNIZE` projection); a site
+that collects `to_string()` instead hands the planner text whose escapes decode a
+second time. `str_lex` pins the re-encoding and `Display`'s own convention (with
+the real `Display`, not a model of it), `json_rewrite` checks that a path segment
+decodes back to the key it was built from, and `tests/it/functions.rs` holds the
+SQL-level shape plus the same statement through `CREATE TABLE AS`, which crosses
+that boundary twice.
 
 ## 9. Pitfalls a change here must not repeat
 
@@ -472,12 +478,15 @@ statement through `CREATE TABLE AS`, which crosses that boundary twice.
    copy is a bug even when both answers agree today.
 5. **Trusting the builtin's return type.** `LENGTH` is `Int32` on the wire where
    Snowflake reports `NUMBER(38,0)` (§4.9).
-6. **Putting a backslash immediately before a quote in a literal value.**
-   `Display` writes that pair single (`\'`), the tokenizer reads it as a bare
-   quote, and `escape_quoted` then doubles the backslash so the quote ends the
-   literal; the statement fails to parse, far from the rewrite that built the
-   value. A rewrite that produces a literal quotes with the character the value
-   does not hold — `json_rewrite::push_key` writes `["a'b"]` rather than
-   `['a\'b']`. The pass cannot recover the pair, because `'C:\'` (a value ending
-   in a backslash) is the same text and there doubling is the correct answer.
+6. **Rendering an AST node with `to_string()` where the planner will parse it.**
+   `Display` writes a quote directly after a backslash once (`\'`), which is also
+   the text of a value ending in a backslash; the two cannot be told apart, so a
+   literal holding the pair must be dollar-quoted before it is rendered. `render`
+   does that and then escapes the text, which is why every builder that puts an
+   expression into SQL text — a view body, the `UPDATE … FROM` and `MERGE`
+   queries, a `MATCH_RECOGNIZE` projection — calls it instead of `to_string()`.
+   A rewrite that builds a *value* may put the pair in a literal; a rewrite that
+   quotes a key into a path still prefers the character the value does not hold
+   (`json_rewrite::push_key` writes `["a'b"]` rather than `['a\'b']`), which keeps
+   the path readable without relying on the escape.
 

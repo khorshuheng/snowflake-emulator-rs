@@ -215,7 +215,7 @@ impl Engine {
             statement,
             &alias_display,
         )?);
-        let (sql, bind_count) = rewrite_parameters(&str_lex::escape_quoted(&statement.to_string()));
+        let (sql, bind_count) = rewrite_parameters(&str_lex::render(statement));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, statement, bindings)?;

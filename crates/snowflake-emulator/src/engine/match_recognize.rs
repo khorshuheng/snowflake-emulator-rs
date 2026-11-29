@@ -604,14 +604,20 @@ fn projection_query(
                 "MATCH_RECOGNIZE: a derived table needs an alias".to_string(),
             ));
         }
-        _ => factor.to_string(),
+        _ => super::str_lex::render(&mut factor.clone()),
     };
     if projections.is_empty() {
         return Ok(format!("SELECT * FROM {relation}"));
     }
     let selected = projections
         .iter()
-        .map(|projection| format!("{} AS \"{}\"", projection.expr, projection.name))
+        .map(|projection| {
+            format!(
+                "{} AS \"{}\"",
+                super::str_lex::render(&mut projection.expr.clone()),
+                projection.name
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     Ok(format!("SELECT {selected}, * FROM {relation}"))
