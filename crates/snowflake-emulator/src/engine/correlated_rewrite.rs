@@ -51,31 +51,97 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
+use crate::error::EmulatorError;
 use crate::model::types::is_hidden_column;
 
 /// Prefix of a row-source column this pass adds. The result layer drops every
 /// column whose name carries it, so the value never reaches the client.
 const LIFT_PREFIX: &str = "__sf_corr_";
 
-/// Lift every correlated scalar subquery this pass can place in the row source.
+/// `002031 (42601)`: the shapes Snowflake refuses with
+/// "Unsupported subquery type cannot be evaluated".
+///
+/// The page lists two rules: a correlated scalar subquery is supported "only if
+/// it can be statically determined to return one row", and `LIMIT`/`FETCH` is
+/// "allowed only in uncorrelated scalar subqueries"
+/// (<https://docs.snowflake.com/en/user-guide/querying-subqueries>). Measured:
+/// live accepts a `LIMIT` inside an *uncorrelated* `IN`/`EXISTS` subquery and
+/// refuses the correlated one, so it is the correlation that decides.
+fn unsupported_subquery() -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002031",
+        sql_state: "42601",
+        message: "Unsupported subquery type cannot be evaluated".to_string(),
+    }
+}
+
+/// `002024 (42601)`: `DISTINCT` and an aggregate both restrict `ORDER BY` to the
+/// select list, and live names the offending expression rather than evaluating
+/// it.
+fn invalid_order_by(expr: &Expr) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002024",
+        sql_state: "42601",
+        message: format!("[{}] is not a valid order by expression", expr),
+    }
+}
+
+/// Lift every correlated scalar subquery this pass can place in the row source,
+/// and refuse the two set-subquery shapes live refuses by name.
 ///
 /// A statement it cannot rewrite is left as written: the planner then reports
 /// the same error a user got before the pass existed, rather than a fabricated
 /// one.
-pub fn rewrite_statement(statement: &mut Statement) {
-    let mut lifter = Lifter;
+pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
+    let mut lifter = Lifter { error: None };
     let _ = statement.visit(&mut lifter);
+    match lifter.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
-struct Lifter;
+struct Lifter {
+    error: Option<EmulatorError>,
+}
 
 impl VisitorMut for Lifter {
     type Break = ();
 
+    /// `EXISTS` and `IN`/`ANY`/`ALL` read a row set, so their ordering is not
+    /// observable and is dropped — that is what makes the shape plan, and live
+    /// answers it. A `LIMIT` there *is* observable, and live refuses it on a
+    /// correlated subquery (`002031`).
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let query = match expr {
+            Expr::Exists { subquery, .. } | Expr::InSubquery { subquery, .. } => subquery,
+            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => match right.as_mut() {
+                Expr::Subquery(query) => query,
+                _ => return ControlFlow::Continue(()),
+            },
+            _ => return ControlFlow::Continue(()),
+        };
+        if query.limit_clause.is_some() || query.fetch.is_some() {
+            // A row limit makes the ordering observable, so it stays: live
+            // answers `IN (SELECT … ORDER BY … LIMIT 2)` by that order. What it
+            // refuses is the limit on a *correlated* subquery.
+            if references_outside(query) {
+                self.error = Some(unsupported_subquery());
+                return ControlFlow::Break(());
+            }
+            return ControlFlow::Continue(());
+        }
+        query.order_by = None;
+        ControlFlow::Continue(())
+    }
+
     /// After the children, so a nested level is rewritten before the level that
     /// wraps its row source.
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        lift(query);
+        if let Err(error) = lift(query) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 }
@@ -91,13 +157,13 @@ struct Lift {
     query: Box<Query>,
 }
 
-fn lift(query: &mut Query) {
+fn lift(query: &mut Query) -> Result<(), EmulatorError> {
     let Query { body, order_by, .. } = query;
     let SetExpr::Select(select) = body.as_mut() else {
-        return;
+        return Ok(());
     };
     let Some(factor) = single_factor(select).cloned() else {
-        return;
+        return Ok(());
     };
     let mut found = Vec::new();
     collect_projection_lifts(select, &mut found);
@@ -105,14 +171,19 @@ fn lift(query: &mut Query) {
     // A sort key is lifted the same way, into the row source: `ORDER BY` reads a
     // column of its input, so the projection keeps the columns the client and any
     // consumer (`INSERT … SELECT`, CTAS) asked for.
-    let sorts = sort_keys(select, order_by);
+    // Declined below, so it is refused here: live names the expression instead of
+    // evaluating it, and a correlated scalar is the shape that reaches this.
+    if let Some(expr) = correlated_sort_key(select, order_by) {
+        return Err(invalid_order_by(&expr));
+    }
+    let sorts = sort_keys(order_by);
     if let Some(sorts) = &sorts {
         for sort in sorts.iter() {
             finder(false).collect(&sort.expr, &mut found);
         }
     }
     if found.is_empty() {
-        return;
+        return Ok(());
     }
     let mut lifts: Vec<Lift> = Vec::with_capacity(found.len());
     for subquery in found {
@@ -131,7 +202,7 @@ fn lift(query: &mut Query) {
         });
     }
     if lifts.is_empty() {
-        return;
+        return Ok(());
     }
     // The wrapper first: a factor it cannot carry (a join, an unaliased derived
     // table) leaves the clauses alone, so the statement keeps failing the way it
@@ -141,7 +212,7 @@ fn lift(query: &mut Query) {
         joins: Vec::new(),
     };
     let Some(wrapper) = wrap_row_source(source, &lifts) else {
-        return;
+        return Ok(());
     };
     substitute_in_projection(select, &lifts);
     substitute_in_group_by(select, &lifts);
@@ -151,6 +222,31 @@ fn lift(query: &mut Query) {
         }
     }
     select.from = vec![wrapper];
+    Ok(())
+}
+
+/// The first sort key holding a correlated scalar subquery, when live would
+/// refuse the expression instead of evaluating it: a `DISTINCT` query and one
+/// that aggregates both restrict `ORDER BY` to the select list.
+fn correlated_sort_key(select: &Select, order_by: &Option<OrderBy>) -> Option<Expr> {
+    if select.distinct.is_none() && !aggregates(select) {
+        return None;
+    }
+    let Some(OrderBy {
+        kind: OrderByKind::Expressions(sorts),
+        ..
+    }) = order_by
+    else {
+        return None;
+    };
+    for sort in sorts {
+        let mut found = Vec::new();
+        finder(false).collect(&sort.expr, &mut found);
+        if found.iter().any(|query| references_outside(query)) {
+            return Some(sort.expr.clone());
+        }
+    }
+    None
 }
 
 /// The sort expressions a correlated scalar subquery may be lifted out of.
@@ -160,12 +256,8 @@ fn lift(query: &mut Query) {
 /// nothing to compute there, and leaving them alone keeps the statement failing
 /// instead of answering something live would not.
 fn sort_keys<'a>(
-    select: &Select,
     order_by: &'a mut Option<OrderBy>,
 ) -> Option<&'a mut Vec<datafusion::sql::sqlparser::ast::OrderByExpr>> {
-    if select.distinct.is_some() || aggregates(select) {
-        return None;
-    }
     let Some(OrderBy {
         kind: OrderByKind::Expressions(sorts),
         ..
