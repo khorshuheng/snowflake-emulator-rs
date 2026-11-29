@@ -1120,12 +1120,27 @@ layer drops a `__sf_`-prefixed column, so the client and any consumer (a CTAS, a
 | a plain `UPDATE … SET c = (SELECT …)` | see [docs/dml.md](docs/dml.md#update-with-a-subquery) |
 | a `JOIN … ON` condition | the factor the subquery reads carries the value, so the condition sees it per joined row |
 | a projection or aggregate argument over a join | same: the value comes from the one factor the subquery names |
+| `EXISTS`/`IN` in a projection item, a `GROUP BY` key or a sort key | rewritten as a count of the subquery's rows first, so it is evaluated per row, correlated or not |
 
 `EXISTS`, `NOT EXISTS`, `IN`, `NOT IN`, `ANY` and `ALL` subqueries are evaluated
 correlated or not, as live does. An `ORDER BY` inside one of them is dropped when
 the subquery has no row limit — a row set carries no order, and live answers the
 shape — while a `LIMIT` there keeps its own order, since live answers
 `IN (SELECT … ORDER BY … LIMIT 2)` by that order.
+
+A set subquery in a position the planner does not decorrelate — a `SELECT` item, a
+`GROUP BY` key, a sort key, an aggregate or window argument — is rewritten before
+planning, because live evaluates those as well: `EXISTS (q)` becomes
+`(SELECT COUNT(*) > 0 …)` and `IN (q)` a `CASE` over row counts, which the scalar
+subquery machinery then evaluates per outer row. The count reads the body in place
+— its own `FROM` and `WHERE`, where the planner decorrelates the correlation — or
+carries it whole behind a derived table, which keeps the body's grouping, row limit
+and set modifiers. An `IN` operand stays outside the subquery's scope whenever the
+body allows it, because a bare column name moved inside would resolve to the
+subquery's own column. `WHERE`, `HAVING` and a join's `ON` are left alone — a
+semi-join is the better plan. `IN` keeps three-valued logic: an unknown answer
+stays NULL, and an empty set answers FALSE even when the operand is a column that
+holds NULL.
 
 Two shapes are refused with live's own error rather than a plan message:
 
@@ -1138,6 +1153,12 @@ Two shapes are refused with live's own error rather than a plan message:
   refuses because such a query may only sort by its select list. The bracketed
   expression is the statement after this engine's aggregate rewrite, so it may
   show an internal spelling such as `sf_agg_numeric` where live shows `SUM(…)`.
+
+What the set-subquery rewrite declines, because a count cannot express it: a
+correlated body carrying `HAVING` or with no `FROM` at all, a correlated body
+grouped by `ROLLUP`/`CUBE`/`GROUPING SETS` (which live refuses too), and a
+correlated `IN` whose operand is a bare column name — moved into the subquery's
+scope, that name would resolve to the subquery's own column.
 
 What is deliberately not refused, because live refusals make a query *fail* and
 this engine would rather answer: a correlated scalar whose own subquery has a

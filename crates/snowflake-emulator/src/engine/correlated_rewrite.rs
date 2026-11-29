@@ -42,14 +42,24 @@
 //! Lifting is only applied to a *correlated* subquery: an uncorrelated one is
 //! evaluated once for the statement, and moving it into the row source would
 //! evaluate it once per row, which is observable through `RANDOM()`.
+//!
+//! The same planner limit applies to a *set* subquery: DataFusion decorrelates
+//! `EXISTS`/`IN` into a join, and only where the expression is a filter predicate.
+//! In a projection item, a `GROUP BY` key or a sort key it refuses the expression
+//! outright, so [`convert_set_subqueries`] rewrites `EXISTS` as
+//! `(SELECT COUNT(*) > 0 …)` and `IN` as a `CASE` over counts first; the shape
+//! then decorrelates the way a scalar subquery does, and a correlated one is
+//! lifted by the pass below if its clause needs that.
 
 use super::ast_helpers::factor_alias;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
-    Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    BinaryOperator, CaseWhen, CastKind, DataType, Expr, GroupByExpr, Ident, JoinConstraint,
+    JoinOperator, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -89,13 +99,507 @@ fn invalid_order_by(expr: &Expr) -> EmulatorError {
     }
 }
 
-/// Lift every correlated scalar subquery this pass can place in the row source,
-/// and refuse the two set-subquery shapes live refuses by name.
+/// Prefix of the derived table and column [`convert_set_subqueries`] adds. The
+/// names never reach the client: they are scoped to the generated subquery.
+const SET_TABLE: &str = "__sf_set";
+const SET_COLUMN: &str = "__sf_in";
+
+/// Rewrite a set subquery in a position the planner cannot execute it in.
+///
+/// DataFusion decorrelates `EXISTS`/`IN` into a join, and only does so where the
+/// expression is a filter predicate. In a projection item, a `GROUP BY` key or a
+/// sort key the physical planner refuses it ("Physical plan does not support
+/// logical expression `Exists(…`"), which the error layer reports as `002031`.
+/// Live evaluates all three positions, correlated or not — measured on
+/// `10.42.104`, every one of
+///
+/// ```sql
+/// SELECT e.id, EXISTS (SELECT 1 FROM emp m WHERE m.manager_id = e.id) FROM emp e
+/// SELECT e.id, CASE WHEN EXISTS (SELECT 1 FROM emp m WHERE m.manager_id = e.id)
+///                   THEN TRUE ELSE FALSE END AS has_previous FROM emp e
+/// SELECT e.id, e.dept_id IN (SELECT m.dept_id FROM emp m WHERE m.manager_id = e.id) FROM emp e
+/// SELECT EXISTS (SELECT 1 FROM emp m WHERE m.manager_id = e.id) AS hp, COUNT(*)
+///   FROM emp e GROUP BY hp
+/// ```
+///
+/// answers one value per row, so the position is not what live restricts: it
+/// answers the set subquery wherever a value expression is allowed. `WHERE`,
+/// `HAVING` and a join's `ON` are left alone — the planner already turns those
+/// into a semi-join, which is the better plan.
+fn convert_set_subqueries(statement: &mut Statement) {
+    let _ = statement.visit(&mut Converter);
+}
+
+struct Converter;
+
+impl VisitorMut for Converter {
+    type Break = ();
+
+    /// `ORDER BY` sits on the query rather than on the `SELECT`, so it is handled
+    /// here; a `SELECT` hands over its projection and `GROUP BY`.
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let Some(OrderBy {
+            kind: OrderByKind::Expressions(sorts),
+            ..
+        }) = &mut query.order_by
+        {
+            for sort in sorts {
+                convert_expression(&mut sort.expr);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            if let Some(expr) = projection_expression(item) {
+                convert_expression(expr);
+            }
+        }
+        if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+            for expr in expressions {
+                convert_expression(expr);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrite the set subqueries in one clause expression.
+///
+/// A nested query is left to the statement-wide walk, which reaches its own
+/// projection and `ORDER BY`; converting its `WHERE` here as well would replace a
+/// semi-join the planner handles with a counted join it does not need.
+fn convert_expression(expr: &mut Expr) {
+    struct SetToScalar {
+        /// Depth inside a query, whose clauses the statement-wide walk owns.
+        skipping: usize,
+    }
+
+    impl VisitorMut for SetToScalar {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.skipping += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.skipping -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping == 0
+                && let Some(scalar) = scalar_form(expr)
+            {
+                *expr = scalar;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut converter = SetToScalar { skipping: 0 };
+    let _ = expr.visit(&mut converter);
+}
+
+fn projection_expression(item: &mut SelectItem) -> Option<&mut Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// The scalar subquery that answers a set subquery, when one can be built.
+fn scalar_form(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Exists { subquery, negated } => {
+            Some(with_negation(exists_scalar(subquery)?, *negated))
+        }
+        Expr::InSubquery {
+            expr: value,
+            subquery,
+            negated,
+        } => Some(with_negation(membership_scalar(value, subquery)?, *negated)),
+        _ => None,
+    }
+}
+
+/// `EXISTS (query)` as `(SELECT COUNT(*) > 0 FROM …)`.
+fn exists_scalar(query: &Query) -> Option<Expr> {
+    Some(compared(row_count(query, None)?, BinaryOperator::Gt))
+}
+
+/// `value IN (query)` as a `CASE` over row counts.
+///
+/// Live's answers, measured: an empty set is `FALSE` even when `value` is a column
+/// that holds NULL, a NULL `value` in a non-empty set is NULL, and a set that holds
+/// NULL and no match is NULL. A `NULL` *literal* on the left answers NULL whatever
+/// the set holds, empty included — constant folding, which a count cannot express
+/// and so is kept as a literal.
+fn membership_scalar(value: &Expr, query: &Query) -> Option<Expr> {
+    if matches!(value, Expr::Value(null) if matches!(null.value, Value::Null)) {
+        return Some(null_boolean());
+    }
+    let empty = compared(row_count(query, None)?, BinaryOperator::Eq);
+    let matched = compared(
+        row_count(query, Some(Match::Equal(value)))?,
+        BinaryOperator::Gt,
+    );
+    let nulls = compared(row_count(query, Some(Match::Null))?, BinaryOperator::Gt);
+    Some(Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![
+            CaseWhen {
+                condition: empty,
+                result: boolean(false),
+            },
+            CaseWhen {
+                condition: Expr::IsNull(Box::new(value.clone())),
+                result: null_boolean(),
+            },
+            CaseWhen {
+                condition: matched,
+                result: boolean(true),
+            },
+            CaseWhen {
+                condition: nulls,
+                result: null_boolean(),
+            },
+        ],
+        else_result: Some(Box::new(boolean(false))),
+    })
+}
+
+/// `(SELECT COUNT(*) FROM …)`, the row count of one reading of `query`.
+///
+/// The two readings are not interchangeable. [`in_place_count`] keeps the body's
+/// own scope, so a name resolves where the user wrote it, and the planner
+/// decorrelates it; [`derived_count`] carries the body whole but hides it behind a
+/// derived table, which no correlation can read through.
+fn row_count(query: &Query, matching: Option<Match<'_>>) -> Option<Expr> {
+    let correlated = references_outside(query);
+    if matching.is_none() {
+        // `EXISTS` moves nothing into the body, so reading it in place is always
+        // the form that resolves a bare name the way the statement reads.
+        return in_place_count(query, None).or_else(|| {
+            if correlated {
+                None
+            } else {
+                derived_count(query, None)
+            }
+        });
+    }
+    // `IN` moves its operand into the body, where a bare name would be captured by
+    // the subquery's own columns; a derived table keeps the operand outside and
+    // the body — its grouping, limit and set modifiers included — whole. It cannot
+    // carry a correlation, so a correlated body is read in place instead.
+    if correlated {
+        return in_place_count(query, matching);
+    }
+    derived_count(query, matching).or_else(|| in_place_count(query, matching))
+}
+
+/// Which rows of the subquery a count keeps.
+#[derive(Clone, Copy)]
+enum Match<'a> {
+    /// The rows whose value equals this expression.
+    Equal(&'a Expr),
+    /// The rows whose value is NULL.
+    Null,
+}
+
+/// `(SELECT COUNT(*) FROM <the subquery's own FROM and WHERE>)`.
+///
+/// Reading the body in place keeps a correlation in its `WHERE` where the
+/// planner decorrelates it, which is why this is the form a correlated subquery
+/// takes. A body whose own clauses decide how many rows it returns — `HAVING`,
+/// `QUALIFY`, a row limit, `GROUP BY ALL`, an aggregate projection — is declined
+/// instead, and so is a body with no `FROM`: the planner has no row to attach a
+/// correlated count to.
+fn in_place_count(query: &Query, matching: Option<Match<'_>>) -> Option<Expr> {
+    let Query {
+        body,
+        limit_clause,
+        fetch,
+        with,
+        ..
+    } = query;
+    if limit_clause.is_some() || fetch.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = body.as_ref() else {
+        return None;
+    };
+    if select.from.is_empty()
+        || select.top.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || select.prewhere.is_some()
+        || !select.connect_by.is_empty()
+        || !select.lateral_views.is_empty()
+        || !select.named_window.is_empty()
+    {
+        return None;
+    }
+    let grouped = match &select.group_by {
+        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
+            // `ROLLUP`/`CUBE`/`GROUPING SETS` can produce a row for input the plain
+            // count sees as empty, so they decide the answer rather than just the
+            // grouping. `GROUP BY ALL` is declined the same way.
+            if expressions.iter().any(|expr| {
+                matches!(
+                    expr,
+                    Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)
+                )
+            }) {
+                return None;
+            }
+            !expressions.is_empty()
+        }
+        _ => return None,
+    };
+    // A `GROUP BY` yields one row per group, so it does not change *whether* the
+    // body has a row and the count can drop it (the generated query has no
+    // `GROUP BY`). An aggregate with no `GROUP BY` is the opposite case: it returns
+    // one row whatever the input holds, so `EXISTS (SELECT COUNT(*) …)` is TRUE for
+    // an empty table while a count over the same `FROM` is 0.
+    if !grouped
+        && select
+            .projection
+            .iter()
+            .any(super::select_rewrite::projection_has_aggregate)
+    {
+        return None;
+    }
+    let predicate = match matching {
+        None => None,
+        Some(rule) => {
+            // The value the set is compared against moves into the subquery's own
+            // scope, where a bare name would mean something else.
+            if let Match::Equal(outer) = rule
+                && !capture_free(outer)
+            {
+                return None;
+            }
+            let value = single_projection(query)?;
+            // A window function cannot go into a `WHERE` either.
+            if contains_window(value) {
+                return None;
+            }
+            Some(matches(value, rule))
+        }
+    };
+    let mut count = count_query()?;
+    count.with = with.clone();
+    let SetExpr::Select(inner) = count.body.as_mut() else {
+        return None;
+    };
+    inner.from = select.from.clone();
+    inner.selection = match (select.selection.clone(), predicate) {
+        (Some(selection), Some(predicate)) => Some(and(selection, predicate)),
+        (selection, predicate) => selection.or(predicate),
+    };
+    Some(Expr::Subquery(Box::new(count)))
+}
+
+/// `(SELECT COUNT(*) FROM (<query>) AS __sf_set …)`, for an uncorrelated body.
+///
+/// The derived table carries the body whole, so nothing it says about how many
+/// rows it returns is lost, and the comparison against the value happens outside
+/// it: the derived table exposes one column, so a bare name there cannot shadow
+/// one from the enclosing query.
+fn derived_count(query: &Query, matching: Option<Match<'_>>) -> Option<Expr> {
+    let compares = matching.is_some();
+    if compares && single_projection(query).is_none() {
+        // `IN` needs the one value the set produces; a body with several columns
+        // or a wildcard has no single value to compare.
+        return None;
+    }
+    let mut count = count_query()?;
+    let SetExpr::Select(inner) = count.body.as_mut() else {
+        return None;
+    };
+    inner.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(query.clone()),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: Ident::new(SET_TABLE),
+                columns: if compares {
+                    vec![TableAliasColumnDef::from_name(SET_COLUMN)]
+                } else {
+                    Vec::new()
+                },
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    inner.selection = matching.map(|rule| matches(&Expr::Identifier(Ident::new(SET_COLUMN)), rule));
+    Some(Expr::Subquery(Box::new(count)))
+}
+
+/// A `SELECT COUNT(*)` shell for the caller to give a `FROM` and a filter.
+///
+/// Parsed rather than built field by field, the way the lift wrapper is: the
+/// subquery itself is placed as an expression and never rendered back to text.
+fn count_query() -> Option<Query> {
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT COUNT(*)").ok()?;
+    match statements.into_iter().next()? {
+        Statement::Query(query) => Some(*query),
+        _ => None,
+    }
+}
+
+/// The one value a subquery's projection produces, when it is exactly one
+/// expression.
+fn single_projection(query: &Query) -> Option<&Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let [item] = select.projection.as_slice() else {
+        return None;
+    };
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// The predicate a [`Match`] adds to a count's `WHERE`.
+fn matches(value: &Expr, rule: Match<'_>) -> Expr {
+    match rule {
+        Match::Equal(outer) => Expr::BinaryOp {
+            left: Box::new(value.clone()),
+            op: BinaryOperator::Eq,
+            right: Box::new(outer.clone()),
+        },
+        Match::Null => Expr::IsNull(Box::new(value.clone())),
+    }
+}
+
+/// `count <op> 0`: the comparison only decides emptiness, never the number.
+fn compared(count: Expr, op: BinaryOperator) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(count),
+        op,
+        right: Box::new(Expr::Value(Value::Number("0".to_string(), false).into())),
+    }
+}
+
+fn and(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::And,
+        right: Box::new(right),
+    }
+}
+
+fn with_negation(expr: Expr, negated: bool) -> Expr {
+    if negated {
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(expr),
+        }
+    } else {
+        expr
+    }
+}
+
+fn boolean(value: bool) -> Expr {
+    Expr::Value(Value::Boolean(value).into())
+}
+
+/// A NULL of the type a set subquery reports, so `cursor.description` still says
+/// `BOOLEAN` where the answer is unknown.
+fn null_boolean() -> Expr {
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(Expr::Value(Value::Null.into())),
+        data_type: DataType::Boolean,
+        array: false,
+        format: None,
+    }
+}
+
+/// Whether every name in an expression is qualified or absent, so that moving the
+/// expression into a subquery's own scope cannot change what it refers to.
+///
+/// A bare column name resolves in the innermost scope that has one, so
+/// `dept_id IN (SELECT dept_id FROM emp m WHERE …)` names the outer column only
+/// while it stays outside the subquery. A qualified name cannot be captured — the
+/// qualifier is not in the subquery's scope — and a literal names nothing. A
+/// nested query brings its own scope and is declined rather than analysed.
+fn capture_free(expr: &Expr) -> bool {
+    struct CaptureFinder {
+        captures: bool,
+    }
+
+    impl VisitorMut for CaptureFinder {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if matches!(
+                expr,
+                Expr::Identifier(_)
+                    | Expr::Subquery(_)
+                    | Expr::Exists { .. }
+                    | Expr::InSubquery { .. }
+            ) {
+                self.captures = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut expr = expr.clone();
+    let mut finder = CaptureFinder { captures: false };
+    let _ = expr.visit(&mut finder);
+    !finder.captures
+}
+
+/// Whether an expression calls a window function.
+fn contains_window(expr: &Expr) -> bool {
+    struct WindowFinder {
+        found: bool,
+    }
+
+    impl VisitorMut for WindowFinder {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Function(function) = expr
+                && function.over.is_some()
+            {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut expr = expr.clone();
+    let mut finder = WindowFinder { found: false };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
+/// Rewrite every correlated scalar subquery into the row source where the clause
+/// needs that, and rewrite a set subquery the planner cannot execute where it
+/// sits.
 ///
 /// A statement it cannot rewrite is left as written: the planner then reports
 /// the same error a user got before the pass existed, rather than a fabricated
 /// one.
 pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
+    // First: the set subqueries become scalar ones, so the lift below sees them.
+    convert_set_subqueries(statement);
     let mut lifter = Lifter { error: None };
     let _ = statement.visit(&mut lifter);
     match lifter.error {

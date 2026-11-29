@@ -251,8 +251,10 @@ fn is_too_long(error: &DataFusionError) -> bool {
 /// for each of these: a correlated scalar that cannot be shown to return one row,
 /// a correlated subquery (scalar or set) that carries a `LIMIT`, and a
 /// correlation nested two levels. The clauses this engine *can* decorrelate are
-/// lifted before planning (`engine/correlated_rewrite`), so what is left is the
-/// set live refuses too.
+/// lifted before planning, and a set subquery outside a filter is rewritten into a
+/// counted scalar first (`engine/correlated_rewrite`), so what reaches the planner
+/// is the set live refuses too — plus the few set bodies that rewrite declines
+/// (listed in the README's correlated-subquery section).
 fn unsupported_subquery(error: &DataFusionError) -> Option<&'static str> {
     const MESSAGES: &[&str] = &[
         "Correlated scalar subquery must be aggregated to return at most one row",

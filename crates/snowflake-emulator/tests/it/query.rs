@@ -2631,6 +2631,183 @@ async fn the_lift_keeps_the_column_list_a_consumer_asks_for() {
 }
 
 #[tokio::test]
+async fn a_set_subquery_outside_a_filter_is_answered() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE set_emp (id INTEGER, manager_id INTEGER, dept_id INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO set_emp VALUES (1, NULL, 10), (2, 1, 10), (3, 1, 20), (4, 2, 10), (5, 2, NULL)",
+        )
+        .await;
+
+    // A set subquery in a projection item, a sort key or a `GROUP BY` key is
+    // answered, correlated or not. Every expected row here was read off a live
+    // account (`10.42.104`): the clause the expression sits in is not what live
+    // restricts, and an unknown answer prints as an empty cell.
+    let cases: &[(&str, &[&[&str]])] = &[
+        (
+            "SELECT e.id, CASE WHEN EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id) \
+             THEN TRUE ELSE FALSE END AS has_previous FROM set_emp e ORDER BY e.id",
+            &[
+                &["1", "true"],
+                &["2", "true"],
+                &["3", "false"],
+                &["4", "false"],
+                &["5", "false"],
+            ],
+        ),
+        (
+            "SELECT e.id, EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id) AS hp \
+             FROM set_emp e ORDER BY e.id",
+            &[
+                &["1", "true"],
+                &["2", "true"],
+                &["3", "false"],
+                &["4", "false"],
+                &["5", "false"],
+            ],
+        ),
+        // Uncorrelated: the set is read once, and an empty one answers FALSE.
+        (
+            "SELECT id, EXISTS (SELECT 1 FROM set_emp WHERE dept_id = 20) AS hp \
+             FROM set_emp ORDER BY id",
+            &[
+                &["1", "true"],
+                &["2", "true"],
+                &["3", "true"],
+                &["4", "true"],
+                &["5", "true"],
+            ],
+        ),
+        (
+            "SELECT id, EXISTS (SELECT 1 FROM set_emp WHERE dept_id = 999) AS hp \
+             FROM set_emp ORDER BY id",
+            &[
+                &["1", "false"],
+                &["2", "false"],
+                &["3", "false"],
+                &["4", "false"],
+                &["5", "false"],
+            ],
+        ),
+        // `IN`: a correlated set with a qualified operand, and an uncorrelated one
+        // whose bare operand has to keep naming the outer column.
+        (
+            "SELECT e.id, e.dept_id IN (SELECT m.dept_id FROM set_emp m WHERE m.manager_id = e.id) \
+             AS x FROM set_emp e ORDER BY e.id",
+            &[
+                &["1", "true"],
+                &["2", "true"],
+                &["3", "false"],
+                &["4", "false"],
+                &["5", "false"],
+            ],
+        ),
+        (
+            "SELECT id, dept_id IN (SELECT dept_id FROM set_emp WHERE id = 3) AS x \
+             FROM set_emp ORDER BY id",
+            &[
+                &["1", "false"],
+                &["2", "false"],
+                &["3", "true"],
+                &["4", "false"],
+                &["5", ""],
+            ],
+        ),
+        (
+            "SELECT e.id, NOT EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id) AS hp \
+             FROM set_emp e ORDER BY e.id",
+            &[
+                &["1", "false"],
+                &["2", "false"],
+                &["3", "true"],
+                &["4", "true"],
+                &["5", "true"],
+            ],
+        ),
+        // A function that takes a boolean expression, an aggregate argument and a
+        // window's argument are value positions too.
+        (
+            "SELECT e.id, IFF(EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id), 'y', 'n') \
+             AS f FROM set_emp e ORDER BY e.id",
+            &[
+                &["1", "y"],
+                &["2", "y"],
+                &["3", "n"],
+                &["4", "n"],
+                &["5", "n"],
+            ],
+        ),
+        (
+            "SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id) \
+             THEN 1 ELSE 0 END) AS n FROM set_emp e",
+            &[&["2"]],
+        ),
+        // The item's alias, a `GROUP BY` key and a sort key all read the answer.
+        (
+            "SELECT EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id) AS hp, COUNT(*) AS n \
+             FROM set_emp e GROUP BY hp ORDER BY hp",
+            &[&["false", "3"], &["true", "2"]],
+        ),
+        (
+            "SELECT id FROM set_emp ORDER BY CASE WHEN EXISTS (SELECT 1 FROM set_emp WHERE dept_id = 20) \
+             THEN -id ELSE id END",
+            &[&["5"], &["4"], &["3"], &["2"], &["1"]],
+        ),
+        // Three-valued `IN`, which the rewrite keeps: an unknown answer is a NULL,
+        // and an empty set is FALSE whether or not the operand is known.
+        (
+            "SELECT 5 IN (SELECT 7 AS v WHERE 1 = 0) AS x",
+            &[&["false"]],
+        ),
+        (
+            "SELECT 5 IN (SELECT CAST(NULL AS INTEGER) AS v) AS x",
+            &[&[""]],
+        ),
+        ("SELECT NULL IN (SELECT 5 AS v WHERE 1 = 0) AS x", &[&[""]]),
+        (
+            "SELECT 5 NOT IN (SELECT 7 AS v WHERE 1 = 0) AS x",
+            &[&["true"]],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let result = harness.exec(sql).await;
+        let expected = expected
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
+
+    // The conversion is internal: the client sees the name the user wrote, and the
+    // column is a BOOLEAN.
+    let result = harness
+        .exec("SELECT EXISTS (SELECT 1 FROM set_emp) FROM set_emp LIMIT 1")
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["EXISTS (SELECT 1 FROM SET_EMP)"]
+    );
+    assert_eq!(result.columns[0].wire_type, "boolean");
+
+    // A row limit on a correlated set subquery is `002031`, as live answers it.
+    let error = harness
+        .try_exec(
+            "SELECT e.id, EXISTS (SELECT 1 FROM set_emp m WHERE m.manager_id = e.id LIMIT 1) \
+             AS hp FROM set_emp e",
+        )
+        .await
+        .expect_err("a correlated subquery with a limit");
+    assert_eq!(error.code(), "002031", "{error}");
+}
+
+#[tokio::test]
 async fn lateral_join_rewrites_the_top_n_shape() {
     let mut harness = Harness::new().await;
     harness
