@@ -320,7 +320,7 @@ impl Engine {
                         schema.to_uppercase(),
                         "EMULATOR_USER".to_string(),
                         view.comment.clone().unwrap_or_default(),
-                        view.sql.clone(),
+                        view.definition_text(),
                         if view.secure { "Y" } else { "N" }.to_string(),
                         "N".to_string(),    // is_materialized
                         "ROLE".to_string(), // owner_role_type

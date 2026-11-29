@@ -1556,9 +1556,21 @@ async fn recursive_views_are_recursive_ctes() {
             vec!["Programmer", "10", "VP Engineering"],
         ]
     );
-    // The inferred type is written into the stored definition once, at creation,
-    // so reading the view plans its body once (`recursive_typing`).
-    let definition = rows(
+    // The inferred type is written into the body the view expands to, once, at
+    // creation, so reading the view plans its body once (`recursive_typing`).
+    let stored = harness
+        .catalog()
+        .view_definition("emulator_db", "public", "doc_hierarchy")
+        .await
+        .expect("the view is in the catalog");
+    assert!(
+        stored.sql.contains("CAST(NULL AS"),
+        "the body the view expands to keeps the anchor's inferred type: {}",
+        stored.sql
+    );
+    // What is *reported* is the statement as issued — its own spacing, and none
+    // of the qualification or typing the body carries.
+    let reported = rows(
         &harness
             .exec(
                 "SELECT view_definition FROM information_schema.views \
@@ -1567,9 +1579,14 @@ async fn recursive_views_are_recursive_ctes() {
             .await,
     );
     assert!(
-        definition[0][0].contains("CAST(NULL AS"),
-        "stored definition keeps the untyped anchor: {}",
-        definition[0][0]
+        reported[0][0].starts_with("CREATE VIEW doc_hierarchy (title, employee_id"),
+        "the reported definition is the statement as issued: {}",
+        reported[0][0]
+    );
+    assert!(
+        !reported[0][0].contains("CAST(NULL AS"),
+        "the reported definition is not the rewritten body: {}",
+        reported[0][0]
     );
 
     // No column list: the view takes the anchor branch's names.
@@ -3910,10 +3927,9 @@ async fn show_views_lists_definitions() {
         .expect("ViewTwo");
     assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
     assert_eq!(two[3], "VIEW");
-    assert!(
-        two[8].to_uppercase().contains("VIEWS_SRC"),
-        "text holds the definition: {}",
-        two[8]
+    assert_eq!(
+        two[8], "CREATE SECURE VIEW \"ViewTwo\" AS SELECT a FROM views_src",
+        "text is the statement as issued"
     );
 
     // The scope and the filters are the ones SHOW TABLES already had.
@@ -4633,3 +4649,72 @@ async fn a_namespace_is_reported_under_the_name_it_was_created_with() {
 }
 
 // scratch
+
+/// A view's definition is reported the way it was issued.
+///
+/// Measured on a live account: `create view vw_unq as select  1  +  1 as c` is
+/// reported by `SHOW VIEWS`' `text` and by
+/// `INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION` exactly like that — the statement's
+/// own spacing, its own identifier case, and no schema qualification. The emulator
+/// reported the body it expands to, which is qualified to the view's schema and
+/// carries the rewrites' own spelling, so a client comparing the stored text with
+/// what it created saw a different statement.
+#[tokio::test]
+async fn a_view_definition_is_reported_as_issued() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base_tbl (a INT)").await;
+    let statements = [
+        "create view vw_unq as select  1  +  1 as c",
+        "create view \"VwQ\" as select a as \"ColA\" from base_tbl",
+    ];
+    for statement in statements {
+        harness.exec(statement).await;
+    }
+    let shown = harness.exec("SHOW VIEWS").await;
+    let texts = rows(&shown)
+        .into_iter()
+        .map(|row| (row[1].clone(), row[8].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            ("VW_UNQ".to_string(), statements[0].to_string()),
+            ("VwQ".to_string(), statements[1].to_string()),
+        ],
+        "SHOW VIEWS text"
+    );
+
+    let definitions = rows(
+        &harness
+            .exec(
+                "SELECT table_name, view_definition FROM information_schema.views \
+                 WHERE table_schema = 'PUBLIC'",
+            )
+            .await,
+    );
+    assert_eq!(
+        definitions,
+        vec![
+            vec!["VW_UNQ".to_string(), statements[0].to_string()],
+            vec!["VwQ".to_string(), statements[1].to_string()],
+        ],
+        "INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION"
+    );
+
+    // The definition the planner expands is still qualified to the view's own
+    // schema, so an unqualified reference resolves against the schema that holds
+    // the view rather than the caller's.
+    let stored = harness
+        .catalog()
+        .view_definition("emulator_db", "public", "vwq")
+        .await
+        .expect("the view is in the catalog");
+    assert!(
+        stored
+            .sql
+            .to_lowercase()
+            .contains(r#""emulator_db"."public".base_tbl"#),
+        "the expanded body is qualified: {}",
+        stored.sql
+    );
+}

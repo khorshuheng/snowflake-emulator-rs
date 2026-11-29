@@ -712,7 +712,7 @@ impl InformationSchemaTable {
                             schema.display.clone(),
                             view.name.clone(),
                             Value::Null,
-                            view.sql,
+                            view.definition_text(),
                             Value::Null,
                             "NO",
                             "NO",

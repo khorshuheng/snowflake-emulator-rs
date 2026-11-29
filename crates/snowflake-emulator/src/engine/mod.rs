@@ -248,6 +248,12 @@ pub(crate) struct StatementText {
     add_column_if_not_exists: Vec<String>,
     /// The `NAME` of a `BEGIN`.
     transaction_name: Option<String>,
+    /// The statement's own text as parsed, when the text held this one statement.
+    ///
+    /// A view's definition is reported the way it was issued — its spacing, its
+    /// identifier case, and only the qualification the user wrote — and no AST
+    /// rendering reproduces that.
+    issued: Option<String>,
     /// Whether the outermost query projected an unaliased expression, which
     /// `source_text` has since named: `CREATE TABLE … AS` and `CREATE VIEW` need
     /// the names and demand them.
@@ -633,6 +639,11 @@ impl Engine {
                 let source_named = source_text::name_from_source(&source, &mut statement);
                 texts.push(StatementText {
                     source_named,
+                    issued: if count == 1 {
+                        Some(piece.trim().to_string())
+                    } else {
+                        None
+                    },
                     or_alter: flags.get(index).copied().unwrap_or(false),
                     recursive_view: recursive.get(index).copied().unwrap_or(false),
                     clone_clause: clones.get(index).cloned().flatten(),

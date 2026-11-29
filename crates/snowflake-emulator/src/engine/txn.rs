@@ -523,8 +523,15 @@ impl Engine {
             }
             Statement::CreateStage { .. } => self.create_stage(session, statement).await,
             Statement::CreateView(create) => {
-                self.create_view(session, create, request, *recursive_view, *source_named)
-                    .await
+                self.create_view(
+                    session,
+                    create,
+                    request,
+                    text,
+                    *recursive_view,
+                    *source_named,
+                )
+                .await
             }
             Statement::List(staging) => {
                 self.list_stage(session, &staging.stage, staging.pattern.as_ref())
