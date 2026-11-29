@@ -33,6 +33,7 @@ impl Engine {
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
+        select_rewrite::resolve_column_references(session, &mut statement).await?;
         self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
@@ -247,6 +248,11 @@ impl Engine {
             return Ok(sql.to_string());
         };
         for statement in &mut statements {
+            // Text handed in by a generator (a CTAS body, a DML identity read, a
+            // stored view body) names columns the way it wrote them, and the
+            // planner resolves by the created spelling.
+            crate::model::ident::lowercase_quoted_identifiers(statement);
+            select_rewrite::resolve_column_references(session, statement).await?;
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;

@@ -2205,6 +2205,81 @@ impl VisitorMut for ViewTableQualifier {
     }
 }
 
+/// Rewrite every column reference to the spelling its column was created under,
+/// quoted.
+///
+/// The planner schema carries the resolved name (`DeclaredColumn::display_name`),
+/// while a reference arrives folded: `lowercase_quoted_identifiers` has already
+/// taken the quoting off, and DataFusion would fold an unquoted name again. So a
+/// reference is mapped through the columns of the relations in scope. A name no
+/// column matches is left alone, which is how an alias, a correlated reference
+/// and a `CHECK`'s own placeholder keep their spelling.
+pub async fn resolve_column_references(
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<(), EmulatorError> {
+    let mut relations = Vec::new();
+    let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+        relations.push(name.clone());
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    for name in relations {
+        let Ok((database, schema, table)) = crate::engine::resolve_table_name(&name, session)
+        else {
+            continue;
+        };
+        let Some(provider) = session
+            .catalog()
+            .lookup_table_provider(&database, &schema, &table)
+            .await
+        else {
+            continue;
+        };
+        let Some(table) = (provider.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<crate::catalog::SnowflakeTable>()
+        else {
+            continue;
+        };
+        for column in table.columns() {
+            resolved
+                .entry(column.name.clone())
+                .or_insert_with(|| column.display_name());
+        }
+    }
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let _ = statement.visit(&mut ColumnReferenceResolver {
+        resolved: &resolved,
+    });
+    Ok(())
+}
+
+struct ColumnReferenceResolver<'a> {
+    resolved: &'a HashMap<String, String>,
+}
+
+impl VisitorMut for ColumnReferenceResolver<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let ident = match expr {
+            Expr::Identifier(ident) => ident,
+            Expr::CompoundIdentifier(idents) => match idents.last_mut() {
+                Some(ident) => ident,
+                None => return ControlFlow::Continue(()),
+            },
+            _ => return ControlFlow::Continue(()),
+        };
+        let folded = ident.value.to_lowercase();
+        if let Some(spelling) = self.resolved.get(&folded) {
+            *ident = ident::quote(spelling);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 async fn expand_view(
     session: &Session,
     factor: &mut TableFactor,

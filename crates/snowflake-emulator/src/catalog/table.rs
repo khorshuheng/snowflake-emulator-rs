@@ -184,7 +184,23 @@ impl SnowflakeTable {
         // A throwaway context turns each expression back into a logical `Expr`;
         // the write session then compiles it, so no sqlparser-to-logical
         // translation has to be duplicated here.
-        let context = check_context(state, &self.planner_schema)?;
+        // The stored expression names columns the way they are stored, so it is
+        // planned against a folded copy of the planner schema and its references
+        // are then renamed to the planner's spelling.
+        let folded: SchemaRef = Arc::new(Schema::new(
+            self.planner_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Field::new(
+                        field.name().to_lowercase(),
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let context = check_context(state, &folded)?;
         let mut compiled = Vec::with_capacity(selected.len());
         for check in selected {
             let dataframe = context
@@ -200,6 +216,7 @@ impl SnowflakeTable {
                 )));
             };
             let expression = unqualify_columns(projection.expr[0].clone())?;
+            let expression = rename_columns_to_planner(expression, &self.mappings)?;
             compiled.push((
                 check.name.clone(),
                 state.create_physical_expr(expression, &schema)?,
@@ -669,7 +686,11 @@ fn compute_mappings(
         };
         mappings.push(ColumnMapping {
             storage_index,
-            user_name: column.name.clone(),
+            // The name the planner sees and a reference must match: the spelling
+            // the column was created under. The storage key stays `column.name`
+            // (`storage_name` below), so a quoted `"MiXeD"` and an unquoted
+            // `MIXED` are two columns rather than one.
+            user_name: column.display_name(),
             storage_name: storage_field.name().clone(),
             user_type,
             storage_type,
@@ -690,6 +711,29 @@ fn compute_mappings(
         hidden_fields,
         Arc::new(Schema::new(planner_fields)),
     ))
+}
+
+/// Rename a planned expression's columns from the stored spelling to the
+/// planner's.
+///
+/// `CHECK` text names its columns the way they are stored; the planner schema
+/// carries the spelling the column was created under.
+fn rename_columns_to_planner(expr: Expr, mappings: &[ColumnMapping]) -> DfResult<Expr> {
+    let renamed = expr.transform_up(|expr| match expr {
+        Expr::Column(column) if column.relation.is_none() => {
+            match mappings
+                .iter()
+                .find(|mapping| mapping.storage_name.to_lowercase() == column.name)
+            {
+                Some(mapping) => Ok(Transformed::yes(Expr::Column(
+                    datafusion::common::Column::new_unqualified(&mapping.user_name),
+                ))),
+                None => Ok(Transformed::no(Expr::Column(column))),
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    })?;
+    Ok(renamed.data)
 }
 
 /// A throwaway planning context for `CHECK` expressions.
