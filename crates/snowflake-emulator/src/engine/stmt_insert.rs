@@ -67,6 +67,11 @@ impl Engine {
         self.reject_values_semi_structured(session, insert).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        // Before the binary rewrite, which decodes every value headed for a
+        // `BINARY` column as hex text: a semi-structured value written there is
+        // rejected with Snowflake's `002023` instead, and the JSON pass is what
+        // recognises it.
+        let converted = insert_rewrite::rewrite_insert_semi_sources(self, session, insert).await?;
         let binary_rewritten =
             insert_rewrite::rewrite_insert_binary(self, session, insert, request.bindings).await?;
         let variant_rewritten =
@@ -78,6 +83,7 @@ impl Engine {
                 || tz_rewritten
                 || binary_rewritten
                 || variant_rewritten
+                || converted
                 || length_guarded,
             bindings_inlined: tz_rewritten && source_is_values,
         })

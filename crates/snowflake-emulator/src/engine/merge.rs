@@ -388,7 +388,11 @@ pub async fn execute(
 
     let target = Box::pin(Target::resolve(engine, session, &merge.table)).await?;
     let source = Box::pin(resolve_source(engine, session, &merge.source)).await?;
-    let (matched, inserted) = normalize(merge, &target, &source)?;
+    // Written values obey the same coercion an `INSERT`/`UPDATE` does, so a JSON
+    // path read assigned to a typed column is converted before the assembly query
+    // wraps it in the target type's cast.
+    let (json, _) = engine.column_context(session, merge).await;
+    let (matched, inserted) = normalize(merge, &target, &source, &json)?;
 
     let suffix = Uuid::new_v4().simple().to_string();
     let tag = &suffix[..8];
@@ -1114,6 +1118,7 @@ fn normalize(
     merge: &Merge,
     target: &Target,
     source: &Source,
+    json: &super::json_rewrite::JsonContext,
 ) -> Result<(Vec<MatchedClause>, Vec<InsertClause>), EmulatorError> {
     let mut matched = Vec::new();
     let mut inserted = Vec::new();
@@ -1138,11 +1143,15 @@ fn normalize(
                                  clause",
                             ));
                         }
-                        MatchedAction::Update(assignments(
-                            &update.assignments,
+                        MatchedAction::Update(convert_values(
+                            assignments(
+                                &update.assignments,
+                                target,
+                                &source.columns,
+                                &source.reference,
+                            )?,
                             target,
-                            &source.columns,
-                            &source.reference,
+                            json,
                         )?)
                     }
                     MergeAction::Delete { .. } => MatchedAction::Delete,
@@ -1185,12 +1194,16 @@ fn normalize(
                     ));
                 }
                 let row = &values.rows[0].content;
-                let values = insert_values(
-                    insert.columns.as_slice(),
-                    row,
+                let values = convert_values(
+                    insert_values(
+                        insert.columns.as_slice(),
+                        row,
+                        target,
+                        &source.columns,
+                        &source.reference,
+                    )?,
                     target,
-                    &source.columns,
-                    &source.reference,
+                    json,
                 )?;
                 inserted.push(InsertClause {
                     predicate: clause.predicate.clone(),
@@ -1329,6 +1342,39 @@ fn insert_values(
         values.push((name, value.clone()));
     }
     Ok(values)
+}
+
+/// Convert a semi-structured value to the type of the column it is written to.
+///
+/// The generated query wraps every assigned value in `CAST(… AS <declared
+/// type>)`, which converts a JSON document only when the cast sees it as one;
+/// a value that arrives through a `CASE` arm is opaque by then. Converting in
+/// the clause instead keeps the rule the same for both merge arms and for the
+/// `INSERT`/`UPDATE` paths, and raises the same `002023` for an `OBJECT` written
+/// to a `VARCHAR` column.
+fn convert_values(
+    values: Vec<(String, Expr)>,
+    target: &Target,
+    json: &super::json_rewrite::JsonContext,
+) -> Result<Vec<(String, Expr)>, EmulatorError> {
+    let mut converted = Vec::with_capacity(values.len());
+    for (name, value) in values {
+        let column = target.column(&name);
+        let value = match column {
+            Some(column) if !crate::model::types::is_semi_structured(&column.snowflake_type) => {
+                super::json_rewrite::coerce_write_value(
+                    &value,
+                    &column.snowflake_type,
+                    &column.name,
+                    json,
+                )?
+                .unwrap_or(value)
+            }
+            _ => value,
+        };
+        converted.push((name, value));
+    }
+    Ok(converted)
 }
 
 fn check_all_by_name(target: &Target, source_columns: &[String]) -> Result<(), EmulatorError> {

@@ -421,6 +421,157 @@ async fn insert_select_keeps_array_values_and_types() {
     assert_eq!(rows, vec![vec!["[1,3]".to_string(), "true".to_string()]]);
 }
 
+/// A semi-structured value written to a typed column is converted, not stored
+/// as its JSON text.
+///
+/// Probed on a live account: `INSERT … SELECT` of `PARSE_JSON(…):a` stores the
+/// unquoted string, the number, the date, and a JSON null as SQL NULL, while an
+/// `OBJECT`/`ARRAY` value is refused. The coercion is the `::` cast's, which
+/// `sql-reference/data-type-conversion` lists as coercible for VARIANT and
+/// `sql-reference/sql/insert` applies to an inserted value.
+#[tokio::test(flavor = "multi_thread")]
+async fn semi_structured_values_convert_to_the_column_type() {
+    let mut h = ArrayHarness::new().await;
+    h.0.exec(
+        "CREATE TABLE converted (s VARCHAR, n NUMBER(10,2), i INTEGER, f DOUBLE, \
+         b BOOLEAN, d DATE, t TIME, ts TIMESTAMP_NTZ)",
+    )
+    .await;
+    h.0.exec(
+        "INSERT INTO converted SELECT \
+           PARSE_JSON('{\"a\":\"Bob\"}'):a, PARSE_JSON('{\"a\":\"42\"}'):a, \
+           PARSE_JSON('{\"a\":7}'):a, PARSE_JSON('{\"a\":1.5}'):a, \
+           PARSE_JSON('{\"a\":\"true\"}'):a, PARSE_JSON('{\"a\":\"2024-01-02\"}'):a, \
+           PARSE_JSON('{\"a\":\"03:04:05\"}'):a, \
+           PARSE_JSON('{\"a\":\"2024-01-02 03:04:05\"}'):a",
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT s, LENGTH(s), n, i, f, b, d, t, ts FROM converted")
+            .await,
+        vec![[
+            "Bob".to_string(),
+            "3".to_string(),
+            "42.00".to_string(),
+            "7".to_string(),
+            "1.5".to_string(),
+            "true".to_string(),
+            "2024-01-02".to_string(),
+            "03:04:05".to_string(),
+            "2024-01-02T03:04:05".to_string(),
+        ]]
+    );
+
+    // A document keeps its JSON text, a variant string loses its quotes, and a
+    // JSON null becomes SQL NULL — what `TO_VARCHAR` gives a VARIANT.
+    h.0.exec("CREATE TABLE texts (c VARCHAR)").await;
+    for value in ["\"q\"", "{\"x\":1}", "[1,2]", "null"] {
+        h.0.exec(&format!(
+            "INSERT INTO texts SELECT PARSE_JSON('{{\"a\":{value}}}'):a"
+        ))
+        .await;
+    }
+    // A table read has no inherent order.
+    let mut texts = h.rows("SELECT c, c IS NULL FROM texts").await;
+    texts.sort();
+    assert_eq!(
+        texts,
+        vec![
+            vec!["".to_string(), "true".to_string()],
+            vec!["[1,2]".to_string(), "false".to_string()],
+            vec!["q".to_string(), "false".to_string()],
+            vec!["{\"x\":1}".to_string(), "false".to_string()],
+        ]
+    );
+
+    // A declared length still fails the write rather than truncating.
+    h.0.exec("CREATE TABLE sized (c VARCHAR(10))").await;
+    let error =
+        h.0.try_exec("INSERT INTO sized SELECT PARSE_JSON('{\"a\":\"xxxxxxxxxxxxx\"}'):a")
+            .await
+            .expect_err("the value is longer than the column");
+    assert_eq!(error.code(), "100078", "{error}");
+
+    // `v:a` is VARIANT whatever it holds, so a whole VARIANT column read into a
+    // text column keeps the document text.
+    h.0.exec("CREATE TABLE src (v VARIANT)").await;
+    h.0.exec("INSERT INTO src SELECT PARSE_JSON('{\"a\":\"Alice\"}')")
+        .await;
+    h.0.exec("CREATE TABLE dst (c VARCHAR)").await;
+    h.0.exec("INSERT INTO dst SELECT v FROM src").await;
+    assert_eq!(h.rows("SELECT c FROM dst").await[0][0], "{\"a\":\"Alice\"}");
+}
+
+/// `OBJECT` and `ARRAY` do not convert to a SQL type, and `VARIANT` does not
+/// convert to `BINARY`: live answers `002023 (22000)` for both rather than
+/// storing the document text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_semi_structured_value_without_a_coercion_is_refused() {
+    let mut h = ArrayHarness::new().await;
+    h.0.exec("CREATE TABLE t (c VARCHAR)").await;
+    h.0.exec("CREATE TABLE b (c BINARY)").await;
+    for (sql, expected) in [
+        (
+            "INSERT INTO t SELECT OBJECT_CONSTRUCT('k', 1)",
+            "expecting VARCHAR(16777216) but got OBJECT for column C",
+        ),
+        (
+            "INSERT INTO t SELECT ARRAY_CONSTRUCT(1, 2)",
+            "expecting VARCHAR(16777216) but got ARRAY for column C",
+        ),
+        (
+            "INSERT INTO b SELECT PARSE_JSON('{\"a\":\"00ff\"}'):a",
+            "expecting BINARY(8388608) but got VARIANT for column C",
+        ),
+    ] {
+        let error = h.0.try_exec(sql).await.expect_err(sql);
+        assert_eq!(error.code(), "002023", "{sql}: {error}");
+        assert!(error.to_string().contains(expected), "{sql}: {error}");
+    }
+    // A text value still decodes as hex on its way into `BINARY`.
+    h.0.exec("INSERT INTO b SELECT '00ff'").await;
+    assert_eq!(h.rows("SELECT c FROM b").await.len(), 1);
+}
+
+/// The conversion applies to every write path, not only `INSERT … SELECT`.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_and_merge_convert_semi_structured_values() {
+    let mut h = ArrayHarness::new().await;
+    h.0.exec("CREATE TABLE t (k INTEGER, c VARCHAR)").await;
+    h.0.exec("INSERT INTO t VALUES (1, 'old'), (2, 'old')")
+        .await;
+
+    h.0.exec("UPDATE t SET c = PARSE_JSON('{\"a\":\"upd\"}'):a WHERE k = 1")
+        .await;
+    assert_eq!(h.rows("SELECT c FROM t WHERE k = 1").await[0][0], "upd");
+
+    // `UPDATE … FROM` reads its values back out of a generated query, so it
+    // takes the same pass.
+    h.0.exec("CREATE TABLE other (k INTEGER, v VARIANT)").await;
+    h.0.exec("INSERT INTO other SELECT 2, PARSE_JSON('{\"a\":\"from\"}')")
+        .await;
+    h.0.exec("UPDATE t SET c = o.v:a FROM other o WHERE t.k = o.k")
+        .await;
+    assert_eq!(h.rows("SELECT c FROM t WHERE k = 2").await[0][0], "from");
+
+    h.0.exec("CREATE TABLE m (k INTEGER, c VARCHAR)").await;
+    h.0.exec("INSERT INTO m VALUES (1, 'old')").await;
+    h.0.exec(
+        "MERGE INTO m USING (SELECT 1 AS k, 'pad' AS pad) s ON m.k = s.k \
+         WHEN MATCHED THEN UPDATE SET m.c = PARSE_JSON('{\"a\":\"merged\"}'):a",
+    )
+    .await;
+    h.0.exec(
+        "MERGE INTO m USING (SELECT 2 AS k, 'pad' AS pad) s ON m.k = s.k \
+         WHEN NOT MATCHED THEN INSERT (k, c) VALUES (s.k, PARSE_JSON('{\"a\":\"ins\"}'):a)",
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT c FROM m ORDER BY k").await,
+        vec![vec!["merged".to_string()], vec!["ins".to_string()]]
+    );
+}
+
 /// Regression tests for inputs no driver would construct: each one must answer
 /// rather than panic, abort the process, or report an error for valid SQL.
 #[tokio::test(flavor = "multi_thread")]

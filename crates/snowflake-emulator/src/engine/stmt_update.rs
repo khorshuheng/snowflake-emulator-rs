@@ -16,6 +16,11 @@ impl Engine {
         // that path writes through the Delta provider as well.
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        // The semi-structured conversion runs before the binary rewrite, which
+        // decodes every value headed for a `BINARY` column as hex text; a
+        // semi-structured value written there is rejected instead (`002023`).
+        let converted =
+            insert_rewrite::rewrite_update_semi_sources(self, session, &mut update).await?;
         let binary_rewritten =
             insert_rewrite::rewrite_update_binary(self, session, &mut update, request.bindings)
                 .await?;
@@ -40,7 +45,12 @@ impl Engine {
             self.execute_query(session, &statement, StatementKind::Update, &request)
                 .await
         } else {
-            let _ = (binary_rewritten, variant_rewritten, length_guarded);
+            let _ = (
+                binary_rewritten,
+                variant_rewritten,
+                converted,
+                length_guarded,
+            );
             self.execute_query(session, &statement, StatementKind::Update, request)
                 .await
         }

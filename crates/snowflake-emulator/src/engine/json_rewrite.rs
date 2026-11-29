@@ -19,7 +19,8 @@
 //! without an element type.
 
 use super::query_names::ProjectionNamer;
-use std::collections::HashSet;
+use crate::model::types::{SnowflakeType, is_semi_structured};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
@@ -32,37 +33,54 @@ use datafusion::sql::sqlparser::ast::{
 use crate::engine::{array_udf, json_udf};
 use crate::error::EmulatorError;
 
-/// Names of semi-structured columns visible to the statement being rewritten.
-/// They exist only to recognise a bare column reference; every other form is
-/// detected structurally.
+/// Semi-structured columns visible to the statement being rewritten, with the
+/// type each was declared as. The type exists for the write-path coercion, which
+/// rejects an `OBJECT` for a `VARCHAR` column while accepting a `VARIANT`; every
+/// other form is detected structurally, so a column's declared type is only read
+/// for a bare column reference.
 #[derive(Debug, Clone, Default)]
 pub struct JsonContext {
-    pub variant_columns: HashSet<String>,
+    semi_structured: HashMap<String, SnowflakeType>,
 }
 
 impl JsonContext {
+    /// Every column is a `VARIANT`, which is what a test's scratch table usually
+    /// needs.
+    #[cfg(test)]
     pub fn with_columns<I, S>(columns: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self {
-            variant_columns: columns
+        Self::with_types(
+            columns
                 .into_iter()
-                .map(|name| name.into().to_ascii_lowercase())
+                .map(|name| (name.into(), SnowflakeType::Variant)),
+        )
+    }
+
+    pub fn with_types<I, S>(columns: I) -> Self
+    where
+        I: IntoIterator<Item = (S, SnowflakeType)>,
+        S: Into<String>,
+    {
+        Self {
+            semi_structured: columns
+                .into_iter()
+                .map(|(name, snowflake_type)| (name.into().to_ascii_lowercase(), snowflake_type))
                 .collect(),
         }
     }
 
-    fn is_variant_column(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Identifier(ident) => self.variant_columns.contains(&ident.value.to_lowercase()),
-            Expr::CompoundIdentifier(parts) => parts
-                .last()
-                .is_some_and(|ident| self.variant_columns.contains(&ident.value.to_lowercase())),
-            Expr::Nested(inner) => self.is_variant_column(inner),
-            _ => false,
-        }
+    /// The declared type of a bare column reference, when it is semi-structured.
+    fn declared_type(&self, expr: &Expr) -> Option<SnowflakeType> {
+        let name = match expr {
+            Expr::Identifier(ident) => &ident.value,
+            Expr::CompoundIdentifier(parts) => &parts.last()?.value,
+            Expr::Nested(inner) => return self.declared_type(inner),
+            _ => return None,
+        };
+        self.semi_structured.get(&name.to_lowercase()).cloned()
     }
 }
 
@@ -366,6 +384,18 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             // A JSON string variant keeps its quotes, so extract the text value
             // first; numbers and booleans pass through unchanged.
             let text = json_udf_expr("sf_json_text", vec![(**inner).clone()]);
+            // `TIME` has no conversion function of its own: the text keeps the
+            // cast, which `dt_rewrite` turns into `sf_dt_to_time` (Snowflake's
+            // `TO_TIME`) a pass later.
+            if matches!(data_type, SqlDataType::Time(..)) {
+                return Some(Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(text),
+                    data_type: data_type.clone(),
+                    format: None,
+                    array: false,
+                });
+            }
             // Bare Snowflake type names map to dedicated functions: DataFusion
             // does not know `NUMBER`, and distinct function names also keep
             // projections of the same expression uniquely named.
@@ -853,9 +883,26 @@ fn non_text_key_label(expr: &Expr, context: &JsonContext) -> Option<String> {
 }
 
 fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
+    semi_structured_type(expr, context).is_some()
+}
+
+/// The declared type of an expression that produces a semi-structured value.
+///
+/// A path read is always `VARIANT`, whatever the document holds (`functions/get`:
+/// "the VARIANT values are not strings"), while a constructor or a column keeps
+/// its own declared type — which is what the write-path coercion below reads
+/// before it rejects an `OBJECT` for a `VARCHAR` column.
+///
+/// A `CAST(x AS <SQL type>)` is no longer semi-structured: the cast converted it.
+pub(crate) fn semi_structured_type(expr: &Expr, context: &JsonContext) -> Option<SnowflakeType> {
     match expr {
-        Expr::Nested(inner) => is_variant_expression(inner, context),
-        Expr::JsonAccess { .. } => true,
+        Expr::Nested(inner) => semi_structured_type(inner, context),
+        Expr::JsonAccess { .. } | Expr::CompoundFieldAccess { .. } => Some(SnowflakeType::Variant),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => cast_to_semi_structured_type(data_type),
         Expr::Function(function) => function
             .name
             .0
@@ -864,18 +911,120 @@ fn is_variant_expression(expr: &Expr, context: &JsonContext) -> bool {
             .and_then(|ident| {
                 json_udf::function_type(&ident.value)
                     .or_else(|| array_udf::function_type(&ident.value))
-                    .map(|snowflake_type| {
-                        matches!(
-                            snowflake_type,
-                            crate::model::types::SnowflakeType::Variant
-                                | crate::model::types::SnowflakeType::Object
-                                | crate::model::types::SnowflakeType::Array
-                        )
-                    })
             })
-            .unwrap_or(false),
-        _ => context.is_variant_column(expr),
+            .filter(is_semi_structured),
+        _ => context.declared_type(expr),
     }
+}
+
+/// `OBJECT`/`ARRAY`/`VARIANT` as a cast *target*, spelled the way sqlparser sees
+/// it: `VARIANT` is a custom type because sqlparser does not know it.
+fn cast_to_semi_structured_type(data_type: &SqlDataType) -> Option<SnowflakeType> {
+    match data_type {
+        SqlDataType::Array(datafusion::sql::sqlparser::ast::ArrayElemTypeDef::None) => {
+            Some(SnowflakeType::Array)
+        }
+        SqlDataType::Custom(name, arguments) if arguments.is_empty() => {
+            match name.to_string().to_uppercase().as_str() {
+                "VARIANT" | "JSON" => Some(SnowflakeType::Variant),
+                "OBJECT" => Some(SnowflakeType::Object),
+                "ARRAY" => Some(SnowflakeType::Array),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The value a write stores in a declared column for a semi-structured source.
+///
+/// `sql-reference/data-type-conversion` lists VARIANT as coercible to
+/// `BOOLEAN`, `DATE`, `FLOAT`, `NUMBER`, `TIME`, `TIMESTAMP` and `VARCHAR` (and to
+/// `OBJECT`/`ARRAY`), each through the `TO_*` function the corresponding `::` cast
+/// calls — so the node this returns is the cast itself and the visitor above
+/// turns it into `sf_json_text` plus the type's conversion. `OBJECT` and `ARRAY`
+/// are *not* coercible to a SQL type, and VARIANT is not coercible to `BINARY`:
+/// live answers `002023 (22000) Expression type does not match column data type`
+/// rather than converting.
+///
+/// `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` targets are left to the offset plumbing, which
+/// reads the offset off the expression before this pass can produce one.
+pub(crate) fn coerce_write_value(
+    expr: &Expr,
+    target: &SnowflakeType,
+    column: &str,
+    context: &JsonContext,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(source) = semi_structured_type(expr, context) else {
+        return Ok(None);
+    };
+    // A semi-structured target has its own rule: the value is stored canonical,
+    // which `rewrite_insert_variant`/`rewrite_update_variant` already apply.
+    if is_semi_structured(target) {
+        return Ok(None);
+    }
+    let unconvertible = || EmulatorError::Compile {
+        code: "002023",
+        sql_state: "22000",
+        message: format!(
+            "Expression type does not match column data type, expecting {} but got {} for column {}",
+            target.sql_type(),
+            source.sql_type(),
+            column.to_uppercase()
+        ),
+    };
+    if source != SnowflakeType::Variant {
+        return Err(unconvertible());
+    }
+    let Some(data_type) = write_cast_type(target) else {
+        return Err(unconvertible());
+    };
+    Ok(Some(Expr::Cast {
+        kind: CastKind::DoubleColon,
+        expr: Box::new(expr.clone()),
+        data_type,
+        format: None,
+        array: false,
+    }))
+}
+
+/// The SQL type a write casts a coerced value to, or `None` for a target the
+/// coercion cannot produce: `BINARY` (not coercible) and the two offset-bearing
+/// timestamp types (the offset plumbing owns them).
+fn write_cast_type(target: &SnowflakeType) -> Option<SqlDataType> {
+    use datafusion::sql::sqlparser::ast::{CharacterLength, ExactNumberInfo, TimezoneInfo};
+    Some(match target {
+        SnowflakeType::Integer => SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(
+            crate::model::types::MAX_PRECISION as u64,
+            0,
+        )),
+        SnowflakeType::Number { precision, scale } => SqlDataType::Decimal(
+            ExactNumberInfo::PrecisionAndScale(*precision as u64, *scale as i64),
+        ),
+        SnowflakeType::Float => SqlDataType::Double(ExactNumberInfo::None),
+        SnowflakeType::Text { length } => {
+            SqlDataType::Varchar(Some(CharacterLength::IntegerLength {
+                length: length.unwrap_or(crate::model::types::DEFAULT_VARCHAR_LENGTH),
+                unit: None,
+            }))
+        }
+        SnowflakeType::Boolean => SqlDataType::Boolean,
+        SnowflakeType::Date => SqlDataType::Date,
+        SnowflakeType::Time { precision } => {
+            SqlDataType::Time(Some(*precision as u64), TimezoneInfo::None)
+        }
+        SnowflakeType::TimestampNtz { precision } => {
+            SqlDataType::TimestampNtz(Some(*precision as u64))
+        }
+        SnowflakeType::Binary { .. }
+        | SnowflakeType::TimestampLtz { .. }
+        | SnowflakeType::TimestampTz { .. }
+        | SnowflakeType::Variant
+        | SnowflakeType::Object
+        | SnowflakeType::Array
+        | SnowflakeType::Geography
+        | SnowflakeType::Geometry => return None,
+    })
 }
 
 fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {

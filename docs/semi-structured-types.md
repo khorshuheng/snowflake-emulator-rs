@@ -104,6 +104,38 @@ Notes that matter:
 - `TO_JSON` key order is explicitly "not predictable" and is only *almost*
   reciprocal with `PARSE_JSON`. [docs: `functions/to_json#usage-notes`]
 
+### Writing a semi-structured value to a typed column [probe]
+
+A write converts the value to the column's type instead of storing the JSON
+text, on all three write paths (`INSERT … SELECT`, `UPDATE`/`UPDATE … FROM`, and
+both `MERGE` arms):
+
+| Source | `VARCHAR` | `NUMBER` | `DATE`/`TIME`/`TIMESTAMP_NTZ` |
+|---|---|---|---|
+| `{"a":"Bob"}`:`a` | `Bob` | variant string parsed | variant string parsed |
+| `{"a":{"x":1}}`:`a` | `{"x":1}` | error | error |
+| `{"a":null}`:`a` | SQL NULL | SQL NULL | SQL NULL |
+
+This is the `::` cast's conversion: `sql-reference/data-type-conversion` lists
+`VARIANT` as coercible to `BOOLEAN`, `DATE`, `FLOAT`, `NUMBER`, `TIME`,
+`TIMESTAMP` and `VARCHAR` through the type's `TO_*` function, and
+`sql-reference/sql/insert` states that an inserted value is coerced to the
+column's data type. `functions/to_char` gives the text rule (a string stored in
+`VARIANT` is "preserved as is", a document renders as JSON), and
+`functions/to_decimal` the numeric one (a variant boolean is `0`/`1`, a JSON null
+is `NULL`). A live probe confirmed each row of the table above.
+
+`OBJECT` and `ARRAY` are **not** coercible to a SQL type, and `VARIANT` is not
+coercible to `BINARY`: live refuses those with
+`002023 (22000) Expression type does not match column data type, expecting
+VARCHAR(16777216) but got OBJECT for column C` rather than converting. The
+type is the *declared* one, so a `VARIANT` column holding an object still
+converts, while an `OBJECT`-typed column or `OBJECT_CONSTRUCT(…)` does not.
+
+The emulator applies the same conversion in `json_rewrite::coerce_write_value`,
+which builds the cast the `::` form would have produced; see
+`docs/dml.md` for the value-rule table and §10 for what is left out.
+
 ---
 
 ## 3. Traversal and extraction
@@ -479,6 +511,23 @@ never rely on it alone.
    are placed directly after their column, which is the storage order
    `DeclaredColumn::storage_fields` defines and the order the positional write
    path expects.
+11. The write-time conversion of a semi-structured value (§2) only recognises an
+    expression whose type is visible where it is written: a JSON path read, a
+    JSON/array function call, or a column of a catalog table. A reference to a
+    **derived table, CTE or view output** is stored as its JSON text, because the
+    declared type of a projection alias is not tracked — the same blind spot
+    `x::VARCHAR` has over such a column. A merge whose source is a subquery (the
+    usual shape) hits it, so `MERGE … USING (SELECT … v:a AS c) … SET t.c = s.c`
+    stores `"…"` where a live account stores the bare string.
+12. `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` targets are left out of that conversion:
+    the offset plumbing reads an offset off the *expression* before the
+    conversion could produce one, so converting first would either lose the
+    offset or be refused. Live converts them from a variant string like any other
+    timestamp.
+13. A value the conversion cannot parse becomes SQL **NULL** rather than an
+    error: `sf_cast_number`/`sf_cast_boolean` are NULL-returning (a pre-existing
+    property of the `::` cast path, now reachable from a write). Live raises
+    `100038 (22018) Numeric value 'abc' is not recognized` for that INSERT.
 
 ## 11. Open questions, as answered by a live probe
 
@@ -533,6 +582,8 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | pytest | Named binds (`:name`, `paramstyle="pyformat"`) still work **and** `v:a` is not corrupted |
 | pytest | Arrow path: `fetch_arrow_all()` yields JSON text for all three types |
 | pytest | `FLATTEN` : `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
+| Rust (`array_functions.rs`) | Write-time conversion of a semi-structured value into `VARCHAR`/`NUMBER`/`INTEGER`/`DOUBLE`/`BOOLEAN`/`DATE`/`TIME`/`TIMESTAMP_NTZ`, the JSON-null and document cases, the `100078` length guard, and the `002023` refusal of `OBJECT`/`ARRAY`/`BINARY` targets |
+| Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
 | CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
 
 ---

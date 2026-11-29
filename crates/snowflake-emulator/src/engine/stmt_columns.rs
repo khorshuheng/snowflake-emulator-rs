@@ -619,13 +619,18 @@ impl Engine {
     /// Collect the declared type of every column the statement mentions.
     ///
     /// Two rewrites need it and they read it from one catalog pass: the
-    /// semi-structured rewriter recognises bare VARIANT columns, and the
-    /// boolean rewriter has to know which names are already BOOLEAN.
-    pub(crate) async fn column_context(
+    /// semi-structured rewriter recognises bare semi-structured columns, and the
+    /// boolean rewriter has to know which names are already BOOLEAN. Generic over
+    /// the node rather than taking a `Statement`, so the `INSERT`/`UPDATE`/`MERGE`
+    /// write rewrites can hand their own clause in instead of re-wrapping it.
+    pub(crate) async fn column_context<T>(
         &self,
         session: &Session,
-        statement: &Statement,
-    ) -> (json_rewrite::JsonContext, bool_rewrite::BoolContext) {
+        statement: &T,
+    ) -> (json_rewrite::JsonContext, bool_rewrite::BoolContext)
+    where
+        T: datafusion::sql::sqlparser::ast::Visit,
+    {
         let mut relations = Vec::new();
         let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
             relations.push(name.clone());
@@ -640,7 +645,11 @@ impl Engine {
             if let Ok(provider) = session.context.table_provider(relation).await
                 && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
             {
-                columns.extend(variant);
+                columns.extend(
+                    variant
+                        .into_iter()
+                        .map(|name| (name, crate::model::types::SnowflakeType::Variant)),
+                );
                 continue;
             }
             let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
@@ -664,7 +673,7 @@ impl Engine {
                     .filter(|column| {
                         crate::model::types::is_semi_structured(&column.snowflake_type)
                     })
-                    .map(|column| column.name.clone()),
+                    .map(|column| (column.name.clone(), column.snowflake_type.clone())),
             );
             typed.extend(
                 provider_table
@@ -674,7 +683,7 @@ impl Engine {
             );
         }
         (
-            json_rewrite::JsonContext::with_columns(columns),
+            json_rewrite::JsonContext::with_types(columns),
             bool_rewrite::BoolContext::new(typed),
         )
     }
