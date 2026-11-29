@@ -62,11 +62,25 @@ pub struct Relation {
     pub columns: Vec<String>,
 }
 
+/// One relation in scope at a query level: the names it answers to and its
+/// output columns, folded name -> stored name.
+#[derive(Debug, Clone)]
+pub struct ScopeRelation {
+    qualifiers: Vec<String>,
+    columns: HashMap<String, String>,
+}
+
 /// `WITH` bindings visible to the query being rewritten, plus the temporary
 /// tables the rewrite registered (Time Travel versions, `RESULT_SCAN` payloads).
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     ctes: HashMap<String, Vec<String>>,
+    /// One entry per enclosing query level, outermost first. `Scope` is cloned per
+    /// level (`rewrite_query`), so a level's own entry is pushed onto a clone and
+    /// the enclosing levels come with it: an innermost-first search over this is
+    /// what resolves a reference, with an outer level's columns the fallback a
+    /// correlated reference needs.
+    frames: Vec<Vec<ScopeRelation>>,
     registered: Arc<Mutex<Vec<String>>>,
     /// The name the client sees for every output column whose storage name had to
     /// be made unique, keyed by the storage name (`query_names::unique_projection`).
@@ -371,6 +385,9 @@ pub async fn rewrite_statement(
             Some(query) => rewrite_query(session, query, &scope).await,
             None => Ok(()),
         },
+        // A view's body is planned once at creation and again every time the view
+        // is read, so it takes the same rewrites a `SELECT` does.
+        Statement::CreateView(create) => rewrite_query(session, &mut create.query, &scope).await,
         _ => Ok(()),
     };
     // A failed rewrite may still have registered tables; they are handed back so
@@ -379,7 +396,11 @@ pub async fn rewrite_statement(
         registered: scope.take_registered(),
         names: scope.take_names(),
     };
-    outcome.map(|()| rewrites)
+    outcome?;
+    // A body planned straight from this call (a `CREATE VIEW` validates its query)
+    // takes the leftover rewrite-generated references too.
+    resolve_generated_references(session, statement).await;
+    Ok(rewrites)
 }
 
 fn rewrite_query<'a>(
@@ -431,6 +452,12 @@ fn rewrite_query<'a>(
             && let OrderByKind::Expressions(expressions) = &order_by.kind
         {
             reject_ambiguous_references(&scope, &source_qualifiers(select), expressions)?;
+        }
+        // A query-level `ORDER BY` names the select list and the row sources, and
+        // it sits outside the `SELECT` the per-level pass visits, so it is
+        // resolved here against the same level.
+        if let SetExpr::Select(select) = &mut body {
+            resolve_order_by(session, select, query.order_by.as_mut(), &scope).await;
         }
         let mut consumed = false;
         if let SetExpr::Select(select) = &mut body {
@@ -545,7 +572,434 @@ async fn rewrite_select(
     )
     .await?;
     rewrite_column_positions(session, select, scope).await?;
+    // Last, once every rewrite has produced the references the planner will see:
+    // each reference is rewritten to the stored spelling of the column it binds
+    // to, which is the name the planner schema carries.
+    resolve_column_references(session, select, scope).await?;
     Ok(())
+}
+
+/// Rewrite a query-level `ORDER BY`'s references to the stored spelling of the
+/// columns they bind to.
+async fn resolve_order_by(
+    session: &Session,
+    select: &Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) {
+    let Some(order_by) = order_by else {
+        return;
+    };
+    let OrderByKind::Expressions(expressions) = &mut order_by.kind else {
+        return;
+    };
+    let level = scope_relations(session, &select.from, scope).await;
+    if level.is_empty() {
+        return;
+    }
+    let mut frames = scope.frames.clone();
+    frames.push(level);
+    for expression in expressions.iter_mut() {
+        let _ = expression
+            .expr
+            .visit(&mut ColumnReferenceResolver { frames: &frames });
+    }
+}
+
+/// Rewrite the references the later rewrites generate.
+///
+/// A rewrite that runs after the per-level pass still mints column references —
+/// the identity fill, the timezone pairs, the JSON paths — and mints them from the
+/// storage key. This pass is the last one before the statement is rendered, so it
+/// sees everything and rewrites the leftovers.
+///
+/// It is deliberately conservative: only an *unquoted* reference is touched, and
+/// only when the folded name belongs to exactly one column across the statement's
+/// base tables. A name two tables share is ambiguous and is left for the planner
+/// to reject, and a reference the per-level pass already resolved is quoted and so
+/// is skipped.
+pub async fn resolve_generated_references(session: &Session, statement: &mut Statement) {
+    let mut relations = Vec::new();
+    let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
+        relations.push(name.clone());
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    for name in relations {
+        let Ok((database, schema, table)) = crate::engine::resolve_table_name(&name, session)
+        else {
+            continue;
+        };
+        let Some(columns) = table_column_map(session, &database, &schema, &table).await else {
+            continue;
+        };
+        for (folded, stored) in columns {
+            match seen.get_mut(&folded) {
+                // A second table with the same column name makes it ambiguous.
+                Some(slot) => {
+                    if slot.as_deref() != Some(stored.as_str()) {
+                        *slot = None;
+                    }
+                }
+                None => {
+                    seen.insert(folded, Some(stored));
+                }
+            }
+        }
+    }
+    let unique = seen
+        .into_iter()
+        .filter_map(|(folded, stored)| stored.map(|stored| (folded, stored)))
+        .collect::<HashMap<_, _>>();
+    if unique.is_empty() {
+        return;
+    }
+    let _ = statement.visit(&mut GeneratedReferenceResolver { names: &unique });
+}
+
+struct GeneratedReferenceResolver<'a> {
+    names: &'a HashMap<String, String>,
+}
+
+impl VisitorMut for GeneratedReferenceResolver<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let ident = match expr {
+            Expr::Identifier(ident) => ident,
+            Expr::CompoundIdentifier(idents) if idents.len() >= 2 => {
+                idents.last_mut().expect("checked len")
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        let folded = ident.value.to_lowercase();
+        // A name the text path already folded arrives quoted and folded, so both
+        // spellings are considered; a reference that already reads as the stored
+        // spelling is left alone.
+        if let Some(stored) = self.names.get(&folded)
+            && ident.value != *stored
+        {
+            *ident = ident::quote(stored);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrite the write positions a `SELECT` pass cannot reach: an `INSERT`'s column
+/// list and an `UPDATE`'s assignment target name columns and are not expressions.
+///
+/// The target table is known, so this needs no scope: the names resolve against
+/// that table's own columns.
+pub async fn resolve_write_targets(
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<(), EmulatorError> {
+    match statement {
+        Statement::Insert(insert) => {
+            let datafusion::sql::sqlparser::ast::TableObject::TableName(table_name) = &insert.table
+            else {
+                return Ok(());
+            };
+            let Ok((database, schema, table)) =
+                crate::engine::resolve_table_name(table_name, session)
+            else {
+                return Ok(());
+            };
+            let Some(columns) = table_column_map(session, &database, &schema, &table).await else {
+                return Ok(());
+            };
+            for name in &mut insert.columns {
+                rewrite_name_last_part(name, &columns);
+            }
+        }
+        Statement::Update(update) => {
+            let TableFactor::Table { name, .. } = &update.table.relation else {
+                return Ok(());
+            };
+            let Ok((database, schema, table)) = crate::engine::resolve_table_name(name, session)
+            else {
+                return Ok(());
+            };
+            let Some(columns) = table_column_map(session, &database, &schema, &table).await else {
+                return Ok(());
+            };
+            for assignment in &mut update.assignments {
+                match &mut assignment.target {
+                    datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(name) => {
+                        rewrite_name_last_part(name, &columns)
+                    }
+                    datafusion::sql::sqlparser::ast::AssignmentTarget::Tuple(names) => {
+                        for name in names {
+                            rewrite_name_last_part(name, &columns);
+                        }
+                    }
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            let tables = match &delete.from {
+                datafusion::sql::sqlparser::ast::FromTable::WithFromKeyword(tables)
+                | datafusion::sql::sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+            };
+            let Some(TableFactor::Table { name, .. }) = tables.first().map(|it| &it.relation)
+            else {
+                return Ok(());
+            };
+            let Ok((database, schema, table)) = crate::engine::resolve_table_name(name, session)
+            else {
+                return Ok(());
+            };
+            let Some(columns) = table_column_map(session, &database, &schema, &table).await else {
+                return Ok(());
+            };
+            if let Some(selection) = &mut delete.selection {
+                let _ = selection.visit(&mut StoredNameResolver { columns: &columns });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rewrite an expression's identifiers to the stored spelling a table records.
+struct StoredNameResolver<'a> {
+    columns: &'a HashMap<String, String>,
+}
+
+impl VisitorMut for StoredNameResolver<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let ident = match expr {
+            Expr::Identifier(ident) => ident,
+            Expr::CompoundIdentifier(idents) if idents.len() >= 2 => {
+                idents.last_mut().expect("checked len")
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        if let Some(stored) = self.columns.get(&ident.value.to_lowercase()) {
+            *ident = ident::quote(stored);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Folded name -> stored name for one table's columns.
+async fn table_column_map(
+    session: &Session,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Option<HashMap<String, String>> {
+    let provider = session
+        .catalog()
+        .lookup_table_provider(database, schema, table)
+        .await?;
+    let table = (provider.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<crate::catalog::SnowflakeTable>()?;
+    Some(
+        table
+            .columns()
+            .iter()
+            .map(|column| (column.name.clone(), column.display_name()))
+            .collect(),
+    )
+}
+
+fn rewrite_name_last_part(name: &mut ObjectName, columns: &HashMap<String, String>) {
+    let Some(ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
+        return;
+    };
+    if let Some(stored) = columns.get(&ident.value.to_lowercase()) {
+        *ident = ident::quote(stored);
+    }
+}
+
+/// Rewrite this level's column references to the spelling each column was created
+/// under, quoted.
+///
+/// A reference is matched by the stored name it folds to
+/// (`sql-reference/identifiers-syntax`: an unquoted identifier is upper-cased as
+/// it is parsed, a quoted one is kept), against the output columns of the
+/// relations in scope, innermost level first — so a correlated reference falls
+/// back outwards and a shadowing derived column wins. A qualified reference picks
+/// its own relation. More than one match is left alone rather than guessed:
+/// Snowflake answers `002028` there, and `Scope`'s ambiguity check runs before
+/// this.
+async fn resolve_column_references(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let level = scope_relations(session, &select.from, scope).await;
+    if level.is_empty() {
+        return Ok(());
+    }
+    let mut frames = scope.frames.clone();
+    frames.push(level);
+    let _ = select.visit(&mut ColumnReferenceResolver { frames: &frames });
+    Ok(())
+}
+
+/// The relations a row-source list puts in scope, in order.
+async fn scope_relations(
+    session: &Session,
+    from: &[TableWithJoins],
+    scope: &Scope,
+) -> Vec<ScopeRelation> {
+    let mut relations = Vec::new();
+    for element in from {
+        collect_scope_relation(session, &element.relation, scope, &mut relations).await;
+        for join in &element.joins {
+            collect_scope_relation(session, &join.relation, scope, &mut relations).await;
+        }
+    }
+    relations
+}
+
+async fn collect_scope_relation(
+    session: &Session,
+    factor: &TableFactor,
+    scope: &Scope,
+    relations: &mut Vec<ScopeRelation>,
+) -> Option<()> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let mut qualifiers = Vec::new();
+            if let Some(alias) = alias {
+                qualifiers.push(alias.name.value.to_lowercase());
+            }
+            if let Some(last) = ident::idents(name).last() {
+                qualifiers.push(last.value.to_lowercase());
+            }
+            qualifiers.dedup();
+            // A CTE binding shadows a table of the same name.
+            let columns = if qualifiers
+                .first()
+                .is_some_and(|name| scope.ctes.contains_key(name))
+            {
+                scope
+                    .ctes
+                    .get(&qualifiers[0])
+                    .map(|columns| output_map(columns))
+                    .unwrap_or_default()
+            } else {
+                let (database, schema, table) =
+                    crate::engine::resolve_table_name(name, session).ok()?;
+                let provider = session
+                    .catalog()
+                    .lookup_table_provider(&database, &schema, &table)
+                    .await?;
+                let table = (provider.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<crate::catalog::SnowflakeTable>()?;
+                table
+                    .columns()
+                    .iter()
+                    .map(|column| (column.name.clone(), column.display_name()))
+                    .collect()
+            };
+            relations.push(ScopeRelation {
+                qualifiers,
+                columns,
+            });
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let mut qualifiers = Vec::new();
+            if let Some(alias) = alias {
+                qualifiers.push(alias.name.value.to_lowercase());
+            }
+            let columns = match alias {
+                Some(alias) if !alias.columns.is_empty() => alias
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let stored = crate::model::ident::display_ident(&column.name);
+                        (stored.to_lowercase(), stored)
+                    })
+                    .collect(),
+                _ => output_map(
+                    &query_output_columns(session, subquery, scope)
+                        .await
+                        .unwrap_or_default(),
+                ),
+            };
+            relations.push(ScopeRelation {
+                qualifiers,
+                columns,
+            });
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Folded name -> stored name for a list of output names.
+fn output_map(columns: &[String]) -> HashMap<String, String> {
+    columns
+        .iter()
+        .map(|column| (column.to_lowercase(), column.clone()))
+        .collect()
+}
+
+struct ColumnReferenceResolver<'a> {
+    frames: &'a [Vec<ScopeRelation>],
+}
+
+impl VisitorMut for ColumnReferenceResolver<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let (ident, qualifier) = match expr {
+            Expr::Identifier(ident) => (ident, None),
+            Expr::CompoundIdentifier(idents) if idents.len() >= 2 => {
+                let qualifier = idents[idents.len() - 2].value.to_lowercase();
+                (idents.last_mut().expect("checked len"), Some(qualifier))
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        let folded = ident.value.to_lowercase();
+        for level in self.frames.iter().rev() {
+            let mut found: Option<&String> = None;
+            let mut matches = 0usize;
+            let mut qualifier_seen = false;
+            for relation in level {
+                match &qualifier {
+                    Some(name) => {
+                        if !relation.qualifiers.iter().any(|it| it == name) {
+                            continue;
+                        }
+                        qualifier_seen = true;
+                    }
+                    None => {}
+                }
+                if let Some(stored) = relation.columns.get(&folded) {
+                    matches += 1;
+                    found.get_or_insert(stored);
+                }
+            }
+            // A qualified name whose qualifier is not at this level belongs to an
+            // enclosing one.
+            if matches == 0 && qualifier.is_some() && !qualifier_seen {
+                continue;
+            }
+            if matches == 1
+                && let Some(stored) = found
+            {
+                *ident = ident::quote(stored);
+            }
+            // Zero at this level means an enclosing one may have it; more than one
+            // is ambiguous and is left to the ambiguity check.
+            if matches == 1 {
+                return ControlFlow::Continue(());
+            }
+            if matches > 1 {
+                return ControlFlow::Continue(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 async fn rewrite_from(
@@ -2205,122 +2659,6 @@ impl VisitorMut for ViewTableQualifier {
     }
 }
 
-/// Rewrite every column reference to the spelling its column was created under,
-/// quoted.
-///
-/// The planner schema carries the resolved name (`DeclaredColumn::display_name`),
-/// while a reference arrives folded: `lowercase_quoted_identifiers` has already
-/// taken the quoting off, and DataFusion would fold an unquoted name again. So a
-/// reference is mapped through the columns of the relations in scope. A name no
-/// column matches is left alone, which is how an alias, a correlated reference
-/// and a `CHECK`'s own placeholder keep their spelling.
-pub async fn resolve_column_references(
-    session: &Session,
-    statement: &mut Statement,
-) -> Result<(), EmulatorError> {
-    let mut relations = Vec::new();
-    let _ = datafusion::sql::sqlparser::ast::visit_relations(statement, |name| {
-        relations.push(name.clone());
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    let mut resolved: HashMap<String, String> = HashMap::new();
-    for name in relations {
-        let Ok((database, schema, table)) = crate::engine::resolve_table_name(&name, session)
-        else {
-            continue;
-        };
-        let Some(provider) = session
-            .catalog()
-            .lookup_table_provider(&database, &schema, &table)
-            .await
-        else {
-            continue;
-        };
-        let Some(table) = (provider.as_ref() as &dyn std::any::Any)
-            .downcast_ref::<crate::catalog::SnowflakeTable>()
-        else {
-            continue;
-        };
-        for column in table.columns() {
-            resolved
-                .entry(column.name.clone())
-                .or_insert_with(|| column.display_name());
-        }
-    }
-    if resolved.is_empty() {
-        return Ok(());
-    }
-    let _ = statement.visit(&mut ColumnReferenceResolver {
-        resolved: &resolved,
-    });
-    Ok(())
-}
-
-struct ColumnReferenceResolver<'a> {
-    resolved: &'a HashMap<String, String>,
-}
-
-impl ColumnReferenceResolver<'_> {
-    /// Rewrite the last part of a possibly qualified name to the spelling its
-    /// column was created under.
-    fn rewrite_object_name(&self, name: &mut ObjectName) {
-        let Some(ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
-            return;
-        };
-        if let Some(spelling) = self.resolved.get(&ident.value.to_lowercase()) {
-            *ident = ident::quote(spelling);
-        }
-    }
-}
-
-impl VisitorMut for ColumnReferenceResolver<'_> {
-    type Break = ();
-
-    /// An `INSERT`'s column list and an `UPDATE`'s assignment target name columns
-    /// like any expression does, and neither is one.
-    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
-        match statement {
-            Statement::Insert(insert) => {
-                for name in &mut insert.columns {
-                    self.rewrite_object_name(name);
-                }
-            }
-            Statement::Update(update) => {
-                for assignment in &mut update.assignments {
-                    match &mut assignment.target {
-                        datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(name) => {
-                            self.rewrite_object_name(name)
-                        }
-                        datafusion::sql::sqlparser::ast::AssignmentTarget::Tuple(names) => {
-                            for name in names {
-                                self.rewrite_object_name(name);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        let ident = match expr {
-            Expr::Identifier(ident) => ident,
-            Expr::CompoundIdentifier(idents) => match idents.last_mut() {
-                Some(ident) => ident,
-                None => return ControlFlow::Continue(()),
-            },
-            _ => return ControlFlow::Continue(()),
-        };
-        let folded = ident.value.to_lowercase();
-        if let Some(spelling) = self.resolved.get(&folded) {
-            *ident = ident::quote(spelling);
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 async fn expand_view(
     session: &Session,
     factor: &mut TableFactor,
@@ -3975,11 +4313,14 @@ async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<Strin
     if let Some(snowflake) =
         (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
     {
+        // The spelling the column was created under: these names go into the
+        // wildcard expansion and the planner schema carries that spelling, so the
+        // folded key would name a field the plan does not have.
         return Some(
             snowflake
                 .columns()
                 .iter()
-                .map(|column| column.name.clone())
+                .map(|column| column.display_name())
                 .collect(),
         );
     }
@@ -4052,7 +4393,21 @@ async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String
         .view_definition(&database, &schema, &view)
         .await?;
     if !definition.columns.is_empty() {
-        return Some(definition.columns);
+        return Some(
+            definition
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, storage)| {
+                    definition
+                        .column_display
+                        .get(index)
+                        .filter(|display| !display.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| storage.clone())
+                })
+                .collect(),
+        );
     }
     let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).ok()?;
     let Some(Statement::Query(query)) = statements.into_iter().next() else {

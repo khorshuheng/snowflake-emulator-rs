@@ -241,7 +241,13 @@ impl Engine {
             // FROM t) q` expanded to `"upper"` while the plan named the field
             // `upper(t.g)`, so the statement failed with "No field named upper".
             let mut statement = Statement::Query(query.clone());
+            // Captured before the fold: only the user's own alias spelling is a
+            // label the client sees.
             let mut alias_display = crate::model::ident::alias_display(&statement);
+            // Before the rewrites: they resolve a reference to the stored spelling
+            // of its column, and a fold afterwards would lower-case what they
+            // produced.
+            crate::model::ident::lowercase_quoted_identifiers(&mut statement);
             let rewrites =
                 Box::pin(select_rewrite::rewrite_statement(session, &mut statement)).await?;
             let _temporary =
@@ -262,7 +268,6 @@ impl Engine {
                 unreachable!("a CREATE TABLE AS source is a query")
             };
             let mut query = *query;
-            crate::model::ident::lowercase_quoted_identifiers_in_query(&mut query);
             // The query is handed to the planner as text, so the unique projection
             // names have to be settled on this statement (`query_names`).
             alias_display.extend(query_names::unique_query_projection_aliases(

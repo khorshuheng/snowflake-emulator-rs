@@ -38,7 +38,7 @@ impl Engine {
         // lazily so a metadata-only ALTER never builds a projection.
         let mut projection: Vec<String> = original
             .iter()
-            .map(|column| sql_quoted(&column.name))
+            .map(|column| sql_quoted(&column.display_name()))
             .collect();
         let mut rewrite = false;
 
@@ -651,7 +651,7 @@ impl Engine {
         );
         let column_list = columns
             .iter()
-            .map(|column| sql_quoted(&column.name))
+            .map(|column| sql_quoted(&column.display_name()))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(

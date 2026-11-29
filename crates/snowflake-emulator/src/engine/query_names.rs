@@ -503,8 +503,12 @@ fn free_name(taken: &mut HashSet<String>, candidate: impl Fn(usize) -> String) -
 /// The text of a bare column reference, which is the one projection shape this
 /// pass leaves alone.
 fn bare_column(expr: &Expr) -> Option<String> {
+    // The identifier's own name, not its rendered text: a bare column reference
+    // may have been quoted to the spelling its column was created under, and the
+    // rendered form would carry those quote characters into the reported name.
     match expr {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Some(expression_text(expr)),
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::CompoundIdentifier(idents) => idents.last().map(|ident| ident.value.clone()),
         _ => None,
     }
 }

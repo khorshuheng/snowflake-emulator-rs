@@ -849,6 +849,9 @@ impl Engine {
                     | Statement::Merge { .. }
             ) {
                 crate::model::ident::lowercase_quoted_identifiers(statement);
+                // The write positions are not expressions a `SELECT` pass reaches,
+                // so they are resolved here, before the DML handler sees them.
+                crate::engine::select_rewrite::resolve_write_targets(session, statement).await?;
             }
         }
         if kind == Some(dml_rewrite::SplitKind::ConditionalOverwrite)

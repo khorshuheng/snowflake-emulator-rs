@@ -21,6 +21,12 @@ impl Engine {
         // before, so a body that reads a view is expanded by it, and once after,
         // so a call written inside a view is expanded too (§5.7).
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
+        // Before the rewrites: a reference is resolved to the stored spelling of
+        // its column by `select_rewrite`, and that pass must see the reference in
+        // the one spelling it can match — folding afterwards would lower-case the
+        // names it produced.
+        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
+        select_rewrite::resolve_write_targets(session, &mut statement).await?;
         let rewrites = select_rewrite::rewrite_statement(session, &mut statement).await?;
         // Time Travel and RESULT_SCAN reads register temporary tables; they live
         // exactly as long as this statement.
@@ -32,8 +38,6 @@ impl Engine {
         self.rewrite_row_sources(session, &mut statement).await;
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
         self.rewrite_tz_projection(session, &mut statement).await?;
-        crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        select_rewrite::resolve_column_references(session, &mut statement).await?;
         self.apply_column_rewrites(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
@@ -52,6 +56,7 @@ impl Engine {
             &alias_display,
         )?);
         tracing::debug!("rewritten query: {statement}");
+        select_rewrite::resolve_generated_references(session, &mut statement).await;
         let (sql, bind_count) =
             rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
@@ -252,7 +257,6 @@ impl Engine {
             // stored view body) names columns the way it wrote them, and the
             // planner resolves by the created spelling.
             crate::model::ident::lowercase_quoted_identifiers(statement);
-            select_rewrite::resolve_column_references(session, statement).await?;
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
@@ -264,6 +268,9 @@ impl Engine {
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
             type_rewrite::rewrite_statement(statement);
+        }
+        for statement in &mut statements {
+            select_rewrite::resolve_generated_references(session, statement).await;
         }
         Ok(str_lex::escape_literals(
             &statements

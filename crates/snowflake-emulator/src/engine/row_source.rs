@@ -324,6 +324,10 @@ impl Engine {
                 .map(|column| column.name.clone())
                 .collect(),
             visible_columns,
+            stored_names: columns
+                .iter()
+                .map(|column| (column.name.clone(), column.display_name()))
+                .collect(),
             ..context
         }
     }

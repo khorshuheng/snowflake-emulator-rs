@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
 use super::ast_helpers::last_ident_key;
+use crate::model::ident;
 use crate::model::types::is_semi_structured;
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -110,9 +111,18 @@ pub async fn rewrite_insert_tz(
                 });
             }
             if had_columns {
+                // The planner names a column by the spelling it was created under,
+                // so the column list this rewrite writes has to use it too.
+                let stored = |name: &str| {
+                    declared
+                        .iter()
+                        .find(|column| column.name == name)
+                        .map(|column| column.display_name())
+                        .unwrap_or_else(|| name.to_string())
+                };
                 insert.columns = target_names
                     .iter()
-                    .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+                    .map(|name| ObjectName::from(vec![ident::quote(&stored(name))]))
                     .chain(tz_targets.iter().map(|column| {
                         ObjectName::from(vec![Ident::new(format!(
                             "{HIDDEN_OFFSET_PREFIX}{}",
@@ -134,9 +144,16 @@ pub async fn rewrite_insert_tz(
                 .map(|(index, column)| (index, format!("{HIDDEN_OFFSET_PREFIX}{}", column.name)))
                 .collect::<Vec<_>>();
             rewrite_insert_source(engine, session, body, &positions, &scope).await?;
+            let stored = |name: &str| {
+                targets
+                    .iter()
+                    .find(|column| column.name == name)
+                    .map(|column| column.display_name())
+                    .unwrap_or_else(|| name.to_string())
+            };
             insert.columns = target_names
                 .iter()
-                .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+                .map(|name| ObjectName::from(vec![ident::quote(&stored(name))]))
                 .chain(
                     positions
                         .iter()

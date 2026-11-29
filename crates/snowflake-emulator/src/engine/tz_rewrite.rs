@@ -24,6 +24,10 @@ pub struct TzContext {
     pub table_name: String,
     pub tz_columns: Vec<String>,
     pub visible_columns: Vec<String>,
+    /// Storage key -> the spelling the column was created under. The planner
+    /// schema carries the stored spelling, so a reference this rewrite emits has
+    /// to use it; the hidden offset column keeps the key its field is named after.
+    pub stored_names: std::collections::HashMap<String, String>,
     pub session_timezone: Tz,
 }
 
@@ -34,6 +38,7 @@ impl TzContext {
             table_name: String::new(),
             tz_columns: Vec::new(),
             visible_columns: Vec::new(),
+            stored_names: std::collections::HashMap::new(),
             session_timezone,
         }
     }
@@ -780,10 +785,15 @@ fn direct_parts(context: &TzContext, qualifier: Option<&str>, column: &str) -> O
     if !column_matches(context, qualifier, column) {
         return None;
     }
-    let column = column.to_lowercase();
-    let hidden = format!("{HIDDEN_OFFSET_PREFIX}{column}");
+    let key = column.to_lowercase();
+    let stored = context
+        .stored_names
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| key.clone());
+    let hidden = format!("{HIDDEN_OFFSET_PREFIX}{key}");
     Some(TzParts {
-        instant: qualified_expr(qualifier, &column),
+        instant: qualified_expr(qualifier, &stored),
         offset: qualified_expr(qualifier, &hidden),
         aggregated: false,
     })
