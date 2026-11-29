@@ -8,11 +8,10 @@
 //! planning, so both spellings are exercised.
 //!
 //! The type is resolved by the pair table's fixed-point rule, so the *value* is
-//! printed at the resolved scale (`THEN 1` next to `ELSE 2.5` is `1.0`). The
-//! declared precision is wider than Snowflake's, and that is the integer-literal
-//! gap rather than this rule: the engine types a bare integer as `NUMBER(38,0)`
-//! where Snowflake types `1` as `NUMBER(1,0)` (`docs/number-functions.md` §9), so
-//! the merged precision is `38` instead of `2`.
+//! printed at the resolved scale (`THEN 1` next to `ELSE 2.5` is `1.0`). A
+//! branch that is a literal contributes the `NUMBER` its digits spell
+//! (`docs/number-functions.md` §4.4), which is what makes the resolved precision
+//! Snowflake's: `THEN 1 … ELSE 2.5` is `NUMBER(2,1)`, not `NUMBER(38,1)`.
 //!
 //! A numeric branch next to a `BOOLEAN` one becomes `BOOLEAN` (`1` is TRUE, `0`
 //! is FALSE), a numeric branch next to text keeps the number with the text read
@@ -105,7 +104,7 @@ async fn a_numeric_branch_pair_prints_at_the_resolved_scale() {
             // Unchanged: one type on both sides, or a NULL that adds none.
             ("SELECT IFF(TRUE, 1, 2)", &["1"]),
             ("SELECT IFF(TRUE, 1, NULL)", &["1"]),
-            ("SELECT IFF(TRUE, 1.5, 2.50)", &["1.50"]),
+            ("SELECT IFF(TRUE, 1.5, 2.50)", &["1.5"]),
         ],
     )
     .await;
@@ -144,15 +143,14 @@ async fn the_resolved_type_is_what_the_column_declares() {
     check(
         &mut harness,
         &[
-            // `[live]` NUMBER(2,1) / NUMBER(1,0) / FLOAT[DOUBLE]; the precision
-            // here is the integer-literal gap, not this rule (see the module doc).
+            // `[live]` NUMBER(2,1) / NUMBER(1,0) / FLOAT[DOUBLE].
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, 1, 2.5))",
-                &["NUMBER(38,1)[SB1]"],
+                &["NUMBER(2,1)[SB1]"],
             ),
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, 1, 2))",
-                &["NUMBER(38,0)[SB1]"],
+                &["NUMBER(1,0)[SB1]"],
             ),
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, 1, 2.5::FLOAT))",
@@ -217,7 +215,7 @@ async fn a_resolved_branch_survives_the_plan_rewrite() {
     )
     .await;
     let described = harness.exec("DESCRIBE TABLE ctas_mixed").await;
-    assert_eq!(rows(&described)[0][1], "NUMBER(38,1)");
+    assert_eq!(rows(&described)[0][1], "NUMBER(2,1)");
 }
 
 #[tokio::test]
@@ -343,16 +341,15 @@ async fn a_text_branch_beside_a_number_is_read_as_a_number() {
         &mut harness,
         &[
             // A numeric string *constant* keeps the type of the number it
-            // spells — `[live]` NUMBER(1,0) / NUMBER(2,1) / NUMBER(4,0), printed
-            // here at the integer gap's precision.
+            // spells — `[live]` NUMBER(1,0) / NUMBER(2,1) / NUMBER(4,0).
             ("SELECT IFF(TRUE, '1', 2)", &["1"]),
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, '1', 2))",
-                &["NUMBER(38,0)[SB1]"],
+                &["NUMBER(1,0)[SB1]"],
             ),
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, '1.5', 2))",
-                &["NUMBER(38,1)[SB1]"],
+                &["NUMBER(2,1)[SB1]"],
             ),
             // An exponent spelling is written positionally first, so the value
             // converts (`[live]` 1000).
@@ -361,7 +358,7 @@ async fn a_text_branch_beside_a_number_is_read_as_a_number() {
             // argument becomes the non-constant `NUMBER(18,5)`.
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, ' 1', 2))",
-                &["NUMBER(38,5)[SB1]"],
+                &["NUMBER(18,5)[SB1]"],
             ),
         ],
     )

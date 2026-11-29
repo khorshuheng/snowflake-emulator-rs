@@ -26,7 +26,7 @@
 //! INTERSECT SELECT 1` compared `'1'` with `'1'` by luck, and `SELECT '42'
 //! EXCEPT SELECT 1` returned the text rather than the number.
 
-use super::common_types::{branch_type, common_type};
+use super::common_types::{common_type, is_numeric, literal_type};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -139,12 +139,18 @@ fn coerce_union(
         .collect::<Vec<_>>();
     let mut targets = Vec::with_capacity(width);
     for index in 0..width {
-        let mut target = types[0][index].clone();
-        for branch in types.iter().skip(1) {
-            target = common_type(&target, &branch[index])
-                .ok_or_else(|| incompatible(index, &target, &branch[index]))?;
-        }
-        targets.push(target);
+        let column = types
+            .iter()
+            .map(|branch| branch[index].clone())
+            .collect::<Vec<_>>();
+        targets.push(resolve(&column).ok_or_else(|| {
+            let left = column[0].1.clone();
+            let right = column
+                .get(1)
+                .map(|pair| pair.1.clone())
+                .unwrap_or_else(|| left.clone());
+            incompatible(index, &left, &right)
+        })?);
     }
 
     let needs_cast = honest.iter().any(|input| {
@@ -206,18 +212,18 @@ fn coerce_union(
 /// The key itself is a column reference, so the schema alone would report
 /// `VARCHAR` for `SELECT 1 INTERSECT SELECT '1'`; the branch's expression says the
 /// constant is `NUMBER(1,0)`, which is what Snowflake compares and returns.
-fn key_type(side: &LogicalPlan, column: &Column) -> Result<DataType, DataFusionError> {
+fn key_type(side: &LogicalPlan, column: &Column) -> Result<(DataType, DataType), DataFusionError> {
     let index = side.schema().index_of_column(column)?;
-    let types = side_types(side);
-    match types.and_then(|types| types.get(index).cloned()) {
-        Some(data_type) => Ok(data_type),
-        None => Ok(side.schema().field(index).data_type().clone()),
+    let stored = side.schema().field(index).data_type().clone();
+    match side_types(side).and_then(|types| types.get(index).cloned()) {
+        Some(pair) => Ok(pair),
+        None => Ok((stored.clone(), stored)),
     }
 }
 
 /// The type each column of one side of a set operation contributes, when the
 /// side is a wrapped projection.
-fn side_types(side: &LogicalPlan) -> Option<Vec<DataType>> {
+fn side_types(side: &LogicalPlan) -> Option<Vec<(DataType, DataType)>> {
     match side {
         LogicalPlan::Distinct(Distinct::All(inner)) => side_types(inner),
         LogicalPlan::SubqueryAlias(alias) => side_types(&alias.input),
@@ -226,26 +232,60 @@ fn side_types(side: &LogicalPlan) -> Option<Vec<DataType>> {
     }
 }
 
-/// The type each column of one `UNION` branch contributes.
+/// One branch column's two types: what a numeric literal among the branches
+/// spells, and what the plan really stores.
 ///
-/// A projection's own expression is what decides it — `SELECT '42'` contributes
-/// `NUMBER(2,0)` because a numeric string *constant* is typed by the number it
-/// spells (`common_types::branch_type`) — while any other plan contributes the
-/// type of the schema it reports.
-fn column_types(input: &LogicalPlan, width: usize) -> Vec<DataType> {
-    if let LogicalPlan::Projection(projection) = input
-        && projection.expr.len() == width
-        && let Ok(types) = projection
-            .expr
-            .iter()
-            .map(|expression| branch_type(expression, projection.input.schema().as_ref()))
-            .collect::<Result<Vec<_>, _>>()
-    {
-        return types;
+/// A projection's own expression decides the first — `SELECT '42'` contributes
+/// `NUMBER(2,0)` because a numeric string *constant* is typed as the number it
+/// spells (`common_types::literal_type`) — while the schema of the branch gives
+/// the second. A branch that is a plain column read has both the same.
+fn column_types(input: &LogicalPlan, width: usize) -> Vec<(DataType, DataType)> {
+    let actual = |index: usize| input.schema().field(index).data_type().clone();
+    match input {
+        LogicalPlan::Projection(projection) if projection.expr.len() == width => (0..width)
+            .map(|index| {
+                let stored = actual(index);
+                let literal =
+                    literal_type(&projection.expr[index]).unwrap_or_else(|| stored.clone());
+                (literal, stored)
+            })
+            .collect(),
+        _ => (0..width)
+            .map(|index| {
+                let data_type = actual(index);
+                (data_type.clone(), data_type)
+            })
+            .collect(),
     }
-    (0..width)
-        .map(|index| input.schema().field(index).data_type().clone())
-        .collect()
+}
+
+/// The type a `UNION` column takes from its branches.
+///
+/// The branches are merged as they are, and only a **numeric** result re-merges
+/// them with each numeric literal typed by its digits: `SELECT 1 UNION ALL SELECT
+/// 2.5` is `NUMBER(2,1)`, while a union of two numeric *strings* stays `VARCHAR`
+/// (`'42'` and `'42.0'` are text, and Snowflake compares them as text there).
+fn resolve(columns: &[(DataType, DataType)]) -> Option<DataType> {
+    let mut merged: Option<DataType> = None;
+    for (_, actual) in columns.iter().rev() {
+        merged = Some(match merged {
+            None => actual.clone(),
+            Some(accumulated) => common_type(actual, &accumulated)?,
+        });
+    }
+    let merged = merged?;
+    if !is_numeric(&merged) {
+        return Some(merged);
+    }
+    let mut precise: Option<DataType> = None;
+    for (literal, actual) in columns.iter().rev() {
+        let data_type = if is_numeric(literal) { literal } else { actual };
+        precise = Some(match precise {
+            None => data_type.clone(),
+            Some(accumulated) => common_type(data_type, &accumulated)?,
+        });
+    }
+    precise
 }
 
 /// Is this the semi/anti join `INTERSECT` / `EXCEPT` plans into?
@@ -281,14 +321,14 @@ fn coerce_join(
         let (Expr::Column(left_column), Expr::Column(right_column)) = (left_key, right_key) else {
             return Ok((LogicalPlan::Join(join), false));
         };
-        let left_type = key_type(left, left_column)?;
-        let right_type = key_type(right, right_column)?;
-        let target = common_type(&left_type, &right_type)
-            .ok_or_else(|| incompatible(index, &left_type, &right_type))?;
-        if left_type != target {
+        let left_types = key_type(left, left_column)?;
+        let right_types = key_type(right, right_column)?;
+        let target = resolve(&[left_types.clone(), right_types.clone()])
+            .ok_or_else(|| incompatible(index, &left_types.1, &right_types.1))?;
+        if left_types.1 != target {
             left_targets.push((left_column.name.clone(), target.clone()));
         }
-        if right_type != target {
+        if right_types.1 != target {
             right_targets.push((right_column.name.clone(), target.clone()));
         }
         left_keys.push(left_column.clone());

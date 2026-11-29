@@ -580,8 +580,9 @@ async fn set_operation_columns_take_a_common_type() {
             "SELECT 1 UNION ALL SELECT 2.5",
             vec![vec!["1.0"], vec!["2.5"]],
         ),
-        // Duplicate elimination compares the converted values.
-        ("SELECT 1 UNION SELECT 1.0", vec![vec!["1.0"]]),
+        // Duplicate elimination compares the converted values; `1.0` is
+        // `NUMBER(1,0)`, so the two branches are the same row.
+        ("SELECT 1 UNION SELECT 1.0", vec![vec!["1"]]),
         (
             "SELECT '42' UNION ALL SELECT 1",
             vec![vec!["42"], vec!["1"]],
@@ -592,22 +593,22 @@ async fn set_operation_columns_take_a_common_type() {
             vec![vec!["2024-01-01T00:00:00"], vec!["2024-01-02T03:04:05"]],
         ),
         // A union inside an expression subquery is converted as well.
-        ("SELECT (SELECT 1 UNION SELECT 1.0)", vec![vec!["1.0"]]),
+        ("SELECT (SELECT 1 UNION SELECT 1.0)", vec![vec!["1"]]),
         // `INTERSECT` and `EXCEPT` compare converted values too.
         ("SELECT 1 INTERSECT SELECT '1'", vec![vec!["1"]]),
         ("SELECT '1' INTERSECT SELECT 1", vec![vec!["1"]]),
         ("SELECT '42' INTERSECT SELECT 1", vec![]),
         ("SELECT '42' EXCEPT SELECT 1", vec![vec!["42"]]),
         ("SELECT 1 EXCEPT SELECT '1'", vec![]),
-        ("SELECT 1.5 INTERSECT SELECT 1.50", vec![vec!["1.50"]]),
+        ("SELECT 1.5 INTERSECT SELECT 1.50", vec![vec!["1.5"]]),
         ("SELECT NULL EXCEPT SELECT 1", vec![vec![""]]),
         // The left side is deduplicated after conversion, so the two spellings
-        // of 42 collapse instead of both matching. The scale is the literal
-        // typing gap, not the conversion: `42.0` is `NUMBER(2,0)` in Snowflake
-        // (a trailing zero is dropped) and `NUMBER(2,1)` here.
+        // of 42 collapse instead of both matching. Both branches here are text,
+        // so the column stays text and the *comparison* with 42 is what becomes
+        // `NUMBER(18,5)` — the documented default for a string read as a number.
         (
             "SELECT a FROM (SELECT '42' a UNION ALL SELECT '42.0') INTERSECT SELECT 42",
-            vec![vec!["42.0"]],
+            vec![vec!["42.00000"]],
         ),
     ] {
         let result = harness.exec(sql).await;

@@ -573,10 +573,19 @@ impl Engine {
                     _ => None,
                 },
             };
-            // A literal's storage class follows the literal's own magnitude
-            // (live: `SYSTEM$TYPEOF(10000)` is `NUMBER(5,0)[SB2]`); a column
-            // read has no value here and reports the narrowest class.
-            let scaled = constant_scaled_value(&argument).map(|(value, _)| value);
+            // A literal's storage class follows the magnitude of the value *as
+            // the declared type stores it* (live: `SYSTEM$TYPEOF(10000)` is
+            // `NUMBER(5,0)[SB2]`), so a trailing zero the literal was written
+            // with does not widen it: `2.50` is `NUMBER(2,1)`, whose scaled form
+            // is 25. A column read has no value here and reports the narrowest
+            // class.
+            let scaled =
+                constant_scaled_value(&argument).and_then(|(value, scale)| match &declared {
+                    Some(SnowflakeType::Number { scale: target, .. }) => {
+                        rescale_decimal(value, scale, i32::from(*target))
+                    }
+                    _ => Some(value),
+                });
             let text = match declared {
                 Some(snowflake_type) => snowflake_type.system_typeof_at(scaled),
                 None => match schema.map(|schema| argument.get_type(schema)) {
@@ -764,15 +773,6 @@ fn literal_scaled_value(value: &ScalarValue) -> Option<i128> {
 /// The Snowflake type of a literal, which is the literal's own shape rather than
 /// the planner's default.
 fn literal_value_type(value: &ScalarValue) -> Option<SnowflakeType> {
-    let digits = |value: i128| -> u8 {
-        value
-            .unsigned_abs()
-            .checked_ilog10()
-            .map_or(1, |exponent| {
-                u8::try_from(exponent + 1).unwrap_or(MAX_PRECISION)
-            })
-            .min(MAX_PRECISION)
-    };
     let number = |precision: u8, scale: u8| SnowflakeType::Number { precision, scale };
     match value {
         ScalarValue::Int8(_)
@@ -782,38 +782,11 @@ fn literal_value_type(value: &ScalarValue) -> Option<SnowflakeType> {
         | ScalarValue::UInt8(_)
         | ScalarValue::UInt16(_)
         | ScalarValue::UInt32(_)
-        | ScalarValue::UInt64(_) => {
-            let value = match value {
-                ScalarValue::Int8(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::Int16(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::Int32(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::Int64(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::UInt8(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::UInt16(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::UInt32(Some(item)) => Some(i128::from(*item)),
-                ScalarValue::UInt64(Some(item)) => Some(i128::from(*item)),
-                _ => None,
-            };
-            Some(match value {
-                Some(value) => number(digits(value), 0),
-                None => number(MAX_PRECISION, 0),
-            })
-        }
-        ScalarValue::Decimal128(_, precision, scale) => {
-            let precision = (*precision).max(1);
-            let scale = u8::try_from((*scale).max(0)).unwrap_or(0);
-            // A value below one keeps a leading zero digit (`0.5` is
-            // `NUMBER(2,1)`), which Arrow does not count when the value has no
-            // integer digit left over.
-            if precision == scale {
-                Some(number(
-                    precision.saturating_add(1).min(MAX_PRECISION),
-                    scale,
-                ))
-            } else {
-                Some(number(precision, scale))
-            }
-        }
+        | ScalarValue::UInt64(_)
+        | ScalarValue::Decimal128(_, _, _) => match num_semantics::literal_scalar_scale(value) {
+            Some((precision, scale)) => Some(number(precision, scale)),
+            None => Some(number(MAX_PRECISION, 0)),
+        },
         ScalarValue::Float32(_) | ScalarValue::Float64(_) => Some(SnowflakeType::Float),
         ScalarValue::Utf8(Some(text))
         | ScalarValue::LargeUtf8(Some(text))
