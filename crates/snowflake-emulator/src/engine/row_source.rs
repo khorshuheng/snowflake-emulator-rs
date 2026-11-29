@@ -54,7 +54,11 @@ impl Engine {
         session: &Session,
         statement: &mut Statement,
     ) -> Result<(), EmulatorError> {
-        let (json, boolean) = self.column_context(session, statement).await;
+        let (mut json, boolean) = self.column_context(session, statement).await;
+        // A derived table's, a CTE's and a view's own output columns are not in
+        // the catalog pass, and a reference to one has no type of its own.
+        self.resolve_statement_relations(session, statement, &mut json)
+            .await;
         json_rewrite::rewrite_statement(statement, &json)?;
         bool_rewrite::rewrite_statement(statement, &boolean)
     }

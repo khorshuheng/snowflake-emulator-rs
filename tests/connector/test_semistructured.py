@@ -477,9 +477,12 @@ def test_number_cast_rejects_out_of_range(connection):
         cursor.execute("SELECT v:a::INTEGER FROM range_t")
     assert "out of range" in str(error.value)
 
-    # A huge exponent must be rejected, not padded out to gigabytes.
-    cursor.execute("SELECT SF_CAST_DECIMAL('1e999999999', 38, 0)")
-    assert cursor.fetchall() == [(None,)]
+    # A huge exponent must be rejected, not padded out to gigabytes: the
+    # conversion reads the document and answers `100071`, as live does for a
+    # variant the target type cannot read.
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute("SELECT v:a::NUMBER(38,0) FROM (SELECT PARSE_JSON('{\"a\":1e999999999}') AS v)")
+    assert "Failed to cast variant value" in str(error.value)
 
 
 def test_show_columns_missing_table_and_boolean_null(connection):

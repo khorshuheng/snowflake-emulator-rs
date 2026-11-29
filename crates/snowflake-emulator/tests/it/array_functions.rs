@@ -502,6 +502,214 @@ async fn semi_structured_values_convert_to_the_column_type() {
     assert_eq!(h.rows("SELECT c FROM dst").await[0][0], "{\"a\":\"Alice\"}");
 }
 
+/// A semi-structured value the target type cannot read is `100071 (22000)`, not
+/// SQL NULL. Live answers `Failed to cast variant value "abc" to FIXED` for the
+/// cast and for the same value written to a column; `FIXED`, `REAL`, `BOOLEAN`,
+/// `DATE`, `TIME` and `TIMESTAMP_NTZ` are its own spellings of the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_variant_is_a_cast_error() {
+    let mut h = ArrayHarness::new().await;
+    for (target, value, message) in [
+        ("NUMBER", "abc", "to FIXED"),
+        ("INTEGER", "abc", "to FIXED"),
+        ("DOUBLE", "abc", "to REAL"),
+        ("BOOLEAN", "maybe", "to BOOLEAN"),
+        ("DATE", "not-a-date", "to DATE"),
+        ("TIME", "nope", "to TIME"),
+        ("TIMESTAMP_NTZ", "nope", "to TIMESTAMP_NTZ"),
+    ] {
+        h.0.exec(&format!("CREATE OR REPLACE TABLE e (c {target})"))
+            .await;
+        let sql = format!(r#"INSERT INTO e SELECT PARSE_JSON('{{"a":"{value}"}}'):a"#);
+        let error = h.0.try_exec(&sql).await.expect_err(&sql);
+        assert_eq!(error.code(), "100071", "{sql}: {error}");
+        assert_eq!(error.sql_state(), "22000", "{sql}: {error}");
+        assert!(
+            error.to_string().contains(&format!(
+                r#"Failed to cast variant value "{value}" {message}"#
+            )),
+            "{sql}: {error}"
+        );
+        assert!(
+            h.rows("SELECT COUNT(*) FROM e").await[0][0] == "0",
+            "a refused value must not be stored: {sql}"
+        );
+    }
+
+    // The `::` cast is the same conversion.
+    let error =
+        h.0.try_exec(r#"SELECT PARSE_JSON('{"a":{"x":1}}'):a::NUMBER"#)
+            .await
+            .expect_err("a container has no numeric value");
+    assert_eq!(error.code(), "100071", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(r#"Failed to cast variant value {"x":1} to FIXED"#),
+        "{error}"
+    );
+    // ... and a JSON null is still NULL, not an error.
+    assert_eq!(
+        h.value(r#"SELECT PARSE_JSON('{"a":null}'):a::NUMBER"#)
+            .await,
+        ""
+    );
+    // A boolean variant converts to 1/0, and a JSON integer reads as an epoch.
+    assert_eq!(
+        h.rows(r#"SELECT PARSE_JSON('{"a":true}'):a::NUMBER, PARSE_JSON('{"a":false}'):a::DOUBLE"#)
+            .await,
+        vec![vec!["1".to_string(), "0.0".to_string()]]
+    );
+    assert_eq!(
+        h.value(r#"SELECT PARSE_JSON('{"a":1}'):a::TIMESTAMP_NTZ"#)
+            .await,
+        "1970-01-01T00:00:01"
+    );
+    // A variant string reads as text, trimmed.
+    assert_eq!(
+        h.value(r#"SELECT PARSE_JSON('{"a":" 42 "}'):a::NUMBER"#)
+            .await,
+        "42"
+    );
+}
+
+/// A reference to a *projection* keeps the type of the expression behind it, so
+/// the conversion reaches a derived table, a CTE, a view and a wildcard over
+/// them. Live converts each of these the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn semi_structured_writes_convert_through_relations() {
+    let mut h = ArrayHarness::new().await;
+
+    // A derived table, aliased and bare.
+    assert_eq!(
+        h.value(r#"SELECT x::VARCHAR FROM (SELECT PARSE_JSON('{"a":"Bob"}'):a AS x)"#)
+            .await,
+        "Bob"
+    );
+    h.0.exec("CREATE TABLE derived (c VARCHAR)").await;
+    h.0.exec(r#"INSERT INTO derived SELECT x FROM (SELECT PARSE_JSON('{"a":"Derived"}'):a AS x)"#)
+        .await;
+    assert_eq!(h.rows("SELECT c FROM derived").await[0][0], "Derived");
+
+    // A CTE, with and without a renamed column list.
+    h.0.exec("CREATE TABLE from_cte (c VARCHAR)").await;
+    h.0.exec(
+        r#"INSERT INTO from_cte WITH s (y) AS (SELECT PARSE_JSON('{"a":"Cte"}'):a) SELECT y FROM s"#,
+    )
+    .await;
+    assert_eq!(h.rows("SELECT c FROM from_cte").await[0][0], "Cte");
+
+    // A wildcard re-exposes what the relation below it holds.
+    h.0.exec("CREATE TABLE wild (c VARCHAR)").await;
+    h.0.exec(
+        r#"INSERT INTO wild SELECT x FROM (SELECT * FROM (SELECT PARSE_JSON('{"a":"Nested"}'):a AS x))"#,
+    )
+    .await;
+    assert_eq!(h.rows("SELECT c FROM wild").await[0][0], "Nested");
+
+    // A view's output column.
+    h.0.exec("CREATE TABLE view_base (v VARIANT)").await;
+    h.0.exec(r#"INSERT INTO view_base SELECT PARSE_JSON('{"a":"View"}')"#)
+        .await;
+    h.0.exec("CREATE VIEW view_out AS SELECT v:a AS c FROM view_base")
+        .await;
+    h.0.exec("CREATE TABLE from_view (c VARCHAR)").await;
+    h.0.exec("INSERT INTO from_view SELECT c FROM view_out")
+        .await;
+    assert_eq!(h.rows("SELECT c FROM from_view").await[0][0], "View");
+
+    // A qualifier decides on its own: a sibling relation's same-named column
+    // keeps its own type.
+    h.0.exec("CREATE TABLE qualified (num NUMBER, txt VARCHAR)")
+        .await;
+    h.0.exec(
+        r#"INSERT INTO qualified SELECT b.x, a.x FROM (SELECT PARSE_JSON('{"a":"Bob"}'):a AS x) a
+             JOIN (SELECT 42 AS x) b ON TRUE"#,
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT num, txt FROM qualified").await,
+        vec![vec!["42".to_string(), "Bob".to_string()]]
+    );
+
+    // An offset-bearing timestamp written from a derived column keeps the offset
+    // the text carries, and the session's when it carries none.
+    h.0.exec("ALTER SESSION SET TIMEZONE = 'America/New_York'")
+        .await;
+    h.0.exec("CREATE TABLE zoned (id INTEGER, t TIMESTAMP_TZ)")
+        .await;
+    h.0.exec(
+        r#"INSERT INTO zoned SELECT 1, t FROM (SELECT PARSE_JSON('{"a":"2024-01-02 03:04:05"}'):a AS t)"#,
+    )
+    .await;
+    h.0.exec(
+        r#"INSERT INTO zoned SELECT 2, t FROM (SELECT PARSE_JSON('{"a":"2024-01-02 03:04:05 +02:00"}'):a AS t)"#,
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT TO_VARCHAR(t) FROM zoned ORDER BY id").await,
+        vec![
+            vec!["2024-01-02 03:04:05.000 -0500".to_string()],
+            vec!["2024-01-02 03:04:05.000 +0200".to_string()],
+        ]
+    );
+}
+
+/// `TIMESTAMP_TZ` keeps the offset the value was written with (`+02:00` stays,
+/// and a value without one takes the session's), while `TIMESTAMP_LTZ` stores the
+/// instant. Both match what the same text does through a literal.
+#[tokio::test(flavor = "multi_thread")]
+async fn offset_timestamps_keep_their_offset() {
+    let mut h = ArrayHarness::new().await;
+    h.0.exec("ALTER SESSION SET TIMEZONE = 'America/New_York'")
+        .await;
+    h.0.exec("CREATE TABLE zones (id INTEGER, t TIMESTAMP_TZ, l TIMESTAMP_LTZ, ts TIMESTAMP_NTZ)")
+        .await;
+    h.0.exec(
+        r#"INSERT INTO zones SELECT 1, PARSE_JSON('{"a":"2024-01-02 03:04:05"}'):a,
+             PARSE_JSON('{"a":"2024-01-02 03:04:05"}'):a,
+             PARSE_JSON('{"a":"2024-01-02 03:04:05"}'):a"#,
+    )
+    .await;
+    h.0.exec(
+        r#"INSERT INTO zones SELECT 2, PARSE_JSON('{"a":"2024-01-02 03:04:05 +02:00"}'):a,
+             PARSE_JSON('{"a":"2024-01-02 03:04:05 +02:00"}'):a,
+             PARSE_JSON('{"a":"2024-01-02 03:04:05 +02:00"}'):a"#,
+    )
+    .await;
+    // The literal path, as the reference: the conversion must agree with it.
+    h.0.exec(
+        "INSERT INTO zones VALUES (3, '2024-01-02 03:04:05', '2024-01-02 03:04:05',
+                                  '2024-01-02 03:04:05')",
+    )
+    .await;
+    h.0.exec(
+        "INSERT INTO zones VALUES (4, '2024-01-02 03:04:05 +02:00', '2024-01-02 03:04:05 +02:00',
+                                  '2024-01-02 03:04:05 +02:00')",
+    )
+    .await;
+    let rows = h
+        .rows("SELECT id, TO_VARCHAR(t), TO_VARCHAR(l) FROM zones ORDER BY id")
+        .await;
+    assert_eq!(rows[0][1], "2024-01-02 03:04:05.000 -0500", "{rows:?}");
+    assert_eq!(rows[0][1], rows[2][1], "the session zone: {rows:?}");
+    assert_eq!(rows[1][1], "2024-01-02 03:04:05.000 +0200", "{rows:?}");
+    assert_eq!(rows[1][1], rows[3][1], "the written offset: {rows:?}");
+    // `TIMESTAMP_LTZ` is the instant: the same moment in the session zone.
+    assert_eq!(rows[0][2], "2024-01-02 08:04:05.000", "{rows:?}");
+    assert_eq!(rows[1][2], rows[3][2], "{rows:?}");
+
+    // An `UPDATE` takes the same path.
+    h.0.exec(
+        r#"UPDATE zones SET t = PARSE_JSON('{"a":"2024-01-02 05:06:07 +03:00"}'):a WHERE id = 3"#,
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT TO_VARCHAR(t) FROM zones WHERE id = 3").await,
+        vec![vec!["2024-01-02 05:06:07.000 +0300".to_string()]]
+    );
+}
+
 /// `OBJECT` and `ARRAY` do not convert to a SQL type, and `VARIANT` does not
 /// convert to `BINARY`: live answers `002023 (22000)` for both rather than
 /// storing the document text.

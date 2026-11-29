@@ -14,13 +14,14 @@ impl Engine {
         // declared length, the hidden `TIMESTAMP_TZ` offset) are rewrite passes
         // over the assignments, so they have to run for `UPDATE … FROM` too:
         // that path writes through the Delta provider as well.
-        let tz_rewritten =
-            insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
-        // The semi-structured conversion runs before the binary rewrite, which
-        // decodes every value headed for a `BINARY` column as hex text; a
-        // semi-structured value written there is rejected instead (`002023`).
         let converted =
             insert_rewrite::rewrite_update_semi_sources(self, session, &mut update).await?;
+        let tz_rewritten =
+            insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        // After the conversion, which turns a semi-structured value into the
+        // `TO_TIMESTAMP_TZ` call the offset plumbing splits; the binary rewrite
+        // would otherwise decode a `VARIANT` as hex text instead of rejecting it
+        // with Snowflake's `002023`.
         let binary_rewritten =
             insert_rewrite::rewrite_update_binary(self, session, &mut update, request.bindings)
                 .await?;

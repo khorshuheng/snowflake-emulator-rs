@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, Expr, Ident, Insert, Merge, ObjectName, Parens, Select,
-    SelectItem, SetExpr, TableObject, Update, Value, VisitMut, VisitorMut,
+    SelectItem, SetExpr, Statement, TableObject, Update, Value, VisitMut, VisitorMut,
 };
 use serde_json::Value as JsonValue;
 
@@ -639,7 +639,11 @@ pub async fn rewrite_insert_semi_sources(
     if typed.is_empty() {
         return Ok(false);
     }
-    let (json, _) = engine.column_context(session, &*insert).await;
+    let statement = Statement::Insert(insert.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
@@ -734,7 +738,11 @@ pub async fn rewrite_update_semi_sources(
         return Ok(false);
     };
     let columns = provider_table.columns().to_vec();
-    let (json, _) = engine.column_context(session, &*update).await;
+    let statement = Statement::Update(update.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
     let mut rewritten = false;
     for assignment in &mut update.assignments {
         let AssignmentTarget::ColumnName(target) = &assignment.target else {

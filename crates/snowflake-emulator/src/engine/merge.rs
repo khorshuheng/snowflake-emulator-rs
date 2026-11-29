@@ -391,7 +391,11 @@ pub async fn execute(
     // Written values obey the same coercion an `INSERT`/`UPDATE` does, so a JSON
     // path read assigned to a typed column is converted before the assembly query
     // wraps it in the target type's cast.
-    let (json, _) = engine.column_context(session, merge).await;
+    let statement = Statement::Merge(merge.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
     let (matched, inserted) = normalize(merge, &target, &source, &json)?;
 
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1362,7 +1366,7 @@ fn convert_values(
         let column = target.column(&name);
         let value = match column {
             Some(column) if !crate::model::types::is_semi_structured(&column.snowflake_type) => {
-                super::json_rewrite::coerce_write_value(
+                super::json_rewrite::coerce_write_value_now(
                     &value,
                     &column.snowflake_type,
                     &column.name,

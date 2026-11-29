@@ -39,6 +39,13 @@ pub enum EmulatorError {
     NumericArgumentOutOfRange(String),
     #[error("Numeric value '{0}' is not recognized")]
     InvalidNumber(String),
+    /// `100071 (22000)`: a VARIANT value the target type cannot read, which is
+    /// what live answers for `v:a::NUMBER` and for the same value written to a
+    /// `NUMBER` column. `target` is Snowflake's own spelling (`FIXED`, `REAL`,
+    /// `BOOLEAN`, `DATE`, `TIMESTAMP_NTZ`) and `value` the document text as it
+    /// was written, quotes included.
+    #[error("Failed to cast variant value {value} to {target}")]
+    VariantCast { value: String, target: &'static str },
     #[error("Boolean value '{0}' is not recognized")]
     InvalidBoolean(String),
     #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
@@ -141,6 +148,10 @@ fn unparseable_numeric(message: &str) -> Option<String> {
 /// Snowflake's message for a value that overflows its declared `VARCHAR(n)`.
 pub const TOO_LONG_MESSAGE: &str = "is too long and would be truncated";
 
+/// The `100071` message, recognised the same way: a write reports it after the
+/// value has crossed the Delta writer, which keeps only the rendered text.
+pub const VARIANT_CAST_MESSAGE: &str = "Failed to cast variant value";
+
 /// Was this error produced by the length guard?
 ///
 /// Preferred path: the guard returns `DataFusionError::External(TextTooLong)`,
@@ -184,6 +195,16 @@ impl EmulatorError {
     ///
     /// Wrapped in `DataFusionError::External` so the typed variant survives to
     /// [`EmulatorError::code`] instead of being flattened into a message.
+    /// The error to return from a UDF whose variant argument the target type
+    /// cannot read. Wrapped like [`Self::too_long_datafusion`] so the Snowflake
+    /// code survives the trip through DataFusion.
+    pub fn variant_cast_datafusion(value: &str, target: &'static str) -> DataFusionError {
+        DataFusionError::External(Box::new(Self::VariantCast {
+            value: value.to_string(),
+            target,
+        }))
+    }
+
     pub fn too_long_datafusion(value: &str) -> DataFusionError {
         DataFusionError::External(Box::new(EmulatorError::TextTooLong {
             value: value.to_string(),
@@ -214,6 +235,11 @@ impl EmulatorError {
             // only the message is left; live reports `100078 (22000)`.
             return "22000";
         }
+        if self.to_string().contains(VARIANT_CAST_MESSAGE) {
+            // The same for a variant the target type cannot read: `100071
+            // (22000)` reaches the client as `22000`.
+            return "22000";
+        }
         match self {
             Self::ObjectNotFound(_) => "42S02",
             Self::ObjectExists(_) => "42S01",
@@ -230,6 +256,7 @@ impl EmulatorError {
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
+            Self::VariantCast { .. } => "22000",
             Self::InvalidArgumentTypes { .. } => "42P13",
             Self::InvalidKeyType { .. }
             | Self::DuplicateFieldKey(_)
@@ -261,6 +288,9 @@ impl EmulatorError {
         if self.to_string().contains(TOO_LONG_MESSAGE) {
             return "100078";
         }
+        if self.to_string().contains(VARIANT_CAST_MESSAGE) {
+            return "100071";
+        }
         match self {
             Self::ObjectNotFound(_) => "002003",
             Self::ObjectExists(_) => "002002",
@@ -284,6 +314,7 @@ impl EmulatorError {
             Self::NumericValueOutOfRange(_) => "100039",
             Self::NumericArgumentOutOfRange(_) => "100045",
             Self::InvalidNumber(_) => "100038",
+            Self::VariantCast { .. } => "100071",
             // Snowflake's "Boolean value … is not recognized".
             Self::InvalidBoolean(_) => "100037",
             // Snowflake's "Invalid argument types for function …".
@@ -357,6 +388,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::CannotConvertParameter { .. }
                     | Self::InvalidTypeForParameter { .. }
                     | Self::UnsupportedTryCast { .. }
+                    | Self::VariantCast { .. }
                     | Self::TextTooLong { .. }
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)

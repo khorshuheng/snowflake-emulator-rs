@@ -40,7 +40,13 @@ use crate::error::EmulatorError;
 /// for a bare column reference.
 #[derive(Debug, Clone, Default)]
 pub struct JsonContext {
+    /// Every semi-structured column the statement mentions, by name, so an
+    /// unqualified reference resolves.
     semi_structured: HashMap<String, SnowflakeType>,
+    /// The same, per relation qualifier (an alias, a table name, a CTE or a
+    /// derived table), so `s.c` is decided by the relation `s` names even when a
+    /// sibling relation spells its own `c` differently.
+    relations: HashMap<String, HashMap<String, SnowflakeType>>,
 }
 
 impl JsonContext {
@@ -69,18 +75,65 @@ impl JsonContext {
                 .into_iter()
                 .map(|(name, snowflake_type)| (name.into().to_ascii_lowercase(), snowflake_type))
                 .collect(),
+            relations: HashMap::new(),
         }
     }
 
-    /// The declared type of a bare column reference, when it is semi-structured.
+    /// Record the semi-structured columns a relation exposes without a qualifier
+    /// of its own — an unaliased derived table, whose columns an unqualified
+    /// reference still reaches.
+    pub(crate) fn insert_flat_columns(&mut self, columns: HashMap<String, SnowflakeType>) {
+        for (name, snowflake_type) in columns {
+            self.semi_structured.entry(name).or_insert(snowflake_type);
+        }
+    }
+
+    /// Record the semi-structured columns one relation exposes, under the
+    /// qualifier a reference to it uses.
+    pub(crate) fn insert_relation(
+        &mut self,
+        qualifier: &str,
+        columns: HashMap<String, SnowflakeType>,
+    ) {
+        for (name, snowflake_type) in &columns {
+            self.semi_structured
+                .entry(name.clone())
+                .or_insert_with(|| snowflake_type.clone());
+        }
+        self.relations
+            .insert(qualifier.to_ascii_lowercase(), columns);
+    }
+
+    /// The declared type of a column reference, when it is semi-structured.
     fn declared_type(&self, expr: &Expr) -> Option<SnowflakeType> {
-        let name = match expr {
-            Expr::Identifier(ident) => &ident.value,
-            Expr::CompoundIdentifier(parts) => &parts.last()?.value,
-            Expr::Nested(inner) => return self.declared_type(inner),
-            _ => return None,
-        };
-        self.semi_structured.get(&name.to_lowercase()).cloned()
+        match expr {
+            Expr::Identifier(ident) => self.lookup(None, &ident.value),
+            // `q.c` (and `db.schema.t.c`, whose column is still last). A known
+            // qualifier decides on its own: a same-named column of a sibling
+            // relation must not answer for it.
+            Expr::CompoundIdentifier(parts) => {
+                let name = &parts.last()?.value;
+                let qualifier = parts
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| parts.get(index))
+                    .map(|ident| ident.value.as_str());
+                self.lookup(qualifier, name)
+            }
+            Expr::Nested(inner) => self.declared_type(inner),
+            _ => None,
+        }
+    }
+
+    fn lookup(&self, qualifier: Option<&str>, name: &str) -> Option<SnowflakeType> {
+        if let Some(qualifier) = qualifier
+            && let Some(columns) = self.relations.get(&qualifier.to_ascii_lowercase())
+        {
+            return columns.get(&name.to_ascii_lowercase()).cloned();
+        }
+        self.semi_structured
+            .get(&name.to_ascii_lowercase())
+            .cloned()
     }
 }
 
@@ -382,28 +435,25 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 return Some(json_udf_expr("sf_json_text", vec![(**inner).clone()]));
             }
             // A JSON string variant keeps its quotes, so extract the text value
-            // first; numbers and booleans pass through unchanged.
+            // first for the targets that need plain text; the scalar casts take
+            // the *variant* instead, because only then can they tell a JSON
+            // string from a number or a container and report the document text
+            // the way live does (`Failed to cast variant value "abc" …`).
             let text = json_udf_expr("sf_json_text", vec![(**inner).clone()]);
-            // `TIME` has no conversion function of its own: the text keeps the
-            // cast, which `dt_rewrite` turns into `sf_dt_to_time` (Snowflake's
-            // `TO_TIME`) a pass later.
-            if matches!(data_type, SqlDataType::Time(..)) {
-                return Some(Expr::Cast {
-                    kind: CastKind::Cast,
-                    expr: Box::new(text),
-                    data_type: data_type.clone(),
-                    format: None,
-                    array: false,
-                });
+            // A `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` value carries the offset it was
+            // written with, which `dt_rewrite` keeps in `TO_TIMESTAMP_TZ` and the
+            // timezone layer reads back as a hidden column.
+            if let Some(function) = offset_timestamp_function(data_type) {
+                return Some(json_udf_expr(function, vec![text]));
             }
             // Bare Snowflake type names map to dedicated functions: DataFusion
             // does not know `NUMBER`, and distinct function names also keep
             // projections of the same expression uniquely named.
-            if let Some(expression) = decimal_cast_expr(data_type, &text) {
+            if let Some(expression) = decimal_cast_expr(data_type, inner) {
                 return Some(expression);
             }
             if let Some(function) = variant_cast_function(data_type) {
-                return Some(json_udf_expr(function, vec![text]));
+                return Some(json_udf_expr(function, vec![(**inner).clone()]));
             }
             let data_type = variant_cast_target(data_type)?;
             Some(Expr::Cast {
@@ -629,7 +679,8 @@ fn numeric_type_parts(data_type: &SqlDataType) -> Option<(Option<u64>, Option<u6
 
 /// `NUMBER(p,s)` with an explicit scale keeps exact precision through
 /// `sf_cast_decimal`, whose return type is derived from the literal arguments.
-fn decimal_cast_expr(data_type: &SqlDataType, text: &Expr) -> Option<Expr> {
+/// The value argument is the variant itself: the conversion reads the document.
+fn decimal_cast_expr(data_type: &SqlDataType, value: &Expr) -> Option<Expr> {
     let (precision, scale) = numeric_type_parts(data_type)?;
     if precision.is_none() && scale.is_none() {
         return None;
@@ -639,7 +690,7 @@ fn decimal_cast_expr(data_type: &SqlDataType, text: &Expr) -> Option<Expr> {
     Some(json_udf_expr(
         "sf_cast_decimal",
         vec![
-            text.clone(),
+            value.clone(),
             int_literal(precision as i64),
             int_literal(scale as i64),
         ],
@@ -648,6 +699,26 @@ fn decimal_cast_expr(data_type: &SqlDataType, text: &Expr) -> Option<Expr> {
 
 fn int_literal(value: i64) -> Expr {
     Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+/// The `TO_TIMESTAMP_TZ`/`TO_TIMESTAMP_LTZ` call a variant cast to an
+/// offset-bearing timestamp becomes.
+///
+/// The conversion cannot be a plain function of the text: the offset the value
+/// was written with has to survive into the hidden column, and `dt_rewrite` keeps
+/// it by rewriting these calls (whose offset the timezone layer then reads).
+fn offset_timestamp_function(data_type: &SqlDataType) -> Option<&'static str> {
+    let SqlDataType::Custom(name, arguments) = data_type else {
+        return None;
+    };
+    if !arguments.is_empty() {
+        return None;
+    }
+    match name.to_string().to_uppercase().as_str() {
+        "TIMESTAMP_TZ" => Some("to_timestamp_tz"),
+        "TIMESTAMP_LTZ" => Some("to_timestamp_ltz"),
+        _ => None,
+    }
 }
 
 /// Dedicated function for a Snowflake cast target that DataFusion cannot plan.
@@ -667,9 +738,8 @@ fn variant_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
             }
             "BOOLEAN" => Some("sf_cast_boolean"),
             "DATE" => Some("sf_cast_date"),
-            "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" | "DATETIME" => {
-                Some("sf_cast_timestamp")
-            }
+            "TIME" => Some("sf_cast_time"),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => Some("sf_cast_timestamp"),
             _ => None,
         },
         SqlDataType::Double(_) | SqlDataType::DoublePrecision | SqlDataType::Float(_) => {
@@ -683,6 +753,7 @@ fn variant_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
         | SqlDataType::MediumInt(_) => Some("sf_cast_integer"),
         SqlDataType::Boolean | SqlDataType::Bool => Some("sf_cast_boolean"),
         SqlDataType::Date => Some("sf_cast_date"),
+        SqlDataType::Time(..) => Some("sf_cast_time"),
         SqlDataType::Timestamp(..) | SqlDataType::TimestampNtz(_) => Some("sf_cast_timestamp"),
         _ => None,
     }
@@ -955,13 +1026,23 @@ pub(crate) fn coerce_write_value(
     column: &str,
     context: &JsonContext,
 ) -> Result<Option<Expr>, EmulatorError> {
-    let Some(source) = semi_structured_type(expr, context) else {
-        return Ok(None);
-    };
     // A semi-structured target has its own rule: the value is stored canonical,
     // which `rewrite_insert_variant`/`rewrite_update_variant` already apply.
     if is_semi_structured(target) {
         return Ok(None);
+    }
+    // The offset-bearing timestamps have to reach the timezone layer as the
+    // `TO_TIMESTAMP_TZ`/`TO_TIMESTAMP_LTZ` call it splits into instant + offset,
+    // and that pass runs before the JSON one would rewrite a cast into this
+    // shape. A cast the user wrote is converted here for the same reason.
+    if let Some(converted) = offset_timestamp_value(expr, context) {
+        return Ok(Some(converted));
+    }
+    let Some(source) = semi_structured_type(expr, context) else {
+        return Ok(None);
+    };
+    if let Some(function) = offset_timestamp_target(target) {
+        return Ok(Some(timestamp_call(function, expr)));
     }
     let unconvertible = || EmulatorError::Compile {
         code: "002023",
@@ -988,9 +1069,65 @@ pub(crate) fn coerce_write_value(
     }))
 }
 
+/// [`coerce_write_value`] with the conversion already applied.
+///
+/// A merge splices its values into a generated query as *text*, so a bare
+/// `CAST(…)` would have to be recognised again by the JSON pass on the far side —
+/// and the source relation it names is a wildcard projection by then, whose
+/// column types are not visible. Doing the conversion here keeps the source type
+/// that is still in hand.
+pub(crate) fn coerce_write_value_now(
+    expr: &Expr,
+    target: &SnowflakeType,
+    column: &str,
+    context: &JsonContext,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(written) = coerce_write_value(expr, target, column, context)? else {
+        return Ok(None);
+    };
+    // The offset-bearing timestamps are already produced as calls.
+    Ok(Some(rewrite_expr(&written, context).unwrap_or(written)))
+}
+
+/// `TO_TIMESTAMP_TZ`/`TO_TIMESTAMP_LTZ` over the value's text, which is how the
+/// timezone layer receives an instant together with the offset it was written
+/// with.
+fn timestamp_call(function: &str, expr: &Expr) -> Expr {
+    json_udf_expr(
+        function,
+        vec![json_udf_expr("sf_json_text", vec![expr.clone()])],
+    )
+}
+
+/// The function a declared type needs when its value carries an offset.
+fn offset_timestamp_target(target: &SnowflakeType) -> Option<&'static str> {
+    match target {
+        SnowflakeType::TimestampLtz { .. } => Some("to_timestamp_ltz"),
+        SnowflakeType::TimestampTz { .. } => Some("to_timestamp_tz"),
+        _ => None,
+    }
+}
+
+/// A cast of a semi-structured value to an offset-bearing timestamp, rewritten
+/// into the call the timezone layer understands.
+fn offset_timestamp_value(expr: &Expr, context: &JsonContext) -> Option<Expr> {
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let function = offset_timestamp_function(data_type)?;
+    semi_structured_type(inner, context)?;
+    Some(timestamp_call(function, inner))
+}
+
 /// The SQL type a write casts a coerced value to, or `None` for a target the
 /// coercion cannot produce: `BINARY` (not coercible) and the two offset-bearing
-/// timestamp types (the offset plumbing owns them).
+/// timestamp types, whose offsets the timezone layer reads back.
 fn write_cast_type(target: &SnowflakeType) -> Option<SqlDataType> {
     use datafusion::sql::sqlparser::ast::{CharacterLength, ExactNumberInfo, TimezoneInfo};
     Some(match target {
@@ -1016,6 +1153,8 @@ fn write_cast_type(target: &SnowflakeType) -> Option<SqlDataType> {
         SnowflakeType::TimestampNtz { precision } => {
             SqlDataType::TimestampNtz(Some(*precision as u64))
         }
+        // The two offset-bearing timestamp types are handled by
+        // `offset_timestamp_target`, which builds a call rather than a cast.
         SnowflakeType::Binary { .. }
         | SnowflakeType::TimestampLtz { .. }
         | SnowflakeType::TimestampTz { .. }
@@ -1243,7 +1382,7 @@ mod tests {
     fn numeric_cast_target_is_translated() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER FROM t", &["v"]),
-            "SELECT sf_cast_number(sf_json_text(sf_json_get(v, 'a'))) AS \"v:a::NUMBER\" FROM t"
+            "SELECT sf_cast_number(sf_json_get(v, 'a')) AS \"v:a::NUMBER\" FROM t"
         );
     }
 
@@ -1251,7 +1390,7 @@ mod tests {
     fn flat_accessors_are_recognised_as_variants() {
         assert_eq!(
             rewrite("SELECT sf_flat_value(x)::NUMBER FROM t", &[]),
-            "SELECT sf_cast_number(sf_json_text(sf_flat_value(x))) AS \"sf_flat_value(x)::NUMBER\" FROM t"
+            "SELECT sf_cast_number(sf_flat_value(x)) AS \"sf_flat_value(x)::NUMBER\" FROM t"
         );
     }
 
@@ -1259,7 +1398,7 @@ mod tests {
     fn explicit_number_cast_keeps_precision() {
         assert_eq!(
             rewrite("SELECT v:a::NUMBER(10,2) FROM t", &["v"]),
-            "SELECT sf_cast_decimal(sf_json_text(sf_json_get(v, 'a')), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
+            "SELECT sf_cast_decimal(sf_json_get(v, 'a'), 10, 2) AS \"v:a::NUMBER(10, 2)\" FROM t"
         );
     }
 
