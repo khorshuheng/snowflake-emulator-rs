@@ -335,9 +335,10 @@ async fn timestamp_ntz_writes_take_a_tz_values_wallclock() {
     );
 }
 
-/// The write's conversion carries the column's precision and its storage unit: a
-/// value is narrowed by the write the way a cast narrows it, and a column that
-/// stores nanoseconds keeps them.
+/// The write's conversion carries the column's precision: a value is narrowed by
+/// the write the way a cast narrows it, and the fraction stops at microseconds
+/// because that is what every timestamp column is stored as
+/// (`model::types::STORAGE_TIME_UNIT`).
 #[tokio::test]
 async fn timestamp_ntz_write_narrows_to_the_column_precision() {
     let mut h = Harness::new().await;
@@ -362,7 +363,37 @@ async fn timestamp_ntz_write_narrows_to_the_column_precision() {
     );
     assert_eq!(
         select_all(&mut h, "ntzp9").await,
-        vec![vec!["2024-01-02T16:00:00.123456789".to_string()]]
+        vec![vec!["2024-01-02T16:00:00.123456".to_string()]]
+    );
+}
+
+/// A write predicate compares text with the column's own type.
+///
+/// `DELETE … WHERE ts > '1500-01-01'` reads the literal as a timestamp; arrow's
+/// coercion would build a nanosecond literal, which cannot hold 1500
+/// (`dt_operands`). Live deletes the two later rows and leaves year 1.
+#[tokio::test]
+async fn a_write_predicate_reads_text_as_the_columns_timestamp() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE wide (v TIMESTAMP_NTZ(9))").await;
+    exec(
+        &mut h,
+        "INSERT INTO wide VALUES ('0001-01-01'), ('2000-01-01'), ('9999-12-31')",
+    )
+    .await;
+    exec(&mut h, "DELETE FROM wide WHERE v > '1500-01-01'").await;
+    assert_eq!(
+        select_all(&mut h, "wide").await,
+        vec![vec!["0001-01-01T00:00:00".to_string()]]
+    );
+    exec(
+        &mut h,
+        "UPDATE wide SET v = '9999-12-31' WHERE v = '0001-01-01'",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "wide").await,
+        vec![vec!["9999-12-31T00:00:00".to_string()]]
     );
 }
 

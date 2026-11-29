@@ -554,6 +554,22 @@ Three layers, and each catches a different defect:
    Snowflake knows the part but `DATEADD` does not accept it, so the rewrite
    reports `DATEADD does not support the 'dayofweek' date part` instead of
    leaking DataFusion's `Invalid function 'dateadd'`.
+7. **Every timestamp precision is stored as microseconds.** `DATE` and
+   `TIMESTAMP` accept years 0001–9999 (the range `sql-reference/data-types-datetime`
+   recommends; a live account also answers years outside it), and an `i64`
+   nanosecond count only spans 1677-09-21 to 2262-04-11 — the range arrow's
+   `Timestamp(Nanosecond, _)` is defined by. Microseconds span about ±292 000
+   years, so the documented range fits at every precision,
+   `TIMESTAMP_NTZ`/`TIMESTAMP_LTZ`/`TIMESTAMP_TZ` alike. The cost is the seventh
+   to ninth fractional digits: they are stored as zero where live keeps them
+   (`TO_VARCHAR(…, '…FF9')` prints `.123456000` for `.123456789`). The
+   *declared* precision is untouched, so `DESCRIBE` and `cursor.description`
+   still report `TIMESTAMP_NTZ(9)`, `SYSTEM$TYPEOF` still answers
+   `TIMESTAMP_NTZ(9)[SB16]` (and `[SB8]` up to 7), and the wire still carries
+   `(epoch, fraction)` — the same 16-byte split live's `SB16` uses, which is why
+   a nanosecond-precision column still reaches a driver as `timestamp[ns]`.
+   `TIME` is a time of day, not an instant, so it stays a nanosecond column and
+   keeps all nine digits.
 
 ---
 
@@ -647,3 +663,31 @@ resolved through `TIMESTAMP_TYPE_MAPPING`.
   the family, not for a value buried in arbitrary arithmetic.
 - **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
   interval type. `DATE ± integer` works.
+- **A year past 9999 is produced but not parsed back.** `DATEADD(year, 1, DATE
+  '9999-12-31')` is `10000-12-31`, but the AUTO input format reads four-digit
+  years, so `TO_TIMESTAMP_NTZ('10000-01-01')` fails where live converts it.
+  Reading a five-or-more-digit year is a parser change, not a storage one.
+- **An Arrow result degrades to `timestamp[us]` when a value leaves the
+  nanosecond range.** A driver builds `timestamp[ns]` from a nanosecond-precision
+  column, and `fetch_arrow_all` of a column holding year 1 comes back as
+  `timestamp[us]` — the same downgrade live's driver makes, and lossless here
+  because the value has no sub-microsecond digit to lose. Live *errors* in that
+  case instead ("the total number of nanoseconds … overflows int64 range") only
+  when the value does carry one, which this storage cannot.
+- **`epoch_nanosecond` and a `nanosecond` `DATEDIFF` are `NUMBER(38,0)`.** A
+  year-1 nanosecond count (about -6.2e19) leaves `i64`, and live answers it in
+  full; the component and difference functions return an arrow `Decimal128`
+  rather than a narrowed integer. `DATE_PART(epoch_nanosecond, …)` on a value
+  with a sub-microsecond digit differs in that digit, because the value lost it.
+- **A text operand compared with a date or timestamp is read by this layer.**
+  `ts > '1500-01-01'`, `BETWEEN` and `IN (…)` become an explicit cast to the
+  column's own type, which `dt_rewrite` then converts; arrow's own coercion would
+  build a nanosecond literal, which cannot represent 1500. Only a text *literal*
+  is converted, and only when the other side's column type resolves — a text
+  *column* compared with a timestamp keeps arrow's coercion, as does a bare
+  column name that two joined relations spell with different types.
+- **`TO_VARCHAR` of a `TIMESTAMP_LTZ` renders the stored instant**, not the
+  wallclock in the session zone, so `TO_TIMESTAMP_LTZ('0001-01-01 00:00:00')` at
+  `TIMEZONE = 'America/Los_Angeles'` prints `0001-01-01 07:52:58` where live
+  prints `0001-01-01 00:00:00.000 -0752`. The *value* is right (the same instant,
+  and the local-mean-time offset live uses); the rendering ignores the zone.

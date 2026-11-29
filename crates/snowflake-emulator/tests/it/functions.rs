@@ -792,6 +792,189 @@ async fn epoch_parts_return_numbers() {
     check(&mut harness, EPOCH_PARTS_RETURN_NUMBERS_CASES).await;
 }
 
+/// The documented DATE/TIMESTAMP range, measured on a live account.
+///
+/// `sql-reference/data-types-datetime` recommends years 1582-9999 and says
+/// earlier ones are accepted; live answers `0001-01-01` and `9999-12-31` for
+/// every timestamp precision. An `i64` nanosecond count spans only 1677-09-21 to
+/// 2262-04-11, so storing nanoseconds turns both ends into NULL; the emulator
+/// stores every timestamp precision as microseconds instead, which is why the
+/// seventh to ninth fractional digits come back zero where live keeps them.
+const TIMESTAMP_RANGE_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT TO_TIMESTAMP_NTZ('0001-01-01 00:00:00')",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(9)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(6)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(3)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(0)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '1400-01-01 00:00:00'::TIMESTAMP_NTZ(9)",
+        "1400-01-01T00:00:00",
+    ),
+    (
+        "SELECT '9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9)",
+        "9999-12-31T23:59:59.999999",
+    ),
+    (
+        "SELECT TO_VARCHAR('0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "0001-01-01 00:00:00.000",
+    ),
+    (
+        "SELECT TO_VARCHAR('0001-01-01 00:00:00.000000001'::TIMESTAMP_NTZ(9), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+        "0001-01-01 00:00:00.000000000",
+    ),
+    (
+        "SELECT TO_VARCHAR('9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+        "9999-12-31 23:59:59.999999000",
+    ),
+    // The declared precision is what `SYSTEM$TYPEOF` reports, even though the
+    // value is stored as microseconds.
+    (
+        "SELECT SYSTEM$TYPEOF('0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "TIMESTAMP_NTZ(9)[SB16]",
+    ),
+    // Components and differences reach past `i64` at the ends of the range, and
+    // live answers them in full (measured: -62135596799999999999 and
+    // 63082281600000000000), so they are `NUMBER(38,0)` values.
+    (
+        "SELECT DATE_PART(epoch_nanosecond, '0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "-62135596800000000000",
+    ),
+    (
+        "SELECT DATEDIFF(nanosecond, '0001-01-01'::TIMESTAMP_NTZ(9), '2000-01-01'::TIMESTAMP_NTZ(9))",
+        "63082281600000000000",
+    ),
+    (
+        "SELECT DATEDIFF(microsecond, '0001-01-01'::TIMESTAMP_NTZ(9), '9999-12-31'::TIMESTAMP_NTZ(9))",
+        "315537811200000000",
+    ),
+    ("SELECT YEAR('0001-01-01'::TIMESTAMP_NTZ(9))", "1"),
+    // DATE shares the range (live: `DATEADD(year, 1, DATE '9999-12-31')`).
+    ("SELECT DATE '0001-01-01'", "0001-01-01"),
+    // A five-digit year is written with the sign arrow's display form uses; the
+    // AUTO input format still reads four-digit years only, so a value past 9999
+    // is produced but not parsed back (see `docs/date-time-functions.md`).
+    ("SELECT DATEADD(year, 1, DATE '9999-12-31')", "+10000-12-31"),
+    // TIME is a time of day, so it stays a nanosecond column and keeps them.
+    ("SELECT TIME '23:59:59.999999999'", "23:59:59.999999999"),
+];
+
+#[tokio::test]
+async fn timestamp_range_follows_the_documented_years() {
+    let mut harness = harness().await;
+    check(&mut harness, TIMESTAMP_RANGE_CASES).await;
+}
+
+/// A text operand compared with a date or timestamp.
+///
+/// Arrow reads a string compared with a timestamp as a nanosecond literal, which
+/// cannot hold a year before 1677, so `WHERE ts > '1500-01-01'` would fail before
+/// reading a row. The engine reads the text with its own timestamp reader
+/// (`dt_operands`); a text column compared with a literal is left alone. Live
+/// answers every case below.
+#[tokio::test]
+async fn text_compared_with_a_temporal_column_reads_as_a_temporal_value() {
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE TABLE spans (v TIMESTAMP_NTZ(9), d DATE, name VARCHAR)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO spans VALUES \
+             ('0001-01-01', '0001-01-01', 'M'), \
+             ('2000-01-01', '2000-01-01', 'N'), \
+             ('9999-12-31 23:59:59.999999', '9999-12-31', 'Z')",
+        )
+        .await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT COUNT(*) FROM spans WHERE v > '1500-01-01'", "2"),
+            ("SELECT COUNT(*) FROM spans WHERE v >= '1677-09-21'", "2"),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v = '0001-01-01 00:00:00'",
+                "1",
+            ),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v BETWEEN '1500-01-01' AND '2000-01-01'",
+                "1",
+            ),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v IN ('0001-01-01', '2000-01-01')",
+                "2",
+            ),
+            ("SELECT COUNT(*) FROM spans WHERE '1500-01-01' < v", "2"),
+            ("SELECT COUNT(*) FROM spans WHERE d > '1500-01-01'", "2"),
+            // A text column keeps DataFusion's own coercion.
+            ("SELECT COUNT(*) FROM spans WHERE name > 'M'", "2"),
+            // A derived table, a CTE and a renamed projection re-expose the
+            // column's declared type, so the operand still resolves.
+            (
+                "SELECT COUNT(*) FROM (SELECT v FROM spans) q WHERE q.v > '1500-01-01'",
+                "2",
+            ),
+            (
+                "WITH c AS (SELECT v FROM spans) SELECT COUNT(*) FROM c WHERE c.v > '1500-01-01'",
+                "2",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The zoned timestamps at the start of the range.
+///
+/// A `TIMESTAMP_LTZ` value is a UTC instant, and Los Angeles in the year 1 is on
+/// local mean time: live, with `TIMEZONE = 'America/Los_Angeles'`, shows
+/// `0001-01-01 00:00:00.000 -0752` and the same instant as `07:52:58` in UTC.
+/// The assertion is on the instant, not on the rendered offset, because
+/// `TO_VARCHAR` renders the stored instant without localising it.
+#[tokio::test]
+async fn zoned_timestamps_hold_the_start_of_the_range() {
+    let mut harness = harness().await;
+    harness
+        .exec("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
+        .await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT TO_TIMESTAMP_LTZ('0001-01-01 00:00:00') = '0001-01-01 07:52:58'::TIMESTAMP_NTZ",
+                "true",
+            ),
+            (
+                "SELECT TO_VARCHAR(TO_TIMESTAMP_LTZ('0001-01-01 00:00:00'), 'YYYY-MM-DD HH24:MI:SS')",
+                "0001-01-01 07:52:58",
+            ),
+            // The offset a TZ value was written with fixes its instant, so the
+            // same wallclock with `-0752` is later by 7h52m58s.
+            (
+                "SELECT TO_VARCHAR(TO_TIMESTAMP_TZ('0001-01-01 00:00:00 -0752'), 'YYYY-MM-DD HH24:MI:SS')",
+                "0001-01-01 07:52:00",
+            ),
+            (
+                "SELECT TO_TIMESTAMP_TZ('0001-01-01 00:00:00 +0000')::DATE",
+                "0001-01-01",
+            ),
+        ],
+    )
+    .await;
+}
+
 /// `test_named_part_functions` from `test_date_time_functions.py`.
 const NAMED_PART_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT YEAR('2024-02-15'::DATE)", "2024"),

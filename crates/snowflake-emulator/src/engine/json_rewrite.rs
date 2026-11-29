@@ -47,6 +47,18 @@ pub struct JsonContext {
     /// derived table), so `s.c` is decided by the relation `s` names even when a
     /// sibling relation spells its own `c` differently.
     relations: HashMap<String, HashMap<String, SnowflakeType>>,
+    /// Every column of every relation the statement reads, by bare name.
+    ///
+    /// A name two relations spell differently is dropped: a type that could
+    /// belong to either side may not decide a rewrite. The date/time layer uses
+    /// this to read a text operand of a comparison as the timestamp it is
+    /// compared with.
+    typed: HashMap<String, SnowflakeType>,
+    /// Names two relations spell with different types, which stay ambiguous even
+    /// if a later relation agrees with the first.
+    ambiguous: std::collections::HashSet<String>,
+    /// The same, per relation qualifier.
+    typed_relations: HashMap<String, HashMap<String, SnowflakeType>>,
 }
 
 impl JsonContext {
@@ -76,6 +88,9 @@ impl JsonContext {
                 .map(|(name, snowflake_type)| (name.into().to_ascii_lowercase(), snowflake_type))
                 .collect(),
             relations: HashMap::new(),
+            typed: HashMap::new(),
+            ambiguous: std::collections::HashSet::new(),
+            typed_relations: HashMap::new(),
         }
     }
 
@@ -84,7 +99,30 @@ impl JsonContext {
     /// reference still reaches.
     pub(crate) fn insert_flat_columns(&mut self, columns: HashMap<String, SnowflakeType>) {
         for (name, snowflake_type) in columns {
-            self.semi_structured.entry(name).or_insert(snowflake_type);
+            if is_semi_structured(&snowflake_type) {
+                self.semi_structured
+                    .entry(name.clone())
+                    .or_insert_with(|| snowflake_type.clone());
+            }
+            self.record_typed(name, snowflake_type);
+        }
+    }
+
+    /// Remember one column's declared type, unless two relations disagree on it.
+    fn record_typed(&mut self, name: String, snowflake_type: SnowflakeType) {
+        if self.ambiguous.contains(&name) {
+            return;
+        }
+        match self.typed.entry(name.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(snowflake_type);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if entry.get() != &snowflake_type {
+                    entry.remove();
+                    self.ambiguous.insert(name);
+                }
+            }
         }
     }
 
@@ -96,12 +134,48 @@ impl JsonContext {
         columns: HashMap<String, SnowflakeType>,
     ) {
         for (name, snowflake_type) in &columns {
-            self.semi_structured
-                .entry(name.clone())
-                .or_insert_with(|| snowflake_type.clone());
+            if is_semi_structured(snowflake_type) {
+                self.semi_structured
+                    .entry(name.clone())
+                    .or_insert_with(|| snowflake_type.clone());
+            }
+            // A bare name is only usable when every relation agrees on it.
+            self.record_typed(name.clone(), snowflake_type.clone());
         }
-        self.relations
+        self.relations.insert(
+            qualifier.to_ascii_lowercase(),
+            columns
+                .iter()
+                .filter(|(_, snowflake_type)| is_semi_structured(snowflake_type))
+                .map(|(name, snowflake_type)| (name.clone(), snowflake_type.clone()))
+                .collect(),
+        );
+        self.typed_relations
             .insert(qualifier.to_ascii_lowercase(), columns);
+    }
+
+    /// The declared type of any column reference, semi-structured or not.
+    ///
+    /// A qualified reference is decided by its own relation; a bare one only by a
+    /// name every relation agrees on.
+    pub(crate) fn column_type(&self, expr: &Expr) -> Option<SnowflakeType> {
+        match expr {
+            Expr::Identifier(ident) => self.typed.get(&ident.value.to_ascii_lowercase()).cloned(),
+            Expr::CompoundIdentifier(parts) => {
+                let name = parts.last()?.value.to_ascii_lowercase();
+                let qualifier = parts
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| parts.get(index))
+                    .map(|ident| ident.value.to_ascii_lowercase())?;
+                self.typed_relations
+                    .get(&qualifier)
+                    .and_then(|columns| columns.get(&name))
+                    .cloned()
+            }
+            Expr::Nested(inner) => self.column_type(inner),
+            _ => None,
+        }
     }
 
     /// The declared type of a column reference, when it is semi-structured.

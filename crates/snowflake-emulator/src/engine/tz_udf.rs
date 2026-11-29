@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use super::ast_helpers::function_expr;
-use chrono::{DateTime, Datelike, Days, Duration, Months, Offset, TimeZone, Timelike, Utc};
+use chrono::{Datelike, Days, Duration, Months, Offset, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Date32Array, Int32Array, Int64Array, StringArray,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
@@ -80,7 +80,7 @@ impl ScalarUDFImpl for TzUdf {
             TzFunction::ToInstant => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             TzFunction::ToDate => DataType::Date32,
             TzFunction::DateTrunc | TzFunction::DateAdd | TzFunction::FromParts => {
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
             TzFunction::ToChar => DataType::Utf8,
             TzFunction::BinaryFromHex => DataType::Binary,
@@ -92,7 +92,7 @@ impl ScalarUDFImpl for TzUdf {
         let length = args.number_rows;
         match self.function {
             TzFunction::Extract => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let parts = string_values(&arrays[2])?;
                 let mut output = Vec::with_capacity(length);
@@ -129,17 +129,14 @@ impl ScalarUDFImpl for TzUdf {
                 ))))
             }
             TzFunction::ToInstant => {
-                let wallclocks = timestamp_nanos(&arrays[0])?;
+                let wallclocks = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(match (wallclocks[index], offsets[index]) {
                         (Some(wallclock), Some(offset)) => {
-                            // `timestamp_nanos` reads a naive timestamp as UTC.
-                            Some(
-                                wallclock.saturating_sub(offset.saturating_mul(60_000_000_000))
-                                    / 1_000,
-                            )
+                            // `timestamp_micros` reads a naive timestamp as UTC.
+                            Some(wallclock.saturating_sub(offset.saturating_mul(60_000_000)))
                         }
                         _ => None,
                     });
@@ -149,12 +146,12 @@ impl ScalarUDFImpl for TzUdf {
                 )))
             }
             TzFunction::ToNtz => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(match (instants[index], offsets[index]) {
-                        (Some(instant), Some(offset)) => Some(local_nanos(instant, offset) / 1_000),
+                        (Some(instant), Some(offset)) => Some(local_micros(instant, offset)),
                         _ => None,
                     });
                 }
@@ -163,14 +160,14 @@ impl ScalarUDFImpl for TzUdf {
                 )))
             }
             TzFunction::ToDate => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(match (instants[index], offsets[index]) {
-                        (Some(instant), Some(offset)) => Some(
-                            (local_nanos(instant, offset).div_euclid(86_400_000_000_000)) as i32,
-                        ),
+                        (Some(instant), Some(offset)) => {
+                            Some((local_micros(instant, offset).div_euclid(86_400_000_000)) as i32)
+                        }
                         _ => None,
                     });
                 }
@@ -179,7 +176,7 @@ impl ScalarUDFImpl for TzUdf {
                 )))
             }
             TzFunction::DateTrunc => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let parts = string_values(&arrays[2])?;
                 let mut output = Vec::with_capacity(length);
@@ -193,10 +190,10 @@ impl ScalarUDFImpl for TzUdf {
                         },
                     );
                 }
-                Ok(timestamp_ns_array(output))
+                Ok(timestamp_micros_array(output))
             }
             TzFunction::DateAdd => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let parts = string_values(&arrays[2])?;
                 let amounts = int64_values(&arrays[3])?;
@@ -216,13 +213,13 @@ impl ScalarUDFImpl for TzUdf {
                         },
                     );
                 }
-                Ok(timestamp_ns_array(output))
+                Ok(timestamp_micros_array(output))
             }
             TzFunction::DateDiff => {
                 let parts = string_values(&arrays[0])?;
-                let instants1 = timestamp_nanos(&arrays[1])?;
+                let instants1 = timestamp_micros(&arrays[1])?;
                 let offsets1 = int_values(&arrays[2])?;
-                let instants2 = timestamp_nanos(&arrays[3])?;
+                let instants2 = timestamp_micros(&arrays[3])?;
                 let offsets2 = int_values(&arrays[4])?;
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
@@ -250,7 +247,7 @@ impl ScalarUDFImpl for TzUdf {
                 ))))
             }
             TzFunction::ToChar => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let offsets = int_values(&arrays[1])?;
                 let formats = string_values(&arrays[2])?;
                 let mut output = Vec::with_capacity(length);
@@ -267,8 +264,8 @@ impl ScalarUDFImpl for TzUdf {
                 )))
             }
             TzFunction::FromParts => {
-                let instants = timestamp_nanos(&arrays[0])?;
-                Ok(timestamp_ns_array(instants))
+                let instants = timestamp_micros(&arrays[0])?;
+                Ok(timestamp_micros_array(instants))
             }
             TzFunction::BinaryFromHex => {
                 // A value that is already binary is written as it is; a text
@@ -302,19 +299,22 @@ impl ScalarUDFImpl for TzUdf {
                 )))
             }
             TzFunction::NtzOffset => {
-                let instants = timestamp_nanos(&arrays[0])?;
+                let instants = timestamp_micros(&arrays[0])?;
                 let zones = string_values(&arrays[1])?;
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
                     output.push(match (instants[index], zones[index].as_deref()) {
                         (Some(instant), Some(zone)) => {
-                            zone.parse::<chrono_tz::Tz>().ok().map(|zone| {
-                                Utc.timestamp_nanos(instant)
-                                    .with_timezone(&zone)
-                                    .offset()
-                                    .fix()
-                                    .local_minus_utc() as i64
-                                    / 60
+                            chrono::DateTime::from_timestamp_micros(instant).and_then(|instant| {
+                                zone.parse::<chrono_tz::Tz>().ok().map(|zone| {
+                                    instant
+                                        .with_timezone(&zone)
+                                        .offset()
+                                        .fix()
+                                        .local_minus_utc()
+                                        as i64
+                                        / 60
+                                })
                             })
                         }
                         _ => None,
@@ -328,13 +328,17 @@ impl ScalarUDFImpl for TzUdf {
     }
 }
 
-fn timestamp_ns_array(values: Vec<Option<i64>>) -> ColumnarValue {
+fn timestamp_micros_array(values: Vec<Option<i64>>) -> ColumnarValue {
     ColumnarValue::Array(std::sync::Arc::new(
-        TimestampNanosecondArray::from(values).with_timezone("UTC"),
+        TimestampMicrosecondArray::from(values).with_timezone("UTC"),
     ))
 }
 
-fn timestamp_nanos(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
+/// The UTC instant each row of a timestamp array holds, in microseconds.
+///
+/// Microseconds, not nanoseconds: an `i64` nanosecond count spans 1677-09-21 to
+/// 2262-04-11, and a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` value has to reach year 1.
+fn timestamp_micros(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
     match array.data_type() {
         DataType::Timestamp(unit, _) => {
             let mut values = Vec::with_capacity(array.len());
@@ -347,7 +351,7 @@ fn timestamp_nanos(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
                     for index in 0..array.len() {
                         values.push(
                             (!array.is_null(index))
-                                .then(|| array.value(index).saturating_mul(1_000_000_000)),
+                                .then(|| array.value(index).saturating_mul(1_000_000)),
                         );
                     }
                 }
@@ -359,7 +363,7 @@ fn timestamp_nanos(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
                     for index in 0..array.len() {
                         values.push(
                             (!array.is_null(index))
-                                .then(|| array.value(index).saturating_mul(1_000_000)),
+                                .then(|| array.value(index).saturating_mul(1_000)),
                         );
                     }
                 }
@@ -369,10 +373,7 @@ fn timestamp_nanos(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
                         .downcast_ref::<TimestampMicrosecondArray>()
                         .ok_or_else(|| cast_error("timestamp microsecond"))?;
                     for index in 0..array.len() {
-                        values.push(
-                            (!array.is_null(index))
-                                .then(|| array.value(index).saturating_mul(1_000)),
-                        );
+                        values.push((!array.is_null(index)).then(|| array.value(index)));
                     }
                 }
                 TimeUnit::Nanosecond => {
@@ -381,7 +382,9 @@ fn timestamp_nanos(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
                         .downcast_ref::<TimestampNanosecondArray>()
                         .ok_or_else(|| cast_error("timestamp nanosecond"))?;
                     for index in 0..array.len() {
-                        values.push((!array.is_null(index)).then(|| array.value(index)));
+                        values.push(
+                            (!array.is_null(index)).then(|| array.value(index).div_euclid(1_000)),
+                        );
                     }
                 }
             }
@@ -438,12 +441,16 @@ fn cast_error(name: &str) -> DataFusionError {
     DataFusionError::Plan(format!("could not read {name} argument"))
 }
 
-fn local_nanos(instant_nanos: i64, offset_minutes: i64) -> i64 {
-    instant_nanos.saturating_add(offset_minutes.saturating_mul(60_000_000_000))
+fn local_micros(instant_micros: i64, offset_minutes: i64) -> i64 {
+    instant_micros.saturating_add(offset_minutes.saturating_mul(60_000_000))
 }
 
-fn extract_part(instant_nanos: i64, offset_minutes: i64, part: &str) -> i64 {
-    let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
+fn extract_part(instant_micros: i64, offset_minutes: i64, part: &str) -> i64 {
+    let Some(local) =
+        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))
+    else {
+        return 0;
+    };
     match part.to_ascii_lowercase().as_str() {
         "year" | "yyyy" | "yy" => local.year() as i64,
         "quarter" | "q" => ((local.month0() / 3) + 1) as i64,
@@ -458,15 +465,19 @@ fn extract_part(instant_nanos: i64, offset_minutes: i64, part: &str) -> i64 {
         "millisecond" | "ms" => (local.nanosecond() / 1_000_000) as i64,
         "microsecond" | "us" => (local.nanosecond() / 1_000) as i64,
         "nanosecond" | "ns" => local.nanosecond() as i64,
-        "epoch" | "epoch_second" => instant_nanos.div_euclid(1_000_000_000),
+        "epoch" | "epoch_second" => instant_micros.div_euclid(1_000_000),
         "timezone_hour" | "tzh" => offset_minutes / 60,
         "timezone_minute" | "tzm" => offset_minutes % 60,
         _ => 0,
     }
 }
 
-fn truncate_part(instant_nanos: i64, offset_minutes: i64, part: &str) -> i64 {
-    let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
+fn truncate_part(instant_micros: i64, offset_minutes: i64, part: &str) -> i64 {
+    let Some(local) =
+        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))
+    else {
+        return instant_micros;
+    };
     let truncated = match part.to_ascii_lowercase().as_str() {
         "year" => Utc
             .with_ymd_and_hms(local.year(), 1, 1, 0, 0, 0)
@@ -513,13 +524,16 @@ fn truncate_part(instant_nanos: i64, offset_minutes: i64, part: &str) -> i64 {
         _ => local,
     };
     truncated
-        .timestamp_nanos_opt()
-        .unwrap_or(instant_nanos)
-        .saturating_sub(offset_minutes.saturating_mul(60_000_000_000))
+        .timestamp_micros()
+        .saturating_sub(offset_minutes.saturating_mul(60_000_000))
 }
 
-fn add_part(instant_nanos: i64, offset_minutes: i64, part: &str, amount: i64) -> i64 {
-    let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
+fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -> i64 {
+    let Some(local) =
+        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))
+    else {
+        return instant_micros;
+    };
     let result = match part.to_ascii_lowercase().as_str() {
         "year" => local.checked_add_months(Months::new((12 * amount).max(0) as u32)),
         "quarter" => local.checked_add_months(Months::new((3 * amount).max(0) as u32)),
@@ -535,14 +549,18 @@ fn add_part(instant_nanos: i64, offset_minutes: i64, part: &str, amount: i64) ->
         _ => Some(local),
     };
     result
-        .and_then(|value| value.timestamp_nanos_opt())
-        .unwrap_or(instant_nanos)
-        .saturating_sub(offset_minutes.saturating_mul(60_000_000_000))
+        .map(|value| value.timestamp_micros())
+        .unwrap_or(instant_micros)
+        .saturating_sub(offset_minutes.saturating_mul(60_000_000))
 }
 
 fn diff_part(part: &str, instant1: i64, offset1: i64, instant2: i64, offset2: i64) -> i64 {
-    let local1 = DateTime::from_timestamp_nanos(local_nanos(instant1, offset1));
-    let local2 = DateTime::from_timestamp_nanos(local_nanos(instant2, offset2));
+    let (Some(local1), Some(local2)) = (
+        chrono::DateTime::from_timestamp_micros(local_micros(instant1, offset1)),
+        chrono::DateTime::from_timestamp_micros(local_micros(instant2, offset2)),
+    ) else {
+        return 0;
+    };
     match part.to_ascii_lowercase().as_str() {
         "year" => (local2.year() - local1.year()) as i64,
         "quarter" => {
@@ -566,11 +584,13 @@ fn diff_part(part: &str, instant1: i64, offset1: i64, instant2: i64, offset2: i6
 }
 
 pub(crate) fn format_timestamp(
-    instant_nanos: i64,
+    instant_micros: i64,
     offset_minutes: i64,
     format: Option<&str>,
 ) -> String {
-    let local = DateTime::from_timestamp_nanos(local_nanos(instant_nanos, offset_minutes));
+    let local =
+        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))
+            .unwrap_or_default();
     let offset = offset_string(offset_minutes);
     match format {
         None | Some("") => format!("{} {}", local.format("%Y-%m-%d %H:%M:%S%.3f"), offset),

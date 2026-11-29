@@ -392,11 +392,6 @@ impl EpochUnit {
     }
 }
 
-/// Nanoseconds since the epoch for a naive wallclock value.
-pub fn naive_nanos(value: NaiveDateTime) -> i64 {
-    value.and_utc().timestamp_nanos_opt().unwrap_or(i64::MAX)
-}
-
 /// `TIME_SLICE` start for a timestamp, aligned to 1970-01-01 (and, for weeks,
 /// to the start of the epoch's week under the current policy).
 pub fn time_slice_start(
@@ -471,15 +466,21 @@ fn shift_months(value: NaiveDateTime, length: i64) -> Option<NaiveDateTime> {
 }
 
 /// Align `value` to a fixed-width window anchored at the Unix epoch.
+///
+/// The window arithmetic is in microseconds because a nanosecond count of a
+/// year-1 value (about -6.2e19) leaves `i64`; every window `TIME_SLICE` takes
+/// here is a whole number of seconds, so the alignment is the same either way.
 fn slice_by_duration(value: NaiveDateTime, length: Duration) -> Option<NaiveDateTime> {
-    let nanos = length.num_nanoseconds()?;
-    if nanos <= 0 {
+    let micros = length.num_microseconds()?;
+    if micros <= 0 {
         return None;
     }
-    let offset = naive_nanos(value).div_euclid(nanos).checked_mul(nanos)?;
-    chrono::DateTime::from_timestamp_nanos(offset)
-        .naive_utc()
-        .into()
+    let offset = value
+        .and_utc()
+        .timestamp_micros()
+        .div_euclid(micros)
+        .checked_mul(micros)?;
+    chrono::DateTime::from_timestamp_micros(offset).map(|value| value.naive_utc())
 }
 
 #[cfg(test)]
