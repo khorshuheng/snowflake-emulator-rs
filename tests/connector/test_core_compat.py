@@ -327,6 +327,35 @@ def test_case_mixing_an_integer_and_a_decimal_is_one_number(connection):
     ]
 
 
+def test_case_with_boolean_or_text_branches_keeps_its_wire_type(connection):
+    """The branch rule decides `type_code`, which the driver dispatches on.
+
+    A numeric branch beside a `BOOLEAN` becomes `BOOLEAN`; text beside a
+    `BOOLEAN` keeps whichever kind comes first. A text *value* beside a number is
+    read as `NUMBER(18,5)`, so its scale reaches the wire too.
+    """
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT IFF(TRUE, 1, TRUE) AS A, IFF(TRUE, 'true', TRUE) AS B, "
+        "IFF(TRUE, TRUE, 'a') AS C"
+    )
+    assert [(d.name, d.type_code) for d in cursor.description] == [
+        ("A", 13),
+        ("B", 2),
+        ("C", 13),
+    ]
+    assert cursor.fetchall() == [(True, "true", True)]
+
+    cursor.execute("CREATE OR REPLACE TABLE mixed_kinds (b BOOLEAN, s VARCHAR)")
+    cursor.execute("INSERT INTO mixed_kinds VALUES (TRUE, '7'), (FALSE, '9.5')")
+    cursor.execute("SELECT CASE WHEN b THEN 1 ELSE s END AS A FROM mixed_kinds ORDER BY b")
+    assert [(d.type_code, d.precision, d.scale) for d in cursor.description] == [(0, 38, 5)]
+    assert cursor.fetchall() == [
+        (decimal.Decimal("9.50000"),),
+        (decimal.Decimal("1.00000"),),
+    ]
+
+
 def test_invalid_numeric_precision_rejected(connection):
     cursor = connection.cursor()
     for sql in (

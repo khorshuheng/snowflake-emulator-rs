@@ -313,6 +313,11 @@ fn xor(left: Option<bool>, right: Option<bool>) -> Option<bool> {
     }
 }
 
+/// One conversion as a UDF, for a plan-level rewrite that has to insert it.
+pub(crate) fn udf(function: BoolFunction) -> ScalarUDF {
+    ScalarUDF::new_from_impl(BoolUdf { function })
+}
+
 pub fn udfs() -> Vec<ScalarUDF> {
     [
         BoolFunction::And,
@@ -324,7 +329,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         BoolFunction::ToInteger,
     ]
     .into_iter()
-    .map(|function| ScalarUDF::new_from_impl(BoolUdf { function }))
+    .map(udf)
     .collect()
 }
 

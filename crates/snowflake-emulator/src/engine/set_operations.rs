@@ -26,7 +26,7 @@
 //! INTERSECT SELECT 1` compared `'1'` with `'1'` by luck, and `SELECT '42'
 //! EXCEPT SELECT 1` returned the text rather than the number.
 
-use super::common_types::common_type;
+use super::common_types::{branch_type, common_type};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -133,19 +133,22 @@ fn coerce_union(
     {
         return Ok((LogicalPlan::Union(union), false));
     }
+    let types = honest
+        .iter()
+        .map(|input| column_types(input, width))
+        .collect::<Vec<_>>();
     let mut targets = Vec::with_capacity(width);
     for index in 0..width {
-        let mut target = honest[0].schema().field(index).data_type().clone();
-        for input in honest.iter().skip(1) {
-            let other = input.schema().field(index).data_type();
-            target =
-                common_type(&target, other).ok_or_else(|| incompatible(index, &target, other))?;
+        let mut target = types[0][index].clone();
+        for branch in types.iter().skip(1) {
+            target = common_type(&target, &branch[index])
+                .ok_or_else(|| incompatible(index, &target, &branch[index]))?;
         }
         targets.push(target);
     }
 
     let needs_cast = honest.iter().any(|input| {
-        (0..width).any(|index| input.schema().field(index).data_type() != &targets[index])
+        (0..width).any(|index| *input.schema().field(index).data_type() != targets[index])
     });
     if !needs_cast && !relaxed {
         return Ok((LogicalPlan::Union(union), false));
@@ -197,6 +200,54 @@ fn coerce_union(
     ))
 }
 
+/// The type a join key's column has, read from the branch expression behind the
+/// `Distinct`/`SubqueryAlias` wrappers when there is one.
+///
+/// The key itself is a column reference, so the schema alone would report
+/// `VARCHAR` for `SELECT 1 INTERSECT SELECT '1'`; the branch's expression says the
+/// constant is `NUMBER(1,0)`, which is what Snowflake compares and returns.
+fn key_type(side: &LogicalPlan, column: &Column) -> Result<DataType, DataFusionError> {
+    let index = side.schema().index_of_column(column)?;
+    let types = side_types(side);
+    match types.and_then(|types| types.get(index).cloned()) {
+        Some(data_type) => Ok(data_type),
+        None => Ok(side.schema().field(index).data_type().clone()),
+    }
+}
+
+/// The type each column of one side of a set operation contributes, when the
+/// side is a wrapped projection.
+fn side_types(side: &LogicalPlan) -> Option<Vec<DataType>> {
+    match side {
+        LogicalPlan::Distinct(Distinct::All(inner)) => side_types(inner),
+        LogicalPlan::SubqueryAlias(alias) => side_types(&alias.input),
+        LogicalPlan::Projection(projection) => Some(column_types(side, projection.expr.len())),
+        _ => None,
+    }
+}
+
+/// The type each column of one `UNION` branch contributes.
+///
+/// A projection's own expression is what decides it — `SELECT '42'` contributes
+/// `NUMBER(2,0)` because a numeric string *constant* is typed by the number it
+/// spells (`common_types::branch_type`) — while any other plan contributes the
+/// type of the schema it reports.
+fn column_types(input: &LogicalPlan, width: usize) -> Vec<DataType> {
+    if let LogicalPlan::Projection(projection) = input
+        && projection.expr.len() == width
+        && let Ok(types) = projection
+            .expr
+            .iter()
+            .map(|expression| branch_type(expression, projection.input.schema().as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+    {
+        return types;
+    }
+    (0..width)
+        .map(|index| input.schema().field(index).data_type().clone())
+        .collect()
+}
+
 /// Is this the semi/anti join `INTERSECT` / `EXCEPT` plans into?
 ///
 /// The builder marks only those joins with `NullEquality::NullEqualsNull` (a
@@ -219,8 +270,6 @@ fn coerce_join(
 ) -> Result<(LogicalPlan, bool), DataFusionError> {
     // `field_from_column` lives on `ExprSchema`, whose other methods would
     // shadow `DFSchema`'s inherent ones elsewhere in this module.
-    use datafusion::common::ExprSchema;
-
     let [left, right] = inputs.as_slice() else {
         return Ok((LogicalPlan::Join(join), false));
     };
@@ -232,16 +281,8 @@ fn coerce_join(
         let (Expr::Column(left_column), Expr::Column(right_column)) = (left_key, right_key) else {
             return Ok((LogicalPlan::Join(join), false));
         };
-        let left_type = left
-            .schema()
-            .field_from_column(left_column)?
-            .data_type()
-            .clone();
-        let right_type = right
-            .schema()
-            .field_from_column(right_column)?
-            .data_type()
-            .clone();
+        let left_type = key_type(left, left_column)?;
+        let right_type = key_type(right, right_column)?;
         let target = common_type(&left_type, &right_type)
             .ok_or_else(|| incompatible(index, &left_type, &right_type))?;
         if left_type != target {

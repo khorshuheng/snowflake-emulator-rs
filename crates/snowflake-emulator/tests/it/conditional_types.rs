@@ -14,8 +14,12 @@
 //! where Snowflake types `1` as `NUMBER(1,0)` (`docs/number-functions.md` §9), so
 //! the merged precision is `38` instead of `2`.
 //!
-//! `BOOLEAN` and `VARCHAR` branches are not resolved yet; the pairs that are
-//! still different are listed in `docs/number-functions.md` §9.
+//! A numeric branch next to a `BOOLEAN` one becomes `BOOLEAN` (`1` is TRUE, `0`
+//! is FALSE), a numeric branch next to text keeps the number with the text read
+//! as `NUMBER(18,5)`, and `BOOLEAN` beside text is decided by which comes first:
+//! `[live]` `IFF(TRUE, 'true', TRUE)` is `'true'` while `IFF(TRUE, TRUE, 'a')` is
+//! `TRUE`. The pairs `docs/number-functions.md` §9 still lists as different are
+//! the ones with no rule here.
 
 use crate::common::{Harness, rows};
 
@@ -55,6 +59,22 @@ async fn check_rows(harness: &mut Harness, cases: &[(&str, &[&[&str]])]) {
             })
             .collect::<Vec<_>>();
         assert_eq!(rows(&result), expected, "{sql}");
+    }
+}
+
+/// Assert every `(sql, snowflake code, message fragment)` case raises.
+async fn check_errors(harness: &mut Harness, cases: &[(&str, &str, &str)]) {
+    for (sql, code, fragment) in cases {
+        let error = match harness.try_exec(sql).await {
+            Ok(result) => panic!("{sql} was accepted, returned {:?}", rows(&result)),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), *code, "{sql}: {error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(fragment),
+            "{sql}\n  got      {message}\n  expected a message containing {fragment}"
+        );
     }
 }
 
@@ -198,4 +218,200 @@ async fn a_resolved_branch_survives_the_plan_rewrite() {
     .await;
     let described = harness.exec("DESCRIBE TABLE ctas_mixed").await;
     assert_eq!(rows(&described)[0][1], "NUMBER(38,1)");
+}
+
+#[tokio::test]
+async fn a_number_branch_beside_a_boolean_becomes_boolean() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE flags (b BOOLEAN, n NUMBER(5,2))")
+        .await;
+    harness
+        .exec("INSERT INTO flags VALUES (TRUE, 2.5), (FALSE, 0)")
+        .await;
+    check(
+        &mut harness,
+        &[
+            // `[live]` every one of these, and `BOOLEAN` regardless of order.
+            ("SELECT IFF(TRUE, 1, TRUE)", &["true"]),
+            ("SELECT IFF(TRUE, 0, TRUE)", &["false"]),
+            ("SELECT IFF(TRUE, 2, TRUE)", &["true"]),
+            ("SELECT IFF(TRUE, 1.5, TRUE)", &["true"]),
+            ("SELECT IFF(TRUE, 0.0, FALSE)", &["false"]),
+            ("SELECT IFF(TRUE, TRUE, 0)", &["true"]),
+            ("SELECT IFF(FALSE, TRUE, 0)", &["false"]),
+            ("SELECT IFF(FALSE, 0, TRUE)", &["true"]),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, 1, TRUE))",
+                &["BOOLEAN[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, 2.5, TRUE))",
+                &["BOOLEAN[SB1]"],
+            ),
+        ],
+    )
+    .await;
+    check_rows(
+        &mut harness,
+        &[(
+            "SELECT CASE WHEN b THEN 0 ELSE TRUE END FROM flags ORDER BY b",
+            &[&["true"], &["false"]],
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn text_beside_a_boolean_is_decided_by_the_first_branch() {
+    let mut harness = Harness::new().await;
+    check(
+        &mut harness,
+        &[
+            // `[live]`: text first keeps text, the boolean becomes `'true'`/`'false'`.
+            ("SELECT IFF(TRUE, 'true', TRUE)", &["true"]),
+            ("SELECT IFF(FALSE, 'true', FALSE)", &["false"]),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, 'x', TRUE))",
+                &["VARCHAR(16777216)[LOB]"],
+            ),
+            // Boolean first keeps `BOOLEAN`; the text is read on the accept list.
+            ("SELECT IFF(TRUE, TRUE, 'a')", &["true"]),
+            ("SELECT IFF(FALSE, FALSE, 'yes')", &["true"]),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, TRUE, 'x'))",
+                &["BOOLEAN[SB1]"],
+            ),
+        ],
+    )
+    .await;
+    check_rows(
+        &mut harness,
+        &[
+            // `[live]`: with both kinds present the order still decides, which a
+            // pairwise fold would not give — `'a'` first is `VARCHAR` where `1`
+            // first is `BOOLEAN` for the same three types.
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 'a' WHEN b THEN 1 ELSE TRUE END) \
+                 FROM (VALUES (TRUE)) AS t(b)",
+                &[&["VARCHAR(16777216)[LOB]"]],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 1 WHEN b THEN 'a' ELSE TRUE END) \
+                 FROM (VALUES (TRUE)) AS t(b)",
+                &[&["BOOLEAN[SB1]"]],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 'a' WHEN b THEN 1 \
+                 WHEN b THEN TRUE ELSE 2.5 END) FROM (VALUES (TRUE)) AS t(b)",
+                &[&["VARCHAR(16777216)[LOB]"]],
+            ),
+            // A `NULL` branch takes no part in the decision.
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN NULL WHEN b THEN 'a' ELSE TRUE END) \
+                 FROM (VALUES (TRUE)) AS t(b)",
+                &[&["VARCHAR(16777216)[LOB]"]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_branch_beside_a_number_is_read_as_a_number() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE labelled (b BOOLEAN, s VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO labelled VALUES (TRUE, '7'), (FALSE, '9.5')")
+        .await;
+    check_rows(
+        &mut harness,
+        &[
+            // `[live]` 1.00000 / 9.50000: a text *value* is read as
+            // `NUMBER(18,5)` (`data-type-conversion`), and the integer branch
+            // takes its scale. The precision here is the integer-literal gap.
+            (
+                "SELECT CASE WHEN b THEN 1 ELSE s END FROM labelled ORDER BY b",
+                &[&["9.50000"], &["1.00000"]],
+            ),
+        ],
+    )
+    .await;
+    check(
+        &mut harness,
+        &[
+            // A numeric string *constant* keeps the type of the number it
+            // spells — `[live]` NUMBER(1,0) / NUMBER(2,1) / NUMBER(4,0), printed
+            // here at the integer gap's precision.
+            ("SELECT IFF(TRUE, '1', 2)", &["1"]),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, '1', 2))",
+                &["NUMBER(38,0)[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, '1.5', 2))",
+                &["NUMBER(38,1)[SB1]"],
+            ),
+            // An exponent spelling is written positionally first, so the value
+            // converts (`[live]` 1000).
+            ("SELECT IFF(FALSE, 1, '1e3')", &["1000"]),
+            // A space stops the fold, which is what Snowflake does too: the
+            // argument becomes the non-constant `NUMBER(18,5)`.
+            (
+                "SELECT SYSTEM$TYPEOF(IFF(TRUE, ' 1', 2))",
+                &["NUMBER(38,5)[SB1]"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_conversion_that_cannot_read_the_value_names_the_value() {
+    let mut harness = Harness::new().await;
+    // `[live]` both codes, and the same text in the message.
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "SELECT IFF(FALSE, FALSE, 'nope')",
+                "100037",
+                "Boolean value 'nope' is not recognized",
+            ),
+            (
+                "SELECT IFF(FALSE, 1, '12abc')",
+                "100038",
+                "Numeric value '12abc' is not recognized",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_branch_beside_a_date_is_a_date() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE dated (b BOOLEAN, d DATE)")
+        .await;
+    harness
+        .exec("INSERT INTO dated VALUES (TRUE, '2020-01-01'), (FALSE, '2020-01-02')")
+        .await;
+    check_rows(
+        &mut harness,
+        &[
+            // `[live]` DATE in both orders, and the text is converted to it.
+            (
+                "SELECT CASE WHEN b THEN d ELSE '2020-03-04' END FROM dated ORDER BY b",
+                &[&["2020-03-04"], &["2020-01-01"]],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 'x' ELSE d END) FROM dated",
+                &[&["DATE[SB4]"], &["DATE[SB4]"]],
+            ),
+        ],
+    )
+    .await;
 }

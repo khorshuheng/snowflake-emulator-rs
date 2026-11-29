@@ -552,37 +552,63 @@ documented, because the docs now reference DECFLOAT in the `Returns` section of
 
 ### 4.10 `CASE`/`IFF` result branches
 
-A `CASE` whose `THEN`/`ELSE` branches are of different numeric types has one type
-in Snowflake, and every branch is converted to it, so a value is printed at the
-resolved scale [live]:
+A `CASE` whose `THEN`/`ELSE` branches are of different types has one type in
+Snowflake, and every branch is converted to it, so a value is printed at the
+resolved scale [live]. Neither page states the rule — `functions/case` has no
+returns section at all and `functions/iff` only says "can return a value of any
+type" — so it is the pair rules of `sql-reference/data-type-conversion`, plus
+the `NUMBER(18,5)` default stated on that page, confirmed one pair at a time:
+
+| branches | result | conversion of the other side |
+|---|---|---|
+| `NUMBER` + `NUMBER` | `NUMBER(max integer digits, max scale)` | exact |
+| `NUMBER` + `FLOAT` | `FLOAT` | exact |
+| `NUMBER` + `BOOLEAN` | `BOOLEAN` | `0` → FALSE, anything else → TRUE |
+| `NUMBER` + `VARCHAR` | the number, the text read as `NUMBER(18,5)` | text → number, `100038` |
+| `NUMBER` + `DATE`/`TIMESTAMP` | the temporal type | text → date |
+| `BOOLEAN` + `VARCHAR` | whichever comes **first** | text → `BOOLEAN` on the accept list (`100037`), or BOOLEAN → `'true'`/`'false'` |
+| `NULL` + anything | the other type | — |
 
 | expression | emulator | Snowflake [live] |
 |---|---|---|
 | `IFF(TRUE, 1, 2.5)` | `1.0`, `NUMBER(38,1)` | `1.0`, `NUMBER(2,1)` |
-| `CASE WHEN b THEN 1 ELSE 2.5 END` | `1.0` / `2.5` | `1.0` / `2.5`, `NUMBER(2,1)` |
 | `IFF(b, 1, c)` on `c NUMBER(5,2)` | `1.00` / `7.00`, `NUMBER(38,2)` | `1.00` / `7.00`, `NUMBER(5,2)` |
-| `IFF(b, 1, 'a')` | `001003` | `NUMBER(18,5)`; `100038` when the text is a column |
-| `IFF(b, 1, TRUE)` | `100132` | `TRUE` — the `NUMBER` becomes `BOOLEAN` |
+| `IFF(TRUE, 1, TRUE)` | `TRUE`, `BOOLEAN` | `TRUE`, `BOOLEAN` |
+| `IFF(TRUE, 'true', TRUE)` | `'true'`, `VARCHAR` | `'true'`, `VARCHAR` |
+| `IFF(TRUE, TRUE, 'a')` | `TRUE`, `BOOLEAN` | `TRUE`, `BOOLEAN` |
+| `CASE WHEN b THEN 1 ELSE s END` on `s VARCHAR` | `1.00000` / `9.50000`, `NUMBER(38,5)` | `1.00000` / `9.50000`, `NUMBER(18,5)` |
+| `CASE WHEN b THEN d ELSE '2020-03-04' END` | `DATE` | `DATE` |
 
-Both pages are silent on the rule: `functions/case` has no returns section at
-all and `functions/iff` only says "can return a value of any type". The
-resolution is therefore the pair table of `sql-reference/data-type-conversion`,
-which `engine/common_types.rs` owns for every position that has to pick one type
-for several expressions — a `UNION`'s columns, an `INTERSECT`/`EXCEPT` key, and
-now a `CASE`'s result branches.
+Three details are measured rather than reasoned, and a fold over the branch types
+gets all three wrong:
+
+- **Order decides when `BOOLEAN` and text meet.** `IFF(TRUE, 'true', TRUE)` is
+  the *text*, `IFF(TRUE, TRUE, 'a')` is the *boolean*. A three-branch mix follows
+  the first branch the same way: `THEN 'a' … ELSE TRUE` is `VARCHAR` while the
+  same three types with the number first are `BOOLEAN`.
+- **A `NULL` branch takes no part**, so `THEN NULL WHEN … THEN 'a' ELSE TRUE` is
+  decided by `'a'`.
+- **A numeric string *constant* keeps its own type.** `data-type-conversion` says
+  the `NUMBER(18,5)` default is for "numeric string arguments that aren't
+  constants", and the difference is visible: `IFF(TRUE, '1', 2)` is `NUMBER(1,0)`
+  in Snowflake, `IFF(TRUE, '1.5', 2)` is `NUMBER(2,1)`, and `IFF(TRUE, ' 1', 2)`
+  — a space Snowflake would have to trim at run time — falls back to
+  `NUMBER(18,5)`. `num_semantics::text_number_scale` owns that decision.
 
 `IFF` needs no rule of its own: `str_rewrite` turns it into
 `CASE WHEN c THEN a ELSE b END` before planning, so one implementation covers
 both spellings, nesting included. `engine/case_types.rs` writes the conversion
-into the plan — each branch is cast to the resolved type — because DataFusion
+into the plan — each branch is converted to the resolved type — because DataFusion
 declares a `CASE` column as its first `THEN` branch's type while its executor
-converts the branches; the cast is what keeps the declared type and the data in
-agreement.
+converts the branches; the conversion is what keeps the declared type and the
+data in agreement. The pair table itself is `engine/common_types.rs`, shared with
+the set-operation rewrite, and `common_types::branch_type` is what reads a string
+constant as the number it spells — for a `UNION` branch as well.
 
-The resolved precision is wider than Snowflake's in every row above, and that is
-the integer-literal gap of §4.4, not this rule: `1` is `NUMBER(38,0)` here and
-`NUMBER(1,0)` in Snowflake, so the merged integer part is what the 38-digit cap
-leaves. The value, the scale and the `type_code` match.
+The resolved precision is wider than Snowflake's in the `NUMBER` rows above, and
+that is the integer-literal gap of §4.4, not this rule: `1` is `NUMBER(38,0)`
+here and `NUMBER(1,0)` in Snowflake, so the merged integer part is what the
+38-digit cap leaves. The value, the scale and the `type_code` match.
 
 ---
 
@@ -802,12 +828,18 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
   literal typing is not universal; only operator operands get the digit-count cast.
   This is also why a resolved `CASE` (§4.10) declares `NUMBER(38,s)` where
   Snowflake declares the digit count its literal had.
-- A `CASE`/`IFF` branch pair is resolved for numbers only, so `IFF(TRUE, 1, TRUE)`
-  is `100132` (Snowflake: `TRUE`) and `IFF(TRUE, 1, 'a')` is `001003`
-  (Snowflake: `NUMBER(18,5)`, or `100038` when the text branch is a column).
-  `common_types` cannot simply grow those rows: a set operation *rejects* the
-  same pairs (`1 UNION SELECT TRUE` is `001790` in Snowflake), so the `CASE`
-  rule needs its own entry.
+- A branch that is never taken is still converted when its operand is a
+  constant: `IFF(TRUE, 1, 'a')` is `100038` here where Snowflake answers
+  `1.00000`, because the engine folds constants before execution and Snowflake
+  converts only the value it returns. The same is true of an explicit
+  `'a'::NUMBER` in a dead branch, so this is the constant-folding layer rather
+  than the branch rule.
+- `BOOLEAN` beside a temporal branch has no rule: Snowflake rejects the
+  statement (`001038`) while the planner here answers the temporal type
+  (`CASE WHEN b THEN d ELSE TRUE END` is `DATE`).
+- An unparseable value converted into a temporal branch reports the explicit
+  cast's `100132` (Arrow's cast message) where Snowflake answers `100040` with
+  the value quoted; the type and the accepted values match.
 - `+`/`-` are only rewritten when both operands are statically numeric, so
   `column + 1` and `column + column` keep DataFusion's precision (values are
   correct). A typed planner hook would be needed to do better without breaking

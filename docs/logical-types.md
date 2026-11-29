@@ -163,7 +163,9 @@ for TRUE/FALSE/NULL, and `IFF(NULL, …)` → the else branch.
 applies to **operand position only**: an operand of `AND`/`OR`/`NOT`, and the
 non-BOOLEAN side of a comparison. A predicate, a `CASE WHEN` condition and a
 function argument are *not* coercion sites, and the probe says so with three
-different codes:
+different codes. The *result* branches of a `CASE` are a different position: they
+are converted to one common type, so a `NUMBER` branch beside a `BOOLEAN` one is
+read as `BOOLEAN` (`docs/number-functions.md` §4.10):
 
 ```sql
 SELECT 2 AND 0.3;      -- TRUE   (the functions/booland workaround)

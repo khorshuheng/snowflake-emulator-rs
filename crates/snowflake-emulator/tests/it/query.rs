@@ -602,10 +602,12 @@ async fn set_operation_columns_take_a_common_type() {
         ("SELECT 1.5 INTERSECT SELECT 1.50", vec![vec!["1.50"]]),
         ("SELECT NULL EXCEPT SELECT 1", vec![vec![""]]),
         // The left side is deduplicated after conversion, so the two spellings
-        // of 42 collapse instead of both matching.
+        // of 42 collapse instead of both matching. The scale is the literal
+        // typing gap, not the conversion: `42.0` is `NUMBER(2,0)` in Snowflake
+        // (a trailing zero is dropped) and `NUMBER(2,1)` here.
         (
             "SELECT a FROM (SELECT '42' a UNION ALL SELECT '42.0') INTERSECT SELECT 42",
-            vec![vec!["42"]],
+            vec![vec!["42.0"]],
         ),
     ] {
         let result = harness.exec(sql).await;
@@ -2223,7 +2225,10 @@ async fn the_lifted_column_stays_out_of_the_result() {
         vec!["ID", "THR", "S"],
         "the hidden column is stripped"
     );
-    assert_eq!(rows_of(&result, 2), vec!["30".to_string(), "20".to_string(), String::new()]);
+    assert_eq!(
+        rows_of(&result, 2),
+        vec!["30".to_string(), "20".to_string(), String::new()]
+    );
 
     // The shapes that already worked keep working, and a projection item that is
     // the subquery itself keeps the expression as its column name.
@@ -2242,7 +2247,10 @@ async fn the_lifted_column_stays_out_of_the_result() {
              FROM corr_customers c ORDER BY c.id",
         )
         .await;
-    assert_eq!(rows_of(&result, 1), vec!["40".to_string(), "20".to_string(), String::new()]);
+    assert_eq!(
+        rows_of(&result, 1),
+        vec!["40".to_string(), "20".to_string(), String::new()]
+    );
 }
 
 #[tokio::test]
@@ -2347,7 +2355,11 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
             .try_exec(sql)
             .await
             .expect_err(&format!("live refuses this shape: {sql}"));
-        assert_eq!((error.code(), error.sql_state()), ("002031", "42601"), "{sql}");
+        assert_eq!(
+            (error.code(), error.sql_state()),
+            ("002031", "42601"),
+            "{sql}"
+        );
         assert!(
             error
                 .to_string()
@@ -2364,7 +2376,11 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
             .try_exec(sql)
             .await
             .expect_err(&format!("live refuses this sort key: {sql}"));
-        assert_eq!((error.code(), error.sql_state()), ("002024", "42601"), "{sql}");
+        assert_eq!(
+            (error.code(), error.sql_state()),
+            ("002024", "42601"),
+            "{sql}"
+        );
         assert!(
             error
                 .to_string()
@@ -2380,7 +2396,9 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
         .await;
     assert_eq!(rows_of(&result, 0), vec!["1"]);
     let result = harness
-        .exec("SELECT c.id FROM corr_customers c WHERE EXISTS (SELECT 1 FROM corr_orders o LIMIT 1)")
+        .exec(
+            "SELECT c.id FROM corr_customers c WHERE EXISTS (SELECT 1 FROM corr_orders o LIMIT 1)",
+        )
         .await;
     assert_eq!(rows_of(&result, 0), vec!["1", "2", "3"]);
     let result = harness
