@@ -618,6 +618,32 @@ async fn semi_structured_writes_convert_through_relations() {
         .await;
     assert_eq!(h.rows("SELECT c FROM from_view").await[0][0], "View");
 
+    // A row-generating function's column: `FLATTEN`'s `VALUE` is VARIANT, in both
+    // spellings (`TABLE(FLATTEN(…))` and `LATERAL FLATTEN(…)`).
+    h.0.exec("CREATE TABLE from_flatten (c VARCHAR, n NUMBER)")
+        .await;
+    h.0.exec(
+        r#"INSERT INTO from_flatten SELECT f.value, f.value FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1,2]'))) f"#,
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT c, n FROM from_flatten ORDER BY n").await,
+        vec![
+            vec!["1".to_string(), "1".to_string()],
+            vec!["2".to_string(), "2".to_string()],
+        ]
+    );
+    h.0.exec("CREATE TABLE flatten_src (v VARIANT)").await;
+    h.0.exec(r#"INSERT INTO flatten_src SELECT PARSE_JSON('{"a":"lat"}')"#)
+        .await;
+    h.0.exec("CREATE TABLE from_lateral (c VARCHAR)").await;
+    h.0.exec(
+        "INSERT INTO from_lateral SELECT f.value FROM flatten_src s, \
+         LATERAL FLATTEN(input => s.v) f",
+    )
+    .await;
+    assert_eq!(h.rows("SELECT c FROM from_lateral").await[0][0], "lat");
+
     // A qualifier decides on its own: a sibling relation's same-named column
     // keeps its own type.
     h.0.exec("CREATE TABLE qualified (num NUMBER, txt VARCHAR)")

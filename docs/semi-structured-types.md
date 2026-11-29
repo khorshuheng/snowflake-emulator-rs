@@ -523,12 +523,12 @@ never rely on it alone.
    `DeclaredColumn::storage_fields` defines and the order the positional write
    path expects.
 11. The write-time conversion of a semi-structured value (§2) resolves the
-    columns of a catalog table, stage, view, CTE and derived table, recursing
-    through a wildcard and a nested subquery (`engine/query_types.rs`). It does
-    **not** see inside a table function: `SELECT f.value FROM TABLE(FLATTEN(…)) f`
-    names a column of a `FLATTEN` row, which is `VARIANT` to live, and here stays
-    opaque unless the call itself is written in the projection (where
-    `semi_structured_type` recognises `sf_flat_value`).
+    columns of a catalog table, stage, view, CTE, derived table and `FLATTEN` row
+    (`engine/query_types.rs`), recursing through a wildcard and a nested subquery.
+    What it does not resolve is a relation whose columns come from a *result*
+    rather than a definition — `RESULT_SCAN`, `CHANGES`, and a user table function.
+    A `SPLIT_TO_TABLE` row contributes nothing because its `VALUE` is `VARCHAR`,
+    which costs nothing.
 12. A `TIMESTAMP_NTZ` target reads a variant string and keeps the wallclock it was
     written with, dropping an offset suffix (`'… 03:04:05 +02:00'` → `03:04:05`
     writes the same as live). `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` go through
@@ -592,7 +592,7 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | pytest | `FLATTEN` : `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
 | Rust (`array_functions.rs`) | Write-time conversion of a semi-structured value into `VARCHAR`/`NUMBER`/`INTEGER`/`DOUBLE`/`BOOLEAN`/`DATE`/`TIME`/`TIMESTAMP_NTZ`, the JSON-null and document cases, the `100078` length guard, and the `002023` refusal of `OBJECT`/`ARRAY`/`BINARY` targets |
 | Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
-| Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column and a wildcard, and a qualifier deciding a same-named column of two relations |
+| Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column, a wildcard and a `FLATTEN` row (both spellings), and a qualifier deciding a same-named column of two relations |
 | Rust (`array_functions.rs`) | `100071 (22000)` for every target type a variant cannot be read as, the JSON-null and boolean/epoch cases, and the offset a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` write keeps |
 | Rust unit (`json_rewrite`) | `coerce_write_value` builds the cast the `::` form would have produced, and the offset-bearing targets the `TO_TIMESTAMP_*` call |
 | CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |

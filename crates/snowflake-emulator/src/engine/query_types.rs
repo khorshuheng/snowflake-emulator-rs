@@ -226,8 +226,17 @@ impl Engine {
                 name, alias, args, ..
             } => {
                 if args.is_some() {
-                    // A table function's shape is not knowable here.
-                    return None;
+                    // A table function's shape is its own: `FLATTEN` is the one
+                    // that exposes semi-structured columns.
+                    let columns = table_function_columns(name);
+                    let qualifier = alias
+                        .as_ref()
+                        .map(|alias| alias.name.value.clone())
+                        .unwrap_or_else(|| super::ast_helpers::last_ident_key(name));
+                    if !columns.is_empty() {
+                        context.insert_relation(&qualifier, columns.clone());
+                    }
+                    return Some((qualifier, columns));
                 }
                 let columns = Box::pin(self.relation_columns(session, name, ctes)).await;
                 let qualifier = alias
@@ -253,6 +262,64 @@ impl Engine {
                         None
                     }
                 }
+            }
+            // `LATERAL FLATTEN(…)`, the form sqlparser keeps as a function
+            // factor.
+            TableFactor::Function {
+                name, alias, args, ..
+            } => {
+                if !super::ast_helpers::last_ident_key(name).eq_ignore_ascii_case("flatten") {
+                    let _ = args;
+                    return None;
+                }
+                let Some(alias) = alias else { return None };
+                let columns = flatten_row_columns();
+                context.insert_relation(&alias.name.value, columns.clone());
+                Some((alias.name.value.clone(), columns))
+            }
+            // `TABLE(FLATTEN(…))` before the row-source rewrite, and
+            // `LATERAL FLATTEN(…)` after it: both spellings of the same function.
+            TableFactor::TableFunction { expr, alias, .. } => {
+                let Expr::Function(function) = expr else {
+                    return None;
+                };
+                let name = function
+                    .name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_default();
+                if !name.eq_ignore_ascii_case("flatten") {
+                    return None;
+                }
+                let Some(alias) = alias else { return None };
+                let columns = flatten_row_columns();
+                context.insert_relation(&alias.name.value, columns.clone());
+                Some((alias.name.value.clone(), columns))
+            }
+            // The rewrite of `TABLE(FLATTEN(…))` is an `UNNEST` of
+            // `sf_flatten_list`, whose rows expose the same `VALUE`/`THIS`
+            // columns; a split's `VALUE` is text and contributes nothing.
+            TableFactor::UNNEST {
+                array_exprs, alias, ..
+            } => {
+                let flatten = array_exprs.iter().any(|expr| {
+                    matches!(
+                        expr,
+                        Expr::Function(function)
+                            if function.name.0.last().and_then(|part| part.as_ident()).is_some_and(
+                                |ident| ident.value.eq_ignore_ascii_case("sf_flatten_list")
+                            )
+                    )
+                });
+                if !flatten {
+                    return None;
+                }
+                let Some(alias) = alias else { return None };
+                let columns = flatten_row_columns();
+                context.insert_relation(&alias.name.value, columns.clone());
+                Some((alias.name.value.clone(), columns))
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
@@ -328,6 +395,29 @@ impl Engine {
             })
             .collect()
     }
+}
+
+/// The semi-structured columns a row-generating function exposes.
+///
+/// `FLATTEN` is the one that produces them: `VALUE` and `THIS` are `VARIANT`
+/// [docs: `functions/flatten`], so a row's `f.value` keeps the type of the
+/// element. `SPLIT_TO_TABLE`'s `VALUE` is `VARCHAR`, so it contributes nothing.
+fn table_function_columns(name: &datafusion::sql::sqlparser::ast::ObjectName) -> ColumnTypes {
+    if !super::ast_helpers::last_ident_key(name).eq_ignore_ascii_case("flatten") {
+        return ColumnTypes::new();
+    }
+    flatten_row_columns()
+}
+
+/// `FLATTEN`'s semi-structured output columns.
+fn flatten_row_columns() -> ColumnTypes {
+    [
+        ("value", SnowflakeType::Variant),
+        ("this", SnowflakeType::Variant),
+    ]
+    .into_iter()
+    .map(|(name, snowflake_type)| (name.to_string(), snowflake_type))
+    .collect()
 }
 
 /// A CTE or derived table may rename its columns; a declared list wins over the
