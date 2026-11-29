@@ -967,6 +967,9 @@ pub async fn coerce_insert_values(
                 };
                 if let Some(converted) =
                     super::json_rewrite::fixed_point_text_write(expr, &column.snowflake_type)
+                        .or_else(|| {
+                            super::json_rewrite::date_text_write(expr, &column.snowflake_type)
+                        })
                 {
                     *expr = converted;
                     rewritten = true;

@@ -551,6 +551,48 @@ async fn a_write_predicate_reads_text_as_the_columns_timestamp() {
     );
 }
 
+/// A date text written to a `DATE` column is read by `DATE_INPUT_FORMAT = AUTO`,
+/// the grammar `TO_DATE` uses: a one-digit year, month or day is accepted, where
+/// Arrow's cast takes four-digit components only.
+#[tokio::test]
+async fn a_written_date_text_uses_the_auto_grammar() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dtxt (k INTEGER, d DATE)").await;
+    exec(&mut h, "CREATE TABLE dsrc (k INTEGER, t VARCHAR)").await;
+    exec(
+        &mut h,
+        "INSERT INTO dsrc VALUES (1, '1-01-01'), (2, '1-1-1'),          (3, '01-01-01'), (4, NULL)",
+    )
+    .await;
+
+    // The statement's own value list, a SELECT literal and a text column all
+    // reach the same reader.
+    exec(&mut h, "INSERT INTO dtxt VALUES (1, '1-01-01')").await;
+    exec(&mut h, "INSERT INTO dtxt SELECT 2, '1-1-1'").await;
+    exec(
+        &mut h,
+        "INSERT INTO dtxt SELECT k, t FROM dsrc WHERE k >= 3",
+    )
+    .await;
+    // UPDATE and UPDATE … FROM apply the same write coercion.
+    exec(&mut h, "UPDATE dtxt SET d = '01-01-01' WHERE k = 1").await;
+    exec(
+        &mut h,
+        "UPDATE dtxt SET d = dsrc.t FROM dsrc WHERE dtxt.k = 2 AND dsrc.k = 2",
+    )
+    .await;
+
+    assert_eq!(
+        exec(&mut h, "SELECT k, d FROM dtxt ORDER BY k").await,
+        vec![
+            vec!["1", "0001-01-01"],
+            vec!["2", "0001-01-01"],
+            vec!["3", "0001-01-01"],
+            vec!["4", ""],
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // `INSERT OVERWRITE … DELETING WHERE`
 // ---------------------------------------------------------------------------

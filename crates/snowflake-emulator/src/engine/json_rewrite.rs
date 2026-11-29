@@ -1193,6 +1193,18 @@ pub(crate) fn coerce_write_value(
     {
         return Ok(Some(to_number_write(expr.clone(), precision, scale)));
     }
+    // A written date text reaches a `DATE` column through Arrow's
+    // string-to-date cast unless it is converted here, and that cast accepts
+    // `%Y-%m-%d` only: Snowflake's AUTO grammar reads `'1-01-01'` as
+    // `0001-01-01`, the way `TO_DATE` does.
+    if let Some(converted) = date_text_write(expr, target) {
+        return Ok(Some(converted));
+    }
+    if matches!(target, SnowflakeType::Date)
+        && matches!(context.column_type(expr), Some(SnowflakeType::Text { .. }))
+    {
+        return Ok(Some(to_date_write(expr.clone())));
+    }
     let Some(source) = semi_structured_type(expr, context) else {
         return Ok(None);
     };
@@ -1306,6 +1318,23 @@ pub(crate) fn fixed_point_text_write(expr: &Expr, target: &SnowflakeType) -> Opt
         return None;
     }
     Some(to_number_write(expr.clone(), precision, scale))
+}
+
+/// A text literal written to a `DATE` column, converted by `DATE_INPUT_FORMAT`'s
+/// AUTO grammar rather than Arrow's cast.
+///
+/// The conversion is `TO_DATE`, which the date/time rewrite turns into
+/// `sf_dt_to_date`; a `VALUES` row cannot read a column, so this is all the
+/// conversion that form needs.
+pub(crate) fn date_text_write(expr: &Expr, target: &SnowflakeType) -> Option<Expr> {
+    if !matches!(target, SnowflakeType::Date) || !is_text_literal(expr) {
+        return None;
+    }
+    Some(to_date_write(expr.clone()))
+}
+
+fn to_date_write(value: Expr) -> Expr {
+    json_udf_expr("TO_DATE", vec![value])
 }
 
 fn is_text_literal(expr: &Expr) -> bool {
