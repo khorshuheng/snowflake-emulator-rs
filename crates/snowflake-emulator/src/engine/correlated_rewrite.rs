@@ -432,6 +432,90 @@ fn wrapper_alias(factor: &TableFactor) -> Option<TableAlias> {
     })
 }
 
+/// Whether an expression holds any subquery at all — a scalar one, `EXISTS` or
+/// `IN (SELECT …)`.
+///
+/// A plain `UPDATE` hands its predicate to the Delta update builder, which drops
+/// a predicate containing a subquery (the subquery becomes a join above the
+/// provider, so the write sees no filter and updates every row). The caller uses
+/// this to route such a statement to the row-at-a-time path instead.
+pub(crate) fn contains_subquery(expr: &Expr) -> bool {
+    struct Finder {
+        found: bool,
+    }
+    impl VisitorMut for Finder {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if matches!(
+                expr,
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+            ) {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut finder = Finder { found: false };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
+/// Whether an expression holds a scalar subquery that reads a name from outside
+/// itself.
+///
+/// Used where an expression is evaluated over one row and a correlated subquery
+/// cannot be: `UPDATE … SET c = (SELECT …)` reaches the Delta update builder,
+/// which has the target row and nothing else.
+pub(crate) fn contains_correlated_subquery(expr: &Expr) -> bool {
+    struct Collector {
+        queries: Vec<Box<Query>>,
+        /// Depth inside a subquery already collected: its own subqueries belong
+        /// to the inner level, and a reference one of them makes is not
+        /// necessarily to the row being written.
+        skipping: usize,
+    }
+    impl VisitorMut for Collector {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping > 0 {
+                self.skipping += 1;
+                return ControlFlow::Continue(());
+            }
+            let query = match expr {
+                Expr::Subquery(query)
+                | Expr::Exists {
+                    subquery: query, ..
+                }
+                | Expr::InSubquery {
+                    subquery: query, ..
+                } => query,
+                _ => return ControlFlow::Continue(()),
+            };
+            self.queries.push(query.clone());
+            self.skipping = 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, _expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping > 0 {
+                self.skipping -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut collector = Collector {
+        queries: Vec::new(),
+        skipping: 0,
+    };
+    let _ = expr.visit(&mut collector);
+    collector
+        .queries
+        .iter()
+        .any(|query| references_outside(query))
+}
+
 /// Whether the subquery names a relation it does not contain.
 fn references_outside(query: &Query) -> bool {
     let mut query = query.clone();

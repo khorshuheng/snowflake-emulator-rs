@@ -29,8 +29,22 @@ impl Engine {
             insert_rewrite::rewrite_update_variant(self, session, &mut update).await?;
         let length_guarded = self.guard_update_text_lengths(session, &mut update).await?;
         // DataFusion has no `UPDATE … FROM`; the rows are computed and applied
-        // one at a time, which is the only write path that can join.
-        if update.from.is_some() {
+        // one at a time, which is the only write path that can join. A plain
+        // `UPDATE` whose assignment reads the target through a subquery needs the
+        // same path: the Delta update builder sees one row and no outer query.
+        let assigns_from_a_subquery = update
+            .assignments
+            .iter()
+            .any(|assignment| correlated_rewrite::contains_correlated_subquery(&assignment.value));
+        // A predicate containing any subquery is dropped by the write path
+        // below: the subquery is planned as a join above the provider, so the
+        // update sees no filter and rewrites every row. That is a silent wrong
+        // write, so such a statement takes the row-at-a-time path as well.
+        let selects_through_a_subquery = update
+            .selection
+            .as_ref()
+            .is_some_and(correlated_rewrite::contains_subquery);
+        if update.from.is_some() || assigns_from_a_subquery || selects_through_a_subquery {
             return Box::pin(self.execute_update_from(session, &update, request)).await;
         }
         self.rewrite_update_functions(session, &mut update).await?;

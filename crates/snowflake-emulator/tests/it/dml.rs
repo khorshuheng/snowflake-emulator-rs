@@ -511,6 +511,150 @@ async fn delete_with_a_scalar_subquery_removes_matching_rows() {
 }
 
 // ---------------------------------------------------------------------------
+// `UPDATE` with a subquery
+// ---------------------------------------------------------------------------
+
+async fn update_subquery_setup(harness: &mut Harness) {
+    exec(
+        harness,
+        "CREATE OR REPLACE TABLE upd_sub (id INTEGER, thr INTEGER, nm VARCHAR)",
+    )
+    .await;
+    exec(
+        harness,
+        "CREATE OR REPLACE TABLE upd_ord (id INTEGER, cid INTEGER, amt INTEGER)",
+    )
+    .await;
+    exec(harness, "INSERT INTO upd_sub VALUES (1, 5, 'a'), (2, 50, 'b'), (3, 0, 'c')").await;
+    exec(
+        harness,
+        "INSERT INTO upd_ord VALUES (10, 1, 10), (11, 1, 30), (12, 2, 20), (13, 2, NULL)",
+    )
+    .await;
+}
+
+/// Snowflake's `UPDATE` page allows an expression whose value comes from a
+/// subquery, and the subquery may read the row being updated. The Delta update
+/// builder evaluates each assignment over that row alone, so the statement is
+/// computed as a query first. Live answers 30/20/NULL.
+#[tokio::test]
+async fn update_assigns_a_correlated_scalar_subquery() {
+    let mut h = Harness::new().await;
+    update_subquery_setup(&mut h).await;
+
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub c SET thr = (SELECT MAX(o.amt) FROM upd_ord o WHERE o.cid = c.id)",
+    )
+    .await;
+    assert_eq!(result[0][0], "3", "three rows updated: {result:?}");
+    assert_eq!(
+        exec(&mut h, "SELECT id, thr FROM upd_sub ORDER BY id").await,
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+
+    // A predicate that also reads the subquery keeps its own answer.
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub c SET thr = 1 \
+         WHERE c.id = 1 AND c.thr = (SELECT MAX(o.amt) FROM upd_ord o WHERE o.cid = c.id)",
+    )
+    .await;
+    assert_eq!(result[0][0], "1");
+    assert_eq!(
+        exec(&mut h, "SELECT thr FROM upd_sub ORDER BY id").await,
+        vec![
+            vec!["1".to_string()],
+            vec!["20".to_string()],
+            vec![String::new()],
+        ]
+    );
+}
+
+/// A predicate holding a subquery selects its rows through the subquery: the
+/// update must rewrite only the rows the predicate matched, whichever shape it
+/// is written as.
+#[tokio::test]
+async fn update_honours_a_predicate_that_holds_a_subquery() {
+    let mut h = Harness::new().await;
+    update_subquery_setup(&mut h).await;
+
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub SET nm = 'y' WHERE id IN (SELECT cid FROM upd_ord)",
+    )
+    .await;
+    assert_eq!(result[0][0], "2", "two rows matched: {result:?}");
+    assert_eq!(
+        exec(&mut h, "SELECT nm FROM upd_sub ORDER BY id").await,
+        vec![vec!["y"], vec!["y"], vec!["c"]]
+    );
+
+    exec(&mut h, "UPDATE upd_sub SET nm = 'a'").await;
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub SET nm = 'z' WHERE EXISTS (SELECT 1 FROM upd_ord o WHERE o.amt > 100)",
+    )
+    .await;
+    assert_eq!(result[0][0], "0", "no row matched: {result:?}");
+    assert_eq!(
+        exec(&mut h, "SELECT nm FROM upd_sub ORDER BY id").await,
+        vec![vec!["a"], vec!["a"], vec!["a"]]
+    );
+
+    // Correlated IN and EXISTS read the row being updated.
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub u SET nm = 'q' WHERE u.id IN (SELECT o.cid FROM upd_ord o WHERE o.amt > u.thr)",
+    )
+    .await;
+    assert_eq!(result[0][0], "1");
+    let result = exec(
+        &mut h,
+        "UPDATE upd_sub u SET nm = 'e' WHERE EXISTS (SELECT 1 FROM upd_ord o WHERE o.cid = u.id AND o.amt > 25)",
+    )
+    .await;
+    assert_eq!(result[0][0], "1");
+    assert_eq!(
+        exec(&mut h, "SELECT id, nm FROM upd_sub ORDER BY id").await,
+        vec![
+            vec!["1".to_string(), "e".to_string()],
+            vec!["2".to_string(), "a".to_string()],
+            vec!["3".to_string(), "a".to_string()],
+        ]
+    );
+}
+
+/// The value rules still run before the first write: a `NULL` a subquery
+/// produced for a `NOT NULL` column fails the statement and leaves the table
+/// alone.
+#[tokio::test]
+async fn update_subquery_cannot_write_null_to_a_not_null_column() {
+    let mut h = Harness::new().await;
+    update_subquery_setup(&mut h).await;
+    exec(&mut h, "CREATE OR REPLACE TABLE upd_nn (id INTEGER, v INTEGER NOT NULL)").await;
+    exec(&mut h, "INSERT INTO upd_nn VALUES (1, 7)").await;
+
+    let error = failure(
+        &mut h,
+        "UPDATE upd_nn SET v = (SELECT MAX(o.amt) FROM upd_ord o WHERE o.cid = upd_nn.id + 100)",
+    )
+    .await;
+    assert!(
+        error.to_string().contains("NULL result in a non-nullable column"),
+        "{error}"
+    );
+    assert_eq!(
+        exec(&mut h, "SELECT id, v FROM upd_nn").await,
+        vec![vec!["1".to_string(), "7".to_string()]]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // `UPDATE … FROM`
 // ---------------------------------------------------------------------------
 
