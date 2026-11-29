@@ -21,7 +21,14 @@ def connect(port):
 
 
 def describe(cursor, table):
-    cursor.execute(f'DESCRIBE TABLE "{table}"')
+    """Describe a table, naming it the way it was created.
+
+    `table` is the SQL reference, so a quoted name arrives with its quotes: a
+    table created as `meta_t` is stored `META_T` and only that spelling (or
+    `meta_t`, which folds to it) resolves — `"meta_t"` is a different name, as on
+    a live account.
+    """
+    cursor.execute(f"DESCRIBE TABLE {table}")
     return {row[0]: row for row in cursor.fetchall()}
 
 
@@ -254,9 +261,35 @@ def test_quoted_identifiers_keep_their_case(connection):
     cursor.execute('INSERT INTO "MixedCase" VALUES (1, \'x\')')
     cursor.execute('SELECT "ColA" FROM "MixedCase"')
     assert cursor.fetchall() == [(1,)]
-    columns = describe(cursor, "MixedCase")
+    columns = describe(cursor, '"MixedCase"')
     assert list(columns) == ["ColA", "order id"]
     assert any(row["name"] == "MixedCase" for row in show_tables(cursor))
+
+
+def test_a_wrong_identifier_spelling_is_refused(connection):
+    """A reference resolves against the stored spelling of the object it names.
+
+    Measured on a live account: `CREATE TABLE meta_probe (id INT)` then
+    `DESCRIBE TABLE "meta_probe"` answers `002003 (42S02) Table '"meta_probe"'
+    does not exist or not authorized.`, and `SELECT * FROM "meta_probe"` answers
+    the same sentence under `Object`. The quoted lower-case name is a different
+    object from the one the unquoted `CREATE` made, so the driver sees a Snowflake
+    error rather than a silent hit.
+    """
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE spell_t (a INT)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
+        cursor.execute('DESCRIBE TABLE "spell_t"')
+    assert error.value.errno == 2003, error.value
+    assert error.value.sqlstate == "42S02", error.value
+    assert 'Table \'"spell_t"\' does not exist' in str(error.value), error.value
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
+        cursor.execute('SELECT * FROM "spell_t"')
+    assert error.value.errno == 2003, error.value
+    assert 'Object \'"spell_t"\' does not exist' in str(error.value), error.value
+    # The stored spelling resolves, unquoted and quoted.
+    cursor.execute("SELECT * FROM SPELL_T")
+    cursor.execute('SELECT * FROM "SPELL_T"')
 
 
 def test_failed_ctas_leaves_no_table(connection):

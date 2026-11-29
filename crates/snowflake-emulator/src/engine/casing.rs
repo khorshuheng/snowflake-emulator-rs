@@ -180,6 +180,9 @@ impl Reference {
 /// `ALTER TABLE` and `SHOW COLUMNS` say `Table '…'`; `DROP VIEW` says `View '…'`.
 fn target_label(statement: &Statement) -> Option<Label> {
     match statement {
+        // `DESCRIBE TABLE` (and the `DESCRIBE VIEW` text rewrite, which parses
+        // the same way) answers `Table '…'` on a live account.
+        Statement::ExplainTable { .. } => Some(Label::Table),
         Statement::Insert(_)
         | Statement::Truncate(_)
         | Statement::AlterTable(_)
@@ -297,7 +300,10 @@ fn references(statement: &Statement) -> Vec<Reference> {
     if let Some(label) = label {
         let targets = target_keys(statement);
         for reference in collected.iter_mut() {
-            if reference.kind == Kind::Relation && targets.contains(&reference.keys()) {
+            if reference.kind == Kind::Relation
+                && (targets.contains(&reference.keys())
+                    || matches!(statement, Statement::ExplainTable { .. }))
+            {
                 reference.label = label;
             }
         }

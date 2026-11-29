@@ -413,3 +413,20 @@ async fn an_unquoted_identifier_is_ascii_and_a_quoted_one_keeps_its_characters()
         .await
         .expect_err("nothing is stored under that key");
 }
+
+/// `DESCRIBE TABLE` answers `Table '…'`, measured on a live account; `DESCRIBE
+/// VIEW` is a text rewrite into the same statement here, so it reports `Table`
+/// where live reports `View`.
+#[tokio::test]
+async fn describe_table_labels_the_object_it_asked_for() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE spell_t (a INTEGER)").await;
+    let (message, code, state) = refusal(&mut harness, "DESCRIBE TABLE \"spell_t\"").await;
+    assert_eq!(
+        message,
+        "Table '\"spell_t\"' does not exist or not authorized."
+    );
+    assert_eq!((code, state), ("002003", "42S02"));
+    // The stored spelling resolves, and describes.
+    harness.exec("DESCRIBE TABLE spell_t").await;
+}
