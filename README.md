@@ -226,8 +226,9 @@ Not implemented yet:
   second object is stored under a key derived from its spelling. A **schema** or
   **database** still holds one object per folded name, so two namespaces
   differing only by case cannot coexist
-- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
-  procedures, `CALL`, tasks and pipes
+- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), a correlated
+  scalar subquery inside a `JOIN … ON` condition, stored procedures, `CALL`,
+  tasks and pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
   variables (`SET <schema>.<name> = …`), and session variables of a type the
   emulator has no literal form for (`ARRAY`, `OBJECT`, `GEOGRAPHY`,
@@ -1085,6 +1086,56 @@ schema/database read locks; `DROP SCHEMA`/`DROP DATABASE` take the namespace's
 write lock, `CREATE SCHEMA` its schema lock, and `DROP VIEW` the view's write
 lock. A rebuild copies through a worker with a larger stack and yields the tokio
 worker while it does so.
+
+## Correlated subqueries
+
+Snowflake evaluates a correlated scalar subquery once per outer row
+(<https://docs.snowflake.com/en/user-guide/querying-subqueries>), wherever the
+expression sits. DataFusion decorrelates it only in a projection item and in a
+filter, so `engine/correlated_rewrite.rs` moves it into the query's row source
+first: the `FROM` becomes a derived table carrying the value as a hidden
+`__sf_corr_N` column, the clause reads that column, and the derived table reuses
+the row source's own alias so every qualified reference still resolves. The result
+layer drops a `__sf_`-prefixed column, so the client and any consumer (a CTAS, an
+`INSERT … SELECT`) sees the columns the statement asked for.
+
+| Position | Behaviour |
+| --- | --- |
+| `SELECT` list, `WHERE`, `CASE`, a `HAVING` scalar | evaluated, as it always was |
+| an aggregate argument (`SUM((SELECT …))`) | evaluated per row, then aggregated |
+| a window function's argument or `PARTITION BY` | evaluated per row |
+| a `GROUP BY` expression, or a `GROUP BY` on the item's alias | evaluated per row, then grouped |
+| an `ORDER BY` expression | evaluated per row, into the row source; the projection keeps its own columns |
+| a plain `UPDATE … SET c = (SELECT …)` | see [docs/dml.md](docs/dml.md#update-with-a-subquery) |
+| a `JOIN … ON` condition | not implemented: correlation to one side of a join needs that factor wrapped, which the pass does not do |
+
+`EXISTS`, `NOT EXISTS`, `IN`, `NOT IN`, `ANY` and `ALL` subqueries are evaluated
+correlated or not, as live does. An `ORDER BY` inside one of them is dropped when
+the subquery has no row limit — a row set carries no order, and live answers the
+shape — while a `LIMIT` there keeps its own order, since live answers
+`IN (SELECT … ORDER BY … LIMIT 2)` by that order.
+
+Two shapes are refused with live's own error rather than a plan message:
+
+* `002031 (42601)` `Unsupported subquery type cannot be evaluated` for a
+  correlated scalar that cannot be shown to return one row (no aggregate over the
+  correlated rows), and for a correlated subquery of any kind carrying a
+  `LIMIT`/`FETCH`.
+* `002024 (42601)` `[…] is not a valid order by expression` for a correlated
+  scalar in the `ORDER BY` of a `DISTINCT` or aggregating query, which live
+  refuses because such a query may only sort by its select list. The bracketed
+  expression is the statement after this engine's aggregate rewrite, so it may
+  show an internal spelling such as `sf_agg_numeric` where live shows `SUM(…)`.
+
+What is deliberately not refused, because live refusals make a query *fail* and
+this engine would rather answer: a correlated scalar whose own subquery has a
+`GROUP BY` is evaluated here and refused by live with `002031`, and a global
+aggregate ordered by a correlated scalar is refused here (the value would have to
+be evaluated after the grouping) while live answers one row.
+
+A correlation nested two levels reports the planner's schema error rather than
+`002031`, and a correlation to one side of a `JOIN … ON` is not lifted, so both
+of those shapes still differ from live's answer.
 
 ## Correlated `LATERAL`
 
