@@ -4278,4 +4278,79 @@ async fn show_warehouses_reports_the_configured_warehouse() {
         );
     }
 }
+
+/// A quoted object name is reported the same way by every surface.
+///
+/// `SHOW TABLES` reports the spelling the object was created with, while
+/// `INFORMATION_SCHEMA` re-upper-cased the folded storage key: a table created as
+/// `"MixedCase"` was `MixedCase` in one and `MIXEDCASE` in the other, and a client
+/// that looked it up by the name it had just created found no row. Snowflake
+/// reports the created spelling in both (`sql-reference/identifiers-syntax`).
+#[tokio::test]
+async fn information_schema_reports_the_same_spelling_as_show() {
+    let mut harness = Harness::new().await;
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "CREATE TABLE \"MixedCase\" (\"MiXeD\" INTEGER)",
+            "MixedCase",
+            "MiXeD",
+        ),
+        ("CREATE TABLE plain_name (col INTEGER)", "PLAIN_NAME", "COL"),
+        (
+            "CREATE TABLE \"with space\" (col INTEGER)",
+            "with space",
+            "COL",
+        ),
+    ];
+    for (sql, table, column) in cases {
+        harness.exec(sql).await;
+        assert_eq!(
+            shown_table(&mut harness, table).await,
+            table,
+            "SHOW TABLES: {sql}"
+        );
+        // Equality, not a fold: this is the lookup a client does with the name it
+        // just created.
+        assert_eq!(
+            rows(
+                &harness
+                    .exec(&format!(
+                        "SELECT table_name FROM information_schema.tables \
+                         WHERE table_name = '{table}'"
+                    ))
+                    .await
+            ),
+            vec![vec![table.to_string()]],
+            "INFORMATION_SCHEMA.TABLES: {sql}"
+        );
+        assert_eq!(
+            rows(
+                &harness
+                    .exec(&format!(
+                        "SELECT DISTINCT table_name, column_name \
+                         FROM information_schema.columns WHERE table_name = '{table}'"
+                    ))
+                    .await
+            ),
+            vec![vec![table.to_string(), column.to_string()]],
+            "INFORMATION_SCHEMA.COLUMNS: {sql}"
+        );
+    }
+}
+
+/// The `name` `SHOW TABLES` reports for the table that `expected` names.
+async fn shown_table(harness: &mut Harness, expected: &str) -> String {
+    let result = harness.exec("SHOW TABLES").await;
+    let names = column_names(&result);
+    let index = names
+        .iter()
+        .position(|name| name == "name")
+        .expect("SHOW TABLES has a name column");
+    rows(&result)
+        .into_iter()
+        .map(|row| row[index].clone())
+        .find(|name| name.eq_ignore_ascii_case(expected) || name == expected)
+        .unwrap_or_else(|| panic!("no table reported as {expected}"))
+}
+
 // scratch
