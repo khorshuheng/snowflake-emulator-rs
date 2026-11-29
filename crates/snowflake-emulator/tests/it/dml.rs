@@ -122,6 +122,85 @@ async fn insert_default_keyword_reports_column_mismatch() {
     assert_eq!(select_all(&mut h, "dmis").await, Vec::<Vec<String>>::new());
 }
 
+/// A `VALUES` in the source's `FROM` is a row source of its own: its width and
+/// column types come from its rows (`sql-reference/constructs/values`), so it
+/// need not match the INSERT's column list. The planner types every `VALUES`
+/// node with the INSERT's target schema, so a nested one of another width is
+/// lowered before the statement is planned.
+#[tokio::test]
+async fn insert_select_reads_a_nested_values_of_another_width() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE nvw (a INTEGER, b INTEGER)").await;
+    for sql in [
+        "INSERT INTO nvw (a) SELECT v.$1 FROM (VALUES (1, 2), (3, 4)) AS v",
+        "INSERT INTO nvw (a) SELECT column1 FROM (VALUES (5, 6), (7, 8))",
+        "INSERT INTO nvw (a) SELECT $1 FROM (VALUES (9, 10), (11, 12))",
+    ] {
+        exec(&mut h, sql).await;
+    }
+    assert_eq!(
+        select_all(&mut h, "nvw").await,
+        vec![
+            vec!["1", ""],
+            vec!["3", ""],
+            vec!["5", ""],
+            vec!["7", ""],
+            vec!["9", ""],
+            vec!["11", ""],
+        ]
+    );
+}
+
+/// The fill wrapper names the source's columns for the omitted columns it
+/// appends, so the source a nested `VALUES` produces is the fill's own width, not
+/// the table's.
+#[tokio::test]
+async fn insert_select_fills_defaults_over_a_nested_values() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE nvd (a INTEGER, b INTEGER DEFAULT 5, c INTEGER DEFAULT 7)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO nvd (a) SELECT * FROM (VALUES (1), (2))",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "nvd").await,
+        vec![
+            vec!["1".to_string(), "5".to_string(), "7".to_string()],
+            vec!["2".to_string(), "5".to_string(), "7".to_string()],
+        ]
+    );
+}
+
+/// A value list that disagrees with the target column list is Snowflake's
+/// "Insert value list does not match column list", whether the mismatch is in
+/// the statement's own list or between the rows of a nested `VALUES`.
+#[tokio::test]
+async fn insert_value_width_mismatches_name_the_column_list() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE nvm (a INTEGER, b INTEGER)").await;
+    for (sql, expected) in [
+        ("INSERT INTO nvm (a) VALUES (1, 2)", "expecting 1 but got 2"),
+        ("INSERT INTO nvm VALUES (1, 2, 3)", "expecting 2 but got 3"),
+        (
+            "INSERT INTO nvm VALUES (1, 2), (3)",
+            "expecting 2 but got 1",
+        ),
+        (
+            "INSERT INTO nvm SELECT * FROM (VALUES (1, 2), (3))",
+            "expecting 2 but got 1",
+        ),
+    ] {
+        let error = failure(&mut h, sql).await;
+        assert!(error.to_string().contains(expected), "{sql}: {error}");
+    }
+    assert_eq!(select_all(&mut h, "nvm").await, Vec::<Vec<String>>::new());
+}
+
 // ---------------------------------------------------------------------------
 // `UPDATE` value rules
 // ---------------------------------------------------------------------------

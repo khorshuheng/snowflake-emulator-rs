@@ -6,8 +6,8 @@ use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, CastKind, DataType as SqlDataType, Expr, Ident, Insert, Merge,
-    ObjectName, Parens, Select, SelectItem, SetExpr, Statement, TableObject, Update, Value,
-    VisitMut, VisitorMut,
+    ObjectName, Parens, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableObject, Update, Value, Values, VisitMut, VisitorMut,
 };
 use serde_json::Value as JsonValue;
 
@@ -618,6 +618,127 @@ async fn expand_source_wildcards(
         }
         _ => Ok(false),
     }
+}
+
+/// Lower a `VALUES` row source whose width differs from the target column list
+/// to the `UNION ALL` of its rows.
+///
+/// The planner types a `VALUES` with the schema its context carries, and the
+/// INSERT planner puts the statement's target columns there. That is what the
+/// statement's own value list needs; a `VALUES` in `FROM` is a relation whose
+/// width and column types come from its own rows (`sql-reference/constructs/values`).
+/// Left as a `VALUES`, one that is narrower than the target column list —
+/// `INSERT INTO t (a) SELECT $1 FROM (VALUES (1, 2))` — fails as "Inconsistent
+/// data length across values list" before the source is ever read.
+///
+/// The arms carry `COLUMN1`…`COLUMNn`, the names the `VALUES` node gives its
+/// columns, so a wildcard, `$n` and the plan's own field names see the same
+/// columns. A row whose width disagrees with the first one is refused here with
+/// the message an INSERT value list uses: the planner's `UNION` error would not
+/// say which row was wrong.
+///
+/// Only a `VALUES` whose first row is *another* width is lowered. One that
+/// already matches the target plans as it stands, and a `VALUES` node is a
+/// single partition: lowering it would put its rows on one partition each, and
+/// the write's coalesce does not preserve their order.
+pub fn lower_nested_values(
+    insert: &mut Insert,
+    target_width: usize,
+) -> Result<bool, EmulatorError> {
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    // The statement's own value list is target-typed on purpose: it *is* the
+    // INSERT's row list, and the value rewrites have already made it span the
+    // target columns. The INSERT page excludes a subquery from a value, so no
+    // nested `VALUES` hides in one.
+    if matches!(*source.body, SetExpr::Values(_)) {
+        return Ok(false);
+    }
+    let mut lower = LowerValues {
+        target_width,
+        changed: false,
+        error: None,
+    };
+    let ControlFlow::Continue(()) = source.visit(&mut lower) else {
+        return Err(lower
+            .error
+            .expect("a break from the visitor carries the error"));
+    };
+    Ok(lower.changed)
+}
+
+struct LowerValues {
+    target_width: usize,
+    changed: bool,
+    error: Option<EmulatorError>,
+}
+
+impl VisitorMut for LowerValues {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let SetExpr::Values(values) = query.body.as_ref() else {
+            return ControlFlow::Continue(());
+        };
+        match values_to_union(values, self.target_width) {
+            Ok(Some(body)) => {
+                *query.body = body;
+                self.changed = true;
+                ControlFlow::Continue(())
+            }
+            Ok(None) => ControlFlow::Continue(()),
+            Err(error) => {
+                self.error = Some(error);
+                ControlFlow::Break(())
+            }
+        }
+    }
+}
+
+/// One `SELECT` per `VALUES` row, joined with `UNION ALL`.
+///
+/// `Ok(None)` means the node is left alone: its rows are consistent and its
+/// width already matches the target, so it plans as written.
+fn values_to_union(values: &Values, target_width: usize) -> Result<Option<SetExpr>, EmulatorError> {
+    let Some(first) = values.rows.first() else {
+        return Ok(None);
+    };
+    let width = first.content.len();
+    for row in values.rows.iter().skip(1) {
+        if row.content.len() != width {
+            return Err(EmulatorError::Sql(format!(
+                "Insert value list does not match column list expecting {width} but got {}",
+                row.content.len()
+            )));
+        }
+    }
+    if width == target_width {
+        return Ok(None);
+    }
+    let mut body = SetExpr::Select(Box::new(values_row_select(&first.content)));
+    for row in values.rows.iter().skip(1) {
+        body = SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left: Box::new(body),
+            right: Box::new(SetExpr::Select(Box::new(values_row_select(&row.content)))),
+        };
+    }
+    Ok(Some(body))
+}
+
+fn values_row_select(row: &[Expr]) -> Select {
+    let mut select = super::select_rewrite::plain_select();
+    select.projection = row
+        .iter()
+        .enumerate()
+        .map(|(index, expr)| SelectItem::ExprWithAlias {
+            expr: expr.clone(),
+            alias: Ident::new(format!("column{}", index + 1)),
+        })
+        .collect();
+    select
 }
 
 /// Convert text values assigned by `UPDATE` into BINARY columns from Snowflake's
