@@ -29,6 +29,29 @@ use super::str_semantics;
 /// Snowflake's limit on a single VARCHAR value (16 MiB).
 pub(crate) const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The argument values as arrays at the row count the caller asked for.
+///
+/// `ColumnarValue::values_to_arrays` takes its length from the *array*
+/// arguments and answers a **one-element** array when every argument is a
+/// scalar, while `ScalarFunctionArgs::number_rows` is the batch size. Every arm
+/// below loops to `number_rows`, so a scalar argument in a batch of more than
+/// one row read past the end of that array: `MERGE … WHEN MATCHED THEN UPDATE
+/// SET s = 'literal'` length-guards the value with `sf_str_check_length`, and
+/// matching two rows panicked inside Arrow's `StringArray::value` instead of
+/// answering. A scalar argument means the same value on every row, which is what
+/// materialising it at the row count says; a one-row batch is unchanged, and so
+/// is the `Scalar` a caller gets back when every argument was a scalar.
+pub(crate) fn argument_arrays(args: &ScalarFunctionArgs) -> Result<Vec<ArrayRef>> {
+    let number_rows = args.number_rows;
+    args.args
+        .iter()
+        .map(|argument| match argument {
+            ColumnarValue::Scalar(value) => value.to_array_of_size(number_rows),
+            ColumnarValue::Array(array) => Ok(Arc::clone(array)),
+        })
+        .collect()
+}
+
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
 
@@ -233,7 +256,7 @@ impl ScalarUDFImpl for StrUdf {
                 args.args.len()
             )));
         }
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let arrays = argument_arrays(&args)?;
         let length = args.number_rows;
         match self.function {
             StrFunction::Substr => {
