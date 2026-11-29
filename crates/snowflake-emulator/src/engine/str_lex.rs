@@ -372,7 +372,7 @@ fn take_digits(characters: &[char], from: usize, radix: u32, maximum: usize) -> 
 
 /// `\xhh` / `\ooo` are documented as *byte* values; code points above 127 are
 /// read as that code point rather than as a raw byte, which keeps the value
-/// valid UTF-8 (see `docs/string-functions.md` §12).
+/// valid UTF-8 (deviation 26 in `docs/string-functions.md`).
 fn decode_code_point(text: &str, radix: u32, next: usize) -> Option<(char, usize)> {
     if text.is_empty() {
         return None;

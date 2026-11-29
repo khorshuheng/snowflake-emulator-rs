@@ -90,13 +90,6 @@ pub fn right_chars(s: &str, n: i64) -> &str {
     }
 }
 
-/// `INSERT(base, pos, len, insert)`.
-///
-/// `pos` is 1-based and valid in `1 ..= char_count(base) + 1`; `len` is a count
-/// of characters to replace, valid in `0 ..= remaining`. Anything else is out of
-/// contract: `functions/insert` documents the ranges but not the out-of-range
-/// result, so this reports an error rather than guessing
-/// (see `docs/string-functions.md` §12).
 /// `INSERT(base, pos, len, insert)`, with Snowflake's clamping rather than
 /// errors (probed: `INSERT('abc', 0, 1, 'X')` is `'Xabc'`, `INSERT('abc', 2, 5,
 /// 'X')` is `'aX'`, `INSERT('abc', 2, -1, 'X')` is `'aXabc'`):

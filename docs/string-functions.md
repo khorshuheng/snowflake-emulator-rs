@@ -418,6 +418,9 @@ is a decision, and one that is not is a bug waiting to be reported.
 25. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
     are rejected with a clear error; they are a subsystem of their own and nothing
     else in the surface depends on them.
+26. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
+    ASCII byte values, and an escape above 127 here produces U+0080–U+00FF rather
+    than a raw byte that would leave the value invalid UTF-8.
 
 ## 7. Not yet settled
 
