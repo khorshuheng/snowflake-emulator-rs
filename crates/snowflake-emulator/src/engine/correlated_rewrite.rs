@@ -1,10 +1,12 @@
 //! Lift a correlated scalar subquery out of a clause DataFusion cannot decorrelate.
 //!
 //! DataFusion evaluates a correlated scalar subquery by rewriting it into a join,
-//! and it does that for a projection item, a filter and the arguments of an
-//! aggregate — not for a sort key, a window-function argument or a join
-//! condition. Snowflake evaluates the subquery once per outer row wherever it
-//! appears, so the shapes DataFusion refuses are ordinary queries
+//! and it can only do that where the expression sits in a projection item or a
+//! filter. In an aggregate argument, a window-function argument, a `GROUP BY`
+//! expression or a sort key the planner refuses it outright
+//! ("Correlated scalar subquery can only be used in Projection, Filter,
+//! Aggregate plan nodes"). Snowflake evaluates the subquery once per outer row
+//! wherever it appears, so those shapes are ordinary queries
 //! (<https://docs.snowflake.com/en/user-guide/querying-subqueries>: a correlated
 //! scalar subquery is "called once for each row in the outer query").
 //!
@@ -43,14 +45,16 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
-    TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    Expr, GroupByExpr, Ident, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, Statement,
+    TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
-/// Prefix of a column this pass adds. The result layer drops every column whose
-/// name carries it, so the value never reaches the client.
+use crate::model::types::is_hidden_column;
+
+/// Prefix of a row-source column this pass adds. The result layer drops every
+/// column whose name carries it, so the value never reaches the client.
 const LIFT_PREFIX: &str = "__sf_corr_";
 
 /// Lift every correlated scalar subquery this pass can place in the row source.
@@ -88,7 +92,8 @@ struct Lift {
 }
 
 fn lift(query: &mut Query) {
-    let SetExpr::Select(select) = query.body.as_mut() else {
+    let Query { body, order_by, .. } = query;
+    let SetExpr::Select(select) = body.as_mut() else {
         return;
     };
     let Some(factor) = single_factor(select).cloned() else {
@@ -97,6 +102,15 @@ fn lift(query: &mut Query) {
     let mut found = Vec::new();
     collect_projection_lifts(select, &mut found);
     collect_group_by_lifts(select, &mut found);
+    // A sort key is lifted the same way, into the row source: `ORDER BY` reads a
+    // column of its input, so the projection keeps the columns the client and any
+    // consumer (`INSERT … SELECT`, CTAS) asked for.
+    let sorts = sort_keys(select, order_by);
+    if let Some(sorts) = &sorts {
+        for sort in sorts.iter() {
+            finder(false).collect(&sort.expr, &mut found);
+        }
+    }
     if found.is_empty() {
         return;
     }
@@ -119,9 +133,9 @@ fn lift(query: &mut Query) {
     if lifts.is_empty() {
         return;
     }
-    // The wrapper first: a factor it cannot carry (an unaliased derived table)
-    // leaves the clauses alone, so the statement keeps failing the way it did
-    // rather than referring to a column that was never added.
+    // The wrapper first: a factor it cannot carry (a join, an unaliased derived
+    // table) leaves the clauses alone, so the statement keeps failing the way it
+    // did rather than referring to a column that was never added.
     let source = TableWithJoins {
         relation: factor,
         joins: Vec::new(),
@@ -131,7 +145,51 @@ fn lift(query: &mut Query) {
     };
     substitute_in_projection(select, &lifts);
     substitute_in_group_by(select, &lifts);
+    if let Some(sorts) = sorts {
+        for sort in sorts {
+            substitute(&mut sort.expr, &lifts);
+        }
+    }
     select.from = vec![wrapper];
+}
+
+/// The sort expressions a correlated scalar subquery may be lifted out of.
+///
+/// Declined for a `DISTINCT` query and for one that aggregates: live refuses both
+/// outright ("… is not a valid order by expression", `002024`), so there is
+/// nothing to compute there, and leaving them alone keeps the statement failing
+/// instead of answering something live would not.
+fn sort_keys<'a>(
+    select: &Select,
+    order_by: &'a mut Option<OrderBy>,
+) -> Option<&'a mut Vec<datafusion::sql::sqlparser::ast::OrderByExpr>> {
+    if select.distinct.is_some() || aggregates(select) {
+        return None;
+    }
+    let Some(OrderBy {
+        kind: OrderByKind::Expressions(sorts),
+        ..
+    }) = order_by
+    else {
+        return None;
+    };
+    Some(sorts)
+}
+
+/// Whether the select groups its rows.
+fn aggregates(select: &Select) -> bool {
+    if select.having.is_some() {
+        return true;
+    }
+    if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
+        if !expressions.is_empty() {
+            return true;
+        }
+    }
+    select
+        .projection
+        .iter()
+        .any(super::select_rewrite::projection_has_aggregate)
 }
 
 /// The query's only row source, when it is a single table factor.
@@ -156,7 +214,15 @@ fn collect_projection_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) => finder(true).collect(expr, found),
-            SelectItem::ExprWithAlias { expr, .. } => finder(false).collect(expr, found),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                // The wrapper's own projection: re-running the pass over a query it
+                // already rewrote (`CREATE TABLE AS SELECT` is rewritten as an AST
+                // and again as text) must not lift the same subquery a second time.
+                if is_hidden_column(&alias.value) {
+                    continue;
+                }
+                finder(false).collect(expr, found)
+            }
             _ => {}
         }
     }

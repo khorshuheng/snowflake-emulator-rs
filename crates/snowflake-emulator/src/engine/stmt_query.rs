@@ -261,6 +261,7 @@ impl Engine {
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement);
             type_rewrite::rewrite_statement(statement);
+            correlated_rewrite::rewrite_statement(statement);
         }
         Ok(str_lex::escape_quoted(
             &statements

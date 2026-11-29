@@ -4680,7 +4680,7 @@ fn is_all_identifier(expr: &Expr) -> bool {
         if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("all"))
 }
 
-fn projection_has_aggregate(item: &SelectItem) -> bool {
+pub(crate) fn projection_has_aggregate(item: &SelectItem) -> bool {
     let mut found = false;
     let _ = visit_expressions(item, |expr| {
         if let Expr::Function(function) = expr
@@ -4700,7 +4700,7 @@ fn projection_has_aggregate(item: &SelectItem) -> bool {
     found
 }
 
-fn is_aggregate_name(name: &str) -> bool {
+pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_uppercase().as_str(),
         "COUNT"

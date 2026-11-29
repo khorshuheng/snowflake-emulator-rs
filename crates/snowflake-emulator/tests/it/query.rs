@@ -2246,6 +2246,133 @@ async fn the_lifted_column_stays_out_of_the_result() {
 }
 
 #[tokio::test]
+async fn a_correlated_subquery_sorts_the_rows() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    // A sort key is lifted into the row source, so the projection keeps the
+    // columns the user asked for. Ordering by 20, 40 and NULL, with NULL last
+    // ascending: live answers 2, 1, 3.
+    let result = harness
+        .exec(
+            "SELECT c.id FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), c.id",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["2", "1", "3"]);
+
+    let result = harness
+        .exec(
+            "SELECT c.id FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id) DESC, c.id",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["3", "1", "2"]);
+
+    // An expression around the key, and a row limit after the sort.
+    let result = harness
+        .exec(
+            "SELECT c.id FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id) + 1, c.id",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["2", "1", "3"]);
+
+    let result = harness
+        .exec(
+            "SELECT c.id FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), c.id LIMIT 2",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["2", "1"]);
+
+    // The projection is untouched: one column, and its alias.
+    let result = harness
+        .exec(
+            "SELECT c.id AS k FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), k",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["K"]);
+    assert_eq!(rows_of(&result, 0), vec!["2", "1", "3"]);
+
+    // A window query keeps its window column.
+    let result = harness
+        .exec(
+            "SELECT c.id, ROW_NUMBER() OVER (ORDER BY c.id) AS rn FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["2".to_string(), "2".to_string()],
+            vec!["1".to_string(), "1".to_string()],
+            vec!["3".to_string(), "3".to_string()],
+        ]
+    );
+
+    // The shapes live refuses (`002024`, "is not a valid order by expression")
+    // stay refused: a DISTINCT query and one that aggregates.
+    harness
+        .try_exec(
+            "SELECT DISTINCT c.id FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), c.id",
+        )
+        .await
+        .expect_err("a DISTINCT query cannot sort by it");
+    harness
+        .try_exec(
+            "SELECT c.id, COUNT(*) AS n FROM corr_customers c GROUP BY c.id ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id), c.id",
+        )
+        .await
+        .expect_err("an aggregate query cannot sort by it");
+}
+
+#[tokio::test]
+async fn the_lift_keeps_the_column_list_a_consumer_asks_for() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    // A CTAS takes its columns from the query, `SELECT *` included: the lifted
+    // column must not become one.
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE corr_ctas AS SELECT *, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS s FROM corr_customers c GROUP BY c.id, c.thr",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM corr_ctas ORDER BY id").await;
+    assert_eq!(column_names(&result), vec!["ID", "THR", "S"]);
+    assert_eq!(
+        rows_of(&result, 2),
+        vec!["30".to_string(), "20".to_string(), String::new()]
+    );
+
+    // The same for a CTAS that only sorts by it.
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE corr_sorted AS SELECT * FROM corr_customers c ORDER BY (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id)",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM corr_sorted ORDER BY id").await;
+    assert_eq!(column_names(&result), vec!["ID", "THR"]);
+    assert_eq!(rows(&result).len(), 3);
+
+    // An INSERT's source: the target's columns decide the list, the values are
+    // the lifted ones.
+    harness
+        .exec("CREATE OR REPLACE TABLE corr_copy (id INTEGER, s INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO corr_copy SELECT c.id, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) FROM corr_customers c GROUP BY c.id",
+        )
+        .await;
+    let result = harness.exec("SELECT * FROM corr_copy ORDER BY id").await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+}
+
+#[tokio::test]
 async fn lateral_join_rewrites_the_top_n_shape() {
     let mut harness = Harness::new().await;
     harness
