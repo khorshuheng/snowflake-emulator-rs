@@ -802,6 +802,42 @@ async fn a_quoted_column_is_a_different_column() {
     );
 }
 
+/// An assignment target is a column reference: it resolves by the spelling the
+/// column was created under, and it reaches that column whether it is written
+/// upper case, qualified, or qualified by an alias.
+#[tokio::test]
+async fn an_update_target_is_resolved_by_its_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE upd (c INTEGER, \"d\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO upd VALUES (1, 2)").await;
+
+    // Each step leaves the pair it expects to read back, so a target that
+    // missed its column shows up as the previous value.
+    for (sql, c, d) in [
+        ("UPDATE upd SET C = 3", "3", "2"),
+        ("UPDATE upd SET upd.c = 4", "4", "2"),
+        ("UPDATE upd SET UPD.C = 5", "5", "2"),
+        ("UPDATE upd AS x SET X.C = 6", "6", "2"),
+        ("UPDATE upd SET \"d\" = 7", "6", "7"),
+        ("UPDATE upd SET UPD.\"d\" = 8", "6", "8"),
+    ] {
+        harness.exec(sql).await;
+        assert_eq!(
+            rows(&harness.exec("SELECT c, \"d\" FROM upd").await),
+            vec![vec![c.to_string(), d.to_string()]],
+            "{sql}"
+        );
+    }
+    // The quoted column is reached by its own spelling only, so an unquoted
+    // upper-case target is the near miss any other position refuses.
+    assert_eq!(
+        refusal(&mut harness, "UPDATE upd SET D = 9").await.0,
+        "SQL compilation error: invalid identifier 'D'"
+    );
+}
+
 /// Two spellings that fold onto one key are two columns: `a` is stored as `A` and
 /// `"a"` as `a`, and both are addressable at once.
 #[tokio::test]
