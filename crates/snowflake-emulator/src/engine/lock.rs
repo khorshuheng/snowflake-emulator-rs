@@ -3,8 +3,14 @@
 //! Two kinds of lock, and the order between them is the deadlock argument:
 //! statement-scoped read/write locks on the tables and namespaces a statement
 //! touches (taken in sorted order), and a transaction's claim on every table it
-//! writes. The claim is taken first, so a wait never spans both classes and the
-//! wait-for graph behind the claims sees every wait.
+//! rewrites rows in. The claim is taken first, so a wait never spans both classes
+//! and the wait-for graph behind the claims sees every wait.
+//!
+//! A write that only appends rows inside a transaction claims nothing: it lands
+//! in the session's staged copy, so it cannot conflict with another session, and
+//! the transaction's commit merges its rows into whatever version the table
+//! reached. An append made outside a transaction writes into the table itself and
+//! keeps the claim.
 
 use super::*;
 
@@ -77,14 +83,23 @@ impl Engine {
             return Ok(TableLocks::None);
         }
         let mut plan = self.lock_plan(session, statement, force_write).await;
-        // A statement that writes rows claims each target table for itself, on
+        // A statement that rewrites rows claims each target table for itself, on
         // top of the statement-scoped locks the plan above lists: those are about
         // schema rewrites, while a row write must also wait for another
-        // transaction's claim.
-        for (database, schema, table) in self
+        // transaction's claim. A write inside a transaction that only appends rows
+        // claims nothing: it lands in the session's staged copy, so it never
+        // touches the table another session reads, and the transaction's commit
+        // merges the rows into whatever version the table reached. An append made
+        // outside a transaction is written into the table itself, so it keeps the
+        // claim: it waits for a transaction whose commit would replace the table
+        // it is appending to.
+        for (database, schema, table, appends) in self
             .write_targets(session, std::slice::from_ref(statement))
             .await
         {
+            if appends && session.in_transaction() {
+                continue;
+            }
             plan.hold(session.claim_key(&database, &schema, &table).await);
         }
         if plan.keys.is_empty() && plan.holds.is_empty() {

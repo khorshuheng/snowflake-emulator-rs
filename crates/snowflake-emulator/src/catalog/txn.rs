@@ -7,30 +7,44 @@
 //! session resolves to, and every later read and write of that table in that
 //! session goes through the copy.
 //!
-//! * `COMMIT` publishes each copy by swapping it with the table's directory.
+//! * `COMMIT` publishes each copy: by swapping it with the table's directory, or,
+//!   for a table the transaction only appended rows to, by adding those rows as
+//!   one version after the table's current one.
 //! * `ROLLBACK` (and the end of the session) deletes the copies.
 //!
-//! The copy carries the table's whole history, `.sf_history` and statistics
-//! sidecar, so nothing is recomputed and Time Travel inside the transaction sees
-//! the versions before it as well as its own. The swap keeps the history: the
-//! committed directory's log is the old log followed by the transaction's new
-//! versions.
+//! The copy carries the table's whole history and its statistics sidecar, so
+//! nothing is recomputed and Time Travel inside the transaction sees the versions
+//! before it as well as its own. The swap keeps the history: the committed
+//! directory's log is the old log followed by the transaction's new versions.
+//!
+//! A table the transaction only appended rows to is the exception: an `INSERT`
+//! cannot conflict with another session's writes, so it claims nothing and its
+//! commit does not need the table to still be at the staged version. Its data
+//! files are moved into the table directory and their `add` actions become one
+//! new version on top of whatever the table has reached; the claim that makes a
+//! second writer wait is taken only by a statement that rewrites rows.
 //!
 //! Known limits, all deliberate for this phase (see `docs/transactions.md`):
 //!
 //! * A commit touching several tables publishes them one at a time. Each
 //!   publish is undone if a later one fails, but a crash between two of them is
 //!   not recovered here.
-//! * A table another session wrote while the transaction held its copy cannot be
-//!   published without losing that write, so the commit fails instead of
-//!   overwriting it. Snowflake would have blocked the second writer at the
-//!   statement instead; that lock is a later phase.
+//! * A table the transaction *rewrote* rows in, and that another session wrote
+//!   since the copy was taken, cannot be published without losing that write, so
+//!   the commit fails instead of overwriting it. The claim makes the second
+//!   writer wait for the transaction, so this needs the other session to commit
+//!   before the claim is taken.
+//! * The claim is also what makes a schema rewrite wait, so with an append-only
+//!   transaction holding nothing, a `DROP`/`CREATE OR REPLACE` can run under it.
+//!   The commit then refuses rather than publishing into a table it did not
+//!   stage.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use datafusion::datasource::TableProvider;
+use serde_json::Value;
 
 use crate::catalog::{SnowflakeTable, latest_log_version, normalize};
 use crate::error::EmulatorError;
@@ -46,14 +60,19 @@ struct StagedTable {
     base_path: PathBuf,
     /// Directory of this session's copy; published into `base_path` on commit.
     shadow_path: PathBuf,
-    /// Delta version the copy was taken at. A commit whose base is no longer at
-    /// this version would drop another writer's commit, so it fails instead.
+    /// The key the table is claimed under. A temporary table's claim is keyed by
+    /// the session's temporary namespace, so this is the key the staging session
+    /// computed rather than one derived from the name again.
+    claim_key: TableKey,
+    /// Delta version the copy was taken at.
     base_version: u64,
-    /// The transaction's claim on the table. It is held here — and so released
-    /// by `commit`/`rollback` dropping this entry — so another transaction waits
-    /// from its first write until this one ends, instead of both staging from
-    /// the same version and one losing its commit.
-    _hold: TxnHold,
+    /// The transaction's claim on the table, when it has one: every write that
+    /// rewrites rows claims it, an append-only one does not. It is held here —
+    /// and so released by `commit`/`rollback` dropping this entry — so another
+    /// transaction waits from this transaction's first rewriting statement until
+    /// it ends, instead of both staging from the same version and one losing its
+    /// commit.
+    hold: Option<TxnHold>,
 }
 
 /// The staged tables of one session.
@@ -129,14 +148,17 @@ impl TxnStore {
     /// Stage `table` for this transaction unless it is already staged.
     ///
     /// The copy is taken once per table per transaction, before the statement
-    /// that writes it runs, so the statement plans against the copy.
+    /// that writes it runs, so the statement plans against the copy. `hold` is
+    /// the claim the statement took, if any: a statement that only appends rows
+    /// takes none, and its commit merges instead of replacing the directory.
     pub async fn stage(
         &self,
         database: &str,
         schema: &str,
         table: &str,
         source: &SnowflakeTable,
-        hold: TxnHold,
+        claim_key: TableKey,
+        hold: Option<TxnHold>,
     ) -> Result<(), EmulatorError> {
         let key = table_key(database, schema, table);
         if self
@@ -177,11 +199,47 @@ impl TxnStore {
                     provider: Arc::new(provider),
                     base_path: source.path().to_path_buf(),
                     shadow_path: shadow,
+                    claim_key,
                     base_version,
-                    _hold: hold,
+                    hold,
                 },
             );
         Ok(())
+    }
+
+    /// Claim `table` for the rest of the transaction, replacing any claim the
+    /// staged entry already had.
+    ///
+    /// A table the transaction only appended to is staged without a claim. The
+    /// first statement that rewrites rows in it needs one: from that statement on
+    /// the copy cannot be merged into a newer version, so a writer must wait
+    /// rather than advance the table under it.
+    pub fn claim(&self, database: &str, schema: &str, table: &str, hold: TxnHold) {
+        if let Some(staged) = self
+            .staged
+            .write()
+            .expect("transaction map is not poisoned")
+            .get_mut(&table_key(database, schema, table))
+        {
+            staged.hold = Some(hold);
+        }
+    }
+
+    /// The claim key of every staged table, in name order.
+    ///
+    /// A commit takes the claim on each of them before it publishes, so this is
+    /// where a table the transaction only appended to first meets another
+    /// writer.
+    pub fn staged_claims(&self) -> Vec<TableKey> {
+        let mut keys = self
+            .staged
+            .read()
+            .expect("transaction map is not poisoned")
+            .values()
+            .map(|staged| staged.claim_key.clone())
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
     }
 
     /// The tables this transaction has staged, in name order.
@@ -205,9 +263,11 @@ impl TxnStore {
     /// Publish every staged table.
     ///
     /// Tables are published in name order so two runs behave the same. A table
-    /// whose directory moved since the copy was taken cannot be published
-    /// without dropping that write, so the commit fails; tables already
-    /// published by this call are put back first, and the transaction stays open.
+    /// the transaction only appended rows to is merged into whatever version it
+    /// has reached; a table it rewrote rows in must still be at the staged
+    /// version, or the publish would drop another session's write and the commit
+    /// fails. Tables already published by this call are put back first, and the
+    /// transaction stays open.
     pub async fn commit(&self) -> Result<(), EmulatorError> {
         // Only the paths are copied out: the claims stay in the map and are
         // released once every table is published.
@@ -230,7 +290,7 @@ impl TxnStore {
         }
         staged.sort_by(|left, right| left.0.cmp(&right.0));
 
-        let mut published: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+        let mut published: Vec<Published> = Vec::new();
         for ((database, schema, table), base_path, shadow_path, base_version) in &staged {
             let current = match latest_log_version(base_path) {
                 Some(version) => version,
@@ -245,26 +305,73 @@ impl TxnStore {
                     )));
                 }
             };
-            if current != *base_version {
+            // A `CREATE OR REPLACE` starts a new table directory, so the version
+            // numbers alone do not say whether this is the same table.
+            if !staged_entry_is_intact(base_path, shadow_path, *base_version) {
                 restore_published(published);
                 return Err(EmulatorError::Sql(format!(
-                    "Transaction cannot be committed: table {database}.{schema}.{table} was \
-                     written by another session (version {current}, staged from {base_version})"
+                    "Transaction cannot be committed: table {database}.{schema}.{table} is not \
+                     the table this transaction staged (it was dropped, replaced or rebuilt)"
                 )));
             }
-            let old = match publish(base_path, shadow_path) {
-                Ok(old) => old,
+            if current == *base_version {
+                match publish(base_path, shadow_path) {
+                    Ok(old) => published.push(Published::Swapped {
+                        base: base_path.clone(),
+                        shadow: shadow_path.clone(),
+                        old,
+                    }),
+                    Err(error) => {
+                        restore_published(published);
+                        return Err(error);
+                    }
+                }
+                continue;
+            }
+            // The table moved on. Its newer versions can take this transaction's
+            // rows on top, as long as the transaction only added rows: anything
+            // that removed or rewrote a file would have to replace the version it
+            // was staged from, and the write it replaces would be lost.
+            let appended = match appended_rows(shadow_path, *base_version) {
+                Ok(Some(appended)) => appended,
+                Ok(None) => {
+                    restore_published(published);
+                    return Err(EmulatorError::Sql(format!(
+                        "Transaction cannot be committed: table {database}.{schema}.{table} was \
+                         written by another session (version {current}, staged from {base_version})"
+                    )));
+                }
                 Err(error) => {
                     restore_published(published);
                     return Err(error);
                 }
             };
-            published.push((base_path.clone(), shadow_path.clone(), old));
+            if appended.is_empty() {
+                // Nothing was committed to this copy (the statement that staged
+                // it matched no rows, or failed), and the table itself has moved
+                // on: there is nothing to publish.
+                let _ = std::fs::remove_dir_all(shadow_path);
+                continue;
+            }
+            match append_rows(base_path, shadow_path, &appended, current) {
+                Ok(table) => published.push(table),
+                Err(error) => {
+                    restore_published(published);
+                    return Err(error);
+                }
+            }
         }
         // Every table is published, so the kept copies of the replaced
-        // directories can go.
-        for (_, _, old) in published {
-            let _ = std::fs::remove_dir_all(old);
+        // directories and the copies whose rows were moved out can go.
+        for table in published {
+            match table {
+                Published::Swapped { old, .. } => {
+                    let _ = std::fs::remove_dir_all(old);
+                }
+                Published::Appended { shadow, .. } => {
+                    let _ = std::fs::remove_dir_all(shadow);
+                }
+            }
         }
         self.staged
             .write()
@@ -399,20 +506,283 @@ fn publish(base: &Path, shadow: &Path) -> Result<PathBuf, EmulatorError> {
     }
 }
 
+/// What a commit did to one staged table, so it can be undone or cleaned up.
+enum Published {
+    /// The staged copy replaced the table directory; `old` holds what was there.
+    Swapped {
+        base: PathBuf,
+        shadow: PathBuf,
+        old: PathBuf,
+    },
+    /// The transaction's rows were moved into the table directory as one new
+    /// version after `version`; `files` are the ones that moved.
+    Appended {
+        base: PathBuf,
+        shadow: PathBuf,
+        version: u64,
+        files: Vec<PathBuf>,
+    },
+}
+
 /// Undo the publishes of a commit that is being abandoned, newest first.
-fn restore_published(published: Vec<(PathBuf, PathBuf, PathBuf)>) {
-    for (base, shadow, old) in published.into_iter().rev() {
-        // The published copy goes back to where a retry would expect it, and the
-        // replaced directory goes back to being the table.
-        if std::fs::rename(&base, &shadow).is_ok() {
-            let _ = std::fs::rename(&old, &base);
-        } else {
-            tracing::warn!(
-                "could not undo a partial transaction commit on {}",
-                base.display()
-            );
+fn restore_published(published: Vec<Published>) {
+    for table in published.into_iter().rev() {
+        match table {
+            // The published copy goes back to where a retry would expect it, and
+            // the replaced directory goes back to being the table.
+            Published::Swapped { base, shadow, old } => {
+                if std::fs::rename(&base, &shadow).is_ok() {
+                    let _ = std::fs::rename(&old, &base);
+                } else {
+                    tracing::warn!(
+                        "could not undo a partial transaction commit on {}",
+                        base.display()
+                    );
+                }
+            }
+            // Taking the version back out leaves the table where it was; the
+            // data files go back to the copy a retry would publish.
+            Published::Appended {
+                base,
+                shadow,
+                version,
+                files,
+            } => {
+                let entry = base.join("_delta_log").join(log_entry_name(version));
+                if std::fs::remove_file(&entry).is_ok() {
+                    unpublish_files(&base, &shadow, &files);
+                } else {
+                    tracing::warn!(
+                        "could not undo a partial transaction commit on {}",
+                        base.display()
+                    );
+                }
+            }
         }
     }
+}
+
+/// The file name of a Delta transaction-log entry.
+fn log_entry_name(version: u64) -> String {
+    format!("{version:020}.json")
+}
+
+/// Whether `base` is still the table the copy was taken from.
+///
+/// The copy carries the log entry it was staged from — hardlinked where the
+/// filesystem allows it, copied otherwise — and no later commit rewrites that
+/// entry: another session's publish moves its own staged copy over the directory
+/// and keeps the entry. A `DROP`/`CREATE OR REPLACE` starts a new directory whose
+/// log is not this table's log any more, so comparing that one entry's contents
+/// tells the two apart. A table whose log was retired past the staged version
+/// reads as replaced too, which is the safe answer.
+fn staged_entry_is_intact(base: &Path, shadow: &Path, staged_version: u64) -> bool {
+    let entry = log_entry_name(staged_version);
+    match (
+        std::fs::read(base.join("_delta_log").join(&entry)),
+        std::fs::read(shadow.join("_delta_log").join(&entry)),
+    ) {
+        (Ok(base_entry), Ok(staged_entry)) => base_entry == staged_entry,
+        _ => false,
+    }
+}
+
+/// The `add` actions the transaction appended after `staged_version`, in order.
+///
+/// `Ok(None)` when a commit in that range is not a pure append — it removes or
+/// rewrites files, or changes the table's metadata — because such a copy can only
+/// be published over the version it was taken from.
+fn appended_rows(shadow: &Path, staged_version: u64) -> Result<Option<Vec<Value>>, EmulatorError> {
+    let Some(latest) = latest_log_version(shadow) else {
+        return Ok(None);
+    };
+    let mut adds = Vec::new();
+    for version in staged_version + 1..=latest {
+        let entry = shadow.join("_delta_log").join(log_entry_name(version));
+        let text = std::fs::read_to_string(&entry)?;
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let action: Value = serde_json::from_str(line).map_err(|error| {
+                EmulatorError::Sql(format!(
+                    "cannot read the staged log entry {}: {error}",
+                    entry.display()
+                ))
+            })?;
+            let Some(object) = action.as_object() else {
+                return Ok(None);
+            };
+            if let Some(add) = object.get("add") {
+                adds.push(add.clone());
+            } else if !object.keys().all(|key| key == "commitInfo") {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(adds))
+}
+
+/// Publish a transaction's rows on top of a table another session advanced.
+///
+/// The data files move into the table directory and their `add` actions become
+/// one new version after the table's current one. One log entry is what makes an
+/// interrupted publish leave unreferenced data files rather than a log with a
+/// hole in it: the files are only reachable once the entry names them.
+fn append_rows(
+    base: &Path,
+    shadow: &Path,
+    adds: &[Value],
+    current: u64,
+) -> Result<Published, EmulatorError> {
+    let mut files: Vec<PathBuf> = Vec::with_capacity(adds.len());
+    for add in adds {
+        match move_row_file(base, shadow, add) {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                unpublish_files(base, shadow, &files);
+                return Err(error);
+            }
+        }
+    }
+    let mut manifest = String::new();
+    for add in adds {
+        manifest.push_str("{\"add\":");
+        manifest.push_str(&serde_json::to_string(add)?);
+        manifest.push_str("}\n");
+    }
+    let temporary = base.join(format!(
+        ".sfemu-append-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(error) = std::fs::write(&temporary, manifest.as_bytes()) {
+        unpublish_files(base, shadow, &files);
+        return Err(EmulatorError::Io(error));
+    }
+    let mut version = current + 1;
+    for _ in 0..VERSION_ATTEMPTS {
+        let entry = base.join("_delta_log").join(log_entry_name(version));
+        match link_into_place(&temporary, &entry) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Ok(Published::Appended {
+                    base: base.to_path_buf(),
+                    shadow: shadow.to_path_buf(),
+                    version,
+                    files,
+                });
+            }
+            // A commit this transaction never saw took the version — a
+            // compaction from the maintenance pass, or another session's
+            // publish. The rows go after it instead of over it.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                match latest_log_version(base) {
+                    Some(latest) if latest + 1 > version => version = latest + 1,
+                    _ => break,
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                unpublish_files(base, shadow, &files);
+                return Err(EmulatorError::Io(error));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temporary);
+    unpublish_files(base, shadow, &files);
+    Err(EmulatorError::Sql(format!(
+        "Transaction cannot be committed: the log of {} is still being written",
+        base.display()
+    )))
+}
+
+/// How many versions a publish may step over before it gives up.
+///
+/// Each attempt means another writer took the version in the instant between
+/// reading the table's version and claiming the next one; a run of them is a
+/// table being written continuously, which no number of retries wins.
+const VERSION_ATTEMPTS: usize = 5;
+
+/// Link the written entry into the log, failing when its name is taken.
+///
+/// A link cannot overwrite, which is what this needs: a `rename` here would
+/// silently replace a version another writer had just committed. A filesystem
+/// without hardlinks falls back to a checked rename — the check is not atomic,
+/// but a filesystem that cannot link its log entries already copies them.
+fn link_into_place(written: &Path, entry: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(written, entry) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            if entry.exists() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(written, entry)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Move one appended data file from the copy into the table directory.
+fn move_row_file(base: &Path, shadow: &Path, add: &Value) -> Result<PathBuf, EmulatorError> {
+    let Some(logged) = add.get("path").and_then(Value::as_str) else {
+        return Err(EmulatorError::Sql(
+            "cannot read a staged table's log: an `add` action names no path".to_string(),
+        ));
+    };
+    // Delta writes the path URL-encoded, and relative to the table directory.
+    let Some(file) = relative_log_path(logged) else {
+        return Err(EmulatorError::Sql(format!(
+            "cannot read a staged table's log: `{logged}` is not a path inside the table"
+        )));
+    };
+    let destination = base.join(&file);
+    if destination.exists() {
+        return Err(EmulatorError::Sql(format!(
+            "Transaction cannot be committed: {} already exists in the table",
+            file.display()
+        )));
+    }
+    if let Some(parent) = destination.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return Err(EmulatorError::Io(error));
+    }
+    std::fs::rename(shadow.join(&file), &destination)?;
+    Ok(file)
+}
+
+/// Put the data files of an abandoned append back into the staged copy.
+fn unpublish_files(base: &Path, shadow: &Path, files: &[PathBuf]) {
+    for file in files.iter().rev() {
+        let _ = std::fs::rename(base.join(file), shadow.join(file));
+    }
+}
+
+/// A Delta `add.path` as a path under the table directory.
+///
+/// The path is URL-encoded, so a partition value holding a space or an `=`
+/// arrives escaped. `None` for anything that is not a plain relative path: a
+/// file outside the table is not one a commit may move.
+fn relative_log_path(logged: &str) -> Option<PathBuf> {
+    let mut file = PathBuf::new();
+    for segment in logged.split('/') {
+        let bytes = segment.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                index += 3;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        let segment = String::from_utf8(decoded).ok()?;
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        file.push(segment);
+    }
+    Some(file)
 }
 
 /// Copy a table directory, hardlinking the files that are immutable once

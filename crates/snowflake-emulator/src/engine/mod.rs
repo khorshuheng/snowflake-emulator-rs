@@ -394,17 +394,24 @@ impl Engine {
             // This path does not go through `lock_statement`, so the claim on the
             // target is taken here: with a transaction open the staging above
             // already made it (and this is reentrant), and outside one it keeps
-            // another transaction from publishing under the copy.
+            // another transaction from publishing under the copy. A copy only
+            // appends rows, so a transaction that stages it holds nothing and the
+            // commit merges — but the copy still publishes into the table, so a
+            // statement outside a transaction keeps the claim for its own
+            // duration.
             let registry = self.catalog.txn_registry();
             let owner = session
                 .transaction()
                 .map(|transaction| transaction.id)
                 .unwrap_or_else(|| registry.next_statement_owner());
             let mut copy_holds = Vec::new();
-            for (database, schema, table) in self
+            for (database, schema, table, appends) in self
                 .write_targets(session, std::slice::from_ref(&copy.statement))
                 .await
             {
+                if appends && session.in_transaction() {
+                    continue;
+                }
                 copy_holds.push(
                     registry
                         .hold(

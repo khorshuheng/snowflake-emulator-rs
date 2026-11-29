@@ -11,8 +11,10 @@ A transaction defers, hides, and undoes its writes — whether it was opened wit
 The first write to a table inside a transaction copies that table's Delta
 directory (hardlinking the files that are immutable once written) into a
 directory only the owning session resolves to; reads and later writes in that
-session go through the copy; `COMMIT` publishes each copy by swapping it with the
-table's directory, `ROLLBACK` (and the end of the session) deletes it.
+session go through the copy; `ROLLBACK` (and the end of the session) deletes it.
+`COMMIT` publishes each copy: by swapping it with the table's directory, or — for
+a table the transaction only appended rows to, which may have moved on under it —
+by adding those rows as one new version after the table's current one.
 
 | | Behaviour |
 |---|---|
@@ -30,8 +32,9 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 | `AUTOCOMMIT = FALSE` | The first DML statement opens a transaction, which stays open until a `COMMIT`/`ROLLBACK`, the end of the session, or a DDL statement commits it. A query does not open one, and a *failed* first DML leaves one open |
 | `ALTER SESSION SET AUTOCOMMIT` | Commits the open transaction first, whatever the value, including the one already in effect |
 | `TRANSACTION_ABORT_ON_ERROR = TRUE` | An error inside a transaction aborts it: its writes are discarded, and every statement then fails `000624 (57014)` until it is closed. `ROLLBACK` closes it; `COMMIT` answers `000670 (57014) ... was already aborted` and closes it |
-| Concurrent writers to one table | The second writer waits: a transaction claims each table it writes until it commits or rolls back, and a statement outside a transaction claims it for that statement. A DDL statement that rewrites a table (`ALTER`, `DROP`, `CREATE OR REPLACE`) takes the claim too, so it waits rather than making the transaction's commit fail. A temporary table's claim is keyed by the session's temporary namespace, so it never meets a permanent table of the same name. A statement abandoned while it waits takes its place in the wait-for graph with it |
-| `SHOW LOCKS` | The live column set (`resource, type, transaction, transaction_started_on, status, acquired_on, query_id`), listing the claims of transactions and the transactions waiting for them. A statement outside a transaction holds its claim under an id that is not a transaction, so it is not listed — its wait shows from the holder's side |
+| Concurrent writers to one table | A statement that rewrites rows waits: it claims the table until its transaction commits or rolls back — or, outside a transaction, until the statement ends. A DDL statement that rewrites a table (`ALTER`, `DROP`, `CREATE OR REPLACE`) takes the claim too, so it waits rather than making the transaction's commit fail. An `INSERT` inside a transaction claims nothing: it writes into the session's staged copy, so two insert-only transactions run at the same time and both commit, the second one's rows landing on top of the version the first published. A temporary table's claim is keyed by the session's temporary namespace, so it never meets a permanent table of the same name. A statement abandoned while it waits takes its place in the wait-for graph with it |
+| An insert-only commit against a table that moved | The transaction's data files move into the table directory and their `add` actions become one new version after the table's current one. A table the transaction rewrote rows in keeps the strict rule instead: it must still be at the staged version, or the commit fails rather than drop another session's write |
+| `SHOW LOCKS` | The live column set (`resource, type, transaction, transaction_started_on, status, acquired_on, query_id`), listing the claims of transactions and the transactions waiting for them. An insert-only transaction holds nothing, so it is not listed. A statement outside a transaction holds its claim under an id that is not a transaction, so it is not listed — its wait shows from the holder's side |
 | `SHOW PARAMETERS [LIKE …]` | The parameters this emulator honours, with a live account's columns (`key, value, default, level, description, type`); `level` is empty until the session value differs from the default, then `SESSION` |
 | Two transactions claiming tables in opposite orders | The request that would close the cycle fails with a deadlock error; its statement is rolled back and its transaction stays open, which is Snowflake's victim rule. The wording of that error is the one thing here not measured |
 | `LOCK_TIMEOUT` | Seconds a statement waits for each lock attempt — a claim or a statement-scoped schema lock — default 43200; `0` means do not wait at all, and a value with no representable deadline waits without one (the parameter is documented as "0 to any integer, no limit") |
@@ -39,8 +42,9 @@ table's directory, `ROLLBACK` (and the end of the session) deletes it.
 What that means in practice: `conn.rollback()`, an exception handler that rolls
 back, a test fixture wrapped in `BEGIN … ROLLBACK`, `connect(autocommit=False)`
 followed by a `commit()`/`rollback()`, aborting another session's transaction
-with `SYSTEM$ABORT_TRANSACTION`, and two transactions writing the same table one
-after the other all behave as they do on a live account.
+with `SYSTEM$ABORT_TRANSACTION`, two insert-only transactions writing the same
+table at the same time, and two transactions rewriting the same table one after
+the other all behave as they do on a live account.
 
 ## The rules
 
@@ -104,7 +108,22 @@ scope: the emulator has no `CALL`.
   is undone if a later one fails. A crash *between* a table's two renames leaves
   the table missing with its data in `<table>.sfemu-old-…`; the next start moves
   it back (and deletes a parked copy whose table is present), so the window
-  costs a `SHOW TABLES`-visible absence, not data.
+  costs a `SHOW TABLES`-visible absence, not data. A crash in the middle of
+  publishing an insert-only table is one link short of the whole: the data files
+  that moved are unreferenced and the version that would name them is missing, so
+  the table stays readable and the rows of that table are lost, leaving a
+  `.sfemu-append-…` scratch file the next pass does not clean up.
+- An insert-only transaction holds nothing, so a `DROP`/`CREATE OR REPLACE` of
+  its table does not wait for it: the commit then refuses rather than publishing
+  into a table it did not stage. A live account blocks the DDL instead.
+- The transaction's own versions collapse when its commit lands on a newer
+  version of the table: the rows are published as one version after the table's
+  current one, so `AT`/`BEFORE` after the commit does not show the intermediate
+  versions the transaction went through.
+- A transaction that inserts into a table and then rewrites rows in it keeps the
+  strict rule for that table from the rewriting statement on. An append-only
+  commit that lands between the staged copy and that statement makes the whole
+  transaction's `COMMIT` fail, where a live account would let both succeed.
 - Which DDL commits the open transaction is measured except for `CREATE
   DATABASE`, which the test account has no privilege to run: it is treated like
   `CREATE SCHEMA` (no commit), and that cell is inferred rather than verified.

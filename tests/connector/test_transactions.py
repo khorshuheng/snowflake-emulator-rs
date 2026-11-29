@@ -194,8 +194,11 @@ def test_show_locks_and_show_parameters_carry_their_declared_types(connection):
 
     # A lock held by a transaction is reported with its start time as LTZ.
     cursor.execute("CREATE OR REPLACE TABLE lock_view (i INT)")
+    cursor.execute("INSERT INTO lock_view VALUES (0)")
     cursor.execute("BEGIN")
-    cursor.execute("INSERT INTO lock_view VALUES (1)")
+    # A statement that rewrites rows claims the table; a plain `INSERT` inside a
+    # transaction writes into the session's own copy and holds nothing.
+    cursor.execute("UPDATE lock_view SET i = 1")
     cursor.execute("SHOW LOCKS")
     rows = cursor.fetchall()
     holder = next(row for row in rows if row[4] == "HOLDING")

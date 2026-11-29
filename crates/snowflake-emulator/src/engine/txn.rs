@@ -175,25 +175,35 @@ impl Engine {
             .any(|definition| definition.name.eq_ignore_ascii_case(&view))
     }
 
-    /// The tables these statements write rows into, in name order.
+    /// The tables these statements write rows into, in name order, each with
+    /// whether every statement writing it only appends rows.
     ///
     /// Resolving is shared by staging and by the table claims, so the copy a
     /// transaction stages and the claim it holds are the same table. The order
     /// is fixed so a transaction that writes several tables cannot claim them in
     /// an order another transaction claims in reverse.
+    ///
+    /// `appends` is true when nothing in the batch removes or rewrites a row of
+    /// that table — a plain `INSERT`, a `COPY INTO`: rows land as new files, so
+    /// the write cannot conflict with another session's. A table written both
+    /// ways is not append-only.
     pub(crate) fn write_targets(
         &self,
         session: &Session,
         statements: &[Statement],
-    ) -> impl std::future::Future<Output = Vec<(String, String, String)>> {
-        let mut targets: Vec<(String, String, String)> = Vec::new();
+    ) -> impl std::future::Future<Output = Vec<(String, String, String, bool)>> {
+        let mut targets: Vec<(String, String, String, bool)> = Vec::new();
         for statement in statements {
+            let appends = appends_rows(statement);
             for name in statement_write_targets(statement) {
                 let Ok(target) = resolve_table_name(&name, session) else {
                     continue;
                 };
-                if !targets.contains(&target) {
-                    targets.push(target);
+                match targets.iter_mut().find(|(database, schema, table, _)| {
+                    *database == target.0 && *schema == target.1 && *table == target.2
+                }) {
+                    Some(existing) => existing.3 = existing.3 && appends,
+                    None => targets.push((target.0, target.1, target.2, appends)),
                 }
             }
         }
@@ -211,8 +221,11 @@ impl Engine {
         session: &Session,
         statements: &[Statement],
     ) -> Result<(), EmulatorError> {
-        for (database, schema, table) in self.write_targets(session, statements).await {
-            match session.stage_table(&database, &schema, &table).await {
+        for (database, schema, table, appends) in self.write_targets(session, statements).await {
+            match session
+                .stage_table(&database, &schema, &table, !appends)
+                .await
+            {
                 Ok(()) => {}
                 // A target that does not exist is the statement's error to
                 // report, not the staging's.
@@ -869,6 +882,22 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+/// Whether a statement only adds rows to its write target.
+///
+/// A plain `INSERT` and a `COPY INTO` land new files and never remove or rewrite
+/// one, so they cannot conflict with another session's write; `INSERT OVERWRITE`
+/// is the `DELETE`/`INSERT` pair of a conditional overwrite and is not included.
+pub(crate) fn appends_rows(statement: &Statement) -> bool {
+    match statement {
+        Statement::Insert(insert) => !insert.overwrite,
+        Statement::CopyIntoSnowflake {
+            kind: datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind::Table,
+            ..
+        } => true,
+        _ => false,
     }
 }
 

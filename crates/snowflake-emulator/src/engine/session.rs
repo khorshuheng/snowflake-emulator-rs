@@ -536,7 +536,26 @@ impl Session {
             return Err(error);
         }
         let staged = self.txn.staged_keys();
+        // Publishing rewrites the table (or appends to its log), so the claim is
+        // taken for every staged table before any of them is published. A table
+        // a statement rewrote rows in already has it (the claim is reentrant);
+        // one the transaction only appended to takes it here, which is the first
+        // moment it is needed.
+        let registry = self.catalog.txn_registry();
+        let mut holds = Vec::with_capacity(staged.len());
+        for key in self.txn.staged_claims() {
+            holds.push(
+                registry
+                    .hold(
+                        transaction.id,
+                        key,
+                        std::time::Duration::from_secs(self.lock_timeout),
+                    )
+                    .await?,
+            );
+        }
         self.txn.commit().await?;
+        drop(holds);
         // The commit replaced each staged table's directory with the copy the
         // transaction wrote, so a provider that read the table before keeps a
         // snapshot whose data files were just parked and removed.
@@ -642,13 +661,26 @@ impl Session {
     /// against the copy: the session's catalog and every provider lookup resolve
     /// to it from now on. A target that is not a plain table (a view, a stage
     /// relation) is left alone; the statement reports its own error.
+    ///
+    /// `rewrites_rows` says which kind of write is coming. A statement that only
+    /// appends rows cannot conflict with another session, so it leaves the table
+    /// unclaimed and its commit merges; a statement that rewrites rows claims the
+    /// table for the rest of the transaction, whether the copy is new or was
+    /// taken by an earlier append.
     pub async fn stage_table(
         &self,
         database: &str,
         schema: &str,
         table: &str,
+        rewrites_rows: bool,
     ) -> Result<(), crate::error::EmulatorError> {
-        if self.transaction.is_none() || self.txn.provider(database, schema, table).is_some() {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return Ok(());
+        };
+        let staged = self.txn.provider(database, schema, table).is_some();
+        // An append-only write to a table already staged has nothing to do: the
+        // copy is taken once, and such a write claims nothing.
+        if staged && !rewrites_rows {
             return Ok(());
         }
         let provider = self.table_provider(database, schema, table).await?;
@@ -657,24 +689,35 @@ impl Session {
         else {
             return Ok(());
         };
-        // Claim the table until the transaction ends, before the copy is taken:
-        // another transaction that wants it waits at its own first write instead
-        // of staging from the same version and losing its commit.
-        let owner = self
-            .transaction
-            .as_ref()
-            .map(|transaction| transaction.id)
-            .expect("staging needs an open transaction");
-        let hold = self
-            .catalog
-            .txn_registry()
-            .hold(
+        let owner = transaction.id;
+        let claim_key = self.claim_key(database, schema, table).await;
+        let claim = || {
+            self.catalog.txn_registry().hold(
                 owner,
-                self.claim_key(database, schema, table).await,
+                claim_key.clone(),
                 std::time::Duration::from_secs(self.lock_timeout),
             )
-            .await?;
-        self.txn.stage(database, schema, table, source, hold).await
+        };
+        if staged {
+            // A statement that rewrites rows cannot be merged into a newer
+            // version of the table, so from here the transaction claims the
+            // table: another writer waits instead of advancing it under a copy
+            // this transaction is about to rewrite.
+            let hold = claim().await?;
+            self.txn.claim(database, schema, table, hold);
+            return Ok(());
+        }
+        // The claim is taken before the copy: another transaction that wants the
+        // table waits at its own first write instead of staging from the same
+        // version and losing its commit.
+        let hold = if rewrites_rows {
+            Some(claim().await?)
+        } else {
+            None
+        };
+        self.txn
+            .stage(database, schema, table, source, claim_key, hold)
+            .await
     }
 
     /// Mark the session as active, used by idle-expiry.
