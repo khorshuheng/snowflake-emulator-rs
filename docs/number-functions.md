@@ -383,7 +383,7 @@ thing the docs also state with examples, through `SYSTEM$TYPEOF` [typedoc]:
 | `0.0000000000001` | `NUMBER(14,13)` | `NUMBER(14,13)` |
 | `1e3` / `1e10` | `NUMBER(4,0)` / `NUMBER(11,0)` = `1000` / `10000000000` | same (quoted for `1e10`) |
 | `1.5e3` / `1.35e-10` | `NUMBER(4,0)` / `NUMBER(13,12)` | same |
-| `1e40` / `0.000…1` (39 decimals) | `FLOAT` | `FLOAT` |
+| `1e38` / `1e40` / `0.000…1` (39 decimals) | `FLOAT` | `FLOAT` |
 
 The docs define the grammar — `[+-][digits][.digits][e[+-]digits]`
 [docs: `data-types-numeric#label-numeric-constants`] — and the `SYSTEM$TYPEOF`
@@ -391,8 +391,11 @@ examples settle the type: **an exponent literal is normalised to positional
 `NUMBER`**, not FLOAT. `1e10` is `NUMBER(11,0)`, so the rule is "write the value
 out positionally, then precision = its significant integer digits plus its
 fraction digits, scale = fraction digits". A positional form that needs more than
-38 integer digits or more than 37 fraction digits is a `FLOAT` [live]: `1e40`,
-`1e308` and a literal with 39 decimals all report `FLOAT`.
+38 integer digits or more than 37 fraction digits is a `FLOAT` [live]: `1e38`,
+`1e39` and `1e308` (39 or more integer digits), and `1e-38`, `1e-39` and
+`1.2e-39` (a scale past 37), all report `FLOAT` — the "losing digits" case the
+docs describe [docs: `data-types-numeric`]. Only an *integer* literal beyond 38
+digits is an error.
 
 Two consequences of the type being the digits:
 
@@ -403,6 +406,61 @@ Two consequences of the type being the digits:
 - An integer literal above `i64::MAX` is still a `NUMBER`. The plan keeps it as
   `UInt64`, and the wire encoder widens a value that does not fit `Int64` to the
   declared `NUMBER(p,0)` instead of letting Arrow turn the row into NULL.
+
+### 4.4a Text to `NUMBER`
+
+A string cast to a fixed-point type — `'1e3'::NUMBER(10,2)`,
+`CAST('1.6' AS INT)`, `TO_NUMBER(x, p, s)` — is read by `parse_decimal_outcome`,
+not by Arrow's decimal cast, because Snowflake's grammar is its own:
+
+- Surrounding whitespace is trimmed (`' 1e10 '` is `10000000000`); a space
+  *inside* the number is not allowed (`'- 1e10'` errors).
+- A missing mantissa or exponent reads as 0 — `'E'`, `'e5'`, `'.e5'`, `'1e'`,
+  `'1e-'` are 0 or 1 — which `functions/to_decimal` states as "omitting the
+  mantissa or exponent is allowed and is interpreted as 0". A dot with no digits
+  (`'.'`) is also 0; `'-'`, `''` and `' '` are not numbers.
+- A zero mantissa stays zero whatever the exponent says (`'0e999999999'`).
+- Rounding is half away from zero into the target scale (`'9e-38'` at scale 37
+  is `1e-37`, `'4e-38'` is `0`, `'2.5'::NUMBER(2,0)` is `3`).
+- The two failure codes split on the 39-digit accumulator: a value that fits it
+  but not the declared precision is `100039 (22003) … is out of range`
+  (`'1e10'::NUMBER(5,0)`, `'1e38'::NUMBER(38,0)`), while one that overflows it is
+  `100038 (22018) … is not recognized` (`'1e39'`, `'99e37'`, and
+  `'1e38'::NUMBER(38,5)`). Undocumented; measured.
+- Snowflake's integer family is `NUMBER(38,0)`, so a string cast to `INT` rounds
+  and range-checks identically (`'1.6'::INT` is 2).
+
+### 4.4b `FLOAT` text
+
+`FLOAT` is IEEE 754 double precision whatever the spelling — `FLOAT`, `FLOAT4`,
+`FLOAT8`, `REAL`, `DOUBLE PRECISION` — per [docs:
+`data-types-numeric#label-data-type-float`]. `CAST(f AS VARCHAR)` does not use
+Arrow's formatter: it renders with Snowflake's own rule, measured against a live
+account:
+
+| magnitude | rule | example |
+|---|---|---|
+| `< 1` | 10 significant digits; scientific below `1e-4` | `0.1234567890123456` → `0.123456789`, `1e-5` → `1e-05` |
+| `>= 1` | at most 9 decimals *and* 15 significant digits | `12345.678901234567` → `12345.678901235`, `1234567890123.4567` → `1234567890123.46` |
+| `>= 1e15` | scientific, 15 significant digits | `1e16` → `1e+16`, `1e10` → `10000000000` |
+| zero | signed | `-0.0` → `-0` |
+| special | Snowflake's spellings | `inf`, `-inf`, `NaN` |
+
+The exponent always carries a sign and at least two digits. `TO_VARCHAR(f)` with
+no format uses the same rendering. `TO_CHAR`/`TO_VARCHAR` accept the text-minimal
+models `TM`, `TM9` and `TME` [docs: `sql-reference/sql-format-models`]:
+
+- `TM9` prints positionally. A fixed-point value keeps its declared scale
+  (`1.50::NUMBER(10,2)` → `1.50`); a double prints from its shortest round-trip
+  digits, switches to the exponent form past 39 integer digits (`1e39` → `1E39`)
+  and prints `0` below `1e-38`.
+- `TME` prints `d.ddd E±n` with one integer digit, trailing zeros dropped
+  (`1e10::FLOAT` → `1E10`, `0.5::FLOAT` → `5E-1`, `0::NUMBER(10,2)` → `0E0`).
+- `TM` uses the exponent form from 18 digits out (`1e17` positional, `1e18` →
+  `1E18`), which is where a live account switches.
+
+Every other numeric format model is still rejected with an explicit "not
+supported by TO_CHAR yet" rather than silently ignored.
 
 ### 4.5 Precision/scale metadata
 
@@ -513,11 +571,11 @@ Three caveats, one of them a live bug:
   `'-0.0'::FLOAT = '0.0'::FLOAT` → TRUE, which suggests the cast is simplified
   away before the kernel runs — the answer is right for a reason we do not
   control. Pin it with a test when the cast path changes.
-- **String→FLOAT conversion is broken for non-numeric input.** `CAST('abc' AS
-  FLOAT)` and `CAST('NaN' AS FLOAT) = 1.0` both fail with
-  `Optimizer rule 'simplify_expressions' failed` rather than a conversion error
-  [probe]. `'NaN'`, `'inf'`, `'-inf'` and `'1e308'` do cast correctly, so the
-  bug is on the error path only — but it is the path tests will hit.
+- **String→FLOAT rejects text it cannot read with a conversion error.**
+  `CAST('abc' AS FLOAT)` is `100038 (22018) Numeric value 'abc' is not
+  recognized`, the code a live account returns; `'NaN'`, `'inf'`, `'-inf'`,
+  `'1e308'` and `' .5e1 '` convert. `TO_DOUBLE` is the same conversion under its
+  documented name, and `TRY_TO_DOUBLE` answers NULL instead of raising.
 
 ### 4.9 DECFLOAT
 
@@ -734,17 +792,11 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
        SYSTEM$TYPEOF(SUM(x)) FROM t;
 ```
 
-1. **Exponent literals beyond 38 digits — RESOLVED in principle, open at the
-   edge.** Exponent literals are normalised to positional `NUMBER`
-   (`1e10` → `NUMBER(11,0)`) [typedoc: `functions/system_typeof`]. What happens
-   when the positional form needs precision > 38 (`1e308`) or scale > 37
-   (`1.2e-39`, the docs' own example) is **not stated**; the docs only say such
-   a value "can't be represented without losing some digits of precision"
-   [docs: `data-types-numeric`]. The decision: raise `100046 (22003)`
-   rather than round or widen, because the docs' own wording says the value
-   "can't be represented". Implemented in `engine/num_rewrite.rs`; a live probe
-   can still refine the message text. (The earlier "1e308 is FLOAT" reading was
-   wrong in kind: it is a positional NUMBER that no longer fits.)
+1. **Exponent literals beyond 38 digits — ANSWERED by a live probe.** An
+   exponent literal with a positional form wider than `NUMBER` becomes a
+   `FLOAT`: `TYPEOF(1e38)`, `TYPEOF(1e39)` and `TYPEOF(1e308)` all answer
+   `DOUBLE`, and `1e-38`/`1e-39` do too (scale past 37). Nothing in the docs
+   states this. See §4.4.
 2. **`ROUND`/`CEIL`/`FLOOR`/`TRUNC` output precision — ANSWERED from an archived
    page, with one caveat.** The 2023 snapshots give exact types: `ROUND`
    returns the *input* precision; `CEIL`/`FLOOR`/`TRUNCATE` return *input
@@ -872,12 +924,21 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
   though the docs bound them; the bucket arithmetic itself is exact within that
   range.
 - A **VARCHAR column** cast to `NUMBER` still goes through Arrow's string
-  cast, which rejects exponent notation: `s::NUMBER(10,2)` on `'1e3'` fails
-  where a *string literal* now succeeds. Fixing that needs a conversion UDF
-  (the conversion UDFs, the same place as `TO_NUMBER`), not a context-free rewrite.
-- `'abc'::NUMBER(10,2)` errors inside the optimizer (`simplify_expressions`)
-  rather than with a conversion error. Snowflake errors too, so the behaviour
-  matches; the message is the remaining gap.
+  cast, which rejects exponent notation: `s::NUMBER(10,2)` on a column holding
+  `'1e3'` fails where the same *string literal* converts. A literal is rewritten
+  to `TO_NUMBER`; a column would need the same UDF behind the cast, which is a
+  plan-level rewrite (the column's type is only known after planning).
+- **`TYPEOF` of a `NUMBER` cast** follows the folded value, not the declared
+  scale: `TYPEOF(1.0::NUMBER(10,1))` answers `INTEGER` where a live account
+  answers `DECIMAL`. A literal answers by value on a live account too
+  (`TYPEOF(1.0)` is `INTEGER`), so the fix needs the pre-folding expression.
+- **`TO_DOUBLE(x, format)` is rejected** rather than applied: the documented
+  format model is not implemented for the double conversion.
+- **`IF` a `VARCHAR` reaches a VARIANT-only function it is not rejected.**
+  `AS_DOUBLE('1e10')` returns NULL where a live account raises
+  `001044 Invalid argument types for function 'AS_DOUBLE'`.
+- **`cursor.description` reports scale 0** for `FLOAT` and `VARCHAR` columns
+  where a live account reports NULL; the type code and precision agree.
 
 Conversions, as the emulator answers them [probe] — matching the docs' own
 example table:

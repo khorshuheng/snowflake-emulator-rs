@@ -109,21 +109,31 @@ impl VisitorMut for NumVisitor {
                 if let Err(error) = normalize_numeric_type(data_type) {
                     return ControlFlow::Break(error);
                 }
-                // `'1e3'::NUMBER(10,2)`: Arrow's string-to-decimal cast does not
-                // accept exponent notation, so normalise the literal first. A
-                // non-numeric string is left alone and still errors, as in
-                // Snowflake.
-                if is_numeric_type(data_type)
-                    && let Expr::Value(value) = inner.as_mut()
-                    && let Value::SingleQuotedString(text) = &mut value.value
-                    && num_semantics::is_numeric_literal(text)
+                // `'1e3'::NUMBER(10,2)`, `' 1e10 '::INT`: Snowflake reads a
+                // string into a fixed-point number with its own grammar —
+                // surrounding whitespace trimmed, an omitted mantissa or
+                // exponent read as 0, half-away-from-zero rounding to the target
+                // scale — and neither Arrow's decimal cast nor its integer cast
+                // does. `TO_NUMBER` is that grammar (`parse_decimal_outcome`),
+                // including the `100038`/`100039` split, so route the whole cast
+                // through it.
+                let spec = match string_cast_spec(data_type) {
+                    Ok(spec) => spec,
+                    Err(error) => return ControlFlow::Break(error),
+                };
+                if let Expr::Value(value) = inner.as_ref()
+                    && let Value::SingleQuotedString(text) = &value.value
+                    && let Some((precision, scale)) = spec
                 {
-                    match num_semantics::positional_number(text) {
-                        PositionalNumber::Value(positional) => *text = positional,
-                        // A value no `NUMBER` can hold stays as written; the
-                        // numeric cast then reports the range error.
-                        PositionalNumber::Float | PositionalNumber::NotExponent => {}
-                    }
+                    let text = Expr::Value(Value::SingleQuotedString(text.clone()).into());
+                    *expr = num_udf::call_expr(
+                        num_udf::NumToNumberUdf::udf_name(false),
+                        vec![
+                            text,
+                            integer_literal(i64::try_from(precision).unwrap_or(38)),
+                            integer_literal(scale),
+                        ],
+                    );
                 }
             }
             Expr::Ceil { expr: inner, field } => {
@@ -289,6 +299,9 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
     ) {
         return rewrite_to_number(function, &name);
     }
+    if name == "TO_DOUBLE" || name == "TRY_TO_DOUBLE" {
+        return rewrite_to_double(function, &name);
+    }
     if name == "CEIL" || name == "FLOOR" {
         // The parser uses a dedicated `Expr::Ceil`/`Expr::Floor` node only for
         // simple forms; a general second argument arrives as a plain call.
@@ -412,6 +425,50 @@ fn rewrite_to_number(
         num_udf::NumToNumberUdf::udf_name(fallible),
         arguments,
     )))
+}
+
+/// `TO_DOUBLE(expr [, format])` and its `TRY_` form.
+///
+/// Snowflake reads the string with its own grammar — `'1e10'`, `'inf'`,
+/// `' .5e1 '` all convert — so the cast is left to Arrow's `Float64` parser,
+/// which accepts the same spellings and fails on the same ones (`'1e'`,
+/// `'e5'`), and whose failure the error mapping turns into `100038 (22018)`.
+/// `TRY_TO_DOUBLE` becomes a `TRY_CAST`, which answers NULL instead.
+///
+/// A format model is rejected rather than ignored: the documented `TO_DOUBLE`
+/// accepts one, and silently reading the value as if it had none would be worse.
+fn rewrite_to_double(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    name: &str,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(mut args) = function_arguments(function) else {
+        return Ok(None);
+    };
+    if args.len() == 2
+        && let Expr::Value(value) = &args[1]
+        && let Value::SingleQuotedString(format) = &value.value
+    {
+        if !format.is_empty() {
+            return Err(EmulatorError::Unsupported(format!(
+                "TO_DOUBLE format models are not supported yet ('{format}')"
+            )));
+        }
+        args.pop();
+    }
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(Expr::Cast {
+        kind: if name.starts_with("TRY_") {
+            CastKind::TryCast
+        } else {
+            CastKind::Cast
+        },
+        expr: Box::new(args.remove(0)),
+        data_type: DataType::Double(ExactNumberInfo::None),
+        format: None,
+        array: false,
+    }))
 }
 
 fn constant_integer(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
@@ -700,6 +757,32 @@ fn invalid_argument() -> EmulatorError {
     )
 }
 
+/// The `(precision, scale)` a *string* cast target reads as.
+///
+/// Snowflake's integer family is `NUMBER(38,0)`, and a string cast to `INT`
+/// rounds and range-checks exactly like one (`'1.6'::INT` is 2, `'1e10'::INT`
+/// overflows a `NUMBER(5,0)` the same way `::NUMBER` does). `numeric_cast_spec`
+/// reports only the fixed-point spellings, because widening `INT` casts
+/// everywhere would change the planner's Arrow type for a column cast too.
+fn string_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, EmulatorError> {
+    if is_integer_type(data_type) {
+        return Ok(Some((u64::from(crate::model::types::MAX_PRECISION), 0)));
+    }
+    numeric_cast_spec(data_type)
+}
+
+fn is_integer_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::TinyInt(_)
+            | DataType::SmallInt(_)
+            | DataType::MediumInt(_)
+            | DataType::Int(_)
+            | DataType::Integer(_)
+            | DataType::BigInt(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,40 +966,36 @@ mod tests {
     }
 
     #[test]
-    fn string_literals_in_numeric_casts_are_normalised() {
-        // Arrow's string-to-decimal cast rejects exponent notation, so the
-        // literal is written positionally before the cast runs. Expected and
-        // actual both round-trip through Arrow's narrowest decimal (38,10) for
-        // the intermediate, so assert the literal, not the cast target.
-        assert!(rewrite("SELECT '1e3'::NUMBER(10,2)").contains("'1000'"));
-        assert!(rewrite("SELECT '1.5e3'::DECIMAL(10,2)").contains("'1500'"));
-        assert!(rewrite("SELECT '1.35e-10'::NUMBER(30,12)").contains("'0.000000000135'"));
-        // Non-numeric text and plain decimals are untouched.
+    fn string_literals_in_numeric_casts_become_to_number_calls() {
+        // Arrow's string-to-decimal cast has neither Snowflake's grammar (a
+        // trimmed, exponent-reading one) nor its rounding, so a string literal
+        // cast to a fixed-point type goes through `TO_NUMBER`, whose UDF is that
+        // grammar and the `100038`/`100039` split.
         assert_eq!(
-            rewrite("SELECT 'abc'::NUMBER(10,2)"),
-            "SELECT 'abc'::NUMERIC(10,2)"
+            rewrite("SELECT '1e3'::NUMBER(10,2)"),
+            "SELECT sf_num_to_number('1e3', 10, 2)"
         );
         assert_eq!(
-            rewrite("SELECT '1000'::NUMBER(10,2)"),
-            "SELECT '1000'::NUMERIC(10,2)"
-        );
-        // A non-numeric cast target keeps its literal.
-        assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
-        // Text that no NUMBER can hold keeps its text; the cast reports the
-        // range error when it runs.
-        assert_eq!(
-            rewrite("SELECT '1e40'::NUMBER(38,0)"),
-            "SELECT '1e40'::NUMERIC(38,0)"
-        );
-        // ...but text that is not a number is left for the cast to reject,
-        // even when it contains an `e` (the word "number" does).
-        assert_eq!(
-            rewrite("SELECT 'not a number'::NUMBER(3,2)"),
-            "SELECT 'not a number'::NUMERIC(3,2)"
+            rewrite("SELECT '1.5e3'::DECIMAL(10,2)"),
+            "SELECT sf_num_to_number('1.5e3', 10, 2)"
         );
         assert_eq!(
             rewrite("SELECT 'abc'::NUMBER(3,2)"),
-            "SELECT 'abc'::NUMERIC(3,2)"
+            "SELECT sf_num_to_number('abc', 3, 2)"
+        );
+        // Snowflake's integer family is `NUMBER(38,0)`, so a string cast to INT
+        // rounds and range-checks the same way (`'1.6'::INT` is 2).
+        assert_eq!(
+            rewrite("SELECT '1e10'::INT"),
+            "SELECT sf_num_to_number('1e10', 38, 0)"
+        );
+        // A non-numeric cast target keeps its literal.
+        assert_eq!(rewrite("SELECT '1e3'::VARCHAR"), "SELECT '1e3'::VARCHAR");
+        // A column is not a literal: its text reaches Arrow's cast, which
+        // reports the same code through the error mapping.
+        assert_eq!(
+            rewrite("SELECT c::NUMBER(10,2) FROM t"),
+            "SELECT c::NUMERIC(10,2) FROM t"
         );
     }
 
@@ -1160,8 +1239,8 @@ mod tests {
         }
         // Numeric casts keep being normalised here.
         assert_eq!(
-            rewrite("SELECT CAST('1' AS NUMBER(10,2))"),
-            "SELECT CAST('1' AS NUMERIC(10,2))"
+            rewrite("SELECT CAST(c AS NUMBER(10,2)) FROM t"),
+            "SELECT CAST(c AS NUMERIC(10,2)) FROM t"
         );
     }
 

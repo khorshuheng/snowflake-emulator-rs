@@ -1344,3 +1344,189 @@ async fn a_backslash_before_a_double_quote_survives_the_projection_name() {
     assert_eq!(rows(&result), vec![vec![r#"a\"b"#.to_string()]]);
     assert_eq!(column_names(&result), vec![r#"$$A\"B$$"#.to_string()]);
 }
+
+/// Exponent literals, string-to-number conversion, FLOAT's width and the text
+/// forms of a double. Every expectation was measured on a live account: the
+/// documentation states the literal grammar and the `TM*` outline, but not these
+/// answers, so the cases are the specification.
+const EXPONENT_CONVERSION_CASES: &[(&str, &str)] = &[
+    // A literal with an exponent is a fixed-point number whose precision and
+    // scale come from its positional form.
+    ("SELECT 1e10", "10000000000"),
+    ("SELECT 1e-10", "0.0000000001"),
+    ("SELECT 1.5e3", "1500"),
+    ("SELECT 12.34e-5", "0.0001234"),
+    // Surrounding whitespace is trimmed, `functions/to_decimal`'s "omitting the
+    // mantissa or exponent is allowed and is interpreted as 0" applies, and a
+    // zero mantissa stays zero whatever the exponent says.
+    ("SELECT ' 1e10 '::NUMBER", "10000000000"),
+    ("SELECT TO_NUMBER('e5')", "0"),
+    ("SELECT TO_NUMBER('e')", "0"),
+    ("SELECT TO_NUMBER('1e')", "1"),
+    ("SELECT TO_NUMBER('.5e1')", "5"),
+    ("SELECT '0e999999999'::NUMBER", "0"),
+    // Half-away-from-zero rounding into the declared scale.
+    (
+        "SELECT '9e-38'::NUMBER(38,37)",
+        "0.0000000000000000000000000000000000001",
+    ),
+    (
+        "SELECT '5e-38'::NUMBER(38,37)",
+        "0.0000000000000000000000000000000000001",
+    ),
+    ("SELECT '4e-38'::NUMBER(38,37)", "0"),
+    // FLOAT is IEEE 754 double precision whatever the spelling.
+    ("SELECT 123456789.5::FLOAT", "123456789.5"),
+    ("SELECT 123456789.5::FLOAT4", "123456789.5"),
+    ("SELECT '1e-10'::FLOAT", "1e-10"),
+    ("SELECT TO_DOUBLE('1e10')", "10000000000"),
+    ("SELECT TRY_TO_DOUBLE('1e') IS NULL", "true"),
+    // A double renders positionally, with at most 9 decimals and 15 significant
+    // digits, and in scientific notation from 1e15 and below 1e-4.
+    ("SELECT (1e10::FLOAT)::VARCHAR", "10000000000"),
+    ("SELECT (1e16::FLOAT)::VARCHAR", "1e+16"),
+    ("SELECT (1e-5::FLOAT)::VARCHAR", "1e-05"),
+    ("SELECT (1e-4::FLOAT)::VARCHAR", "0.0001"),
+    ("SELECT (0.30000000000000004::FLOAT)::VARCHAR", "0.3"),
+    (
+        "SELECT (12345.678901234567::FLOAT)::VARCHAR",
+        "12345.678901235",
+    ),
+    ("SELECT (0.1234567890123456::FLOAT)::VARCHAR", "0.123456789"),
+    ("SELECT (-0.0::FLOAT)::VARCHAR", "-0"),
+    // TM9 prints positionally at the declared scale, TME in scientific
+    // notation with one integer digit, and TM switches at 18 digits.
+    ("SELECT TO_VARCHAR(1.50::NUMBER(10,2), 'TM9')", "1.50"),
+    ("SELECT TO_VARCHAR(1.50::NUMBER(10,2), 'TME')", "1.5E0"),
+    ("SELECT TO_VARCHAR(0::NUMBER(10,2), 'TME')", "0E0"),
+    (
+        "SELECT TO_VARCHAR(123456789012345678::NUMBER, 'TME')",
+        "1.23456789012345678E17",
+    ),
+    ("SELECT TO_VARCHAR(1e16::FLOAT, 'TM9')", "10000000000000000"),
+    ("SELECT TO_VARCHAR(1e39::FLOAT, 'TM9')", "1E39"),
+    ("SELECT TO_VARCHAR(1e-39::FLOAT, 'TM9')", "0"),
+    ("SELECT TO_VARCHAR(1e17::FLOAT, 'TM')", "100000000000000000"),
+    ("SELECT TO_VARCHAR(1e18::FLOAT, 'TM')", "1E18"),
+];
+
+#[tokio::test]
+async fn exponent_literals_and_conversions_match_a_live_account() {
+    let mut harness = harness().await;
+    for (sql, expected) in EXPONENT_CONVERSION_CASES {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        let values = rows(&result);
+        assert_eq!(values.len(), 1, "{sql} returned {} rows", values.len());
+        assert_eq!(
+            values[0].len(),
+            1,
+            "{sql} returned {} columns",
+            values[0].len()
+        );
+        assert!(
+            same_value(&values[0][0], expected),
+            "{sql}\n  got      {}\n  expected {expected}",
+            values[0][0]
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT TYPEOF(1e10), TYPEOF(1e-10), TYPEOF(1.5::FLOAT)",
+            ["INTEGER", "DECIMAL", "DOUBLE"],
+        ),
+        (
+            "SELECT TYPEOF(1e38), TYPEOF(1.5::DOUBLE), TYPEOF(123456789.5::FLOAT)",
+            ["DOUBLE", "DOUBLE", "DOUBLE"],
+        ),
+        (
+            "SELECT TO_VARCHAR(1e10::FLOAT, 'TME'), TO_VARCHAR(1e10::FLOAT, 'TM9'), \
+                    TO_VARCHAR(1e10::FLOAT, 'TM')",
+            ["1E10", "10000000000", "10000000000"],
+        ),
+        (
+            "SELECT TO_VARCHAR(0.0000000001::NUMBER(20,10), 'TM'), \
+                    TO_VARCHAR(1234.5678, 'TME'), TO_VARCHAR(1234.5678, 'TM9')",
+            ["0.0000000001", "1.2345678E3", "1234.5678"],
+        ),
+    ] {
+        let values = rows(&harness.exec(sql).await);
+        assert_eq!(values.len(), 1, "{sql}");
+        for (index, expected) in expected.iter().enumerate() {
+            assert!(
+                same_value(&values[0][index], expected),
+                "{sql} column {index}\n  got      {}\n  expected {expected}",
+                values[0][index]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn numeric_conversion_errors_split_recognized_from_out_of_range() {
+    let mut harness = harness().await;
+    // A value that fits the 39-digit accumulator but not the declared precision
+    // is `out of range`; one that overflows the accumulator is `not recognized`.
+    for (sql, code, message) in [
+        (
+            "SELECT '1e10'::NUMBER(5,0)",
+            "100039",
+            "Numeric value '1e10' is out of range",
+        ),
+        (
+            "SELECT '1e10'::NUMBER(10,0)",
+            "100039",
+            "Numeric value '1e10' is out of range",
+        ),
+        (
+            "SELECT '1e38'::NUMBER(38,0)",
+            "100039",
+            "Numeric value '1e38' is out of range",
+        ),
+        (
+            "SELECT '1e39'::NUMBER",
+            "100038",
+            "Numeric value '1e39' is not recognized",
+        ),
+        (
+            "SELECT '99e37'::NUMBER",
+            "100038",
+            "Numeric value '99e37' is not recognized",
+        ),
+        (
+            "SELECT '1e38'::NUMBER(38,5)",
+            "100038",
+            "Numeric value '1e38' is not recognized",
+        ),
+        // Text Snowflake does not read as a number at all.
+        (
+            "SELECT '- 1e10'::NUMBER",
+            "100038",
+            "Numeric value '- 1e10' is not recognized",
+        ),
+        (
+            "SELECT ' '::NUMBER",
+            "100038",
+            "Numeric value '' is not recognized",
+        ),
+        (
+            "SELECT 'abc'::FLOAT",
+            "100038",
+            "Numeric value 'abc' is not recognized",
+        ),
+        (
+            "SELECT TO_DOUBLE('1e')",
+            "100038",
+            "Numeric value '1e' is not recognized",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+}

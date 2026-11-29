@@ -540,8 +540,19 @@ impl ScalarUDFImpl for JsonUdf {
                 ))
             }
             JsonFunction::TypeOf => {
+                // A SQL FLOAT is `DOUBLE` whatever its text looks like: live
+                // reports `TYPEOF(1e38)`, `TYPEOF(1.5::FLOAT)` and
+                // `TYPEOF(123456789.5::DOUBLE)` as `DOUBLE`, and the JSON
+                // classification below would call the first INTEGER and the
+                // second DECIMAL.
+                let float_argument =
+                    matches!(arrays[0].data_type(), DataType::Float32 | DataType::Float64);
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
+                    if float_argument && !arrays[0].is_null(index) {
+                        output.push(Some("DOUBLE".to_string()));
+                        continue;
+                    }
                     output.push(Some(match strict_document(&arrays[0], index)? {
                         Some(value) => json::type_name(&value).to_string(),
                         None => {
@@ -1802,15 +1813,54 @@ fn int_value(value: &datafusion::common::ScalarValue) -> Option<i64> {
     }
 }
 
+/// Why a `NUMBER(p,s)` conversion produced no value.
+///
+/// Snowflake splits the two failures: text it cannot read as a number (or a
+/// value too large for the 39-digit accumulator) is `100038 (22018) Numeric
+/// value '…' is not recognized`, while a value that was read but does not fit
+/// the declared precision is `100039 (22003) … is out of range`. Which one a
+/// string gets is measurable: `'1e38'::NUMBER(38,0)` is out of range (39 digits
+/// fit the accumulator) but `'99e37'::NUMBER(38,0)` and `'1e39'::NUMBER(38,0)`
+/// are not recognized (both exceed it), so the split follows the accumulator,
+/// not the digit count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecimalOutcome {
+    /// The value, as the integer form implied by the target scale.
+    Value(i128),
+    /// Read as a number, but wider than the declared precision.
+    OutOfRange,
+    /// Not a number Snowflake reads, or too wide for the accumulator.
+    Unrecognized,
+}
+
 /// Exact `NUMBER(p,s)` conversion: the decimal text is scaled as an `i128`
 /// instead of going through `f64`, and rounded half away from zero.
 ///
 /// The exponent is bounded by the target precision before any padding happens,
 /// so a value such as `1e999999999` cannot allocate gigabytes.
 pub(crate) fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128> {
+    match parse_decimal_outcome(text, scale, precision) {
+        DecimalOutcome::Value(value) => Some(value),
+        DecimalOutcome::OutOfRange | DecimalOutcome::Unrecognized => None,
+    }
+}
+
+/// [`parse_decimal`], reporting which failure it was.
+///
+/// The grammar is Snowflake's string grammar, not Arrow's: surrounding
+/// whitespace is trimmed, and a missing mantissa or exponent is read as 0
+/// (`'E'` and `'1e'` are 0 and 1), which `functions/to_decimal` states as
+/// "omitting the mantissa or exponent is allowed and is interpreted as 0".
+pub(crate) fn parse_decimal_outcome(text: &str, scale: u8, precision: u8) -> DecimalOutcome {
     let text = text.trim();
+    if text.is_empty() {
+        return DecimalOutcome::Unrecognized;
+    }
     let (mantissa, exponent) = match text.find(['e', 'E']) {
-        Some(index) => (&text[..index], text[index + 1..].parse::<i32>().ok()?),
+        Some(index) => match exponent_value(&text[index + 1..]) {
+            Some(exponent) => (&text[..index], exponent),
+            None => return DecimalOutcome::Unrecognized,
+        },
         None => (text, 0),
     };
     let negative = mantissa.starts_with('-');
@@ -1819,13 +1869,21 @@ pub(crate) fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128
         Some((integer, fraction)) => (integer, fraction),
         None => (unsigned, ""),
     };
-    if (integer_part.is_empty() && fraction_part.is_empty())
-        || !integer_part
-            .chars()
-            .chain(fraction_part.chars())
-            .all(|character| character.is_ascii_digit())
+    if !integer_part
+        .chars()
+        .chain(fraction_part.chars())
+        .all(|character| character.is_ascii_digit())
     {
-        return None;
+        return DecimalOutcome::Unrecognized;
+    }
+    // A mantissa with no digits at all is 0 when a decimal point or an exponent
+    // is written (`'.'`, `'-.'`, `'e5'`, `'E'`), and not a number without one
+    // (`''`, `'-'`, `'+'`).
+    if integer_part.is_empty() && fraction_part.is_empty() {
+        if unsigned.contains('.') || text.len() != mantissa.len() {
+            return DecimalOutcome::Value(0);
+        }
+        return DecimalOutcome::Unrecognized;
     }
     // A zero mantissa stays zero whatever the exponent is.
     if integer_part
@@ -1833,27 +1891,31 @@ pub(crate) fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128
         .chain(fraction_part.chars())
         .all(|character| character == '0')
     {
-        return Some(0);
+        return DecimalOutcome::Value(0);
     }
     let mut digits = format!("{integer_part}{fraction_part}");
     let current_scale = fraction_part.len() as i64 - i64::from(exponent);
     let target = i64::from(scale);
     if current_scale < target {
         let pad = target - current_scale;
-        // Padding more than `precision` zeros means the integer part alone
-        // exceeds the declared precision, so the value cannot be represented.
-        if pad > i64::from(precision) + 1 {
-            return None;
+        // `i128` holds at most 39 decimal digits, so anything that would need a
+        // 40th cannot be accumulated and is "not recognized" rather than "out of
+        // range". The bound also keeps a hostile exponent from allocating.
+        if pad > MAX_ACCUMULATOR_DIGITS {
+            return DecimalOutcome::Unrecognized;
         }
         for _ in 0..pad {
             digits.push('0');
         }
     } else if current_scale > target {
-        let cut = usize::try_from(current_scale - target).ok()?;
+        let Some(cut) = usize::try_from(current_scale - target).ok() else {
+            return DecimalOutcome::Unrecognized;
+        };
         if cut >= digits.len() {
-            let keep = digits.len().saturating_sub(cut);
-            let digit = digits.as_bytes().get(keep).copied().unwrap_or(b'0');
-            digits = if digit >= b'5' { "1" } else { "0" }.to_string();
+            // Every digit is dropped, so only an exactly-half step rounds up:
+            // `0.5` at scale 0 is 1, `0.05` is 0.
+            let round_up = cut == digits.len() && digits.as_bytes()[0] >= b'5';
+            digits = if round_up { "1" } else { "0" }.to_string();
         } else {
             let split = digits.len() - cut;
             let round_up = digits.as_bytes()[split] >= b'5';
@@ -1876,20 +1938,54 @@ pub(crate) fn parse_decimal(text: &str, scale: u8, precision: u8) -> Option<i128
                 if overflow {
                     carry.insert(0, b'1');
                 }
-                digits = String::from_utf8(carry).ok()?;
+                digits = match String::from_utf8(carry) {
+                    Ok(digits) => digits,
+                    Err(_) => return DecimalOutcome::Unrecognized,
+                };
             }
         }
     }
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.len() > precision as usize {
-        return None;
-    }
-    let value: i128 = if trimmed.is_empty() {
+    // The accumulator decides before the declared precision does: `1e38`
+    // (39 digits) still fits it and is "out of range", while `1e39` (40) and
+    // `99e37` (= 9.9e38) overflow it and are "not recognized" — which is what a
+    // live account answers for each.
+    let value: i128 = if digits.trim_start_matches('0').is_empty() {
         0
     } else {
-        digits.parse().ok()?
+        match digits.parse() {
+            Ok(value) => value,
+            Err(_) => return DecimalOutcome::Unrecognized,
+        }
     };
-    Some(if negative { -value } else { value })
+    if digits.trim_start_matches('0').len() > precision as usize {
+        return DecimalOutcome::OutOfRange;
+    }
+    DecimalOutcome::Value(if negative { -value } else { value })
+}
+
+/// Decimal digits an `i128` accumulator can hold (`i128::MAX` has 39).
+const MAX_ACCUMULATOR_DIGITS: i64 = 39;
+
+/// The exponent of a numeric literal's `e` part, with Snowflake's leniency: an
+/// omitted or sign-only exponent is 0 (`'1e'` and `'1e-'` are 1). `None` means
+/// the exponent text is not a number at all (`'e.'`, `'1e 10'`).
+fn exponent_value(text: &str) -> Option<i32> {
+    let digits = text.trim_start_matches(['+', '-']);
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // A value past `i32` is still "very large"/"very negative" for the checks
+    // below, and must not turn `0e999…9` into an error.
+    Some(
+        text.parse::<i64>()
+            .map(|exponent| {
+                i32::try_from(exponent).unwrap_or(if exponent < 0 { i32::MIN } else { i32::MAX })
+            })
+            .unwrap_or(i32::MAX),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2722,6 +2818,43 @@ mod tests {
         assert_eq!(parse_decimal("0e999999999", 0, 38), Some(0));
         assert_eq!(parse_decimal("1e30", 0, 38), Some(10i128.pow(30)));
         assert_eq!(parse_decimal("1e-999999999", 0, 38), Some(0));
+    }
+
+    #[test]
+    fn string_to_decimal_follows_snowflake_grammar() {
+        use super::{DecimalOutcome, parse_decimal_outcome};
+        let outcome =
+            |text: &str, scale: u8, precision: u8| parse_decimal_outcome(text, scale, precision);
+        // Whitespace is trimmed; a missing mantissa or exponent is 0.
+        assert_eq!(
+            outcome(" 1e10 ", 0, 38),
+            DecimalOutcome::Value(10_000_000_000)
+        );
+        assert_eq!(outcome("E", 0, 38), DecimalOutcome::Value(0));
+        assert_eq!(outcome("e5", 0, 38), DecimalOutcome::Value(0));
+        assert_eq!(outcome("1e", 0, 38), DecimalOutcome::Value(1));
+        assert_eq!(outcome("1e-", 0, 38), DecimalOutcome::Value(1));
+        assert_eq!(outcome(".e5", 0, 38), DecimalOutcome::Value(0));
+        assert_eq!(outcome(".5e1", 0, 38), DecimalOutcome::Value(5));
+        assert_eq!(outcome("0e999999999", 0, 38), DecimalOutcome::Value(0));
+        // A space inside the number, or no digits at all, is not a number.
+        assert_eq!(outcome("- 1e10", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome("", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome(" ", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome("-", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome("e.", 0, 38), DecimalOutcome::Unrecognized);
+        // Rounding is half away from zero into the declared scale.
+        assert_eq!(outcome("9e-38", 37, 38), DecimalOutcome::Value(1));
+        assert_eq!(outcome("4e-38", 37, 38), DecimalOutcome::Value(0));
+        assert_eq!(outcome("5e-38", 37, 38), DecimalOutcome::Value(1));
+        assert_eq!(outcome("2.5", 0, 38), DecimalOutcome::Value(3));
+        assert_eq!(outcome("-2.5", 0, 38), DecimalOutcome::Value(-3));
+        // The accumulator decides before the declared precision does.
+        assert_eq!(outcome("1e38", 0, 38), DecimalOutcome::OutOfRange);
+        assert_eq!(outcome("1e10", 0, 5), DecimalOutcome::OutOfRange);
+        assert_eq!(outcome("1e39", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome("99e37", 0, 38), DecimalOutcome::Unrecognized);
+        assert_eq!(outcome("1e38", 5, 38), DecimalOutcome::Unrecognized);
     }
 
     #[test]

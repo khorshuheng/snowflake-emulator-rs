@@ -1424,16 +1424,19 @@ impl ScalarUDFImpl for NumToNumberUdf {
                 },
                 None => std::borrow::Cow::Borrowed(text.as_str()),
             };
-            match crate::engine::json_udf::parse_decimal(&text, scale, precision) {
-                Some(value) => output.push(Some(value)),
-                None if self.fallible => output.push(None),
-                None => {
-                    return Err(if looks_numeric(&text) {
-                        EmulatorError::NumericValueOutOfRange(format!("'{text}'"))
-                    } else {
-                        EmulatorError::InvalidNumber(text.to_string())
-                    }
-                    .into());
+            match crate::engine::json_udf::parse_decimal_outcome(&text, scale, precision) {
+                crate::engine::json_udf::DecimalOutcome::Value(value) => output.push(Some(value)),
+                crate::engine::json_udf::DecimalOutcome::OutOfRange if self.fallible => {
+                    output.push(None)
+                }
+                crate::engine::json_udf::DecimalOutcome::Unrecognized if self.fallible => {
+                    output.push(None)
+                }
+                crate::engine::json_udf::DecimalOutcome::OutOfRange => {
+                    return Err(EmulatorError::NumericValueOutOfRange(format!("'{text}'")).into());
+                }
+                crate::engine::json_udf::DecimalOutcome::Unrecognized => {
+                    return Err(EmulatorError::InvalidNumber(text.to_string()).into());
                 }
             }
         }
@@ -1552,42 +1555,25 @@ fn raw_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
 }
 
 /// VARIANT is JSON text: unwrap a quoted string, map `true`/`false`, and JSON
-/// `null` to SQL NULL. Surrounding whitespace and a space after the sign are
-/// tolerated, as in Snowflake (`TO_NUMBER('- 0.1')`).
+/// `null` to SQL NULL.
+///
+/// Whitespace is trimmed but nothing else is: a live account rejects `'- 0.1'`
+/// with `100038 Numeric value '- 0.1' is not recognized` for `::NUMBER`,
+/// `TO_NUMBER`, and `TO_NUMBER(TO_VARIANT('- 0.1'))` alike.
 fn normalise_variant_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if let Some(inner) = trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
     {
-        return Some(normalise_numeric_text(inner));
+        return Some(inner.trim().to_string());
     }
     match trimmed {
         "true" => Some("1".to_string()),
         "false" => Some("0".to_string()),
         "null" => None,
-        _ => Some(normalise_numeric_text(trimmed)),
+        _ => Some(trimmed.to_string()),
     }
-}
-
-fn normalise_numeric_text(text: &str) -> String {
-    let trimmed = text.trim();
-    let (sign, rest) = match trimmed.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => match trimmed.strip_prefix('+') {
-            Some(rest) => ("+", rest),
-            None => ("", trimmed),
-        },
-    };
-    format!("{sign}{}", rest.trim_start())
-}
-
-fn looks_numeric(text: &str) -> bool {
-    let body = text.trim().trim_start_matches(['+', '-']).trim_start();
-    !body.is_empty()
-        && body.chars().all(|character| {
-            character.is_ascii_digit() || matches!(character, '.' | 'e' | 'E' | '+' | '-')
-        })
 }
 
 pub(crate) fn conversion_udfs() -> Vec<ScalarUDF> {

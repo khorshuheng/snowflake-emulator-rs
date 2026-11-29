@@ -8,6 +8,7 @@
 
 use datafusion::common::ScalarValue;
 
+use super::json_udf::{DecimalOutcome, parse_decimal_outcome};
 use crate::model::types::{MAX_PRECISION, MAX_SCALE};
 
 /// A Snowflake arithmetic operator whose result type is derived from its
@@ -152,7 +153,18 @@ pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
 /// answers `NUMBER(38,0)`, which is what a live account reports for `'1e40'`
 /// (and then refuses to convert the value).
 pub(crate) fn text_number_scale(text: &str) -> Option<PrecisionScale> {
-    if text != text.trim() || !is_numeric_literal(text) {
+    // A string is typed by the number it spells only when Snowflake's *string*
+    // grammar reads it as one, so the recognition is the conversion's own parser
+    // (`json_udf::parse_decimal_outcome`) rather than a second grammar: `'E'`,
+    // `'e5'` and `'1e-'` are numbers and `'1,000'` is not. A surrounding space
+    // stays the non-constant rule, because Snowflake would have to trim it at run
+    // time and the docs' default for such an argument is `NUMBER(18,5)`.
+    if text != text.trim()
+        || matches!(
+            parse_decimal_outcome(text, 0, MAX_PRECISION),
+            DecimalOutcome::Unrecognized
+        )
+    {
         return None;
     }
     let positional = match positional_number(text) {
@@ -214,34 +226,6 @@ pub(crate) enum PositionalNumber {
     /// It is an exponent literal that no `NUMBER` can hold, so Snowflake types
     /// it as `FLOAT` (`1e40`, `1e308`, `1.2e-39` all report `FLOAT`).
     Float,
-}
-
-/// Whether `text` is a plain decimal literal: optional sign, digits, optional
-/// fraction and exponent. It separates "malformed" from "too large" before a
-/// literal reaches the positional rewrite.
-pub(crate) fn is_numeric_literal(text: &str) -> bool {
-    let digits_only = |value: &str| value.chars().all(|character| character.is_ascii_digit());
-    let body = text.trim().trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (body, None),
-    };
-    if let Some(exponent) = exponent {
-        let exponent = exponent.trim_start_matches(['+', '-']);
-        if exponent.is_empty() || !digits_only(exponent) {
-            return false;
-        }
-    }
-    let mut parts = mantissa.split('.');
-    let integer = parts.next().unwrap_or("");
-    let fraction = parts.next();
-    if parts.next().is_some() || !digits_only(integer) {
-        return false;
-    }
-    match fraction {
-        Some(fraction) => digits_only(fraction) && (!integer.is_empty() || !fraction.is_empty()),
-        None => !integer.is_empty(),
-    }
 }
 
 /// Rewrite a numeric literal that uses an exponent into positional notation, so
