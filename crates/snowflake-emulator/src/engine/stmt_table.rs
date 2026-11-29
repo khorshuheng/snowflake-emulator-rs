@@ -36,22 +36,19 @@ impl Engine {
         let temporary = properties.kind == TableKind::Temporary;
         if !temporary {
             self.require_namespace(&database, &schema).await?;
-            // A table and a view cannot share a name in Snowflake.
+            // A table and a view cannot share a name in Snowflake, and a live
+            // account names the kind it found whether or not `OR REPLACE` or
+            // `IF NOT EXISTS` was stated.
             if self
                 .catalog
                 .view_definition(&database, &schema, &table)
                 .await
                 .is_some()
             {
-                return Err(EmulatorError::Sql(format!(
-                    "Object '{}' already exists as VIEW{}",
-                    table,
-                    if create.or_replace {
-                        "; drop the view first"
-                    } else {
-                        ""
-                    }
-                )));
+                return Err(EmulatorError::ObjectExistsAs {
+                    name: properties.display(&table),
+                    kind: "VIEW",
+                });
             }
         }
         // `IF NOT EXISTS` for a temporary table only looks at the temporary

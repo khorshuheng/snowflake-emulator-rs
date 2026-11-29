@@ -654,10 +654,11 @@ async fn stage_and_table_names_are_separate_namespaces() {
         .try_exec("CREATE STAGE only_stage")
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("already exists"),
-        "unexpected error: {error}"
-    );
+    // A stage duplicates only another stage, and live answers `002002 (42710)`
+    // with the object sentence rather than an object-kind one.
+    assert_eq!(error.code(), "002002", "{error}");
+    assert_eq!(error.sql_state(), "42710", "{error}");
+    assert_eq!(error.to_string(), "Object 'ONLY_STAGE' already exists.");
     harness.exec("DROP STAGE dup").await;
     let table_survives = harness.exec("SELECT COUNT(*) FROM dup").await;
     assert_eq!(rows(&table_survives), vec![vec!["2".to_string()]]);

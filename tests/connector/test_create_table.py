@@ -239,6 +239,10 @@ def test_or_replace_does_not_replace_a_view(connection):
     cursor.execute("CREATE OR REPLACE VIEW replace_view AS SELECT 1 AS a")
     with pytest.raises(snowflake.connector.errors.Error) as error:
         cursor.execute("CREATE OR REPLACE TABLE replace_view (a INT)")
+    # A name held by the other kind in the table/view namespace, as a live
+    # account reports it: `001998 (42710)` and the kind it found.
+    assert error.value.errno == 1998
+    assert error.value.sqlstate == "42710"
     assert "already exists as VIEW" in str(error.value)
     cursor.execute("SELECT * FROM replace_view")
     assert cursor.fetchall() == [(1,)]

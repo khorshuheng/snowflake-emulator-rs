@@ -96,15 +96,13 @@ impl TempStore {
         let key = normalize(table);
         if let Some(existing) = schema_provider.table(&key).await? {
             if !super::is_emulator_table(&existing) {
-                return Err(EmulatorError::Sql(format!(
-                    "Object '{}' already exists as VIEW.",
-                    properties.display(table)
-                )));
+                return Err(EmulatorError::ObjectExistsAs {
+                    name: properties.display(table),
+                    kind: "VIEW",
+                });
             }
             if !or_replace {
-                return Err(EmulatorError::TableExists(format!(
-                    "{database}.{schema}.{table}"
-                )));
+                return Err(EmulatorError::ObjectExists(properties.display(table)));
             }
             schema_provider.deregister_table(&key)?;
         }
@@ -161,15 +159,13 @@ impl TempStore {
         let key = normalize(table);
         if let Some(existing) = schema_provider.table(&key).await? {
             if !super::is_emulator_table(&existing) {
-                return Err(EmulatorError::Sql(format!(
-                    "Object '{}' already exists as VIEW.",
-                    properties.display(table)
-                )));
+                return Err(EmulatorError::ObjectExistsAs {
+                    name: properties.display(table),
+                    kind: "VIEW",
+                });
             }
             if !or_replace {
-                return Err(EmulatorError::TableExists(format!(
-                    "{database}.{schema}.{table}"
-                )));
+                return Err(EmulatorError::ObjectExists(properties.display(table)));
             }
             schema_provider.deregister_table(&key)?;
         }
@@ -225,9 +221,7 @@ impl TempStore {
             })?;
         let target_provider = self.ensure_schema(to_database, to_schema)?;
         if target_provider.table(&normalize(to_table)).await?.is_some() {
-            return Err(EmulatorError::TableExists(format!(
-                "{to_database}.{to_schema}.{to_table}"
-            )));
+            return Err(EmulatorError::ObjectExists(properties.display(to_table)));
         }
         let from_path = self.path(from_database, from_schema, from_table);
         let to_path = self.path(to_database, to_schema, to_table);

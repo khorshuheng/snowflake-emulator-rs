@@ -30,10 +30,11 @@ impl Engine {
             .view_definition(&database, &schema, &name)
             .await
             .is_some();
+        // Snowflake reports the name as the statement wrote it, which is not the
+        // folded key the catalog stores: `"MixedCase"` keeps its case here.
+        let display = crate::model::ident::display_object_last(&create.name);
         if existing_view && !(create.or_replace || create.or_alter) && !create.if_not_exists {
-            return Err(EmulatorError::Sql(format!(
-                "Object '{name}' already exists as a VIEW"
-            )));
+            return Err(EmulatorError::ObjectExists(display));
         }
         if self
             .catalog
@@ -41,9 +42,10 @@ impl Engine {
             .await
             .is_some()
         {
-            return Err(EmulatorError::Sql(format!(
-                "Object '{name}' already exists as a TABLE"
-            )));
+            return Err(EmulatorError::ObjectExistsAs {
+                name: display,
+                kind: "TABLE",
+            });
         }
         if create.if_not_exists && existing_view {
             return Ok(QueryResult::empty(

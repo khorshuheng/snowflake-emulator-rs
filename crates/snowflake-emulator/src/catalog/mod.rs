@@ -2054,15 +2054,13 @@ impl CatalogStore {
         let existing = schema_provider.table(&key).await?;
         if let Some(existing) = &existing {
             if !is_emulator_table(existing) {
-                return Err(EmulatorError::Sql(format!(
-                    "Object '{}' already exists as VIEW.",
-                    properties.display(table)
-                )));
+                return Err(EmulatorError::ObjectExistsAs {
+                    name: properties.display(table),
+                    kind: "VIEW",
+                });
             }
             if !or_replace {
-                return Err(EmulatorError::TableExists(format!(
-                    "{database}.{schema}.{table}"
-                )));
+                return Err(EmulatorError::ObjectExists(properties.display(table)));
             }
         }
         let staging =
@@ -2475,15 +2473,13 @@ impl CatalogStore {
             .await
             .is_some()
         {
-            return Err(EmulatorError::Sql(format!(
-                "Object '{to_schema}.{to_table}' already exists."
-            )));
+            // A live account answers this with the same `Object 'R5' already
+            // exists.` it gives for a table, not with `as VIEW`.
+            return Err(EmulatorError::ObjectExists(properties.display(to_table)));
         }
         let target_schema = self.schema_provider(to_database, to_schema).await?;
         if target_schema.table(&normalize(to_table)).await?.is_some() {
-            return Err(EmulatorError::TableExists(format!(
-                "{to_database}.{to_schema}.{to_table}"
-            )));
+            return Err(EmulatorError::ObjectExists(properties.display(to_table)));
         }
         let from_path = self.table_path(from_database, from_schema, from_table);
         let to_path = self.table_path(to_database, to_schema, to_table);
@@ -2866,15 +2862,13 @@ impl CatalogStore {
             if !is_emulator_table(&existing) {
                 // Snowflake keeps tables and views in one namespace and refuses to
                 // replace a view with a table, even with OR REPLACE.
-                return Err(EmulatorError::Sql(format!(
-                    "Object '{}' already exists as VIEW.",
-                    properties.display(table)
-                )));
+                return Err(EmulatorError::ObjectExistsAs {
+                    name: properties.display(table),
+                    kind: "VIEW",
+                });
             }
             if !or_replace {
-                return Err(EmulatorError::TableExists(format!(
-                    "{database}.{schema}.{table}"
-                )));
+                return Err(EmulatorError::ObjectExists(properties.display(table)));
             }
             schema_provider.deregister_table(&key)?;
             self.clear_sequences(database, schema, table);

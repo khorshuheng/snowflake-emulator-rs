@@ -562,7 +562,7 @@ impl CatalogStore {
             let mut stages = self.stage_storage().write().await;
             let entry = stages.entry(stage_key(database, schema)).or_default();
             if entry.contains_key(&key) && !or_replace {
-                return Err(EmulatorError::StageExists(definition.name.clone()));
+                return Err(EmulatorError::ObjectExists(definition.name.clone()));
             }
             entry.insert(key.clone(), definition.clone());
         }

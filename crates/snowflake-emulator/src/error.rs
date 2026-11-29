@@ -11,12 +11,13 @@ pub enum EmulatorError {
     ObjectNotFound(String),
     #[error("Object '{0}' already exists.")]
     ObjectExists(String),
+    /// A name held by a different kind of object: `CREATE VIEW t` where `t` is a
+    /// table answers `001998 (42710)` and names the kind it found, where a name
+    /// of the same kind answers `002002 (42710)` (see [`EmulatorError::ObjectExists`]).
+    #[error("Object '{name}' already exists as {kind}")]
+    ObjectExistsAs { name: String, kind: &'static str },
     #[error("Declared return type '{declared}' is incompatible with actual return type '{actual}'")]
     FunctionReturnType { declared: String, actual: String },
-    #[error("Table '{0}' already exists.")]
-    TableExists(String),
-    #[error("Stage '{0}' already exists.")]
-    StageExists(String),
     #[error("String '{value}' is too long and would be truncated")]
     TextTooLong { value: String },
     #[error("Unsupported feature: {0}")]
@@ -242,13 +243,14 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
-            Self::ObjectExists(_) => "42S01",
+            // Every duplicate object Snowflake reports — table, view, stage,
+            // sequence, function — is `42710`, not the `42S01` of a duplicate
+            // base table.
+            Self::ObjectExists(_) | Self::ObjectExistsAs { .. } => "42710",
             Self::FunctionReturnType { .. } => "42601",
             // Live Snowflake reports the length error as `100078 (22000)`.
             Self::TextTooLong { .. } => "22000",
             Self::DataFusion(error) if is_too_long(error) => "22000",
-            Self::TableExists(_) => "42S01",
-            Self::StageExists(_) => "42S01",
             Self::Unsupported(_) | Self::StatementCount { .. } => "0A000",
             Self::NumberOutOfRange(_) => "22003",
             Self::IntegerLiteralOutOfRange(_) => "42601",
@@ -300,8 +302,7 @@ impl EmulatorError {
             // The limit is enforced inside a UDF, so the error arrives wrapped in
             // a DataFusion/Delta error; recognise it rather than losing the code.
             Self::DataFusion(error) if is_too_long(error) => "100078",
-            Self::TableExists(_) => "002002",
-            Self::StageExists(_) => "002002",
+            Self::ObjectExistsAs { .. } => "001998",
             Self::Unsupported(_) => "001001",
             Self::StatementCount { .. } => "000008",
             Self::NumberOutOfRange(_) => "100046",

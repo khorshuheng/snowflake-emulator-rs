@@ -367,6 +367,62 @@ async fn clustering_key_columns_cannot_be_renamed_and_drop_clears_the_key() {
 }
 
 #[tokio::test]
+async fn duplicate_object_errors_report_snowflake_codes() {
+    // Measured on a live account: a name already held by the same kind of object
+    // is `002002 (42710) Object 'X' already exists.`, and one held by the other
+    // kind in the table/view namespace is `001998 (42710)` followed by the kind
+    // it found — no closing period, and no extra clause for `OR REPLACE`.
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE taken (a INT)").await;
+    let error = harness
+        .try_exec("CREATE TABLE taken (a INT)")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002002", "{error}");
+    assert_eq!(error.sql_state(), "42710", "{error}");
+    assert_eq!(error.to_string(), "Object 'TAKEN' already exists.");
+
+    harness.exec("CREATE VIEW held AS SELECT 1 AS x").await;
+    let error = harness
+        .try_exec("CREATE VIEW held AS SELECT 1 AS x")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002002", "{error}");
+    assert_eq!(error.to_string(), "Object 'HELD' already exists.");
+
+    // A rename onto either kind is the same duplicate-object error: the live
+    // account does not report `as VIEW` for a view.
+    harness.exec("CREATE TABLE movable (a INT)").await;
+    let error = harness
+        .try_exec("ALTER TABLE movable RENAME TO held")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002002", "{error}");
+    assert_eq!(error.sql_state(), "42710", "{error}");
+    assert_eq!(error.to_string(), "Object 'HELD' already exists.");
+
+    // A name of the other kind names the kind that holds it, whatever `OR
+    // REPLACE` or `IF NOT EXISTS` says.
+    for sql in [
+        "CREATE VIEW taken AS SELECT 1 AS x",
+        "CREATE VIEW IF NOT EXISTS taken AS SELECT 1 AS x",
+    ] {
+        let error = harness.try_exec(sql).await.unwrap_err();
+        assert_eq!(error.code(), "001998", "{sql}: {error}");
+        assert_eq!(error.sql_state(), "42710", "{sql}: {error}");
+        assert_eq!(error.to_string(), "Object 'TAKEN' already exists as TABLE");
+    }
+    for sql in [
+        "CREATE TABLE held (a INT)",
+        "CREATE OR REPLACE TABLE held (a INT)",
+    ] {
+        let error = harness.try_exec(sql).await.unwrap_err();
+        assert_eq!(error.code(), "001998", "{sql}: {error}");
+        assert_eq!(error.to_string(), "Object 'HELD' already exists as VIEW");
+    }
+}
+
+#[tokio::test]
 async fn add_column_if_not_exists_is_a_no_op_but_a_duplicate_errors() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE dup (a INT)").await;

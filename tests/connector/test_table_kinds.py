@@ -53,7 +53,7 @@ def test_second_create_of_transient_table_fails(connection):
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
         cursor.execute("CREATE TRANSIENT TABLE transient_twice (a INT)")
     assert error.value.errno == 2002
-    assert error.value.sqlstate == "42S01"
+    assert error.value.sqlstate == "42710"
     # `OR REPLACE` and `IF NOT EXISTS` keep working as in Snowflake.
     cursor.execute("CREATE OR REPLACE TRANSIENT TABLE transient_twice (a INT, b INT)")
     cursor.execute("CREATE TRANSIENT TABLE IF NOT EXISTS transient_twice (a INT)")
