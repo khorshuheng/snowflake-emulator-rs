@@ -604,10 +604,20 @@ fn alias_source_projections(query: &mut Query) {
         let SelectItem::UnnamedExpr(expr) = item else {
             continue;
         };
-        let alias = Expr::to_string(expr);
+        // A bare column is aliased to its own name, so the derived output keeps
+        // the spelling the column was created under; anything else is aliased to
+        // its text.
+        let alias = match expr {
+            Expr::Identifier(ident) => Ident::with_quote(ident.quote_style.unwrap_or('"'), &ident.value),
+            Expr::CompoundIdentifier(idents) => idents
+                .last()
+                .map(|ident| Ident::with_quote(ident.quote_style.unwrap_or('"'), &ident.value))
+                .unwrap_or_else(|| Ident::with_quote('"', Expr::to_string(expr))),
+            _ => Ident::with_quote('"', Expr::to_string(expr)),
+        };
         *item = SelectItem::ExprWithAlias {
             expr: expr.clone(),
-            alias: Ident::with_quote('"', alias),
+            alias,
         };
     }
 }
@@ -626,6 +636,12 @@ fn source_projection_names(query: &Query) -> Option<Vec<String>> {
             SelectItem::ExprWithAlias { alias, .. } => {
                 Some(Ident::with_quote(alias.quote_style.unwrap_or('"'), &alias.value).to_string())
             }
+            SelectItem::UnnamedExpr(Expr::Identifier(ident)) => Some(
+                Ident::with_quote(ident.quote_style.unwrap_or('"'), &ident.value).to_string(),
+            ),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => idents
+                .last()
+                .map(|ident| Ident::with_quote(ident.quote_style.unwrap_or('"'), &ident.value).to_string()),
             SelectItem::UnnamedExpr(expr) => {
                 Some(Ident::with_quote('"', expr.to_string()).to_string())
             }
