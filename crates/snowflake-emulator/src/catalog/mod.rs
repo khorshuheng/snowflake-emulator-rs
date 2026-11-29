@@ -169,6 +169,8 @@ pub struct SchemaSnapshot {
     pub display: String,
     /// `CREATE TRANSIENT SCHEMA`, recorded by a marker file.
     pub is_transient: bool,
+    /// Epoch millis of the `CREATE SCHEMA`, when [`CREATED_MARKER`] records it.
+    pub created_millis: Option<i64>,
     pub tables: Vec<TableSnapshot>,
     pub views: Vec<ViewDefinition>,
 }
@@ -184,6 +186,13 @@ const TRANSIENT_MARKER: &str = ".sfemu_transient";
 /// `CREATE SCHEMA "MixedSchema"` or `CREATE SCHEMA mixedSchema` created it; the
 /// stored spelling is what `SHOW SCHEMAS` and `INFORMATION_SCHEMA` report.
 const NAME_MARKER: &str = ".sfemu_name";
+
+/// Marker inside a schema directory holding the epoch millis at which the schema
+/// was created, in the same spirit as [`NAME_MARKER`]: `SHOW SCHEMAS` and
+/// `INFORMATION_SCHEMA.SCHEMATA` report it, and a schema directory created
+/// before this marker existed carries none, so its `created_on` is empty rather
+/// than the time it was first opened.
+const CREATED_MARKER: &str = ".sfemu_created";
 
 #[derive(Debug, Clone)]
 pub struct TableSnapshot {
@@ -575,6 +584,8 @@ pub struct CatalogStore {
     database_names: Arc<RwLock<HashMap<String, String>>>,
     /// `CREATE SCHEMA` stored name, keyed by `(folded database, folded schema)`.
     schema_names: Arc<RwLock<HashMap<(String, String), String>>>,
+    /// Schema creation time in epoch millis, keyed like [`Self::schema_names`].
+    schema_created: Arc<RwLock<HashMap<(String, String), i64>>>,
     /// Weak handles to every live session's temporary namespace. They are used
     /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
     temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
@@ -613,6 +624,7 @@ impl CatalogStore {
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
             database_names: Arc::new(RwLock::new(HashMap::new())),
             schema_names: Arc::new(RwLock::new(HashMap::new())),
+            schema_created: Arc::new(RwLock::new(HashMap::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
             table_locks: Arc::new(StdRwLock::new(HashMap::new())),
             txn_registry: Arc::new(TxnRegistry::default()),
@@ -1375,6 +1387,15 @@ impl CatalogStore {
                             .await
                             .insert((database.clone(), schema.clone()));
                     }
+                    if let Ok(stored) =
+                        std::fs::read_to_string(schema_entry.path().join(CREATED_MARKER))
+                        && let Ok(millis) = stored.trim().parse::<i64>()
+                    {
+                        self.schema_created
+                            .write()
+                            .await
+                            .insert((database.clone(), schema.clone()), millis);
+                    }
                     for table_entry in std::fs::read_dir(schema_entry.path())? {
                         let table_entry = table_entry?;
                         if !table_entry.file_type()?.is_dir() {
@@ -1720,10 +1741,17 @@ impl CatalogStore {
                         .cloned()
                         .unwrap_or_else(|| crate::model::types::snowflake_name(&schema_name))
                 };
+                let created_millis = self
+                    .schema_created
+                    .read()
+                    .await
+                    .get(&(database_name.clone(), schema_name.clone()))
+                    .copied();
                 schemas.push(SchemaSnapshot {
                     display: schema_display,
                     name: schema_name,
                     is_transient,
+                    created_millis,
                     tables,
                     views,
                 });
@@ -1793,6 +1821,34 @@ impl CatalogStore {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| crate::model::types::snowflake_name(&key))
+    }
+
+    /// Record the epoch millis a schema was created at, beside its directory.
+    async fn record_schema_created(
+        &self,
+        database: &str,
+        schema: &str,
+        millis: i64,
+    ) -> Result<(), EmulatorError> {
+        let keys = (normalize(database), normalize(schema));
+        let path = self.database_path(&keys.0).join(&keys.1);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join(CREATED_MARKER), millis.to_string().as_bytes())?;
+        self.schema_created.write().await.insert(keys, millis);
+        Ok(())
+    }
+
+    /// The epoch millis a schema was created at, when one was recorded.
+    ///
+    /// `None` for a schema directory that predates [`CREATED_MARKER`]: the
+    /// `created_on` of `SHOW SCHEMAS` and `INFORMATION_SCHEMA.SCHEMATA` is then
+    /// empty, which is what those surfaces report for a value they do not have.
+    pub async fn schema_created_millis(&self, database: &str, schema: &str) -> Option<i64> {
+        self.schema_created
+            .read()
+            .await
+            .get(&(normalize(database), normalize(schema)))
+            .copied()
     }
 
     /// The name a schema was created under.
@@ -1871,7 +1927,16 @@ impl CatalogStore {
         }
         let provider: Arc<dyn SchemaProvider> = Arc::new(MemorySchemaProvider::new());
         let _ = catalog.register_schema(&schema_key, Arc::clone(&provider))?;
-        std::fs::create_dir_all(self.database_path(database).join(&schema_key))?;
+        let path = self.database_path(database).join(&schema_key);
+        // A directory that already exists holds a schema created before the
+        // creation-time marker, so stamping it here would report a made-up
+        // `created_on` for it. Only a directory this call creates is recorded.
+        let is_new = !path.is_dir();
+        std::fs::create_dir_all(&path)?;
+        if is_new {
+            self.record_schema_created(database, &schema_key, now_millis())
+                .await?;
+        }
         Ok(provider)
     }
 
@@ -2983,6 +3048,10 @@ impl CatalogStore {
             .is_some();
         if removed {
             self.transient_schemas
+                .write()
+                .await
+                .remove(&(key.clone(), normalize(schema)));
+            self.schema_created
                 .write()
                 .await
                 .remove(&(key, normalize(schema)));

@@ -691,12 +691,14 @@ impl Engine {
                 history,
                 show_options,
             } => {
+                // `TERSE` passes the policy gate because the handler produces that
+                // shape, and `HISTORY` is passed through because it adds a column —
+                // so neither is the no-op `reject_history` documents.
                 show_scope::reject_output_flags(&show_scope::SCHEMAS, *terse, false, false, false)?;
-                show_scope::reject_history(*history)?;
                 // Boxed: the resolved scope and the per-table metadata give this
                 // branch a large future, and a debug build overflows the test
                 // thread's 2 MiB stack when it is inlined here.
-                Box::pin(self.show_schemas(session, show_options)).await
+                Box::pin(self.show_schemas(session, show_options, *terse, *history)).await
             }
             // Boxed, like `run_piece`: this match already holds the largest
             // future in the engine, and the session-variable arms push a debug

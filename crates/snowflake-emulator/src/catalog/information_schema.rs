@@ -682,7 +682,10 @@ impl InformationSchemaTable {
                         Value::Null,
                         Value::Null,
                         Value::Null,
-                        Value::Null,
+                        schema
+                            .created_millis
+                            .map(|millis| Value::from(millis.saturating_mul(1000)))
+                            .unwrap_or(Value::Null),
                         Value::Null,
                         Value::Null,
                     ])

@@ -64,68 +64,87 @@ pub(crate) enum DefaultScope {
     Database,
 }
 
+/// What `IN <name>`, with no object-type keyword in front of it, names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BareName {
+    /// `IN <schema_name>`, documented for tables, views, objects and stages.
+    Schema,
+    /// `IN [ DATABASE ] <db_name>`: the `DATABASE` keyword is optional
+    /// (`sql-reference/sql/show-schemas`), so a bare name is a database here.
+    Database,
+    /// The statement documents no bare form.
+    None,
+}
+
 /// The documented clause set of one `SHOW` statement.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Policy {
     pub what: &'static str,
     pub default: DefaultScope,
     pub parents: &'static [Parent],
-    /// `IN <schema_name>` without the `SCHEMA` keyword (tables and stages).
-    pub bare_schema: bool,
+    pub bare_name: BareName,
     pub starts_with: bool,
     pub limit: bool,
-    /// The statement has no `TERSE` form in the documentation.
-    pub terse: bool,
+    /// The `TERSE` column set this statement's handler can produce. `None` means
+    /// `TERSE` is either undocumented or not implemented, and the clause is
+    /// rejected by name.
+    pub terse: Option<&'static [&'static str]>,
 }
+
+/// `SHOW TERSE SCHEMAS`: `kind` and `schema_name` are part of the shape and
+/// always NULL, "because `kind` is not applicable for schemas and `schema_name`
+/// is redundant with `name`" (`sql-reference/sql/show-schemas`).
+pub(crate) const TERSE_SCHEMAS: &[&str] =
+    &["created_on", "name", "kind", "database_name", "schema_name"];
 
 pub(crate) const TABLES: Policy = Policy {
     what: "TABLES",
     default: DefaultScope::Session,
     parents: &[Parent::Account, Parent::Database, Parent::Schema],
-    bare_schema: true,
+    bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: true,
+    terse: None,
 };
 
 pub(crate) const SCHEMAS: Policy = Policy {
     what: "SCHEMAS",
     default: DefaultScope::Database,
     parents: &[Parent::Account, Parent::Database],
-    bare_schema: false,
+    bare_name: BareName::Database,
     starts_with: true,
     limit: true,
-    terse: true,
+    terse: Some(TERSE_SCHEMAS),
 };
 
 pub(crate) const DATABASES: Policy = Policy {
     what: "DATABASES",
     default: DefaultScope::Database,
     parents: &[],
-    bare_schema: false,
+    bare_name: BareName::None,
     starts_with: true,
     limit: true,
-    terse: true,
+    terse: None,
 };
 
 pub(crate) const VIEWS: Policy = Policy {
     what: "VIEWS",
     default: DefaultScope::Session,
     parents: &[Parent::Account, Parent::Database, Parent::Schema],
-    bare_schema: true,
+    bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: true,
+    terse: None,
 };
 
 pub(crate) const OBJECTS: Policy = Policy {
     what: "OBJECTS",
     default: DefaultScope::Session,
     parents: &[Parent::Account, Parent::Database, Parent::Schema],
-    bare_schema: true,
+    bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: true,
+    terse: None,
 };
 
 pub(crate) const COLUMNS: Policy = Policy {
@@ -138,16 +157,15 @@ pub(crate) const COLUMNS: Policy = Policy {
         Parent::Table,
         Parent::View,
     ],
-    bare_schema: false,
+    bare_name: BareName::None,
     starts_with: false,
     limit: false,
-    terse: false,
+    terse: None,
 };
 
-/// `SHOW [TERSE] …`: the emulator's shapes have no `created_on` column, so the
-/// `TERSE` subset cannot be produced faithfully. Rejecting it by name keeps the
-/// statement honest - answering the full shape for a `TERSE` request is the
-/// silent divergence this module exists to remove.
+/// `SHOW [TERSE] …`: a `TERSE` request for a statement whose handler has no
+/// `TERSE` shape is rejected by name, because answering the full shape instead is
+/// the silent divergence this module exists to remove.
 pub(crate) fn reject_output_flags(
     policy: &Policy,
     terse: bool,
@@ -156,9 +174,9 @@ pub(crate) fn reject_output_flags(
     external: bool,
 ) -> Result<(), EmulatorError> {
     let what = policy.what;
-    if terse && policy.terse {
+    if terse && policy.terse.is_none() {
         return Err(EmulatorError::Unsupported(format!(
-            "SHOW TERSE {what} is not implemented: the emulator's {what} shape has no created_on column"
+            "SHOW TERSE {what} is not implemented: the emulator answers only the full {what} shape"
         )));
     }
     if extended {
@@ -180,7 +198,9 @@ pub(crate) fn reject_output_flags(
 }
 
 /// `SHOW [TERSE] … [ HISTORY ]`: nothing dropped is retained (there is no
-/// `UNDROP`), so `HISTORY` adds no rows and is accepted.
+/// `UNDROP`), so `HISTORY` adds no rows and is accepted. The two statements whose
+/// shape it does change — `SCHEMAS` adds a `dropped_on` column, `DATABASES` does
+/// not — pass the flag to their handler themselves.
 pub(crate) fn reject_history(history: bool) -> Result<(), EmulatorError> {
     let _ = history;
     Ok(())
@@ -301,6 +321,26 @@ pub(crate) fn apply_limit(
     if let Some(cursor) = from {
         rows.retain(|row| row[name_index].as_str() > cursor);
     }
+    cap(rows, limit);
+}
+
+/// [`apply_limit`] for a row whose cells can be SQL NULL.
+///
+/// A row whose name cell is NULL never matches the cursor: it has no name to
+/// compare, and no `SHOW` statement emits one.
+pub(crate) fn apply_limit_nullable(
+    rows: &mut Vec<Vec<Option<String>>>,
+    name_index: usize,
+    from: Option<&str>,
+    limit: Option<usize>,
+) {
+    if let Some(cursor) = from {
+        rows.retain(|row| row[name_index].as_deref().is_some_and(|name| name > cursor));
+    }
+    cap(rows, limit);
+}
+
+fn cap<T>(rows: &mut Vec<Vec<T>>, limit: Option<usize>) {
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
@@ -330,13 +370,17 @@ pub(crate) async fn resolve(
         Some(ShowStatementInParentType::Schema) => Parent::Schema,
         Some(ShowStatementInParentType::Table) => Parent::Table,
         Some(ShowStatementInParentType::View) => Parent::View,
-        // `IN <name>`: a bare schema name, documented for TABLES and STAGES.
-        None if policy.bare_schema => Parent::Schema,
-        None => {
-            return Err(EmulatorError::Unsupported(format!(
-                "SHOW {what} IN <name> is not documented"
-            )));
-        }
+        // `IN <name>`: the keyword in front of the name is optional, and what the
+        // name denotes differs per statement.
+        None => match policy.bare_name {
+            BareName::Schema => Parent::Schema,
+            BareName::Database => Parent::Database,
+            BareName::None => {
+                return Err(EmulatorError::Unsupported(format!(
+                    "SHOW {what} IN <name> is not documented"
+                )));
+            }
+        },
     };
     if !policy.parents.contains(&parent) {
         return Err(EmulatorError::Unsupported(format!(

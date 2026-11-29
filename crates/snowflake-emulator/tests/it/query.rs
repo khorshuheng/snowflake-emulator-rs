@@ -3491,7 +3491,7 @@ async fn show_like_filters_by_name() {
         "_ matches exactly one character"
     );
     assert_eq!(
-        names(&harness.exec("SHOW SCHEMAS LIKE 'SHOW_FILTER%'").await, 0),
+        names(&harness.exec("SHOW SCHEMAS LIKE 'SHOW_FILTER%'").await, 1),
         vec!["SHOW_FILTER_SCHEMA"]
     );
     // `SHOW COLUMNS` filters `column_name`; the table comes from `IN TABLE`.
@@ -3701,7 +3701,7 @@ async fn show_in_resolves_the_named_scope() {
 
     // `SHOW SCHEMAS` defaults to the database, and `IN DATABASE` spans its schemas.
     let schemas = harness.exec("SHOW SCHEMAS IN DATABASE EMULATOR_DB").await;
-    let listed = names(&schemas, 0);
+    let listed = rows_of(&schemas, 1);
     for schema in ["PUBLIC", "OTHER", "EMPTY_S"] {
         assert!(
             listed.iter().any(|name| name == schema),
@@ -3764,7 +3764,6 @@ async fn show_output_flags_are_rejected_by_name() {
         "SHOW TERSE TABLES",
         "SHOW EXTENDED TABLES",
         "SHOW FULL TABLES",
-        "SHOW TERSE SCHEMAS",
         "SHOW TERSE DATABASES",
         "SHOW FULL COLUMNS",
     ] {
@@ -3779,6 +3778,12 @@ async fn show_output_flags_are_rejected_by_name() {
             "{sql}: {error}"
         );
     }
+    // `SHOW TERSE SCHEMAS` is the one `TERSE` shape with a handler, so it answers
+    // the documented subset instead of being rejected.
+    assert_eq!(
+        column_names(&harness.exec("SHOW TERSE SCHEMAS").await),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
     // `HISTORY` adds nothing (no dropped object is retained) and is accepted.
     assert!(harness.try_exec("SHOW TABLES HISTORY").await.is_ok());
     // `SHOW DATABASES` documents no `IN` clause.
@@ -4568,7 +4573,7 @@ async fn a_namespace_is_reported_under_the_name_it_was_created_with() {
     let reported = rows(&harness.exec("SHOW SCHEMAS IN DATABASE \"MixedDb\"").await);
     let mut names = reported
         .into_iter()
-        .map(|row| row[0].clone())
+        .map(|row| row[1].clone())
         .filter(|name| name != "INFORMATION_SCHEMA")
         .collect::<Vec<_>>();
     names.sort();
@@ -4627,8 +4632,218 @@ async fn a_namespace_is_reported_under_the_name_it_was_created_with() {
     let mut harness = harness.restart().await;
     let after = rows(&harness.exec("SHOW SCHEMAS IN DATABASE \"MixedDb\"").await);
     assert!(
-        after.iter().any(|row| row[0] == "MixedSchema"),
+        after.iter().any(|row| row[1] == "MixedSchema"),
         "the stored schema name must survive a reopen"
+    );
+}
+
+/// `SHOW SCHEMAS` answers a live account's shape: fifteen columns, in the order a
+/// live account reports them, with the session's schema marked and a real NULL
+/// wherever the emulator has no value rather than a guessed one.
+#[tokio::test]
+async fn show_schemas_reports_the_live_column_set() {
+    let mut harness = Harness::new().await;
+    let result = harness.exec("SHOW SCHEMAS").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "name",
+            "is_default",
+            "is_current",
+            "database_name",
+            "owner",
+            "comment",
+            "options",
+            "retention_time",
+            "owner_role_type",
+            "classification_profile_database",
+            "classification_profile_schema",
+            "classification_profile",
+            "object_visibility",
+            "is_nested",
+        ]
+    );
+    let rows = rows(&result);
+    let public = rows
+        .iter()
+        .find(|row| row[1] == "PUBLIC")
+        .expect("the session schema");
+    assert!(!public[0].is_empty(), "{public:?}: created_on is reported");
+    assert_eq!(public[2], "N", "is_default");
+    assert_eq!(public[3], "Y", "the session schema is the current one");
+    assert_eq!(public[4], "EMULATOR_DB", "database_name");
+    assert_eq!(public[5], "EMULATOR_USER", "owner");
+    assert_eq!(public[8], "1", "retention_time");
+    assert_eq!(public[9], "ROLE", "owner_role_type");
+    assert_eq!(
+        public[14], "false",
+        "is_nested is a string, as on a live account"
+    );
+    let info = rows
+        .iter()
+        .find(|row| row[1] == "INFORMATION_SCHEMA")
+        .expect("the information schema");
+    assert_eq!(
+        info[6], "Views describing the contents of schemas in this database",
+        "comment"
+    );
+
+    // The facets that are NULL on a live account are NULL here too: a driver
+    // distinguishes NULL from `""`, and a guessed value would be worse than none.
+    let batch = &result.batches[0];
+    assert_eq!(result.batches.len(), 1);
+    for index in 10..=13 {
+        for row in 0..batch.num_rows() {
+            assert!(
+                batch.column(index).is_null(row),
+                "column {index} must be NULL"
+            );
+        }
+    }
+    assert!(!batch.column(1).is_null(0), "a schema always has a name");
+}
+
+/// `is_current` follows the session, not the scope: the same schema is marked in
+/// `IN DATABASE` and unmarked in another database's listing.
+#[tokio::test]
+async fn show_schemas_marks_the_session_schema_only_in_its_own_database() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE current_db").await;
+    harness.exec("CREATE SCHEMA current_db.current_s").await;
+    harness.exec("USE SCHEMA current_db.current_s").await;
+
+    let flag = |result: &snowflake_emulator::model::result::QueryResult, schema: &str| {
+        rows(result)
+            .into_iter()
+            .find(|row| row[1] == schema)
+            .map(|row| row[3].clone())
+            .unwrap_or_default()
+    };
+
+    let current_database = harness.exec("SHOW SCHEMAS").await;
+    assert_eq!(flag(&current_database, "CURRENT_S"), "Y");
+    assert_eq!(flag(&current_database, "PUBLIC"), "N");
+    assert_eq!(
+        flag(
+            &harness.exec("SHOW SCHEMAS IN DATABASE current_db").await,
+            "CURRENT_S"
+        ),
+        "Y",
+        "IN DATABASE keeps the session marker"
+    );
+    assert_eq!(
+        flag(
+            &harness.exec("SHOW SCHEMAS IN DATABASE emulator_db").await,
+            "PUBLIC"
+        ),
+        "N",
+        "another database's schemas are not current"
+    );
+
+    harness.exec("USE SCHEMA current_db.public").await;
+    let moved = harness.exec("SHOW SCHEMAS").await;
+    assert_eq!(flag(&moved, "PUBLIC"), "Y");
+    assert_eq!(flag(&moved, "CURRENT_S"), "N");
+}
+
+/// `SHOW TERSE SCHEMAS` is the documented five-column subset, with `kind` and
+/// `schema_name` NULL because they do not apply to a schema
+/// (`sql-reference/sql/show-schemas`, `TERSE`).
+#[tokio::test]
+async fn show_terse_schemas_reports_the_five_column_shape() {
+    let mut harness = Harness::new().await;
+    let result = harness.exec("SHOW TERSE SCHEMAS").await;
+    assert_eq!(
+        column_names(&result),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
+    assert_eq!(result.batches.len(), 1);
+    let batch = &result.batches[0];
+    for row in 0..batch.num_rows() {
+        assert!(batch.column(2).is_null(row), "kind is NULL");
+        assert!(batch.column(4).is_null(row), "schema_name is NULL");
+        assert!(!batch.column(1).is_null(row), "every schema has a name");
+        assert!(!batch.column(3).is_null(row), "every schema has a database");
+    }
+    // `HISTORY` adds no column to the TERSE shape, as on a live account.
+    assert_eq!(
+        column_names(&harness.exec("SHOW TERSE SCHEMAS HISTORY").await),
+        column_names(&result)
+    );
+}
+
+/// `HISTORY` widens the shape by a `dropped_on` column after `retention_time` and
+/// adds no rows: the emulator retains no dropped schema version.
+#[tokio::test]
+async fn show_schemas_history_reports_a_null_dropped_on() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA history_s").await;
+    harness.exec("DROP SCHEMA history_s").await;
+    let result = harness.exec("SHOW SCHEMAS HISTORY").await;
+    let names = column_names(&result);
+    assert_eq!(
+        names.len(),
+        column_names(&harness.exec("SHOW SCHEMAS").await).len() + 1
+    );
+    assert_eq!(names[9], "dropped_on", "{names:?}");
+    assert_eq!(result.batches.len(), 1);
+    for row in 0..result.batches[0].num_rows() {
+        assert!(
+            result.batches[0].column(9).is_null(row),
+            "an active schema has no dropped_on"
+        );
+    }
+    assert!(
+        rows(&result).iter().all(|row| row[1] != "HISTORY_S"),
+        "a dropped schema is not part of the active rows"
+    );
+}
+
+/// `IN [ DATABASE ] <db_name>`: the keyword is optional (`show-schemas`), so a
+/// bare name is a database here — unlike `SHOW TABLES IN <name>`, where it names
+/// a schema.
+#[tokio::test]
+async fn show_schemas_reads_a_bare_name_as_a_database() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE bare_db").await;
+    harness.exec("CREATE SCHEMA bare_db.bare_s").await;
+    let bare = rows(&harness.exec("SHOW SCHEMAS IN bare_db").await);
+    assert_eq!(
+        bare,
+        rows(&harness.exec("SHOW SCHEMAS IN DATABASE bare_db").await),
+        "the bare form is the documented shorthand"
+    );
+    assert!(bare.iter().any(|row| row[1] == "BARE_S"), "{bare:?}");
+    let error = harness
+        .try_exec("SHOW SCHEMAS IN nosuch_db")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a bare name must be validated"))
+        .to_string();
+    assert!(error.contains("does not exist"), "{error}");
+}
+
+/// A schema's creation time is read back from its sidecar, so it does not move
+/// when the storage is reopened.
+#[tokio::test]
+async fn a_schema_creation_time_survives_a_restart() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA stamped_s").await;
+    async fn created_on(harness: &mut Harness) -> String {
+        rows(&harness.exec("SHOW SCHEMAS").await)
+            .into_iter()
+            .find(|row| row[1] == "STAMPED_S")
+            .map(|row| row[0].clone())
+            .unwrap_or_default()
+    }
+    let before = created_on(&mut harness).await;
+    assert!(!before.is_empty(), "CREATE SCHEMA records created_on");
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        created_on(&mut harness).await,
+        before,
+        "created_on is read back, not re-stamped"
     );
 }
 

@@ -378,16 +378,28 @@ impl Engine {
         Ok(string_result(StatementKind::Show, &["name"], rows))
     }
 
+    /// `SHOW [TERSE] SCHEMAS [ HISTORY ] [ LIKE ] [ IN … ] [ STARTS WITH ]
+    /// [ LIMIT n [ FROM ] ]` (`sql-reference/sql/show-schemas`).
+    ///
+    /// The column set, its order and its NULLs are a live account's. `is_current`
+    /// marks the session's schema whichever scope listed it, and the facets the
+    /// emulator does not model — `classification_profile*`, `object_visibility`,
+    /// and `kind`/`schema_name` in `TERSE`, which are documented as always NULL —
+    /// are reported as NULL rather than invented. `dropped_on` joins the shape
+    /// under `HISTORY`; no dropped schema is retained, so it is NULL on every row.
     pub(crate) async fn show_schemas(
         &self,
         session: &Session,
         options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+        terse: bool,
+        history: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let policy = &show_scope::SCHEMAS;
         let filters = show_scope::filters(policy, options)?;
         let scope = show_scope::resolve(self, session, options, policy).await?;
-        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
         for database in self.scoped_databases(&scope).await {
+            let database_name = self.catalog.database_display(&database).await;
             for schema in self.scoped_schemas(&scope, &database).await {
                 // The names the namespaces were created under: an unquoted
                 // identifier is stored upper-cased and a quoted one as written.
@@ -398,16 +410,92 @@ impl Engine {
                 if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
                     continue;
                 }
-                rows.push(vec![name, self.catalog.database_display(&database).await]);
+                // `created_on` is a TIMESTAMP_LTZ like every other SHOW timestamp.
+                let created_on = self
+                    .catalog
+                    .schema_created_millis(&database, &schema)
+                    .await
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| show_timestamp(time, &session.timezone));
+                let name = Some(name);
+                if terse {
+                    rows.push(vec![
+                        created_on,
+                        name,
+                        None, // kind
+                        Some(database_name.clone()),
+                        None, // schema_name
+                    ]);
+                    continue;
+                }
+                // A live account reports `is_default = 'N'` for every schema, and
+                // `is_current = 'Y'` for the session's own.
+                let is_current = database.eq_ignore_ascii_case(&session.database)
+                    && schema.eq_ignore_ascii_case(&session.schema);
+                let mut row = vec![
+                    created_on,
+                    name,
+                    Some("N".to_string()), // is_default
+                    Some(if is_current { "Y" } else { "N" }.to_string()),
+                    Some(database_name.clone()),
+                    // A schema is owned by the user who created it, not by a role.
+                    Some("EMULATOR_USER".to_string()),
+                    Some(
+                        if schema.eq_ignore_ascii_case("information_schema") {
+                            "Views describing the contents of schemas in this database"
+                        } else {
+                            ""
+                        }
+                        .to_string(),
+                    ),
+                    Some(String::new()),   // options
+                    Some("1".to_string()), // retention_time
+                ];
+                if history {
+                    row.push(None); // dropped_on
+                }
+                row.extend([
+                    Some("ROLE".to_string()),  // owner_role_type
+                    None,                      // classification_profile_database
+                    None,                      // classification_profile_schema
+                    None,                      // classification_profile
+                    None,                      // object_visibility
+                    Some("false".to_string()), // is_nested
+                ]);
+                rows.push(row);
             }
         }
-        rows.sort_by(|a, b| (&a[1], &a[0]).cmp(&(&b[1], &b[0])));
-        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
-        Ok(string_result(
-            StatementKind::Show,
-            &["name", "database_name"],
-            rows,
-        ))
+        // Documented order: lexicographic by database, then by schema name.
+        rows.sort_by(|a, b| (&a[4], &a[1]).cmp(&(&b[4], &b[1])));
+        show_scope::apply_limit_nullable(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        let names: Vec<&str> = if terse {
+            show_scope::TERSE_SCHEMAS.to_vec()
+        } else {
+            let mut names = vec![
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "database_name",
+                "owner",
+                "comment",
+                "options",
+                "retention_time",
+            ];
+            if history {
+                names.push("dropped_on");
+            }
+            names.extend([
+                "owner_role_type",
+                "classification_profile_database",
+                "classification_profile_schema",
+                "classification_profile",
+                "object_visibility",
+                "is_nested",
+            ]);
+            names
+        };
+        Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
     pub(crate) async fn show_columns(
