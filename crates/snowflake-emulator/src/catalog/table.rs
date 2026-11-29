@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,8 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
-    BinaryExpr, Cast, Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableType,
+    BinaryExpr, Cast, Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown,
+    TableType,
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column as PhysicalColumn};
@@ -24,13 +26,21 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion::prelude::SessionContext;
+use deltalake::protocol::SaveMode;
 use deltalake::{DeltaTable, DeltaTableBuilder};
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use url::Url;
 
 use crate::catalog::{ConstraintKind, TableProperties};
 use crate::error::EmulatorError;
 use crate::model::types::{DeclaredColumn, SnowflakeType};
+
+/// Target size of one data file, for a write large enough to be split.
+///
+/// Compaction aims the same number, so a table settles at `bytes / this` files
+/// rather than at one file per commit.
+const TARGET_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MappingKind {
@@ -341,7 +351,7 @@ impl SnowflakeTable {
     }
 
     pub async fn load_delta_table(&self) -> Result<DeltaTable, EmulatorError> {
-        Ok(self.load_delta().await?)
+        Ok((*self.load_delta().await?).clone())
     }
 
     /// Undo every commit after `version` by restoring that version.
@@ -353,20 +363,56 @@ impl SnowflakeTable {
         if table.version().unwrap_or(0) <= version {
             return Ok(());
         }
-        let (_table, _metrics) = table.restore().with_version_to_restore(version).await?;
+        let (restored, _metrics) = (*table)
+            .clone()
+            .restore()
+            .with_version_to_restore(version)
+            .await?;
+        self.remember_after_write(restored);
         Ok(())
     }
 
-    async fn load_delta(&self) -> DfResult<DeltaTable> {
-        let url = Url::from_file_path(&self.path).map_err(|_| {
-            DataFusionError::Plan(format!("cannot convert {:?} to a file URL", self.path))
-        })?;
-        let builder = DeltaTableBuilder::from_url(url).map_err(DataFusionError::from)?;
-        let builder = match self.version {
-            Some(version) => builder.with_version(version),
-            None => builder,
-        };
-        builder.load().await.map_err(DataFusionError::from)
+    /// The Delta table this provider reads, newest snapshot first.
+    ///
+    /// The handle is shared through [`crate::catalog::snapshots`] rather than
+    /// re-read, so the cost of a statement does not grow with the number of commits
+    /// the table has taken.
+    ///
+    /// A historical version is never shared — the provider that reads one is built
+    /// per Time Travel statement and its version never moves.
+    async fn load_delta(&self) -> DfResult<Arc<DeltaTable>> {
+        match self.version {
+            None => crate::catalog::snapshots::current(&self.path)
+                .await
+                .map_err(DataFusionError::from),
+            Some(version) => {
+                let url = Url::from_file_path(&self.path).map_err(|_| {
+                    DataFusionError::Plan(format!("cannot convert {:?} to a file URL", self.path))
+                })?;
+                let builder = DeltaTableBuilder::from_url(url).map_err(DataFusionError::from)?;
+                let table = builder
+                    .with_version(version)
+                    .load()
+                    .await
+                    .map_err(DataFusionError::from)?;
+                Ok(Arc::new(table))
+            }
+        }
+    }
+
+    /// Adopt the snapshot a write through this provider just produced.
+    pub fn remember_after_write(&self, table: DeltaTable) {
+        crate::catalog::snapshots::remember(&self.path, table);
+    }
+
+    /// Forget the snapshot for this table's directory, so the next statement
+    /// reloads it.
+    ///
+    /// For a directory that changed under a provider that is still registered: a
+    /// transaction commit publishes the staged copy over the table the provider
+    /// was reading.
+    pub fn forget_snapshot(&self) {
+        crate::catalog::snapshots::forget(&self.path);
     }
 
     /// The Delta version this provider reads (`None` = the newest one).
@@ -449,18 +495,19 @@ impl SnowflakeTable {
     /// Delete data files no longer referenced by a version inside the retention
     /// window, the way Snowflake expires Time Travel history.
     pub async fn vacuum(&self) -> Result<(), EmulatorError> {
-        let delta = self.load_delta().await?;
+        let delta = (*self.load_delta().await?).clone();
         self.vacuum_table(delta).await
     }
 
     /// Vacuum using a handle the caller already loaded.
     async fn vacuum_table(&self, delta: DeltaTable) -> Result<(), EmulatorError> {
         let retention = self.retention();
-        delta
+        let (table, _metrics) = delta
             .vacuum()
             .with_retention_period(retention)
             .await
             .map_err(|error| EmulatorError::Sql(format!("vacuum failed for table: {error}")))?;
+        self.remember_after_write(table);
         Ok(())
     }
 
@@ -473,10 +520,17 @@ impl SnowflakeTable {
     /// (`time_travel::check_retention`).
     pub async fn refresh_stats(&self) -> Result<(), EmulatorError> {
         let delta = self.load_delta().await?;
-        if let Some(stats) = crate::catalog::stats_from_table(&delta) {
-            crate::catalog::write_stats(self.path(), &stats);
-        }
+        self.refresh_stats_of(&delta);
         Ok(())
+    }
+
+    /// Refresh the statistics sidecar from a snapshot the caller already holds.
+    fn refresh_stats_of(&self, delta: &DeltaTable) {
+        if let Some(version) = delta.version()
+            && let Some(stats) = crate::catalog::stats_from_table(delta)
+        {
+            crate::catalog::write_stats(self.path(), version, &stats);
+        }
     }
 
     fn time_columns(&self) -> HashSet<String> {
@@ -505,6 +559,48 @@ impl SnowflakeTable {
             other => Ok(Transformed::no(other)),
         })?;
         Ok(transformed.data)
+    }
+
+    /// Predicates the storage layer can prune with, in storage terms.
+    ///
+    /// A predicate made of columns, literals and comparisons is handed down: the
+    /// Delta scan turns it into a statistics filter, so files and row groups that
+    /// cannot match are never read. Anything else is dropped — the emulator
+    /// rewrites SQL functions to its own UDFs (`sf_str_…`, `sf_dt_…`), which the
+    /// storage layer cannot plan, and a predicate that fails to plan there would
+    /// fail the statement that merely filtered on it.
+    fn storage_filters(&self, filters: &[Expr]) -> Vec<Expr> {
+        let time_columns = self.time_columns();
+        filters
+            .iter()
+            .filter(|filter| is_storage_predicate(filter))
+            .filter_map(|filter| {
+                let expr = self.to_storage_names(filter.clone())?;
+                self.to_storage_expr(expr, &time_columns).ok()
+            })
+            .collect()
+    }
+
+    /// Rename the planner's columns to the names the storage holds them under.
+    fn to_storage_names(&self, expr: Expr) -> Option<Expr> {
+        let transformed = expr
+            .transform(|expr| {
+                Ok(match expr {
+                    Expr::Column(column) => {
+                        let storage_name = self
+                            .mappings
+                            .iter()
+                            .find(|mapping| mapping.user_name == column.name)
+                            .map_or(column.name.clone(), |mapping| mapping.storage_name.clone());
+                        Transformed::yes(Expr::Column(datafusion::common::Column::from_name(
+                            storage_name,
+                        )))
+                    }
+                    other => Transformed::no(other),
+                })
+            })
+            .ok()?;
+        Some(transformed.data)
     }
 
     fn planner_projection(&self, projection: Option<&Vec<usize>>) -> Vec<usize> {
@@ -790,7 +886,7 @@ impl TableProvider for SnowflakeTable {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let table = self.load_delta().await?;
@@ -806,8 +902,12 @@ impl TableProvider for SnowflakeTable {
                 storage_projection.push(hidden.storage_index);
             }
         }
+        // Predicates the storage layer can prune with are handed down; the rest
+        // stay with DataFusion (it re-applies every one of them, because
+        // `supports_filters_pushdown` reports them as inexact).
+        let filters = self.storage_filters(filters);
         let scan = provider
-            .scan(state, Some(&storage_projection), &[], limit)
+            .scan(state, Some(&storage_projection), &filters, limit)
             .await?;
         let expressions = planner_indices
             .iter()
@@ -857,9 +957,6 @@ impl TableProvider for SnowflakeTable {
         // `CHECK` expressions are written against the planner's columns, so they
         // are compiled and evaluated before the storage projection.
         let input = self.check_constraints(state, input).await?;
-        let table = self.load_delta().await?;
-        table.update_datafusion_session(state)?;
-        let provider = table.table_provider().build().await?;
         let expressions = self
             .mappings
             .iter()
@@ -922,7 +1019,33 @@ impl TableProvider for SnowflakeTable {
         } else {
             Arc::new(TextLengthCheckExec::new(projected, limits))
         };
-        provider.insert_into(state, projected, insert_op).await
+        let save_mode = match insert_op {
+            InsertOp::Append => SaveMode::Append,
+            InsertOp::Overwrite => SaveMode::Overwrite,
+            InsertOp::Replace => {
+                return Err(DataFusionError::Plan(
+                    "Replace operation is not supported for an emulator table".to_string(),
+                ));
+            }
+        };
+        // The rows are committed here instead of through the Delta data source's
+        // sink, for two reasons that both show up as a per-statement cost that grew
+        // with the table's commit count: the sink commits with
+        // `CommitBuilder::default()`, which passes no commit properties, so the
+        // post-commit hook that writes a checkpoint never runs; and it does not hand
+        // back the new snapshot, so the provider had to reload the whole transaction
+        // log to answer the next statement.
+        //
+        // The plan stays a *child* of the write node. Holding it inside a future
+        // instead would hide it from DataFusion's distribution pass, and the input of
+        // a write has to be coalesced: a `UNION DISTINCT` plans to a hash-partitioned
+        // final aggregate whose partitions each hold their own groups, so reading it
+        // partition by partition and concatenating writes one row per partition.
+        Ok(Arc::new(DeltaWriteExec::new(
+            projected,
+            self.clone(),
+            save_mode,
+        )))
     }
 
     async fn delete_from(
@@ -930,7 +1053,7 @@ impl TableProvider for SnowflakeTable {
         state: &dyn Session,
         filters: Vec<Expr>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let table = self.load_delta().await?;
+        let table = (*self.load_delta().await?).clone();
         table.update_datafusion_session(state)?;
         let time_columns = self.time_columns();
         let filters = filters
@@ -939,12 +1062,14 @@ impl TableProvider for SnowflakeTable {
             .collect::<DfResult<Vec<_>>>()?;
         let predicate = combine_filters(filters);
         let session = delta_session();
+        let table_provider = self.clone();
         let future: BoxFuture<'static, DfResult<u64>> = Box::pin(async move {
             let mut builder = table.delete().with_session_state(session);
             if let Some(predicate) = predicate {
                 builder = builder.with_predicate(predicate);
             }
-            let (_, metrics) = builder.await.map_err(DataFusionError::from)?;
+            let (committed, metrics) = builder.await.map_err(DataFusionError::from)?;
+            table_provider.remember_after_write(committed);
             Ok(metrics.num_deleted_rows.unwrap_or(0) as u64)
         });
         Ok(Arc::new(DeltaMutationExec::new(future)))
@@ -959,7 +1084,7 @@ impl TableProvider for SnowflakeTable {
         // Validate the new row values before the Delta commit, so a constraint
         // violation leaves the table untouched.
         self.validate_update(state, &filters, &assignments).await?;
-        let table = self.load_delta().await?;
+        let table = (*self.load_delta().await?).clone();
         table.update_datafusion_session(state)?;
         let time_columns = self.time_columns();
         let filters = filters
@@ -980,6 +1105,7 @@ impl TableProvider for SnowflakeTable {
             })
             .collect::<DfResult<Vec<_>>>()?;
         let session = delta_session();
+        let table_provider = self.clone();
         let future: BoxFuture<'static, DfResult<u64>> = Box::pin(async move {
             let mut builder = table.update().with_session_state(session);
             if let Some(predicate) = predicate {
@@ -988,10 +1114,65 @@ impl TableProvider for SnowflakeTable {
             for (column, expression) in assignments {
                 builder = builder.with_update(column, expression);
             }
-            let (_, metrics) = builder.await.map_err(DataFusionError::from)?;
+            let (committed, metrics) = builder.await.map_err(DataFusionError::from)?;
+            table_provider.remember_after_write(committed);
             Ok(metrics.num_updated_rows as u64)
         });
         Ok(Arc::new(DeltaMutationExec::new(future)))
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        // The Delta scan prunes files and row groups from the statistics it keeps,
+        // so a predicate made of columns, literals and comparisons is offered to
+        // it. It is reported as inexact because DataFusion applies it as well — a
+        // predicate the storage layer cannot use therefore costs nothing and is
+        // never the only thing standing between a row and the result.
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+}
+
+/// Commit `batches` as new data files and adopt the snapshot it produced.
+///
+/// Committing here rather than through the Delta data source's sink is what makes
+/// the commit properties apply: they are what makes the post-commit hook write a
+/// checkpoint, and the checkpoint is what keeps a statement from replaying the
+/// transaction log from its first version.
+impl SnowflakeTable {
+    async fn commit_batches(&self, batches: Vec<RecordBatch>, mode: SaveMode) -> DfResult<u64> {
+        if batches.is_empty() {
+            // A statement that wrote no rows commits nothing: an empty append would
+            // move the table's version for a statement that changed nothing.
+            // `INSERT OVERWRITE` is rewritten to `TRUNCATE` + `INSERT` before it
+            // reaches the planner, so the only overwrite that can arrive empty still
+            // has to remove what it replaced.
+            if mode == SaveMode::Append {
+                return Ok(0);
+            }
+            let table = (*self.load_delta().await?).clone();
+            let (committed, _metrics) = table.delete().await?;
+            self.refresh_stats_of(&committed);
+            self.remember_after_write(committed);
+            return Ok(0);
+        }
+        let written = batches
+            .iter()
+            .map(|batch| batch.num_rows() as u64)
+            .sum::<u64>();
+        let table = (*self.load_delta().await?).clone();
+        let committed = table
+            .write(batches)
+            .with_save_mode(mode)
+            .with_commit_properties(crate::catalog::commit_properties())
+            .with_target_file_size(NonZeroU64::new(TARGET_FILE_SIZE))
+            .await?;
+        // The statistics sidecar describes the snapshot this write produced, so it
+        // is refreshed from the handle rather than by loading the table again.
+        self.refresh_stats_of(&committed);
+        self.remember_after_write(committed);
+        Ok(written)
     }
 }
 
@@ -1003,6 +1184,43 @@ fn combine_filters(filters: Vec<Expr>) -> Option<Expr> {
             right: Box::new(right),
         })
     })
+}
+
+/// Whether every node of `expr` is something the Delta scan can prune with.
+///
+/// A function call is not: the emulator rewrites Snowflake functions to its own
+/// UDFs (`sf_str_…`, `sf_dt_…`, …), and handing one of those to the storage layer
+/// would turn a filter it merely does not optimise into a statement that fails to
+/// plan.
+fn is_storage_predicate(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+
+    let mut plain = true;
+    let _ = expr.apply(|node| {
+        plain &= matches!(
+            node,
+            Expr::Column(_)
+                | Expr::Literal(..)
+                | Expr::BinaryExpr(_)
+                | Expr::Not(_)
+                | Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+                | Expr::IsTrue(_)
+                | Expr::IsFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::InList(_)
+                | Expr::Between(_)
+                | Expr::Cast(_)
+                | Expr::TryCast(_)
+                | Expr::Like(_)
+                | Expr::SimilarTo(_)
+        );
+        Ok(TreeNodeRecursion::Continue)
+    });
+    plain
 }
 
 fn delta_session() -> Arc<dyn Session> {
@@ -1341,6 +1559,130 @@ impl ExecutionPlan for CheckConstraintExec {
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, checked)))
+    }
+}
+
+/// Commits the rows of its child plan, in one stream, as new data files.
+///
+/// The child stays a child so DataFusion enforces the distribution a write needs:
+/// a single partition. Its partitions are not interchangeable — a `UNION DISTINCT`
+/// plans to a hash-partitioned final aggregate whose partitions each hold their own
+/// groups — so consuming them independently would commit one row per partition.
+struct DeltaWriteExec {
+    input: Arc<dyn ExecutionPlan>,
+    table: SnowflakeTable,
+    mode: SaveMode,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl DeltaWriteExec {
+    fn new(input: Arc<dyn ExecutionPlan>, table: SnowflakeTable, mode: SaveMode) -> Self {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::UInt64,
+            false,
+        )]));
+        let properties = PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        );
+        Self {
+            input,
+            table,
+            mode,
+            schema,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl fmt::Debug for DeltaWriteExec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeltaWriteExec")
+    }
+}
+
+impl DisplayAs for DeltaWriteExec {
+    fn fmt_as(&self, _type: DisplayFormatType, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeltaWriteExec")
+    }
+}
+
+impl ExecutionPlan for DeltaWriteExec {
+    fn name(&self) -> &str {
+        "DeltaWriteExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn required_input_distribution(&self) -> Vec<datafusion::physical_plan::Distribution> {
+        vec![datafusion::physical_plan::Distribution::SinglePartition]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn PhysicalExpr>,
+        ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> DfResult<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let input = children.pop().ok_or_else(|| {
+            DataFusionError::Internal("DeltaWriteExec needs one child".to_string())
+        })?;
+        Ok(Arc::new(DeltaWriteExec::new(
+            input,
+            self.table.clone(),
+            self.mode,
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "DeltaWriteExec has one partition, asked for {partition}"
+            )));
+        }
+        let mut stream = self.input.execute(0, context)?;
+        let table = self.table.clone();
+        let mode = self.mode;
+        let schema = Arc::clone(&self.schema);
+        let counted = async move {
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                batches.push(batch?);
+            }
+            let written = table.commit_batches(batches, mode).await?;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt64Array::from(vec![written]))],
+            )
+            .map_err(DataFusionError::from)?;
+            Ok::<RecordBatch, DataFusionError>(batch)
+        };
+        let batches = futures::stream::once(counted);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            batches,
+        )))
     }
 }
 

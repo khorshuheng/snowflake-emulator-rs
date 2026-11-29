@@ -29,5 +29,6 @@ mod scenarios;
 mod session;
 mod session_variables;
 mod stage;
+mod storage;
 mod transactions;
 mod udf;

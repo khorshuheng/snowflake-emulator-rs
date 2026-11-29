@@ -184,6 +184,24 @@ impl TxnStore {
         Ok(())
     }
 
+    /// The tables this transaction has staged, in name order.
+    ///
+    /// A commit replaces each table's directory with the staged copy, so the
+    /// snapshot a registered provider remembers for that table no longer
+    /// describes what is on disk; the caller drops it by name once the commit is
+    /// done.
+    pub fn staged_keys(&self) -> Vec<(String, String, String)> {
+        let mut keys = self
+            .staged
+            .read()
+            .expect("transaction map is not poisoned")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
     /// Publish every staged table.
     ///
     /// Tables are published in name order so two runs behave the same. A table

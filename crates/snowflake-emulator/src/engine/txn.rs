@@ -586,7 +586,10 @@ impl Engine {
                         ));
                     };
                     let delta = table_provider.load_delta_table().await?;
-                    let (_, metrics) = delta.delete().await?;
+                    let (committed, metrics) = delta.delete().await?;
+                    // The rows are gone as of this snapshot; the next statement must
+                    // not read the one before it.
+                    table_provider.remember_after_write(committed);
                     deleted += metrics.num_deleted_rows.unwrap_or(0) as u64;
                 }
                 Ok(QueryResult::dml(

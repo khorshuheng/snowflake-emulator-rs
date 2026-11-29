@@ -845,7 +845,11 @@ impl Engine {
             .map(|field| crate::catalog::delta_struct_field(&field))
             .collect::<Result<Vec<_>, _>>()?;
         if !fields.is_empty() {
-            let _ = delta.add_columns().with_fields(fields).await?;
+            let committed = delta.add_columns().with_fields(fields).await?;
+            // The added column exists as of this snapshot; a provider that keeps
+            // reading the one before it would project a column the data files do
+            // not have.
+            crate::catalog::snapshots::remember(&path, committed);
         }
         self.catalog.persist_column_types(&path, &columns).await;
         let replacement =
