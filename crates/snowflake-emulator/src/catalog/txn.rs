@@ -1282,6 +1282,22 @@ impl TxnRegistry {
         }
     }
 
+    /// Whether a transaction or a statement currently holds `table`.
+    ///
+    /// The maintenance pass asks this before it rewrites a table. It takes no
+    /// claim of its own — only the statement-scoped lock, which is free between
+    /// the statements of an open transaction — so a table that transaction has
+    /// staged looks idle to it. Compacting one would commit a version under the
+    /// staged copy, and the transaction's commit would then find the table moved
+    /// on and fail.
+    pub fn is_held(&self, key: &TableKey) -> bool {
+        self.held
+            .lock()
+            .expect("table holds are not poisoned")
+            .holds
+            .contains_key(key)
+    }
+
     fn release(&self, key: &TableKey) {
         self.held
             .lock()

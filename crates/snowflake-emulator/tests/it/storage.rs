@@ -217,3 +217,46 @@ async fn a_maintenance_pass_skips_a_table_in_use() {
     assert_eq!(report.busy, 1);
     assert_eq!(report.compacted, 0);
 }
+
+/// A transaction's claim is what keeps the pass off its table between its
+/// statements: the statement lock is free there, so a pass that asked only the
+/// lock would compact the table, and the transaction's `COMMIT` would then fail
+/// because its staged copy was no longer the table it took.
+#[tokio::test]
+async fn a_maintenance_pass_leaves_an_open_transactions_table_alone() {
+    let mut harness = Harness::new().await;
+    exec(&mut harness, "CREATE TABLE held (id INT)").await;
+    for id in 0..20 {
+        exec(&mut harness, &format!("INSERT INTO held VALUES ({id})")).await;
+    }
+    let engine = harness.engine();
+    let mut other = harness.second_session();
+    exec_on(&engine, &mut other, "BEGIN").await;
+    exec_on(&engine, &mut other, "DELETE FROM held WHERE id = 0").await;
+
+    let config = MaintenanceConfig {
+        min_files: 4,
+        ..MaintenanceConfig::default()
+    };
+    // The transaction has finished its statement, so nothing holds the
+    // statement lock; only the claim it took when it staged the table remains.
+    let report = maintenance::sweep(&harness.catalog(), &config).await;
+
+    // The commit is the assertion that matters: a pass that compacted the table
+    // leaves the staged copy behind the table's new version, and this answers
+    // "was written by another session".
+    exec_on(&engine, &mut other, "COMMIT").await;
+    assert_eq!(
+        select_all(&mut harness, "held").await.len(),
+        19,
+        "the transaction's delete must survive a maintenance pass"
+    );
+    assert_eq!(
+        report.busy, 1,
+        "the transaction's claim should have kept the pass off the table: {report:?}"
+    );
+    assert_eq!(
+        report.compacted, 0,
+        "the pass must not commit a version under a staged copy: {report:?}"
+    );
+}

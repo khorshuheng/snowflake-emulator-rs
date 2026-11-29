@@ -11,9 +11,9 @@
 //! whole table, and the emulator's write path is already the slowest thing it does.
 //!
 //! What a pass may touch is bounded in three ways, so a tick cannot stall the
-//! server: a table a statement holds is skipped rather than waited for, a table
-//! with fewer files than it takes to be worth rewriting is left alone, and a tick
-//! examines at most `tables_per_tick` tables.
+//! server: a table a statement or an open transaction holds is skipped rather
+//! than waited for, a table with fewer files than it takes to be worth rewriting
+//! is left alone, and a tick examines at most `tables_per_tick` tables.
 //!
 //! Deleting the files compaction replaced is *not* possible for a week: Delta
 //! refuses a retention shorter than `168` hours (the Time Travel history may still
@@ -29,7 +29,9 @@ use std::sync::Arc;
 use deltalake::DeltaTable;
 use deltalake::kernel::transaction::CommitProperties;
 
-use crate::catalog::{CatalogStore, commit_properties, snapshots, stats_from_table, write_stats};
+use crate::catalog::{
+    CatalogStore, commit_properties, snapshots, stats_from_table, table_key, write_stats,
+};
 use crate::config::MaintenanceConfig;
 use crate::error::EmulatorError;
 
@@ -43,7 +45,7 @@ pub struct SweepReport {
     pub examined: usize,
     /// Tables it compacted.
     pub compacted: usize,
-    /// Tables it skipped because a statement held them.
+    /// Tables it skipped because a statement or a transaction held them.
     pub busy: usize,
     /// Tables whose maintenance failed (a commit conflict, a broken directory).
     pub failed: usize,
@@ -99,6 +101,21 @@ pub async fn sweep(catalog: &CatalogStore, config: &MaintenanceConfig) -> SweepR
                     report.busy += 1;
                     continue;
                 };
+                // The statement lock alone does not answer whether the table is in
+                // use: it is free between the statements of an open transaction,
+                // whose staged copy a compaction would commit under, and whose
+                // commit would then fail on finding the table moved on. The claim
+                // is the transaction's for its whole life, so ask it too. Doing so
+                // after the lock keeps the answer settled for this pass: a claim
+                // taken from here on belongs to a statement now waiting for the
+                // lock, and it stages from the version this pass commits.
+                if catalog
+                    .txn_registry()
+                    .is_held(&table_key(&database, &schema, &table))
+                {
+                    report.busy += 1;
+                    continue;
+                }
                 let path = catalog.table_path(&database, &schema, &table);
                 match maintain(&path, config).await {
                     Ok(true) => report.compacted += 1,
