@@ -447,6 +447,13 @@ one that can observe it:
 - **`tests/connector/test_string_functions.py`** — the wire half: `charLength`,
   `logicalType` and the Arrow schema, which an in-process test cannot see.
 
+A literal also crosses the AST → SQL-text boundary on its way to the planner, and
+that half is covered next to the code that re-encodes it: `str_lex` pins the
+re-encoding and `Display`'s own convention (with the real `Display`, not a model
+of it), `json_rewrite` checks that a path segment decodes back to the key it was
+built from, and `tests/it/functions.rs` holds the SQL-level shape plus the same
+statement through `CREATE TABLE AS`, which crosses that boundary twice.
+
 ## 9. Pitfalls a change here must not repeat
 
 1. **Wrapping a correct builtin.** `TRIM`, `LPAD`, `SPLIT_PART` and `CONCAT_WS`
@@ -460,3 +467,12 @@ one that can observe it:
    copy is a bug even when both answers agree today.
 5. **Trusting the builtin's return type.** `LENGTH` is `Int32` on the wire where
    Snowflake reports `NUMBER(38,0)` (§4.9).
+6. **Putting a backslash immediately before a quote in a literal value.**
+   `Display` writes that pair single (`\'`), the tokenizer reads it as a bare
+   quote, and `escape_literals` then doubles the backslash so the quote ends the
+   literal; the statement fails to parse, far from the rewrite that built the
+   value. A rewrite that produces a literal quotes with the character the value
+   does not hold — `json_rewrite::push_key` writes `["a'b"]` rather than
+   `['a\'b']`. The pass cannot recover the pair, because `'C:\'` (a value ending
+   in a backslash) is the same text and there doubling is the correct answer.
+

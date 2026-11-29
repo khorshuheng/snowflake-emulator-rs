@@ -1280,15 +1280,29 @@ fn json_access_expr(root: Expr, segments: Vec<Segment>) -> Option<Expr> {
     Some(current)
 }
 
+/// One bracket-quoted path segment.
+///
+/// The built path becomes a SQL string literal, and `Display` cannot write a
+/// literal whose value holds a backslash immediately before a quote: it leaves
+/// the pair single (`\'`), which the tokenizer decodes as a bare quote and
+/// `str_lex::escape_literals` then doubles into the backslash alone, leaving the
+/// quote to terminate the literal. So the segment is quoted with whichever quote
+/// the key does *not* hold — `["a'b"]` rather than `['a\'b']` — and only a key
+/// holding both is escaped inside one. A key holding a backslash immediately
+/// before a quote is the one shape left; `json_rewrite` cannot express it,
+/// because any escape for that backslash ends with one.
 fn push_key(output: &mut String, key: &str) {
-    output.push_str("['");
+    let quote = if key.contains('\'') { '"' } else { '\'' };
+    output.push('[');
+    output.push(quote);
     for character in key.chars() {
-        if character == '\\' || character == '\'' {
+        if character == '\\' || character == quote {
             output.push('\\');
         }
         output.push(character);
     }
-    output.push_str("']");
+    output.push(quote);
+    output.push(']');
 }
 
 fn push_bare_or_quoted(output: &mut String, key: &str) {
@@ -1368,6 +1382,59 @@ mod tests {
             rewrite("SELECT v['a']['b c'] FROM t", &["v"]),
             "SELECT sf_json_get(v, 'a[''b c'']') AS \"v['a']['b c']\" FROM t"
         );
+    }
+
+    /// A key with a quote in it is quoted with the *other* quote, not escaped
+    /// with a backslash: the path travels as a SQL string literal, and `Display`
+    /// writes a backslash immediately before a quote in a form neither the
+    /// tokenizer nor `str_lex::escape_literals` can recover (see `str_lex`'s
+    /// module note). The quote that replaces it is inert inside a single-quoted
+    /// literal and `json::parse_path` accepts either.
+    #[test]
+    fn a_key_with_a_quote_uses_the_other_segment_quote() {
+        assert_eq!(
+            rewrite("SELECT v['a''b'] FROM t", &["v"]),
+            r#"SELECT sf_json_get(v, '["a''b"]') AS "v['a''b']" FROM t"#
+        );
+        // The colon form takes the same path.
+        assert_eq!(
+            rewrite(r#"SELECT v:"a'b" FROM t"#, &["v"]),
+            r#"SELECT sf_json_get(v, '["a''b"]') AS "v:""a'b""" FROM t"#
+        );
+        // A key holding both quotes keeps `'` bare and escapes the `"` in the
+        // segment, which `parse_path` unescapes.
+        assert_eq!(
+            rewrite(r#"SELECT v['a''"b'] FROM t"#, &["v"]),
+            r#"SELECT sf_json_get(v, '["a''\"b"]') AS "v['a''""b']" FROM t"#
+        );
+    }
+
+    /// The segment has to decode back to the key through `json::parse_path`, and
+    /// must not put a backslash immediately before a quote: `Display` writes that
+    /// pair single, and the pass that re-escapes it can then no longer tell it
+    /// from the literal's own terminator.
+    #[test]
+    fn a_path_segment_round_trips_through_the_bracket_form() {
+        use crate::model::json::{PathSegment, parse_path};
+
+        // Every shape `is_bare_key` rejects. A key holding a backslash
+        // immediately before a quote is the one shape still not expressible (any
+        // escape for that backslash ends with one), so it is not listed here.
+        for key in [
+            "a b", "a.b", "a:b", "a[0]", "a'b", "a\"b", "a'\"b", "'", "\"", "a\\b", "a'b'c",
+        ] {
+            let mut path = String::new();
+            push_key(&mut path, key);
+            assert!(
+                !path.contains("\\'"),
+                "segment for {key:?} leaves a backslash before a quote: {path}"
+            );
+            assert_eq!(
+                parse_path(&path).expect("segment parses"),
+                vec![PathSegment::Key(key.to_string())],
+                "segment for {key:?} does not decode back: {path}"
+            );
+        }
     }
 
     #[test]

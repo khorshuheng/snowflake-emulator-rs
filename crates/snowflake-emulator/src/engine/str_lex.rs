@@ -18,6 +18,19 @@
 //! restores the invariant by doubling every backslash inside a single-quoted
 //! literal, so exactly one unescape happens per value.
 //!
+//! "Only doubles quotes" has one exception: a quote whose previous character is
+//! a backslash is written once, not twice, because it is taken to be an escape
+//! already (`sqlparser`'s `EscapeQuotedString`). Two different values therefore
+//! reach this pass as `\'`: a value ending in a backslash (`C:\` is written
+//! `'C:\'`, whose closing quote reads as an escaped quote) and a value holding
+//! both characters (`['a\'b']` is written `'[''a\'b'']'`). Doubling the
+//! backslash — what this pass does — resolves both to the first reading, which is
+//! the one that occurs outside generated paths, and the second becomes a literal
+//! that never terminates. So the rule for producers: a rewrite must not put a
+//! backslash immediately before a quote in a literal value. `json_rewrite`'s path
+//! builder picks the segment quote that keeps the pair out, and the cost of
+//! breaking the rule is a parse error rather than a wrong value.
+//!
 //! This is the outbound counterpart of the inbound passes in `engine::mod`
 //! (`normalize_timestamp_tz_literals`, `normalize_json_path_quotes`): all three
 //! are quote- and comment-aware text scanners and must stay that way.
@@ -370,7 +383,33 @@ fn decode_code_point(text: &str, radix: u32, next: usize) -> Option<(char, usize
 
 #[cfg(test)]
 mod tests {
+    use datafusion::sql::sqlparser::ast::Value;
+
     use super::*;
+
+    /// The literal `Display` writes for `value`: the real one, not a model, so a
+    /// change in `sqlparser`'s escaping shows up here rather than in a plan.
+    fn display(value: &str) -> String {
+        Value::SingleQuotedString(value.to_string()).to_string()
+    }
+
+    #[test]
+    fn display_leaves_a_quote_after_a_backslash_single() {
+        // The exception the module note describes: the quote is not doubled, so
+        // the pair is a value's two characters, not an escape.
+        assert_eq!(display("a\\'b"), "'a\\'b'");
+    }
+
+    #[test]
+    fn a_trailing_backslash_is_displayed_like_a_backslash_before_a_quote() {
+        // The text that makes the pair unrecoverable: `'C:\'` is a value that
+        // ends in a backslash, and `\\'` is all this pass sees of it too.
+        assert_eq!(display("C:\\"), "'C:\\'");
+        // Doubling is what closes that literal — the closing quote would
+        // otherwise read as an escaped quote and the value would run on.
+        assert_eq!(escape_literals(&display("C:\\")), "'C:\\\\'");
+        assert_eq!(round_trip("C:\\"), "C:\\");
+    }
 
     fn round_trip(value: &str) -> String {
         // Render the value the way `Display` would, then re-encode and decode

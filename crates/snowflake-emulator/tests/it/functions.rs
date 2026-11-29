@@ -1019,3 +1019,55 @@ async fn context_functions_accept_the_bare_form_in_a_definition() {
         vec![vec!["true"]]
     );
 }
+
+/// A JSON key holding a quote reaches the planner.
+///
+/// The path is planned as a literal value, and `Display` writes a backslash
+/// immediately before a quote in a form that cannot be decoded back, so the
+/// rewrite quotes the path segment with the other quote instead of escaping it
+/// (`json_rewrite::push_key`). A live account answers every case here with the
+/// value shown.
+const QUOTED_JSON_KEY_CASES: &[(&str, &str)] = &[
+    (r#"SELECT PARSE_JSON('{"a''b": 1}'):"a'b""#, "1"),
+    (r#"SELECT PARSE_JSON('{"a''b": 1}')['a''b']"#, "1"),
+    (
+        r#"SELECT PARSE_JSON('{"a''b": {"c''d": 2}}')['a''b']['c''d']"#,
+        "2",
+    ),
+    (
+        r#"SELECT PARSE_JSON('{"a''b": {"c''d": 2}}'):"a'b"."c'd""#,
+        "2",
+    ),
+    (
+        r#"SELECT PARSE_JSON('{"x": [{"a''b": 3}]}'):x[0]:"a'b""#,
+        "3",
+    ),
+    // Both quote characters in one key: the segment escapes the double quote.
+    // Aliased, because the generated name of an unaliased projection carries the
+    // dollar-quoted text itself and would hit the identifier-side Display bug
+    // instead (a backslash before a `"` there).
+    (
+        r#"SELECT PARSE_JSON($$ {"a'\"b": 4} $$)['a''"b'] AS v"#,
+        "4",
+    ),
+];
+
+#[tokio::test]
+async fn a_json_key_with_a_quote_survives_planning() {
+    let mut harness = harness().await;
+    check(&mut harness, QUOTED_JSON_KEY_CASES).await;
+}
+
+/// `CREATE TABLE AS` re-renders the statement it plans (`rewrite_statement_sql`),
+/// so the same literal crosses the AST → text boundary a second time.
+#[tokio::test]
+async fn a_json_key_with_a_quote_survives_ctas() {
+    let mut harness = harness().await;
+    harness
+        .exec(r#"CREATE TABLE quoted_key AS SELECT PARSE_JSON('{"a''b": 1}'):"a'b" AS v"#)
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT v FROM quoted_key").await),
+        vec![vec!["1".to_string()]]
+    );
+}
