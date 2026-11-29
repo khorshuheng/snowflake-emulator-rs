@@ -414,6 +414,12 @@ TZ [code].
   `'…'::TIMESTAMP_NTZ` probe (§1). `CAST(x AS TIMESTAMP_TZ)` is deliberately
   left alone: it already works, and `tz_rewrite` recovers the offset from the
   literal cast form, which a rewritten UDF call would hide.
+- A text-to-`DATE` cast reads `DATE_INPUT_FORMAT`'s AUTO grammar: `json_rewrite`
+  emits `TO_DATE` for a text literal or a text-typed column, which this pass
+  turns into `sf_dt_to_date`. That accepts a one-digit component where Arrow's
+  string-to-date cast does not. A variant operand keeps the JSON cast, and a
+  timestamp operand keeps its own path — `CAST(TIMESTAMP_TZ AS DATE)` still takes
+  the date of the value's own offset.
 - Anything that returns `TIMESTAMP_TZ` — 2-argument `CONVERT_TIMEZONE` and
   `TO_TIMESTAMP_TZ` — cannot be a plain UDF, because a TZ value is an instant
   *plus* an offset. The projection becomes two columns: the instant through

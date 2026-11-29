@@ -574,6 +574,25 @@ async fn variant_to_date() {
     check(&mut harness, VARIANT_TO_DATE_CASES).await;
 }
 
+/// A text-to-`DATE` cast reads the same AUTO grammar as `TO_DATE`: the
+/// date/time rewrite turns the cast into `sf_dt_to_date`, so a one-digit
+/// component is accepted where Arrow's string-to-date cast is strict.
+const TEXT_TO_DATE_CAST_CASES: &[(&str, &str)] = &[
+    ("SELECT '1-01-01'::DATE", "0001-01-01"),
+    ("SELECT CAST('1-1-1' AS DATE)", "0001-01-01"),
+    ("SELECT '2001-1-1'::DATE", "2001-01-01"),
+    ("SELECT '2030-01-01 00:00:00'::DATE", "2030-01-01"),
+    // `TRY_CAST` keeps its NULL on an unconvertible value.
+    ("SELECT TRY_CAST('1-01-01' AS DATE)", "0001-01-01"),
+    ("SELECT TRY_CAST('not a date' AS DATE)", ""),
+];
+
+#[tokio::test]
+async fn text_to_date_cast_uses_the_auto_grammar() {
+    let mut harness = harness().await;
+    check(&mut harness, TEXT_TO_DATE_CAST_CASES).await;
+}
+
 /// The strict cast answers a JSON number with the error live raises.
 #[tokio::test]
 async fn variant_number_has_no_date_reading() {

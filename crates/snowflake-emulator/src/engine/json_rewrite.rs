@@ -519,6 +519,18 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 }
                 return Some(json_udf_expr("to_variant", vec![(**inner).clone()]));
             }
+            // A text-to-`DATE` cast reads `DATE_INPUT_FORMAT`'s AUTO grammar
+            // (`TO_DATE`), where Arrow's string-to-date cast accepts four-digit
+            // components only. A variant operand keeps the JSON cast below: the
+            // JSON layer has its own reading of a JSON number.
+            if matches!(data_type, SqlDataType::Date)
+                && !is_variant_expression(inner, context)
+                && (is_text_literal(inner)
+                    || matches!(context.column_type(inner), Some(SnowflakeType::Text { .. })))
+            {
+                let function = if try_cast { "TRY_TO_DATE" } else { "TO_DATE" };
+                return Some(to_date_write((**inner).clone(), function));
+            }
             if !is_variant_expression(inner, context) {
                 return None;
             }
@@ -1203,7 +1215,7 @@ pub(crate) fn coerce_write_value(
     if matches!(target, SnowflakeType::Date)
         && matches!(context.column_type(expr), Some(SnowflakeType::Text { .. }))
     {
-        return Ok(Some(to_date_write(expr.clone())));
+        return Ok(Some(to_date_write(expr.clone(), "TO_DATE")));
     }
     let Some(source) = semi_structured_type(expr, context) else {
         return Ok(None);
@@ -1330,11 +1342,11 @@ pub(crate) fn date_text_write(expr: &Expr, target: &SnowflakeType) -> Option<Exp
     if !matches!(target, SnowflakeType::Date) || !is_text_literal(expr) {
         return None;
     }
-    Some(to_date_write(expr.clone()))
+    Some(to_date_write(expr.clone(), "TO_DATE"))
 }
 
-fn to_date_write(value: Expr) -> Expr {
-    json_udf_expr("TO_DATE", vec![value])
+fn to_date_write(value: Expr, function: &str) -> Expr {
+    json_udf_expr(function, vec![value])
 }
 
 fn is_text_literal(expr: &Expr) -> bool {
