@@ -53,6 +53,7 @@ mod correlated_rewrite;
 mod ddl_rewrite;
 mod dml_rewrite;
 pub mod dt_format;
+mod dt_operands;
 mod dt_rewrite;
 mod dt_semantics;
 mod dt_udf;

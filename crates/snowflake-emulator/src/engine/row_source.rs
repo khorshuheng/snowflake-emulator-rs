@@ -60,6 +60,10 @@ impl Engine {
         self.resolve_statement_relations(session, statement, &mut json)
             .await;
         json_rewrite::rewrite_statement(statement, &json)?;
+        // A text operand compared with a timestamp is read by the engine's own
+        // reader: DataFusion's coercion would build an `i64` nanosecond literal,
+        // which cannot hold year 1 (see `dt_operands`).
+        dt_operands::rewrite_statement(statement, &json);
         bool_rewrite::rewrite_statement(statement, &boolean)
     }
 

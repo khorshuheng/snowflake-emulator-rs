@@ -12,8 +12,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Statement, Value as SqlValue,
-    VisitMut, VisitorMut,
+    CharacterLength, DataType, ExactNumberInfo, Expr, Statement, Value as SqlValue, VisitMut,
+    VisitorMut,
 };
 
 use super::ast_helpers;
@@ -43,23 +43,48 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
         // `100078 (22000) String 'abcdef' is too long and would be truncated`
         // rather than returning the full value. The guard keeps the declared
         // length, so `DESCRIBE`/CTAS still see `VARCHAR(n)`.
+        // A cast to text renders a FLOAT with Snowflake's double format (`1e16`
+        // is `1e+16`, `1e10` is `10000000000`), which Arrow's own cast does not;
+        // `sf_str_cast_text` keeps Arrow's conversion for every other type.
+        // `CAST(x AS VARCHAR(n))` additionally enforces the length, like a write
+        // into a `VARCHAR(n)` column: live reports `100078 (22000) String
+        // 'abcdef' is too long and would be truncated` rather than returning the
+        // full value, and the guard keeps the declared length so `DESCRIBE`/CTAS
+        // still see `VARCHAR(n)`.
         Expr::Cast {
             expr: inner,
-            data_type: DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. })),
+            data_type,
             ..
-        } => Some(ast_helpers::function_expr(
-            "sf_str_check_length",
-            vec![
-                Expr::Cast {
-                    expr: inner.clone(),
-                    data_type: DataType::Text,
-                    format: None,
-                    kind: CastKind::Cast,
-                    array: false,
-                },
-                Expr::Value(SqlValue::Number(length.to_string(), false).into()),
-            ],
-        )),
+        } if text_cast_length(data_type).is_some() => {
+            let text = ast_helpers::function_expr("sf_str_cast_text", vec![(**inner).clone()]);
+            match text_cast_length(data_type) {
+                Some(Some(length)) => Some(ast_helpers::function_expr(
+                    "sf_str_check_length",
+                    vec![
+                        text,
+                        Expr::Value(SqlValue::Number(length.to_string(), false).into()),
+                    ],
+                )),
+                _ => Some(text),
+            }
+        }
+        // Snowflake's FLOAT is IEEE 754 double precision, whatever the spelling
+        // (`FLOAT`, `FLOAT4`, `FLOAT8`, `REAL`, `DOUBLE PRECISION`); DataFusion
+        // plans a bare `FLOAT` keyword as `Float32`, which loses digits
+        // (`123456789.5::FLOAT`).
+        Expr::Cast {
+            kind,
+            expr: inner,
+            data_type,
+            format,
+            array,
+        } if is_float_cast(data_type) => Some(Expr::Cast {
+            kind: kind.clone(),
+            expr: inner.clone(),
+            data_type: DataType::Double(ExactNumberInfo::None),
+            format: format.clone(),
+            array: *array,
+        }),
         Expr::Cast {
             kind,
             expr: inner,
@@ -99,6 +124,57 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 array: false,
             })
         }
+        _ => None,
+    }
+}
+
+/// A cast target Snowflake types as FLOAT (64-bit).
+fn is_float_cast(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Float(_)
+        | DataType::Real
+        | DataType::Double(_)
+        | DataType::DoublePrecision
+        | DataType::Float4
+        | DataType::Float8 => true,
+        DataType::Custom(name, _) => {
+            name.0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| {
+                    matches!(
+                        ident.value.to_ascii_uppercase().as_str(),
+                        "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+/// A cast target that produces text, with its declared length when it has one.
+///
+/// `DataType::Varchar(None)` and friends never reach `planable_type` (they are
+/// not `Custom` names), so they are recognised here.
+fn text_cast_length(data_type: &DataType) -> Option<Option<u64>> {
+    match data_type {
+        DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::Char(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::Character(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::CharVarying(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::CharacterVarying(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => {
+            Some(Some(*length))
+        }
+        DataType::Varchar(None)
+        | DataType::Char(None)
+        | DataType::Character(None)
+        | DataType::CharVarying(None)
+        | DataType::CharacterVarying(None)
+        | DataType::Nvarchar(None)
+        | DataType::String(None)
+        | DataType::Text
+        | DataType::Clob(None) => Some(None),
         _ => None,
     }
 }
@@ -249,10 +325,19 @@ mod tests {
         for sql in [
             "SELECT CAST(a AS INT) FROM t",
             "SELECT CAST(a AS NUMERIC(10,3)) FROM t",
-            "SELECT CAST(a AS STRING) FROM t",
         ] {
             assert_eq!(rewrite(sql), sql);
         }
+        // Text is the one type that is rewritten: a FLOAT has to render with
+        // Snowflake's double format, so the cast goes through the text UDF.
+        assert_eq!(
+            rewrite("SELECT CAST(a AS STRING) FROM t"),
+            "SELECT sf_str_cast_text(a) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS VARCHAR(5)) FROM t"),
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 5) FROM t"
+        );
     }
 
     #[test]

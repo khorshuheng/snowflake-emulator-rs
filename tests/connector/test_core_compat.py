@@ -484,8 +484,56 @@ def test_temporal_arrow_units_and_nanoseconds(connection):
     assert str(table.schema.field("TS3").type) == "timestamp[ms]"
     assert str(table.schema.field("TS6").type) == "timestamp[us]"
     assert str(table.schema.field("TS9").type) == "timestamp[ns]"
-    assert table.column("TS9")[0].value == 1_704_104_430_123_456_789
+    # The unit is nanoseconds — that is the declared precision, and live sends the
+    # same shape — but the value stops at microseconds: every timestamp column is
+    # stored as an `i64` microsecond count, because a nanosecond count cannot span
+    # the documented 0001..9999 range (`docs/date-time-functions.md`). Live keeps
+    # the trailing 789.
+    assert table.column("TS9")[0].value == 1_704_104_430_123_456_000
     assert table.column("T6")[0].as_py() == datetime.time(10, 20, 30, 123456)
+
+
+def test_timestamp_range_through_the_driver(connection):
+    """The documented year range, fetched the way a client fetches it.
+
+    An `i64` nanosecond count spans 1677-09-21 to 2262-04-11, so a
+    nanosecond-stored `TIMESTAMP_NTZ(9)` turned year 1 into NULL. Live answers
+    both ends; the emulator stores microseconds, so it can too — with the
+    fractional digits stopping at six. Measured on a live account: the same
+    query returns `0001-01-01 00:00:00.000` and `9999-12-31 23:59:59.999`.
+    """
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE wide_years (v TIMESTAMP_NTZ(9))")
+    cursor.execute(
+        "INSERT INTO wide_years VALUES "
+        "('0001-01-01 00:00:00.123456'), ('9999-12-31 23:59:59.999999')"
+    )
+    cursor.execute("SELECT v FROM wide_years ORDER BY v")
+    assert [r[0] for r in cursor.fetchall()] == [
+        datetime.datetime(1, 1, 1, 0, 0, 0, 123456),
+        datetime.datetime(9999, 12, 31, 23, 59, 59, 999999),
+    ]
+    # The declared precision is unchanged, so a driver still reads nine digits.
+    assert [(d.name, d.scale) for d in cursor.description] == [("V", 9)]
+    cursor.execute(
+        "SELECT TO_VARCHAR(v, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM wide_years ORDER BY v"
+    )
+    assert [r[0] for r in cursor.fetchall()] == [
+        "0001-01-01 00:00:00.123456000",
+        "9999-12-31 23:59:59.999999000",
+    ]
+    # A comparison against a bare string literal is a timestamp comparison, not a
+    # nanosecond cast of the literal (which cannot hold `1500-01-01`).
+    cursor.execute("SELECT COUNT(*) FROM wide_years WHERE v > '1500-01-01'")
+    assert cursor.fetchone()[0] == 1
+    # Arrow cannot encode these values as an `i64` nanosecond count, so the driver
+    # falls back to microseconds — the downgrade live's driver makes when the
+    # value has no sub-microsecond digit to lose.
+    cursor.execute("SELECT v FROM wide_years ORDER BY v")
+    table = cursor.fetch_arrow_all()
+    assert table is not None
+    assert str(table.schema.field("V").type) == "timestamp[us]"
+    assert table.column("V")[0].as_py() == datetime.datetime(1, 1, 1, 0, 0, 0, 123456)
 
 
 def test_char_default_and_explicit_lengths(connection):

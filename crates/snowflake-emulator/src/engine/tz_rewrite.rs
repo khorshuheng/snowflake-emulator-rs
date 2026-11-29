@@ -928,11 +928,10 @@ fn parse_literal(value: &str, context: &TzContext) -> Option<(Expr, Expr)> {
         "%Y-%m-%d %H:%M:%S %z",
     ] {
         if let Ok(datetime) = DateTime::parse_from_str(value, format) {
-            let nanos = datetime.timestamp_nanos_opt()?;
             let offset = datetime.offset().local_minus_utc() / 60;
             return Some((
                 cast_to_ntz(Expr::Value(
-                    Value::SingleQuotedString(instant_string(nanos)).into(),
+                    Value::SingleQuotedString(instant_string(datetime.timestamp_micros())).into(),
                 )),
                 offset_literal(offset),
             ));
@@ -944,11 +943,10 @@ fn parse_literal(value: &str, context: &TzContext) -> Option<(Expr, Expr)> {
                 .session_timezone
                 .from_local_datetime(&naive)
                 .single()?;
-            let nanos = local.timestamp_nanos_opt()?;
             let offset = local.offset().fix().local_minus_utc() / 60;
             return Some((
                 cast_to_ntz(Expr::Value(
-                    Value::SingleQuotedString(instant_string(nanos)).into(),
+                    Value::SingleQuotedString(instant_string(local.timestamp_micros())).into(),
                 )),
                 offset_literal(offset),
             ));
@@ -957,9 +955,10 @@ fn parse_literal(value: &str, context: &TzContext) -> Option<(Expr, Expr)> {
     None
 }
 
-fn instant_string(nanos: i64) -> String {
-    DateTime::from_timestamp_nanos(nanos)
-        .format("%Y-%m-%d %H:%M:%S%.9f")
+fn instant_string(micros: i64) -> String {
+    DateTime::from_timestamp_micros(micros)
+        .unwrap_or_default()
+        .format("%Y-%m-%d %H:%M:%S%.6f")
         .to_string()
 }
 

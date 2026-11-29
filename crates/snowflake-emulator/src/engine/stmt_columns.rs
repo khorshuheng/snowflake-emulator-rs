@@ -178,6 +178,18 @@ impl Engine {
                 else {
                     return None;
                 };
+                // `MIN`/`MAX`/`ANY_VALUE` declare the argument's own type. Its
+                // arrow type is the *storage* unit — every timestamp precision is
+                // a microsecond array — so a `TIMESTAMP_NTZ(9)` argument would
+                // otherwise report six digits; the declared value comes from the
+                // catalog instead.
+                if keeps_argument_type(function.func.name())
+                    && let Some(argument) = function.params.args.first()
+                    && let Some(declared) =
+                        Box::pin(self.declared_expression(session, argument)).await
+                {
+                    return Some(declared);
+                }
                 let snowflake_type = aggregate_function_type(function, aggregate.input.schema())?;
                 Some(DeclaredColumn::new(function.func.name(), snowflake_type))
             }
@@ -353,7 +365,7 @@ impl Engine {
                     .or_else(|| json_udf::function_type(name))
                     .or_else(|| array_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
-                    .or_else(|| dt_udf::function_type(name))
+                    .or_else(|| dt_function_type(name, &function.args))
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
@@ -900,6 +912,63 @@ fn aggregate_function_type(
         });
     }
     numeric_aggregate_type(name, function.params.args.first()?, schema)
+}
+
+/// Whether the aggregate returns the type of its first argument.
+fn keeps_argument_type(name: &str) -> bool {
+    ["min", "max", "any_value", "first_value", "last_value"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Whether the call's second argument is the fractional precision of a cast.
+fn carries_cast_precision(name: &str) -> bool {
+    [
+        "sf_dt_to_timestamp_ntz",
+        "sf_dt_try_to_timestamp_ntz",
+        "sf_dt_to_timestamp_ltz",
+        "sf_dt_try_to_timestamp_ltz",
+        "sf_dt_to_time",
+        "sf_dt_try_to_time",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// A `sf_dt_*` result type, narrowed to the precision the call asked for.
+///
+/// A cast to `TIMESTAMP_NTZ(p)` rides its precision along as the numeric second
+/// argument, and live reports `TIMESTAMP_NTZ(p)[SB8]` for `p <= 7` — not the
+/// default nine — so the declared type has to read that argument rather than the
+/// function's default.
+fn dt_function_type(name: &str, args: &[LogicalExpr]) -> Option<SnowflakeType> {
+    let declared = dt_udf::function_type(name)?;
+    // Only a *cast* rides its precision in the second argument. `TIME_FROM_PARTS`
+    // and `TIMESTAMP_*_FROM_PARTS` take a minute and a month there, and reading
+    // either as a precision would declare `TIME_FROM_PARTS(0, 100, 0)` as
+    // `TIME(100)`.
+    if !carries_cast_precision(name) {
+        return Some(declared);
+    }
+    let precision = args.get(1).and_then(|argument| match argument {
+        LogicalExpr::Literal(datafusion::common::ScalarValue::Int64(Some(value)), _) => {
+            u8::try_from(*value).ok()
+        }
+        _ => None,
+    });
+    Some(match (declared, precision) {
+        (SnowflakeType::TimestampNtz { .. }, Some(precision)) => {
+            SnowflakeType::TimestampNtz { precision }
+        }
+        (SnowflakeType::TimestampLtz { .. }, Some(precision)) => {
+            SnowflakeType::TimestampLtz { precision }
+        }
+        (SnowflakeType::TimestampTz { .. }, Some(precision)) => {
+            SnowflakeType::TimestampTz { precision }
+        }
+        (SnowflakeType::Time { .. }, Some(precision)) => SnowflakeType::Time { precision },
+        (declared, _) => declared,
+    })
 }
 
 fn is_text_arrow_type(data_type: &DataType) -> bool {

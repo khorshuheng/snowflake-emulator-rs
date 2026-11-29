@@ -239,82 +239,30 @@ fn timestamp_to_arrow(
     array: ArrayRef,
     offset: Option<&ArrayRef>,
 ) -> Result<ArrayRef, EmulatorError> {
-    let timezone = if column.wire_type == "timestamp_ntz" {
-        None
-    } else {
-        Some("UTC".into())
-    };
-    let unit = crate::model::types::output_time_unit(column.scale);
-    let target = DataType::Timestamp(unit, timezone.clone());
     if matches!(column.wire_type.as_str(), "timestamp_ntz" | "timestamp_ltz") && column.scale <= 6 {
         return timestamp_to_int64(column, array);
     }
-    let values = if array.data_type() == &target {
-        array
-    } else {
-        cast(&array, &target)?
-    };
-    let length = values.len();
-    let (epochs, fractions, nulls) = match unit {
-        TimeUnit::Second => {
-            let values: &TimestampSecondArray = values
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .ok_or_else(|| {
-                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
-                })?;
-            (
-                values.values().to_vec(),
-                vec![0; values.len()],
-                values.nulls().cloned(),
-            )
-        }
-        TimeUnit::Millisecond => {
-            let values: &TimestampMillisecondArray = values
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .ok_or_else(|| {
-                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
-                })?;
-            let mut epochs = Vec::with_capacity(length);
-            let mut fractions = Vec::with_capacity(length);
-            for value in values.values() {
-                epochs.push(value.div_euclid(1_000));
-                fractions.push((value.rem_euclid(1_000) * 1_000_000) as i32);
+    let length = array.len();
+    let nulls = array.nulls().cloned();
+    let mut epochs = Vec::with_capacity(length);
+    let mut fractions = Vec::with_capacity(length);
+    for row in 0..length {
+        match timestamp_nanoseconds(&array, row)? {
+            Some(nanos) => {
+                // The wire carries the instant as whole seconds plus the
+                // nanoseconds inside that second, which is the same 16-byte
+                // split live's `SB16` timestamp storage uses. A year-1 value is
+                // about -6.2e19 nanoseconds, so the total is computed in `i128`
+                // and only the two halves have to fit their own types.
+                epochs.push((nanos.div_euclid(1_000_000_000)) as i64);
+                fractions.push(nanos.rem_euclid(1_000_000_000) as i32);
             }
-            (epochs, fractions, values.nulls().cloned())
-        }
-        TimeUnit::Microsecond => {
-            let values: &TimestampMicrosecondArray = values
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| {
-                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
-                })?;
-            let mut epochs = Vec::with_capacity(length);
-            let mut fractions = Vec::with_capacity(length);
-            for value in values.values() {
-                epochs.push(value.div_euclid(1_000_000));
-                fractions.push((value.rem_euclid(1_000_000) * 1_000) as i32);
+            None => {
+                epochs.push(0);
+                fractions.push(0);
             }
-            (epochs, fractions, values.nulls().cloned())
         }
-        TimeUnit::Nanosecond => {
-            let values: &TimestampNanosecondArray = values
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .ok_or_else(|| {
-                    EmulatorError::Unsupported("timestamp value could not be converted".to_string())
-                })?;
-            let mut epochs = Vec::with_capacity(length);
-            let mut fractions = Vec::with_capacity(length);
-            for value in values.values() {
-                epochs.push(value.div_euclid(1_000_000_000));
-                fractions.push(value.rem_euclid(1_000_000_000) as i32);
-            }
-            (epochs, fractions, values.nulls().cloned())
-        }
-    };
+    }
     let epochs = Int64Array::from(epochs);
     let fractions = Int32Array::from(fractions);
 
@@ -362,33 +310,67 @@ fn timestamp_to_arrow(
     }
 }
 
-fn timestamp_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
-    let timezone = if column.wire_type == "timestamp_ntz" {
-        None
-    } else {
-        Some("UTC".into())
-    };
-    let target = DataType::Timestamp(TimeUnit::Nanosecond, timezone);
-    let values = if array.data_type() == &target {
-        array
-    } else {
-        cast(&array, &target)?
-    };
-    let values: &TimestampNanosecondArray = values
-        .as_any()
-        .downcast_ref::<TimestampNanosecondArray>()
-        .ok_or_else(|| {
-            EmulatorError::Unsupported("timestamp value could not be converted".to_string())
-        })?;
-    let units = 10_i128.pow(column.scale as u32);
-    let mut output: Vec<Option<i64>> = Vec::with_capacity(values.len());
-    for index in 0..values.len() {
-        if values.is_null(index) {
-            output.push(None);
-        } else {
-            let nanos = values.value(index) as i128;
-            output.push(Some((nanos * units / 1_000_000_000) as i64));
+/// The nanoseconds an instant in `array` carries, scaled to `i128`.
+///
+/// The array's own unit is what the value holds; scaling to nanoseconds in a
+/// wider integer keeps a year-1 value exact, where the `i64` a nanosecond
+/// timestamp is built from cannot. A microsecond array therefore reports the
+/// value it has, with the seventh to ninth digits zero.
+fn timestamp_nanoseconds(array: &ArrayRef, row: usize) -> Result<Option<i128>, EmulatorError> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let scale: i128 = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+        DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+        DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => 1,
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "timestamp value could not be converted: {other}"
+            )));
         }
+    };
+    let unsupported =
+        || EmulatorError::Unsupported("timestamp value could not be converted".to_string());
+    let raw = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => array
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .ok_or_else(unsupported)?
+            .value(row),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .ok_or_else(unsupported)?
+            .value(row),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .ok_or_else(unsupported)?
+            .value(row),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .ok_or_else(unsupported)?
+            .value(row),
+        other => {
+            return Err(EmulatorError::Unsupported(format!(
+                "timestamp value could not be converted: {other}"
+            )));
+        }
+    };
+    Ok(Some(i128::from(raw) * scale))
+}
+
+/// A timestamp column whose wire form is an integer count of `10^scale` units.
+fn timestamp_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    let units = 10_i128.pow(column.scale as u32);
+    let mut output: Vec<Option<i64>> = Vec::with_capacity(array.len());
+    for row in 0..array.len() {
+        output.push(
+            timestamp_nanoseconds(&array, row)?.map(|nanos| (nanos * units / 1_000_000_000) as i64),
+        );
     }
     Ok(Arc::new(Int64Array::from(output)))
 }

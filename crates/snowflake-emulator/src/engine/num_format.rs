@@ -536,3 +536,263 @@ mod tests {
         assert_eq!(NumberMask::decode("g|0|0"), None);
     }
 }
+
+/// The text-minimal numeric formats `TM9`, `TME` and `TM`, which `TO_CHAR` and
+/// `TO_VARCHAR` print with.
+///
+/// `TM9` prints positionally, `TME` in scientific notation with one integer
+/// digit, and `TM` picks between them by magnitude. The rules below were
+/// measured against a live account, because `sql-reference/sql-format-models`
+/// states only the outline:
+///
+/// | value | format | live output |
+/// |---|---|---|
+/// | `1.50::NUMBER(10,2)` | `TM9` | `1.50` (the declared scale is kept) |
+/// | `0.0000000001::NUMBER(20,10)` | `TME` | `1E-10` |
+/// | `123456789012345678::NUMBER` | `TME` | `1.23456789012345678E17` |
+/// | `1e16::FLOAT` | `TM9` | `10000000000000000` |
+/// | `1e39::FLOAT` | `TM9` | `1E39` (positional is too long) |
+/// | `1e-39::FLOAT` | `TM9` | `0` (too small to print a digit) |
+/// | `0.1234567890123456::FLOAT` | `TM9` | `0.1234567890123456` |
+/// | `1e17::FLOAT` | `TM` | `100000000000000000` |
+/// | `1e18::FLOAT` | `TM` | `1E18` |
+/// | `0::NUMBER(10,2)` | `TME` | `0E0` |
+///
+/// The exponent carries no `+` and is not zero-padded (`1E10`, `1E-10`, `1E0`),
+/// and its case follows the format element's first letter (`tme` → `e`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextMinimal {
+    kind: TextMinimalKind,
+    upper_exponent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMinimalKind {
+    /// Positional.
+    Number,
+    /// Scientific with one integer digit.
+    Exponent,
+    /// Whichever of the two is more compact for the magnitude.
+    Either,
+}
+
+impl TextMinimal {
+    /// Parse `TM`, `TM9` or `TME` (any case), or `None` for another model.
+    pub(crate) fn parse(format: &str) -> Option<Self> {
+        let trimmed = format.trim();
+        let upper_exponent = !trimmed.starts_with('t');
+        let kind = match trimmed.to_ascii_uppercase().as_str() {
+            "TM9" => TextMinimalKind::Number,
+            "TME" => TextMinimalKind::Exponent,
+            "TM" => TextMinimalKind::Either,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            upper_exponent,
+        })
+    }
+
+    /// A fixed-point value at its declared scale.
+    pub(crate) fn decimal(self, value: i128, scale: u32) -> String {
+        let negative = value < 0;
+        let magnitude = value.unsigned_abs();
+        let digits = magnitude.to_string();
+        // Zero has no magnitude to place, so its exponent is 0 whatever the
+        // scale is (live: `TME` of `0::NUMBER(10,2)` is `0E0`).
+        let exponent = if magnitude == 0 {
+            0
+        } else {
+            digits.len() as i32 - 1 - i32::try_from(scale).unwrap_or(0)
+        };
+        let text = match self.kind(exponent) {
+            TextMinimalKind::Number => decimal_text(magnitude, scale),
+            TextMinimalKind::Exponent | TextMinimalKind::Either => {
+                scientific_from_digits(&digits, exponent, self.upper_exponent)
+            }
+        };
+        if negative { format!("-{text}") } else { text }
+    }
+
+    /// A binary float, printed from its shortest round-trip digits.
+    pub(crate) fn double(self, value: f64) -> String {
+        if value.is_nan() {
+            return "NaN".to_string();
+        }
+        if value.is_infinite() {
+            return if value > 0.0 { "inf" } else { "-inf" }.to_string();
+        }
+        let negative = value.is_sign_negative();
+        let magnitude = value.abs();
+        let text = if magnitude == 0.0 {
+            match self.kind(0) {
+                TextMinimalKind::Number => "0".to_string(),
+                TextMinimalKind::Exponent | TextMinimalKind::Either => {
+                    scientific_from_digits("0", 0, self.upper_exponent)
+                }
+            }
+        } else {
+            // `{:e}` is the shortest round-trip digits, already normalised to one
+            // integer digit, which is what both spellings start from.
+            let formatted = format!("{magnitude:e}");
+            let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+            let exponent: i32 = exponent.parse().unwrap_or(0);
+            let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+            match self.kind(exponent) {
+                // A binary double cannot carry a digit past 38 fractional places,
+                // so a smaller value prints as zero rather than rounding to one;
+                // past 39 integer digits the positional form is too long and the
+                // exponent form is used instead (live: `1e38` positional,
+                // `1e39` → `1E39`).
+                TextMinimalKind::Number if exponent < -38 => "0".to_string(),
+                TextMinimalKind::Number if exponent >= 39 => {
+                    scientific_from_digits(&digits, exponent, self.upper_exponent)
+                }
+                TextMinimalKind::Number => positional_from_digits(&digits, exponent),
+                TextMinimalKind::Exponent | TextMinimalKind::Either => {
+                    scientific_from_digits(&digits, exponent, self.upper_exponent)
+                }
+            }
+        };
+        if negative { format!("-{text}") } else { text }
+    }
+
+    /// `Either` narrows to one spelling by magnitude: `18` decimal digits (or
+    /// places) is where the scientific form wins, which is what a live account
+    /// switches at for both `NUMBER` and `FLOAT`.
+    fn kind(self, exponent: i32) -> TextMinimalKind {
+        match self.kind {
+            TextMinimalKind::Either if exponent >= 18 || exponent <= -18 => {
+                TextMinimalKind::Exponent
+            }
+            TextMinimalKind::Either => TextMinimalKind::Number,
+            kind => kind,
+        }
+    }
+}
+
+/// A scaled integer written positionally, keeping exactly `scale` decimals.
+fn decimal_text(magnitude: u128, scale: u32) -> String {
+    if scale == 0 {
+        return magnitude.to_string();
+    }
+    let divisor = 10u128.pow(scale);
+    format!(
+        "{}.{:0width$}",
+        magnitude / divisor,
+        magnitude % divisor,
+        width = scale as usize
+    )
+}
+
+/// `digits` × 10^(exponent + 1 - digits.len()) written positionally.
+fn positional_from_digits(digits: &str, exponent: i32) -> String {
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return "0".to_string();
+    }
+    let point = exponent + 1;
+    let length = i32::try_from(digits.len()).unwrap_or(0);
+    if point <= 0 {
+        format!(
+            "0.{}{}",
+            "0".repeat(usize::try_from(-point).unwrap_or(0)),
+            digits
+        )
+    } else if point >= length {
+        format!(
+            "{}{}",
+            digits,
+            "0".repeat(usize::try_from(point - length).unwrap_or(0))
+        )
+    } else {
+        let split = usize::try_from(point).unwrap_or(0);
+        format!("{}.{}", &digits[..split], &digits[split..])
+    }
+}
+
+/// `digits` × 10^(exponent + 1 - digits.len()) written as `d.ddE±dd`, with the
+/// mantissa's trailing zeros dropped.
+fn scientific_from_digits(digits: &str, exponent: i32, upper: bool) -> String {
+    let digits = digits.trim_start_matches('0');
+    let (first, rest) = match digits.char_indices().nth(1) {
+        Some((index, _)) => (&digits[..index], &digits[index..]),
+        None if digits.is_empty() => ("0", ""),
+        None => (digits, ""),
+    };
+    let rest = rest.trim_end_matches('0');
+    let marker = if upper { 'E' } else { 'e' };
+    if rest.is_empty() {
+        format!("{first}{marker}{exponent}")
+    } else {
+        format!("{first}.{rest}{marker}{exponent}")
+    }
+}
+
+/// The text-minimal formats, measured on a live account.
+#[cfg(test)]
+mod text_minimal_tests {
+    use super::TextMinimal;
+
+    fn render(format: &str, value: i128, scale: u32) -> String {
+        TextMinimal::parse(format)
+            .expect("format")
+            .decimal(value, scale)
+    }
+
+    fn double(format: &str, value: f64) -> String {
+        TextMinimal::parse(format).expect("format").double(value)
+    }
+
+    #[test]
+    fn fixed_point_keeps_its_scale_in_tm9() {
+        assert_eq!(render("TM9", 150, 2), "1.50");
+        assert_eq!(render("TM9", 0, 2), "0.00");
+        assert_eq!(render("TM9", -12345, 1), "-1234.5");
+    }
+
+    #[test]
+    fn tme_uses_one_integer_digit_and_no_padded_exponent() {
+        assert_eq!(render("TME", 150, 2), "1.5E0");
+        assert_eq!(render("TME", 1230, 0), "1.23E3");
+        assert_eq!(render("TME", 0, 2), "0E0");
+        assert_eq!(render("TME", 1, 10), "1E-10");
+        assert_eq!(
+            render("TME", 123456789012345678, 0),
+            "1.23456789012345678E17"
+        );
+        // The exponent indicator follows the format element's case.
+        assert_eq!(render("tme", 1230, 0), "1.23e3");
+    }
+
+    #[test]
+    fn tm_switches_at_eighteen_digits() {
+        assert_eq!(render("TM", 123456789012345678, 0), "123456789012345678");
+        assert_eq!(render("TM", 1, 10), "0.0000000001");
+        assert_eq!(double("TM", 1e17), "100000000000000000");
+        assert_eq!(double("TM", 1e18), "1E18");
+        assert_eq!(double("TM", 1e-17), "0.00000000000000001");
+        assert_eq!(double("TM", 1e-18), "1E-18");
+    }
+
+    #[test]
+    fn a_double_prints_from_its_shortest_digits() {
+        assert_eq!(double("TM9", 1e16), "10000000000000000");
+        assert_eq!(
+            double("TM9", 1e38),
+            "100000000000000000000000000000000000000"
+        );
+        assert_eq!(double("TM9", 1e39), "1E39");
+        assert_eq!(
+            double("TM9", 1e-38),
+            "0.00000000000000000000000000000000000001"
+        );
+        assert_eq!(double("TM9", 1e-39), "0");
+        assert_eq!(double("TM9", 0.1234567890123456), "0.1234567890123456");
+        assert_eq!(double("TME", 0.1), "1E-1");
+        assert_eq!(double("TME", 0.1234567890123456), "1.234567890123456E-1");
+        assert_eq!(double("TME", 123456789.123), "1.23456789123E8");
+        assert_eq!(double("TM9", -0.0), "-0");
+        assert_eq!(double("TME", -0.0), "-0E0");
+    }
+}

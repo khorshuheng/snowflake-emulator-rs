@@ -549,10 +549,6 @@ impl SnowflakeType {
         }
     }
 
-    pub fn output_time_unit(&self) -> Option<TimeUnit> {
-        self.fractional_precision().map(output_time_unit)
-    }
-
     pub fn length(&self) -> Option<u64> {
         match self {
             Self::Text { length } | Self::Binary { length } => *length,
@@ -622,21 +618,20 @@ fn parse_temporal_precision(precision: Option<u64>, type_name: &str) -> Result<u
     Ok(precision as u8)
 }
 
-pub fn storage_time_unit(precision: u8) -> TimeUnit {
-    if precision >= 7 {
-        TimeUnit::Nanosecond
-    } else {
-        TimeUnit::Microsecond
-    }
-}
+/// The arrow unit a timestamp column is stored in, at every precision.
+///
+/// Microseconds, not nanoseconds: an `i64` nanosecond count spans 1677-09-21 to
+/// 2262-04-11, which cannot hold the 0001-01-01 to 9999-12-31 range Snowflake
+/// documents for DATE and TIMESTAMP (`sql-reference/data-types-datetime`), while
+/// an `i64` microsecond count spans about ±292 000 years. The price is the
+/// seventh to ninth fractional digits, which are stored as zero; live keeps them,
+/// and `docs/date-time-functions.md` records the difference. The declared
+/// precision is unchanged, so `DESCRIBE`, `cursor.description` and
+/// `SYSTEM$TYPEOF` still answer `TIMESTAMP_NTZ(9)`.
+pub const STORAGE_TIME_UNIT: TimeUnit = TimeUnit::Microsecond;
 
-pub fn output_time_unit(precision: u8) -> TimeUnit {
-    match precision {
-        0 => TimeUnit::Second,
-        1..=3 => TimeUnit::Millisecond,
-        4..=6 => TimeUnit::Microsecond,
-        _ => TimeUnit::Nanosecond,
-    }
+pub fn storage_time_unit(_precision: u8) -> TimeUnit {
+    STORAGE_TIME_UNIT
 }
 
 fn extract_precision_scale(

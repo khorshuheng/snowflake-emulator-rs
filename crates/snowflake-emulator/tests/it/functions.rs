@@ -792,6 +792,189 @@ async fn epoch_parts_return_numbers() {
     check(&mut harness, EPOCH_PARTS_RETURN_NUMBERS_CASES).await;
 }
 
+/// The documented DATE/TIMESTAMP range, measured on a live account.
+///
+/// `sql-reference/data-types-datetime` recommends years 1582-9999 and says
+/// earlier ones are accepted; live answers `0001-01-01` and `9999-12-31` for
+/// every timestamp precision. An `i64` nanosecond count spans only 1677-09-21 to
+/// 2262-04-11, so storing nanoseconds turns both ends into NULL; the emulator
+/// stores every timestamp precision as microseconds instead, which is why the
+/// seventh to ninth fractional digits come back zero where live keeps them.
+const TIMESTAMP_RANGE_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT TO_TIMESTAMP_NTZ('0001-01-01 00:00:00')",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(9)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(6)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(3)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '0001-01-01 00:00:00'::TIMESTAMP_NTZ(0)",
+        "0001-01-01T00:00:00",
+    ),
+    (
+        "SELECT '1400-01-01 00:00:00'::TIMESTAMP_NTZ(9)",
+        "1400-01-01T00:00:00",
+    ),
+    (
+        "SELECT '9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9)",
+        "9999-12-31T23:59:59.999999",
+    ),
+    (
+        "SELECT TO_VARCHAR('0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "0001-01-01 00:00:00.000",
+    ),
+    (
+        "SELECT TO_VARCHAR('0001-01-01 00:00:00.000000001'::TIMESTAMP_NTZ(9), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+        "0001-01-01 00:00:00.000000000",
+    ),
+    (
+        "SELECT TO_VARCHAR('9999-12-31 23:59:59.999999999'::TIMESTAMP_NTZ(9), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+        "9999-12-31 23:59:59.999999000",
+    ),
+    // The declared precision is what `SYSTEM$TYPEOF` reports, even though the
+    // value is stored as microseconds.
+    (
+        "SELECT SYSTEM$TYPEOF('0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "TIMESTAMP_NTZ(9)[SB16]",
+    ),
+    // Components and differences reach past `i64` at the ends of the range, and
+    // live answers them in full (measured: -62135596799999999999 and
+    // 63082281600000000000), so they are `NUMBER(38,0)` values.
+    (
+        "SELECT DATE_PART(epoch_nanosecond, '0001-01-01 00:00:00'::TIMESTAMP_NTZ(9))",
+        "-62135596800000000000",
+    ),
+    (
+        "SELECT DATEDIFF(nanosecond, '0001-01-01'::TIMESTAMP_NTZ(9), '2000-01-01'::TIMESTAMP_NTZ(9))",
+        "63082281600000000000",
+    ),
+    (
+        "SELECT DATEDIFF(microsecond, '0001-01-01'::TIMESTAMP_NTZ(9), '9999-12-31'::TIMESTAMP_NTZ(9))",
+        "315537811200000000",
+    ),
+    ("SELECT YEAR('0001-01-01'::TIMESTAMP_NTZ(9))", "1"),
+    // DATE shares the range (live: `DATEADD(year, 1, DATE '9999-12-31')`).
+    ("SELECT DATE '0001-01-01'", "0001-01-01"),
+    // A five-digit year is written with the sign arrow's display form uses; the
+    // AUTO input format still reads four-digit years only, so a value past 9999
+    // is produced but not parsed back (see `docs/date-time-functions.md`).
+    ("SELECT DATEADD(year, 1, DATE '9999-12-31')", "+10000-12-31"),
+    // TIME is a time of day, so it stays a nanosecond column and keeps them.
+    ("SELECT TIME '23:59:59.999999999'", "23:59:59.999999999"),
+];
+
+#[tokio::test]
+async fn timestamp_range_follows_the_documented_years() {
+    let mut harness = harness().await;
+    check(&mut harness, TIMESTAMP_RANGE_CASES).await;
+}
+
+/// A text operand compared with a date or timestamp.
+///
+/// Arrow reads a string compared with a timestamp as a nanosecond literal, which
+/// cannot hold a year before 1677, so `WHERE ts > '1500-01-01'` would fail before
+/// reading a row. The engine reads the text with its own timestamp reader
+/// (`dt_operands`); a text column compared with a literal is left alone. Live
+/// answers every case below.
+#[tokio::test]
+async fn text_compared_with_a_temporal_column_reads_as_a_temporal_value() {
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE TABLE spans (v TIMESTAMP_NTZ(9), d DATE, name VARCHAR)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO spans VALUES \
+             ('0001-01-01', '0001-01-01', 'M'), \
+             ('2000-01-01', '2000-01-01', 'N'), \
+             ('9999-12-31 23:59:59.999999', '9999-12-31', 'Z')",
+        )
+        .await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT COUNT(*) FROM spans WHERE v > '1500-01-01'", "2"),
+            ("SELECT COUNT(*) FROM spans WHERE v >= '1677-09-21'", "2"),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v = '0001-01-01 00:00:00'",
+                "1",
+            ),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v BETWEEN '1500-01-01' AND '2000-01-01'",
+                "1",
+            ),
+            (
+                "SELECT COUNT(*) FROM spans WHERE v IN ('0001-01-01', '2000-01-01')",
+                "2",
+            ),
+            ("SELECT COUNT(*) FROM spans WHERE '1500-01-01' < v", "2"),
+            ("SELECT COUNT(*) FROM spans WHERE d > '1500-01-01'", "2"),
+            // A text column keeps DataFusion's own coercion.
+            ("SELECT COUNT(*) FROM spans WHERE name > 'M'", "2"),
+            // A derived table, a CTE and a renamed projection re-expose the
+            // column's declared type, so the operand still resolves.
+            (
+                "SELECT COUNT(*) FROM (SELECT v FROM spans) q WHERE q.v > '1500-01-01'",
+                "2",
+            ),
+            (
+                "WITH c AS (SELECT v FROM spans) SELECT COUNT(*) FROM c WHERE c.v > '1500-01-01'",
+                "2",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The zoned timestamps at the start of the range.
+///
+/// A `TIMESTAMP_LTZ` value is a UTC instant, and Los Angeles in the year 1 is on
+/// local mean time: live, with `TIMEZONE = 'America/Los_Angeles'`, shows
+/// `0001-01-01 00:00:00.000 -0752` and the same instant as `07:52:58` in UTC.
+/// The assertion is on the instant, not on the rendered offset, because
+/// `TO_VARCHAR` renders the stored instant without localising it.
+#[tokio::test]
+async fn zoned_timestamps_hold_the_start_of_the_range() {
+    let mut harness = harness().await;
+    harness
+        .exec("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
+        .await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT TO_TIMESTAMP_LTZ('0001-01-01 00:00:00') = '0001-01-01 07:52:58'::TIMESTAMP_NTZ",
+                "true",
+            ),
+            (
+                "SELECT TO_VARCHAR(TO_TIMESTAMP_LTZ('0001-01-01 00:00:00'), 'YYYY-MM-DD HH24:MI:SS')",
+                "0001-01-01 07:52:58",
+            ),
+            // The offset a TZ value was written with fixes its instant, so the
+            // same wallclock with `-0752` is later by 7h52m58s.
+            (
+                "SELECT TO_VARCHAR(TO_TIMESTAMP_TZ('0001-01-01 00:00:00 -0752'), 'YYYY-MM-DD HH24:MI:SS')",
+                "0001-01-01 07:52:00",
+            ),
+            (
+                "SELECT TO_TIMESTAMP_TZ('0001-01-01 00:00:00 +0000')::DATE",
+                "0001-01-01",
+            ),
+        ],
+    )
+    .await;
+}
+
 /// `test_named_part_functions` from `test_date_time_functions.py`.
 const NAMED_PART_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT YEAR('2024-02-15'::DATE)", "2024"),
@@ -1160,4 +1343,190 @@ async fn a_backslash_before_a_double_quote_survives_the_projection_name() {
     let result = harness.exec(r#"SELECT $$a\"b$$"#).await;
     assert_eq!(rows(&result), vec![vec![r#"a\"b"#.to_string()]]);
     assert_eq!(column_names(&result), vec![r#"$$A\"B$$"#.to_string()]);
+}
+
+/// Exponent literals, string-to-number conversion, FLOAT's width and the text
+/// forms of a double. Every expectation was measured on a live account: the
+/// documentation states the literal grammar and the `TM*` outline, but not these
+/// answers, so the cases are the specification.
+const EXPONENT_CONVERSION_CASES: &[(&str, &str)] = &[
+    // A literal with an exponent is a fixed-point number whose precision and
+    // scale come from its positional form.
+    ("SELECT 1e10", "10000000000"),
+    ("SELECT 1e-10", "0.0000000001"),
+    ("SELECT 1.5e3", "1500"),
+    ("SELECT 12.34e-5", "0.0001234"),
+    // Surrounding whitespace is trimmed, `functions/to_decimal`'s "omitting the
+    // mantissa or exponent is allowed and is interpreted as 0" applies, and a
+    // zero mantissa stays zero whatever the exponent says.
+    ("SELECT ' 1e10 '::NUMBER", "10000000000"),
+    ("SELECT TO_NUMBER('e5')", "0"),
+    ("SELECT TO_NUMBER('e')", "0"),
+    ("SELECT TO_NUMBER('1e')", "1"),
+    ("SELECT TO_NUMBER('.5e1')", "5"),
+    ("SELECT '0e999999999'::NUMBER", "0"),
+    // Half-away-from-zero rounding into the declared scale.
+    (
+        "SELECT '9e-38'::NUMBER(38,37)",
+        "0.0000000000000000000000000000000000001",
+    ),
+    (
+        "SELECT '5e-38'::NUMBER(38,37)",
+        "0.0000000000000000000000000000000000001",
+    ),
+    ("SELECT '4e-38'::NUMBER(38,37)", "0"),
+    // FLOAT is IEEE 754 double precision whatever the spelling.
+    ("SELECT 123456789.5::FLOAT", "123456789.5"),
+    ("SELECT 123456789.5::FLOAT4", "123456789.5"),
+    ("SELECT '1e-10'::FLOAT", "1e-10"),
+    ("SELECT TO_DOUBLE('1e10')", "10000000000"),
+    ("SELECT TRY_TO_DOUBLE('1e') IS NULL", "true"),
+    // A double renders positionally, with at most 9 decimals and 15 significant
+    // digits, and in scientific notation from 1e15 and below 1e-4.
+    ("SELECT (1e10::FLOAT)::VARCHAR", "10000000000"),
+    ("SELECT (1e16::FLOAT)::VARCHAR", "1e+16"),
+    ("SELECT (1e-5::FLOAT)::VARCHAR", "1e-05"),
+    ("SELECT (1e-4::FLOAT)::VARCHAR", "0.0001"),
+    ("SELECT (0.30000000000000004::FLOAT)::VARCHAR", "0.3"),
+    (
+        "SELECT (12345.678901234567::FLOAT)::VARCHAR",
+        "12345.678901235",
+    ),
+    ("SELECT (0.1234567890123456::FLOAT)::VARCHAR", "0.123456789"),
+    ("SELECT (-0.0::FLOAT)::VARCHAR", "-0"),
+    // TM9 prints positionally at the declared scale, TME in scientific
+    // notation with one integer digit, and TM switches at 18 digits.
+    ("SELECT TO_VARCHAR(1.50::NUMBER(10,2), 'TM9')", "1.50"),
+    ("SELECT TO_VARCHAR(1.50::NUMBER(10,2), 'TME')", "1.5E0"),
+    ("SELECT TO_VARCHAR(0::NUMBER(10,2), 'TME')", "0E0"),
+    (
+        "SELECT TO_VARCHAR(123456789012345678::NUMBER, 'TME')",
+        "1.23456789012345678E17",
+    ),
+    ("SELECT TO_VARCHAR(1e16::FLOAT, 'TM9')", "10000000000000000"),
+    ("SELECT TO_VARCHAR(1e39::FLOAT, 'TM9')", "1E39"),
+    ("SELECT TO_VARCHAR(1e-39::FLOAT, 'TM9')", "0"),
+    ("SELECT TO_VARCHAR(1e17::FLOAT, 'TM')", "100000000000000000"),
+    ("SELECT TO_VARCHAR(1e18::FLOAT, 'TM')", "1E18"),
+];
+
+#[tokio::test]
+async fn exponent_literals_and_conversions_match_a_live_account() {
+    let mut harness = harness().await;
+    for (sql, expected) in EXPONENT_CONVERSION_CASES {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("statement failed: {sql}\n  {error}"));
+        let values = rows(&result);
+        assert_eq!(values.len(), 1, "{sql} returned {} rows", values.len());
+        assert_eq!(
+            values[0].len(),
+            1,
+            "{sql} returned {} columns",
+            values[0].len()
+        );
+        assert!(
+            same_value(&values[0][0], expected),
+            "{sql}\n  got      {}\n  expected {expected}",
+            values[0][0]
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT TYPEOF(1e10), TYPEOF(1e-10), TYPEOF(1.5::FLOAT)",
+            ["INTEGER", "DECIMAL", "DOUBLE"],
+        ),
+        (
+            "SELECT TYPEOF(1e38), TYPEOF(1.5::DOUBLE), TYPEOF(123456789.5::FLOAT)",
+            ["DOUBLE", "DOUBLE", "DOUBLE"],
+        ),
+        (
+            "SELECT TO_VARCHAR(1e10::FLOAT, 'TME'), TO_VARCHAR(1e10::FLOAT, 'TM9'), \
+                    TO_VARCHAR(1e10::FLOAT, 'TM')",
+            ["1E10", "10000000000", "10000000000"],
+        ),
+        (
+            "SELECT TO_VARCHAR(0.0000000001::NUMBER(20,10), 'TM'), \
+                    TO_VARCHAR(1234.5678, 'TME'), TO_VARCHAR(1234.5678, 'TM9')",
+            ["0.0000000001", "1.2345678E3", "1234.5678"],
+        ),
+    ] {
+        let values = rows(&harness.exec(sql).await);
+        assert_eq!(values.len(), 1, "{sql}");
+        for (index, expected) in expected.iter().enumerate() {
+            assert!(
+                same_value(&values[0][index], expected),
+                "{sql} column {index}\n  got      {}\n  expected {expected}",
+                values[0][index]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn numeric_conversion_errors_split_recognized_from_out_of_range() {
+    let mut harness = harness().await;
+    // A value that fits the 39-digit accumulator but not the declared precision
+    // is `out of range`; one that overflows the accumulator is `not recognized`.
+    for (sql, code, message) in [
+        (
+            "SELECT '1e10'::NUMBER(5,0)",
+            "100039",
+            "Numeric value '1e10' is out of range",
+        ),
+        (
+            "SELECT '1e10'::NUMBER(10,0)",
+            "100039",
+            "Numeric value '1e10' is out of range",
+        ),
+        (
+            "SELECT '1e38'::NUMBER(38,0)",
+            "100039",
+            "Numeric value '1e38' is out of range",
+        ),
+        (
+            "SELECT '1e39'::NUMBER",
+            "100038",
+            "Numeric value '1e39' is not recognized",
+        ),
+        (
+            "SELECT '99e37'::NUMBER",
+            "100038",
+            "Numeric value '99e37' is not recognized",
+        ),
+        (
+            "SELECT '1e38'::NUMBER(38,5)",
+            "100038",
+            "Numeric value '1e38' is not recognized",
+        ),
+        // Text Snowflake does not read as a number at all.
+        (
+            "SELECT '- 1e10'::NUMBER",
+            "100038",
+            "Numeric value '- 1e10' is not recognized",
+        ),
+        (
+            "SELECT ' '::NUMBER",
+            "100038",
+            "Numeric value '' is not recognized",
+        ),
+        (
+            "SELECT 'abc'::FLOAT",
+            "100038",
+            "Numeric value 'abc' is not recognized",
+        ),
+        (
+            "SELECT TO_DOUBLE('1e')",
+            "100038",
+            "Numeric value '1e' is not recognized",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
 }

@@ -1202,12 +1202,15 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
             ))
         }
         "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
+            // The wire sends nanoseconds since the epoch; the literal is built in
+            // microseconds, which is what the value is stored as.
             let nanos = text
                 .parse::<i64>()
                 .map_err(|_| EmulatorError::Sql(format!("invalid timestamp binding '{text}'")))?;
+            let micros = nanos.div_euclid(1_000);
             Ok((
-                instant_literal(nanos),
-                offset_literal(offset_at_instant(nanos, session)),
+                instant_literal(micros),
+                offset_literal(offset_at_instant(micros, session)),
             ))
         }
         "TEXT" => tz_parts_from_string(&text, session),
@@ -1222,11 +1225,11 @@ fn tz_parts_from_string(value: &str, session: &Session) -> Result<(Expr, Expr), 
         "%Y-%m-%d %H:%M:%S %z",
     ] {
         if let Ok(datetime) = DateTime::parse_from_str(value, format) {
-            let nanos = datetime.timestamp_nanos_opt().ok_or_else(|| {
-                EmulatorError::Sql(format!("timestamp '{value}' is out of range"))
-            })?;
             let offset = datetime.offset().local_minus_utc() / 60;
-            return Ok((instant_literal(nanos), offset_literal(offset)));
+            return Ok((
+                instant_literal(datetime.timestamp_micros()),
+                offset_literal(offset),
+            ));
         }
     }
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
@@ -1235,11 +1238,11 @@ fn tz_parts_from_string(value: &str, session: &Session) -> Result<(Expr, Expr), 
             let local = zone.from_local_datetime(&naive).single().ok_or_else(|| {
                 EmulatorError::Sql(format!("timestamp '{value}' is ambiguous in {zone}"))
             })?;
-            let nanos = local.timestamp_nanos_opt().ok_or_else(|| {
-                EmulatorError::Sql(format!("timestamp '{value}' is out of range"))
-            })?;
             let offset = local.offset().fix().local_minus_utc() / 60;
-            return Ok((instant_literal(nanos), offset_literal(offset)));
+            return Ok((
+                instant_literal(local.timestamp_micros()),
+                offset_literal(offset),
+            ));
         }
     }
     Err(EmulatorError::Sql(format!(
@@ -1261,9 +1264,10 @@ fn current_session_offset(session: &Session) -> i32 {
         / 60
 }
 
-fn offset_at_instant(nanos: i64, session: &Session) -> i32 {
+fn offset_at_instant(micros: i64, session: &Session) -> i32 {
     let zone = session_timezone(session);
-    Utc.timestamp_nanos(nanos)
+    DateTime::from_timestamp_micros(micros)
+        .unwrap_or_default()
         .with_timezone(&zone)
         .offset()
         .fix()
@@ -1271,9 +1275,10 @@ fn offset_at_instant(nanos: i64, session: &Session) -> i32 {
         / 60
 }
 
-fn instant_literal(nanos: i64) -> Expr {
-    let value = DateTime::from_timestamp_nanos(nanos)
-        .format("%Y-%m-%d %H:%M:%S%.9f")
+fn instant_literal(micros: i64) -> Expr {
+    let value = DateTime::from_timestamp_micros(micros)
+        .unwrap_or_default()
+        .format("%Y-%m-%d %H:%M:%S%.6f")
         .to_string();
     Expr::Value(Value::SingleQuotedString(value).into())
 }

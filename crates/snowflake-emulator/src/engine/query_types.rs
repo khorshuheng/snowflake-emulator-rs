@@ -182,7 +182,13 @@ impl Engine {
                 }
                 _ => continue,
             };
-            if let Some(snowflake_type) = semi_structured_type(expr, context) {
+            // A projection of a column re-exposes its declared type, which the
+            // date/time layer needs to recognise a timestamp operand; the JSON
+            // layer filters this map when it records a relation, so a temporal
+            // entry never reaches it.
+            if let Some(snowflake_type) =
+                semi_structured_type(expr, context).or_else(|| context.column_type(expr))
+            {
                 columns.insert(name, snowflake_type);
             }
         }
@@ -358,7 +364,6 @@ impl Engine {
                 return provider_table
                     .columns()
                     .iter()
-                    .filter(|column| is_semi_structured(&column.snowflake_type))
                     .map(|column| {
                         (
                             column.name.to_ascii_lowercase(),

@@ -25,8 +25,8 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use datafusion::arrow::array::{
-    Array, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, StringArray,
-    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+    StringArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::compute::cast;
@@ -187,32 +187,37 @@ fn time_nanos(array: &ArrayRef, row: usize) -> Result<i64> {
 }
 
 fn timestamp_at(array: &ArrayRef, row: usize) -> Result<Option<NaiveDateTime>> {
+    // Read in the array's own unit: scaling a year-1 microsecond value up to
+    // nanoseconds overflows the `i64` holdable range (about -6.2e19 ns).
     macro_rules! read {
-        ($array:ty, $per:expr) => {{
-            let value = array
+        ($array:ty) => {{
+            array
                 .as_any()
                 .downcast_ref::<$array>()
                 .ok_or_else(|| unsupported(array, row))?
-                .value(row);
-            DateTime::from_timestamp_nanos(value * $per).naive_utc()
+                .value(row)
         }};
     }
     let value = match array.data_type() {
-        DataType::Timestamp(TimeUnit::Second, _) => read!(TimestampSecondArray, 1_000_000_000),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            DateTime::from_timestamp(read!(TimestampSecondArray), 0)
+        }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            read!(TimestampMillisecondArray, 1_000_000)
+            DateTime::from_timestamp_millis(read!(TimestampMillisecondArray))
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            read!(TimestampMicrosecondArray, 1_000)
+            DateTime::from_timestamp_micros(read!(TimestampMicrosecondArray))
         }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => read!(TimestampNanosecondArray, 1),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Some(DateTime::from_timestamp_nanos(
+            read!(TimestampNanosecondArray),
+        )),
         other => {
             return Err(DataFusionError::Execution(format!(
                 "unsupported timestamp layout {other}"
             )));
         }
     };
-    Ok(Some(value))
+    Ok(value.map(|value| value.naive_utc()))
 }
 
 /// Snowflake's function surface for date/time values.
@@ -328,22 +333,28 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::TimeFromParts | DtFunction::ToTime | DtFunction::TryToTime => {
                 DataType::Time64(TimeUnit::Nanosecond)
             }
+            // Every timestamp result is a microsecond array: see
+            // [`STORAGE_TIME_UNIT`](crate::model::types::STORAGE_TIME_UNIT) for
+            // why a nanosecond array cannot hold the documented year range.
             DtFunction::TimestampFromPartsNtz
             | DtFunction::ToTimestampNtz
             | DtFunction::TryToTimestampNtz
             | DtFunction::ConvertTimezoneNtz
-            | DtFunction::NowNtz => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            | DtFunction::NowNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
             DtFunction::TimestampFromPartsLtz
             | DtFunction::ToTimestampLtz
             | DtFunction::TryToTimestampLtz
-            | DtFunction::NowLtz => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            | DtFunction::NowLtz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             DtFunction::TimestampFromPartsTz
             | DtFunction::ToTimestampTz
             | DtFunction::TryToTimestampTz
             | DtFunction::TzConvertInstant => {
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
-            DtFunction::Extract | DtFunction::DateDiff | DtFunction::TzOffset => DataType::Int64,
+            // `NUMBER(38,0)`: an `epoch_nanosecond` component or a `nanosecond`
+            // `DATEDIFF` at year 1 does not fit an `i64` (live answers in full).
+            DtFunction::Extract | DtFunction::DateDiff => DataType::Decimal128(38, 0),
+            DtFunction::TzOffset => DataType::Int64,
             DtFunction::MonthsBetween => DataType::Float64,
             DtFunction::DayName | DtFunction::MonthName => DataType::Utf8,
             // These follow their input: `DATEADD(day, …)` on a DATE is a DATE,
@@ -352,10 +363,10 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::DateAddSubDay => match value(2) {
                 // A sub-day part promotes a DATE to TIMESTAMP_NTZ.
                 Some(DataType::Date32) | Some(DataType::Date64) => {
-                    DataType::Timestamp(TimeUnit::Nanosecond, None)
+                    DataType::Timestamp(TimeUnit::Microsecond, None)
                 }
                 Some(other) => other,
-                None => DataType::Timestamp(TimeUnit::Nanosecond, None),
+                None => DataType::Timestamp(TimeUnit::Microsecond, None),
             },
             DtFunction::DateTrunc => value(1).unwrap_or(DataType::Date32),
             DtFunction::AddMonths => value(0).unwrap_or(DataType::Date32),
@@ -451,8 +462,8 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::NowLtz => now_ltz(rows),
         };
         // The planner promises `return_type`, which for the input-preserving
-        // functions is the argument's own timestamp precision (a `TIMESTAMP_NTZ(9)`
-        // column is stored as nanoseconds).
+        // functions is the argument's own arrow type (every timestamp precision
+        // is a microsecond array).
         let expected = self.return_type(
             &arrays
                 .iter()
@@ -678,15 +689,16 @@ fn time_nanos_of(time: NaiveTime) -> i64 {
     i64::from(time.num_seconds_from_midnight()) * 1_000_000_000 + i64::from(time.nanosecond())
 }
 
-/// A timestamp array in nanoseconds.
+/// A timestamp array in microseconds.
 ///
-/// Snowflake's timestamps carry nine fractional digits, and a column declared
-/// with a precision above six stores nanoseconds (`storage_time_unit`), so a
-/// conversion that built microseconds here would narrow a value the column can
-/// hold. The nanosecond range (1677–2262) is the range an Arrow nanosecond
-/// timestamp has, which is also the range such a column has.
+/// Every precision is stored as microseconds (`STORAGE_TIME_UNIT`): an `i64`
+/// nanosecond count spans 1677-09-21 to 2262-04-11, so a nanosecond array turns
+/// the documented 0001-01-01 to 9999-12-31 range into NULLs. Microseconds span
+/// about ±292 000 years, which covers every `NaiveDateTime` chrono can build
+/// (about ±262 000 years), so a conversion here cannot lose a value it was
+/// handed: the seventh to ninth fractional digits are the only casualty.
 fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> ArrayRef {
-    let nanos = values
+    let micros = values
         .iter()
         .map(|value| {
             value.and_then(|naive| match kind {
@@ -696,17 +708,17 @@ fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> Ar
                         .single()
                         .map(|value| value.with_timezone(&Utc))
                         .unwrap_or_else(|| naive.and_utc());
-                    instant.timestamp_nanos_opt()
+                    Some(instant.timestamp_micros())
                 }
-                _ => naive.and_utc().timestamp_nanos_opt(),
+                _ => Some(naive.and_utc().timestamp_micros()),
             })
         })
         .collect::<Vec<_>>();
     match kind {
         Kind::Ltz | Kind::Tz => {
-            std::sync::Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
+            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
         }
-        _ => std::sync::Arc::new(TimestampNanosecondArray::from(nanos)),
+        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
     }
 }
 
@@ -715,20 +727,34 @@ fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> Ar
 /// [`timestamp_array`] takes wallclocks and localises them; this one is for the
 /// results of zone conversion, where the instant is the answer.
 fn timestamp_array_utc(kind: Kind, values: Vec<Option<NaiveDateTime>>) -> ArrayRef {
-    let nanos = values
+    let micros = values
         .iter()
-        .map(|value| value.and_then(|naive| naive.and_utc().timestamp_nanos_opt()))
+        .map(|value| value.and_then(|naive| Some(naive.and_utc().timestamp_micros())))
         .collect::<Vec<_>>();
     match kind {
         Kind::Ltz | Kind::Tz => {
-            std::sync::Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
+            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
         }
-        _ => std::sync::Arc::new(TimestampNanosecondArray::from(nanos)),
+        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
     }
 }
 
 fn int_array(values: Vec<Option<i64>>) -> ArrayRef {
     std::sync::Arc::new(Int64Array::from(values))
+}
+
+/// A `NUMBER(38,0)` column, for a component or difference that can leave `i64`.
+///
+/// Live reports `DATE_PART` and `DATEDIFF` as `NUMBER(38,0)` and prints a
+/// nanosecond answer at year 1 in full (about -6.2e19), so the values are kept
+/// in a decimal rather than narrowed to the arrow `Int64` the same column
+/// reports on the wire.
+fn wide_int_array(values: Vec<Option<i128>>) -> ArrayRef {
+    std::sync::Arc::new(
+        Decimal128Array::from(values)
+            .with_precision_and_scale(38, 0)
+            .expect("38 digits holds every i128 this builder produces"),
+    )
 }
 
 fn float_array(values: Vec<Option<f64>>) -> ArrayRef {
@@ -960,10 +986,15 @@ fn extract(args: &[ArrayRef], rows: usize, session_tz: Tz, policy: WeekPolicy) -
         }
         out.push(extract_part(part, value, session_tz, policy));
     }
-    Ok(int_array(out))
+    Ok(wide_int_array(out))
 }
 
-fn extract_part(part: Part, value: Temporal, session_tz: Tz, policy: WeekPolicy) -> Option<i64> {
+/// One extracted component, as a wide integer.
+///
+/// `DATE_PART(epoch_nanosecond, …)` at year 1 is about -6.2e19, which no `i64`
+/// holds; live answers a `NUMBER(38,0)`, so the parts are computed in `i128` and
+/// the column is a decimal. Every other part is far inside `i64`.
+fn extract_part(part: Part, value: Temporal, session_tz: Tz, policy: WeekPolicy) -> Option<i128> {
     let wallclock = value.wallclock;
     let date = wallclock.date();
     let time = wallclock.time();
@@ -971,34 +1002,36 @@ fn extract_part(part: Part, value: Temporal, session_tz: Tz, policy: WeekPolicy)
     if value.kind == Kind::Time && !part.is_time_part() {
         return None;
     }
+    let epoch_nanos = i128::from(value.instant.timestamp()) * 1_000_000_000
+        + i128::from(value.instant.timestamp_subsec_nanos());
     Some(match part {
-        Part::Year => i64::from(date.year()),
-        Part::Month => i64::from(date.month()),
-        Part::Day => i64::from(date.day()),
-        Part::Quarter => quarter(date),
-        Part::DayOfYear => day_of_year(date),
-        Part::DayOfWeek => policy.day_of_week(date),
-        Part::DayOfWeekIso => i64::from(date.weekday().number_from_monday()),
-        Part::Week => policy.week_of_year(date).1,
-        Part::WeekIso => i64::from(date.iso_week().week()),
-        Part::YearOfWeek => policy.week_of_year(date).0,
-        Part::YearOfWeekIso => i64::from(date.iso_week().year()),
-        Part::Hour => i64::from(time.hour()),
-        Part::Minute => i64::from(time.minute()),
-        Part::Second => i64::from(time.second()),
-        Part::Millisecond => i64::from(time.nanosecond() / 1_000_000),
-        Part::Microsecond => i64::from(time.nanosecond() / 1_000),
-        Part::Nanosecond => i64::from(time.nanosecond()),
-        Part::EpochSecond => value.instant.timestamp(),
-        Part::EpochMillisecond => value.instant.timestamp_millis(),
-        Part::EpochMicrosecond => value.instant.timestamp_micros(),
-        Part::EpochNanosecond => value.instant.timestamp_nanos_opt()?,
+        Part::Year => i128::from(date.year()),
+        Part::Month => i128::from(date.month()),
+        Part::Day => i128::from(date.day()),
+        Part::Quarter => i128::from(quarter(date)),
+        Part::DayOfYear => i128::from(day_of_year(date)),
+        Part::DayOfWeek => i128::from(policy.day_of_week(date)),
+        Part::DayOfWeekIso => i128::from(date.weekday().number_from_monday()),
+        Part::Week => i128::from(policy.week_of_year(date).1),
+        Part::WeekIso => i128::from(date.iso_week().week()),
+        Part::YearOfWeek => i128::from(policy.week_of_year(date).0),
+        Part::YearOfWeekIso => i128::from(date.iso_week().year()),
+        Part::Hour => i128::from(time.hour()),
+        Part::Minute => i128::from(time.minute()),
+        Part::Second => i128::from(time.second()),
+        Part::Millisecond => i128::from(time.nanosecond() / 1_000_000),
+        Part::Microsecond => i128::from(time.nanosecond() / 1_000),
+        Part::Nanosecond => i128::from(time.nanosecond()),
+        Part::EpochSecond => i128::from(value.instant.timestamp()),
+        Part::EpochMillisecond => i128::from(value.instant.timestamp_millis()),
+        Part::EpochMicrosecond => i128::from(value.instant.timestamp_micros()),
+        Part::EpochNanosecond => epoch_nanos,
         Part::TimezoneHour => match value.kind {
-            Kind::Ltz => instant_offset(value.instant, session_tz) / 3_600,
+            Kind::Ltz => i128::from(instant_offset(value.instant, session_tz) / 3_600),
             _ => 0,
         },
         Part::TimezoneMinute => match value.kind {
-            Kind::Ltz => (instant_offset(value.instant, session_tz) % 3_600) / 60,
+            Kind::Ltz => i128::from((instant_offset(value.instant, session_tz) % 3_600) / 60),
             _ => 0,
         },
     })
@@ -1232,29 +1265,31 @@ fn date_diff(
         };
         out.push(Some(date_diff_part(part, left, right, policy)));
     }
-    Ok(int_array(out))
+    Ok(wide_int_array(out))
 }
 
 /// Component-wise difference: the unit is what is compared, so nothing is
 /// rounded (`DATEDIFF(month, '2021-01-01', '2021-02-28')` is 1).
-fn date_diff_part(part: Part, left: Temporal, right: Temporal, policy: WeekPolicy) -> i64 {
+fn date_diff_part(part: Part, left: Temporal, right: Temporal, policy: WeekPolicy) -> i128 {
     let a = left.wallclock;
     let b = right.wallclock;
     let (da, db) = (a.date(), b.date());
     match part {
-        Part::Year => i64::from(db.year()) - i64::from(da.year()),
+        Part::Year => i128::from(db.year()) - i128::from(da.year()),
         Part::Quarter => {
-            (i64::from(db.year()) * 4 + quarter(db)) - (i64::from(da.year()) * 4 + quarter(da))
+            (i128::from(db.year()) * 4 + i128::from(quarter(db)))
+                - (i128::from(da.year()) * 4 + i128::from(quarter(da)))
         }
         Part::Month => {
-            (i64::from(db.year()) * 12 + i64::from(db.month()))
-                - (i64::from(da.year()) * 12 + i64::from(da.month()))
+            (i128::from(db.year()) * 12 + i128::from(db.month()))
+                - (i128::from(da.year()) * 12 + i128::from(da.month()))
         }
-        Part::Week => policy.week_diff(da, db),
+        Part::Week => i128::from(policy.week_diff(da, db)),
         Part::WeekIso => {
-            (WeekPolicy::trunc_iso_week(db) - WeekPolicy::trunc_iso_week(da)).num_days() / 7
+            i128::from((WeekPolicy::trunc_iso_week(db) - WeekPolicy::trunc_iso_week(da)).num_days())
+                / 7
         }
-        Part::Day => (db - da).num_days(),
+        Part::Day => i128::from((db - da).num_days()),
         Part::Hour => scalar_in_units(b, Part::Hour) - scalar_in_units(a, Part::Hour),
         Part::Minute => scalar_in_units(b, Part::Minute) - scalar_in_units(a, Part::Minute),
         Part::Second => scalar_in_units(b, Part::Second) - scalar_in_units(a, Part::Second),
@@ -1272,24 +1307,19 @@ fn date_diff_part(part: Part, left: Temporal, right: Temporal, policy: WeekPolic
     }
 }
 
-fn scalar_in_units(value: NaiveDateTime, part: Part) -> i64 {
+fn scalar_in_units(value: NaiveDateTime, part: Part) -> i128 {
     let date = value.date();
     let time = value.time();
-    let days = (date - epoch_date()).num_days();
-    let nanos = i64::from(time.nanosecond());
+    let days = i128::from((date - epoch_date()).num_days());
+    let nanos = i128::from(time.nanosecond());
+    let seconds = days * 86_400 + i128::from(time.num_seconds_from_midnight());
     match part {
-        Part::Hour => days * 24 + i64::from(time.hour()),
-        Part::Minute => (days * 24 + i64::from(time.hour())) * 60 + i64::from(time.minute()),
-        Part::Second => (days * 86_400) + i64::from(time.num_seconds_from_midnight()),
-        Part::Millisecond => {
-            (days * 86_400 + i64::from(time.num_seconds_from_midnight())) * 1_000
-                + nanos / 1_000_000
-        }
-        Part::Microsecond => {
-            (days * 86_400 + i64::from(time.num_seconds_from_midnight())) * 1_000_000
-                + nanos / 1_000
-        }
-        _ => value.and_utc().timestamp_nanos_opt().unwrap_or(i64::MAX),
+        Part::Hour => days * 24 + i128::from(time.hour()),
+        Part::Minute => (days * 24 + i128::from(time.hour())) * 60 + i128::from(time.minute()),
+        Part::Second => seconds,
+        Part::Millisecond => seconds * 1_000 + nanos / 1_000_000,
+        Part::Microsecond => seconds * 1_000_000 + nanos / 1_000,
+        _ => seconds * 1_000_000_000 + nanos,
     }
 }
 
