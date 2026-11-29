@@ -7,6 +7,9 @@
 
 use std::time::Instant;
 
+use snowflake_emulator::config::MaintenanceConfig;
+use snowflake_emulator::maintenance;
+
 use crate::common::{Harness, exec_on, rows};
 
 /// Run one statement and return its rows.
@@ -139,4 +142,78 @@ async fn commit_growth_curve() {
              checkpoint_objects={checkpoints:2} insert={insert:7.2}ms scan={scan:7.2}ms"
         );
     }
+    let report = maintenance::sweep(&harness.catalog(), &MaintenanceConfig::default()).await;
+    let start = Instant::now();
+    let count = select_all(&mut harness, "growth").await.len();
+    let scan = start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "after compaction: rows={count:4} live_files={:4} scanned_in={scan:7.2}ms {report:?}",
+        live_files(&harness, "growth").await
+    );
+}
+
+/// Live data files of a table, as its current snapshot sees them (files a
+/// compaction retired stay on disk until they age out of Time Travel).
+async fn live_files(harness: &Harness, table: &str) -> usize {
+    let path = harness.catalog().table_path("emulator_db", "public", table);
+    let url = url::Url::from_file_path(&path).expect("a file URL");
+    let delta = deltalake::DeltaTable::try_from_url(url)
+        .await
+        .expect("the table");
+    delta
+        .snapshot()
+        .expect("a snapshot")
+        .add_actions_table(false)
+        .expect("the file list")
+        .num_rows()
+}
+
+/// One statement is one commit, so a table written a row at a time holds one file
+/// per row; the maintenance pass is what puts the files back at the target size.
+#[tokio::test]
+async fn a_maintenance_pass_compacts_small_files() {
+    let mut harness = Harness::new().await;
+    exec(&mut harness, "CREATE TABLE mc (id INT)").await;
+    for id in 0..20 {
+        exec(&mut harness, &format!("INSERT INTO mc VALUES ({id})")).await;
+    }
+    assert_eq!(live_files(&harness, "mc").await, 20);
+
+    let config = MaintenanceConfig {
+        min_files: 4,
+        ..MaintenanceConfig::default()
+    };
+    let report = maintenance::sweep(&harness.catalog(), &config).await;
+    assert_eq!(
+        report.compacted, 1,
+        "the pass should have compacted the table: {report:?}"
+    );
+    assert_eq!(
+        live_files(&harness, "mc").await,
+        1,
+        "the compacted table should be one file"
+    );
+    // Compaction rewrites the files; the rows are the same rows.
+    assert_eq!(select_all(&mut harness, "mc").await.len(), 20);
+    // And the table still answers through the statement path, which now has to read
+    // the snapshot the compaction committed rather than the one it had cached.
+    exec(&mut harness, "INSERT INTO mc VALUES (100)").await;
+    assert_eq!(select_all(&mut harness, "mc").await.len(), 21);
+}
+
+/// A table a statement holds is skipped, not waited for: the pass exists to stay out
+/// of the way of statements.
+#[tokio::test]
+async fn a_maintenance_pass_skips_a_table_in_use() {
+    use std::sync::Arc;
+
+    let mut harness = Harness::new().await;
+    exec(&mut harness, "CREATE TABLE busy (id INT)").await;
+    let catalog = harness.catalog();
+    let lock = catalog.named_lock("t:emulator_db.public.busy".to_string());
+    let _held = Arc::clone(&lock).write_owned().await;
+    let config = MaintenanceConfig::default();
+    let report = maintenance::sweep(&catalog, &config).await;
+    assert_eq!(report.busy, 1);
+    assert_eq!(report.compacted, 0);
 }

@@ -43,6 +43,10 @@ impl AppState {
             max_lifetime,
         ));
         sessions.spawn_reaper();
+        // Compaction runs on a timer rather than on the write path: sharing it with
+        // a statement would make the statement that crossed the threshold pay for
+        // the whole table. `spawn` is a no-op when `interval_secs` is 0.
+        crate::maintenance::spawn(Arc::clone(&catalog), config.maintenance.clone());
         let statements = Arc::new(StatementStore::new(config.statements.max_cached_statements));
         Ok(Self {
             config: Arc::new(config),
