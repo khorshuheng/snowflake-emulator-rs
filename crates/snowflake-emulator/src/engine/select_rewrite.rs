@@ -32,7 +32,7 @@ use datafusion::sql::sqlparser::ast::{
     FunctionArguments, GroupByExpr, Ident, LimitClause, NullTreatment, ObjectName, ObjectNamePart,
     OrderBy, OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
-    TableVersion, TableWithJoins, Top, TopQuantity, Value, VisitMut, VisitorMut,
+    TableVersion, TableWithJoins, Top, TopQuantity, Value, Values, VisitMut, VisitorMut,
     WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions,
 };
 use datafusion::sql::sqlparser::ast::{
@@ -3967,8 +3967,26 @@ pub async fn query_output_columns(
             _ => None,
         },
         SetExpr::Query(query) => Box::pin(query_output_columns(session, query, scope)).await,
+        SetExpr::Values(values) => values_output_columns(values),
         _ => None,
     }
+}
+
+/// The names a `VALUES` list gives its columns when the query declares none:
+/// `COLUMN1` … `COLUMNn`, stored lower-cased like every other column name here
+/// (and like the plan's own field names), which is also what the plan calls them
+/// — (`sql-reference/constructs/values`).
+///
+/// The width is the first row's: a list whose rows disagree on arity is a
+/// Snowflake error, and reading it as the first row leaves the planner to report
+/// that.
+fn values_output_columns(values: &Values) -> Option<Vec<String>> {
+    let width = values.rows.first()?.content.len();
+    Some(
+        (1..=width)
+            .map(|position| format!("column{position}"))
+            .collect(),
+    )
 }
 
 async fn select_output_columns(
@@ -5064,18 +5082,14 @@ async fn rewrite_column_positions(
     let Some(relations) = from_columns(session, &select.from, scope).await else {
         return Ok(());
     };
-    let mut flat: Vec<(Option<String>, String)> = Vec::new();
-    for relation in &relations {
-        for column in &relation.columns {
-            flat.push((relation.qualifier.clone(), column.clone()));
-        }
-    }
-    if flat.is_empty() {
+    let columns = flattened_columns(&relations);
+    if columns.is_empty() {
         return Ok(());
     }
     let multiple = relations.len() > 1;
     let mut visitor = ColumnPosition {
-        columns: &flat,
+        columns: &columns,
+        relations: &relations,
         multiple,
     };
     for item in &mut select.projection {
@@ -5124,18 +5138,14 @@ async fn rewrite_order_by_positions(
     let Some(relations) = from_columns(session, &select.from, scope).await else {
         return;
     };
-    let mut flat: Vec<(Option<String>, String)> = Vec::new();
-    for relation in &relations {
-        for column in &relation.columns {
-            flat.push((relation.qualifier.clone(), column.clone()));
-        }
-    }
-    if flat.is_empty() {
+    let columns = flattened_columns(&relations);
+    if columns.is_empty() {
         return;
     }
     let multiple = relations.len() > 1;
     let mut visitor = ColumnPosition {
-        columns: &flat,
+        columns: &columns,
+        relations: &relations,
         multiple,
     };
     for expression in expressions {
@@ -5143,10 +5153,24 @@ async fn rewrite_order_by_positions(
     }
 }
 
+/// The `FROM` columns in order, each paired with the row source it belongs to, so
+/// a bare `$<n>` counts across the whole clause the way Snowflake documents it.
+fn flattened_columns(relations: &[Relation]) -> Vec<(Option<String>, String)> {
+    relations
+        .iter()
+        .flat_map(|relation| {
+            relation
+                .columns
+                .iter()
+                .map(|column| (relation.qualifier.clone(), column.clone()))
+        })
+        .collect()
+}
+
 fn expression_has_position(expr: &Expr) -> bool {
     let mut found = false;
     let _ = visit_expressions(expr, |expr| {
-        if column_position(expr).is_some() {
+        if column_position(expr).is_some() || qualified_column_position(expr).is_some() {
             found = true;
         }
         ControlFlow::<()>::Continue(())
@@ -5157,7 +5181,7 @@ fn expression_has_position(expr: &Expr) -> bool {
 fn item_has_position(item: &SelectItem) -> bool {
     let mut found = false;
     let _ = visit_expressions(item, |expr| {
-        if column_position(expr).is_some() {
+        if column_position(expr).is_some() || qualified_column_position(expr).is_some() {
             found = true;
         }
         ControlFlow::<()>::Continue(())
@@ -5167,6 +5191,9 @@ fn item_has_position(item: &SelectItem) -> bool {
 
 /// `$<n>` parses as a placeholder; Snowflake reads it as the n-th (1-based)
 /// column of the `FROM` clause (<https://docs.snowflake.com/en/sql-reference/sql/select>).
+///
+/// Over a `VALUES` literal the same reference is what names its positional
+/// columns, `$1` for `COLUMN1` (`sql-reference/constructs/values`).
 fn column_position(expr: &Expr) -> Option<usize> {
     let Expr::Value(value) = expr else {
         return None;
@@ -5174,6 +5201,33 @@ fn column_position(expr: &Expr) -> Option<usize> {
     let Value::Placeholder(text) = &value.value else {
         return None;
     };
+    placeholder_position(text)
+}
+
+/// `v.$<n>`, which `sqlparser` reads as a compound identifier whose last part is
+/// the unquoted word `$<n>`. The qualifier picks the row source, so the position
+/// is counted within that source's own columns rather than across the `FROM`
+/// clause: `SELECT v1.$2, v2.$2 FROM (VALUES …) v1, (VALUES …) v2`.
+///
+/// A quoted `"$1"` is an ordinary identifier — a column that is actually called
+/// `$1` — and is left alone.
+fn qualified_column_position(expr: &Expr) -> Option<(String, usize)> {
+    let Expr::CompoundIdentifier(parts) = expr else {
+        return None;
+    };
+    let [.., qualifier, position] = parts.as_slice() else {
+        return None;
+    };
+    if position.quote_style.is_some() {
+        return None;
+    }
+    let position = placeholder_position(&position.value)?;
+    Some((qualifier.value.clone(), position))
+}
+
+/// The digits of `$<digits>`, or `None` for any other placeholder (`?`, `:name`,
+/// a named `$variable`, which is a value rather than a position).
+fn placeholder_position(text: &str) -> Option<usize> {
     let digits = text.strip_prefix('$')?;
     if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
         return None;
@@ -5183,23 +5237,72 @@ fn column_position(expr: &Expr) -> Option<usize> {
 
 struct ColumnPosition<'a> {
     columns: &'a [(Option<String>, String)],
+    relations: &'a [Relation],
     multiple: bool,
+}
+
+impl ColumnPosition<'_> {
+    /// The identifier a positional reference stands for: `None` when the
+    /// qualifier names no row source here (so the reference is not a position and
+    /// the planner reports the unknown name), an error when the position is past
+    /// the end of the row source it counts in.
+    fn resolve(
+        &self,
+        qualifier: Option<&str>,
+        position: usize,
+    ) -> Result<Option<Expr>, EmulatorError> {
+        match qualifier {
+            Some(name) => {
+                let Some(relation) = self.relations.iter().find(|relation| {
+                    relation
+                        .qualifier
+                        .as_deref()
+                        .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(name))
+                }) else {
+                    return Ok(None);
+                };
+                let Some(column) = relation.columns.get(position.wrapping_sub(1)) else {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid column position: {name}.${position} ({name} has {} columns)",
+                        relation.columns.len()
+                    )));
+                };
+                Ok(Some(Expr::CompoundIdentifier(vec![
+                    ident::bare(name),
+                    ident::bare(column),
+                ])))
+            }
+            None => {
+                let Some((from, column)) = self.columns.get(position.wrapping_sub(1)) else {
+                    return Err(EmulatorError::Sql(format!(
+                        "invalid column position: ${position} (the row source has {} columns)",
+                        self.columns.len()
+                    )));
+                };
+                Ok(Some(column_ident(from.as_deref(), column, self.multiple)))
+            }
+        }
+    }
 }
 
 impl VisitorMut for ColumnPosition<'_> {
     type Break = EmulatorError;
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EmulatorError> {
-        let Some(position) = column_position(expr) else {
+        let resolved = if let Some(position) = column_position(expr) {
+            self.resolve(None, position)
+        } else if let Some((qualifier, position)) = qualified_column_position(expr) {
+            self.resolve(Some(&qualifier), position)
+        } else {
             return ControlFlow::Continue(());
         };
-        let Some((qualifier, column)) = self.columns.get(position.wrapping_sub(1)) else {
-            return ControlFlow::Break(EmulatorError::Sql(format!(
-                "invalid column position: ${position} (the row source has {} columns)",
-                self.columns.len()
-            )));
-        };
-        *expr = column_ident(qualifier.as_deref(), column, self.multiple);
-        ControlFlow::Continue(())
+        match resolved {
+            Ok(Some(replacement)) => {
+                *expr = replacement;
+                ControlFlow::Continue(())
+            }
+            Ok(None) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 }
 

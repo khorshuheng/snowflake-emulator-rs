@@ -234,6 +234,78 @@ async fn column_position_reads_the_from_columns() {
 }
 
 #[tokio::test]
+async fn column_positions_read_a_values_literal() {
+    let mut harness = Harness::new().await;
+
+    // A `FROM` clause's `VALUES` list names its columns `COLUMN1`…`COLUMNn`, and
+    // `$n` is the same column by position
+    // (<https://docs.snowflake.com/en/sql-reference/constructs/values>).
+    let result = harness
+        .exec("SELECT $2 FROM (VALUES (1, 'one'), (2, 'two')) ORDER BY $2")
+        .await;
+    assert_eq!(column_names(&result), vec!["$2"]);
+    assert_eq!(rows_of(&result, 0), vec!["one", "two"]);
+
+    // Qualified, the position counts within that row source's own columns — the
+    // page's join example, where both sides have a `$2`.
+    let result = harness
+        .exec(
+            "SELECT v1.$2, v2.$2 FROM (VALUES (1, 'one'), (2, 'two')) AS v1 \
+             INNER JOIN (VALUES (1, 'One'), (3, 'three')) AS v2 WHERE v2.$1 = v1.$1",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["one".to_string(), "One".to_string()]]
+    );
+
+    // A declared column list renames the columns, so the position reads those.
+    assert_eq!(
+        rows_of(
+            &harness
+                .exec("SELECT v.$1 FROM (VALUES (1, 'one')) AS v (c1, c2)")
+                .await,
+            0
+        ),
+        vec!["1"]
+    );
+
+    // A quoted `\"$1\"` is an ordinary identifier — a column called `$1` — and not
+    // a position, so it resolves to that column rather than the first one.
+    assert_eq!(
+        rows_of(
+            &harness
+                .exec("SELECT \"$2\" FROM (VALUES (1, 2)) AS v (\"$1\", \"$2\")")
+                .await,
+            0
+        ),
+        vec!["2"]
+    );
+}
+
+#[tokio::test]
+async fn a_column_position_past_a_values_literal_is_an_error() {
+    let mut harness = Harness::new().await;
+    // Reported as a position that does not exist, not as a bind placeholder.
+    let error = harness
+        .try_exec("SELECT $3 FROM (VALUES (1, 2))")
+        .await
+        .expect_err("a position past the row source must fail");
+    assert!(
+        error.to_string().contains("invalid column position: $3"),
+        "unexpected error: {error}"
+    );
+    let error = harness
+        .try_exec("SELECT v.$3 FROM (VALUES (1, 2)) v")
+        .await
+        .expect_err("a qualified position past the row source must fail");
+    assert!(
+        error.to_string().contains("invalid column position: v.$3"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn select_into_is_rejected_with_a_scripting_message() {
     let mut harness = Harness::new().await;
     let error = harness

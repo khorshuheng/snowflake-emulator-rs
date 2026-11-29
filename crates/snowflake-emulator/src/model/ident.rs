@@ -310,6 +310,35 @@ pub fn quote(name: &str) -> Ident {
     Ident::with_quote('"', name)
 }
 
+/// Whether a name can be written as an unquoted identifier: a leading letter or
+/// underscore, then letters, digits, `_` or `$` — the shape Snowflake accepts
+/// without quotes (`sql-reference/identifiers-syntax`).
+pub fn is_bare_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_')
+        && characters
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
+}
+
+/// An identifier spelled the way a user writes it: bare when the name is one
+/// ([`is_bare_identifier`]), quoted when it is not.
+///
+/// A name copied out of the catalog is quoted, because a stored name can carry
+/// characters a bare identifier cannot (`Int64(1)`, `order id`); one the user
+/// would write bare is left bare, so a reference the engine adds itself reads as
+/// the user's own reference does — a repeated one keeps the column's own display
+/// name rather than a quoted spelling of it.
+pub fn bare(name: &str) -> Ident {
+    if is_bare_identifier(name) {
+        Ident::new(name)
+    } else {
+        quote(name)
+    }
+}
+
 /// A qualified object name rendered into generated SQL.
 ///
 /// Every part is quoted, so a storage key — which can carry characters a bare

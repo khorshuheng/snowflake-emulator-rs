@@ -15,21 +15,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EmulatorError;
+use crate::model::ident::is_bare_identifier;
 
 pub const VIEW_SIDECAR: &str = ".sfemu_view.json";
-
-/// Whether a name can be written as an unquoted identifier: a leading letter or
-/// underscore, then letters, digits, `_` or `$` — the shape Snowflake accepts
-/// without quotes (`sql-reference/identifiers-syntax`).
-fn is_bare_identifier(name: &str) -> bool {
-    let mut characters = name.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    (first.is_alphabetic() || first == '_')
-        && characters
-            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
-}
 
 impl ViewDefinition {
     /// The definition text to report: the statement as issued, or the one this

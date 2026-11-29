@@ -130,7 +130,12 @@ loop, so its transform subquery is rewritten there instead [code].
   [backed].
 - `$<digits>` is *not* a variable: `SELECT $1` is the first column of the `FROM`
   clause (`sql-reference/sql/select`), and `column_position` rewrites it as
-  before [backed].
+  before [backed]. A `FROM (VALUES …)` row source names its columns implicitly
+  `COLUMN1`…`COLUMNn`, so the same reference reads them by position as well, and
+  a qualified `v.$2` counts within that row source's own columns — the form the
+  page's join example uses, where both sides have a `$2` [docs]
+  `sql-reference/constructs/values` [backed]. A quoted `"$1"` is an ordinary
+  identifier — a column that is actually called `$1` — and not a position.
 - `IDENTIFIER(<string|variable>)` and `TABLE(<string|variable>)` are resolved to
   ordinary names. `IDENTIFIER` arrives as `ObjectNamePart::Function`, which every
   name helper in the engine drops, so it is expanded in the relation positions
