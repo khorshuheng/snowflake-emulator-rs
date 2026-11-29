@@ -275,6 +275,66 @@ async fn timestamp_ntz_writes_keep_the_written_wallclock() {
     );
 }
 
+/// A `TIMESTAMP_TZ` value written to a `TIMESTAMP_NTZ` column keeps the wallclock
+/// of the offset it was written with — the same answer `TO_TIMESTAMP_NTZ`/`CAST`
+/// give it in a query (§8.3), where converting the instant as a wallclock would
+/// move it into the session zone.
+///
+/// The value is `16:00 -07:00` and the session is `America/Los_Angeles`, whose
+/// offset that day is `-08:00`: reading the instant in the session zone would
+/// store `15:00`.
+#[tokio::test]
+async fn timestamp_ntz_writes_take_a_tz_values_wallclock() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'").await;
+    exec(&mut h, "CREATE TABLE ntzv (id INTEGER, ts TIMESTAMP_NTZ)").await;
+    exec(&mut h, "CREATE TABLE ntzsrc (id INTEGER, ts TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzsrc VALUES (1, '2024-01-02 16:00:00 -07:00')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzv VALUES (1, TO_TIMESTAMP_TZ('2024-01-02 16:00:00 -07:00'))",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzv SELECT 2, TO_TIMESTAMP_TZ('2024-01-02 16:00:00 -07:00')",
+    )
+    .await;
+    exec(&mut h, "INSERT INTO ntzv SELECT 3, ts FROM ntzsrc").await;
+    exec(
+        &mut h,
+        "UPDATE ntzv SET ts = TO_TIMESTAMP_TZ('2024-01-02 16:00:00 -07:00') WHERE id = 1",
+    )
+    .await;
+    exec(
+        &mut h,
+        "CREATE TABLE ntzown (id INTEGER, ts TIMESTAMP_NTZ, src TIMESTAMP_TZ)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzown VALUES (1, '2020-01-01 00:00:00', '2024-01-02 16:00:00 -07:00')",
+    )
+    .await;
+    exec(&mut h, "UPDATE ntzown SET ts = src WHERE id = 1").await;
+    assert_eq!(
+        select_all(&mut h, "ntzv").await,
+        vec![
+            vec!["1".to_string(), "2024-01-02T16:00:00".to_string()],
+            vec!["2".to_string(), "2024-01-02T16:00:00".to_string()],
+            vec!["3".to_string(), "2024-01-02T16:00:00".to_string()],
+        ]
+    );
+    assert_eq!(
+        exec(&mut h, "SELECT ts FROM ntzown").await,
+        vec![vec!["2024-01-02T16:00:00".to_string()]]
+    );
+}
+
 /// The write's conversion carries the column's precision and its storage unit: a
 /// value is narrowed by the write the way a cast narrows it, and a column that
 /// stores nanoseconds keeps them.

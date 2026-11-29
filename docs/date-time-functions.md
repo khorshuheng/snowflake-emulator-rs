@@ -534,11 +534,13 @@ Three layers, and each catches a different defect:
    (`…T23:39:20.123-07:00` → wallclock `23:39:20.123`, epoch `1712619560`). A
    write converts the same way: a value stored into a `TIMESTAMP_NTZ` column goes
    through this conversion rather than the planner's own string-to-timestamp
-   cast, which would apply the offset. A `TIMESTAMP_TZ` **value** is the one
-   shape a write still loses something on: the conversion the insert source sees
-   has no offset column, so the written value keeps the session zone's wallclock
-   instead of the offset it was stored with (the same expression in a `SELECT`
-   keeps it).
+   cast, which would apply the offset. A `TIMESTAMP_TZ` **value** keeps the
+   wallclock of its own offset on every write path (`INSERT`, `UPDATE`, `MERGE`),
+   through the same `sf_tz_to_ntz` pair the query path uses — with the one
+   limitation the tz layer already has for reads: the offset is only found for a
+   relation the statement reads alone, so a `TIMESTAMP_TZ` column of a **joined**
+   relation renders in the session zone (the same joined `CAST`/`TO_TIMESTAMP_NTZ`
+   in a `SELECT` does too).
 3. **`TIME_FROM_PARTS` and `DATEADD` on TIME wrap inside the day.** The docs
    require TIME to stay in `00:00:00`–`23:59:59.999999999` but never say what
    happens on overflow [open]; wrapping keeps the value representable, which is

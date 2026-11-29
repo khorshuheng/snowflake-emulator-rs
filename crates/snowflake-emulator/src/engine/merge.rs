@@ -410,7 +410,8 @@ pub async fn execute(
     engine
         .resolve_statement_relations(session, &statement, &mut json)
         .await;
-    let (matched, inserted) = normalize(merge, &target, &source, &json)?;
+    let date_time = super::dt_rewrite::DtContext::from_session(session);
+    let (matched, inserted) = normalize(merge, &target, &source, &json, &date_time)?;
 
     let suffix = Uuid::new_v4().simple().to_string();
     let tag = &suffix[..8];
@@ -1139,6 +1140,7 @@ fn normalize(
     target: &Target,
     source: &Source,
     json: &super::json_rewrite::JsonContext,
+    date_time: &super::dt_rewrite::DtContext,
 ) -> Result<(Vec<MatchedClause>, Vec<InsertClause>), EmulatorError> {
     let mut matched = Vec::new();
     let mut inserted = Vec::new();
@@ -1172,6 +1174,7 @@ fn normalize(
                             )?,
                             target,
                             json,
+                            date_time,
                         )?)
                     }
                     MergeAction::Delete { .. } => MatchedAction::Delete,
@@ -1224,6 +1227,7 @@ fn normalize(
                     )?,
                     target,
                     json,
+                    date_time,
                 )?;
                 inserted.push(InsertClause {
                     predicate: clause.predicate.clone(),
@@ -1376,11 +1380,18 @@ fn convert_values(
     values: Vec<(String, Expr)>,
     target: &Target,
     json: &super::json_rewrite::JsonContext,
+    date_time: &super::dt_rewrite::DtContext,
 ) -> Result<Vec<(String, Expr)>, EmulatorError> {
     let mut converted = Vec::with_capacity(values.len());
     for (name, value) in values {
         let column = target.column(&name);
         let value = match column {
+            // A `TIMESTAMP_TZ` source keeps the wallclock of its own offset, which
+            // is the half of a `TIMESTAMP_NTZ` write the clause has to apply
+            // before the assembly query's cast sees only an instant.
+            Some(column) if matches!(column.snowflake_type, SnowflakeType::TimestampNtz { .. }) => {
+                super::insert_rewrite::ntz_write_value(&value, date_time).unwrap_or(value)
+            }
             Some(column) if !crate::model::types::is_semi_structured(&column.snowflake_type) => {
                 super::json_rewrite::coerce_write_value_now(
                     &value,

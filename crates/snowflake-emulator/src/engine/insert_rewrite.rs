@@ -210,6 +210,12 @@ async fn rewrite_insert_source(
 /// how `sql-reference/data-type-conversion` describes the implicit VARCHAR →
 /// TIMESTAMP conversion. A cast in the statement is reached by the date/time
 /// rewrite, so the write converts through the same code a query does.
+///
+/// A `TIMESTAMP_TZ` value is the one source the cast alone gets wrong: it is an
+/// instant, so converting it as a wallclock would move it into the session zone.
+/// `sf_tz_to_ntz` reads the wallclock of the offset the value was written with
+/// instead, which is what `TO_TIMESTAMP_NTZ`/`CAST` return for the same value in
+/// a query (§8.3).
 pub async fn rewrite_insert_ntz(
     engine: &Engine,
     session: &Session,
@@ -242,6 +248,13 @@ pub async fn rewrite_insert_ntz(
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
+    let date_time = crate::engine::dt_rewrite::DtContext::from_session(session);
+    // Resolved before the body is borrowed: a row source is read here, and the
+    // projection is written below.
+    let scope = match source.body.as_ref() {
+        SetExpr::Values(_) => None,
+        _ => Some(super::select_rewrite::scope_for_query(session, source).await),
+    };
     let mut rewritten = false;
     match source.body.as_mut() {
         SetExpr::Values(values) => {
@@ -250,22 +263,38 @@ pub async fn rewrite_insert_ntz(
                     let Some(Some(precision)) = precisions.get(index).copied() else {
                         continue;
                     };
-                    *value = ntz_cast(value.clone(), precision);
+                    *value = ntz_value(value, precision, &date_time);
                     rewritten = true;
                 }
             }
         }
-        body => wrap_ntz_projection(body, &precisions, &mut rewritten),
+        body => {
+            wrap_ntz_projection(body, &precisions, &date_time, &mut rewritten);
+            if let Some(scope) = scope {
+                // A `TIMESTAMP_TZ` *column* is an instant plus a hidden offset
+                // column, which only the timezone pass reads apart; it runs for a
+                // plain `SELECT` and for a `TIMESTAMP_TZ` target, and this is the
+                // pass that gives a `TIMESTAMP_NTZ` target the same view of the
+                // source. No hidden output column is added — the wallclock is
+                // computed from the pair the expression already names.
+                rewrite_insert_source(engine, session, body, &[], &scope).await?;
+            }
+        }
     }
     Ok(rewritten)
 }
 
 /// [`rewrite_insert_ntz`] over a `SELECT` source, position by position.
-fn wrap_ntz_projection(body: &mut SetExpr, precisions: &[Option<u8>], rewritten: &mut bool) {
+fn wrap_ntz_projection(
+    body: &mut SetExpr,
+    precisions: &[Option<u8>],
+    date_time: &crate::engine::dt_rewrite::DtContext,
+    rewritten: &mut bool,
+) {
     match body {
         SetExpr::SetOperation { left, right, .. } => {
-            wrap_ntz_projection(left, precisions, rewritten);
-            wrap_ntz_projection(right, precisions, rewritten);
+            wrap_ntz_projection(left, precisions, date_time, rewritten);
+            wrap_ntz_projection(right, precisions, date_time, rewritten);
         }
         SetExpr::Select(select) => {
             for (index, item) in select.projection.iter_mut().enumerate() {
@@ -282,13 +311,37 @@ fn wrap_ntz_projection(body: &mut SetExpr, precisions: &[Option<u8>], rewritten:
                     | SelectItem::QualifiedWildcard(..)
                     | SelectItem::ExprWithAliases { .. } => continue,
                 };
-                *expr = ntz_cast(expr.clone(), precision);
+                *expr = ntz_value(expr, precision, date_time);
                 *rewritten = true;
             }
         }
-        SetExpr::Query(query) => wrap_ntz_projection(&mut query.body, precisions, rewritten),
+        SetExpr::Query(query) => {
+            wrap_ntz_projection(&mut query.body, precisions, date_time, rewritten)
+        }
         _ => {}
     }
+}
+
+/// The wallclock of a `TIMESTAMP_TZ`-producing expression, or `None` when the
+/// expression carries no offset information.
+///
+/// This is the `TIMESTAMP_TZ` half of a `TIMESTAMP_NTZ` write, shared with the
+/// `MERGE` clause conversion: a written value keeps the wallclock of the offset
+/// it was written with, which the instant alone cannot say.
+pub(crate) fn ntz_write_value(
+    expr: &Expr,
+    date_time: &crate::engine::dt_rewrite::DtContext,
+) -> Option<Expr> {
+    let (instant, offset) = super::dt_rewrite::tz_parts_from_snowflake(expr, date_time)?;
+    Some(crate::engine::ast_helpers::function_expr(
+        "sf_tz_to_ntz",
+        vec![instant, offset],
+    ))
+}
+
+/// The value a `TIMESTAMP_NTZ` column stores for `expr`.
+fn ntz_value(expr: &Expr, precision: u8, date_time: &crate::engine::dt_rewrite::DtContext) -> Expr {
+    ntz_write_value(expr, date_time).unwrap_or_else(|| ntz_cast(expr.clone(), precision))
 }
 
 /// The declared precision of a `TIMESTAMP_NTZ` column, or `None` for any other
@@ -984,6 +1037,7 @@ pub async fn rewrite_update_ntz(
         return Ok(false);
     };
     let columns = provider_table.columns().to_vec();
+    let date_time = crate::engine::dt_rewrite::DtContext::from_session(session);
     let mut rewritten = false;
     for assignment in &mut update.assignments {
         let AssignmentTarget::ColumnName(target) = &assignment.target else {
@@ -999,7 +1053,7 @@ pub async fn rewrite_update_ntz(
         let Some(precision) = ntz_precision(column) else {
             continue;
         };
-        assignment.value = ntz_cast(assignment.value.clone(), precision);
+        assignment.value = ntz_value(&assignment.value, precision, &date_time);
         rewritten = true;
     }
     Ok(rewritten)
