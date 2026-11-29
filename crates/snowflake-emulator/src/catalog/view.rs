@@ -18,13 +18,35 @@ use crate::error::EmulatorError;
 
 pub const VIEW_SIDECAR: &str = ".sfemu_view.json";
 
+/// Whether a name can be written as an unquoted identifier: a leading letter or
+/// underscore, then letters, digits, `_` or `$` — the shape Snowflake accepts
+/// without quotes (`sql-reference/identifiers-syntax`).
+fn is_bare_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_')
+        && characters
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
+}
+
 impl ViewDefinition {
     /// The definition text to report: the statement as issued, or the one this
     /// definition stands for when the text was not recorded.
+    ///
+    /// The fallback names the view the way the reference rules resolve it — a name
+    /// that is not a bare identifier is quoted, so `"a b"` stays one identifier
+    /// rather than two.
     pub fn definition_text(&self) -> String {
-        self.text
-            .clone()
-            .unwrap_or_else(|| format!("create view {} as {}", self.name, self.sql))
+        self.text.clone().unwrap_or_else(|| {
+            let name = if is_bare_identifier(&self.name) {
+                self.name.clone()
+            } else {
+                crate::model::ident::quote(&self.name).to_string()
+            };
+            format!("create view {name} as {}", self.sql)
+        })
     }
 }
 

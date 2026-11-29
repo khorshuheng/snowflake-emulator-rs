@@ -283,8 +283,8 @@ impl Engine {
     /// (`sql-reference/sql/show-views`).
     ///
     /// A view has no Delta table, so its metadata comes from the sidecar; the
-    /// `text` column is the stored `SELECT`, which is what a live account reports
-    /// for a secure or non-secure view alike.
+    /// `text` column is the `CREATE VIEW` statement as issued, which is what a live
+    /// account reports for a secure or non-secure view alike.
     pub(crate) async fn show_views(
         &self,
         session: &Session,

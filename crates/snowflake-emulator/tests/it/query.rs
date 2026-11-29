@@ -3881,7 +3881,7 @@ async fn show_columns_describes_a_view() {
 
 /// `SHOW VIEWS` is the first statement of the family to list view definitions:
 /// the shape is the documented 13 columns, the scope and filters are the ones
-/// `SHOW TABLES` uses, and `text` is the stored `SELECT`.
+/// `SHOW TABLES` uses, and `text` is the definition as issued.
 #[tokio::test]
 async fn show_views_lists_definitions() {
     let mut harness = Harness::new().await;
@@ -4648,17 +4648,14 @@ async fn a_namespace_is_reported_under_the_name_it_was_created_with() {
     );
 }
 
-// scratch
-
 /// A view's definition is reported the way it was issued.
 ///
 /// Measured on a live account: `create view vw_unq as select  1  +  1 as c` is
 /// reported by `SHOW VIEWS`' `text` and by
 /// `INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION` exactly like that — the statement's
-/// own spacing, its own identifier case, and no schema qualification. The emulator
-/// reported the body it expands to, which is qualified to the view's schema and
-/// carries the rewrites' own spelling, so a client comparing the stored text with
-/// what it created saw a different statement.
+/// own spacing, its own identifier case, and no schema qualification. What the
+/// view *expands to* is a different string: qualified to the view's schema and
+/// carrying the rewrites' own spelling.
 #[tokio::test]
 async fn a_view_definition_is_reported_as_issued() {
     let mut harness = Harness::new().await;
@@ -4760,5 +4757,61 @@ async fn a_dollar_quoted_literal_is_kept_and_its_name_folds() {
     assert_eq!(
         rows(&harness.exec("SELECT $$a$b$$").await),
         vec![vec!["a$b".to_string()]]
+    );
+}
+
+/// The reported definition is the text the client sent, in the shapes where a
+/// text pass or the parse would otherwise rewrite it.
+///
+/// A `CREATE RECURSIVE VIEW` is rewritten into the recursive CTE it stands for
+/// before it is parsed and loses its comments on the way, so the text has to come
+/// from the request; a multi-statement request gives each view its own statement;
+/// `CREATE OR REPLACE` replaces the reported definition with the new one; and the
+/// text survives a restart, because it lives in the view's sidecar.
+#[tokio::test]
+async fn a_view_definition_is_the_text_the_client_sent() {
+    let mut harness = Harness::new().await;
+    // Rewritten before parsing: the keyword and the comment must both survive.
+    let recursive = "CREATE RECURSIVE VIEW chain (n) AS -- the anchor\n\
+                     (SELECT 1 UNION ALL SELECT n + 1 FROM chain WHERE n < 3)";
+    harness.exec(recursive).await;
+    // Two statements in one request, each with its own text.
+    harness
+        .exec("CREATE VIEW first AS SELECT 1 AS a; CREATE VIEW second AS SELECT 2 AS b")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW first AS SELECT 3 AS a")
+        .await;
+
+    async fn definitions(harness: &mut Harness) -> Vec<Vec<String>> {
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_name, view_definition FROM information_schema.views \
+                     WHERE table_schema = 'PUBLIC' ORDER BY table_name",
+                )
+                .await,
+        )
+    }
+    assert_eq!(
+        definitions(&mut harness).await,
+        vec![
+            vec!["CHAIN".to_string(), recursive.trim().to_string()],
+            vec![
+                "FIRST".to_string(),
+                "CREATE OR REPLACE VIEW first AS SELECT 3 AS a".to_string()
+            ],
+            vec![
+                "SECOND".to_string(),
+                "CREATE VIEW second AS SELECT 2 AS b".to_string()
+            ],
+        ]
+    );
+
+    // The sidecar keeps it: the text is not derived from anything at read time.
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        definitions(&mut harness).await[0],
+        vec!["CHAIN".to_string(), recursive.trim().to_string()]
     );
 }
