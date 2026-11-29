@@ -107,6 +107,17 @@ pub async fn rows_to_update(
         .as_ref()
         .map(|alias| alias.name.value.clone())
         .unwrap_or_else(|| last_ident_value(name));
+    // The generated query names the target relation with the statement's own
+    // spelling, so the qualifier beside the old values has to carry the same
+    // quoting: an unquoted `TGT` folds to `tgt` in the relation but a quoted
+    // `"TGT"` would not, and `quote(&target_reference)` lost that distinction.
+    let target_qualifier = match alias {
+        Some(alias) => alias.name.to_string(),
+        None => crate::model::ident::idents(name)
+            .last()
+            .map(|ident| ident.to_string())
+            .unwrap_or_default(),
+    };
     // A self-join would shadow the target reference inside the generated query.
     let mut relations = Vec::new();
     for relation in from_tables {
@@ -238,11 +249,7 @@ pub async fn rows_to_update(
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let qualified = format!(
-                "{}.{}",
-                crate::model::ident::quote(&target_reference),
-                crate::model::ident::quote(column)
-            );
+            let qualified = format!("{target_qualifier}.{}", crate::model::ident::quote(column));
             // The result layer strips a column whose name looks hidden; the
             // offset is only needed to tell two rows apart, so it is read under
             // a name of its own.
@@ -295,7 +302,7 @@ pub async fn rows_to_update(
         request,
         &target_from,
         &identity_columns,
-        &target_reference,
+        &target_qualifier,
     )
     .await?;
 
@@ -360,17 +367,11 @@ async fn identity_multiplicity(
     request: &ExecuteRequest<'_>,
     target_from: &str,
     identity_columns: &[String],
-    target_reference: &str,
+    target_qualifier: &str,
 ) -> Result<HashMap<Vec<u8>, i64>, EmulatorError> {
     let key = identity_columns
         .iter()
-        .map(|column| {
-            format!(
-                "{}.{}",
-                crate::model::ident::quote(target_reference),
-                crate::model::ident::quote(column)
-            )
-        })
+        .map(|column| format!("{target_qualifier}.{}", crate::model::ident::quote(column)))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {key}, COUNT(*) AS sf_copies FROM {target_from} GROUP BY {key}");

@@ -838,6 +838,46 @@ async fn an_update_target_is_resolved_by_its_spelling() {
     );
 }
 
+/// `UPDATE … FROM` generates its own query, and the qualifier it writes beside
+/// the old values has to carry the statement's quoting: an unquoted `UFQ_TGT`
+/// or `T` folds onto the relation, while a quoted `"T"` keeps its case.
+#[tokio::test]
+async fn an_update_from_target_qualifier_keeps_its_quoting() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE ufq_tgt (id INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("CREATE TABLE ufq_src (id INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO ufq_tgt VALUES (1, 0), (2, 0)")
+        .await;
+    harness
+        .exec("INSERT INTO ufq_src VALUES (1, 10), (2, 20)")
+        .await;
+
+    for sql in [
+        // The target and its qualifier written upper case, with the assigned
+        // column unqualified.
+        "UPDATE UFQ_TGT SET v = s.v FROM ufq_src s WHERE UFQ_TGT.id = s.id",
+        // ... and qualified in the assignment as well.
+        "UPDATE UFQ_TGT SET UFQ_TGT.v = s.v FROM ufq_src s WHERE UFQ_TGT.id = s.id",
+        // An upper-case alias, unquoted.
+        "UPDATE ufq_tgt AS T SET T.v = s.v FROM ufq_src s WHERE T.id = s.id",
+        // A quoted alias is exact and keeps its case.
+        "UPDATE ufq_tgt AS \"T\" SET \"T\".v = s.v FROM ufq_src s WHERE \"T\".id = s.id",
+    ] {
+        harness.exec("UPDATE ufq_tgt SET v = 0").await;
+        harness.exec(sql).await;
+        assert_eq!(
+            rows(&harness.exec("SELECT v FROM ufq_tgt ORDER BY id").await),
+            vec![vec!["10".to_string()], vec!["20".to_string()]],
+            "{sql}"
+        );
+    }
+}
+
 /// Two spellings that fold onto one key are two columns: `a` is stored as `A` and
 /// `"a"` as `a`, and both are addressable at once.
 #[tokio::test]
