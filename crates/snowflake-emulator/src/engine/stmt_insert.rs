@@ -143,16 +143,31 @@ impl Engine {
         let Some(source) = insert.source.as_deref() else {
             return Ok(Some(expected));
         };
-        let SetExpr::Values(values) = &*source.body else {
-            return Ok(Some(expected));
-        };
-        for row in &values.rows {
-            if row.content.len() != expected {
-                return Err(EmulatorError::Sql(format!(
-                    "Insert value list does not match column list expecting {expected} but got {}",
-                    row.content.len()
-                )));
+        if let SetExpr::Values(values) = &*source.body {
+            // The rows first: a list whose rows disagree is `002012`, whatever the
+            // target width is, and the numbers are the first row's against the
+            // offending row's.
+            let width = values.rows.first().map(|row| row.content.len());
+            if let Some(width) = width {
+                for row in values.rows.iter().skip(1) {
+                    if row.content.len() != width {
+                        return Err(insert_rewrite::values_row_width(width, row.content.len()));
+                    }
+                }
+                if width != expected {
+                    return Err(insert_rewrite::value_list_width(expected, width));
+                }
             }
+            return Ok(Some(expected));
+        }
+        // A `SELECT` source has to return the target width too, and Snowflake
+        // words that mismatch the same way; the planner's own message names no
+        // numbers. A width that cannot be resolved here is left to the planner.
+        if let Some(columns) =
+            super::select_rewrite::query_output_columns(session, source, &Default::default()).await
+            && columns.len() != expected
+        {
+            return Err(insert_rewrite::value_list_width(expected, columns.len()));
         }
         Ok(Some(expected))
     }
@@ -378,11 +393,10 @@ impl Engine {
                         .find(|column| column.name.eq_ignore_ascii_case(name))
                 });
                 let Some(column) = column else {
-                    return Err(EmulatorError::Sql(format!(
-                        "Insert value list does not match column list expecting {} but got {}",
+                    return Err(insert_rewrite::value_list_width(
                         target_names.len(),
-                        select.projection.len()
-                    )));
+                        select.projection.len(),
+                    ));
                 };
                 if column.default_sql.is_none() && column.identity.is_some() {
                     return Err(EmulatorError::Unsupported(format!(
@@ -539,11 +553,10 @@ impl Engine {
                             .find(|column| column.name.eq_ignore_ascii_case(name))
                     });
                     let Some(column) = column else {
-                        return Err(EmulatorError::Sql(format!(
-                            "Insert value list does not match column list expecting {} but got {}",
+                        return Err(insert_rewrite::value_list_width(
                             target_names.len(),
-                            row.content.len()
-                        )));
+                            row.content.len(),
+                        ));
                     };
                     *value = if column.default_sql.is_some() {
                         parse_column_default(column)?

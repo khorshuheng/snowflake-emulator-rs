@@ -620,6 +620,40 @@ async fn expand_source_wildcards(
     }
 }
 
+/// `002020 (21S01)`: the INSERT's value list and its column list disagree.
+///
+/// `sql-reference/sql/insert` states the rule as the number of values matching the
+/// number of target columns; a live account words the failure this way for the
+/// statement's own list, a `SELECT` source and a `DEFAULT` in a value position
+/// alike. The planner's own message for the same defect names the row index of a
+/// `VALUES` list ("Inconsistent data length across values list") or only says the
+/// column count does not match.
+pub(crate) fn value_list_width(expected: usize, got: usize) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002020",
+        sql_state: "21S01",
+        message: format!(
+            "Insert value list does not match column list expecting {expected} but got {got}"
+        ),
+    }
+}
+
+/// `002012 (22000)`: the rows of one `VALUES` list disagree on their width.
+///
+/// A live account answers this instead of [`value_list_width`] whenever the rows
+/// themselves are inconsistent — including a nested `VALUES` used as a row source —
+/// and it takes precedence: `VALUES (1), (2, 3)` against a two-column target is
+/// `002012` expecting 1, not `002020` expecting 2.
+pub(crate) fn values_row_width(expected: usize, got: usize) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002012",
+        sql_state: "22000",
+        message: format!(
+            "Inconsistent number of values in the VALUES clause expecting {expected} but got {got}"
+        ),
+    }
+}
+
 /// Lower a `VALUES` row source whose width differs from the target column list
 /// to the `UNION ALL` of its rows.
 ///
@@ -707,10 +741,7 @@ fn values_to_union(values: &Values, target_width: usize) -> Result<Option<SetExp
     let width = first.content.len();
     for row in values.rows.iter().skip(1) {
         if row.content.len() != width {
-            return Err(EmulatorError::Sql(format!(
-                "Insert value list does not match column list expecting {width} but got {}",
-                row.content.len()
-            )));
+            return Err(values_row_width(width, row.content.len()));
         }
     }
     if width == target_width {

@@ -37,10 +37,18 @@ The statement's own value list keeps the target typing it needs, and a nested
 partition, a set operation is not, and the write's coalesce does not preserve a
 multi-partition order.
 
-A value list whose rows disagree on width — the statement's own or a nested one —
-answers `Insert value list does not match column list expecting N but got M`
-(`check_insert_value_width` for the statement's list, `values_to_union` for a
-nested one), where the planner's own message names the row index instead.
+A value list Snowflake does not accept answers one of two errors, and which one
+depends on what disagrees. The rows of one list disagreeing on width is
+`002012 (22000)` `Inconsistent number of values in the VALUES clause expecting N
+but got M`, with the first row's width as N; it takes precedence over the target
+check, so `VALUES (1), (2, 3)` against a two-column target reports `002012`
+expecting 1. A consistent list whose width is not the target's —
+and a `SELECT` source of the wrong width, nested `VALUES` or not — is
+`002020 (21S01)` `Insert value list does not match column list expecting N but got
+M`. Both are caught before the statement is planned (`check_insert_value_width`,
+`values_to_union`), because the planner's own messages name no numbers
+("Inconsistent data length across values list", "Column count doesn't match insert
+query!").
 
 ### `DEFAULT` as a value
 

@@ -176,27 +176,102 @@ async fn insert_select_fills_defaults_over_a_nested_values() {
     );
 }
 
-/// A value list that disagrees with the target column list is Snowflake's
-/// "Insert value list does not match column list", whether the mismatch is in
-/// the statement's own list or between the rows of a nested `VALUES`.
+/// A value list Snowflake does not accept answers one of two errors, and which
+/// one depends on *what* disagrees — `[live]`:
+///
+/// - the rows of one `VALUES` list disagree on width → `002012 (22000)`
+///   "Inconsistent number of values in the VALUES clause expecting N but got M",
+///   where N is the first row's width. It takes precedence over the target check:
+///   `VALUES (1), (2, 3)` against a two-column target is `002012` expecting 1.
+/// - the list is consistent but its width is not the target's → `002020 (21S01)`
+///   "Insert value list does not match column list expecting N but got M", which
+///   is also the answer for a `SELECT` source of the wrong width. The planner's
+///   own messages ("Inconsistent data length across values list", "Column count
+///   doesn't match insert query!") name no numbers, so each is caught before the
+///   statement is planned.
 #[tokio::test]
-async fn insert_value_width_mismatches_name_the_column_list() {
+async fn insert_value_width_mismatches_answer_snowflake_s_errors() {
     let mut h = Harness::new().await;
     exec(&mut h, "CREATE TABLE nvm (a INTEGER, b INTEGER)").await;
-    for (sql, expected) in [
-        ("INSERT INTO nvm (a) VALUES (1, 2)", "expecting 1 but got 2"),
-        ("INSERT INTO nvm VALUES (1, 2, 3)", "expecting 2 but got 3"),
+    exec(
+        &mut h,
+        "CREATE TABLE nvd (a INTEGER, b INTEGER DEFAULT 5, c INTEGER DEFAULT 7)",
+    )
+    .await;
+    for (sql, code, sql_state, message) in [
+        // The statement's own list against the column list.
         (
-            "INSERT INTO nvm VALUES (1, 2), (3)",
-            "expecting 2 but got 1",
+            "INSERT INTO nvm (a) VALUES (1, 2)",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 1 but got 2",
         ),
         (
+            "INSERT INTO nvm VALUES (1, 2, 3)",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 2 but got 3",
+        ),
+        (
+            "INSERT INTO nvd VALUES (1, 2)",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 3 but got 2",
+        ),
+        // The rows of one list against each other, first row's width first.
+        (
+            "INSERT INTO nvm VALUES (1), (2, 3)",
+            "002012",
+            "22000",
+            "Inconsistent number of values in the VALUES clause expecting 1 but got 2",
+        ),
+        (
+            "INSERT INTO nvm VALUES (1, 2), (3), (4, 5)",
+            "002012",
+            "22000",
+            "Inconsistent number of values in the VALUES clause expecting 2 but got 1",
+        ),
+        // A nested `VALUES`: inconsistent rows are `002012`, a consistent width
+        // that does not fit the target is `002020`.
+        (
             "INSERT INTO nvm SELECT * FROM (VALUES (1, 2), (3))",
-            "expecting 2 but got 1",
+            "002012",
+            "22000",
+            "Inconsistent number of values in the VALUES clause expecting 2 but got 1",
+        ),
+        (
+            "INSERT INTO nvm SELECT * FROM (VALUES (1, 2, 3))",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 2 but got 3",
+        ),
+        (
+            "INSERT INTO nvm SELECT * FROM (VALUES (1))",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 2 but got 1",
+        ),
+        // A `SELECT` source, which has no `VALUES` list to speak of.
+        (
+            "INSERT INTO nvm SELECT 1, 2, 3",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 2 but got 3",
+        ),
+        (
+            "INSERT INTO nvm (a) SELECT column1, column2 FROM (VALUES (1, 2))",
+            "002020",
+            "21S01",
+            "Insert value list does not match column list expecting 1 but got 2",
         ),
     ] {
         let error = failure(&mut h, sql).await;
-        assert!(error.to_string().contains(expected), "{sql}: {error}");
+        assert_eq!(
+            (error.code(), error.sql_state()),
+            (code, sql_state),
+            "{sql}: {error}"
+        );
+        assert!(error.to_string().contains(message), "{sql}: {error}");
     }
     assert_eq!(select_all(&mut h, "nvm").await, Vec::<Vec<String>>::new());
 }
