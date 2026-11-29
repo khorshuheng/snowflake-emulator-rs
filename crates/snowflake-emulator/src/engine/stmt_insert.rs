@@ -80,6 +80,15 @@ impl Engine {
         let variant_rewritten =
             insert_rewrite::rewrite_insert_variant(self, session, insert, request.bindings).await?;
         let length_guarded = self.guard_insert_text_lengths(session, insert).await?;
+        // After the rewrites that widen a row: the timezone pass appends a hidden
+        // offset value beside each `TIMESTAMP_TZ` one, so the width it checks has
+        // to be the final one.
+        let target_width = self.check_insert_value_width(session, insert).await?;
+        // Last: every rewrite above reads the `VALUES` node it was written for.
+        let values_lowered = match target_width {
+            Some(target_width) => insert_rewrite::lower_nested_values(insert, target_width)?,
+            None => false,
+        };
         Ok(PreparedInsert {
             rewritten: defaults_applied
                 || wildcards_expanded
@@ -88,9 +97,64 @@ impl Engine {
                 || binary_rewritten
                 || variant_rewritten
                 || converted
-                || length_guarded,
+                || length_guarded
+                || values_lowered,
             bindings_inlined: tz_rewritten && source_is_values,
         })
+    }
+
+    /// The width the INSERT's source has to return, and the value-list check.
+    ///
+    /// The planner reports a value-list defect as "Inconsistent data length
+    /// across values list", naming the row and the width it expected rather
+    /// than the mismatch a client understands. `sql-reference/sql/insert` states
+    /// the rule as the number of target columns matching the number of values,
+    /// and a live account words the failure that way.
+    ///
+    /// `None` when the target cannot be resolved here: the planner reports the
+    /// missing table instead.
+    async fn check_insert_value_width(
+        &self,
+        session: &Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<Option<usize>, EmulatorError> {
+        use datafusion::sql::sqlparser::ast::{SetExpr, TableObject};
+
+        let expected = if insert.columns.is_empty() {
+            // No column list means every column of the table, including the
+            // hidden `TIMESTAMP_TZ` offset columns the planner schema carries.
+            let TableObject::TableName(name) = &insert.table else {
+                return Ok(None);
+            };
+            let (database, schema, table) = match resolve_table_name(name, session) {
+                Ok(names) => names,
+                Err(_) => return Ok(None),
+            };
+            let Some(provider) = self
+                .lookup_table_provider(session, &database, &schema, &table)
+                .await
+            else {
+                return Ok(None);
+            };
+            provider.schema().fields().len()
+        } else {
+            insert.columns.len()
+        };
+        let Some(source) = insert.source.as_deref() else {
+            return Ok(Some(expected));
+        };
+        let SetExpr::Values(values) = &*source.body else {
+            return Ok(Some(expected));
+        };
+        for row in &values.rows {
+            if row.content.len() != expected {
+                return Err(EmulatorError::Sql(format!(
+                    "Insert value list does not match column list expecting {expected} but got {}",
+                    row.content.len()
+                )));
+            }
+        }
+        Ok(Some(expected))
     }
 
     /// Refuse a multi-table clause that cannot expose a `TIMESTAMP_TZ` offset.

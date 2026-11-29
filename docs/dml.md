@@ -23,6 +23,25 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 | omitted columns take their `DEFAULT`; `AUTOINCREMENT`/`IDENTITY` columns take the next sequence value | `apply_insert_defaults` |
 | `DEFAULT` may stand in for a single value | `apply_insert_defaults` (see below) |
 
+### A `VALUES` in the source's `FROM`
+
+A `VALUES` used as a row source is a relation of its own: its width and column
+types come from its rows (`sql-reference/constructs/values`), so
+`INSERT INTO t (a) SELECT v.$1 FROM (VALUES (1, 2), (3, 4)) AS v` inserts the
+first column even though the source is wider than the target list. The planner
+types every `VALUES` node a statement contains with the INSERT's target schema,
+so `insert_rewrite::lower_nested_values` rewrites a nested one whose first row is
+another width into the `UNION ALL` of its rows before the statement is planned.
+The statement's own value list keeps the target typing it needs, and a nested
+`VALUES` whose width already matches is left alone: that node is a single
+partition, a set operation is not, and the write's coalesce does not preserve a
+multi-partition order.
+
+A value list whose rows disagree on width — the statement's own or a nested one —
+answers `Insert value list does not match column list expecting N but got M`
+(`check_insert_value_width` for the statement's list, `values_to_union` for a
+nested one), where the planner's own message names the row index instead.
+
 ### `DEFAULT` as a value
 
 The INSERT page allows `DEFAULT` in a value position: "Inserts the default value
