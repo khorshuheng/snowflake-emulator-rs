@@ -189,8 +189,18 @@ Unquoted path elements are **not** upper-folded like SQL identifiers. `SRC:Sales
 
 `src:vehicle[0].price::NUMBER * 0.10` works. `::VARCHAR` on a string variant
 strips the quotes. `::VARCHAR/::NUMBER/::BOOLEAN/::DATE/::TIMESTAMP` are ordinary
-`CAST`s, not special path operators — the JSON text must be parseable by the
-target type.
+`CAST`s, not special path operators: each target reads the value inside the
+variant by its own conversion rule. `::DATE` converts a variant *string* the way
+`TO_DATE` converts a VARCHAR — a timestamp string keeps its date part, an
+integer string is an epoch reading — while a JSON number or a container is a
+conversion error, which is live's own split (`functions/to_date`: a VARIANT
+string "is a string conversion", and a TIMESTAMP inside a VARIANT is not
+accepted).
+
+`TO_DATE(<variant>)`, `DATE(<variant>)` and `TRY_TO_DATE(<variant>)` are that
+same conversion rather than a parse of the document text; they are rewritten into
+it. `TRY_CAST` and the `TRY_TO_*` functions answer an unconvertible value with
+NULL where the strict spelling raises, on every target, not just DATE.
 
 Casts *to* a semi-structured type are shape checks, not conversions:
 
@@ -471,7 +481,7 @@ never rely on it alone.
 | P-8 | `v:a` on `{"a":null}` must be SQL NULL, but `IS_NULL_VALUE` must still see the JSON null | `sf_json_get` returns SQL NULL for JSON null; a separate raw accessor keeps the JSON null |
 | P-9 | `::VARCHAR` strips quotes; `TO_JSON`/`TO_CHAR` keep the document text | separate `sf_json_text` from `sf_json_document` |
 | P-10 | Comparison/`ORDER BY`/`DISTINCT`/joins degrade to text comparison | canonicalise at write time (D2), and record the limitation here |
-| P-11 | `TIMESTAMP`/`DATE` casts of variant text use DataFusion's parsing, not Snowflake's format guessing | explicit tests; a `TO_DATE`-style UDF where it bites |
+| P-11 | A VARCHAR `CAST(x AS DATE)` is DataFusion's parser, not Snowflake's AUTO guessing — `CAST('17-DEC-2030' AS DATE)` fails where `TO_DATE` accepts it | the variant cast and `TO_DATE` use the engine's own parsing; the plain VARCHAR cast is the remaining gap |
 | P-12 | `FLATTEN` is not a scalar function, and DataFusion table functions cannot take correlated `LATERAL` arguments | query-level rewrite, in scope per D3 |
 | P-13 | Extension metadata is stripped by casts | classify from the expression, never from metadata alone |
 | P-14 | A lost type declaration downgrades a variant column to `VARCHAR` | the declared types live in the Delta table properties (`sfemu.column_types`) and are read before Arrow inference |
@@ -538,8 +548,10 @@ never rely on it alone.
     writes the same as live). `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` go through
     `TO_TIMESTAMP_LTZ`/`TO_TIMESTAMP_TZ`, so the timezone layer keeps the offset
     the text carries and falls back to the session's when it carries none — which
-    is what live does. `DATE` and `TIME` accept only a variant string, as live
-    does for DATE (`1::DATE` is a cast error, not an epoch).
+    is what live does. `DATE` and `TIME` read a variant *string*: a JSON number
+    is a cast error, as live's is (`1::DATE`), and the string converts by the
+    DATE rules — a timestamp keeps its date part and an integer string is an
+    epoch reading.
 
 ## 11. Open questions, as answered by a live probe
 
@@ -598,6 +610,7 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
 | Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column, a wildcard and a `FLATTEN` row (both spellings), and a qualifier deciding a same-named column of two relations |
 | Rust (`array_functions.rs`) | `100071 (22000)` for every target type a variant cannot be read as, the JSON-null and boolean/epoch cases, and the offset a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` write keeps |
+| Rust (`functions.rs`) | A variant string to DATE through `::DATE`, `TO_DATE`/`DATE`, `TRY_TO_DATE` and `TRY_CAST`, including a timestamp string, an integer string, a JSON number, a JSON null and the NULL a `TRY_CAST` answers, plus the same NULL/raise split for the other `TRY_CAST` targets |
 | Rust unit (`json_rewrite`) | `coerce_write_value` builds the cast the `::` form would have produced, and the offset-bearing targets the `TO_TIMESTAMP_*` call |
 | CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
 
