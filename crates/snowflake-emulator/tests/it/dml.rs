@@ -680,7 +680,11 @@ async fn update_subquery_setup(harness: &mut Harness) {
         "CREATE OR REPLACE TABLE upd_ord (id INTEGER, cid INTEGER, amt INTEGER)",
     )
     .await;
-    exec(harness, "INSERT INTO upd_sub VALUES (1, 5, 'a'), (2, 50, 'b'), (3, 0, 'c')").await;
+    exec(
+        harness,
+        "INSERT INTO upd_sub VALUES (1, 5, 'a'), (2, 50, 'b'), (3, 0, 'c')",
+    )
+    .await;
     exec(
         harness,
         "INSERT INTO upd_ord VALUES (10, 1, 10), (11, 1, 30), (12, 2, 20), (13, 2, NULL)",
@@ -791,7 +795,11 @@ async fn update_honours_a_predicate_that_holds_a_subquery() {
 async fn update_subquery_cannot_write_null_to_a_not_null_column() {
     let mut h = Harness::new().await;
     update_subquery_setup(&mut h).await;
-    exec(&mut h, "CREATE OR REPLACE TABLE upd_nn (id INTEGER, v INTEGER NOT NULL)").await;
+    exec(
+        &mut h,
+        "CREATE OR REPLACE TABLE upd_nn (id INTEGER, v INTEGER NOT NULL)",
+    )
+    .await;
     exec(&mut h, "INSERT INTO upd_nn VALUES (1, 7)").await;
 
     let error = failure(
@@ -800,7 +808,9 @@ async fn update_subquery_cannot_write_null_to_a_not_null_column() {
     )
     .await;
     assert!(
-        error.to_string().contains("NULL result in a non-nullable column"),
+        error
+            .to_string()
+            .contains("NULL result in a non-nullable column"),
         "{error}"
     );
     assert_eq!(

@@ -807,7 +807,9 @@ async fn a_quoted_column_is_a_different_column() {
 #[tokio::test]
 async fn two_column_spellings_of_one_key_coexist() {
     let mut harness = Harness::new().await;
-    harness.exec("CREATE TABLE duo (a INTEGER, \"a\" INTEGER)").await;
+    harness
+        .exec("CREATE TABLE duo (a INTEGER, \"a\" INTEGER)")
+        .await;
     harness.exec("INSERT INTO duo VALUES (1, 2)").await;
 
     assert_eq!(
@@ -823,9 +825,7 @@ async fn two_column_spellings_of_one_key_coexist() {
         rows(&harness.exec("SELECT \"a\" FROM duo WHERE a = 1").await),
         vec![vec!["2".to_string()]]
     );
-    harness
-        .exec("UPDATE duo SET \"a\" = 20 WHERE a = 1")
-        .await;
+    harness.exec("UPDATE duo SET \"a\" = 20 WHERE a = 1").await;
     harness
         .exec("INSERT INTO duo (\"a\", A) VALUES (5, 6)")
         .await;
@@ -854,7 +854,9 @@ async fn a_projection_alias_is_resolved_by_its_spelling() {
     harness.exec("SELECT 1 AS i ORDER BY i").await;
     harness.exec("SELECT 1 AS \"i\" ORDER BY \"i\"").await;
     assert_eq!(
-        refusal(&mut harness, "SELECT 1 AS \"i\" ORDER BY i").await.0,
+        refusal(&mut harness, "SELECT 1 AS \"i\" ORDER BY i")
+            .await
+            .0,
         "SQL compilation error: invalid identifier 'I'"
     );
 }

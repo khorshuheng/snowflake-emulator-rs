@@ -46,9 +46,7 @@ pub enum EmulatorError {
     /// of the same kind answers `002002 (42710)` (see [`EmulatorError::ObjectExists`]).
     #[error("Object '{name}' already exists as {kind}")]
     ObjectExistsAs { name: String, kind: &'static str },
-    #[error(
-        "Declared return type '{declared}' is incompatible with actual return type '{actual}'"
-    )]
+    #[error("Declared return type '{declared}' is incompatible with actual return type '{actual}'")]
     FunctionReturnType { declared: String, actual: String },
     #[error("String '{value}' is too long and would be truncated")]
     TextTooLong { value: String },
@@ -132,9 +130,7 @@ pub enum EmulatorError {
     InvalidIdentifier(String),
     /// `000008 (0A000)`: the client's `MULTI_STATEMENT_COUNT` does not match the
     /// statements the request holds.
-    #[error(
-        "Actual statement count {actual} did not match the desired statement count {desired}."
-    )]
+    #[error("Actual statement count {actual} did not match the desired statement count {desired}.")]
     StatementCount { actual: usize, desired: usize },
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,

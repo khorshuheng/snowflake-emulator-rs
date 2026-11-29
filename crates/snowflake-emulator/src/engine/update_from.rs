@@ -32,16 +32,16 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{col, lit, Expr as LogicalExpr};
+use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
 
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
-use crate::engine::{resolve_table_name, Engine, ExecuteRequest};
+use crate::engine::{Engine, ExecuteRequest, resolve_table_name};
 use crate::error::EmulatorError;
-use crate::model::types::{is_hidden_column, HIDDEN_OFFSET_PREFIX};
+use crate::model::types::{HIDDEN_OFFSET_PREFIX, is_hidden_column};
 
 /// One matched target row: how to find it, and the value each assigned column
 /// takes for it.

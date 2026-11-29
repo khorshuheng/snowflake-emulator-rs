@@ -1016,10 +1016,7 @@ async fn columns_by_key(
         let Some(columns) = columns else {
             continue;
         };
-        spellings.insert(
-            map_key,
-            columns.iter().map(ColumnSpelling::of).collect(),
-        );
+        spellings.insert(map_key, columns.iter().map(ColumnSpelling::of).collect());
     }
     spellings
 }
@@ -1201,9 +1198,10 @@ impl ColumnResolver<'_> {
                 .outputs
                 .iter()
                 .find(|column| column.display == written);
-            let mut near = frame.outputs.iter().any(|column| {
-                column.display != written && column.display.to_uppercase() == folded
-            });
+            let mut near = frame
+                .outputs
+                .iter()
+                .any(|column| column.display != written && column.display.to_uppercase() == folded);
             let mut matched = qualifier.is_none();
             for source in &frame.sources {
                 if let Some(qualifier) = &qualifier {
@@ -1273,9 +1271,10 @@ impl ColumnResolver<'_> {
                 }
                 continue;
             }
-            if columns.iter().any(|column| {
-                column.display != written && column.display.to_uppercase() == folded
-            }) {
+            if columns
+                .iter()
+                .any(|column| column.display != written && column.display.to_uppercase() == folded)
+            {
                 self.error = Some(invalid_identifier(std::slice::from_ref(ident)));
                 return;
             }
@@ -1316,9 +1315,9 @@ impl VisitorMut for ColumnResolver<'_> {
                 if let Some(from) = &update.from {
                     let tables = match from {
                         datafusion::sql::sqlparser::ast::UpdateTableFromKind::BeforeSet(tables)
-                        | datafusion::sql::sqlparser::ast::UpdateTableFromKind::AfterSet(
-                            tables,
-                        ) => tables,
+                        | datafusion::sql::sqlparser::ast::UpdateTableFromKind::AfterSet(tables) => {
+                            tables
+                        }
                     };
                     let (mut more, all) = self.sources_of(tables);
                     sources.append(&mut more);
@@ -1331,9 +1330,9 @@ impl VisitorMut for ColumnResolver<'_> {
                 if let Some(target) = target {
                     for assignment in &mut update.assignments {
                         match &mut assignment.target {
-                            datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(
-                                name,
-                            ) => self.resolve_target_names(&target, std::slice::from_mut(name)),
+                            datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(name) => {
+                                self.resolve_target_names(&target, std::slice::from_mut(name))
+                            }
                             datafusion::sql::sqlparser::ast::AssignmentTarget::Tuple(names) => {
                                 self.resolve_target_names(&target, names);
                             }
