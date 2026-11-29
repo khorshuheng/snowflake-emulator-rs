@@ -372,3 +372,44 @@ async fn a_quoted_database_keeps_its_quotes() {
         "Database '\"Snowflake\"' does not exist or not authorized."
     );
 }
+
+/// An unquoted identifier has to be ASCII, so the fold never sees a name whose
+/// upper case is a different string; a quoted one keeps its characters and its
+/// case.
+///
+/// Measured on a live account: `CREATE TABLE ıd`, `straße` and `ﬀoo` are syntax
+/// errors (`001003`), while `"ßtraße"` and `"İd"` are created and reported as
+/// written — `SELECT * FROM "İd"` resolves, `"id"` and `"İD"` are `002003`.
+#[tokio::test]
+async fn an_unquoted_identifier_is_ascii_and_a_quoted_one_keeps_its_characters() {
+    let mut harness = Harness::new().await;
+    for sql in [
+        "CREATE TABLE ıd (i INTEGER)",
+        "CREATE TABLE straße (i INTEGER)",
+        "CREATE TABLE ﬀoo (i INTEGER)",
+    ] {
+        let error = harness.try_exec(sql).await.expect_err(sql);
+        assert!(matches!(error, EmulatorError::Parser(_)), "{sql}: {error}");
+    }
+
+    harness.exec("CREATE TABLE \"ßtraße\" (i INTEGER)").await;
+    assert_eq!(
+        rows(&harness.exec("SHOW TABLES").await)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        vec!["ßtraße".to_string()]
+    );
+    harness.exec("CREATE TABLE \"İd\" (i INTEGER)").await;
+    harness.exec("SELECT * FROM \"İd\"").await;
+    // A spelling of the stored name is refused by the resolution rule...
+    let (message, code, state) = refusal(&mut harness, "SELECT * FROM \"İD\"").await;
+    assert_eq!(message, "Object '\"İD\"' does not exist or not authorized.");
+    assert_eq!((code, state), ("002003", "42S02"));
+    // ...and a name nothing is stored under fails on its own path, which reports
+    // the planner's message rather than Snowflake's sentence.
+    harness
+        .try_exec("SELECT * FROM \"id\"")
+        .await
+        .expect_err("nothing is stored under that key");
+}

@@ -4718,3 +4718,47 @@ async fn a_view_definition_is_reported_as_issued() {
         stored.sql
     );
 }
+
+/// A dollar-quoted literal is kept exactly and only its derived name folds, and
+/// the fold survives characters whose upper case is a different string.
+///
+/// Measured on a live account, one statement per line — name, then value:
+///
+/// ```text
+/// SELECT $$Hello$$   $$HELLO$$   Hello
+/// SELECT $$ﬀ$$       $$FF$$      ﬀ        (U+FB00 uppercases to two characters)
+/// SELECT 'ﬀ'         'FF'        ﬀ
+/// SELECT $$ß$$       $$SS$$      ß
+/// SELECT $$İ$$       $$İ$$       İ
+/// $$
+/// ```
+///
+/// So the fold runs over the *slice* of source text and never over an offset: a
+/// character whose upper case changes its length leaves the value untouched and
+/// the name correct.
+#[tokio::test]
+async fn a_dollar_quoted_literal_is_kept_and_its_name_folds() {
+    let mut harness = Harness::new().await;
+    let cases: [(&str, &str, &str); 5] = [
+        ("SELECT $$Hello$$", "$$HELLO$$", "Hello"),
+        ("SELECT $$ﬀ$$", "$$FF$$", "ﬀ"),
+        ("SELECT 'ﬀ'", "'FF'", "ﬀ"),
+        ("SELECT $$ß$$", "$$SS$$", "ß"),
+        ("SELECT $$İ$$", "$$İ$$", "İ"),
+    ];
+    for (sql, name, value) in cases {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec![name], "{sql}");
+        assert_eq!(rows(&result), vec![vec![value.to_string()]], "{sql}");
+    }
+    // The tag form is an emulator extension, and `$$` closes at the next `$$`:
+    // `$` alone is content.
+    assert_eq!(
+        rows(&harness.exec("SELECT $tag$hi$tag$").await),
+        vec![vec!["hi".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT $$a$b$$").await),
+        vec![vec!["a$b".to_string()]]
+    );
+}
