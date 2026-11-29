@@ -65,6 +65,12 @@ impl Engine {
         // Before the insert rewrites, which wrap values in internal
         // `sf_json_*` calls of their own.
         self.reject_values_semi_structured(session, insert).await?;
+        // First, because the timezone and binary rewrites read the value's own
+        // shape: a semi-structured source has to become the `TO_TIMESTAMP_TZ`
+        // call the offset plumbing can split before that pass looks for an
+        // offset, and a `VARIANT` headed for `BINARY` is Snowflake's `002023`
+        // rather than text the hex decoder rejects.
+        let converted = insert_rewrite::rewrite_insert_semi_sources(self, session, insert).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
         let binary_rewritten =
@@ -78,6 +84,7 @@ impl Engine {
                 || tz_rewritten
                 || binary_rewritten
                 || variant_rewritten
+                || converted
                 || length_guarded,
             bindings_inlined: tz_rewritten && source_is_values,
         })

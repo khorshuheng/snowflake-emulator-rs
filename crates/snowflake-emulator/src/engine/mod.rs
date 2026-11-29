@@ -83,6 +83,7 @@ mod num_rewrite;
 mod num_semantics;
 mod num_udf;
 mod query_names;
+mod query_types;
 mod recursive_typing;
 mod resample;
 mod sample_udf;

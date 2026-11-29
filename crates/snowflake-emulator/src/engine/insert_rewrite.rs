@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
     Assignment, AssignmentTarget, Expr, Ident, Insert, Merge, ObjectName, Parens, Select,
-    SelectItem, SetExpr, TableObject, Update, Value, VisitMut, VisitorMut,
+    SelectItem, SetExpr, Statement, TableObject, Update, Value, VisitMut, VisitorMut,
 };
 use serde_json::Value as JsonValue;
 
@@ -586,6 +586,189 @@ fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
         _ => "sf_json_canon",
     };
     super::ast_helpers::function_expr(name, vec![expr])
+}
+
+/// Convert a semi-structured value to the type of the column it is written to.
+///
+/// A write stores the *converted* value, not the document text: inserting
+/// `PARSE_JSON('{"a":"Bob"}'):a` into a `VARCHAR` column stores `Bob`, and the
+/// same expression into a `DATE` column stores the date. `sql-reference/sql/insert`
+/// states that an inserted value is coerced to the column's type, and
+/// `sql-reference/data-type-conversion` makes `VARIANT` coercible to every SQL
+/// type through the `TO_*` function `json_rewrite::coerce_write_value` builds.
+///
+/// Only an `INSERT … SELECT` can carry such an expression: `VALUES` cannot
+/// (`reject_values_semi_structured` refuses it before this runs).
+pub async fn rewrite_insert_semi_sources(
+    engine: &Engine,
+    session: &Session,
+    insert: &mut Insert,
+) -> Result<bool, EmulatorError> {
+    if matches!(
+        insert.source.as_ref().map(|source| source.body.as_ref()),
+        Some(SetExpr::Values(_))
+    ) {
+        return Ok(false);
+    }
+    let TableObject::TableName(table_name) = &insert.table else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(table_name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let targets = insert_target_columns(insert, provider_table.columns());
+    // A semi-structured target has its own rule (`rewrite_insert_variant`), and a
+    // column this statement does not resolve is left to the planner.
+    let typed = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(position, column)| {
+            let column = column.as_ref()?;
+            (!is_semi_structured(&column.snowflake_type)).then_some((position, column.clone()))
+        })
+        .collect::<Vec<_>>();
+    if typed.is_empty() {
+        return Ok(false);
+    }
+    let statement = Statement::Insert(insert.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    let mut rewritten = false;
+    rewrite_semi_projection(&mut source.body, &typed, &json, &mut rewritten)?;
+    Ok(rewritten)
+}
+
+/// The declared column each source position is written to, by position.
+fn insert_target_columns(
+    insert: &Insert,
+    declared: &[DeclaredColumn],
+) -> Vec<Option<DeclaredColumn>> {
+    if insert.columns.is_empty() {
+        return declared.iter().cloned().map(Some).collect();
+    }
+    insert
+        .columns
+        .iter()
+        .map(|name| {
+            let name = last_ident_key(name);
+            declared
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(&name))
+                .cloned()
+        })
+        .collect()
+}
+
+fn rewrite_semi_projection(
+    body: &mut SetExpr,
+    targets: &[(usize, DeclaredColumn)],
+    json: &super::json_rewrite::JsonContext,
+    rewritten: &mut bool,
+) -> Result<(), EmulatorError> {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            rewrite_semi_projection(left, targets, json, rewritten)?;
+            rewrite_semi_projection(right, targets, json, rewritten)
+        }
+        SetExpr::Select(select) => {
+            for (position, column) in targets {
+                let Some(item) = select.projection.get_mut(*position) else {
+                    continue;
+                };
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) => expr,
+                    SelectItem::ExprWithAlias { expr, .. } => expr,
+                    // A wildcard spreads an unknown number of columns.
+                    _ => continue,
+                };
+                if let Some(converted) = super::json_rewrite::coerce_write_value(
+                    expr,
+                    &column.snowflake_type,
+                    &column.name,
+                    json,
+                )? {
+                    *expr = converted;
+                    *rewritten = true;
+                }
+            }
+            Ok(())
+        }
+        SetExpr::Query(query) => rewrite_semi_projection(&mut query.body, targets, json, rewritten),
+        _ => Ok(()),
+    }
+}
+
+/// The `UPDATE` counterpart of [`rewrite_insert_semi_sources`].
+///
+/// `UPDATE … FROM` reads the assignments back out of a generated `SELECT`, so the
+/// conversion is applied to the assignments themselves and both forms see it.
+pub async fn rewrite_update_semi_sources(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let columns = provider_table.columns().to_vec();
+    let statement = Statement::Update(update.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
+    let mut rewritten = false;
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = last_ident_key(target);
+        let Some(column) = columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(&target))
+        else {
+            continue;
+        };
+        if is_semi_structured(&column.snowflake_type) {
+            continue;
+        }
+        if let Some(converted) = super::json_rewrite::coerce_write_value(
+            &assignment.value,
+            &column.snowflake_type,
+            &column.name,
+            &json,
+        )? {
+            assignment.value = converted;
+            rewritten = true;
+        }
+    }
+    Ok(rewritten)
 }
 
 pub async fn rewrite_update_tz(

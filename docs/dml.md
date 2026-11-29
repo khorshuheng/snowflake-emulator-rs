@@ -18,6 +18,8 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 | `NUMBER(p,s)` precision/scale | Arrow casts inside the write path |
 | text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | every value written to a `BINARY` column goes through `sf_binary_from_hex`, which decodes text and passes binary through: `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES`/`INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM` |
 | `VARCHAR` → `VARIANT`/`OBJECT`/`ARRAY` is parse-or-error and stored canonical | `rewrite_insert_variant` / `rewrite_update_variant` |
+| `VARIANT` → a typed column is **converted**, not stored as JSON text | `rewrite_insert_semi_sources` / `rewrite_update_semi_sources`, and `convert_values` for a merge; the conversion itself is `json_rewrite::coerce_write_value`. `OBJECT`/`ARRAY` sources are not coercible to a SQL type (and `VARIANT` is not coercible to `BINARY`), so those are refused with `002023 (22000)` instead, and a value the target cannot read is `100071 (22000)` |
+| a reference to a projection keeps the type of the expression behind it | `engine/query_types.rs` resolves the columns of every relation the statement reads — catalog table, stage, view, CTE and derived table, through a wildcard and a nested subquery — so the conversion reaches `INSERT … SELECT x FROM (SELECT v:a AS x)` and `MERGE … SET t.c = s.c` over a subquery source |
 | omitted columns take their `DEFAULT`; `AUTOINCREMENT`/`IDENTITY` columns take the next sequence value | `apply_insert_defaults` |
 | `DEFAULT` may stand in for a single value | `apply_insert_defaults` (see below) |
 
@@ -157,8 +159,9 @@ times that identity occurs in the table — a duplicated row is therefore counte
 once per copy in `number of multi-joined rows updated`, as Snowflake does.
 
 The value rules above apply here too: `rewrite_update_tz`,
-`rewrite_update_binary`, `rewrite_update_variant` and
-`guard_update_text_lengths` run on the assignments before the join is built. An
+`rewrite_update_semi_sources`, `rewrite_update_binary`,
+`rewrite_update_variant` and `guard_update_text_lengths` run on the assignments
+before the join is built. An
 assignment that produces a `TIMESTAMP_TZ` instant takes its offset from the row
 the instant came from (`<relation>.<tz column>` or a target tz column); an
 expression whose offset cannot be determined is refused instead of reusing the

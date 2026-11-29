@@ -104,6 +104,49 @@ Notes that matter:
 - `TO_JSON` key order is explicitly "not predictable" and is only *almost*
   reciprocal with `PARSE_JSON`. [docs: `functions/to_json#usage-notes`]
 
+### Writing a semi-structured value to a typed column [probe]
+
+A write converts the value to the column's type instead of storing the JSON
+text, on all three write paths (`INSERT … SELECT`, `UPDATE`/`UPDATE … FROM`, and
+both `MERGE` arms):
+
+| Source | `VARCHAR` | `NUMBER` | `DATE`/`TIME`/`TIMESTAMP_NTZ` |
+|---|---|---|---|
+| `{"a":"Bob"}`:`a` | `Bob` | variant string parsed | variant string parsed |
+| `{"a":{"x":1}}`:`a` | `{"x":1}` | error | error |
+| `{"a":null}`:`a` | SQL NULL | SQL NULL | SQL NULL |
+
+This is the `::` cast's conversion: `sql-reference/data-type-conversion` lists
+`VARIANT` as coercible to `BOOLEAN`, `DATE`, `FLOAT`, `NUMBER`, `TIME`,
+`TIMESTAMP` and `VARCHAR` through the type's `TO_*` function, and
+`sql-reference/sql/insert` states that an inserted value is coerced to the
+column's data type. `functions/to_char` gives the text rule (a string stored in
+`VARIANT` is "preserved as is", a document renders as JSON), and
+`functions/to_decimal` the numeric one (a variant boolean is `0`/`1`, a JSON null
+is `NULL`). A live probe confirmed each row of the table above.
+
+`OBJECT` and `ARRAY` are **not** coercible to a SQL type, and `VARIANT` is not
+coercible to `BINARY`: live refuses those with
+`002023 (22000) Expression type does not match column data type, expecting
+VARCHAR(16777216) but got OBJECT for column C` rather than converting. The
+type is the *declared* one, so a `VARIANT` column holding an object still
+converts, while an `OBJECT`-typed column or `OBJECT_CONSTRUCT(…)` does not.
+
+A value the target type cannot read is `100071 (22000) Failed to cast variant
+value "abc" to FIXED` — live's own spelling of the target (`FIXED` for
+NUMBER/INTEGER, `REAL` for DOUBLE, otherwise the type name) — and the statement
+writes nothing. A JSON null converts to SQL NULL instead. A variant boolean is
+`1`/`0` into a numeric column and a JSON number into a timestamp is an epoch
+reading; both match `functions/to_decimal` and `functions/to_timestamp`.
+
+An offset-bearing target keeps the offset: a `TIMESTAMP_TZ` column stores the
+`+02:00` a variant string was written with, and the session's zone when it has
+none, while `TIMESTAMP_LTZ` stores the instant.
+
+The emulator applies the same conversion in `json_rewrite::coerce_write_value`,
+which builds the cast the `::` form would have produced; see
+`docs/dml.md` for the value-rule table and §10 for what is left out.
+
 ---
 
 ## 3. Traversal and extraction
@@ -479,6 +522,20 @@ never rely on it alone.
    are placed directly after their column, which is the storage order
    `DeclaredColumn::storage_fields` defines and the order the positional write
    path expects.
+11. The write-time conversion of a semi-structured value (§2) resolves the
+    columns of a catalog table, stage, view, CTE, derived table and `FLATTEN` row
+    (`engine/query_types.rs`), recursing through a wildcard and a nested subquery.
+    What it does not resolve is a relation whose columns come from a *result*
+    rather than a definition — `RESULT_SCAN`, `CHANGES`, and a user table function.
+    A `SPLIT_TO_TABLE` row contributes nothing because its `VALUE` is `VARCHAR`,
+    which costs nothing.
+12. A `TIMESTAMP_NTZ` target reads a variant string and keeps the wallclock it was
+    written with, dropping an offset suffix (`'… 03:04:05 +02:00'` → `03:04:05`
+    writes the same as live). `TIMESTAMP_LTZ`/`TIMESTAMP_TZ` go through
+    `TO_TIMESTAMP_LTZ`/`TO_TIMESTAMP_TZ`, so the timezone layer keeps the offset
+    the text carries and falls back to the session's when it carries none — which
+    is what live does. `DATE` and `TIME` accept only a variant string, as live
+    does for DATE (`1::DATE` is a cast error, not an epoch).
 
 ## 11. Open questions, as answered by a live probe
 
@@ -533,6 +590,11 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | pytest | Named binds (`:name`, `paramstyle="pyformat"`) still work **and** `v:a` is not corrupted |
 | pytest | Arrow path: `fetch_arrow_all()` yields JSON text for all three types |
 | pytest | `FLATTEN` : `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
+| Rust (`array_functions.rs`) | Write-time conversion of a semi-structured value into `VARCHAR`/`NUMBER`/`INTEGER`/`DOUBLE`/`BOOLEAN`/`DATE`/`TIME`/`TIMESTAMP_NTZ`, the JSON-null and document cases, the `100078` length guard, and the `002023` refusal of `OBJECT`/`ARRAY`/`BINARY` targets |
+| Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
+| Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column, a wildcard and a `FLATTEN` row (both spellings), and a qualifier deciding a same-named column of two relations |
+| Rust (`array_functions.rs`) | `100071 (22000)` for every target type a variant cannot be read as, the JSON-null and boolean/epoch cases, and the offset a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` write keeps |
+| Rust unit (`json_rewrite`) | `coerce_write_value` builds the cast the `::` form would have produced, and the offset-bearing targets the `TO_TIMESTAMP_*` call |
 | CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
 
 ---
