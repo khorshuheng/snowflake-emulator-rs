@@ -1350,6 +1350,58 @@ async fn a_literal_with_a_backslash_before_a_quote_survives_planning() {
     check(&mut harness, BACKSLASH_QUOTE_CASES).await;
 }
 
+/// A literal holding two adjacent quotes.
+///
+/// `Display` writes that pair once — `EscapeQuotedString` takes it for an
+/// already-escaped quote — so the value would come back one quote shorter;
+/// `str_lex::render` writes the literal dollar-quoted instead. A live account
+/// answers every case below with the value shown: `'a''''b'` is the four-character
+/// value `a''b`.
+const DOUBLED_QUOTE_CASES: &[(&str, &str)] = &[
+    (r"SELECT LENGTH('a''''b')", "4"),
+    (r"SELECT 'a''''b'", "a''b"),
+    (r"SELECT LENGTH('a''''''b')", "5"),
+    (r"SELECT 'a''''''b'", "a'''b"),
+    (r"SELECT LENGTH('it''''s')", "5"),
+    // One quote is doubled by `Display` and needs no dollar-quoting.
+    (r"SELECT LENGTH('a''b')", "3"),
+    (r"SELECT 'a''b'", "a'b"),
+    // The dollar-quoted spelling of the same value is unchanged.
+    (r"SELECT LENGTH($$a''b$$)", "4"),
+];
+
+#[tokio::test]
+async fn a_literal_with_two_adjacent_quotes_survives_planning() {
+    let mut harness = harness().await;
+    check(&mut harness, DOUBLED_QUOTE_CASES).await;
+}
+
+/// The same value through `CREATE TABLE AS`, which renders the statement it plans.
+#[tokio::test]
+async fn a_literal_with_two_adjacent_quotes_survives_ctas() {
+    let mut harness = harness().await;
+    harness
+        .exec(r"CREATE OR REPLACE TABLE dq AS SELECT 'a''''b' AS v")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT v, LENGTH(v) FROM dq").await),
+        vec![vec!["a''b".to_string(), "4".to_string()]]
+    );
+}
+
+/// And through a view, which stores the body it parses on every read.
+#[tokio::test]
+async fn a_literal_with_two_adjacent_quotes_survives_a_view() {
+    let mut harness = harness().await;
+    harness
+        .exec(r"CREATE OR REPLACE VIEW dq_view AS SELECT 'a''''b' AS v")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT v, LENGTH(v) FROM dq_view").await),
+        vec![vec!["a''b".to_string(), "4".to_string()]]
+    );
+}
+
 /// A view stores the body it plans and parses it again on every read, so the same
 /// literal crosses the boundary when the view is created.
 #[tokio::test]

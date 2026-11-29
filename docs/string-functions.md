@@ -453,9 +453,11 @@ one that can observe it:
   `logicalType` and the Arrow schema, which an in-process test cannot see.
 
 A literal also crosses the AST → SQL-text boundary on its way to the planner, in
-two steps: `render` re-encodes a value `Display` cannot write back — a quote
-directly after a backslash is written as a dollar-quoted literal — and
-`escape_quoted` doubles the backslashes `Display` leaves raw. Every boundary takes
+two steps: `render` re-encodes a value `Display` cannot write back — a value holding
+a quote directly after a backslash, or two adjacent quotes, is written as a
+dollar-quoted literal, because `EscapeQuotedString` leaves both pairs single on the
+assumption they are already escaped — and `escape_quoted` doubles the backslashes
+`Display` leaves raw. Every boundary takes
 both, including the ones a builder assembles itself (a view's stored body, the
 query `UPDATE … FROM` and `MERGE` plan, a `MATCH_RECOGNIZE` projection); a site
 that collects `to_string()` instead hands the planner text whose escapes decode a
@@ -479,14 +481,19 @@ that boundary twice.
 5. **Trusting the builtin's return type.** `LENGTH` is `Int32` on the wire where
    Snowflake reports `NUMBER(38,0)` (§4.9).
 6. **Rendering an AST node with `to_string()` where the planner will parse it.**
-   `Display` writes a quote directly after a backslash once (`\'`), which is also
-   the text of a value ending in a backslash; the two cannot be told apart, so a
-   literal holding the pair must be dollar-quoted before it is rendered. `render`
-   does that and then escapes the text, which is why every builder that puts an
+   `EscapeQuotedString` leaves a quote single when it follows a backslash or when
+   the next character is another quote, taking both pairs for escapes that are
+   already there. So `\'` is also the text of a value ending in a backslash, and
+   `''` is also one quote — neither can be told apart from the text, so a literal
+   holding either pair must be dollar-quoted before it is rendered. `render` does
+   that and then escapes the text, which is why every builder that puts an
    expression into SQL text — a view body, the `UPDATE … FROM` and `MERGE`
    queries, a `MATCH_RECOGNIZE` projection — calls it instead of `to_string()`.
-   A rewrite that builds a *value* may put the pair in a literal; a rewrite that
-   quotes a key into a path still prefers the character the value does not hold
-   (`json_rewrite::push_key` writes `["a'b"]` rather than `['a\'b']`), which keeps
-   the path readable without relying on the escape.
+   A rewrite that builds a *value* may put either pair in a literal; a rewrite
+   that quotes a key into a path still prefers the character the value does not
+   hold (`json_rewrite::push_key` writes `["a'b"]` rather than `['a\'b']`), which
+   keeps the path readable without relying on the escape. A quoted *identifier*
+   has no dollar-quoted form, so a name holding two adjacent double quotes still
+   loses one: `SELECT 1 AS "a""""b"` names the column `a""b` on a live account
+   and `a"b` here.
 

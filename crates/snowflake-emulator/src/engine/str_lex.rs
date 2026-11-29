@@ -18,21 +18,28 @@
 //! restores the invariant by doubling every backslash inside a single-quoted
 //! literal, so exactly one unescape happens per value.
 //!
-//! "Only doubles quotes" has one exception: a quote whose previous character is
-//! a backslash is written once, not twice, because it is taken to be an escape
-//! already (`sqlparser`'s `EscapeQuotedString`). Two different values therefore
-//! render as `\'`: a value ending in a backslash (`C:\` is written `'C:\'`,
-//! whose closing quote reads as an escaped quote) and a value holding both
-//! characters (`a\'b` is written `'a\'b'`). Doubling the backslash — what
-//! [`escape_quoted`] does — is the right answer for the first and ends the second
-//! at the wrong quote, so the text alone cannot be repaired. [`render`] therefore
-//! re-writes the second shape as a dollar-quoted literal, which holds its text
-//! raw, before [`escape_quoted`] reads it; by the time this pass runs, `\'` only
-//! ever means the trailing backslash.
+//! `sqlparser`'s `EscapeQuotedString` also assumes a quote may already be
+//! escaped: it writes one once — instead of doubling it — when the previous
+//! character is a backslash, and when the next character is another quote. Both
+//! readings collide with the text of a *different* value, so the rendered form
+//! loses information:
 //!
-//! A rewrite may put a backslash immediately before a quote in a value — [`render`]
-//! covers it — but `json_rewrite`'s path builder still picks the segment quote the
-//! key does not hold, because the path is also read as text.
+//! ```text
+//! value     a, backslash, quote, b      C, :, backslash     a, quote, quote, b
+//! Display   'a\'b'                      'C:\'               'a''b'
+//! read back a, quote, b                 unterminated         a, quote, b
+//! ```
+//!
+//! [`escape_quoted`] can only repair the middle one (doubling the backslash keeps
+//! `C:\` a closed literal), and the text of the other two is not recoverable from
+//! the text alone. [`render`] therefore writes a value holding either shape as a
+//! **dollar-quoted** literal, which holds its text raw — no escapes, no quote
+//! doubling — before [`escape_quoted`] reads it. By the time that pass runs, `\'`
+//! only ever means a trailing backslash and `''` only ever means one quote.
+//!
+//! A rewrite may put either shape in a value — [`render`] covers it — but
+//! `json_rewrite`'s path builder still picks the segment quote the key does not
+//! hold, because the path is also read as text.
 //!
 //! This is the outbound counterpart of the inbound passes in `engine::mod`
 //! (`normalize_timestamp_tz_literals`, `normalize_json_path_quotes`): all three
@@ -68,20 +75,12 @@ where
 
 /// Re-encode the string literals whose `Display` form cannot be read back.
 ///
-/// `Display` writes a quote that follows a backslash once, which is also what a
-/// value ending in a backslash looks like once the closing quote is added:
-///
-/// ```text
-/// value    a, backslash, quote, b          C, :, backslash
-/// Display  'a\'b'                          'C:\'
-/// ```
-///
-/// Read back, the pair is an escaped quote in both, so the first value's quote
-/// reads as its own closing quote and the statement fails with "Unterminated
-/// string literal" ([`escape_quoted`] doubles the backslash, which is the other
-/// reading). A dollar-quoted literal holds its text raw — no escapes and no quote
-/// doubling — so a value that holds the pair is written that way instead, and both
-/// shapes survive the round trip.
+/// A dollar-quoted literal holds its text raw — no escapes and no quote doubling —
+/// so a value `Display` writes ambiguously is written that way instead. The two
+/// shapes are the pairs the formatter leaves unescaped because it assumes they
+/// already are (`EscapeQuotedString`): a quote after a backslash (`'a\'b'`, which
+/// is also a value ending in a backslash plus the closing quote) and a quote
+/// followed by another quote (`'a''b'`, which reads back as one quote).
 struct Literals;
 
 impl VisitorMut for Literals {
@@ -94,7 +93,7 @@ impl VisitorMut for Literals {
         let Value::SingleQuotedString(text) = &value.value else {
             return ControlFlow::Continue(());
         };
-        if !holds_quote_after_backslash(text) {
+        if !display_leaves_a_quote_unescaped(text) {
             return ControlFlow::Continue(());
         }
         if let Some(tag) = free_tag(text) {
@@ -107,12 +106,19 @@ impl VisitorMut for Literals {
     }
 }
 
-/// Whether a value holds a quote directly after a backslash, the pair `Display`
-/// writes without doubling the quote.
-fn holds_quote_after_backslash(text: &str) -> bool {
+/// Whether `Display` leaves a quote in this value single, so the text it writes
+/// reads back as a different value.
+///
+/// `EscapeQuotedString` keeps a quote as written when the previous character is a
+/// backslash or the next one is a quote, taking it for an escape that is already
+/// there. A value that holds either pair is therefore written `\'` or `''` where
+/// the parser expects the doubling, and one quote is lost or the literal ends
+/// early.
+fn display_leaves_a_quote_unescaped(text: &str) -> bool {
+    let mut characters = text.chars().peekable();
     let mut backslash = false;
-    for character in text.chars() {
-        if backslash && character == '\'' {
+    while let Some(character) = characters.next() {
+        if character == '\'' && (backslash || characters.peek() == Some(&'\'')) {
             return true;
         }
         backslash = character == '\\';
@@ -611,6 +617,27 @@ mod tests {
         let text = render_value("a\\'b$$c");
         assert!(text.contains("$sf0$"), "{text}");
         assert_eq!(parsed_value(&text), "a\\'b$$c");
+    }
+
+    /// A value holding two adjacent quotes is written the way `Display` would
+    /// write one quote, so it is dollar-quoted as well.
+    #[test]
+    fn a_literal_holding_two_adjacent_quotes_is_dollar_quoted() {
+        for value in ["a''b", "''", "a'''b", "a''''b", "''x''", "it''s"] {
+            let text = render_value(value);
+            assert!(text.contains("$$"), "{value:?} rendered as {text}");
+            assert_eq!(parsed_value(&text), value, "{value:?} rendered as {text}");
+        }
+    }
+
+    /// A single quote is doubled by `Display` and survives as written.
+    #[test]
+    fn one_quote_keeps_the_single_quoted_form() {
+        for value in ["it's", "a'b'c", "'", "a'", "'a"] {
+            let text = render_value(value);
+            assert!(!text.contains('$'), "{value:?} rendered as {text}");
+            assert_eq!(parsed_value(&text), value, "{value:?} rendered as {text}");
+        }
     }
 
     /// A value that *ends* in a backslash renders as the ambiguous-looking pair
