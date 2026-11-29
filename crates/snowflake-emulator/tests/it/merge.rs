@@ -645,6 +645,37 @@ async fn timestamp_ntz_offsets() {
     .await;
 }
 
+/// A `MERGE` that assigns a `TIMESTAMP_TZ` value keeps that value's own
+/// wallclock, like the `INSERT`/`UPDATE` paths do: the instant alone cannot say
+/// which zone the value was written in, so the offset travels with it.
+#[tokio::test]
+async fn timestamp_ntz_offsets_from_a_tz_value() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_ntz_tz (id INTEGER, ts TIMESTAMP_NTZ)")
+        .await;
+    harness
+        .exec("INSERT INTO merge_ntz_tz VALUES (1, '2024-01-01 00:00:00')")
+        .await;
+    check_counts(
+        &mut harness,
+        "MERGE INTO merge_ntz_tz t USING (SELECT 1 AS id UNION ALL SELECT 2 AS id) s \
+         ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET t.ts = TO_TIMESTAMP_TZ('2024-01-02 16:00:00 -07:00') \
+         WHEN NOT MATCHED THEN INSERT (id, ts) \
+             VALUES (s.id, TO_TIMESTAMP_TZ('2024-01-03 08:00:00 +05:00'))",
+        &["1", "1", "0"],
+    )
+    .await;
+    check(
+        &mut harness,
+        "SELECT id, ts FROM merge_ntz_tz ORDER BY id",
+        &[&["1", "2024-01-02T16:00:00"], &["2", "2024-01-03T08:00:00"]],
+    )
+    .await;
+}
+
 /// `AUTOINCREMENT` columns a `MERGE` insert omits still advance the sequence.
 #[tokio::test]
 async fn insert_uses_the_identity_sequence() {
