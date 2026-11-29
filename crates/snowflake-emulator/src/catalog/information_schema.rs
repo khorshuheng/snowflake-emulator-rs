@@ -490,11 +490,14 @@ impl InformationSchemaTable {
         name.eq_ignore_ascii_case(&self.database)
     }
 
-    /// One row per table, from the tables and the session's temporary tables.
+    /// One row per table *and view*, from the tables, the session's temporary
+    /// tables and the schema's views.
     ///
-    /// A view is *not* listed here. Snowflake lists views in `TABLES` with
-    /// `TABLE_TYPE = 'VIEW'`, so a client that enumerates `TABLES` to find both
-    /// kinds sees only the tables; `VIEWS` is the relation that has them.
+    /// `info-schema/tables` is "a row for each table and view in the specified (or
+    /// current) database", and `TABLE_TYPE` is one of `BASE TABLE`,
+    /// `TEMPORARY TABLE`, `EXTERNAL TABLE`, `EVENT TABLE`, `VIEW` or
+    /// `MATERIALIZED VIEW`. A client that enumerates `TABLES` expects both kinds,
+    /// so a view is a row here as well as in `VIEWS`.
     async fn table_rows(
         &self,
         snapshot: &CatalogSnapshot,
@@ -518,6 +521,9 @@ impl InformationSchemaTable {
                         ..Default::default()
                     };
                     rows.push(table_row(database, schema, &table.name, &properties, stats));
+                }
+                for view in &schema.views {
+                    rows.push(view_row(database, schema, view));
                 }
                 for table in &schema.tables {
                     if temp_tables.iter().any(|temp| temp.name == table.name) {
@@ -900,6 +906,38 @@ fn build_batch(schema: &SchemaRef, rows: Vec<Vec<Value>>) -> DfResult<RecordBatc
     }
     RecordBatch::try_new(Arc::clone(schema), arrays)
         .map_err(datafusion::error::DataFusionError::from)
+}
+
+/// One `INFORMATION_SCHEMA.TABLES` row for a view.
+///
+/// Built from the table row so the two cannot drift in column order, then the
+/// cells that differ are replaced: the type, and the creation time. The reported
+/// name is the stored one, which is why it is passed as the properties' display
+/// name rather than left to the unquoted-identifier fold.
+fn view_row(
+    database: &DatabaseSnapshot,
+    schema: &SchemaSnapshot,
+    view: &crate::catalog::ViewDefinition,
+) -> Vec<Value> {
+    let properties = crate::catalog::TableProperties {
+        display_name: Some(view.name.clone()),
+        ..Default::default()
+    };
+    let mut row = table_row(database, schema, &view.name, &properties, None);
+    // The column order is `InfoSchemaView::Tables`' own; `TABLE_TYPE` is the
+    // fifth, `CREATED` and `LAST_ALTERED` follow the retention column.
+    if let Some(cell) = row.get_mut(4) {
+        *cell = Value::String("VIEW".to_string());
+    }
+    if let Some(millis) = view.created_on {
+        let micros = Value::from(millis.saturating_mul(1000));
+        for index in [17usize, 18] {
+            if let Some(cell) = row.get_mut(index) {
+                *cell = micros.clone();
+            }
+        }
+    }
+    row
 }
 
 fn table_row(
