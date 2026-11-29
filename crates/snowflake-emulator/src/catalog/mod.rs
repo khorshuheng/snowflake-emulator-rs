@@ -2362,10 +2362,6 @@ impl CatalogStore {
             .view_definition(to_database, to_schema, to_table)
             .await
             .is_some()
-            || self
-                .stage_definition(to_database, to_schema, to_table)
-                .await
-                .is_some()
         {
             return Err(EmulatorError::Sql(format!(
                 "Object '{to_schema}.{to_table}' already exists."
@@ -2754,15 +2750,6 @@ impl CatalogStore {
         }
         let schema_provider = self.ensure_schema(database, schema).await?;
         let key = normalize(table);
-        if self
-            .stage_definition(database, schema, table)
-            .await
-            .is_some()
-        {
-            return Err(EmulatorError::Sql(format!(
-                "Cannot create table '{database}.{schema}.{table}' because a stage with the same name already exists."
-            )));
-        }
         if let Some(existing) = schema_provider.table(&key).await? {
             if !is_emulator_table(&existing) {
                 // Snowflake keeps tables and views in one namespace and refuses to
@@ -2903,10 +2890,12 @@ impl CatalogStore {
         Ok(removed)
     }
 
+    pub fn schema_path(&self, database: &str, schema: &str) -> PathBuf {
+        self.database_path(database).join(normalize(schema))
+    }
+
     pub fn table_path(&self, database: &str, schema: &str, table: &str) -> PathBuf {
-        self.database_path(database)
-            .join(normalize(schema))
-            .join(normalize(table))
+        self.schema_path(database, schema).join(normalize(table))
     }
 
     /// Validate a table identifier triple before building a path from it.

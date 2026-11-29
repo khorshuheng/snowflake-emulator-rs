@@ -510,15 +510,22 @@ Time Travel reads (`AT`/`BEFORE` on a table, and `CHANGES`) and
 `CREATE ... CLONE` are implemented; Fail-safe and `UNDROP` are not. Temporary
 and transient tables have no Time Travel history.
 
-Stages store their files outside the Delta log:
+Stages store their files outside the Delta log. A named stage has a directory of
+its own, under the schema rather than in the table it is named after: Snowflake
+gives a stage its own namespace, so a table, a named stage and that table's stage
+may all be called `dup` — read as `dup`, `@dup` and `@%dup`.
 
 ```text
-<storage>/<database>/<schema>/<stage>/
+<storage>/<database>/<schema>/.sfemu_stages/<stage>/
   .sfemu_stage.json          # stage definition (format, URL, comment)
   *.csv[.gz]|*.parquet
 <storage>/__sfemu_users__/<user>/          # @~ user stage files
 <storage>/<database>/<schema>/<table>/__stage__/   # @%table files
 ```
+
+A stage directory left in the old layout (`<schema>/<stage>/`) is moved into
+`.sfemu_stages/` when the catalog loads, so stages created before the move are
+found where they are expected.
 
 ## Stages
 

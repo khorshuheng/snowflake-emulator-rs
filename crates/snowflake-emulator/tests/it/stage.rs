@@ -82,12 +82,11 @@ impl Harness {
     }
 
     fn stage_dir(&self, name: &str) -> PathBuf {
-        self.dir
-            .path()
-            .join("data")
-            .join("emulator_db")
-            .join("public")
-            .join(name)
+        self.catalog.stage_dir("EMULATOR_DB", "PUBLIC", name)
+    }
+
+    fn table_dir(&self, name: &str) -> PathBuf {
+        self.catalog.table_path("EMULATOR_DB", "PUBLIC", name)
     }
 }
 
@@ -188,7 +187,7 @@ async fn put_list_copy_get_remove_roundtrip() {
     let source = PathBuf::from(sources[0].as_str().unwrap());
     assert_eq!(source.file_name().unwrap(), "people.csv");
     let stage_location = location(&put);
-    assert!(stage_location.ends_with("public/people_stage"));
+    assert!(stage_location.ends_with(".sfemu_stages/people_stage"));
     assert!(stage_location.is_dir());
 
     // The driver copies the bytes into `stageInfo.location` itself.
@@ -566,24 +565,90 @@ async fn stages_are_persisted_and_shown() {
 }
 
 #[tokio::test]
-async fn stage_and_table_names_share_a_namespace() {
+async fn a_stage_at_the_old_table_directory_is_moved_on_open() {
+    // A stage directory in the schema's own tree (`<schema>/<name>`) is moved
+    // into `<schema>/.sfemu_stages/<name>` when the catalog loads, so a catalog
+    // written by a build that kept stages beside the tables keeps its stages: the
+    // directory, with the files it holds, moves whole.
     let mut harness = Harness::new().await;
-    harness.exec("CREATE TABLE shared (a VARCHAR(10))").await;
-    let error = harness.try_exec("CREATE STAGE shared").await.unwrap_err();
-    assert!(
-        error.to_string().contains("table with the same name"),
-        "unexpected error: {error}"
+    harness.exec("CREATE STAGE legacy_stage").await;
+    let current = harness.stage_dir("legacy_stage");
+    let legacy = harness
+        .dir
+        .path()
+        .join("data/emulator_db/public/legacy_stage");
+    std::fs::rename(&current, &legacy).unwrap();
+    write_csv(&legacy.join("rows.csv"), "7\n");
+
+    let mut harness = harness.restart().await;
+    let show = harness.exec("SHOW STAGES").await;
+    assert_eq!(rows(&show).len(), 1);
+    let list = harness.exec("LIST @legacy_stage").await;
+    assert_eq!(file_list(&list), vec!["LEGACY_STAGE/rows.csv".to_string()]);
+    let select = harness.exec("SELECT $1 FROM @legacy_stage").await;
+    assert_eq!(rows(&select), vec![vec!["7".to_string()]]);
+    assert!(harness.stage_dir("legacy_stage").is_dir());
+    assert!(!legacy.exists());
+}
+
+#[tokio::test]
+async fn stage_and_table_names_are_separate_namespaces() {
+    let mut harness = Harness::new().await;
+    // Snowflake gives a stage its own namespace: a table, a named stage and the
+    // table's own stage may all carry one name, and `@dup` and `@%dup` reach
+    // different ones.
+    harness
+        .exec("CREATE TABLE dup (a INT, b VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE dup").await;
+    let named = harness.stage_dir("dup");
+    std::fs::create_dir_all(&named).unwrap();
+    write_csv(&named.join("named.csv"), "10,named\n");
+    let table_stage = harness
+        .catalog
+        .table_stage_dir("EMULATOR_DB", "PUBLIC", "dup");
+    std::fs::create_dir_all(&table_stage).unwrap();
+    write_csv(&table_stage.join("table.csv"), "20,table_stage\n");
+
+    let from_named = harness.exec("SELECT $1, $2 FROM @dup").await;
+    assert_eq!(
+        rows(&from_named),
+        vec![vec!["10".to_string(), "named".to_string()]]
+    );
+    let from_table_stage = harness.exec("SELECT $1, $2 FROM @%dup").await;
+    assert_eq!(
+        rows(&from_table_stage),
+        vec![vec!["20".to_string(), "table_stage".to_string()]]
     );
 
-    harness.exec("CREATE STAGE only_stage").await;
-    let error = harness
-        .try_exec("CREATE TABLE only_stage (a VARCHAR(10))")
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("stage with the same name"),
-        "unexpected error: {error}"
+    harness.exec("COPY INTO dup FROM @%dup").await;
+    harness.exec("COPY INTO dup FROM @dup").await;
+    let loaded = harness.exec("SELECT a, b FROM dup ORDER BY a").await;
+    assert_eq!(
+        rows(&loaded),
+        vec![
+            vec!["10".to_string(), "named".to_string()],
+            vec!["20".to_string(), "table_stage".to_string()],
+        ]
     );
+
+    // The other order too, and the two trees are separate on disk: `DROP TABLE`
+    // must leave the stage and `DROP STAGE` the table.
+    harness.exec("CREATE STAGE only_stage").await;
+    harness
+        .exec("CREATE TABLE only_stage (a VARCHAR(10))")
+        .await;
+    let stage_tree = harness.stage_dir("only_stage");
+    let table_tree = harness.table_dir("only_stage");
+    assert!(stage_tree.is_dir(), "{}", stage_tree.display());
+    assert!(table_tree.is_dir(), "{}", table_tree.display());
+    assert!(!stage_tree.starts_with(&table_tree));
+    harness.exec("DROP TABLE only_stage").await;
+    assert!(stage_tree.is_dir(), "DROP TABLE removed the stage's files");
+    harness
+        .exec("CREATE OR REPLACE STAGE only_stage FILE_FORMAT=(TYPE=PARQUET)")
+        .await;
+    harness.exec("CREATE STAGE IF NOT EXISTS only_stage").await;
 
     let error = harness
         .try_exec("CREATE STAGE only_stage")
@@ -593,10 +658,9 @@ async fn stage_and_table_names_share_a_namespace() {
         error.to_string().contains("already exists"),
         "unexpected error: {error}"
     );
-    harness
-        .exec("CREATE OR REPLACE STAGE only_stage FILE_FORMAT=(TYPE=PARQUET)")
-        .await;
-    harness.exec("CREATE STAGE IF NOT EXISTS only_stage").await;
+    harness.exec("DROP STAGE dup").await;
+    let table_survives = harness.exec("SELECT COUNT(*) FROM dup").await;
+    assert_eq!(rows(&table_survives), vec![vec!["2".to_string()]]);
 }
 
 #[tokio::test]

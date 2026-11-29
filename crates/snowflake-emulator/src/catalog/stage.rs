@@ -21,6 +21,15 @@ pub const USER_STAGE_ROOT: &str = "__sfemu_users__";
 /// Directory inside a table's Delta directory holding `@%table` files.
 pub const TABLE_STAGE_DIR: &str = "__stage__";
 
+/// Directory holding the schema's named stages, one subdirectory per stage.
+///
+/// A stage's name is its own namespace in Snowflake: `CREATE TABLE t` and
+/// `CREATE STAGE t` both succeed and the stage is read as `@t`, the table's
+/// stage as `@%t`. The dot prefix is what keeps a stage directory from meeting a
+/// table's: identifiers that start with `.` are rejected by
+/// [`crate::catalog::validate_path_identifier`], so no user object can claim it.
+pub const STAGES_DIR: &str = ".sfemu_stages";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum StageFileType {
@@ -519,7 +528,9 @@ impl CatalogStore {
     }
 
     pub fn stage_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
-        self.table_path(database, schema, name)
+        self.schema_path(database, schema)
+            .join(STAGES_DIR)
+            .join(normalize(name))
     }
 
     pub fn user_stage_dir(&self, user: &str) -> PathBuf {
@@ -544,14 +555,8 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
-        let schema_provider = self.ensure_schema(database, schema).await?;
+        self.ensure_schema(database, schema).await?;
         let key = normalize(&definition.name);
-        if schema_provider.table_exist(&key) {
-            return Err(EmulatorError::Sql(format!(
-                "Cannot create stage '{}' because a table with the same name already exists.",
-                definition.name
-            )));
-        }
         let catalog_dir = self.stage_dir(database, schema, &definition.name);
         {
             let mut stages = self.stage_storage().write().await;
@@ -600,6 +605,11 @@ impl CatalogStore {
             } else {
                 remove_dir_if_empty(&catalog_dir);
             }
+        }
+        // The schema's stage directory goes once the last stage has, so a schema
+        // that drops all its stages looks like one that never had any.
+        if let Some(parent) = catalog_dir.parent() {
+            remove_dir_if_empty(parent);
         }
         Ok(removed_definition.is_some())
     }
@@ -688,7 +698,10 @@ impl CatalogStore {
                 continue;
             }
             let database = database_entry.file_name().to_string_lossy().to_string();
-            if database == USER_STAGE_ROOT || database == "information_schema" {
+            if database == USER_STAGE_ROOT
+                || database == "information_schema"
+                || database.starts_with('.')
+            {
                 continue;
             }
             for schema_entry in std::fs::read_dir(database_entry.path())? {
@@ -697,7 +710,15 @@ impl CatalogStore {
                     continue;
                 }
                 let schema = schema_entry.file_name().to_string_lossy().to_string();
-                for stage_entry in std::fs::read_dir(schema_entry.path())? {
+                if schema == "information_schema" || schema.starts_with('.') {
+                    continue;
+                }
+                let stages_dir = schema_entry.path().join(STAGES_DIR);
+                move_legacy_stage_dirs(&schema_entry.path(), &stages_dir)?;
+                if !stages_dir.is_dir() {
+                    continue;
+                }
+                for stage_entry in std::fs::read_dir(&stages_dir)? {
                     let stage_entry = stage_entry?;
                     if !stage_entry.file_type()?.is_dir() {
                         continue;
@@ -737,6 +758,36 @@ impl CatalogStore {
 
 fn stage_key(database: &str, schema: &str) -> String {
     format!("{}.{}", normalize(database), normalize(schema))
+}
+
+/// Move a stage directory at `<schema>/<name>` into `<schema>/.sfemu_stages/`.
+///
+/// A directory in the schema's own tree that carries the stage sidecar holds a
+/// stage's files and nothing else — a stage and a table may share a name, but not
+/// a directory — so moving it whole keeps the stage's files with its definition.
+fn move_legacy_stage_dirs(schema_dir: &Path, stages_dir: &Path) -> Result<(), EmulatorError> {
+    for entry in std::fs::read_dir(schema_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let legacy = entry.path();
+        if !legacy.join(STAGE_SIDECAR).is_file() {
+            continue;
+        }
+        let target = stages_dir.join(entry.file_name());
+        if target.exists() {
+            tracing::warn!(
+                "{} and {} both hold a stage definition; reading the first",
+                legacy.display(),
+                target.display()
+            );
+            continue;
+        }
+        std::fs::create_dir_all(stages_dir)?;
+        std::fs::rename(&legacy, &target)?;
+    }
+    Ok(())
 }
 
 fn remove_dir_if_empty(path: &Path) {
