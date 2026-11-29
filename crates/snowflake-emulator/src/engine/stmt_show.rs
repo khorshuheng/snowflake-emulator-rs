@@ -551,7 +551,12 @@ impl Engine {
                 continue;
             };
             for column in provider_table.columns() {
-                let column_name = snowflake_name(&column.name);
+                // "the values in the `column_name` column reflect the column name
+                // that is stored" (`sql-reference/sql/show-columns`, Usage notes),
+                // so a `"MiXeD"` column reports `MiXeD` and an unquoted one reports
+                // its upper-cased form. The page says nothing about the other name
+                // columns, which keep their existing fold.
+                let column_name = column.display_name();
                 if !keeps_name(pattern.as_deref(), &column_name) {
                     continue;
                 }

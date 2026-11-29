@@ -4434,4 +4434,35 @@ async fn shown_table(harness: &mut Harness, expected: &str) -> String {
         .unwrap_or_else(|| panic!("no table reported as {expected}"))
 }
 
+/// `SHOW COLUMNS` reports the column name that is stored.
+///
+/// `sql-reference/sql/show-columns`, Usage notes: "the values in the `column_name`
+/// column reflect the column name that is stored. For example, if a column name is
+/// added without being enclosed in double quotes ... the column name is stored in
+/// uppercase and appears as `MYCOLUMN`". A quoted mixed-case column is stored as
+/// written, so it is reported that way.
+#[tokio::test]
+async fn show_columns_reports_the_stored_column_name() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE \"MixedCase\" (\"MiXeD\" INTEGER, plain INTEGER)")
+        .await;
+
+    let result = harness.exec("SHOW COLUMNS IN TABLE \"MixedCase\"").await;
+    let names = column_names(&result);
+    let index = names
+        .iter()
+        .position(|name| name == "column_name")
+        .expect("SHOW COLUMNS has a column_name column");
+    let reported = rows(&result)
+        .into_iter()
+        .map(|row| row[index].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported,
+        vec!["MiXeD".to_string(), "PLAIN".to_string()],
+        "a quoted column reports its stored spelling, an unquoted one its upper-cased form"
+    );
+}
+
 // scratch
