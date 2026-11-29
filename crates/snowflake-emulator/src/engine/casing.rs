@@ -17,31 +17,60 @@
 //! - a table or view — every relation in a query, and every DDL/DML target,
 //! - the database and schema parts of a qualified name.
 //!
-//! What is *not* checked: a column (the planner keeps column names folded, which
-//! is the documented remaining gap — a quoted column is indistinguishable from an
-//! unquoted one once it reaches the plan), a temporary table (its store keys by
-//! the same folded name and holds no recorded spelling), and an object kind the
-//! emulator keeps outside the table catalog (a sequence, a stage, a file format).
+//! What is *not* checked, each because the object's stored spelling is not
+//! recorded where this pass could read it:
 //!
-//! Live evidence for the messages, measured on connection `sf-live`:
+//! - a column — the planner keeps column names folded, which is the documented
+//!   remaining gap: a quoted column is indistinguishable from an unquoted one once
+//!   it reaches the plan;
+//! - a temporary table — its store keys by the same folded name and records no
+//!   spelling, and it shadows a permanent table of that key, so the check steps
+//!   aside rather than refusing a valid statement;
+//! - a built-in `INFORMATION_SCHEMA` relation — registered by the planner with no
+//!   sidecar, so `"INFORMATION_SCHEMA"."Tables"` still resolves;
+//! - the namespace a `SHOW … IN` clause names, whose parts this pass cannot tell
+//!   apart from a `schema.table` reference;
+//! - an object kind the emulator keeps outside the table catalog (a sequence, a
+//!   stage, a file format, a function).
+//!
+//! Measured on connection `sf-live`, in a scratch schema that the account can
+//! write to — object-level casing *is* probeable there, which the earlier notes on
+//! this goal had taken as impossible:
 //!
 //! ```text
-//! SELECT * FROM "USER$solemnpriest".INFORMATION_SCHEMA."Tables"
-//!   002003 (42S02): SQL compilation error: Object '"USER$solemnpriest".INFORMATION_SCHEMA."Tables"' does not exist or not authorized.
+//! CREATE TABLE …."MiXeD" (i INT)                              ok
+//! SELECT * FROM ….MIXED / …mixed         002003 (42S02) Object 'DB.S.MIXED' does not exist or not authorized.
+//! CREATE TABLE ….MIXED (j INT)                                ok — the two coexist
+//! SELECT * FROM …."plain_tbl"            002003 (42S02) Object 'DB.S."plain_tbl"' does not exist or not authorized.
+//! SELECT * FROM ….mixedview              002003 (42S02) Object 'DB.S.MIXEDVIEW' does not exist or not authorized.
+//! DROP VIEW ….MIXEDVIEW                  002003 (42S02) View 'DB.S.MIXEDVIEW' does not exist or not authorized.
+//! INSERT INTO ….mixxd VALUES (1)         002003 (42S02) Table 'DB.S.MIXXD' does not exist or not authorized.
+//! TRUNCATE TABLE ….mixxd                 002003 (42S02) Table 'DB.S.MIXXD' does not exist or not authorized.
+//! ALTER TABLE ….mixxd ADD COLUMN j INT   002003 (42S02) Table 'DB.S.MIXXD' does not exist or not authorized.
+//! UPDATE/DELETE/MERGE onto a missing name 002003 (42S02) Object 'DB.S.NO_SUCH' does not exist or not authorized.
+//! SELECT * FROM DB.NO_SUCH_SCHEMA.t      002003 (02000) Schema 'DB.NO_SUCH_SCHEMA' does not exist or not authorized.
 //! SELECT * FROM "Snowflake".INFORMATION_SCHEMA.tables
-//!   002003 (02000): SQL compilation error: Database '"Snowflake"' does not exist or not authorized.
-//! SELECT * FROM SNOWFLAKE_LEARNING_DB.PUBLIC.t
-//!   002003 (02000): SQL compilation error: Schema 'SNOWFLAKE_LEARNING_DB.PUBLIC' does not exist or not authorized.
+//!                                        002003 (02000) Database '"Snowflake"' does not exist or not authorized.
+//! USE DATABASE "Snowflake"               002043 (02000) Object does not exist, or operation cannot be performed.
 //! ```
 //!
-//! The database's stored name is `USER$solemnpriest` — `SHOW DATABASES` lists it
-//! that way, the quoted spelling resolves, and both the unquoted `USER$SOLEMNPRIEST`
-//! and the quoted upper-case one are the errors above. So a wrong spelling is
-//! reported under the kind it was written against, as written, quotes included.
+//! Three things follow, and all three are implemented here:
+//!
+//! - the name is echoed as the statement *resolved* it: an unquoted part folded to
+//!   upper case, a quoted part as written inside its quotes, the parts that were
+//!   written joined by dots;
+//! - the label is the statement's, not the object's: `Table` for a write target,
+//!   `View` for `DROP VIEW`, `Object` for a projection;
+//! - a namespace part is reported under its own kind, with sqlstate `02000`, and
+//!   `USE` reports a payload-free `002043` instead.
+//!
+//! The one thing a live account does and this emulator does not is keep two
+//! objects whose names differ only by case: they share a storage key here, so the
+//! second `CREATE` answers `already exists`.
 
 use datafusion::sql::sqlparser::ast::{
-    FromTable, Ident, ObjectName, ObjectNamePart, ObjectType, SchemaName, Statement, TableFactor,
-    TableObject, Use, Visit, Visitor,
+    AlterTableOperation, CreateTableLikeKind, FromTable, Ident, ObjectName, ObjectNamePart,
+    ObjectType, SchemaName, Statement, TableFactor, TableObject, Use, Visit, Visitor,
 };
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -60,11 +89,22 @@ enum Kind {
     Database,
 }
 
+/// What a not-found answer calls the object, which a live account varies by the
+/// statement that asked: `INSERT INTO t` says `Table 'T'`, `DROP VIEW v` says
+/// `View 'V'`, and a projection, `UPDATE`, `DELETE` or `MERGE` says `Object 'T'`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    Object,
+    Table,
+    View,
+}
+
 /// One reference, as written.
 #[derive(Debug)]
 struct Reference {
     kind: Kind,
     parts: Vec<Ident>,
+    label: Label,
 }
 
 /// The objects a statement *creates*, which have no stored spelling to match:
@@ -102,6 +142,7 @@ impl Reference {
                 .filter_map(ObjectNamePart::as_ident)
                 .cloned()
                 .collect(),
+            label: Label::Object,
         }
     }
 
@@ -116,9 +157,14 @@ impl Reference {
         self.parts.get(index).map(display_ident)
     }
 
-    /// The name written out the way Snowflake quotes it back: every part as
-    /// written, a quoted part inside double quotes with any internal quote
-    /// doubled.
+    /// The first `count` parts the way Snowflake echoes them back: each part as
+    /// the statement resolved it — upper-cased when unquoted, verbatim inside
+    /// double quotes when quoted, with any internal quote doubled.
+    ///
+    /// A live account reports the resolved spelling, not the written one:
+    /// `SELECT * FROM …SFEMU_CASE_PROBE.mixed` answers `Object
+    /// 'SNOWFLAKE_LEARNING_DB.SFEMU_CASE_PROBE.MIXED'`, and the qualified parts
+    /// stay qualified because that is how the statement spelled the name.
     fn written_upto(&self, count: usize) -> String {
         self.parts
             .iter()
@@ -128,10 +174,32 @@ impl Reference {
                     "{quote}{}{quote}",
                     ident.value.replace(quote, &format!("{quote}{quote}"))
                 ),
-                None => ident.value.clone(),
+                None => ident.value.to_uppercase(),
             })
             .collect::<Vec<_>>()
             .join(".")
+    }
+}
+
+/// The label a statement's own target carries, and the label its query relations
+/// carry.
+///
+/// Measured on a live account with a missing table, one statement shape per
+/// line: `SELECT`/`UPDATE`/`DELETE`/`MERGE` and a `CREATE VIEW` or `CREATE TABLE
+/// … AS` source say `Object '…'`; `INSERT INTO`, `TRUNCATE`, `DROP TABLE`,
+/// `ALTER TABLE` and `SHOW COLUMNS` say `Table '…'`; `DROP VIEW` says `View '…'`.
+fn target_label(statement: &Statement) -> Option<Label> {
+    match statement {
+        Statement::Insert(_)
+        | Statement::Truncate(_)
+        | Statement::AlterTable(_)
+        | Statement::CopyIntoSnowflake { .. } => Some(Label::Table),
+        Statement::Drop { object_type, .. } => match object_type {
+            ObjectType::Table => Some(Label::Table),
+            ObjectType::View | ObjectType::MaterializedView => Some(Label::View),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -141,10 +209,33 @@ fn references(statement: &Statement) -> Vec<Reference> {
     let mut collected = Vec::new();
     let mut relations = RelationNames::default();
     let _ = statement.visit(&mut relations);
-    for name in relations.0 {
+    for name in relations.relations {
         collected.push(Reference::new(Kind::Relation, &name));
     }
     match statement {
+        // A `CLONE` or `LIKE` source is not a relation visit in `sqlparser`, and
+        // the swap target of an `ALTER TABLE` is not either; all three are
+        // resolved by storage key like any other reference.
+        Statement::CreateTable(create) => {
+            if let Some(source) = &create.clone {
+                collected.push(Reference::new(Kind::Relation, source));
+            }
+            if let Some(like) = &create.like {
+                let source = match like {
+                    CreateTableLikeKind::Plain(like) | CreateTableLikeKind::Parenthesized(like) => {
+                        &like.name
+                    }
+                };
+                collected.push(Reference::new(Kind::Relation, source));
+            }
+        }
+        Statement::AlterTable(alter) => {
+            for operation in &alter.operations {
+                if let AlterTableOperation::SwapWith { table_name } = operation {
+                    collected.push(Reference::new(Kind::Relation, table_name));
+                }
+            }
+        }
         // The names `sqlparser` does not mark as a relation visit, so the
         // visitor above cannot see them.
         Statement::CreateView(create) => {
@@ -210,44 +301,127 @@ fn references(statement: &Statement) -> Vec<Reference> {
         }
         _ => {}
     }
+    // A target the statement writes to is labelled the way that statement labels
+    // it; every other relation is a projection's, and reports `Object`.
+    let label = target_label(statement);
+    if let Some(label) = label {
+        let targets = target_keys(statement);
+        for reference in collected.iter_mut() {
+            if reference.kind == Kind::Relation && targets.contains(&reference.keys()) {
+                reference.label = label;
+            }
+        }
+    }
     collected
 }
 
-/// Relations reached through `visit_relation`: every `TableFactor::Table` in a
-/// query, plus the annotated `CREATE TABLE`/`ALTER TABLE` names.
+/// The relation keys a statement names as a *target* rather than as a source.
+fn target_keys(statement: &Statement) -> HashSet<Vec<String>> {
+    let mut targets = HashSet::new();
+    let mut add = |name: &ObjectName| {
+        targets.insert(Reference::new(Kind::Relation, name).keys());
+    };
+    match statement {
+        Statement::Insert(insert) => {
+            if let TableObject::TableName(name) = &insert.table {
+                add(name);
+            }
+        }
+        Statement::Truncate(truncate) => {
+            for table in &truncate.table_names {
+                add(&table.name);
+            }
+        }
+        Statement::AlterTable(alter) => add(&alter.name),
+        Statement::Drop { names, .. } => {
+            for name in names {
+                add(name);
+            }
+        }
+        Statement::CopyIntoSnowflake {
+            kind: datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind::Table,
+            into,
+            ..
+        } => add(into),
+        _ => {}
+    }
+    targets
+}
+
+/// Relations reached through `visit_relation`, with the names a `WITH` clause in
+/// scope declares excluded.
+///
+/// A CTE reference is not an object reference, and `visit_relation` cannot tell
+/// them apart. The scope has to be tracked rather than collected statement-wide:
+/// a `WITH` declared in a subquery says nothing about the name the same statement
+/// writes to, or about a sibling subquery's — `INSERT INTO MIXED WITH mixed AS
+/// (SELECT 1) SELECT * FROM mixed` must still check its target.
+///
+/// A `SHOW … IN` clause is skipped as a whole: its parent name is a namespace or
+/// an object depending on `parent_type`, and reading a two-part `IN SCHEMA db.s`
+/// as `schema.table` would refuse a valid statement. `SHOW` therefore does not
+/// validate the namespace it names.
 #[derive(Default)]
-struct RelationNames(Vec<ObjectName>);
+struct RelationNames {
+    relations: Vec<ObjectName>,
+    /// The CTE names declared by each enclosing query, innermost last.
+    scopes: Vec<HashSet<String>>,
+    in_show: bool,
+}
 
 impl Visitor for RelationNames {
     type Break = ();
 
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
-        self.0.push(relation.clone());
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        self.in_show = matches!(
+            statement,
+            Statement::ShowColumns { .. }
+                | Statement::ShowTables { .. }
+                | Statement::ShowViews { .. }
+                | Statement::ShowCreate { .. }
+                | Statement::ShowFunctions { .. }
+                | Statement::ShowSchemas { .. }
+                | Statement::ShowDatabases { .. }
+        );
         ControlFlow::Continue(())
     }
-}
-
-/// The names a `WITH` clause declares anywhere in the statement.
-///
-/// A CTE reference is not an object reference, and the visitor above cannot tell
-/// them apart. Collecting every CTE name in the statement rather than tracking
-/// scope can only *skip* a check (a base table shadowed by a CTE of the same name
-/// is not validated), never reject a valid statement.
-#[derive(Default)]
-struct CteNames(HashSet<String>);
-
-impl Visitor for CteNames {
-    type Break = ();
 
     fn pre_visit_query(
         &mut self,
         query: &datafusion::sql::sqlparser::ast::Query,
     ) -> ControlFlow<()> {
-        if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                self.0.insert(key_ident(&cte.alias.name));
-            }
+        let declared = query
+            .with
+            .as_ref()
+            .map(|with| {
+                with.cte_tables
+                    .iter()
+                    .map(|cte| key_ident(&cte.alias.name))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        self.scopes.push(declared);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(
+        &mut self,
+        _query: &datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+        if self.in_show {
+            return ControlFlow::Continue(());
         }
+        let reference = Reference::new(Kind::Relation, relation);
+        let keys = reference.keys();
+        if keys.len() == 1 && self.scopes.iter().any(|scope| scope.contains(&keys[0])) {
+            return ControlFlow::Continue(());
+        }
+        self.relations.push(relation.clone());
         ControlFlow::Continue(())
     }
 }
@@ -264,20 +438,20 @@ pub(crate) async fn validate(
     if let Statement::Use(use_statement) = statement {
         return validate_use(session, use_statement).await;
     }
-    let mut ctes = CteNames::default();
-    let _ = statement.visit(&mut ctes);
     let created: HashSet<(Kind, Vec<String>)> = creation_targets(statement)
         .iter()
         .map(|reference| (reference.kind, reference.keys()))
         .collect();
-    let mut checked: HashSet<(Kind, Vec<String>)> = HashSet::new();
+    let mut checked: HashSet<(Kind, Vec<String>, String)> = HashSet::new();
     for reference in references(statement) {
         let keys = reference.keys();
-        // A one-part relation name bound by a `WITH` is the CTE, not an object.
-        if reference.kind == Kind::Relation && keys.len() == 1 && ctes.0.contains(&keys[0]) {
-            continue;
-        }
-        if !checked.insert((reference.kind, keys.clone())) {
+        // The dedup key carries the spelling too: `SELECT * FROM "MiXeD", MIXED`
+        // names one object twice, and the second spelling has to be refused.
+        if !checked.insert((
+            reference.kind,
+            keys.clone(),
+            reference.written_upto(keys.len()),
+        )) {
             continue;
         }
         // A name the statement creates has no stored spelling to match: the
@@ -346,16 +520,18 @@ async fn check(
     match reference.kind {
         Kind::Relation => check_relation(catalog, session, reference, keys, creates).await,
         Kind::Schema => {
-            if creates {
-                return Ok(());
-            }
             let (database, index) = match keys.len() {
                 1 => (session.database.clone(), 0),
                 2 => (keys[0].clone(), 1),
                 _ => return Ok(()),
             };
+            // The database part has to resolve even when the schema itself is
+            // being created: `CREATE SCHEMA MIXED.s` is a different database.
             if keys.len() == 2 {
                 check_database(catalog, reference, keys, 0).await?;
+            }
+            if creates {
+                return Ok(());
             }
             check_schema(catalog, reference, &database, keys, index).await
         }
@@ -381,7 +557,9 @@ async fn check_database(
     }
     let stored = catalog.database_display(key).await;
     match reference.display(index) {
-        Some(written) if written != stored => Err(EmulatorError::DatabaseNotFound(written)),
+        Some(written) if written != stored => Err(EmulatorError::DatabaseNotFound(
+            reference.written_upto(index + 1),
+        )),
         _ => Ok(()),
     }
 }
@@ -444,15 +622,29 @@ async fn check_relation(
     if creates {
         return Ok(());
     }
+    // A temporary table shadows a permanent one of the same key, and its store
+    // records no spelling to compare against — the session's own namespace, not
+    // the catalog, decides which object the name reaches.
+    if session
+        .temp()
+        .table_provider(&database, &schema, &table)
+        .await
+        .is_some()
+    {
+        return Ok(());
+    }
     let Some(stored) = catalog.relation_display(&database, &schema, &table).await else {
         // Nothing is stored under that key, so this is the ordinary not-found
         // path's statement to fail, not this pass's.
         return Ok(());
     };
-    match reference.display(reference.parts.len() - 1) {
-        Some(written) if written != stored => Err(EmulatorError::ObjectNotFound(
-            reference.written_upto(reference.parts.len()),
-        )),
-        _ => Ok(()),
+    if reference.display(reference.parts.len() - 1).as_deref() != Some(stored.as_str()) {
+        let name = reference.written_upto(reference.parts.len());
+        return Err(match reference.label {
+            Label::Object => EmulatorError::ObjectNotFound(name),
+            Label::Table => EmulatorError::TableNotFound(name),
+            Label::View => EmulatorError::ViewNotFound(name),
+        });
     }
+    Ok(())
 }

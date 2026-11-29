@@ -15,6 +15,14 @@ pub enum EmulatorError {
     /// the name was written against: live answers `002003 (02000)` with
     /// `Database 'USER$SOLEMNPRIEST' does not exist or not authorized.` where a
     /// table or view asks with the object's own label and sqlstate `42S02`.
+    /// The same rule under the label the *statement* uses: a live account
+    /// answers `Table 'T'` for an `INSERT`/`TRUNCATE`/`DROP TABLE`/`ALTER TABLE`
+    /// target, `View 'V'` for `DROP VIEW`, and `Object` for a projection, an
+    /// `UPDATE`, a `DELETE` or a `MERGE`.
+    #[error("Table '{0}' does not exist or not authorized.")]
+    TableNotFound(String),
+    #[error("View '{0}' does not exist or not authorized.")]
+    ViewNotFound(String),
     #[error("Database '{0}' does not exist or not authorized.")]
     DatabaseNotFound(String),
     #[error("Schema '{0}' does not exist or not authorized.")]
@@ -259,7 +267,7 @@ impl EmulatorError {
             return "22000";
         }
         match self {
-            Self::ObjectNotFound(_) => "42S02",
+            Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "42S02",
             // A namespace Snowflake cannot find reports `02000`, not the
             // `42S02` of an object.
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) | Self::ObjectMissing => "02000",
@@ -314,7 +322,7 @@ impl EmulatorError {
             return "100071";
         }
         match self {
-            Self::ObjectNotFound(_) => "002003",
+            Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "002003",
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
             Self::ObjectMissing => "002043",
             Self::ObjectExists(_) => "002002",

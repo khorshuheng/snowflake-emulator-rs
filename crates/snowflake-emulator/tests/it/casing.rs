@@ -30,21 +30,24 @@ async fn a_quoted_table_name_is_resolved_exactly() {
         vec![vec!["1".to_string()]]
     );
 
-    // The unquoted spellings fold to upper case, which is a different name.
+    // The unquoted spellings fold to upper case, which is a different name. The
+    // message names the *resolved* spelling, so both read `MIXED` — live answers
+    // the same for `SELECT * FROM …mixed`.
     for sql in ["SELECT * FROM MIXED", "SELECT * FROM mixed"] {
         let (message, code, state) = refusal(&mut harness, sql).await;
-        let written = if sql.contains("MIXED") {
-            "MIXED"
-        } else {
-            "mixed"
-        };
         assert_eq!(
-            message,
-            format!("Object '{written}' does not exist or not authorized."),
+            message, "Object 'MIXED' does not exist or not authorized.",
             "{sql}"
         );
         assert_eq!((code, state), ("002003", "42S02"), "{sql}");
     }
+    // A qualified reference is echoed qualified, as the statement wrote it.
+    assert_eq!(
+        refusal(&mut harness, "SELECT * FROM emulator_db.public.mixed")
+            .await
+            .0,
+        "Object 'EMULATOR_DB.PUBLIC.MIXED' does not exist or not authorized."
+    );
 }
 
 /// An unquoted name is stored upper-cased, so the quoted lower-case spelling is
@@ -79,12 +82,12 @@ async fn a_quoted_view_name_is_resolved_exactly() {
     );
     assert_eq!(
         refusal(&mut harness, "SELECT * FROM mixedview").await.0,
-        "Object 'mixedview' does not exist or not authorized."
+        "Object 'MIXEDVIEW' does not exist or not authorized."
     );
     // A view is dropped by its stored name like a table is.
     assert_eq!(
         refusal(&mut harness, "DROP VIEW MIXEDVIEW").await.0,
-        "Object 'MIXEDVIEW' does not exist or not authorized."
+        "View 'MIXEDVIEW' does not exist or not authorized."
     );
 }
 
@@ -110,11 +113,25 @@ async fn every_statement_shape_refuses_a_wrong_spelling() {
         "SELECT * FROM other JOIN MIXED ON other.i = MIXED.i",
         "WITH t AS (SELECT 1 AS i) SELECT * FROM t JOIN MIXED ON t.i = MIXED.i",
     ];
+    // The label is the one the statement uses for a missing object, measured on
+    // a live account: a write target is a `Table`, a projection is an `Object`.
+    let label = |sql: &str| {
+        if sql.starts_with("INSERT")
+            || sql.starts_with("TRUNCATE")
+            || sql.starts_with("DROP TABLE")
+            || sql.starts_with("ALTER TABLE")
+        {
+            "Table"
+        } else {
+            "Object"
+        }
+    };
     for sql in statements {
         let (message, code, state) = refusal(&mut harness, sql).await;
-        assert!(
-            message.starts_with("Object 'MIXED' does not exist"),
-            "{sql}: {message}"
+        assert_eq!(
+            message,
+            format!("{} 'MIXED' does not exist or not authorized.", label(sql)),
+            "{sql}"
         );
         assert_eq!((code, state), ("002003", "42S02"), "{sql}");
     }
@@ -227,7 +244,131 @@ async fn a_second_session_resolves_the_stored_spelling() {
     crate::common::exec_on(&engine, &mut session, stored).await;
     let error = try_exec_on(&engine, &mut session, wrong).await;
     assert!(
-        matches!(&error, Err(EmulatorError::ObjectNotFound(name)) if name == "mixed"),
+        matches!(&error, Err(EmulatorError::ObjectNotFound(name)) if name == "MIXED"),
         "{error:?}"
+    );
+}
+
+/// A temporary table shadows a permanent one of the same key, so the check steps
+/// aside: the session's namespace decides which object the name reaches, and a
+/// temporary table records no spelling to compare.
+#[tokio::test]
+async fn a_temporary_table_shadows_a_permanent_one() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness
+        .exec("CREATE TEMPORARY TABLE mixed (i INTEGER)")
+        .await;
+    harness.exec("INSERT INTO mixed VALUES (1)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM mixed").await),
+        vec![vec!["1".to_string()]]
+    );
+}
+
+/// A `WITH` clause exempts its own scope only. The statement's write target and a
+/// sibling subquery's reference are still objects.
+#[tokio::test]
+async fn a_cte_exempts_its_own_scope_only() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    assert_eq!(
+        refusal(
+            &mut harness,
+            "INSERT INTO MIXED WITH mixed AS (SELECT 1 AS i) SELECT i FROM mixed"
+        )
+        .await
+        .0,
+        "Table 'MIXED' does not exist or not authorized."
+    );
+    assert_eq!(
+        refusal(
+            &mut harness,
+            "SELECT * FROM MIXED WHERE EXISTS (WITH mixed AS (SELECT 1 AS i) SELECT i FROM mixed)"
+        )
+        .await
+        .0,
+        "Object 'MIXED' does not exist or not authorized."
+    );
+    // The CTE itself is still not an object reference.
+    harness
+        .exec("WITH mixed AS (SELECT 1 AS i) SELECT i FROM mixed")
+        .await;
+}
+
+/// The positions `sqlparser` does not mark as a relation are checked too: a
+/// `CLONE` source, a `LIKE` source and an `ALTER TABLE … SWAP WITH` target are
+/// resolved by storage key like any other reference.
+#[tokio::test]
+async fn clone_like_and_swap_resolve_exactly() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness.exec("CREATE TABLE held (i INTEGER)").await;
+    for sql in [
+        "CREATE TABLE c1 CLONE MIXED",
+        "CREATE TABLE l1 LIKE MIXED",
+        "ALTER TABLE held SWAP WITH MIXED",
+    ] {
+        assert_eq!(
+            refusal(&mut harness, sql).await.0,
+            "Object 'MIXED' does not exist or not authorized.",
+            "{sql}"
+        );
+    }
+}
+
+/// One object named twice with different spellings is checked twice: the valid
+/// one does not excuse the invalid one.
+#[tokio::test]
+async fn two_spellings_in_one_statement_are_both_checked() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    assert_eq!(
+        refusal(&mut harness, "SELECT * FROM \"MiXeD\" AS a, MIXED AS b")
+            .await
+            .0,
+        "Object 'MIXED' does not exist or not authorized."
+    );
+    harness
+        .exec("SELECT * FROM \"MiXeD\" AS a, \"MiXeD\" AS b")
+        .await;
+}
+
+/// A schema the statement creates still has to sit in a database that resolves.
+#[tokio::test]
+async fn a_created_schema_checks_its_database_part() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE \"MiXeDDb\"").await;
+    assert_eq!(
+        refusal(&mut harness, "CREATE SCHEMA MIXEDDB.s").await.0,
+        "Database 'MIXEDDB' does not exist or not authorized."
+    );
+    harness.exec("CREATE SCHEMA \"MiXeDDb\".s").await;
+}
+
+/// A `SHOW … IN` clause names a namespace or an object depending on its own
+/// keyword, so a two-part parent is not read as `schema.table`.
+#[tokio::test]
+async fn show_statements_are_not_read_as_schema_table() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness
+        .exec("SHOW TABLES IN SCHEMA emulator_db.public")
+        .await;
+    harness.exec("SHOW COLUMNS IN TABLE \"MiXeD\"").await;
+}
+
+/// A quoted database part keeps its quotes in the message, as a quoted table does.
+#[tokio::test]
+async fn a_quoted_database_keeps_its_quotes() {
+    let mut harness = Harness::new().await;
+    assert_eq!(
+        refusal(
+            &mut harness,
+            "SELECT * FROM \"Snowflake\".INFORMATION_SCHEMA.tables"
+        )
+        .await
+        .0,
+        "Database '\"Snowflake\"' does not exist or not authorized."
     );
 }
