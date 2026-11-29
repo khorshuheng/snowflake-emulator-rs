@@ -118,6 +118,11 @@ impl Engine {
             }
         }
         let _ = self.catalog.ensure_database(&database).await?;
+        // The name it was created under: the directory is the folded key, which
+        // cannot say whether `"MixedDb"` or `mixeddb` created it.
+        self.catalog
+            .record_database_name(&database, &crate::model::ident::display_object_last(name))
+            .await?;
         if transient {
             self.catalog.set_database_transient(&database, true).await?;
         }
@@ -196,6 +201,13 @@ impl Engine {
             )));
         }
         let _ = self.catalog.ensure_schema(&database, &schema).await?;
+        self.catalog
+            .record_schema_name(
+                &database,
+                &schema,
+                &crate::model::ident::display_object_last(object_name),
+            )
+            .await?;
         // The `TRANSIENT` keyword is recovered from the pre-parse rewrite.
         let transient = transient_schemas.contains(&schema.to_lowercase())
             || transient_schemas.contains(&format!(

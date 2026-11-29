@@ -4546,4 +4546,90 @@ async fn information_schema_tables_lists_views_with_their_type() {
     );
 }
 
+/// A namespace is reported under the name it was created with.
+///
+/// An unquoted identifier is stored upper-cased and a quoted one as written, and
+/// that stored spelling is what every surface reports. `SHOW SCHEMAS` and
+/// `INFORMATION_SCHEMA.SCHEMATA` derived it by upper-casing the folded key, so
+/// `CREATE SCHEMA "MixedSchema"` was reported `MIXEDSCHEMA` — and the same fold
+/// named the schema in `TABLES`, `COLUMNS` and `SHOW COLUMNS`.
+#[tokio::test]
+async fn a_namespace_is_reported_under_the_name_it_was_created_with() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE \"MixedDb\"").await;
+    harness
+        .exec("CREATE SCHEMA \"MixedDb\".\"MixedSchema\"")
+        .await;
+    harness.exec("CREATE SCHEMA \"MixedDb\".plain_schema").await;
+    harness
+        .exec("CREATE TABLE \"MixedDb\".\"MixedSchema\".t (a INTEGER)")
+        .await;
+
+    let reported = rows(&harness.exec("SHOW SCHEMAS IN DATABASE \"MixedDb\"").await);
+    let mut names = reported
+        .into_iter()
+        .map(|row| row[0].clone())
+        .filter(|name| name != "INFORMATION_SCHEMA")
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, vec!["MixedSchema", "PLAIN_SCHEMA", "PUBLIC"]);
+
+    let schemata = rows(
+        &harness
+            .exec("SELECT catalog_name, schema_name FROM \"MixedDb\".information_schema.schemata")
+            .await,
+    );
+    let mut schemata = schemata
+        .into_iter()
+        .map(|row| (row[0].clone(), row[1].clone()))
+        .filter(|(_, schema)| schema != "INFORMATION_SCHEMA")
+        .collect::<Vec<_>>();
+    schemata.sort();
+    assert_eq!(
+        schemata,
+        vec![
+            ("MixedDb".to_string(), "MixedSchema".to_string()),
+            ("MixedDb".to_string(), "PLAIN_SCHEMA".to_string()),
+            ("MixedDb".to_string(), "PUBLIC".to_string()),
+        ],
+        "SCHEMATA reports the stored name of the schema and the database"
+    );
+
+    // The same spelling through the other relations that name the schema.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_catalog, table_schema, table_name \
+                     FROM \"MixedDb\".information_schema.tables WHERE table_name = 'T'"
+                )
+                .await
+        ),
+        vec![vec![
+            "MixedDb".to_string(),
+            "MixedSchema".to_string(),
+            "T".to_string()
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_schema, table_name FROM \"MixedDb\".information_schema.columns \
+                     WHERE table_name = 'T'"
+                )
+                .await
+        ),
+        vec![vec!["MixedSchema".to_string(), "T".to_string()]]
+    );
+
+    // And it survives a restart, because the name lives in a sidecar.
+    let mut harness = harness.restart().await;
+    let after = rows(&harness.exec("SHOW SCHEMAS IN DATABASE \"MixedDb\"").await);
+    assert!(
+        after.iter().any(|row| row[0] == "MixedSchema"),
+        "the stored schema name must survive a reopen"
+    );
+}
+
 // scratch
