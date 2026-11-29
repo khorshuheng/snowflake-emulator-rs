@@ -1266,9 +1266,12 @@ impl ColumnResolver<'_> {
             let written = written_spelling(ident);
             let folded = written.to_uppercase();
             if let Some(column) = columns.iter().find(|column| column.display == written) {
-                if column.key != ident.value.to_lowercase() {
-                    *ident = crate::model::ident::quote(&column.key);
-                }
+                // The planner matches a write target against the storage key
+                // verbatim — it does not fold an unquoted assignment target the
+                // way it folds a reference — so the target carries the key even
+                // when the spelled name already folds onto it: `UPDATE t SET C
+                // = 1` on the column `c` names `"c"`.
+                *ident = crate::model::ident::quote(&column.key);
                 continue;
             }
             if columns
