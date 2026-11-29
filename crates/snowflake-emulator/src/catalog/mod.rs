@@ -21,6 +21,7 @@ mod file_format;
 mod function;
 mod information_schema;
 mod semantic_view;
+pub mod snapshots;
 mod stage;
 mod table;
 mod temp;
@@ -62,15 +63,34 @@ pub struct DeltaStats {
 /// Statistics as stored next to a table (`.sfemu_stats.json`).
 const STATS_SIDECAR: &str = ".sfemu_stats.json";
 
+/// How many commits may sit after the last checkpoint.
+const CHECKPOINT_INTERVAL_PROPERTY: &str = "delta.checkpointInterval";
+const CHECKPOINT_INTERVAL: u64 = 10;
+
+/// Properties of a commit the emulator makes itself.
+///
+/// The post-commit hook is what writes a checkpoint, and a log without one is
+/// replayed in full by every statement. Expired-log cleanup is switched off: it
+/// lists the log directory on every commit, which is a per-statement cost that grows
+/// with the commit count, and nothing it could delete is older than Delta's default
+/// retention anyway. The maintenance pass owns log retirement.
+pub(crate) fn commit_properties() -> deltalake::kernel::transaction::CommitProperties {
+    deltalake::kernel::transaction::CommitProperties::default()
+        .with_create_checkpoint(true)
+        .with_cleanup_expired_logs(Some(false))
+}
+
 /// Identity of a statistics file (mtime in nanoseconds, length) and the numbers
 /// read from it.
 type CachedStats = ((u128, u64), DeltaStats);
 
 /// Write a table's statistics sidecar (shared with `SnowflakeTable`).
-pub(crate) fn write_stats(path: &Path, stats: &DeltaStats) {
-    if let Some(version) = latest_log_version(path) {
-        StatsSidecar::of(stats, version).write(path).ok();
-    }
+///
+/// The version is passed in rather than read back from the log: every caller
+/// already has the handle it computed the statistics from, and a directory scan per
+/// written statement is the kind of cost that grows with a table's commit count.
+pub(crate) fn write_stats(path: &Path, version: u64, stats: &DeltaStats) {
+    StatsSidecar::of(stats, version).write(path).ok();
 }
 
 /// Highest `NNNNN.json` commit in the transaction log; a directory scan, which
@@ -1449,9 +1469,10 @@ impl CatalogStore {
             // the handle is already open here, so record them now: the read path
             // then never has to parse a log.
             if let Some(table) = &delta
+                && let Some(version) = table.version()
                 && let Some(stats) = stats_from_table(table)
             {
-                write_stats(&path, &stats);
+                write_stats(&path, version, &stats);
             }
             let storage_schema = match &delta {
                 Some(table) => table
@@ -1534,13 +1555,16 @@ impl CatalogStore {
             COLUMN_TYPES_PROPERTY.to_string(),
             encode_column_types(columns),
         )]);
-        if let Err(error) = table
+        match table
             .set_tbl_properties()
             .with_properties(properties)
             .with_raise_if_not_exists(false)
             .await
         {
-            tracing::warn!("failed to persist column types at {path:?}: {error}");
+            // The update is a metadata commit, and a writer that kept the snapshot
+            // from before it fails with `MetadataChanged`.
+            Ok(committed) => snapshots::remember(path, committed),
+            Err(error) => tracing::warn!("failed to persist column types at {path:?}: {error}"),
         }
     }
 }
@@ -2131,6 +2155,21 @@ impl CatalogStore {
             .ok_or_else(|| EmulatorError::ObjectNotFound(format!("{database}.{schema}.{table}")))
     }
 
+    /// Drop a registered table's remembered Delta snapshot, so the next statement
+    /// reloads it from disk.
+    ///
+    /// For a directory that changed under a provider that is still registered: a
+    /// transaction commit publishes its staged copy over the table other sessions
+    /// read, and the provider they resolve keeps the snapshot it read before.
+    pub async fn forget_snapshot(&self, database: &str, schema: &str, table: &str) {
+        let Ok(provider) = self.table_provider(database, schema, table).await else {
+            return;
+        };
+        if let Some(table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>() {
+            table.forget_snapshot();
+        }
+    }
+
     /// The name a table or view was created under, if the schema holds one.
     ///
     /// A reference has to match this exactly (`sql-reference/identifiers-syntax`),
@@ -2212,7 +2251,9 @@ impl CatalogStore {
             return Some(stats);
         }
         let stats = delta_stats(path).await?;
-        write_stats(path, &stats);
+        if let Some(version) = latest {
+            write_stats(path, version, &stats);
+        }
         Some(stats)
     }
 
@@ -2223,9 +2264,10 @@ impl CatalogStore {
     /// sidecar's version, so a missed refresh costs correctness nothing.
     pub async fn refresh_stats(&self, path: &Path) {
         if let Some(table) = load_table(path).await.ok()
+            && let Some(version) = table.version()
             && let Some(stats) = stats_from_table(&table)
         {
-            write_stats(path, &stats);
+            write_stats(path, version, &stats);
         }
     }
 
@@ -3112,6 +3154,7 @@ impl CatalogStore {
         // the two objects whose names fold together keep separate files.
         let path = self.table_path(database, schema, &key);
         if path.exists() {
+            snapshots::forget(&path);
             std::fs::remove_dir_all(&path)?;
         }
         create_delta_table(&path, &columns, &key).await?;
@@ -3177,6 +3220,7 @@ impl CatalogStore {
         self.clear_sequences(database, schema, table);
         let path = self.table_path(database, schema, table);
         if path.exists() {
+            snapshots::forget(&path);
             std::fs::remove_dir_all(path)?;
         }
         self.remove_history(database, schema, table);
@@ -3594,7 +3638,18 @@ pub(crate) async fn create_delta_table(
         .create()
         .with_table_name(table.to_lowercase())
         .with_raise_if_key_not_exists(false)
-        .with_configuration([(COLUMN_TYPES_PROPERTY, Some(encode_column_types(columns)))]);
+        .with_configuration([
+            (COLUMN_TYPES_PROPERTY, Some(encode_column_types(columns))),
+            // One commit per statement means the log grows by a file per statement,
+            // and a load replays every commit after the last checkpoint. Delta's
+            // default interval is 100, which is a lot of log to replay for a table a
+            // connector wrote a hundred rows into; ten keeps that bounded and costs
+            // one checkpoint per ten commits.
+            (
+                CHECKPOINT_INTERVAL_PROPERTY,
+                Some(CHECKPOINT_INTERVAL.to_string()),
+            ),
+        ]);
     for field in arrow_schema.fields() {
         builder = builder.with_column(
             field.name().clone(),
@@ -3627,10 +3682,15 @@ pub(crate) async fn write_batches(
         return Ok(());
     }
     let delta = load_table(path).await?;
-    let _ = delta
+    let committed = delta
         .write(batches)
         .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
+        // The same commit properties the row path uses: they are what makes the
+        // post-commit hook write a checkpoint, without which every later statement
+        // replays the transaction log from its first version.
+        .with_commit_properties(commit_properties())
         .await?;
+    snapshots::remember(path, committed);
     Ok(())
 }
 

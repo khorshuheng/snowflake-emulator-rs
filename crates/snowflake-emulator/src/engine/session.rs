@@ -535,7 +535,16 @@ impl Session {
             self.close_aborted_transaction();
             return Err(error);
         }
+        let staged = self.txn.staged_keys();
         self.txn.commit().await?;
+        // The commit replaced each staged table's directory with the copy the
+        // transaction wrote, so a provider that read the table before keeps a
+        // snapshot whose data files were just parked and removed.
+        for (database, schema, table) in staged {
+            self.catalog
+                .forget_snapshot(&database, &schema, &table)
+                .await;
+        }
         self.end_transaction(TransactionState::Committed);
         Ok(())
     }
