@@ -238,8 +238,8 @@ pub struct StageDefinition {
     pub name: String,
     /// The spelling the stage was created with.
     ///
-    /// The name above is the storage key (upper-cased), which cannot say whether
-    /// `CREATE STAGE "StgMixed"` or `CREATE STAGE stgmixed` created it:
+    /// The name above is the upper-cased form of that spelling, which cannot say
+    /// whether `CREATE STAGE "StgMixed"` or `CREATE STAGE stgmixed` created it:
     /// `SHOW STAGES` and the duplicate-object message report the stored spelling
     /// (`sql-reference/sql/create-stage`). A sidecar without the field reads as
     /// `None`, and the key is then the spelling a live account reports for a name

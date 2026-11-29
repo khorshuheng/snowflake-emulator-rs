@@ -506,8 +506,26 @@ impl Engine {
                 "temporary stages are not implemented".to_string(),
             ));
         }
+        if *or_replace && *if_not_exists {
+            return Err(EmulatorError::IncompatibleCreateOptions);
+        }
         let parts = object_name_text(name);
         let (database, schema, stage_name) = split_schema_object_name(&parts, session, "stage")?;
+        // `FILE_FORMAT = (FORMAT_NAME = 'fmt' TYPE = …)` is the same resolution a
+        // read performs, so a stage created this way stores the options it will be
+        // read with rather than a reference to the object. Parsed before the
+        // existence check, because a live account answers an invalid option ahead
+        // of a duplicate.
+        let (named, inline) = take_named_format(option_pairs(file_format)?)?;
+        let read = read_format(
+            &self.catalog,
+            session,
+            &StageFileFormat::default(),
+            false,
+            named.as_deref(),
+            &inline,
+        )
+        .await?;
         // The spelling the statement used, which is what Snowflake reports for a
         // quoted stage, and the name the duplicate answers with.
         let display = crate::model::ident::display_object_last(name);
@@ -533,19 +551,6 @@ impl Engine {
                 crate::model::ident::resolved_object_name(name),
             ));
         }
-        // `FILE_FORMAT = (FORMAT_NAME = 'fmt' TYPE = …)` is the same resolution a
-        // read performs, so a stage created this way stores the options it will be
-        // read with rather than a reference to the object.
-        let (named, inline) = take_named_format(option_pairs(file_format)?)?;
-        let read = read_format(
-            &self.catalog,
-            session,
-            &StageFileFormat::default(),
-            false,
-            named.as_deref(),
-            &inline,
-        )
-        .await?;
         let definition = StageDefinition {
             name: stage_name.clone(),
             display: Some(display.clone()),
@@ -557,7 +562,16 @@ impl Engine {
         };
         self.catalog
             .create_stage(&database, &schema, definition, *or_replace)
-            .await?;
+            .await
+            // The catalog's own duplicate answer is reachable only when another
+            // session creates the stage between the check above and this write, so
+            // it is mapped to the same sentence rather than a bare key.
+            .map_err(|error| match error {
+                EmulatorError::ObjectExists(_) => {
+                    EmulatorError::ObjectExists(crate::model::ident::resolved_object_name(name))
+                }
+                other => other,
+            })?;
         Ok(status_result(
             StatementKind::CreateStage,
             &format!("Stage area {display} successfully created."),
