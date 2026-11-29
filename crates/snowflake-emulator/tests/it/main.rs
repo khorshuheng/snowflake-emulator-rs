@@ -21,6 +21,7 @@ mod ddl;
 mod dml;
 mod functions;
 mod http_session;
+mod literals;
 mod logical_types;
 mod merge;
 mod query;

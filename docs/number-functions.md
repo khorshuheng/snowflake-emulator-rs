@@ -359,45 +359,50 @@ Verified details:
 
 ### 4.4 Literals
 
-Three literal classes: integer, decimal, exponent. Decimals carry the right
-*value*, but their type is the one they were written with: Snowflake drops a
-trailing zero (`1.0` is `NUMBER(1,0)`) and counts the `0` before the point
-(`0.1` is `NUMBER(2,1)`), while this engine keeps the digits as written.
-Integers are right in *value* and wrong in both *range* and *precision*;
-exponent literals are broken; and a literal's type is the one thing the docs
-state explicitly, through `SYSTEM$TYPEOF` [typedoc]:
+Three literal classes: integer, decimal, exponent. All three are typed by the
+digits written: precision is the significant integer digits plus the fraction
+digits, scale is the fraction digits, with two details a live account settles
+(`SYSTEM$TYPEOF` does not print them for the padded forms) — **a trailing zero in
+the fraction is padding** (`1.0` is `NUMBER(1,0)`, `2.50` is `NUMBER(2,1)`) and
+**the `0` before the point counts** (`0.1` is `NUMBER(2,1)`), and a literal whose
+positional form no `NUMBER` can hold is a `FLOAT`. A literal's type is the one
+thing the docs also state with examples, through `SYSTEM$TYPEOF` [typedoc]:
 
-| literal | emulator | Snowflake (`SYSTEM$TYPEOF`) | verdict |
-|---|---|---|---|
-| `1` | `Int64`, reported `NUMBER(38,0)` | `NUMBER(1,0)` (quoted) | **precision wrong**; range ±2^63 |
-| `10000` | `Int64`, p38 | `NUMBER(5,0)` (quoted) | precision wrong |
-| `9223372036854775807` | `Int64`, p38 | `NUMBER(19,0)` [inferred from the digit rule] | precision wrong |
-| `99999999999999999999` (20 digits) | `Decimal128(20,0)` | `NUMBER(20,0)` [inferred] | **same** |
-| `999…9` (39 digits) | `Decimal256`, wire **`text`** | error, value out of range (100039/100046) | **wrong** |
-| `1.0` | `Decimal128(2,1)` | `NUMBER(1,0)` [live] | **type wrong**: the literal drops its trailing zeros |
-| `2.50` | `Decimal128(3,2)` | `NUMBER(2,1)` [live] | **type wrong**: same rule |
-| `12.3` | `Decimal128(3,1)` | `NUMBER(3,1)` (quoted) | **same** |
-| `0.0000000000001` | `Decimal128(13,13)` | `NUMBER(14,13)` [live] | **precision wrong**: the leading `0` counts |
-| `1e10` | `Decimal128(prec 1, scale −10)`, value **1** | `NUMBER(11,0)` (quoted) = `10000000000` | **value + type wrong** |
-| `1e3` | value **1** | `NUMBER(4,0)` [inferred] = `1000` | **value + type wrong** |
-| `1.5e3` / `1E2` | `15` / `1` | `1500` (`NUMBER(4,0)`) / `100` (`NUMBER(3,0)`) [inferred] | value wrong |
-| `1.35e-10` | `Decimal128(12,12)` | `NUMBER(12,12)` [inferred] | same value, type |
-| `1e308` | planner error (scale −308 < −128) | **undocumented [open]** (precision 309 > 38) | error |
+| literal | emulator (`SYSTEM$TYPEOF`) | Snowflake [live] |
+|---|---|---|
+| `1` | `NUMBER(1,0)` | `NUMBER(1,0)` (quoted) |
+| `10000` | `NUMBER(5,0)` | `NUMBER(5,0)` (quoted) |
+| `9223372036854775807` | `NUMBER(19,0)` | `NUMBER(19,0)` |
+| `9223372036854775808` | `NUMBER(19,0)` | `NUMBER(19,0)` |
+| `99999999999999999999` (20 digits) | `NUMBER(20,0)` | `NUMBER(20,0)` |
+| `999…9` (39 digits) | `001067` out of representable range | `001067` |
+| `1.0` | `NUMBER(1,0)` | `NUMBER(1,0)` |
+| `2.50` | `NUMBER(2,1)` | `NUMBER(2,1)` |
+| `1000.00` | `NUMBER(4,0)` | `NUMBER(4,0)` |
+| `12.3` | `NUMBER(3,1)` | `NUMBER(3,1)` (quoted) |
+| `0.0000000000001` | `NUMBER(14,13)` | `NUMBER(14,13)` |
+| `1e3` / `1e10` | `NUMBER(4,0)` / `NUMBER(11,0)` = `1000` / `10000000000` | same (quoted for `1e10`) |
+| `1.5e3` / `1.35e-10` | `NUMBER(4,0)` / `NUMBER(13,12)` | same |
+| `1e40` / `0.000…1` (39 decimals) | `FLOAT` | `FLOAT` |
 
 The docs define the grammar — `[+-][digits][.digits][e[+-]digits]`
 [docs: `data-types-numeric#label-numeric-constants`] — and the `SYSTEM$TYPEOF`
 examples settle the type: **an exponent literal is normalised to positional
-`NUMBER`**, not FLOAT. `1e10` is `NUMBER(11,0)`; the rule is therefore
-"write the value out positionally, then precision = its significant integer
-digits plus its fraction digits, scale = fraction digits". That makes `1e3`
-`NUMBER(4,0)` = `1000`. The current `Decimal128(precision 1, scale −3)` is not a
-representable Arrow decimal and its value is garbage.
+`NUMBER`**, not FLOAT. `1e10` is `NUMBER(11,0)`, so the rule is "write the value
+out positionally, then precision = its significant integer digits plus its
+fraction digits, scale = fraction digits". A positional form that needs more than
+38 integer digits or more than 37 fraction digits is a `FLOAT` [live]: `1e40`,
+`1e308` and a literal with 39 decimals all report `FLOAT`.
 
-What happens when the positional form needs more than 38 digits (`1e308`, or
-`1.2e-39` from the docs' own example) is **not stated**. The docs only say such
-a value "can't be represented without losing some digits of precision"
-[docs: `data-types-numeric`], which is compatible with rounding, with widening
-to FLOAT, or with an error. §12 keeps it open.
+Two consequences of the type being the digits:
+
+- The value is stored at the declared type, so the digits survive: `2.50 * 2` is
+  `NUMBER(3,1)` and `1.0 + 1` is `NUMBER(2,0)`. `num_semantics::literal_precision_scale`
+  is the single owner of the rule; the declared type of a projection literal and
+  the `CAST` an arithmetic operand gets both read it.
+- An integer literal above `i64::MAX` is still a `NUMBER`. The plan keeps it as
+  `UInt64`, and the wire encoder widens a value that does not fit `Int64` to the
+  declared `NUMBER(p,0)` instead of letting Arrow turn the row into NULL.
 
 ### 4.5 Precision/scale metadata
 
@@ -407,10 +412,10 @@ clients branch on them (Arrow/pandas, `NUMBER` vs `FLOAT` formatting,
 
 | query | emulator | Snowflake |
 |---|---|---|
-| `SELECT 1` | p38 s0 | `NUMBER(1,0)` [typedoc] — **different** |
-| `SELECT 9223372036854775807` | p38 s0 | `NUMBER(19,0)` [inferred] |
-| `SELECT 1e10` | p1 s-10, value 1 | `NUMBER(11,0)` [typedoc] |
-| `SELECT 1.0` | p2 s1 | `NUMBER(1,0)` [live] — **different**: a literal drops its trailing zeros |
+| `SELECT 1` | p1 s0 | `NUMBER(1,0)` [typedoc] — **same** |
+| `SELECT 9223372036854775807` | p19 s0 | `NUMBER(19,0)` [live] — **same** |
+| `SELECT 1e10` | p11 s0, value 10000000000 | `NUMBER(11,0)` [typedoc] — **same** |
+| `SELECT 1.0` | p1 s0 | `NUMBER(1,0)` [live] — **same**: a trailing zero is padding |
 | `SUM(a)` on `NUMBER(10,2)` | `NUMBER(20,2)` | `NUMBER(38,2)` (SUM of NUMBER is NUMBER(38,S)) |
 | `AVG(b)` on `NUMBER(38,0)` | s4 | s6 **[inferred]** |
 | `ROUND(x, 1)` on `NUMBER(10,2)` | p10 s1 | `NUMBER(10,1)` — **matches** (input precision carried) [docs-archive] |
@@ -602,13 +607,14 @@ into the plan — each branch is converted to the resolved type — because Data
 declares a `CASE` column as its first `THEN` branch's type while its executor
 converts the branches; the conversion is what keeps the declared type and the
 data in agreement. The pair table itself is `engine/common_types.rs`, shared with
-the set-operation rewrite, and `common_types::branch_type` is what reads a string
+the set-operation rewrite, and `common_types::literal_type` is what reads a string
 constant as the number it spells — for a `UNION` branch as well.
 
-The resolved precision is wider than Snowflake's in the `NUMBER` rows above, and
-that is the integer-literal gap of §4.4, not this rule: `1` is `NUMBER(38,0)`
-here and `NUMBER(1,0)` in Snowflake, so the merged integer part is what the
-38-digit cap leaves. The value, the scale and the `type_code` match.
+A branch that is a literal carries the digits it was written with (§4.4), which
+is what makes the resolved precision Snowflake's: `THEN 1 … ELSE 2.5` is
+`NUMBER(2,1)`, not the `NUMBER(38,1)` an integer's storage width would give. A
+branch that is a *column* contributes its declared type, so a `NUMBER(5,2)`
+beside an integer is still `NUMBER(5,2)`.
 
 ---
 
@@ -823,11 +829,12 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
 
 ## 9. Outstanding gaps and open questions
 
-- Outside an arithmetic operand, an integer literal is still `Int64`, so
-  `SELECT 1` reports `NUMBER(38,0)` (Snowflake: `NUMBER(1,0)`). D4's global
-  literal typing is not universal; only operator operands get the digit-count cast.
-  This is also why a resolved `CASE` (§4.10) declares `NUMBER(38,s)` where
-  Snowflake declares the digit count its literal had.
+- A *bare* integer literal is still an `Int64` in the plan even though it is
+  reported — and now stored — as the `NUMBER` its digits give (§4.4). The type is
+  right on the wire and the value survives past `i64::MAX`, but an arithmetic
+  shape this layer does not rewrite (`column + 1`, a `DATE ± INTEGER` argument)
+  still sees `Int64`, so its precision is DataFusion's rather than the digit
+  count's. `1.0`-style literals are unaffected: their type *is* the digits.
 - A branch that is never taken is still converted when its operand is a
   constant: `IFF(TRUE, 1, 'a')` is `100038` here where Snowflake answers
   `1.00000`, because the engine folds constants before execution and Snowflake
@@ -840,6 +847,10 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
 - An unparseable value converted into a temporal branch reports the explicit
   cast's `100132` (Arrow's cast message) where Snowflake answers `100040` with
   the value quoted; the type and the accepted values match.
+- `SYSTEM$TYPEOF`'s `[SBn]` annotation follows the value for a literal (§4.4) but
+  not for a constant expression Snowflake evaluates while defining the statement:
+  there the class is the folded value's, and here the narrowest class, because the
+  value is only known while running.
 - `+`/`-` are only rewritten when both operands are statically numeric, so
   `column + 1` and `column + column` keep DataFusion's precision (values are
   correct). A typed planner hook would be needed to do better without breaking

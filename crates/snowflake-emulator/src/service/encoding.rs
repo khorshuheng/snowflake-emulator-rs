@@ -181,7 +181,7 @@ fn arrow_shape(
             timestamp_to_arrow(column, array, offset)
         }
         "time" => time_to_int64(column, array),
-        "fixed" => cast_to_int64_if_unsigned(array),
+        "fixed" => fixed_shape(column, array),
         "binary" => cast_to_binary(array),
         "text" | "variant" | "object" | "array" => cast_to_utf8(array),
         _ => Ok(array),
@@ -202,10 +202,33 @@ fn cast_to_binary(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
     }
 }
 
-fn cast_to_int64_if_unsigned(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+/// Give a fixed-point column a signed Arrow shape the driver can read.
+///
+/// `UInt64` reaches this only from a plan that keeps the value wide — a bare
+/// integer literal above `i64::MAX` is one (`SELECT 9223372036854775808` plans
+/// `UInt64`). Casting that to `Int64` overflows and Arrow turns the row into
+/// NULL, so a value that does not fit keeps the declared `NUMBER(p,0)` instead.
+fn fixed_shape(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
     match array.data_type() {
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => {
             Ok(cast(&array, &DataType::Int64)?)
+        }
+        DataType::UInt64 => {
+            let fits = array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .is_none_or(|values| {
+                    (0..values.len())
+                        .all(|row| values.is_null(row) || values.value(row) <= i64::MAX as u64)
+                });
+            if fits {
+                return Ok(cast(&array, &DataType::Int64)?);
+            }
+            let target = match &column.arrow_type {
+                DataType::Decimal128(..) | DataType::Decimal256(..) => column.arrow_type.clone(),
+                _ => DataType::Decimal128(20, 0),
+            };
+            Ok(cast(&array, &target)?)
         }
         _ => Ok(array),
     }

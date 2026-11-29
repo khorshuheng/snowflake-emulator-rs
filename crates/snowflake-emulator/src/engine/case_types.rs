@@ -42,10 +42,10 @@ use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::{Cast, Expr, LogicalPlan};
+use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan};
 
 use super::bool_udf::{self, BoolFunction, is_boolean_type};
-use super::common_types::{branch_type, common_type, is_numeric, string_literal};
+use super::common_types::{common_type, is_numeric, literal_type, string_literal};
 use super::num_semantics::{self, PositionalNumber};
 use super::scalars::is_text;
 use crate::error::EmulatorError;
@@ -177,11 +177,17 @@ fn coerce_expression(
     })
 }
 
-/// One result branch of a `CASE`: its expression, the type it has now, and the
-/// text it spells when it is a string constant that reads as a number.
+/// One result branch of a `CASE`: the expression, the type it contributes to the
+/// resolution, the type its expression really has, and the text it spells when it
+/// is a string constant that reads as a number.
+///
+/// The two types differ for a numeric string constant: `'1'` is a `VARCHAR`
+/// expression that *contributes* `NUMBER(1,0)`, so it still needs the cast even
+/// when the resolved type already matches what it contributes.
 struct Branch {
     expression: Expr,
-    data_type: DataType,
+    actual: DataType,
+    literal: Option<DataType>,
     number_text: Option<String>,
 }
 
@@ -199,12 +205,13 @@ fn coerce_case(case: Case, scope: &Arc<DFSchema>) -> Transformed<Expr> {
     // statement this rule cannot read plans exactly as it would without it.
     let mut resolved = Vec::with_capacity(branches.len());
     for branch in &branches {
-        let Ok(data_type) = branch_type(branch, scope.as_ref()) else {
+        let Ok(actual) = branch.get_type(scope.as_ref()) else {
             return Transformed::no(Expr::Case(case));
         };
         resolved.push(Branch {
             expression: (*branch).clone(),
-            data_type,
+            actual,
+            literal: literal_type(branch),
             number_text: string_literal(branch).map(str::to_string),
         });
     }
@@ -216,7 +223,7 @@ fn coerce_case(case: Case, scope: &Arc<DFSchema>) -> Transformed<Expr> {
     let mut when_then_expr = case.when_then_expr.clone();
     for (index, (_, then)) in when_then_expr.iter_mut().enumerate() {
         let branch = &resolved[index];
-        if branch.data_type != target {
+        if branch.actual != target {
             changed = true;
             **then = convert(branch, &target);
         }
@@ -224,7 +231,7 @@ fn coerce_case(case: Case, scope: &Arc<DFSchema>) -> Transformed<Expr> {
     let else_expr = match &case.else_expr {
         Some(_) => {
             let branch = &resolved[when_then_expr.len()];
-            if branch.data_type != target {
+            if branch.actual != target {
                 changed = true;
                 Some(Box::new(convert(branch, &target)))
             } else {
@@ -261,16 +268,14 @@ fn coerce_case(case: Case, scope: &Arc<DFSchema>) -> Transformed<Expr> {
 fn resolve(branches: &[Branch]) -> Option<DataType> {
     let present = branches
         .iter()
-        .filter(|branch| !matches!(branch.data_type, DataType::Null))
+        .filter(|branch| !matches!(branch.actual, DataType::Null))
         .collect::<Vec<_>>();
     let first = present.first()?;
-    let has_boolean = present
-        .iter()
-        .any(|branch| is_boolean_type(&branch.data_type));
-    let has_text = present.iter().any(|branch| is_text(&branch.data_type));
+    let has_boolean = present.iter().any(|branch| is_boolean_type(&branch.actual));
+    let has_text = present.iter().any(|branch| is_text(&branch.actual));
     if has_boolean && has_text {
-        return Some(if is_text(&first.data_type) {
-            first.data_type.clone()
+        return Some(if is_text(&first.actual) {
+            first.actual.clone()
         } else {
             DataType::Boolean
         });
@@ -280,39 +285,25 @@ fn resolve(branches: &[Branch]) -> Option<DataType> {
         // statement (`001038`) and the planner here reports its own error.
         return present
             .iter()
-            .all(|branch| is_boolean_type(&branch.data_type) || is_numeric(&branch.data_type))
+            .all(|branch| is_boolean_type(&branch.actual) || is_numeric(&branch.actual))
             .then_some(DataType::Boolean);
     }
-    let mut target: Option<DataType> = None;
+    // Numbers and text, merged from the last branch backwards. A branch that is a
+    // numeric literal or a numeric string constant merges as the number it
+    // spells, so `THEN 1 … ELSE 2.5` is `NUMBER(2,1)` rather than `(38,1)`; when
+    // the branches are text only, the merge stays text and no conversion happens.
+    let mut merged: Option<DataType> = None;
     for branch in present.iter().rev() {
-        target = Some(match target {
-            None => branch.data_type.clone(),
-            Some(accumulated) => common_type(&branch.data_type, &accumulated)?,
-        });
-    }
-    let target = target?;
-    if !is_numeric(&target) {
-        return Some(target);
-    }
-    // A numeric target reads a string *constant* as the number it spells
-    // (`'1.5'` is `NUMBER(2,1)`), while a text value that is not a constant
-    // becomes `NUMBER(18,5)` — the distinction `data-type-conversion` draws when
-    // it says "for numeric string arguments that aren't constants". So the merge
-    // runs a second time with those constants typed.
-    let mut precise: Option<DataType> = None;
-    for branch in present.iter().rev() {
-        let data_type = match &branch.number_text {
-            Some(text) => num_semantics::text_number_scale(text)
-                .map(|(precision, scale)| DataType::Decimal128(precision, scale as i8))
-                .unwrap_or_else(|| branch.data_type.clone()),
-            None => branch.data_type.clone(),
-        };
-        precise = Some(match precise {
+        let data_type = branch
+            .literal
+            .clone()
+            .unwrap_or_else(|| branch.actual.clone());
+        merged = Some(match merged {
             None => data_type,
             Some(accumulated) => common_type(&data_type, &accumulated)?,
         });
     }
-    precise
+    merged
 }
 
 /// Convert one branch to the resolved type.
@@ -323,10 +314,10 @@ fn resolve(branches: &[Branch]) -> Option<DataType> {
 /// `BOOLEAN` → `VARCHAR`, is `sf_bool_text`, so `TRUE` becomes `'true'` and not
 /// Arrow's `"TRUE"`.
 fn convert(branch: &Branch, target: &DataType) -> Expr {
-    if matches!(target, DataType::Boolean) && branch.data_type != DataType::Null {
+    if matches!(target, DataType::Boolean) && branch.actual != DataType::Null {
         return call(BoolFunction::Coerce, branch.expression.clone());
     }
-    if matches!(branch.data_type, DataType::Boolean) && is_text(target) {
+    if matches!(branch.actual, DataType::Boolean) && is_text(target) {
         return call(BoolFunction::Text, branch.expression.clone());
     }
     // An exponent spelling such as `'1e3'` reaches a numeric type here, and the

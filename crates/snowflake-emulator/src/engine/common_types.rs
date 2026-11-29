@@ -22,8 +22,8 @@
 //! (`set_operations`), and the result branches of `CASE`/`IFF` (`case_types`).
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::common::{ExprSchema, Result, ScalarValue};
-use datafusion::logical_expr::{Expr, ExprSchemable};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::Expr;
 
 use super::num_semantics;
 use super::scalars::is_text;
@@ -39,26 +39,29 @@ pub(crate) const MAX_PRECISION: u8 = 38;
 /// question only an expression-level rule can answer.
 pub(crate) const TEXT_AS_NUMBER: DataType = DataType::Decimal128(18, 5);
 
-/// The type one branch of a `CASE` or a `UNION` contributes: its expression's
-/// type, except that a string *constant* spelling a number is typed as the number
-/// it spells.
+/// The type a *literal* expression contributes to a position that has to pick one
+/// type for several expressions: the `NUMBER` whose digits it spells.
 ///
-/// `sql-reference/data-type-conversion` draws that line in the same paragraph as
-/// the `NUMBER(18,5)` default: "for numeric string arguments that aren't
-/// constants". `'42'` in a union is therefore `NUMBER(2,0)`, while a text *value*
-/// is read as `NUMBER(18,5)` — which is what `common_type` does with a text type.
-pub(crate) fn branch_type(expression: &Expr, schema: &dyn ExprSchema) -> Result<DataType> {
-    let data_type = expression.get_type(schema)?;
-    if !is_text(&data_type) {
-        return Ok(data_type);
-    }
-    let Some(text) = string_literal(expression) else {
-        return Ok(data_type);
+/// A numeric literal is typed by its digits rather than by the width the planner
+/// stored it in (`1` is `Int64` there and `NUMBER(1,0)` in Snowflake), and a
+/// string *constant* that spells a number is the number it spells — the second
+/// half of the rule `sql-reference/data-type-conversion` states when it says the
+/// `NUMBER(18,5)` default is for "numeric string arguments that aren't
+/// constants". `None` for anything that is not one, which includes a string value
+/// that is not a numeric literal (`'abc'`, `' 1'`).
+pub(crate) fn literal_type(expression: &Expr) -> Option<DataType> {
+    let bare = match expression {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        other => other,
     };
-    match num_semantics::text_number_scale(text) {
-        Some((precision, scale)) => Ok(DataType::Decimal128(precision, scale as i8)),
-        None => Ok(data_type),
+    if let Expr::Literal(value, _) = bare
+        && let Some((precision, scale)) = num_semantics::literal_scalar_scale(value)
+    {
+        return Some(DataType::Decimal128(precision, scale as i8));
     }
+    let text = string_literal(expression)?;
+    num_semantics::text_number_scale(text)
+        .map(|(precision, scale)| DataType::Decimal128(precision, scale as i8))
 }
 
 /// The text of a string constant, for the typing rule above and for a rewrite

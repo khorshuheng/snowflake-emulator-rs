@@ -314,13 +314,13 @@ def test_case_mixing_an_integer_and_a_decimal_is_one_number(connection):
     cursor.execute("SELECT IFF(TRUE, 1, 2.5) AS A")
     assert [
         (d.type_code, d.precision, d.scale) for d in cursor.description
-    ] == [(0, 38, 1)]
+    ] == [(0, 2, 1)]
     assert cursor.fetchall() == [(decimal.Decimal("1.0"),)]
 
     cursor.execute("CREATE OR REPLACE TABLE mixed_branches (b BOOLEAN, n NUMBER(5,2))")
     cursor.execute("INSERT INTO mixed_branches VALUES (TRUE, 2.5), (FALSE, 7.0)")
     cursor.execute("SELECT IFF(b, 1, n) AS A FROM mixed_branches ORDER BY b")
-    assert [(d.precision, d.scale) for d in cursor.description] == [(38, 2)]
+    assert [(d.precision, d.scale) for d in cursor.description] == [(5, 2)]
     assert cursor.fetchall() == [
         (decimal.Decimal("7.00"),),
         (decimal.Decimal("1.00"),),
@@ -349,11 +349,43 @@ def test_case_with_boolean_or_text_branches_keeps_its_wire_type(connection):
     cursor.execute("CREATE OR REPLACE TABLE mixed_kinds (b BOOLEAN, s VARCHAR)")
     cursor.execute("INSERT INTO mixed_kinds VALUES (TRUE, '7'), (FALSE, '9.5')")
     cursor.execute("SELECT CASE WHEN b THEN 1 ELSE s END AS A FROM mixed_kinds ORDER BY b")
-    assert [(d.type_code, d.precision, d.scale) for d in cursor.description] == [(0, 38, 5)]
+    assert [(d.type_code, d.precision, d.scale) for d in cursor.description] == [(0, 18, 5)]
     assert cursor.fetchall() == [
         (decimal.Decimal("9.50000"),),
         (decimal.Decimal("1.00000"),),
     ]
+
+
+def test_numeric_literal_typing(connection):
+    """`cursor.description` reports the digits a literal was written with.
+
+    Snowflake types a numeric constant by the digits it spells: a trailing zero
+    in the fraction is padding (`1.0` is `NUMBER(1,0)`, `2.50` is `NUMBER(2,1)`),
+    and a literal no `NUMBER` can hold is a `FLOAT`.
+    """
+    cases = [
+        ("1", 1, 0, 1),
+        ("10000", 5, 0, 10000),
+        ("1.0", 1, 0, 1),
+        ("2.50", 2, 1, decimal.Decimal("2.5")),
+        ("1000.00", 4, 0, 1000),
+        ("0.1", 2, 1, decimal.Decimal("0.1")),
+        ("0.01", 3, 2, decimal.Decimal("0.01")),
+        ("0.0000000000001", 14, 13, decimal.Decimal("1E-13")),
+        ("1e3", 4, 0, 1000),
+        ("1.5e3", 4, 0, 1500),
+    ]
+    cursor = connection.cursor()
+    for literal, precision, scale, value in cases:
+        cursor.execute(f"SELECT {literal}")
+        assert (cursor.description[0].precision, cursor.description[0].scale) == (
+            precision,
+            scale,
+        ), literal
+        assert cursor.fetchall() == [(value,)], literal
+    cursor.execute("SELECT 1e40")
+    assert cursor.description[0].type_code == 1
+    assert cursor.fetchall() == [(1e40,)]
 
 
 def test_invalid_numeric_precision_rejected(connection):

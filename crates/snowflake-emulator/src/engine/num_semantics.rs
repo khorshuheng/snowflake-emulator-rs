@@ -6,6 +6,8 @@
 //! surface tractable: there is exactly one implementation of each rule, it is
 //! pure, and it is unit-tested on its own. See `docs/number-functions.md` §3.
 
+use datafusion::common::ScalarValue;
+
 use crate::model::types::{MAX_PRECISION, MAX_SCALE};
 
 /// A Snowflake arithmetic operator whose result type is derived from its
@@ -101,9 +103,12 @@ pub(crate) fn rounding_output_type(
 /// `(4, 0)`, `"12.3"` → `(3, 1)`, `"0.0000000000001"` → `(13, 13)`.
 ///
 /// Snowflake reports exactly this through `SYSTEM$TYPEOF`: `1` is
-/// `NUMBER(1,0)`, `10000` is `NUMBER(5,0)`, `12.3` is `NUMBER(3,1)`.
-/// Leading zeros are not significant. Returns `None` for anything that is not a
-/// plain positional number or that needs more than [`MAX_PRECISION`] digits.
+/// `NUMBER(1,0)`, `10000` is `NUMBER(5,0)`, `12.3` is `NUMBER(3,1)`. Leading
+/// zeros are not significant *and a trailing zero in the fraction is dropped*, so
+/// `1.0` is `NUMBER(1,0)`, `2.50` is `NUMBER(2,1)` and `1000.00` is
+/// `NUMBER(4,0)` — the digits a literal was written with, minus the padding that
+/// says nothing about its type. Returns `None` for anything that is not a plain
+/// positional number or that needs more than [`MAX_PRECISION`] digits.
 pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
     let body = text.strip_prefix(['+', '-']).unwrap_or(text);
     let (integer, fraction) = match body.split_once('.') {
@@ -119,6 +124,7 @@ pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
     }
 
     let significant_integer = integer.trim_start_matches('0').len() as u64;
+    let fraction = fraction.trim_end_matches('0');
     let scale = fraction.len() as u64;
     // Snowflake counts the integer digit even when it is zero: `0.5` is
     // `NUMBER(2,1)` and `0.0000000000001` is `NUMBER(14,13)`.
@@ -155,6 +161,47 @@ pub(crate) fn text_number_scale(text: &str) -> Option<PrecisionScale> {
         PositionalNumber::Float => return Some((MAX_PRECISION, 0)),
     };
     Some(literal_precision_scale(&positional).unwrap_or((MAX_PRECISION, 0)))
+}
+
+/// `(precision, scale)` a numeric literal *value* has, by the digits it stores.
+///
+/// The same rule [`literal_precision_scale`] applies to text, read off the
+/// planner's `ScalarValue` instead: an integer counts its digits, and a decimal
+/// drops the trailing zeros the parser kept (`1.0` arrives as `10` at scale 1 and
+/// is `NUMBER(1,0)`). `None` for anything that is not a fixed-point scalar.
+pub(crate) fn literal_scalar_scale(value: &ScalarValue) -> Option<PrecisionScale> {
+    let digits = |value: i128| -> u8 {
+        u8::try_from(
+            value
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(1, |exponent| exponent + 1),
+        )
+        .unwrap_or(MAX_PRECISION)
+        .min(MAX_PRECISION)
+    };
+    match value {
+        ScalarValue::Int8(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::Int16(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::Int32(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::Int64(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::UInt8(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::UInt16(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::UInt32(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::UInt64(Some(item)) => Some((digits(i128::from(*item)), 0)),
+        ScalarValue::Decimal128(unscaled, _, scale) => {
+            let mut unscaled = unscaled.map(i128::unsigned_abs).unwrap_or(0);
+            let mut scale = u8::try_from((*scale).max(0)).unwrap_or(0);
+            while scale > 0 && unscaled % 10 == 0 {
+                unscaled /= 10;
+                scale -= 1;
+            }
+            let written = digits(unscaled.try_into().unwrap_or(0));
+            let precision = written.saturating_sub(scale).max(1) + scale;
+            Some((precision.min(MAX_PRECISION), scale))
+        }
+        _ => None,
+    }
 }
 
 /// Outcome of trying to normalise a numeric literal for Snowflake typing.
@@ -356,7 +403,11 @@ mod tests {
         assert_eq!(literal_precision_scale("1"), Some((1, 0)));
         assert_eq!(literal_precision_scale("10000"), Some((5, 0)));
         assert_eq!(literal_precision_scale("12.3"), Some((3, 1)));
-        assert_eq!(literal_precision_scale("1.0"), Some((2, 1)));
+        // A trailing zero in the fraction is padding, not a digit of the type.
+        assert_eq!(literal_precision_scale("1.0"), Some((1, 0)));
+        assert_eq!(literal_precision_scale("2.50"), Some((2, 1)));
+        assert_eq!(literal_precision_scale("1000.00"), Some((4, 0)));
+        assert_eq!(literal_precision_scale("0.0"), Some((1, 0)));
         assert_eq!(literal_precision_scale("0.0000000000001"), Some((14, 13)));
         assert_eq!(literal_precision_scale("0.5"), Some((2, 1)));
         assert_eq!(literal_precision_scale("0"), Some((1, 0)));
