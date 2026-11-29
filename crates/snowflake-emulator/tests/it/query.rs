@@ -2406,6 +2406,89 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
     assert_eq!(rows_of(&result, 0), vec!["2"]);
 }
 
+/// A correlated scalar subquery in a `JOIN … ON` condition, or in a projection
+/// over a join, is computed by the row source it reads: the factor that the
+/// correlation names is the one that carries the value. Live's answers for those
+/// shapes, and for the shape that names both sides of a join, which it refuses.
+#[tokio::test]
+async fn a_correlated_subquery_in_a_join_reads_its_own_side() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+    harness
+        .exec("CREATE OR REPLACE TABLE corr_limits (id INTEGER, lim INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO corr_limits VALUES (1, 15), (2, 1), (3, 99)")
+        .await;
+
+    // The ON condition reads the left side of a LEFT JOIN: customer 1 keeps its
+    // order above the average, 2 and 3 keep no match.
+    let result = harness
+        .exec(
+            "SELECT c.id, o.id FROM corr_customers c LEFT JOIN corr_orders o ON o.cid = c.id AND o.amt > (SELECT AVG(o2.amt) FROM corr_orders o2 WHERE o2.cid = c.id) ORDER BY c.id, o.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "11".to_string()],
+            vec!["2".to_string(), String::new()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+
+    // An inner join whose condition reads the left side, and one that reads the
+    // right side of the same join.
+    let result = harness
+        .exec(
+            "SELECT c.id, d.id FROM corr_customers c JOIN corr_limits d ON d.id = c.id AND d.lim < (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) ORDER BY c.id, d.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "1".to_string()],
+            vec!["2".to_string(), "2".to_string()],
+        ]
+    );
+    let result = harness
+        .exec(
+            "SELECT c.id, o.id FROM corr_customers c JOIN corr_orders o ON c.id = o.cid AND o.amt = (SELECT MAX(x.amt) FROM corr_orders x WHERE x.cid = o.cid) ORDER BY c.id, o.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "11".to_string()],
+            vec!["2".to_string(), "12".to_string()],
+        ]
+    );
+
+    // A projection and an aggregate argument over a join take the same path.
+    let result = harness
+        .exec(
+            "SELECT c.id, COUNT(*) AS n, SUM((SELECT MAX(x.amt) FROM corr_orders x WHERE x.cid = c.id)) AS s FROM corr_customers c JOIN corr_orders o ON o.cid = c.id GROUP BY c.id ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "2".to_string(), "60".to_string()],
+            vec!["2".to_string(), "2".to_string(), "40".to_string()],
+        ]
+    );
+
+    // A subquery that names both sides of the join has no single row to be
+    // computed against, which is what live refuses as well.
+    let error = harness
+        .try_exec(
+            "SELECT c.id, o.id FROM corr_customers c LEFT JOIN corr_orders o ON o.cid = c.id AND o.amt > (SELECT MIN(x.amt) FROM corr_orders x WHERE x.cid = c.id OR x.cid = o.cid)",
+        )
+        .await
+        .expect_err("a correlation to both sides has no single row to read");
+    assert_eq!(error.code(), "002031", "{error}");
+}
+
 #[tokio::test]
 async fn the_lift_keeps_the_column_list_a_consumer_asks_for() {
     let mut harness = Harness::new().await;

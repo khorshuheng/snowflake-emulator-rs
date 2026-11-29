@@ -41,12 +41,13 @@
 //! evaluated once for the statement, and moving it into the row source would
 //! evaluate it once per row, which is observable through `RANDOM()`.
 
+use super::ast_helpers::factor_alias;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, GroupByExpr, Ident, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, Statement,
-    TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByKind, Query, Select,
+    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -147,6 +148,7 @@ impl VisitorMut for Lifter {
 }
 
 /// One subquery to move into the row source.
+#[derive(Clone)]
 struct Lift {
     /// The subquery's text, which is how the same expression is recognised in
     /// the clauses that have to be rewritten.
@@ -162,67 +164,210 @@ fn lift(query: &mut Query) -> Result<(), EmulatorError> {
     let SetExpr::Select(select) = body.as_mut() else {
         return Ok(());
     };
-    let Some(factor) = single_factor(select).cloned() else {
+    if select.from.is_empty() {
         return Ok(());
-    };
+    }
+    // Declined below, so it is refused here: live names the expression instead of
+    // evaluating it, and a correlated scalar is the shape that reaches this.
+    if let Some(expr) = correlated_sort_key(select, order_by) {
+        return Err(invalid_order_by(&expr));
+    }
     let mut found = Vec::new();
     collect_projection_lifts(select, &mut found);
     collect_group_by_lifts(select, &mut found);
     // A sort key is lifted the same way, into the row source: `ORDER BY` reads a
     // column of its input, so the projection keeps the columns the client and any
     // consumer (`INSERT … SELECT`, CTAS) asked for.
-    // Declined below, so it is refused here: live names the expression instead of
-    // evaluating it, and a correlated scalar is the shape that reaches this.
-    if let Some(expr) = correlated_sort_key(select, order_by) {
-        return Err(invalid_order_by(&expr));
-    }
     let sorts = sort_keys(order_by);
     if let Some(sorts) = &sorts {
         for sort in sorts.iter() {
             finder(false).collect(&sort.expr, &mut found);
         }
     }
+    collect_join_lifts(select, &mut found);
     if found.is_empty() {
         return Ok(());
     }
-    let mut lifts: Vec<Lift> = Vec::with_capacity(found.len());
+    let mut lifts: Vec<(Slot, Lift)> = Vec::with_capacity(found.len());
     for subquery in found {
-        if !references_outside(&subquery) {
+        let qualifiers = outer_qualifiers(&subquery);
+        if qualifiers.is_empty() {
             continue;
         }
+        // The value depends only on the one row source the subquery names, so
+        // that factor is what carries it — a join condition or a projection over
+        // a join is then read the same way as a single-table query.
+        let Some(slot) = factor_slot(select, &qualifiers) else {
+            return Ok(());
+        };
         let text = Expr::Subquery(subquery.clone()).to_string();
-        if lifts.iter().any(|lift| lift.text == text) {
+        if lifts.iter().any(|(_, lift)| lift.text == text) {
             continue;
         }
         let column = format!("{LIFT_PREFIX}{}", lifts.len());
-        lifts.push(Lift {
-            text,
-            column,
-            query: subquery,
-        });
+        lifts.push((
+            slot,
+            Lift {
+                text,
+                column,
+                query: subquery,
+            },
+        ));
     }
     if lifts.is_empty() {
         return Ok(());
     }
-    // The wrapper first: a factor it cannot carry (a join, an unaliased derived
-    // table) leaves the clauses alone, so the statement keeps failing the way it
-    // did rather than referring to a column that was never added.
-    let source = TableWithJoins {
-        relation: factor,
-        joins: Vec::new(),
-    };
-    let Some(wrapper) = wrap_row_source(source, &lifts) else {
-        return Ok(());
-    };
-    substitute_in_projection(select, &lifts);
-    substitute_in_group_by(select, &lifts);
+    // The wrappers first: a factor one cannot carry (an unaliased derived table)
+    // leaves the clauses alone, so the statement keeps failing the way it did
+    // rather than referring to a column that was never added.
+    let mut wrapped: Vec<(Slot, TableFactor)> = Vec::new();
+    for slot in lifts.iter().map(|(slot, _)| *slot) {
+        if wrapped.iter().any(|(done, _)| *done == slot) {
+            continue;
+        }
+        let Some(factor) = factor_at(select, slot).cloned() else {
+            return Ok(());
+        };
+        let columns = lifts
+            .iter()
+            .filter(|(lift_slot, _)| *lift_slot == slot)
+            .map(|(_, lift)| lift.clone())
+            .collect::<Vec<_>>();
+        let Some(wrapper) = wrap_factor(factor, &columns) else {
+            return Ok(());
+        };
+        wrapped.push((slot, wrapper));
+    }
+    let plain = lifts
+        .into_iter()
+        .map(|(_, lift)| lift)
+        .collect::<Vec<Lift>>();
+    substitute_in_projection(select, &plain);
+    substitute_in_group_by(select, &plain);
+    substitute_in_joins(select, &plain);
     if let Some(sorts) = sorts {
         for sort in sorts {
-            substitute(&mut sort.expr, &lifts);
+            substitute(&mut sort.expr, &plain);
         }
     }
-    select.from = vec![wrapper];
+    for (slot, factor) in wrapped {
+        match slot {
+            Slot::From(index) => select.from[index].relation = factor,
+            Slot::Join(index, join) => select.from[index].joins[join].relation = factor,
+        }
+    }
     Ok(())
+}
+
+/// Where a lifted value is computed: the one row source the subquery reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The `index`-th `FROM` item's own relation.
+    From(usize),
+    /// The `join`-th join of the `index`-th `FROM` item.
+    Join(usize, usize),
+}
+
+/// The row source a slot names.
+fn factor_at(select: &Select, slot: Slot) -> Option<&TableFactor> {
+    match slot {
+        Slot::From(index) => select.from.get(index).map(|item| &item.relation),
+        Slot::Join(index, join) => select
+            .from
+            .get(index)
+            .and_then(|item| item.joins.get(join))
+            .map(|join| &join.relation),
+    }
+}
+
+/// The slot whose factor an outer reference set names. Every name must belong to
+/// the same factor: a subquery that reads two row sources has no single row to be
+/// computed against.
+fn factor_slot(select: &Select, qualifiers: &HashSet<String>) -> Option<Slot> {
+    let mut slot = None;
+    for qualifier in qualifiers {
+        let found = slots(select).into_iter().find(|(_, factor)| {
+            factor_alias(factor).is_some_and(|name| name.eq_ignore_ascii_case(qualifier))
+        });
+        let (candidate, _) = found?;
+        match slot {
+            None => slot = Some(candidate),
+            Some(known) if known == candidate => {}
+            Some(_) => return None,
+        }
+    }
+    slot
+}
+
+/// Every factor of the query, with the slot that names it.
+fn slots(select: &Select) -> Vec<(Slot, &TableFactor)> {
+    let mut out = Vec::new();
+    for (index, item) in select.from.iter().enumerate() {
+        out.push((Slot::From(index), &item.relation));
+        for (join, entry) in item.joins.iter().enumerate() {
+            out.push((Slot::Join(index, join), &entry.relation));
+        }
+    }
+    out
+}
+
+/// A correlated scalar subquery in a join's `ON` condition.
+///
+/// The condition is evaluated per pair, so the value has to come from the one
+/// factor it reads; `LEFT JOIN ord o ON o.cid = c.id AND o.amt > (SELECT … c.id)`
+/// answers once that factor carries it.
+fn collect_join_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
+    for item in &select.from {
+        for join in &item.joins {
+            let constraint = match &join.join_operator {
+                JoinOperator::Join(constraint)
+                | JoinOperator::Inner(constraint)
+                | JoinOperator::Left(constraint)
+                | JoinOperator::LeftOuter(constraint)
+                | JoinOperator::Right(constraint)
+                | JoinOperator::RightOuter(constraint)
+                | JoinOperator::FullOuter(constraint)
+                | JoinOperator::CrossJoin(constraint)
+                | JoinOperator::Semi(constraint)
+                | JoinOperator::LeftSemi(constraint)
+                | JoinOperator::RightSemi(constraint)
+                | JoinOperator::Anti(constraint)
+                | JoinOperator::LeftAnti(constraint)
+                | JoinOperator::RightAnti(constraint) => constraint,
+                _ => continue,
+            };
+            if let JoinConstraint::On(expr) = constraint {
+                finder(false).collect(expr, found);
+            }
+        }
+    }
+}
+
+fn substitute_in_joins(select: &mut Select, lifts: &[Lift]) {
+    for item in &mut select.from {
+        for join in &mut item.joins {
+            let constraint = match &mut join.join_operator {
+                JoinOperator::Join(constraint)
+                | JoinOperator::Inner(constraint)
+                | JoinOperator::Left(constraint)
+                | JoinOperator::LeftOuter(constraint)
+                | JoinOperator::Right(constraint)
+                | JoinOperator::RightOuter(constraint)
+                | JoinOperator::FullOuter(constraint)
+                | JoinOperator::CrossJoin(constraint)
+                | JoinOperator::Semi(constraint)
+                | JoinOperator::LeftSemi(constraint)
+                | JoinOperator::RightSemi(constraint)
+                | JoinOperator::Anti(constraint)
+                | JoinOperator::LeftAnti(constraint)
+                | JoinOperator::RightAnti(constraint) => constraint,
+                _ => continue,
+            };
+            if let JoinConstraint::On(expr) = constraint {
+                substitute(expr, lifts);
+            }
+        }
+    }
 }
 
 /// The first sort key holding a correlated scalar subquery, when live would
@@ -462,8 +607,8 @@ impl VisitorMut for Substituter<'_> {
 /// an expression, never rendered back to text: a literal that survives one AST →
 /// text → AST round trip is a rule this engine keeps in one place
 /// ([`super::source_text`]), not something a rewrite should re-test.
-fn wrap_row_source(factor: TableWithJoins, lifts: &[Lift]) -> Option<TableWithJoins> {
-    let alias = wrapper_alias(&factor.relation)?;
+fn wrap_factor(factor: TableFactor, lifts: &[Lift]) -> Option<TableFactor> {
+    let alias = wrapper_alias(&factor)?;
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT *").ok()?;
     let Some(Statement::Query(skeleton)) = statements.pop() else {
         return None;
@@ -479,18 +624,18 @@ fn wrap_row_source(factor: TableWithJoins, lifts: &[Lift]) -> Option<TableWithJo
             alias: Ident::new(&lift.column),
         });
     }
-    inner.from = vec![factor];
-    Some(TableWithJoins {
-        relation: TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(Query {
-                body: Box::new(SetExpr::Select(Box::new(inner))),
-                ..skeleton
-            }),
-            alias: Some(alias),
-            sample: None,
-        },
+    inner.from = vec![TableWithJoins {
+        relation: factor,
         joins: Vec::new(),
+    }];
+    Some(TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(Query {
+            body: Box::new(SetExpr::Select(Box::new(inner))),
+            ..skeleton
+        }),
+        alias: Some(alias),
+        sample: None,
     })
 }
 
@@ -610,17 +755,25 @@ pub(crate) fn contains_correlated_subquery(expr: &Expr) -> bool {
 
 /// Whether the subquery names a relation it does not contain.
 fn references_outside(query: &Query) -> bool {
+    !outer_qualifiers(query).is_empty()
+}
+
+/// The relation names the subquery uses that it does not define itself: the
+/// correlation. A bare column name is not reported — the pass lifts on a
+/// *qualified* reference (`o.cid = c.id`), rather than guessing which side a bare
+/// name belongs to.
+fn outer_qualifiers(query: &Query) -> HashSet<String> {
     let mut query = query.clone();
     let mut visitor = OuterVisitor::default();
     let _ = query.visit(&mut visitor);
-    visitor.found
+    visitor.outer
 }
 
 #[derive(Default)]
 struct OuterVisitor {
     /// Aliases visible at each query level, innermost last.
     scopes: Vec<HashSet<String>>,
-    found: bool,
+    outer: HashSet<String>,
 }
 
 impl VisitorMut for OuterVisitor {
@@ -649,7 +802,7 @@ impl VisitorMut for OuterVisitor {
             .iter()
             .any(|scope| scope.contains(qualifier.as_str()))
         {
-            self.found = true;
+            self.outer.insert(qualifier);
         }
         ControlFlow::Continue(())
     }

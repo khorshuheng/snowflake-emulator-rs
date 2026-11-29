@@ -226,9 +226,8 @@ Not implemented yet:
   second object is stored under a key derived from its spelling. A **schema** or
   **database** still holds one object per folded name, so two namespaces
   differing only by case cannot coexist
-- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), a correlated
-  scalar subquery inside a `JOIN … ON` condition, stored procedures, `CALL`,
-  tasks and pipes
+- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
+  procedures, `CALL`, tasks and pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
   variables (`SET <schema>.<name> = …`), and session variables of a type the
   emulator has no literal form for (`ARRAY`, `OBJECT`, `GEOGRAPHY`,
@@ -1095,7 +1094,9 @@ expression sits. DataFusion decorrelates it only in a projection item and in a
 filter, so `engine/correlated_rewrite.rs` moves it into the query's row source
 first: the `FROM` becomes a derived table carrying the value as a hidden
 `__sf_corr_N` column, the clause reads that column, and the derived table reuses
-the row source's own alias so every qualified reference still resolves. The result
+the row source's own alias so every qualified reference still resolves. When the
+row source is a join, the factor the subquery's correlation names is the one
+wrapped. The result
 layer drops a `__sf_`-prefixed column, so the client and any consumer (a CTAS, an
 `INSERT … SELECT`) sees the columns the statement asked for.
 
@@ -1107,7 +1108,8 @@ layer drops a `__sf_`-prefixed column, so the client and any consumer (a CTAS, a
 | a `GROUP BY` expression, or a `GROUP BY` on the item's alias | evaluated per row, then grouped |
 | an `ORDER BY` expression | evaluated per row, into the row source; the projection keeps its own columns |
 | a plain `UPDATE … SET c = (SELECT …)` | see [docs/dml.md](docs/dml.md#update-with-a-subquery) |
-| a `JOIN … ON` condition | not implemented: correlation to one side of a join needs that factor wrapped, which the pass does not do |
+| a `JOIN … ON` condition | the factor the subquery reads carries the value, so the condition sees it per joined row |
+| a projection or aggregate argument over a join | same: the value comes from the one factor the subquery names |
 
 `EXISTS`, `NOT EXISTS`, `IN`, `NOT IN`, `ANY` and `ALL` subqueries are evaluated
 correlated or not, as live does. An `ORDER BY` inside one of them is dropped when
@@ -1133,9 +1135,9 @@ this engine would rather answer: a correlated scalar whose own subquery has a
 aggregate ordered by a correlated scalar is refused here (the value would have to
 be evaluated after the grouping) while live answers one row.
 
-A correlation nested two levels reports the planner's schema error rather than
-`002031`, and a correlation to one side of a `JOIN … ON` is not lifted, so both
-of those shapes still differ from live's answer.
+A subquery that names *both* sides of a join has no single row to be computed
+against and is refused with `002031`, as live refuses it; a correlation nested two
+levels reports the planner's schema error rather than `002031`.
 
 ## Correlated `LATERAL`
 
