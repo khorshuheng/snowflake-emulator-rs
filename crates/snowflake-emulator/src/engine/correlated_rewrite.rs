@@ -27,15 +27,17 @@
 //! the client: [`crate::model::types::is_hidden_column`] strips it from the
 //! result.
 //!
+//! A join is handled: the factor the correlation names is the one wrapped, so the
+//! other relations keep their qualifiers — and a subquery in a join's `ON`
+//! condition lifts into the factor that condition reads.
+//!
 //! What it declines, so the statement keeps failing the way it did before:
 //!
-//! * a row source that is not exactly one table factor (a join, a comma list),
-//!   because the wrapper would lose the per-relation qualifiers;
-//! * a row source with no name to reuse as the derived table's alias;
 //! * a subquery whose only outer references are bare column names — the pass
 //!   lifts on a *qualified* reference (`o.cid = c.id`), which is the shape the
 //!   pages and every probe use, rather than guessing which side a bare name
-//!   belongs to.
+//!   belongs to;
+//! * a row source with no name to reuse as the derived table's alias.
 //!
 //! Lifting is only applied to a *correlated* subquery: an uncorrelated one is
 //! evaluated once for the statement, and moving it into the row source would
