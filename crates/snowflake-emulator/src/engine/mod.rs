@@ -47,6 +47,7 @@ mod casing;
 mod cast_rewrite;
 mod context_rewrite;
 mod copy_into;
+mod correlated_rewrite;
 mod ddl_rewrite;
 mod dml_rewrite;
 pub mod dt_format;

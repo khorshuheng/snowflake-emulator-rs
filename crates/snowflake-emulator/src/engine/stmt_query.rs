@@ -41,6 +41,10 @@ impl Engine {
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
         cast_rewrite::rewrite_statement(&mut statement);
         type_rewrite::rewrite_statement(&mut statement);
+        // Last, so the expression it moves already carries every rewrite, and
+        // before the projection names: the column it adds is hidden, and a name
+        // pass would otherwise give it a client-visible one.
+        correlated_rewrite::rewrite_statement(&mut statement);
         // A recursive CTE's anchor may leave a column untyped; the planner would
         // type the whole recursion from it (`recursive_typing`).
         Box::pin(self.type_recursive_anchors(session, &mut statement)).await?;

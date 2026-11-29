@@ -2068,6 +2068,183 @@ async fn semantic_view_body_survives_a_literal_that_looks_like_a_comment() {
     assert_eq!(rows(&result), vec![vec!["0"]]);
 }
 
+// ---------------------------------------------------------------------------
+// Correlated scalar subqueries
+// ---------------------------------------------------------------------------
+
+/// A correlated scalar subquery is evaluated once per outer row
+/// (<https://docs.snowflake.com/en/user-guide/querying-subqueries>), which is a
+/// position DataFusion only decorrelates in a projection and a filter. The rest
+/// are lifted into a hidden column of the row source; every expected value here
+/// was read off a live account.
+async fn correlated_scalar_setup(harness: &mut Harness) {
+    harness
+        .exec("CREATE OR REPLACE TABLE corr_customers (id INTEGER, thr INTEGER)")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE corr_orders (id INTEGER, cid INTEGER, amt INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO corr_customers VALUES (1, 5), (2, 50), (3, 0)")
+        .await;
+    harness
+        .exec("INSERT INTO corr_orders VALUES (10, 1, 10), (11, 1, 30), (12, 2, 20), (13, 2, NULL)")
+        .await;
+}
+
+#[tokio::test]
+async fn a_correlated_subquery_runs_once_per_row_inside_an_aggregate() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    // The aggregate argument is per row of `corr_customers`, and the group with
+    // no matching order answers NULL, not 0.
+    let result = harness
+        .exec(
+            "SELECT c.id, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS s \
+             FROM corr_customers c GROUP BY c.id ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+
+    // No GROUP BY: the argument is summed over every outer row.
+    let result = harness
+        .exec("SELECT SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS s FROM corr_customers c")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["50"]]);
+
+    // A window function's argument is per row as well.
+    let result = harness
+        .exec(
+            "SELECT c.id, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) OVER () AS s \
+             FROM corr_customers c ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 1), vec!["50", "50", "50"]);
+
+    // An uncorrelated subquery in the same position keeps its own answer, and a
+    // subquery nested inside the lifted one belongs to the inner level's pass.
+    let result = harness
+        .exec("SELECT SUM((SELECT MAX(amt) FROM corr_orders)) AS s FROM corr_customers c")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["90"]]);
+    let result = harness
+        .exec(
+            "SELECT SUM((SELECT (SELECT MAX(amt) FROM corr_orders) FROM (SELECT 1 AS z) w)) AS s FROM corr_customers c",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["90"]]);
+}
+
+#[tokio::test]
+async fn a_correlated_subquery_groups_and_takes_a_quoted_alias() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    // `GROUP BY <alias>` reads the projection expression, so the subquery has to
+    // be in place before the grouping.
+    let result = harness
+        .exec(
+            "SELECT (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) AS m, COUNT(*) AS n \
+             FROM corr_customers c GROUP BY m ORDER BY m",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["20".to_string(), "1".to_string()],
+            vec!["30".to_string(), "1".to_string()],
+            vec![String::new(), "1".to_string()],
+        ]
+    );
+
+    // The position reads the projection item, which now holds the hidden column.
+    let result = harness
+        .exec(
+            "SELECT (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) AS m, COUNT(*) AS n FROM corr_customers c GROUP BY 1 ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 1), vec!["1", "1", "1"]);
+
+    // The expression itself as the group key, named the way the user wrote it.
+    let result = harness
+        .exec(
+            "SELECT (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), COUNT(*) \
+             FROM corr_customers c \
+             GROUP BY (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(column_names(&result).len(), 2);
+    assert!(
+        column_names(&result)[0].contains("CORR_ORDERS"),
+        "{:?}",
+        column_names(&result)
+    );
+    assert_eq!(rows_of(&result, 1), vec!["1", "1", "1"]);
+
+    // The row source's own alias is what the wrapper reuses, quoted or not.
+    let result = harness
+        .exec(
+            "SELECT \"Cust\".id, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = \"Cust\".id)) AS s \
+             FROM corr_customers AS \"Cust\" GROUP BY \"Cust\".id ORDER BY 1",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_lifted_column_stays_out_of_the_result() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    // `*` reads the wrapped row source, whose hidden column must not surface.
+    let result = harness
+        .exec(
+            "SELECT *, SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS s \
+             FROM corr_customers c GROUP BY c.id, c.thr ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["ID", "THR", "S"],
+        "the hidden column is stripped"
+    );
+    assert_eq!(rows_of(&result, 2), vec!["30".to_string(), "20".to_string(), String::new()]);
+
+    // The shapes that already worked keep working, and a projection item that is
+    // the subquery itself keeps the expression as its column name.
+    let result = harness
+        .exec("SELECT (SELECT MAX(o.amt) FROM corr_orders o) FROM corr_customers c ORDER BY 1")
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["30", "30", "30"]);
+    assert!(
+        column_names(&result)[0].contains("SELECT MAX"),
+        "{:?}",
+        column_names(&result)
+    );
+    let result = harness
+        .exec(
+            "SELECT c.id, (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id) AS s \
+             FROM corr_customers c ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 1), vec!["40".to_string(), "20".to_string(), String::new()]);
+}
+
 #[tokio::test]
 async fn lateral_join_rewrites_the_top_n_shape() {
     let mut harness = Harness::new().await;
