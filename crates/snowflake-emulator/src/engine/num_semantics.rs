@@ -130,6 +130,33 @@ pub(crate) fn literal_precision_scale(text: &str) -> Option<PrecisionScale> {
     Some((precision as u8, scale as u8))
 }
 
+/// The `(precision, scale)` a *string* constant gets when it is read as a
+/// number, or `None` when it is not a numeric literal.
+///
+/// A numeric string argument that is not a constant becomes `NUMBER(18,5)`
+/// (`sql-reference/data-type-conversion`, "When implicit conversion converts a
+/// non-numeric value to a numeric value"); a constant is typed by the number it
+/// spells, which is why `COALESCE('17', 1)` returns the `NUMBER` `17` with that
+/// page's own example. The distinction is measured too: `'1.5'` becomes
+/// `NUMBER(2,1)`, `'-1'` `NUMBER(1,0)`, `'007'` `NUMBER(1,0)` (leading zeros are
+/// not significant), while `' 1'` — a space Snowflake would have to trim at run
+/// time — falls back to the non-constant rule.
+///
+/// A literal whose positional form needs more than [`MAX_PRECISION`] digits
+/// answers `NUMBER(38,0)`, which is what a live account reports for `'1e40'`
+/// (and then refuses to convert the value).
+pub(crate) fn text_number_scale(text: &str) -> Option<PrecisionScale> {
+    if text != text.trim() || !is_numeric_literal(text) {
+        return None;
+    }
+    let positional = match positional_number(text) {
+        PositionalNumber::NotExponent => text.to_string(),
+        PositionalNumber::Value(value) => value,
+        PositionalNumber::Float => return Some((MAX_PRECISION, 0)),
+    };
+    Some(literal_precision_scale(&positional).unwrap_or((MAX_PRECISION, 0)))
+}
+
 /// Outcome of trying to normalise a numeric literal for Snowflake typing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PositionalNumber {

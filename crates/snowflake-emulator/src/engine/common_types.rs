@@ -8,8 +8,9 @@
 //! | `NULL` + any | the other type |
 //! | fixed-point + fixed-point | `NUMBER(max integer digits + max scale)` |
 //! | fixed-point + floating | `FLOAT` |
-//! | `VARCHAR` + fixed-point | the fixed-point type |
+//! | `VARCHAR` + fixed-point | fixed-point, the text side read as `NUMBER(18,5)` |
 //! | `VARCHAR` + floating | `FLOAT` |
+//! | `VARCHAR` + `DATE`/`TIMESTAMP` | the temporal type |
 //! | `DATE` + `TIMESTAMP` | the timestamp type |
 //! | `TIMESTAMP_NTZ` + `TIMESTAMP_LTZ`/`_TZ` | the offset-bearing timestamp type |
 //!
@@ -21,11 +22,66 @@
 //! (`set_operations`), and the result branches of `CASE`/`IFF` (`case_types`).
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::{ExprSchema, Result, ScalarValue};
+use datafusion::logical_expr::{Expr, ExprSchemable};
 
+use super::num_semantics;
 use super::scalars::is_text;
 
 /// Snowflake's maximum `NUMBER` precision.
 pub(crate) const MAX_PRECISION: u8 = 38;
+
+/// The type a value read *as a number* takes when the source is not itself a
+/// number: `sql-reference/data-type-conversion` states that "when implicit
+/// conversion converts a non-numeric value to a numeric value, the result is a
+/// value of type NUMBER(18,5)". A numeric string *constant* keeps the type of
+/// the number it spells instead (`num_semantics::text_number_scale`), which is a
+/// question only an expression-level rule can answer.
+pub(crate) const TEXT_AS_NUMBER: DataType = DataType::Decimal128(18, 5);
+
+/// The type one branch of a `CASE` or a `UNION` contributes: its expression's
+/// type, except that a string *constant* spelling a number is typed as the number
+/// it spells.
+///
+/// `sql-reference/data-type-conversion` draws that line in the same paragraph as
+/// the `NUMBER(18,5)` default: "for numeric string arguments that aren't
+/// constants". `'42'` in a union is therefore `NUMBER(2,0)`, while a text *value*
+/// is read as `NUMBER(18,5)` — which is what `common_type` does with a text type.
+pub(crate) fn branch_type(expression: &Expr, schema: &dyn ExprSchema) -> Result<DataType> {
+    let data_type = expression.get_type(schema)?;
+    if !is_text(&data_type) {
+        return Ok(data_type);
+    }
+    let Some(text) = string_literal(expression) else {
+        return Ok(data_type);
+    };
+    match num_semantics::text_number_scale(text) {
+        Some((precision, scale)) => Ok(DataType::Decimal128(precision, scale as i8)),
+        None => Ok(data_type),
+    }
+}
+
+/// The text of a string constant, for the typing rule above and for a rewrite
+/// that has to write it positionally.
+///
+/// A projection wraps each of its expressions in an `Alias`, so the alias is
+/// looked through: `SELECT '42' UNION ALL SELECT 1` offers
+/// `Utf8("42") AS '42'`, not a bare literal.
+pub(crate) fn string_literal(expression: &Expr) -> Option<&str> {
+    let expression = match expression {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        other => other,
+    };
+    let Expr::Literal(scalar, _) = expression else {
+        return None;
+    };
+    match scalar {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::Utf8View(Some(text))
+        | ScalarValue::LargeUtf8(Some(text)) => Some(text),
+        _ => None,
+    }
+}
 
 /// The type a column takes when its expressions produce `left` and `right`, or
 /// `None` when Snowflake refuses the combination.
@@ -46,18 +102,28 @@ pub(crate) fn common_type(left: &DataType, right: &DataType) -> Option<DataType>
         return Some(Float64);
     }
     // `VARCHAR → NUMBER[(p,s)]` and `VARCHAR → FLOAT` are both coercions in the
-    // documented table, so text follows the numeric branch.
+    // documented table, so text follows the numeric branch — read as
+    // `NUMBER(18,5)`, then merged the way two fixed-point branches are.
     if is_text(left) && is_fixed_point(right) {
-        return Some(fixed_point(right));
+        return Some(merge_fixed_point(right, &TEXT_AS_NUMBER));
     }
     if is_fixed_point(left) && is_text(right) {
-        return Some(fixed_point(left));
+        return Some(merge_fixed_point(left, &TEXT_AS_NUMBER));
     }
     if is_float(left) && is_text(right) {
         return Some(left.clone());
     }
     if is_text(left) && is_float(right) {
         return Some(right.clone());
+    }
+    // A text branch next to a temporal one is converted to the temporal type,
+    // in either order: a live `CASE WHEN b THEN 'a' ELSE d END` is `DATE`, and
+    // the value that is not a date fails the conversion (`100040`).
+    if is_text(left) && is_temporal(right) {
+        return Some(right.clone());
+    }
+    if is_temporal(left) && is_text(right) {
+        return Some(left.clone());
     }
     match (left, right) {
         (Date32 | Date64, Timestamp(unit, tz)) | (Timestamp(unit, tz), Date32 | Date64) => {
@@ -88,6 +154,13 @@ fn is_fixed_point(data_type: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Decimal128(_, _)
             | DataType::Decimal256(_, _)
+    )
+}
+
+fn is_temporal(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
     )
 }
 
@@ -179,16 +252,42 @@ mod tests {
     }
 
     #[test]
-    fn text_follows_the_numeric_branch() {
+    fn text_is_read_as_number_18_5() {
+        // `data-type-conversion`: a non-numeric value converted to a number is
+        // `NUMBER(18,5)`, which then merges with the numeric side.
         assert_eq!(
             merged(DataType::Utf8, DataType::Decimal128(10, 2)),
-            DataType::Decimal128(10, 2)
+            DataType::Decimal128(18, 5)
         );
+        // 16 integer digits leave no room for `NUMBER(18,5)`'s five: the
+        // numeric side's integer part is what grows.
+        assert_eq!(
+            merged(DataType::Utf8, DataType::Decimal128(20, 4)),
+            DataType::Decimal128(21, 5)
+        );
+        // Text is read as `NUMBER(18,5)`; an integer is `NUMBER(38,0)` here, so
+        // the merged type keeps that integer part and the text scale.
         assert_eq!(
             merged(DataType::Int64, DataType::Utf8),
-            DataType::Decimal128(MAX_PRECISION, 0)
+            DataType::Decimal128(MAX_PRECISION, 5)
+        );
+        assert_eq!(
+            merged(DataType::Decimal128(2, 1), DataType::Utf8),
+            DataType::Decimal128(18, 5)
         );
         assert_eq!(merged(DataType::Utf8, DataType::Float64), DataType::Float64);
+    }
+
+    #[test]
+    fn text_follows_the_temporal_branch() {
+        assert_eq!(merged(DataType::Utf8, DataType::Date32), DataType::Date32);
+        assert_eq!(
+            merged(
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                DataType::Utf8
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
     }
 
     #[test]
