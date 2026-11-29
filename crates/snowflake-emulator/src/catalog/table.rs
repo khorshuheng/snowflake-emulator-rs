@@ -187,19 +187,7 @@ impl SnowflakeTable {
         // The stored expression names columns the way they are stored, so it is
         // planned against a folded copy of the planner schema and its references
         // are then renamed to the planner's spelling.
-        let folded: SchemaRef = Arc::new(Schema::new(
-            self.planner_schema
-                .fields()
-                .iter()
-                .map(|field| {
-                    Field::new(
-                        field.name().to_lowercase(),
-                        field.data_type().clone(),
-                        field.is_nullable(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        ));
+        let folded = fold_schema_names(&self.planner_schema);
         let context = check_context(state, &folded)?;
         let mut compiled = Vec::with_capacity(selected.len());
         for check in selected {
@@ -245,7 +233,11 @@ impl SnowflakeTable {
         name: &str,
         sql: &str,
     ) -> Result<(), EmulatorError> {
-        let context = check_context(state, schema).map_err(EmulatorError::from)?;
+        // The expression names columns as they are stored, while the schema handed
+        // in carries the planner spelling; this only has to plan and be boolean, so
+        // it is planned against a folded copy.
+        let folded = fold_schema_names(schema);
+        let context = check_context(state, &folded).map_err(EmulatorError::from)?;
         let dataframe = context
             .sql(&format!("SELECT ({sql}) AS ok FROM __sf_check_source"))
             .await
@@ -710,6 +702,27 @@ fn compute_mappings(
         mappings,
         hidden_fields,
         Arc::new(Schema::new(planner_fields)),
+    ))
+}
+
+/// A copy of `schema` with every field name folded to the stored spelling.
+///
+/// A stored `CHECK` expression names its columns the way they are stored; the
+/// planner schema carries the spelling each column was created under, so the two
+/// have to be reconciled before the expression can be planned.
+fn fold_schema_names(schema: &SchemaRef) -> SchemaRef {
+    Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                Field::new(
+                    field.name().to_lowercase(),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                )
+            })
+            .collect::<Vec<_>>(),
     ))
 }
 
