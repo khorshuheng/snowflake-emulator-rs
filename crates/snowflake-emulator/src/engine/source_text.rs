@@ -1,10 +1,12 @@
 //! The text the user wrote, for the column names only the source carries.
 //!
 //! Snowflake names an unaliased projection after the source text of the
-//! expression, folded: `SELECT 1+1` reports `1+1` (not `1 + 1`) and `SELECT a`,
-//! a newline, `+ 1` reports `A`, newline, `  + 1` — but a string literal or a
-//! quoted identifier keeps its case, so `ARRAY_REPEAT('hello', 2)` reports its
-//! own `'hello'` and `"MiXeD" + 1` its own `"MiXeD"`. `sqlparser` cannot
+//! expression, folded *whole*: `SELECT 1+1` reports `1+1` (not `1 + 1`), `SELECT
+//! a`, a newline, `+ 1` reports `A`, newline, `  + 1`, and the fold takes the
+//! string literals and the quoted identifiers inside the expression with it —
+//! live reports `SELECT 'hello world'` as `'HELLO WORLD'`, `SELECT UPPER('a')` as
+//! `UPPER('A')` and `SELECT "MiXeD" + 1` as `"MIXED" + 1`, while a *bare* column
+//! keeps its own name. `sqlparser` cannot
 //! reproduce that: printing an expression re-renders it, and its `Spanned` has
 //! holes — `Expr::Nested(expr) => expr.span()` drops parentheses, and a function's
 //! `arguments`/`over` are a documented `todo` in `ast/spans.rs` — so an AST node
@@ -25,7 +27,7 @@ use datafusion::sql::sqlparser::ast::{Expr, Select, SelectItem, Statement, Visit
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
-use crate::model::ident::{byte_offset, fold_ranges, keeps_its_case, line_starts, quote};
+use crate::model::ident::{byte_offset, line_starts, quote};
 
 /// Alias every unaliased expression projection in `statement` to the source text
 /// the user wrote, so no rewrite re-renders it.
@@ -57,23 +59,10 @@ pub fn name_from_source(sql: &str, statement: &mut Statement) -> bool {
             .entry((token.span.start.line, token.span.start.column))
             .or_insert(index);
     }
-    // The byte ranges the case fold must not touch, in token order.
-    let mut protected = Vec::new();
-    for token in &tokens {
-        if keeps_its_case(&token.token)
-            && let (Some(from), Some(to)) = (
-                byte_offset(sql, &line_starts, token.span.start),
-                byte_offset(sql, &line_starts, token.span.end),
-            )
-        {
-            protected.push((from, to));
-        }
-    }
     let mut namer = Namer {
         sql,
         tokens: &tokens,
         line_starts: &line_starts,
-        protected: &protected,
         indices,
         outermost: outermost_query(statement).and_then(leftmost_select),
         named_outermost: false,
@@ -110,8 +99,6 @@ struct Namer<'a> {
     sql: &'a str,
     tokens: &'a [TokenWithSpan],
     line_starts: &'a [usize],
-    /// Byte ranges of the string literals and quoted identifiers, in token order.
-    protected: &'a [(usize, usize)],
     indices: HashMap<(u64, u64), usize>,
     /// The `SELECT` token of the statement's outermost query, when it has one.
     outermost: Option<Location>,
@@ -144,7 +131,7 @@ impl VisitorMut for Namer<'_> {
             }
             *item = SelectItem::ExprWithAlias {
                 expr: expr.clone(),
-                alias: quote(&self.fold(from, to)),
+                alias: quote(&self.sql[from..to].to_uppercase()),
             };
             if self.outermost == Some(start) {
                 self.named_outermost = true;
@@ -278,12 +265,6 @@ impl Namer<'_> {
         Some((end?, index))
     }
 
-    /// `sql[from..to]` with every character outside a string literal or a quoted
-    /// identifier upper-cased.
-    fn fold(&self, from: usize, to: usize) -> String {
-        fold_ranges(self.sql, self.protected, from, to)
-    }
-
     /// The index of the first non-whitespace token at or after `index`.
     fn significant(&self, index: usize) -> Option<usize> {
         self.tokens
@@ -379,13 +360,15 @@ mod tests {
         // An unquoted word is upper-cased and the newline the source had is
         // still there; a literal keeps its spelling, as Snowflake reports it.
         assert!(named("SELECT a\n  + 1 FROM t").contains("AS \"A\n  + 1\""));
-        // A literal is the user's to spell: Snowflake reports `UPPER('hello')`
-        // with the `'hello'` as typed, not folded.
-        assert!(named("SELECT 'mixed'").ends_with("AS \"'mixed'\""));
-        // The rendered alias is quoted, and `Ident`'s Display doubles its inner
-        // quotes, so the source's `"MiXeD"` arrives as `""MiXeD""` inside it.
+        // The fold takes a literal with it: live reports `'HELLO WORLD'` for
+        // `SELECT 'hello world'` and `UPPER('A')` for `SELECT UPPER('a')`.
+        assert!(named("SELECT 'mixed'").ends_with("AS \"'MIXED'\""));
+        assert!(named("SELECT UPPER('a')").ends_with("AS \"UPPER('A')\""));
+        // The same for a quoted identifier: live reports `"MIXED" + 1` for
+        // `SELECT "MiXeD" + 1`. The rendered alias is quoted too, and `Ident`'s
+        // Display doubles its inner quotes.
         assert!(
-            named("SELECT \"MiXeD\" + 1").ends_with("AS \"\"\"MiXeD\"\" + 1\""),
+            named("SELECT \"MiXeD\" + 1").ends_with("AS \"\"\"MIXED\"\" + 1\""),
             "{}",
             named("SELECT \"MiXeD\" + 1")
         );

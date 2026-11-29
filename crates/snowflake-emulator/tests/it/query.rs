@@ -2775,7 +2775,7 @@ async fn a_projection_may_repeat_a_name() {
     // expressions collide.
     let cases: [(&str, &[&str], &[&str]); 7] = [
         ("SELECT 1, 1", &["1", "1"], &["1", "1"]),
-        ("SELECT 'x', 'x'", &["'x'", "'x'"], &["x", "x"]),
+        ("SELECT 'x', 'x'", &["'X'", "'X'"], &["x", "x"]),
         ("SELECT 1 AS a, 2 AS a", &["A", "A"], &["1", "2"]),
         ("SELECT a, a FROM repeated", &["A", "A"], &["1", "1"]),
         // The same column spelled two ways is one output name, as live reports it.
@@ -2864,22 +2864,23 @@ async fn a_top_level_expression_is_named_after_its_text() {
         .await;
     harness.exec("INSERT INTO named VALUES (1, 'a')").await;
 
-    // An unaliased expression is named after the text the user wrote, with every
-    // unquoted word upper-cased — live reports `UPPER( g )` for `select upper( g )`
-    // — rather than after the planned expression (`T.V`, `Int64(1)`, `1 + 1`). A
-    // string literal and a quoted identifier keep their spelling, which is what
-    // Snowflake reports (`sql-reference/functions/array_repeat` prints its
-    // `ARRAY_REPEAT('hello', 2)` header with the `'hello'` as written).
+    // An unaliased expression is named after the text the user wrote, upper-cased
+    // whole, rather than after the planned expression (`T.V`, `Int64(1)`,
+    // `1 + 1`). Verified against a live account, which reports `UPPER('A')` for
+    // `SELECT UPPER('a')`, `'HELLO WORLD'` for `SELECT 'hello world'` and
+    // `IFF(1=1, 'A', 'B')` for `SELECT IFF(1=1, 'a', 'b')` — the fold takes the
+    // literals with it. The doc output blocks that print `ARRAY_REPEAT('hello', 2)`
+    // are stale.
     let cases: [(&str, &[&str]); 8] = [
         ("SELECT v + 1 FROM named", &["V + 1"]),
         ("SELECT UPPER(g) FROM named", &["UPPER(G)"]),
         ("SELECT 1", &["1"]),
-        ("SELECT 'x'", &["'x'"]),
-        ("SELECT 'hello world'", &["'hello world'"]),
-        ("SELECT UPPER('a')", &["UPPER('a')"]),
+        ("SELECT 'x'", &["'X'"]),
+        ("SELECT 'hello world'", &["'HELLO WORLD'"]),
+        ("SELECT UPPER('a')", &["UPPER('A')"]),
         (
             "SELECT COALESCE(g, 'none') FROM named",
-            &["COALESCE(G, 'none')"],
+            &["COALESCE(G, 'NONE')"],
         ),
         (
             "SELECT CAST(v AS INTEGER) FROM named",
@@ -2907,16 +2908,16 @@ async fn a_top_level_expression_is_named_after_its_text() {
     assert_eq!(column_names(&result), vec!["V  +  1"]);
 }
 
-/// A string literal and a quoted identifier are reported as written, and a
-/// session function keeps its own name rather than the literal it is planned as.
+/// A derived name folds its whole text, and a session function keeps its own name
+/// rather than the literal it is planned as.
 ///
-/// `SELECT 'hello'` reports `'hello'`: the fold upper-cases an unquoted word, not
-/// the contents of a literal (`sql-reference/functions/array_repeat` prints its
-/// own `ARRAY_REPEAT('hello', 2)` header that way). The session functions are the
-/// one shape where the *planned* expression is a literal of the session's value,
-/// so a name taken after the rewrite would report the value.
+/// Verified against a live account: `SELECT "MiXeD" + 1` reports `"MIXED" + 1` and
+/// `SELECT UPPER('a')` reports `UPPER('A')` — the fold takes literals and quoted
+/// identifiers with it. Only a *bare* column keeps its own spelling. The session
+/// functions are the one shape where the planned expression is a literal of the
+/// session's value, so a name taken after the rewrite would report the value.
 #[tokio::test]
-async fn a_literal_and_a_quoted_identifier_keep_their_spelling() {
+async fn a_derived_name_folds_its_literals_and_a_session_function_keeps_its_name() {
     let mut harness = Harness::new().await;
     harness
         .exec("CREATE OR REPLACE TABLE spelled (\"MiXeD\" INTEGER, g VARCHAR)")
@@ -2924,10 +2925,10 @@ async fn a_literal_and_a_quoted_identifier_keep_their_spelling() {
     harness.exec("INSERT INTO spelled VALUES (1, 'a')").await;
 
     let cases: [(&str, &str); 6] = [
-        ("SELECT \"MiXeD\" + 1 FROM spelled", "\"MiXeD\" + 1"),
+        ("SELECT \"MiXeD\" + 1 FROM spelled", "\"MIXED\" + 1"),
         (
             "SELECT COALESCE(\"MiXeD\", 0) FROM spelled",
-            "COALESCE(\"MiXeD\", 0)",
+            "COALESCE(\"MIXED\", 0)",
         ),
         ("SELECT CURRENT_SCHEMA()", "CURRENT_SCHEMA()"),
         ("SELECT CURRENT_DATABASE()", "CURRENT_DATABASE()"),
@@ -2942,9 +2943,15 @@ async fn a_literal_and_a_quoted_identifier_keep_their_spelling() {
         assert_eq!(column_names(&result), vec![expected], "{sql}");
     }
 
+    // A bare column keeps its own name, quoting and all.
+    let bare = harness.exec("SELECT \"MiXeD\" FROM spelled").await;
+    assert_eq!(column_names(&bare), vec!["MiXeD"]);
+
     // `NVL` is planned as `COALESCE`, but the name is still the user's text.
     let result = harness.exec("SELECT NVL(\"MiXeD\", 0) FROM spelled").await;
-    assert_eq!(column_names(&result), vec!["NVL(\"MiXeD\", 0)"]);
+    // Live reports `NVL("MIXED", 0)` here too — the fold takes the quoted
+    // identifier with it.
+    assert_eq!(column_names(&result), vec!["NVL(\"MIXED\", 0)"]);
 }
 
 /// The session-function substitution is a text rewrite, so it has to leave a

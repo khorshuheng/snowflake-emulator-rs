@@ -479,8 +479,7 @@ pub(crate) fn ambiguous(name: String) -> EmulatorError {
 }
 
 /// The name the client sees for a copy of `name`: the user's own spelling when
-/// they wrote one, otherwise the expression text folded — an unquoted word
-/// upper-cased, a literal and a quoted identifier as written.
+/// they wrote one, otherwise the expression text upper-cased whole.
 fn display_of(name: &str, aliases: &HashMap<String, String>) -> String {
     aliases
         .get(&name.to_lowercase())
@@ -523,23 +522,24 @@ fn is_internal_name(name: &str) -> bool {
     name.starts_with(crate::model::types::HIDDEN_PREFIX) || name.starts_with(INTERNAL_PREFIX)
 }
 
-/// The expression as Snowflake reports it in a column name.
+/// The expression as Snowflake reports it in a column name: the whole rendering
+/// upper-cased.
 ///
-/// An unquoted word is folded — `select upper(g)` reports `UPPER(G)` — while a
-/// string literal and a quoted identifier keep their spelling, which is what
-/// Snowflake reports (`ARRAY_REPEAT('hello', 2)` carries its own `'hello'`). The
-/// fold is [`crate::model::ident::fold_outside_literals`], the one rule the
-/// source-text path uses too: a second copy of it folded a literal here.
+/// Live folds everything in it — `select upper('a')` reports `UPPER('A')`,
+/// `IFF(1=1, 'a', 'b')` reports `IFF(1=1, 'A', 'B')` and `"MiXeD" + 1` reports
+/// `"MIXED" + 1` — so literals and quoted identifiers are folded too. Only a
+/// *bare* column keeps its own spelling (`SELECT "MiXeD"` reports `MiXeD`), and
+/// that is the planner's name for it, not this function's.
 ///
 /// This sees a projection the planner re-rendered; one that came straight from a
 /// statement's text keeps the source's own spacing, because
 /// [`super::source_text`] names it before any rewrite.
 pub(crate) fn expression_text(expr: &Expr) -> String {
-    crate::model::ident::fold_outside_literals(&expr.to_string())
+    expr.to_string().to_uppercase()
 }
 
 /// The same folding for a projection name a rewrite restored from the text the
 /// user wrote.
 pub(crate) fn folded_name(text: &str) -> String {
-    crate::model::ident::fold_outside_literals(text)
+    text.to_uppercase()
 }
