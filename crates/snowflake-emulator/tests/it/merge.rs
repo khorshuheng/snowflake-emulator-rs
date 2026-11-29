@@ -1000,6 +1000,77 @@ async fn text_length_is_enforced() {
     check(&mut harness, "SELECT * FROM merge_len_target", &[]).await;
 }
 
+/// A merge whose assignment is a constant runs the length guard once per matched
+/// row: the guarded value is a scalar argument to `sf_str_check_length`, so it has
+/// to be materialised at the batch's row count instead of being read out of a
+/// one-element array (a batch of two matched rows read row 1 of a one-element
+/// array and panicked inside Arrow). Every `sf_str_*` function over a constant
+/// takes that same path, which `SUBSTR` covers here.
+#[tokio::test]
+async fn a_constant_assignment_is_length_guarded_on_every_matched_row() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_const_target (id INTEGER, a VARCHAR(20))")
+        .await;
+    harness
+        .exec("INSERT INTO merge_const_target VALUES (1, 'old'), (2, 'old')")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_const_source (id INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO merge_const_source VALUES (1), (2)")
+        .await;
+    check_counts(
+        &mut harness,
+        "MERGE INTO merge_const_target USING merge_const_source \
+         ON merge_const_target.id = merge_const_source.id \
+         WHEN MATCHED THEN UPDATE SET merge_const_target.a = 'literal'",
+        &["0", "2", "0"],
+    )
+    .await;
+    check(
+        &mut harness,
+        "SELECT id, a FROM merge_const_target ORDER BY id",
+        &[&["1", "literal"], &["2", "literal"]],
+    )
+    .await;
+    check_counts(
+        &mut harness,
+        "MERGE INTO merge_const_target USING merge_const_source \
+         ON merge_const_target.id = merge_const_source.id \
+         WHEN MATCHED THEN UPDATE SET merge_const_target.a = SUBSTR('constant', 1, 4)",
+        &["0", "2", "0"],
+    )
+    .await;
+    check(
+        &mut harness,
+        "SELECT id, a FROM merge_const_target ORDER BY id",
+        &[&["1", "cons"], &["2", "cons"]],
+    )
+    .await;
+    // A constant that does not fit the declared length is still rejected, and it
+    // is rejected on every row rather than only the first.
+    let error = harness
+        .try_exec(
+            "MERGE INTO merge_const_target USING merge_const_source \
+             ON merge_const_target.id = merge_const_source.id \
+             WHEN MATCHED THEN UPDATE SET merge_const_target.a = 'far too long for twenty'",
+        )
+        .await
+        .expect_err("a constant longer than the column must be rejected");
+    assert!(
+        error.to_string().to_lowercase().contains("too long"),
+        "unexpected error: {error}"
+    );
+    check(
+        &mut harness,
+        "SELECT id, a FROM merge_const_target ORDER BY id",
+        &[&["1", "cons"], &["2", "cons"]],
+    )
+    .await;
+}
+
 /// The table's statistics are refreshed after a merge, as after any write.
 #[tokio::test]
 async fn information_schema_row_count_tracks_a_merge() {
