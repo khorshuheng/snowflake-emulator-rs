@@ -43,6 +43,7 @@ mod bitmap;
 pub(crate) mod bool_rewrite;
 mod bool_semantics;
 mod bool_udf;
+mod casing;
 mod cast_rewrite;
 mod context_rewrite;
 mod copy_into;
@@ -834,6 +835,19 @@ impl Engine {
         kind: Option<dml_rewrite::SplitKind>,
     ) -> Result<Vec<QueryResult>, EmulatorError> {
         let mut results = Vec::with_capacity(statements.len());
+        // A reference has to carry the stored spelling of the object it names:
+        // an unquoted identifier is upper-cased and a quoted one is exact, so a
+        // statement that spells an existing object another way is refused rather
+        // than silently resolved (`casing::validate`). It runs here, on the
+        // statement as written, because the rewrites below quote and rename what
+        // the user wrote — and it is skipped for a statement the engine generated
+        // itself, which quotes storage keys on purpose (`ALTER TABLE`'s rebuild
+        // copies into `"db"."schema"."key"`).
+        if !internal_execution() {
+            for statement in statements.iter() {
+                casing::validate(session, statement).await?;
+            }
+        }
         // Every column name a plan reads is its lower-cased key. `DELETE`'s
         // predicate, `MERGE`'s clauses and an `UPDATE … FROM` source are planned
         // before `execute_query` applies the same fold, and each names a column

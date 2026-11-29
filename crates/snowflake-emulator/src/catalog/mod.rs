@@ -1923,6 +1923,29 @@ impl CatalogStore {
             .ok_or_else(|| EmulatorError::ObjectNotFound(format!("{database}.{schema}.{table}")))
     }
 
+    /// The name a table or view was created under, if the schema holds one.
+    ///
+    /// A reference has to match this exactly (`sql-reference/identifiers-syntax`),
+    /// and the storage key cannot answer it: the key is lower-cased, so it cannot
+    /// say whether `"MixedCase"` or `mixedcase` created the object.
+    pub async fn relation_display(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<String> {
+        if let Some(properties) = self.table_properties(database, schema, table).await {
+            return Some(
+                properties
+                    .display_name
+                    .unwrap_or_else(|| crate::model::types::snowflake_name(table)),
+            );
+        }
+        self.view_definition(database, schema, table)
+            .await
+            .map(|definition| definition.name)
+    }
+
     /// Table-level DDL metadata for an existing table.
     pub async fn table_properties(
         &self,

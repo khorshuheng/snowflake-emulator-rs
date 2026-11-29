@@ -9,6 +9,23 @@ pub enum EmulatorError {
     Sql(String),
     #[error("Object '{0}' does not exist or not authorized.")]
     ObjectNotFound(String),
+    /// A database or schema referenced by a spelling it was not created under.
+    ///
+    /// The same rule as [`EmulatorError::ObjectNotFound`], reported under the kind
+    /// the name was written against: live answers `002003 (02000)` with
+    /// `Database 'USER$SOLEMNPRIEST' does not exist or not authorized.` where a
+    /// table or view asks with the object's own label and sqlstate `42S02`.
+    #[error("Database '{0}' does not exist or not authorized.")]
+    DatabaseNotFound(String),
+    #[error("Schema '{0}' does not exist or not authorized.")]
+    SchemaNotFound(String),
+    /// `USE` of a name that does not resolve under the spelling it was written
+    /// with. Snowflake names no object here: live answers
+    /// `002043 (02000) Object does not exist, or operation cannot be performed.`
+    /// for `USE DATABASE "Snowflake"` (stored spelling `SNOWFLAKE`) as well as
+    /// for a database that is not there at all.
+    #[error("Object does not exist, or operation cannot be performed.")]
+    ObjectMissing,
     #[error("Object '{0}' already exists.")]
     ObjectExists(String),
     /// A name held by a different kind of object: `CREATE VIEW t` where `t` is a
@@ -243,6 +260,9 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "42S02",
+            // A namespace Snowflake cannot find reports `02000`, not the
+            // `42S02` of an object.
+            Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) | Self::ObjectMissing => "02000",
             // Every duplicate object Snowflake reports — table, view, stage,
             // sequence, function — is `42710`, not the `42S01` of a duplicate
             // base table.
@@ -295,6 +315,8 @@ impl EmulatorError {
         }
         match self {
             Self::ObjectNotFound(_) => "002003",
+            Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
+            Self::ObjectMissing => "002043",
             Self::ObjectExists(_) => "002002",
             Self::FunctionReturnType { .. } => "090207",
             // Snowflake's "String is too long and would be truncated" code.

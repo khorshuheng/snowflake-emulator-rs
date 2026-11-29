@@ -102,7 +102,10 @@ Implemented:
   before any option is applied, and the login response echoes the session's live
   values so the driver caches the right ones
 - Quoted identifiers keep their case: `CREATE TABLE "MixedCase" ("ColA" INT)`
-  is created, described, and selected as written
+  is created, described, and selected as written, and a reference resolves
+  against that stored spelling exactly — an unquoted identifier folds to upper
+  case, so `SELECT * FROM MixedCase` against that table answers
+  `002003 Object 'MIXEDCASE' does not exist or not authorized.`
 - `INSERT`, `SELECT`, `UPDATE`, `DELETE` through DataFusion
 - `MERGE INTO` with `WHEN MATCHED ... THEN UPDATE`/`DELETE`, `WHEN NOT MATCHED
   ... THEN INSERT`, `AND` predicates evaluated in clause order, and
@@ -216,9 +219,11 @@ Not implemented yet:
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator
   has no privilege or policy model
-- Quoted identifiers resolve case-insensitively: `"MixedCase"` and `MixedCase`
-  reach the same object, and two objects whose names differ only by case cannot
-  coexist
+- Two objects whose names differ only by case (`t` and `"T"`) cannot coexist:
+  the storage key is the lower-cased name, so the second `CREATE` answers
+  `already exists`. A quoted **column** is likewise indistinguishable from an
+  unquoted one once it reaches the plan, so `"MiXeD"` and `MIXED` are one
+  column; object names are resolved exactly
 - Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
   procedures, `CALL`, tasks and pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
