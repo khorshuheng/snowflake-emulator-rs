@@ -200,7 +200,7 @@ fn lift(query: &mut Query) -> Result<(), EmulatorError> {
         let Some(slot) = factor_slot(select, &qualifiers) else {
             return Ok(());
         };
-        let text = Expr::Subquery(subquery.clone()).to_string();
+        let text = Expr::Subquery(Box::new(subquery.clone())).to_string();
         if lifts.iter().any(|(_, lift)| lift.text == text) {
             continue;
         }
@@ -210,7 +210,7 @@ fn lift(query: &mut Query) -> Result<(), EmulatorError> {
             Lift {
                 text,
                 column,
-                query: subquery,
+                query: Box::new(subquery),
             },
         ));
     }
@@ -316,7 +316,7 @@ fn slots(select: &Select) -> Vec<(Slot, &TableFactor)> {
 /// The condition is evaluated per pair, so the value has to come from the one
 /// factor it reads; `LEFT JOIN ord o ON o.cid = c.id AND o.amt > (SELECT … c.id)`
 /// answers once that factor carries it.
-fn collect_join_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
+fn collect_join_lifts(select: &Select, found: &mut Vec<Query>) {
     for item in &select.from {
         for join in &item.joins {
             let constraint = match &join.join_operator {
@@ -387,7 +387,7 @@ fn correlated_sort_key(select: &Select, order_by: &Option<OrderBy>) -> Option<Ex
     for sort in sorts {
         let mut found = Vec::new();
         finder(false).collect(&sort.expr, &mut found);
-        if found.iter().any(|query| references_outside(query)) {
+        if found.iter().any(references_outside) {
             return Some(sort.expr.clone());
         }
     }
@@ -400,9 +400,9 @@ fn correlated_sort_key(select: &Select, order_by: &Option<OrderBy>) -> Option<Ex
 /// outright ("… is not a valid order by expression", `002024`), so there is
 /// nothing to compute there, and leaving them alone keeps the statement failing
 /// instead of answering something live would not.
-fn sort_keys<'a>(
-    order_by: &'a mut Option<OrderBy>,
-) -> Option<&'a mut Vec<datafusion::sql::sqlparser::ast::OrderByExpr>> {
+fn sort_keys(
+    order_by: &mut Option<OrderBy>,
+) -> Option<&mut Vec<datafusion::sql::sqlparser::ast::OrderByExpr>> {
     let Some(OrderBy {
         kind: OrderByKind::Expressions(sorts),
         ..
@@ -418,26 +418,15 @@ fn aggregates(select: &Select) -> bool {
     if select.having.is_some() {
         return true;
     }
-    if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
-        if !expressions.is_empty() {
-            return true;
-        }
+    if let GroupByExpr::Expressions(expressions, _) = &select.group_by
+        && !expressions.is_empty()
+    {
+        return true;
     }
     select
         .projection
         .iter()
         .any(super::select_rewrite::projection_has_aggregate)
-}
-
-/// The query's only row source, when it is a single table factor.
-fn single_factor(select: &Select) -> Option<&TableFactor> {
-    let [source] = select.from.as_slice() else {
-        return None;
-    };
-    if !source.joins.is_empty() {
-        return None;
-    }
-    Some(&source.relation)
 }
 
 /// A subquery in a projection item.
@@ -447,7 +436,7 @@ fn single_factor(select: &Select) -> Option<&TableFactor> {
 /// name the client sees (the expression's own text) with the hidden column's. A
 /// named item is lifted, because a `GROUP BY` on that name reads the projection
 /// expression, and a correlated subquery cannot be a group key.
-fn collect_projection_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
+fn collect_projection_lifts(select: &Select, found: &mut Vec<Query>) {
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) => finder(true).collect(expr, found),
@@ -466,7 +455,7 @@ fn collect_projection_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
 }
 
 /// A subquery in a `GROUP BY` expression, including one that is the expression.
-fn collect_group_by_lifts(select: &Select, found: &mut Vec<Box<Query>>) {
+fn collect_group_by_lifts(select: &Select, found: &mut Vec<Query>) {
     let GroupByExpr::Expressions(expressions, _) = &select.group_by else {
         return;
     };
@@ -494,11 +483,11 @@ struct Finder {
     /// Depth inside a subquery already collected: a subquery of a subquery
     /// belongs to the inner query's own pass.
     skipping: usize,
-    found: Vec<Box<Query>>,
+    found: Vec<Query>,
 }
 
 impl Finder {
-    fn collect(mut self, expr: &Expr, found: &mut Vec<Box<Query>>) {
+    fn collect(mut self, expr: &Expr, found: &mut Vec<Query>) {
         let mut expr = expr.clone();
         let _ = expr.visit(&mut self);
         found.extend(self.found);
@@ -515,7 +504,7 @@ impl VisitorMut for Finder {
         }
         if let Expr::Subquery(query) = expr {
             if self.depth > 0 || !self.skip_root {
-                self.found.push(query.clone());
+                self.found.push((**query).clone());
             }
             // A subquery's own `SELECT` is the inner level's business: its
             // subqueries are lifted (or not) when the visitor reaches that level,
@@ -707,7 +696,7 @@ pub(crate) fn contains_subquery(expr: &Expr) -> bool {
 /// which has the target row and nothing else.
 pub(crate) fn contains_correlated_subquery(expr: &Expr) -> bool {
     struct Collector {
-        queries: Vec<Box<Query>>,
+        queries: Vec<Query>,
         /// Depth inside a subquery already collected: its own subqueries belong
         /// to the inner level, and a reference one of them makes is not
         /// necessarily to the row being written.
@@ -730,7 +719,7 @@ pub(crate) fn contains_correlated_subquery(expr: &Expr) -> bool {
                 } => query,
                 _ => return ControlFlow::Continue(()),
             };
-            self.queries.push(query.clone());
+            self.queries.push((**query).clone());
             self.skipping = 1;
             ControlFlow::Continue(())
         }
@@ -747,10 +736,7 @@ pub(crate) fn contains_correlated_subquery(expr: &Expr) -> bool {
         skipping: 0,
     };
     let _ = expr.visit(&mut collector);
-    collector
-        .queries
-        .iter()
-        .any(|query| references_outside(query))
+    collector.queries.iter().any(references_outside)
 }
 
 /// Whether the subquery names a relation it does not contain.
