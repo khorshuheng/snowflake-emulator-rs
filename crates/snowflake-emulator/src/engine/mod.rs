@@ -877,6 +877,13 @@ impl Engine {
             for statement in statements.iter() {
                 casing::validate(session, statement).await?;
             }
+            // Two objects whose names fold onto one key are told apart by the
+            // spelling, which the planner cannot see: a relation whose spelling
+            // reaches a collision key is pointed at that key here, before any
+            // rewrite mints SQL from it.
+            for statement in statements.iter_mut() {
+                casing::rewrite_colliding_relations(session, statement);
+            }
         }
         // Every column name a plan reads is its lower-cased key. `DELETE`'s
         // predicate, `MERGE`'s clauses and an `UPDATE … FROM` source are planned
@@ -1575,7 +1582,7 @@ fn resolve_table_name(
     session: &Session,
 ) -> Result<(String, String, String), EmulatorError> {
     let parts = ast_helpers::object_name_parts(name);
-    let resolved = match parts.as_slice() {
+    let (database, schema, _folded) = match parts.as_slice() {
         [table] => (
             session.database.clone(),
             session.schema.clone(),
@@ -1585,8 +1592,17 @@ fn resolve_table_name(
         [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
         _ => return Err(EmulatorError::InvalidIdentifier(name.to_string())),
     };
-    crate::catalog::CatalogStore::validate_table_path(&resolved.0, &resolved.1, &resolved.2)?;
-    Ok(resolved)
+    // The key the spelling in the statement reaches. Two objects whose names fold
+    // to one key both exist, so the folded name is only the first candidate
+    // (`CatalogStore::resolve_storage_key`); a name nothing is stored under keeps
+    // the folded key so the ordinary not-found path reports it.
+    let table = session.catalog().resolve_storage_key(
+        &database,
+        &schema,
+        &crate::model::ident::display_object_last(name),
+    );
+    crate::catalog::CatalogStore::validate_table_path(&database, &schema, &table)?;
+    Ok((database, schema, table))
 }
 
 fn resolve_schema_name(

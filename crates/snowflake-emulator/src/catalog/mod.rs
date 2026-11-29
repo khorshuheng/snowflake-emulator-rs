@@ -812,13 +812,16 @@ impl CatalogStore {
         schema: &str,
         definition: ViewDefinition,
     ) -> Result<(), EmulatorError> {
-        definition.write(&self.view_dir(database, schema, &definition.name))?;
+        // A folded key holds one object, so a view whose name folds onto a table's
+        // — or another spelling of the same name — is stored under its own key.
+        let key = self.allocate_storage_key(database, schema, &definition.name, &definition.name);
+        definition.write(&self.view_dir(database, schema, &key))?;
         self.views
             .write()
             .await
             .entry(Self::view_key(database, schema))
             .or_default()
-            .insert(normalize(&definition.name), definition);
+            .insert(key, definition);
         Ok(())
     }
 
@@ -1543,6 +1546,21 @@ impl CatalogStore {
 ///
 /// Also used for the archived pre-rebuild snapshots, whose directory has the
 /// same layout.
+/// The key a second object is stored under when its name folds onto a key another
+/// spelling already holds.
+///
+/// The suffix is a digest of the spelling, not a counter, so the key is the same
+/// after a restart and two spellings never share one. FNV-1a: short, stable, and
+/// this is a name, not a security boundary.
+pub fn collision_key(folded: &str, display: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in display.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{folded}~{hash:016x}")
+}
+
 pub fn read_table_sidecar(path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
     let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
     let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
@@ -2195,9 +2213,9 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
-        let path = self.table_path(database, schema, table);
         let schema_provider = self.ensure_schema(database, schema).await?;
-        let key = normalize(table);
+        let key = self.allocate_storage_key(database, schema, table, &properties.display(table));
+        let path = self.table_path(database, schema, &key);
         let existing = schema_provider.table(&key).await?;
         if let Some(existing) = &existing {
             if !is_emulator_table(existing) {
@@ -3004,7 +3022,9 @@ impl CatalogStore {
             )));
         }
         let schema_provider = self.ensure_schema(database, schema).await?;
-        let key = normalize(table);
+        // A folded key holds one object: a second spelling of the same name gets
+        // its own key instead of colliding with the first.
+        let key = self.allocate_storage_key(database, schema, table, &properties.display(table));
         if let Some(existing) = schema_provider.table(&key).await? {
             if !is_emulator_table(&existing) {
                 // Snowflake keeps tables and views in one namespace and refuses to
@@ -3018,14 +3038,16 @@ impl CatalogStore {
                 return Err(EmulatorError::ObjectExists(properties.display(table)));
             }
             schema_provider.deregister_table(&key)?;
-            self.clear_sequences(database, schema, table);
-            self.remove_history(database, schema, table);
+            self.clear_sequences(database, schema, &key);
+            self.remove_history(database, schema, &key);
         }
-        let path = self.table_path(database, schema, table);
+        // The allocated key names the directory as well as the registry entry, so
+        // the two objects whose names fold together keep separate files.
+        let path = self.table_path(database, schema, &key);
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        create_delta_table(&path, &columns, table).await?;
+        create_delta_table(&path, &columns, &key).await?;
         write_schema_sidecar(&path, &columns, &properties)?;
         let provider = SnowflakeTable::new(path, columns, properties).await?;
         schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
@@ -3154,6 +3176,91 @@ impl CatalogStore {
 
     pub fn table_path(&self, database: &str, schema: &str, table: &str) -> PathBuf {
         self.schema_path(database, schema).join(normalize(table))
+    }
+
+    /// The name a table or view in this schema was created under, if anything is
+    /// stored at `key`.
+    ///
+    /// Read from the sidecar beside the storage directory, which is where the
+    /// created spelling lives: the directory name is the folded key and cannot say
+    /// whether `"MiXeD"` or `mixed` produced it. A table with no recorded display
+    /// name is reported under the upper-cased key, which is the spelling an
+    /// unquoted `CREATE` gives it.
+    pub fn stored_display(&self, database: &str, schema: &str, key: &str) -> Option<String> {
+        let path = self.table_path(database, schema, key);
+        if let Some((_, properties)) = read_table_sidecar(&path) {
+            return Some(
+                properties
+                    .display_name
+                    .unwrap_or_else(|| crate::model::types::snowflake_name(key)),
+            );
+        }
+        ViewDefinition::read(&path).map(|definition| definition.name)
+    }
+
+    /// The storage key an object created under `display` lives at, given the
+    /// folded form of that name.
+    ///
+    /// A folded key holds one object, so a second object whose name folds to the
+    /// same key lives at [`collision_key`] instead — the key is a function of the
+    /// *spelling*, which is what keeps this resolvable without an index and after
+    /// a restart. Nothing stored under either key means the object does not exist,
+    /// and the folded key is returned so the ordinary not-found path reports it.
+    pub fn resolve_storage_key(&self, database: &str, schema: &str, display: &str) -> String {
+        let folded = normalize(display);
+        if self.stored_display(database, schema, &folded).as_deref() == Some(display) {
+            return folded;
+        }
+        let collision = collision_key(&folded, display);
+        if self.stored_display(database, schema, &collision).as_deref() == Some(display) {
+            return collision;
+        }
+        folded
+    }
+
+    /// The name the object this spelling reaches was created under, with its key.
+    ///
+    /// `None` when nothing is stored under the folded key or its collision slot,
+    /// which is the ordinary not-found case rather than a wrong spelling.
+    pub fn stored_display_for(
+        &self,
+        database: &str,
+        schema: &str,
+        display: &str,
+    ) -> Option<(String, String)> {
+        let key = self.resolve_storage_key(database, schema, display);
+        self.stored_display(database, schema, &key)
+            .map(|stored| (key, stored))
+    }
+
+    /// The key an object this spelling names would be created under.
+    ///
+    /// A `CREATE` uses this so that a name whose folded key another spelling holds
+    /// is created at its own key rather than refused, and [`Self::allocate_storage_key`]
+    /// agrees with it when the write happens.
+    pub fn creation_key(&self, database: &str, schema: &str, display: &str) -> String {
+        self.allocate_storage_key(database, schema, &normalize(display), display)
+    }
+
+    /// The key a new object is created under: the requested one, unless another
+    /// spelling already holds it.
+    ///
+    /// `key` is the folded name for an ordinary `CREATE` — but not always: the
+    /// table an `ALTER TABLE` rebuild copies into has a generated key and borrows
+    /// the source's display name, and it must keep its generated key.
+    fn allocate_storage_key(
+        &self,
+        database: &str,
+        schema: &str,
+        key: &str,
+        display: &str,
+    ) -> String {
+        let key = normalize(key);
+        match self.stored_display(database, schema, &key) {
+            None => key,
+            Some(existing) if existing == display => key,
+            Some(_) => collision_key(&key, display),
+        }
     }
 
     /// Validate a table identifier triple before building a path from it.

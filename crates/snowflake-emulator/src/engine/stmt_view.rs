@@ -24,7 +24,16 @@ impl Engine {
                 "materialized views are not implemented".to_string(),
             ));
         }
-        let (database, schema, name) = resolve_table_name(&create.name, session)?;
+        let (database, schema, resolved) = resolve_table_name(&create.name, session)?;
+        // The key this `CREATE` writes under: a name whose folded key another
+        // spelling holds gets its own key, so neither the duplicate check nor the
+        // definition collides with it.
+        let name = session.catalog().creation_key(
+            &database,
+            &schema,
+            &crate::model::ident::display_object_last(&create.name),
+        );
+        let _ = resolved;
         self.require_namespace(&database, &schema).await?;
         let existing_view = self
             .catalog

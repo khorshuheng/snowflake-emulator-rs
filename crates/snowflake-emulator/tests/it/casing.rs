@@ -430,3 +430,161 @@ async fn describe_table_labels_the_object_it_asked_for() {
     // The stored spelling resolves, and describes.
     harness.exec("DESCRIBE TABLE spell_t").await;
 }
+
+/// Two tables whose names differ only by case coexist, and each reference reaches
+/// the one it spells.
+///
+/// Measured on a live account: `CREATE TABLE "MiXeD"` then `CREATE TABLE MIXED`
+/// both succeed, `SHOW TABLES` lists `MiXeD` and `MIXED`, and each name reads its
+/// own rows. The storage key is the folded name, so the second object lives under
+/// a key derived from its spelling (`catalog::collision_key`) and the resolution
+/// pass points a reference at that key before the planner folds it away.
+#[tokio::test]
+async fn two_tables_differing_only_by_case_coexist() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness.exec("INSERT INTO \"MiXeD\" VALUES (1)").await;
+    harness.exec("CREATE TABLE MIXED (i INTEGER)").await;
+    harness.exec("INSERT INTO MIXED VALUES (2)").await;
+
+    // Each spelling reads its own table — unqualified, qualified, and in a join.
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM MIXED").await),
+        vec![vec!["2".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM mixed").await),
+        vec![vec!["2".to_string()]],
+        "an unquoted name folds to the stored spelling"
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT MIXED.i FROM MIXED").await),
+        vec![vec!["2".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT \"MiXeD\".i FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT MIXED.i, \"MiXeD\".i FROM MIXED, \"MiXeD\"")
+                .await
+        ),
+        vec![vec!["2".to_string(), "1".to_string()]]
+    );
+
+    // Both are listed, under their own spelling.
+    let listed = rows(
+        &harness
+            .exec(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema = 'PUBLIC' ORDER BY table_name",
+            )
+            .await,
+    )
+    .into_iter()
+    .map(|row| row[0].clone())
+    .collect::<Vec<_>>();
+    assert_eq!(listed, vec!["MIXED".to_string(), "MiXeD".to_string()]);
+
+    // A write, a rename-shaped alter and a clone each reach the spelled table.
+    harness.exec("UPDATE MIXED SET i = 3").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM MIXED").await),
+        vec![vec!["3".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    harness.exec("ALTER TABLE MIXED ADD COLUMN j INTEGER").await;
+    let altered = rows(&harness.exec("SHOW COLUMNS IN TABLE MIXED").await).len();
+    let untouched = rows(&harness.exec("SHOW COLUMNS IN TABLE \"MiXeD\"").await).len();
+    assert_eq!(
+        altered,
+        untouched + 1,
+        "only the altered table gained a column"
+    );
+    harness.exec("CREATE TABLE clone_b CLONE MIXED").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM clone_b").await),
+        vec![vec!["3".to_string()]]
+    );
+
+    // Dropping one leaves the other, and a restore keeps them apart.
+    harness.exec("DROP TABLE MIXED").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert!(harness.try_exec("SELECT * FROM MIXED").await.is_err());
+
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM clone_b").await),
+        vec![vec!["3".to_string()]]
+    );
+}
+
+/// The same for views, and for a `COPY INTO` whose target is the second spelling.
+#[tokio::test]
+async fn two_views_differing_only_by_case_coexist() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE VIEW \"VwMixed\" AS SELECT 1 AS a")
+        .await;
+    harness.exec("CREATE VIEW VWMIXED AS SELECT 2 AS a").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"VwMixed\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM VWMIXED").await),
+        vec![vec!["2".to_string()]]
+    );
+    let shown = rows(&harness.exec("SHOW VIEWS").await)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(shown, vec!["VWMIXED".to_string(), "VwMixed".to_string()]);
+
+    // A `COPY INTO` writes to the table its target spells, through SQL the engine
+    // generates from the resolved key.
+    harness.exec("CREATE TABLE \"CopyT\" (i INTEGER)").await;
+    harness.exec("CREATE TABLE COPYT (i INTEGER)").await;
+    harness.exec("COPY INTO COPYT FROM (SELECT 7)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT i FROM COPYT").await),
+        vec![vec!["7".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"CopyT\"").await),
+        Vec::<Vec<String>>::new()
+    );
+}
+
+/// A schema and a database still keep one object per folded name: the directory
+/// name is the key and there is no spelling-derived key for a namespace.
+#[tokio::test]
+async fn namespaces_still_hold_one_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA \"Sch\"").await;
+    assert_eq!(
+        refusal(&mut harness, "CREATE SCHEMA SCH").await.0,
+        "Schema 'EMULATOR_DB.sch' already exists."
+    );
+    harness.exec("CREATE DATABASE \"DbA\"").await;
+    assert_eq!(
+        refusal(&mut harness, "CREATE DATABASE DBA").await.0,
+        "Database 'dba' already exists."
+    );
+}

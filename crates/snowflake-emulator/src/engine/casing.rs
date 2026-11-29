@@ -69,10 +69,11 @@
 //! second `CREATE` answers `already exists`.
 
 use datafusion::sql::sqlparser::ast::{
-    AlterTableOperation, CreateTableLikeKind, FromTable, Ident, ObjectName, ObjectNamePart,
-    ObjectType, SchemaName, Statement, TableFactor, TableObject, Use, Visit, Visitor,
+    AlterTableOperation, CreateTableLikeKind, Expr, FromTable, Ident, ObjectName, ObjectNamePart,
+    ObjectType, SchemaName, Statement, TableFactor, TableObject, Use, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::catalog::CatalogStore;
@@ -422,6 +423,154 @@ impl Visitor for RelationNames {
     }
 }
 
+/// Point every relation of a statement at the storage key its spelling resolves
+/// to, when that key is not the folded name.
+///
+/// Two objects whose names fold onto one key both exist, and the planner folds an
+/// unquoted relation name to the folded key, which is the *first* of the two. A
+/// statement that spells the second one has to name its key instead, so that is
+/// rewritten here — and so is every qualifier written with that spelling, because
+/// the plan matches a qualifier against the relation's name.
+///
+/// Nothing is rewritten in the ordinary case: a key that *is* the folded name needs
+/// no help, which keeps the plan byte-identical for every existing statement.
+pub(crate) fn rewrite_colliding_relations(session: &Session, statement: &mut Statement) {
+    let mut spellings = RelationSpellings {
+        session,
+        names: Vec::new(),
+    };
+    let _ = Visit::visit(&*statement, &mut spellings);
+    let mut rewritten = HashMap::new();
+    for (database, schema, display) in spellings.names {
+        if rewritten.contains_key(&display) {
+            continue;
+        }
+        let key = session
+            .catalog()
+            .resolve_storage_key(&database, &schema, &display);
+        if key != crate::catalog::normalize(&display) {
+            rewritten.insert(display, key);
+        }
+    }
+    if rewritten.is_empty() {
+        return;
+    }
+    let _ = VisitMut::visit(statement, &mut CollidingNames { rewritten });
+}
+
+/// Every relation a statement names as a table factor, with the namespace it
+/// resolves in, plus an `INSERT`'s target.
+struct RelationSpellings<'a> {
+    session: &'a Session,
+    names: Vec<(String, String, String)>,
+}
+
+impl RelationSpellings<'_> {
+    fn record(&mut self, name: &ObjectName) {
+        let parts = super::ast_helpers::object_name_parts(name);
+        let (database, schema) = match parts.len() {
+            0 | 1 => (self.session.database.clone(), self.session.schema.clone()),
+            2 => (self.session.database.clone(), parts[0].clone()),
+            _ => (parts[0].clone(), parts[1].clone()),
+        };
+        self.names.push((
+            database,
+            schema,
+            crate::model::ident::display_object_last(name),
+        ));
+    }
+}
+
+impl Visitor for RelationSpellings<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, .. } = factor {
+            self.record(name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        if let Statement::Insert(insert) = statement
+            && let TableObject::TableName(name) = &insert.table
+        {
+            self.record(name);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrites the relations and qualifiers whose spelling resolves to a collision
+/// key.
+struct CollidingNames {
+    rewritten: HashMap<String, String>,
+}
+
+impl CollidingNames {
+    /// The key a written name stands for, when its spelling was rewritten.
+    fn key_for(&self, parts: &[Ident]) -> Option<String> {
+        parts
+            .first()
+            .and_then(|first| self.rewritten.get(&display_ident(first)).cloned())
+    }
+
+    fn parts_of(name: &ObjectName) -> Vec<Ident> {
+        name.0
+            .iter()
+            .filter_map(ObjectNamePart::as_ident)
+            .cloned()
+            .collect()
+    }
+
+    /// Point an object name's last part at the key its spelling resolves to.
+    fn rewrite_object(&self, name: &mut ObjectName) {
+        let Some(key) = self.key_for(&Self::parts_of(name)) else {
+            return;
+        };
+        if let Some(ObjectNamePart::Identifier(last)) = name.0.last_mut() {
+            *last = crate::model::ident::quote(&key);
+        }
+    }
+
+    fn rewrite_first(&self, parts: &mut [Ident]) {
+        let Some(key) = self.key_for(parts) else {
+            return;
+        };
+        if let Some(first) = parts.first_mut() {
+            *first = crate::model::ident::quote(&key);
+        }
+    }
+}
+
+impl VisitorMut for CollidingNames {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        // Only the last part names the object; a qualifier stays as written.
+        if let TableFactor::Table { name, .. } = factor {
+            self.rewrite_object(name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        if let Statement::Insert(insert) = statement
+            && let TableObject::TableName(name) = &mut insert.table
+        {
+            self.rewrite_object(name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(parts) = expr {
+            self.rewrite_first(parts);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Reject a statement that names an existing object by a spelling it was not
 /// created under.
 ///
@@ -629,12 +778,18 @@ async fn check_relation(
     {
         return Ok(());
     }
-    let Some(stored) = catalog.relation_display(&database, &schema, &table).await else {
+    let Some(written) = reference.display(reference.parts.len() - 1) else {
+        return Ok(());
+    };
+    // The spelling decides which object the reference reaches: two objects whose
+    // names fold to one key are told apart by the recorded name, so the stored
+    // spelling is looked up for *this* spelling rather than for the folded key.
+    let Some((_key, stored)) = catalog.stored_display_for(&database, &schema, &written) else {
         // Nothing is stored under that key, so this is the ordinary not-found
         // path's statement to fail, not this pass's.
         return Ok(());
     };
-    if reference.display(reference.parts.len() - 1).as_deref() != Some(stored.as_str()) {
+    if written != stored {
         let name = reference.written_upto(reference.parts.len());
         return Err(match reference.label {
             Label::Object => EmulatorError::ObjectNotFound(name),

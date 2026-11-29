@@ -219,11 +219,13 @@ Not implemented yet:
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator
   has no privilege or policy model
-- Two objects whose names differ only by case (`t` and `"T"`) cannot coexist:
-  the storage key is the lower-cased name, so the second `CREATE` answers
-  `already exists`. A quoted **column** is likewise indistinguishable from an
-  unquoted one once it reaches the plan, so `"MiXeD"` and `MIXED` are one
-  column; object names are resolved exactly
+- A quoted **column** is indistinguishable from an unquoted one once it reaches
+  the plan, so `"MiXeD"` and `MIXED` are one column. Object names are resolved
+  exactly, and two *tables* or *views* whose names differ only by case coexist
+  (`"MiXeD"` and `MIXED` are two objects, each read by its own spelling) — a
+  second object is stored under a key derived from its spelling. A **schema** or
+  **database** still holds one object per folded name, so two namespaces
+  differing only by case cannot coexist
 - Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
   procedures, `CALL`, tasks and pipes
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema

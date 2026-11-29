@@ -309,3 +309,15 @@ pub(crate) fn byte_offset(sql: &str, line_starts: &[usize], location: Location) 
 pub fn quote(name: &str) -> Ident {
     Ident::with_quote('"', name)
 }
+
+/// A qualified object name rendered into generated SQL.
+///
+/// Every part is quoted, so a storage key — which can carry characters a bare
+/// identifier cannot, `~` in a collision key for one — survives the round trip.
+pub fn qualified_sql(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| quote(part).to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}

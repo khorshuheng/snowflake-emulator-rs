@@ -890,10 +890,14 @@ impl Engine {
             .context
             .register_table(tmp.as_str(), Arc::new(memory))?;
         let sql = format!(
-            "INSERT INTO {}.{}.{} SELECT * FROM {}",
-            crate::catalog::normalize(database),
-            crate::catalog::normalize(schema),
-            crate::catalog::normalize(table),
+            "INSERT INTO {} SELECT * FROM {}",
+            // The parts are storage keys, so they are folded before they are
+            // quoted: a quoted upper-cased key would name a different object.
+            crate::model::ident::qualified_sql(&[
+                &crate::catalog::normalize(database),
+                &crate::catalog::normalize(schema),
+                &crate::catalog::normalize(table),
+            ]),
             tmp
         );
         let result = match session.context.sql(&sql).await {
