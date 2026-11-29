@@ -5,8 +5,9 @@ use crate::model::types::is_semi_structured;
 use chrono::{DateTime, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    Assignment, AssignmentTarget, Expr, Ident, Insert, Merge, ObjectName, Parens, Select,
-    SelectItem, SetExpr, Statement, TableObject, Update, Value, VisitMut, VisitorMut,
+    Assignment, AssignmentTarget, CastKind, DataType as SqlDataType, Expr, Ident, Insert, Merge,
+    ObjectName, Parens, Select, SelectItem, SetExpr, Statement, TableObject, Update, Value,
+    VisitMut, VisitorMut,
 };
 use serde_json::Value as JsonValue;
 
@@ -195,6 +196,119 @@ async fn rewrite_insert_source(
         _ => Err(EmulatorError::Unsupported(
             "INSERT ... SELECT source is not supported for TIMESTAMP_TZ targets".to_string(),
         )),
+    }
+}
+
+/// Wrap each value written to a `TIMESTAMP_NTZ` column in the conversion a
+/// `CAST(… AS TIMESTAMP_NTZ)` performs.
+///
+/// The planner inserts its own `CAST(<text> AS TIMESTAMP)` wherever a write's
+/// value type differs from the column's, and DataFusion's string-to-timestamp
+/// cast *applies* a written offset. Snowflake drops it: NTZ has no zone for the
+/// offset to move the value into, so the wallclock as written is what is stored
+/// (`functions/to_timestamp`, "the time zone information is lost"), which is also
+/// how `sql-reference/data-type-conversion` describes the implicit VARCHAR →
+/// TIMESTAMP conversion. A cast in the statement is reached by the date/time
+/// rewrite, so the write converts through the same code a query does.
+pub async fn rewrite_insert_ntz(
+    engine: &Engine,
+    session: &Session,
+    insert: &mut Insert,
+) -> Result<bool, EmulatorError> {
+    let TableObject::TableName(table_name) = &insert.table else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(table_name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    // By position, including a `None` for a column this statement does not
+    // resolve (a hidden `TIMESTAMP_TZ` offset an earlier rewrite appended).
+    let precisions = insert_target_columns(insert, provider_table.columns())
+        .iter()
+        .map(|column| column.as_ref().and_then(ntz_precision))
+        .collect::<Vec<_>>();
+    if precisions.iter().all(Option::is_none) {
+        return Ok(false);
+    }
+    let Some(source) = insert.source.as_mut() else {
+        return Ok(false);
+    };
+    let mut rewritten = false;
+    match source.body.as_mut() {
+        SetExpr::Values(values) => {
+            for row in &mut values.rows {
+                for (index, value) in row.iter_mut().enumerate() {
+                    let Some(Some(precision)) = precisions.get(index).copied() else {
+                        continue;
+                    };
+                    *value = ntz_cast(value.clone(), precision);
+                    rewritten = true;
+                }
+            }
+        }
+        body => wrap_ntz_projection(body, &precisions, &mut rewritten),
+    }
+    Ok(rewritten)
+}
+
+/// [`rewrite_insert_ntz`] over a `SELECT` source, position by position.
+fn wrap_ntz_projection(body: &mut SetExpr, precisions: &[Option<u8>], rewritten: &mut bool) {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            wrap_ntz_projection(left, precisions, rewritten);
+            wrap_ntz_projection(right, precisions, rewritten);
+        }
+        SetExpr::Select(select) => {
+            for (index, item) in select.projection.iter_mut().enumerate() {
+                let Some(Some(precision)) = precisions.get(index).copied() else {
+                    continue;
+                };
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) => expr,
+                    SelectItem::ExprWithAlias { expr, .. } => expr,
+                    // One expression filling several columns, or a wildcard this
+                    // statement's width is unknown past: the position no longer
+                    // names the column it is written to.
+                    SelectItem::Wildcard(_)
+                    | SelectItem::QualifiedWildcard(..)
+                    | SelectItem::ExprWithAliases { .. } => continue,
+                };
+                *expr = ntz_cast(expr.clone(), precision);
+                *rewritten = true;
+            }
+        }
+        SetExpr::Query(query) => wrap_ntz_projection(&mut query.body, precisions, rewritten),
+        _ => {}
+    }
+}
+
+/// The declared precision of a `TIMESTAMP_NTZ` column, or `None` for any other
+/// type.
+fn ntz_precision(column: &DeclaredColumn) -> Option<u8> {
+    match column.snowflake_type {
+        SnowflakeType::TimestampNtz { precision } => Some(precision),
+        _ => None,
+    }
+}
+
+/// `CAST(value AS TIMESTAMP_NTZ[(p)])`, the spelling the date/time rewrite turns
+/// into the conversion; the precision narrows the value, as the column does.
+fn ntz_cast(value: Expr, precision: u8) -> Expr {
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(value),
+        data_type: SqlDataType::TimestampNtz(Some(u64::from(precision))),
+        format: None,
+        array: false,
     }
 }
 
@@ -842,6 +956,53 @@ pub async fn rewrite_update_tz(
     }
     update.assignments.extend(additions);
     Ok(has_bindings)
+}
+
+/// [`rewrite_insert_ntz`] over an `UPDATE`'s assignments.
+///
+/// `UPDATE … FROM` writes through the same assignments, so both forms see the
+/// conversion.
+pub async fn rewrite_update_ntz(
+    engine: &Engine,
+    session: &Session,
+    update: &mut Update,
+) -> Result<bool, EmulatorError> {
+    let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
+    else {
+        return Ok(false);
+    };
+    let (database, schema, table) = resolve_table_name(name, session)?;
+    let Some(provider) = engine
+        .lookup_table_provider(session, &database, &schema, &table)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(provider_table) =
+        (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+    else {
+        return Ok(false);
+    };
+    let columns = provider_table.columns().to_vec();
+    let mut rewritten = false;
+    for assignment in &mut update.assignments {
+        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+            continue;
+        };
+        let target = last_ident_key(target);
+        let Some(column) = columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(&target))
+        else {
+            continue;
+        };
+        let Some(precision) = ntz_precision(column) else {
+            continue;
+        };
+        assignment.value = ntz_cast(assignment.value.clone(), precision);
+        rewritten = true;
+    }
+    Ok(rewritten)
 }
 
 fn is_offset_bearing(expr: &Expr) -> bool {

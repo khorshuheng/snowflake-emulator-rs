@@ -73,6 +73,7 @@ impl Engine {
         let converted = insert_rewrite::rewrite_insert_semi_sources(self, session, insert).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        let ntz_rewritten = insert_rewrite::rewrite_insert_ntz(self, session, insert).await?;
         let binary_rewritten =
             insert_rewrite::rewrite_insert_binary(self, session, insert, request.bindings).await?;
         let variant_rewritten =
@@ -82,6 +83,7 @@ impl Engine {
             rewritten: defaults_applied
                 || wildcards_expanded
                 || tz_rewritten
+                || ntz_rewritten
                 || binary_rewritten
                 || variant_rewritten
                 || converted

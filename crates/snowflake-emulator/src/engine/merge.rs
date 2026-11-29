@@ -330,6 +330,20 @@ impl Target {
         }
     }
 
+    /// One `CASE` arm's value for `index`.
+    ///
+    /// The arms are combined into a `CASE` whose other side is the target column
+    /// itself, and the planner coerces a text arm to the column's type before the
+    /// statement's own cast sees it — which for `TIMESTAMP_NTZ` applies the
+    /// written offset instead of dropping it. Casting the arm here keeps the
+    /// conversion `rewrite_insert_ntz` gives the `INSERT`/`UPDATE` paths.
+    fn arm_value(&self, index: usize, value: &str) -> String {
+        match &self.columns[index].snowflake_type {
+            SnowflakeType::TimestampNtz { .. } => self.typed(index, value),
+            _ => value.to_string(),
+        }
+    }
+
     fn tz_column_for(&self, hidden: &str) -> Option<&str> {
         self.hidden
             .iter()
@@ -491,11 +505,13 @@ pub async fn execute(
         );
         for (clause_predicate, assignments) in &updates {
             let value = if index < target.visible.len() {
-                assignments
+                // An arm that assigns nothing keeps the column as it is, which
+                // needs no conversion.
+                let assigned = assignments
                     .iter()
                     .find(|(assigned, _)| assigned == column)
-                    .map(|(_, value)| value.to_string())
-                    .unwrap_or_else(|| current.clone())
+                    .map(|(_, value)| target.arm_value(index, &value.to_string()));
+                assigned.unwrap_or_else(|| current.clone())
             } else {
                 let owner = target
                     .tz_column_for(column)

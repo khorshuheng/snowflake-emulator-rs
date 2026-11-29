@@ -18,6 +18,7 @@ impl Engine {
             insert_rewrite::rewrite_update_semi_sources(self, session, &mut update).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        let ntz_rewritten = insert_rewrite::rewrite_update_ntz(self, session, &mut update).await?;
         // After the conversion, which turns a semi-structured value into the
         // `TO_TIMESTAMP_TZ` call the offset plumbing splits; the binary rewrite
         // would otherwise decode a `VARIANT` as hex text instead of rejecting it
@@ -50,6 +51,7 @@ impl Engine {
                 binary_rewritten,
                 variant_rewritten,
                 converted,
+                ntz_rewritten,
                 length_guarded,
             );
             self.execute_query(session, &statement, StatementKind::Update, request)

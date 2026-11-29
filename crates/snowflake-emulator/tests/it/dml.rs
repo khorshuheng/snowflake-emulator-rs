@@ -212,6 +212,101 @@ async fn insert_select_accepts_offset_bearing_timestamp_literal() {
 }
 
 // ---------------------------------------------------------------------------
+// `TIMESTAMP_NTZ` writes
+// ---------------------------------------------------------------------------
+
+/// A text value written to a `TIMESTAMP_NTZ` column keeps the wallclock it was
+/// written as and drops the offset, on every write path.
+///
+/// `functions/to_timestamp`: "When you use the TO_TIMESTAMP_NTZ or
+/// TRY_TO_TIMESTAMP_NTZ function to convert a timestamp with time zone
+/// information, the time zone information is lost", and
+/// `sql-reference/data-type-conversion` gives the implicit VARCHAR → TIMESTAMP
+/// conversion as `TO_TIMESTAMP` — so a write converts the way
+/// `CAST(… AS TIMESTAMP_NTZ)` already does. The two offsets below sit on
+/// opposite sides of UTC, so reading either as UTC or as the session zone
+/// changes the value the row holds.
+#[tokio::test]
+async fn timestamp_ntz_writes_keep_the_written_wallclock() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'").await;
+    exec(&mut h, "CREATE TABLE ntzw (id INTEGER, ts TIMESTAMP_NTZ)").await;
+    exec(
+        &mut h,
+        "CREATE TABLE ntzd (id INTEGER, ts TIMESTAMP_NTZ DEFAULT '2024-01-02 16:00:00 -07:00')",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE ntzs (ts VARCHAR)").await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzs VALUES ('2024-01-02 16:00:00 -07:00')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzw VALUES (1, '2024-01-02 16:00:00 -07:00'), \
+         (2, '2024-01-02 16:00:00 +02:00')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzw SELECT 3, '2024-01-02 16:00:00 -07:00'",
+    )
+    .await;
+    exec(&mut h, "INSERT INTO ntzw SELECT 5, ts FROM ntzs").await;
+    exec(&mut h, "INSERT INTO ntzd (id) SELECT 6").await;
+    exec(
+        &mut h,
+        "UPDATE ntzw SET ts = '2024-03-04 05:06:07 +09:00' WHERE id = 2",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "ntzw").await,
+        vec![
+            vec!["1".to_string(), "2024-01-02T16:00:00".to_string()],
+            vec!["2".to_string(), "2024-03-04T05:06:07".to_string()],
+            vec!["3".to_string(), "2024-01-02T16:00:00".to_string()],
+            vec!["5".to_string(), "2024-01-02T16:00:00".to_string()],
+        ]
+    );
+    assert_eq!(
+        select_all(&mut h, "ntzd").await,
+        vec![vec!["6".to_string(), "2024-01-02T16:00:00".to_string()]]
+    );
+}
+
+/// The write's conversion carries the column's precision and its storage unit: a
+/// value is narrowed by the write the way a cast narrows it, and a column that
+/// stores nanoseconds keeps them.
+#[tokio::test]
+async fn timestamp_ntz_write_narrows_to_the_column_precision() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE ntzp (ts TIMESTAMP_NTZ(3))").await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzp VALUES ('2024-01-02 16:00:00.123456789 -07:00'), (NULL)",
+    )
+    .await;
+    exec(&mut h, "CREATE TABLE ntzp9 (ts TIMESTAMP_NTZ(9))").await;
+    exec(
+        &mut h,
+        "INSERT INTO ntzp9 VALUES ('2024-01-02 16:00:00.123456789 -07:00')",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "ntzp").await,
+        vec![
+            vec!["2024-01-02T16:00:00.123".to_string()],
+            vec![String::new()],
+        ]
+    );
+    assert_eq!(
+        select_all(&mut h, "ntzp9").await,
+        vec![vec!["2024-01-02T16:00:00.123456789".to_string()]]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // `INSERT OVERWRITE … DELETING WHERE`
 // ---------------------------------------------------------------------------
 

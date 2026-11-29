@@ -332,16 +332,16 @@ impl ScalarUDFImpl for DtUdf {
             | DtFunction::ToTimestampNtz
             | DtFunction::TryToTimestampNtz
             | DtFunction::ConvertTimezoneNtz
-            | DtFunction::NowNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
+            | DtFunction::NowNtz => DataType::Timestamp(TimeUnit::Nanosecond, None),
             DtFunction::TimestampFromPartsLtz
             | DtFunction::ToTimestampLtz
             | DtFunction::TryToTimestampLtz
-            | DtFunction::NowLtz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            | DtFunction::NowLtz => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
             DtFunction::TimestampFromPartsTz
             | DtFunction::ToTimestampTz
             | DtFunction::TryToTimestampTz
             | DtFunction::TzConvertInstant => {
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
             }
             DtFunction::Extract | DtFunction::DateDiff | DtFunction::TzOffset => DataType::Int64,
             DtFunction::MonthsBetween => DataType::Float64,
@@ -352,10 +352,10 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::DateAddSubDay => match value(2) {
                 // A sub-day part promotes a DATE to TIMESTAMP_NTZ.
                 Some(DataType::Date32) | Some(DataType::Date64) => {
-                    DataType::Timestamp(TimeUnit::Microsecond, None)
+                    DataType::Timestamp(TimeUnit::Nanosecond, None)
                 }
                 Some(other) => other,
-                None => DataType::Timestamp(TimeUnit::Microsecond, None),
+                None => DataType::Timestamp(TimeUnit::Nanosecond, None),
             },
             DtFunction::DateTrunc => value(1).unwrap_or(DataType::Date32),
             DtFunction::AddMonths => value(0).unwrap_or(DataType::Date32),
@@ -678,28 +678,35 @@ fn time_nanos_of(time: NaiveTime) -> i64 {
     i64::from(time.num_seconds_from_midnight()) * 1_000_000_000 + i64::from(time.nanosecond())
 }
 
+/// A timestamp array in nanoseconds.
+///
+/// Snowflake's timestamps carry nine fractional digits, and a column declared
+/// with a precision above six stores nanoseconds (`storage_time_unit`), so a
+/// conversion that built microseconds here would narrow a value the column can
+/// hold. The nanosecond range (1677–2262) is the range an Arrow nanosecond
+/// timestamp has, which is also the range such a column has.
 fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> ArrayRef {
-    let micros = values
+    let nanos = values
         .iter()
         .map(|value| {
-            value.map(|naive| match kind {
+            value.and_then(|naive| match kind {
                 Kind::Ltz | Kind::Tz => {
                     let instant = tz
                         .from_local_datetime(&naive)
                         .single()
                         .map(|value| value.with_timezone(&Utc))
                         .unwrap_or_else(|| naive.and_utc());
-                    instant.timestamp_micros()
+                    instant.timestamp_nanos_opt()
                 }
-                _ => naive.and_utc().timestamp_micros(),
+                _ => naive.and_utc().timestamp_nanos_opt(),
             })
         })
         .collect::<Vec<_>>();
     match kind {
         Kind::Ltz | Kind::Tz => {
-            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
+            std::sync::Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
         }
-        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
+        _ => std::sync::Arc::new(TimestampNanosecondArray::from(nanos)),
     }
 }
 
@@ -708,15 +715,15 @@ fn timestamp_array(kind: Kind, values: Vec<Option<NaiveDateTime>>, tz: Tz) -> Ar
 /// [`timestamp_array`] takes wallclocks and localises them; this one is for the
 /// results of zone conversion, where the instant is the answer.
 fn timestamp_array_utc(kind: Kind, values: Vec<Option<NaiveDateTime>>) -> ArrayRef {
-    let micros = values
+    let nanos = values
         .iter()
-        .map(|value| value.map(|naive| naive.and_utc().timestamp_micros()))
+        .map(|value| value.and_then(|naive| naive.and_utc().timestamp_nanos_opt()))
         .collect::<Vec<_>>();
     match kind {
         Kind::Ltz | Kind::Tz => {
-            std::sync::Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC"))
+            std::sync::Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
         }
-        _ => std::sync::Arc::new(TimestampMicrosecondArray::from(micros)),
+        _ => std::sync::Arc::new(TimestampNanosecondArray::from(nanos)),
     }
 }
 

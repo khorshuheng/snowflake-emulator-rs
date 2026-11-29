@@ -596,6 +596,55 @@ async fn timestamp_tz_offsets() {
     .await;
 }
 
+/// A `MERGE`'s assigned value is converted like an `INSERT`/`UPDATE` value: the
+/// wallclock is kept and the written offset dropped for `TIMESTAMP_NTZ`.
+///
+/// Each arm of the generated `CASE` reaches the column next to the column's own
+/// value, so the planner would coerce a text arm to a timestamp before the
+/// statement's cast saw it.
+#[tokio::test]
+async fn timestamp_ntz_offsets() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_ntz_target (id INTEGER, ts TIMESTAMP_NTZ)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO merge_ntz_target VALUES (1, '2024-01-01 00:00:00'), (2, '2024-01-02 00:00:00')",
+        )
+        .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_ntz_source (id INTEGER, ts VARCHAR)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO merge_ntz_source VALUES \
+             (1, '2024-03-01 10:00:00 +05:00'), \
+             (3, '2024-03-02 10:00:00 -07:00')",
+        )
+        .await;
+    check_counts(
+        &mut harness,
+        "MERGE INTO merge_ntz_target USING merge_ntz_source \
+         ON merge_ntz_target.id = merge_ntz_source.id \
+         WHEN MATCHED THEN UPDATE SET merge_ntz_target.ts = merge_ntz_source.ts \
+         WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (merge_ntz_source.id, merge_ntz_source.ts)",
+        &["1", "1", "0"],
+    )
+    .await;
+    check(
+        &mut harness,
+        "SELECT id, ts FROM merge_ntz_target ORDER BY id",
+        &[
+            &["1", "2024-03-01T10:00:00"],
+            &["2", "2024-01-02T00:00:00"],
+            &["3", "2024-03-02T10:00:00"],
+        ],
+    )
+    .await;
+}
+
 /// `AUTOINCREMENT` columns a `MERGE` insert omits still advance the sequence.
 #[tokio::test]
 async fn insert_uses_the_identity_sequence() {

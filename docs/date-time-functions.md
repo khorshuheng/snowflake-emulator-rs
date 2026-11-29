@@ -379,7 +379,7 @@ Snowflake's result type follows the input:
 |---|---|
 | `sf_dt_date_from_parts` | `Date32` |
 | `sf_dt_time_from_parts` | `Time64(ns)` |
-| `sf_dt_timestamp_{ntz,ltz,tz}_from_parts` | matching `Timestamp(µs, …)` |
+| `sf_dt_timestamp_{ntz,ltz,tz}_from_parts` | matching `Timestamp(ns, …)` |
 | `sf_dt_extract` | `Int64` |
 | `sf_dt_dateadd` | argument type (DATE → DATE, TIME → TIME, TIMESTAMP → TIMESTAMP) |
 | `sf_dt_datediff` | `Int64` |
@@ -390,11 +390,11 @@ Snowflake's result type follows the input:
 | `sf_dt_dayname`, `sf_dt_monthname` | `Utf8` |
 | `sf_dt_to_date`, `sf_dt_try_to_date` | `Date32` |
 | `sf_dt_to_time`, `sf_dt_try_to_time` | `Time64(ns)` |
-| `sf_dt_to_timestamp_{ntz,ltz,tz}` (+ `try_`) | matching timestamp type |
-| `sf_dt_convert_timezone_ntz` | `Timestamp(µs, None)` |
-| `sf_dt_tz_convert` (2-arg `CONVERT_TIMEZONE`) | `Timestamp(µs, UTC)` |
+| `sf_dt_to_timestamp_{ntz,ltz,tz}` (+ `try_`) | matching timestamp type, in nanoseconds |
+| `sf_dt_convert_timezone_ntz` | `Timestamp(ns, None)` |
+| `sf_dt_tz_convert` (2-arg `CONVERT_TIMEZONE`) | `Timestamp(ns, UTC)` |
 | `sf_dt_tz_offset` | `Int64` (minutes east of UTC; feeds the hidden offset column) |
-| `sf_dt_now_ntz` (`SYSDATE`) | `Timestamp(µs, None)` |
+| `sf_dt_now_ntz` (`SYSDATE`) | `Timestamp(ns, None)` |
 
 `CURRENT_TIMESTAMP`/`GETDATE`/`SYSTIMESTAMP`/`LOCALTIMESTAMP` keep
 DataFusion's `now()`-based expression, but are rewritten to a distinct UDF name
@@ -531,7 +531,14 @@ Three layers, and each catches a different defect:
    already receive typed values, so those stay out of scope.
 2. **`TO_TIMESTAMP_NTZ` drops a written offset** instead of converting to UTC.
    That is the only reading consistent with the `DATE_PART` epoch example
-   (`…T23:39:20.123-07:00` → wallclock `23:39:20.123`, epoch `1712619560`).
+   (`…T23:39:20.123-07:00` → wallclock `23:39:20.123`, epoch `1712619560`). A
+   write converts the same way: a value stored into a `TIMESTAMP_NTZ` column goes
+   through this conversion rather than the planner's own string-to-timestamp
+   cast, which would apply the offset. A `TIMESTAMP_TZ` **value** is the one
+   shape a write still loses something on: the conversion the insert source sees
+   has no offset column, so the written value keeps the session zone's wallclock
+   instead of the offset it was stored with (the same expression in a `SELECT`
+   keeps it).
 3. **`TIME_FROM_PARTS` and `DATEADD` on TIME wrap inside the day.** The docs
    require TIME to stay in `00:00:00`–`23:59:59.999999999` but never say what
    happens on overflow [open]; wrapping keeps the value representable, which is
