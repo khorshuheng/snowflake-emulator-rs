@@ -340,6 +340,16 @@ idle_timeout_secs = 14400
 # Absolute session lifetime; renewal cannot extend it. 0 disables the cap.
 max_lifetime_secs = 86400
 
+[maintenance]
+# Background compaction of small data files, in seconds. 0 disables it.
+interval_secs = 30
+# Files are bin-packed back to this size once they outnumber bytes/this.
+target_file_size_mb = 64
+# A table with fewer files than this is left alone.
+min_files = 8
+# Tables examined per pass, so maintenance cannot stall a statement.
+tables_per_tick = 64
+
 [auth]
 # Empty username/password accepts any credentials (local development).
 username = ""

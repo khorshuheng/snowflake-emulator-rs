@@ -4,6 +4,7 @@ pub mod dto;
 pub mod engine;
 pub mod error;
 pub mod handler;
+pub mod maintenance;
 pub mod model;
 pub mod routes;
 pub mod service;

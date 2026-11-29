@@ -29,6 +29,18 @@ idle_timeout_secs = 14400
 # Absolute session lifetime; renewal cannot extend it. 0 disables the cap.
 max_lifetime_secs = 86400
 
+[maintenance]
+# Background compaction and vacuum. A table written by one statement per row ends
+# up with one parquet file per statement, and every scan opens all of them, so the
+# pass below bin-packs them back to `target_file_size_mb` files. 0 disables it.
+interval_secs = 30
+target_file_size_mb = 64
+# A table with fewer files than this is left alone: rewriting a handful of files
+# costs more than reading them.
+min_files = 8
+# Tables examined per tick, so one pass cannot stall the server.
+tables_per_tick = 64
+
 [auth]
 # Leave both empty to accept any credentials (local development default).
 username = ""
@@ -196,6 +208,58 @@ impl AuthConfig {
     }
 }
 
+/// Background maintenance: compaction and vacuum, and how much of a tick each pass
+/// may spend.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaintenanceConfig {
+    #[serde(default = "default_maintenance_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_target_file_size_mb")]
+    pub target_file_size_mb: u64,
+    #[serde(default = "default_min_files")]
+    pub min_files: u64,
+    #[serde(default = "default_tables_per_tick")]
+    pub tables_per_tick: usize,
+}
+
+fn default_maintenance_interval_secs() -> u64 {
+    30
+}
+
+fn default_target_file_size_mb() -> u64 {
+    64
+}
+
+fn default_min_files() -> u64 {
+    8
+}
+
+fn default_tables_per_tick() -> usize {
+    64
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: default_maintenance_interval_secs(),
+            target_file_size_mb: default_target_file_size_mb(),
+            min_files: default_min_files(),
+            tables_per_tick: default_tables_per_tick(),
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    /// `None` when the pass is disabled.
+    pub fn interval(&self) -> Option<std::time::Duration> {
+        (self.interval_secs > 0).then(|| std::time::Duration::from_secs(self.interval_secs.max(1)))
+    }
+
+    pub fn target_file_size(&self) -> u64 {
+        self.target_file_size_mb.max(1) * 1024 * 1024
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -210,6 +274,8 @@ pub struct AppConfig {
     pub sessions: SessionsConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
+    pub maintenance: MaintenanceConfig,
 }
 
 impl AppConfig {
