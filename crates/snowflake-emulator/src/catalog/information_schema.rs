@@ -375,8 +375,8 @@ impl InformationSchemaTable {
                         .map(|millis| Value::from(millis.saturating_mul(1000)));
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
+                            database.display.clone(),
+                            schema.display.clone(),
                             name,
                             definition.url.clone().unwrap_or_default(),
                             Value::Null,
@@ -427,8 +427,8 @@ impl InformationSchemaTable {
                         .map(|millis| Value::from(millis.saturating_mul(1000)));
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
+                            database.display.clone(),
+                            schema.display.clone(),
                             definition.name.to_uppercase(),
                             "EMULATOR_USER",
                             format.file_type.as_str(),
@@ -672,8 +672,8 @@ impl InformationSchemaTable {
             for schema in &database.schemas {
                 rows.push(
                     json!([
-                        database.name.to_uppercase(),
-                        schema.name.to_uppercase(),
+                        database.display.clone(),
+                        schema.display.clone(),
                         Value::Null,
                         yes_no(schema.is_transient),
                         "N",
@@ -708,8 +708,8 @@ impl InformationSchemaTable {
                 for view in &schema.views {
                     rows.push(
                         json!([
-                            database.name.to_uppercase(),
-                            schema.name.to_uppercase(),
+                            database.display.clone(),
+                            schema.display.clone(),
                             view.name.clone(),
                             Value::Null,
                             view.sql,
@@ -732,7 +732,7 @@ impl InformationSchemaTable {
             for view in InfoSchemaView::ALL {
                 rows.push(
                     json!([
-                        database.name.to_uppercase(),
+                        database.display.clone(),
                         "INFORMATION_SCHEMA",
                         view.name(),
                         Value::Null,
@@ -762,7 +762,7 @@ impl InformationSchemaTable {
             .iter()
             .map(|database| {
                 json!([
-                    database.name.to_uppercase(),
+                    database.display.clone(),
                     Value::Null,
                     yes_no(database.is_transient),
                     Value::Null,
@@ -958,8 +958,8 @@ fn table_row(
         None => (Value::Null, Value::Null, Value::Null, Value::Null),
     };
     json!([
-        database.name.to_uppercase(),
-        schema.name.to_uppercase(),
+        database.display.clone(),
+        schema.display.clone(),
         // The spelling the object records, which is what `SHOW TABLES` reports:
         // re-uppercasing the folded storage key would report `MIXEDCASE` for a
         // table created as `"MixedCase"` and disagree with `SHOW`.
@@ -1107,7 +1107,7 @@ fn return_type_details(
 
 fn information_schema_table_row(database: &DatabaseSnapshot, view: InfoSchemaView) -> Vec<Value> {
     json!([
-        database.name.to_uppercase(),
+        database.display.clone(),
         "INFORMATION_SCHEMA",
         view.name(),
         Value::Null,
@@ -1178,11 +1178,11 @@ fn column_row(
     };
     let identity_value = |value: Option<String>| value.map_or(Value::Null, Value::from);
     json!([
-        database.name.to_uppercase(), // 1 TABLE_CATALOG
-        schema.name.to_uppercase(),   // 2 TABLE_SCHEMA
-        table.to_string(),            // 3 TABLE_NAME
-        column.display_name(),        // 4 COLUMN_NAME
-        ordinal as i64,               // 5 ORDINAL_POSITION
+        database.display.clone(), // 1 TABLE_CATALOG
+        schema.display.clone(),   // 2 TABLE_SCHEMA
+        table.to_string(),        // 3 TABLE_NAME
+        column.display_name(),    // 4 COLUMN_NAME
+        ordinal as i64,           // 5 ORDINAL_POSITION
         // 6 COLUMN_DEFAULT: the declared `DEFAULT` expression. An auto-incremented
         // column is not defaulted, so its clause appears only in `IDENTITY_*`.
         column.default_sql.clone().map_or(Value::Null, Value::from),
@@ -1249,7 +1249,7 @@ fn information_schema_column_row(
     // `INFORMATION_SCHEMA`'s own views: ordinary view columns (no default, no
     // identity), so the `IDENTITY_*` fields stay NULL.
     json!([
-        database.name.to_uppercase(),                        // 1 TABLE_CATALOG
+        database.display.clone(),                            // 1 TABLE_CATALOG
         "INFORMATION_SCHEMA",                                // 2 TABLE_SCHEMA
         view.name(),                                         // 3 TABLE_NAME
         field.name().to_uppercase(),                         // 4 COLUMN_NAME

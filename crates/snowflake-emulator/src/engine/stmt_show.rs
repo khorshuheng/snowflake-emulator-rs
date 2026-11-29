@@ -389,14 +389,16 @@ impl Engine {
         let mut rows: Vec<Vec<String>> = Vec::new();
         for database in self.scoped_databases(&scope).await {
             for schema in self.scoped_schemas(&scope, &database).await {
-                let name = schema.to_uppercase();
+                // The names the namespaces were created under: an unquoted
+                // identifier is stored upper-cased and a quoted one as written.
+                let name = self.catalog.schema_display(&database, &schema).await;
                 if !keeps_name(filters.like.as_deref(), &name) {
                     continue;
                 }
                 if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
                     continue;
                 }
-                rows.push(vec![name, database.to_uppercase()]);
+                rows.push(vec![name, self.catalog.database_display(&database).await]);
             }
         }
         rows.sort_by(|a, b| (&a[1], &a[0]).cmp(&(&b[1], &b[0])));
@@ -566,7 +568,7 @@ impl Engine {
                     // written, so `SHOW COLUMNS` reports the table the same way
                     // `SHOW TABLES` and `INFORMATION_SCHEMA` do.
                     table_name: provider_table.properties().display(&table),
-                    schema_name: schema.to_uppercase(),
+                    schema_name: self.catalog.schema_display(&database, &schema).await,
                     column_name: column_name.clone(),
                     data_type: column.snowflake_type.show_data_type(column.nullable),
                     // Snowflake puts `NOT_NULL` (the constraint) or `true` here,

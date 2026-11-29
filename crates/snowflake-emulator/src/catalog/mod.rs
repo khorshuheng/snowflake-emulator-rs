@@ -154,6 +154,9 @@ pub struct CatalogSnapshot {
 #[derive(Debug, Clone)]
 pub struct DatabaseSnapshot {
     pub name: String,
+    /// The name the database was created under: upper-cased for an unquoted
+    /// identifier, as written for a quoted one.
+    pub display: String,
     /// `CREATE TRANSIENT DATABASE`, recorded by a marker file.
     pub is_transient: bool,
     pub schemas: Vec<SchemaSnapshot>,
@@ -162,6 +165,8 @@ pub struct DatabaseSnapshot {
 #[derive(Debug, Clone)]
 pub struct SchemaSnapshot {
     pub name: String,
+    /// The name the schema was created under, like [`DatabaseSnapshot::display`].
+    pub display: String,
     /// `CREATE TRANSIENT SCHEMA`, recorded by a marker file.
     pub is_transient: bool,
     pub tables: Vec<TableSnapshot>,
@@ -171,6 +176,14 @@ pub struct SchemaSnapshot {
 /// Marker written inside a database or schema directory to record that it was
 /// created with `CREATE TRANSIENT {DATABASE,SCHEMA}`.
 const TRANSIENT_MARKER: &str = ".sfemu_transient";
+
+/// Sidecar inside a database or schema directory holding the name the namespace
+/// was created under.
+///
+/// The directory name is the folded key, which cannot say whether
+/// `CREATE SCHEMA "MixedSchema"` or `CREATE SCHEMA mixedSchema` created it; the
+/// stored spelling is what `SHOW SCHEMAS` and `INFORMATION_SCHEMA` report.
+const NAME_MARKER: &str = ".sfemu_name";
 
 #[derive(Debug, Clone)]
 pub struct TableSnapshot {
@@ -558,6 +571,10 @@ pub struct CatalogStore {
     /// [`TRANSIENT_MARKER`] files so the flag survives a restart.
     transient_databases: Arc<RwLock<HashSet<String>>>,
     transient_schemas: Arc<RwLock<HashSet<(String, String)>>>,
+    /// `CREATE DATABASE` stored name, keyed by the folded database key.
+    database_names: Arc<RwLock<HashMap<String, String>>>,
+    /// `CREATE SCHEMA` stored name, keyed by `(folded database, folded schema)`.
+    schema_names: Arc<RwLock<HashMap<(String, String), String>>>,
     /// Weak handles to every live session's temporary namespace. They are used
     /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
     temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
@@ -594,6 +611,8 @@ impl CatalogStore {
             semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
             transient_schemas: Arc::new(RwLock::new(HashSet::new())),
+            database_names: Arc::new(RwLock::new(HashMap::new())),
+            schema_names: Arc::new(RwLock::new(HashMap::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
             table_locks: Arc::new(StdRwLock::new(HashMap::new())),
             txn_registry: Arc::new(TxnRegistry::default()),
@@ -1317,6 +1336,14 @@ impl CatalogStore {
                 // empty `CREATE SCHEMA` survives a restart along with its
                 // transient marker.
                 self.ensure_database(&database).await?;
+                if let Ok(stored) = std::fs::read_to_string(database_entry.path().join(NAME_MARKER))
+                    && !stored.is_empty()
+                {
+                    self.database_names
+                        .write()
+                        .await
+                        .insert(database.clone(), stored);
+                }
                 if database_entry.path().join(TRANSIENT_MARKER).exists() {
                     self.transient_databases
                         .write()
@@ -1333,6 +1360,15 @@ impl CatalogStore {
                         continue;
                     }
                     self.ensure_schema(&database, &schema).await?;
+                    if let Ok(stored) =
+                        std::fs::read_to_string(schema_entry.path().join(NAME_MARKER))
+                        && !stored.is_empty()
+                    {
+                        self.schema_names
+                            .write()
+                            .await
+                            .insert((database.clone(), schema.clone()), stored);
+                    }
                     if schema_entry.path().join(TRANSIENT_MARKER).exists() {
                         self.transient_schemas
                             .write()
@@ -1677,20 +1713,96 @@ impl CatalogStore {
                     .read()
                     .await
                     .contains(&(database_name.clone(), schema_name.clone()));
+                let schema_display = {
+                    let names = self.schema_names.read().await;
+                    names
+                        .get(&(database_name.clone(), schema_name.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| crate::model::types::snowflake_name(&schema_name))
+                };
                 schemas.push(SchemaSnapshot {
+                    display: schema_display,
                     name: schema_name,
                     is_transient,
                     tables,
                     views,
                 });
             }
+            let database_display = {
+                let names = self.database_names.read().await;
+                names
+                    .get(&database_name)
+                    .cloned()
+                    .unwrap_or_else(|| crate::model::types::snowflake_name(&database_name))
+            };
             databases.push(DatabaseSnapshot {
+                display: database_display,
                 name: database_name,
                 is_transient,
                 schemas,
             });
         }
         CatalogSnapshot { databases }
+    }
+
+    /// Record the name a database was created under.
+    ///
+    /// The directory is the folded key, so the stored spelling lives in a sidecar
+    /// beside it: `CREATE DATABASE "MixedDb"` and `CREATE DATABASE mixeddb` are the
+    /// same key but report different names.
+    pub async fn record_database_name(
+        &self,
+        database: &str,
+        display: &str,
+    ) -> Result<(), EmulatorError> {
+        let key = normalize(database);
+        let path = self.root.join(&key);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join(NAME_MARKER), display.as_bytes())?;
+        self.database_names
+            .write()
+            .await
+            .insert(key, display.to_string());
+        Ok(())
+    }
+
+    /// Record the name a schema was created under, beside its directory.
+    pub async fn record_schema_name(
+        &self,
+        database: &str,
+        schema: &str,
+        display: &str,
+    ) -> Result<(), EmulatorError> {
+        let database_key = normalize(database);
+        let schema_key = normalize(schema);
+        let path = self.database_path(database).join(&schema_key);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join(NAME_MARKER), display.as_bytes())?;
+        self.schema_names
+            .write()
+            .await
+            .insert((database_key, schema_key), display.to_string());
+        Ok(())
+    }
+
+    /// The name a database was created under.
+    pub async fn database_display(&self, database: &str) -> String {
+        let key = normalize(database);
+        let names = self.database_names.read().await;
+        names
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| crate::model::types::snowflake_name(&key))
+    }
+
+    /// The name a schema was created under.
+    pub async fn schema_display(&self, database: &str, schema: &str) -> String {
+        let keys = (normalize(database), normalize(schema));
+        let names = self.schema_names.read().await;
+        names
+            .get(&keys)
+            .cloned()
+            .unwrap_or_else(|| crate::model::types::snowflake_name(&keys.1))
     }
 
     /// Record (or clear) that a database was created with `TRANSIENT`.
