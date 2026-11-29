@@ -611,8 +611,8 @@ async fn table_statistics_follow_writes() {
         let result = harness.exec("SHOW TABLES").await;
         rows(&result)
             .into_iter()
-            .find(|row| row[0] == "STATS_T")
-            .map(|row| row[6].clone())
+            .find(|row| row[1] == "STATS_T")
+            .map(|row| row[7].clone())
             .unwrap_or_default()
     }
     assert_eq!(show_rows(&mut harness).await, "0");
@@ -629,7 +629,7 @@ async fn table_statistics_follow_writes() {
     harness.exec("DROP TABLE stats_t").await;
     let result = harness.exec("SHOW TABLES").await;
     assert!(
-        !rows(&result).iter().any(|row| row[0] == "STATS_T"),
+        !rows(&result).iter().any(|row| row[1] == "STATS_T"),
         "a dropped table keeps no statistics"
     );
 }

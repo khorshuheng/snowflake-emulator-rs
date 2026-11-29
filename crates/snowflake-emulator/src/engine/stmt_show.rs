@@ -3,7 +3,8 @@
 use super::*;
 
 impl Engine {
-    /// `SHOW TABLES [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`.
+    /// `SHOW [TERSE] TABLES [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
+    /// (`sql-reference/sql/show-tables`).
     ///
     /// Rows are ordered lexicographically by database, schema and name: the
     /// documented order, and what makes `LIMIT … FROM '<cursor>'` a stable page,
@@ -12,6 +13,7 @@ impl Engine {
         &self,
         session: &Session,
         options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+        terse: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let policy = &show_scope::TABLES;
         let filters = show_scope::filters(policy, options)?;
@@ -28,36 +30,21 @@ impl Engine {
                 );
             }
         }
-        let mut rows: Vec<Vec<String>> = objects
+        // Sorted on the object rather than on the row, because `TERSE` and the
+        // full shape put the same three fields at different indices.
+        objects.sort_by(|a, b| {
+            (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name))
+        });
+        let mut rows: Vec<Vec<Option<String>>> = objects
             .into_iter()
-            .map(|object| {
-                vec![
-                    object.name,
-                    object.database,
-                    object.schema,
-                    object.kind,
-                    object.comment,
-                    object.cluster_by,
-                    object
-                        .row_count
-                        .map(|count| count.to_string())
-                        .unwrap_or_default(),
-                    object
-                        .bytes
-                        .map(|bytes| bytes.to_string())
-                        .unwrap_or_default(),
-                    object
-                        .retention
-                        .map(|days| days.to_string())
-                        .unwrap_or_default(),
-                ]
-            })
+            .map(|object| show_table_row(&object, session, terse))
             .collect();
-        rows.sort_by(|a, b| (&a[1], &a[2], &a[0]).cmp(&(&b[1], &b[2], &b[0])));
-        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
-        Ok(string_result(
-            StatementKind::Show,
-            &[
+        show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        let names: Vec<&str> = if terse {
+            show_scope::TERSE_NAMESPACE.to_vec()
+        } else {
+            vec![
+                "created_on",
                 "name",
                 "database_name",
                 "schema_name",
@@ -66,10 +53,27 @@ impl Engine {
                 "cluster_by",
                 "rows",
                 "bytes",
+                "owner",
                 "retention_time",
-            ],
-            rows,
-        ))
+                "automatic_clustering",
+                "change_tracking",
+                "search_optimization",
+                "search_optimization_progress",
+                "search_optimization_bytes",
+                "is_external",
+                "enable_schema_evolution",
+                "owner_role_type",
+                "is_event",
+                "is_hybrid",
+                "is_iceberg",
+                "is_dynamic",
+                "is_immutable",
+                "is_interactive",
+                "row_timestamp",
+                "error_logging",
+            ]
+        };
+        Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
     /// The objects of one (database, schema): tables, views, and the session's
@@ -183,7 +187,7 @@ impl Engine {
         Ok(rows)
     }
 
-    /// `SHOW OBJECTS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
+    /// `SHOW [TERSE] OBJECTS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
     /// (`sql-reference/sql/show-objects`).
     ///
     /// The same objects `SHOW TABLES` lists, in the documented sixteen columns.
@@ -193,6 +197,7 @@ impl Engine {
         &self,
         session: &Session,
         options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+        terse: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let policy = &show_scope::OBJECTS;
         let filters = show_scope::filters(policy, options)?;
@@ -206,58 +211,59 @@ impl Engine {
                 );
             }
         }
+        // "Objects with the same name are only displayed once if no IN clause is
+        // used." The survivor is the first in (database, schema, name) order, so
+        // the kept row is deterministic. Sorting before the projection keeps the
+        // order independent of where each shape puts those three fields.
+        objects.sort_by(|a, b| {
+            (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name))
+        });
         if options.show_in.is_none() {
-            // "Objects with the same name are only displayed once if no IN clause
-            // is used." The survivor is the first in (database, schema, name)
-            // order, so the kept row is deterministic.
-            objects.sort_by(|a, b| {
-                (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name))
-            });
             let mut seen = std::collections::HashSet::new();
             objects.retain(|object| seen.insert(object.name.clone()));
         }
-        let mut rows: Vec<Vec<String>> = objects
+        let mut rows: Vec<Vec<Option<String>>> = objects
             .into_iter()
             .map(|object| {
                 let created_on = object
                     .created_micros
                     .and_then(chrono::DateTime::from_timestamp_micros)
-                    .map(|time| show_timestamp(time, &session.timezone))
-                    .unwrap_or_default();
+                    .map(|time| show_timestamp(time, &session.timezone));
+                let retention = Some(retention_days(&object).to_string());
+                if terse {
+                    return vec![
+                        created_on,
+                        Some(object.name),
+                        Some(object.kind),
+                        Some(object.database),
+                        Some(object.schema),
+                    ];
+                }
                 vec![
                     created_on,
-                    object.name,
-                    object.database,
-                    object.schema,
-                    object.kind,
-                    object.comment,
-                    object.cluster_by,
-                    object
-                        .row_count
-                        .map(|count| count.to_string())
-                        .unwrap_or_default(),
-                    object
-                        .bytes
-                        .map(|bytes| bytes.to_string())
-                        .unwrap_or_default(),
-                    "EMULATOR_USER".to_string(),
-                    object
-                        .retention
-                        .map(|days| days.to_string())
-                        .unwrap_or_default(),
-                    "ROLE".to_string(),
-                    "N".to_string(), // is_hybrid
-                    "N".to_string(), // is_dynamic
-                    "N".to_string(), // is_iceberg
-                    "N".to_string(), // is_interactive
+                    Some(object.name),
+                    Some(object.database),
+                    Some(object.schema),
+                    Some(object.kind),
+                    Some(object.comment),
+                    Some(object.cluster_by),
+                    object.row_count.map(|count| count.to_string()),
+                    object.bytes.map(|bytes| bytes.to_string()),
+                    Some("EMULATOR_USER".to_string()),
+                    retention,
+                    Some("ROLE".to_string()), // owner_role_type
+                    Some("N".to_string()),    // is_hybrid
+                    Some("N".to_string()),    // is_dynamic
+                    Some("N".to_string()),    // is_iceberg
+                    Some("N".to_string()),    // is_interactive
                 ]
             })
             .collect();
-        rows.sort_by(|a, b| (&a[2], &a[3], &a[1]).cmp(&(&b[2], &b[3], &b[1])));
         show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
-        Ok(string_result(
-            StatementKind::Show,
-            &[
+        let names: Vec<&str> = if terse {
+            show_scope::TERSE_NAMESPACE.to_vec()
+        } else {
+            vec![
                 "created_on",
                 "name",
                 "database_name",
@@ -274,36 +280,33 @@ impl Engine {
                 "is_dynamic",
                 "is_iceberg",
                 "is_interactive",
-            ],
-            rows,
-        ))
+            ]
+        };
+        Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
-    /// `SHOW VIEWS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
+    /// `SHOW [TERSE] VIEWS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
     /// (`sql-reference/sql/show-views`).
     ///
     /// A view has no Delta table, so its metadata comes from the sidecar; the
     /// `text` column is the `CREATE VIEW` statement as issued, which is what a live
-    /// account reports for a secure or non-secure view alike.
+    /// account reports for a secure or non-secure view alike. The shape has no
+    /// `kind` column — `reserved` sits where the other listings put it, and a live
+    /// account leaves it empty — and `is_secure`/`is_materialized` are the strings
+    /// `true`/`false`, not `Y`/`N`.
     pub(crate) async fn show_views(
         &self,
         session: &Session,
         options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+        terse: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let policy = &show_scope::VIEWS;
         let filters = show_scope::filters(policy, options)?;
         let scope = show_scope::resolve(self, session, options, policy).await?;
-        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut views: Vec<(String, String, crate::catalog::ViewDefinition)> = Vec::new();
         for database in self.scoped_databases(&scope).await {
             for schema in self.scoped_schemas(&scope, &database).await {
                 for view in self.catalog.view_definitions(&database, &schema).await {
-                    // `created_on` is a TIMESTAMP_LTZ like every other SHOW
-                    // timestamp: rendered in the session timezone with its offset.
-                    let created_on = view
-                        .created_on
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .map(|time| show_timestamp(time, &session.timezone))
-                        .unwrap_or_default();
                     let name = view.name.clone();
                     if !keeps_name(filters.like.as_deref(), &name) {
                         continue;
@@ -311,33 +314,55 @@ impl Engine {
                     if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
                         continue;
                     }
-                    rows.push(vec![
-                        created_on,
-                        name,
-                        String::new(), // reserved
-                        "VIEW".to_string(),
-                        database.to_uppercase(),
-                        schema.to_uppercase(),
-                        "EMULATOR_USER".to_string(),
-                        view.comment.clone().unwrap_or_default(),
-                        view.definition_text(),
-                        if view.secure { "Y" } else { "N" }.to_string(),
-                        "N".to_string(),    // is_materialized
-                        "ROLE".to_string(), // owner_role_type
-                        "OFF".to_string(),  // change_tracking
-                    ]);
+                    views.push((database.to_uppercase(), schema.to_uppercase(), view));
                 }
             }
         }
-        rows.sort_by(|a, b| (&a[4], &a[5], &a[1]).cmp(&(&b[4], &b[5], &b[1])));
+        // Sorted on the object, because `TERSE` and the full shape put the three
+        // ordering fields at different indices.
+        views.sort_by(|a, b| (&a.0, &a.1, &a.2.name).cmp(&(&b.0, &b.1, &b.2.name)));
+        let mut rows: Vec<Vec<Option<String>>> = views
+            .into_iter()
+            .map(|(database, schema, view)| {
+                // `created_on` is a TIMESTAMP_LTZ like every other SHOW timestamp:
+                // rendered in the session timezone with its offset.
+                let created_on = view
+                    .created_on
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| show_timestamp(time, &session.timezone));
+                if terse {
+                    return vec![
+                        created_on,
+                        Some(view.name),
+                        Some("VIEW".to_string()),
+                        Some(database),
+                        Some(schema),
+                    ];
+                }
+                vec![
+                    created_on,
+                    Some(view.name.clone()),
+                    Some(String::new()), // reserved
+                    Some(database),
+                    Some(schema),
+                    Some("EMULATOR_USER".to_string()),
+                    view.comment.clone(),
+                    Some(view.definition_text()),
+                    Some(if view.secure { "true" } else { "false" }.to_string()),
+                    Some("false".to_string()), // is_materialized
+                    Some("ROLE".to_string()),  // owner_role_type
+                    Some("OFF".to_string()),   // change_tracking
+                ]
+            })
+            .collect();
         show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
-        Ok(string_result(
-            StatementKind::Show,
-            &[
+        let names: Vec<&str> = if terse {
+            show_scope::TERSE_NAMESPACE.to_vec()
+        } else {
+            vec![
                 "created_on",
                 "name",
                 "reserved",
-                "kind",
                 "database_name",
                 "schema_name",
                 "owner",
@@ -347,9 +372,9 @@ impl Engine {
                 "is_materialized",
                 "owner_role_type",
                 "change_tracking",
-            ],
-            rows,
-        ))
+            ]
+        };
+        Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
     /// `SHOW [TERSE] DATABASES [ HISTORY ] [ LIKE ] [ IN ACCOUNT ] [ STARTS WITH ]
@@ -433,7 +458,7 @@ impl Engine {
             rows.push(row);
         }
         rows.sort_by(|a, b| a[1].cmp(&b[1]));
-        show_scope::apply_limit_nullable(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
         let names: Vec<&str> = if terse {
             show_scope::TERSE_NAMESPACE.to_vec()
         } else {
@@ -552,7 +577,7 @@ impl Engine {
         }
         // Documented order: lexicographic by database, then by schema name.
         rows.sort_by(|a, b| (&a[4], &a[1]).cmp(&(&b[4], &b[1])));
-        show_scope::apply_limit_nullable(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        show_scope::apply_limit(&mut rows, 1, filters.from.as_deref(), filters.limit);
         let names: Vec<&str> = if terse {
             show_scope::TERSE_NAMESPACE.to_vec()
         } else {
@@ -1323,6 +1348,73 @@ pub(crate) fn show_stages_pattern(variable: &[Ident]) -> Option<String> {
         .get(1)
         .and_then(|ident| ident.value.strip_prefix(SHOW_LIKE_MARKER))
         .map(str::to_string)
+}
+
+/// `DATA_RETENTION_TIME_IN_DAYS` as both listings report it.
+///
+/// An unset property means the documented default of one day, which is what a
+/// live account reports for a table or a view that never set one.
+fn retention_days(object: &ShowObjectRow) -> i64 {
+    object.retention.unwrap_or(1)
+}
+
+/// One `SHOW [TERSE] TABLES` row, in the shape a live account reports.
+///
+/// A live account gives a plain internal table `N` for `is_external`,
+/// `is_hybrid`, `is_iceberg`, `is_dynamic`, `is_immutable`, `is_interactive` and
+/// `enable_schema_evolution`, `OFF` for `change_tracking`, `search_optimization`,
+/// `row_timestamp` and `error_logging`, and NULL for the two
+/// `search_optimization` metrics. `automatic_clustering` follows the clustering
+/// key, which is the one of these the emulator models.
+fn show_table_row(object: &ShowObjectRow, session: &Session, terse: bool) -> Vec<Option<String>> {
+    // `created_on` is a TIMESTAMP_LTZ like every other SHOW timestamp.
+    let created_on = object
+        .created_micros
+        .and_then(chrono::DateTime::from_timestamp_micros)
+        .map(|time| show_timestamp(time, &session.timezone));
+    if terse {
+        return vec![
+            created_on,
+            Some(object.name.clone()),
+            Some(object.kind.clone()),
+            Some(object.database.clone()),
+            Some(object.schema.clone()),
+        ];
+    }
+    let automatic_clustering = if object.cluster_by.is_empty() {
+        "OFF"
+    } else {
+        "ON"
+    };
+    vec![
+        created_on,
+        Some(object.name.clone()),
+        Some(object.database.clone()),
+        Some(object.schema.clone()),
+        Some(object.kind.clone()),
+        Some(object.comment.clone()),
+        Some(object.cluster_by.clone()),
+        object.row_count.map(|count| count.to_string()),
+        object.bytes.map(|bytes| bytes.to_string()),
+        Some("EMULATOR_USER".to_string()),
+        Some(retention_days(object).to_string()),
+        Some(automatic_clustering.to_string()),
+        Some("OFF".to_string()),  // change_tracking
+        Some("OFF".to_string()),  // search_optimization
+        None,                     // search_optimization_progress
+        None,                     // search_optimization_bytes
+        Some("N".to_string()),    // is_external
+        Some("N".to_string()),    // enable_schema_evolution
+        Some("ROLE".to_string()), // owner_role_type
+        Some("N".to_string()),    // is_event
+        Some("N".to_string()),    // is_hybrid
+        Some("N".to_string()),    // is_iceberg
+        Some("N".to_string()),    // is_dynamic
+        Some("N".to_string()),    // is_immutable
+        Some("N".to_string()),    // is_interactive
+        Some("OFF".to_string()),  // row_timestamp
+        Some("OFF".to_string()),  // error_logging
+    ]
 }
 
 /// One object as `SHOW TABLES` and `SHOW OBJECTS` describe it.

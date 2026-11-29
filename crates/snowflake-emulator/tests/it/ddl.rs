@@ -708,7 +708,7 @@ async fn schema_clone_keeps_quoted_table_names() {
     harness.exec("USE SCHEMA quoted_clone").await;
     let names = cells(&harness.exec("SHOW TABLES").await)
         .into_iter()
-        .map(|row| row[0].clone())
+        .map(|row| row[1].clone())
         .collect::<Vec<_>>();
     assert!(
         names.iter().any(|name| name == "Tbl Sp"),
@@ -1377,7 +1377,7 @@ async fn swap_keeps_properties_with_the_data_and_names_with_the_object() {
         .await;
     let names = cells(&harness.exec("SHOW TABLES").await)
         .into_iter()
-        .map(|row| row[0].clone())
+        .map(|row| row[1].clone())
         .collect::<Vec<_>>();
     assert!(names.iter().any(|name| name == "Table A"), "{names:?}");
     assert!(names.iter().any(|name| name == "Table B"), "{names:?}");

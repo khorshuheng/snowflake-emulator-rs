@@ -1045,8 +1045,10 @@ def test_empty_results_still_describe_their_columns(connection):
 
     cursor.execute("SHOW TABLES")
     assert cursor.fetchall() == []
-    # Snowflake's `SHOW` results use lower-case column names.
-    assert [column.name for column in cursor.description][:3] == [
+    # Snowflake's `SHOW` results use lower-case column names, and the shape opens
+    # with `created_on` — the same three the statement is addressed by follow.
+    assert [column.name for column in cursor.description][:4] == [
+        "created_on",
         "name",
         "database_name",
         "schema_name",
@@ -1077,7 +1079,8 @@ def test_quoted_alias_and_show_filter_reach_the_client(connection):
     cursor.execute("CREATE OR REPLACE TABLE like_filter_t (i INT)")
     try:
         cursor.execute("SHOW TABLES LIKE 'LIKE_FILTER_T'")
-        assert [row[0] for row in cursor.fetchall()] == ["LIKE_FILTER_T"]
+        # `name` is column 1: `created_on` leads the shape.
+        assert [row[1] for row in cursor.fetchall()] == ["LIKE_FILTER_T"]
         cursor.execute("SHOW TABLES LIKE 'LIKE_FILTER_NOPE'")
         assert cursor.fetchall() == []
     finally:

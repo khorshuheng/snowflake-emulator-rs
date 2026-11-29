@@ -26,10 +26,14 @@ def _table_kind(cursor, name):
 
 
 def _show_kind(cursor, name):
+    # Columns are addressed by name: `SHOW TABLES` starts with `created_on` and
+    # puts `kind` after `schema_name`, the way a live account's shape does.
     cursor.execute("SHOW TABLES")
+    columns = [column.name for column in cursor.description]
     for row in cursor.fetchall():
-        if row[0] == name.upper():
-            return row[3]
+        record = dict(zip(columns, row))
+        if record["name"] == name.upper():
+            return record["kind"]
     return None
 
 

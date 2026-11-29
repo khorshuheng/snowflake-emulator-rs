@@ -310,7 +310,7 @@ impl Engine {
                 // DEFAULT (`WITH_DEFAULT(NUMBER, DEFAULT NUMBER)` reports 2, 2).
                 let arguments = definition.arguments.len().to_string();
                 rows.push(vec![
-                    format_created_on(definition.created_on),
+                    format_created_on(definition.created_on, &session.timezone),
                     definition.name.clone(),
                     schema.to_uppercase(),
                     "N".to_string(),

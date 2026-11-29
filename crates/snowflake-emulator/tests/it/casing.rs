@@ -396,7 +396,7 @@ async fn an_unquoted_identifier_is_ascii_and_a_quoted_one_keeps_its_characters()
     assert_eq!(
         rows(&harness.exec("SHOW TABLES").await)
             .into_iter()
-            .map(|row| row[0].clone())
+            .map(|row| row[1].clone())
             .collect::<Vec<_>>(),
         vec!["ßtraße".to_string()]
     );

@@ -513,6 +513,10 @@ async fn stages_are_persisted_and_shown() {
         .exec("CREATE STAGE persisted_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1) COMMENT='kept'")
         .await;
     let shown = harness.exec("SHOW STAGES").await;
+    // A live account's seventeen columns, in its order: `type` is `INTERNAL` here
+    // (`Internal Named` is `INFORMATION_SCHEMA.STAGES.STAGE_TYPE`'s vocabulary),
+    // an internal stage has no credentials or encryption key, and the region,
+    // cloud, storage integration and endpoint are NULL.
     assert_eq!(
         column_names(&shown),
         vec![
@@ -521,21 +525,29 @@ async fn stages_are_persisted_and_shown() {
             "database_name",
             "schema_name",
             "url",
-            "type",
+            "has_credentials",
+            "has_encryption_key",
             "owner",
             "comment",
-            "direction",
-            "credentials",
-            "encryption",
             "region",
+            "type",
+            "cloud",
+            "notification_channel",
             "storage_integration",
+            "endpoint",
+            "owner_role_type",
+            "directory_enabled",
         ]
     );
     let shown = rows(&shown);
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0][1], "PERSISTED_STAGE");
     assert_eq!(shown[0][3], "PUBLIC");
-    assert_eq!(shown[0][7], "kept");
+    assert_eq!(shown[0][8], "kept");
+    assert_eq!(shown[0][10], "INTERNAL");
+    assert_eq!(shown[0][5], "N", "has_credentials");
+    assert_eq!(shown[0][6], "N", "has_encryption_key");
+    assert_eq!(shown[0][16], "N", "directory_enabled");
 
     let mut harness = harness.restart().await;
     // The stage, including its file format, survives a restart.
@@ -2449,5 +2461,48 @@ async fn stage_create_validates_its_options_first() {
     assert!(
         !error.to_string().contains("already exists"),
         "the invalid option is answered before the duplicate: {error}"
+    );
+}
+
+/// `SHOW STAGES` labels the stage the way a live account does — `INTERNAL` for a
+/// named internal stage, `EXTERNAL` for one with a `URL` — and renders
+/// `created_on` in the session timezone with its offset, like every other `SHOW`
+/// timestamp.
+#[tokio::test]
+async fn show_stages_labels_the_stage_the_way_a_live_account_does() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE STAGE internal_stage").await;
+    harness
+        .exec("CREATE STAGE external_stage URL='file:///tmp/staged'")
+        .await;
+    let result = harness.exec("SHOW STAGES").await;
+    let cells = rows(&result);
+    let internal = cells
+        .iter()
+        .find(|row| row[1] == "INTERNAL_STAGE")
+        .expect("INTERNAL_STAGE");
+    assert_eq!(internal[10], "INTERNAL");
+    assert_eq!(internal[4], "", "an internal stage has no URL");
+    let external = cells
+        .iter()
+        .find(|row| row[1] == "EXTERNAL_STAGE")
+        .expect("EXTERNAL_STAGE");
+    assert_eq!(external[10], "EXTERNAL");
+    assert_eq!(external[4], "file:///tmp/staged");
+    // Measured on a live account: `region`, `cloud`, `notification_channel`,
+    // `storage_integration` and `endpoint` are NULL.
+    assert_eq!(result.batches.len(), 1);
+    for row in 0..result.batches[0].num_rows() {
+        for index in [9, 11, 12, 13, 14] {
+            assert!(
+                result.batches[0].column(index).is_null(row),
+                "column {index} must be NULL"
+            );
+        }
+    }
+    let created_on = &cells[0][0];
+    assert!(
+        created_on.len() > 5 && (created_on.ends_with(" -0800") || created_on.ends_with(" -0700")),
+        "created_on should end with the session offset: {created_on}"
     );
 }

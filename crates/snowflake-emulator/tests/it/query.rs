@@ -1323,9 +1323,9 @@ async fn view_metadata_and_drop() {
     let tables = harness.exec("SHOW TABLES").await;
     let view_row = rows(&tables)
         .into_iter()
-        .find(|row| row[0] == "META_VIEW")
+        .find(|row| row[1] == "META_VIEW")
         .expect("the view is listed by SHOW TABLES");
-    assert_eq!(view_row[3], "VIEW");
+    assert_eq!(view_row[4], "VIEW");
 
     let definitions = harness
         .exec(
@@ -3510,16 +3510,16 @@ async fn show_like_filters_by_name() {
 
     // Case-insensitive, `%`/`_` wildcards, matched against `SHOW TABLES.name`.
     assert_eq!(
-        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_A'").await, 0),
+        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_A'").await, 1),
         vec!["SHOW_FILTER_A"]
     );
     assert_eq!(
-        names(&harness.exec("SHOW TABLES LIKE 'show_filter%'").await, 0),
+        names(&harness.exec("SHOW TABLES LIKE 'show_filter%'").await, 1),
         vec!["SHOW_FILTER_A", "SHOW_FILTER_B"]
     );
-    assert!(names(&harness.exec("SHOW TABLES LIKE 'nope%'").await, 0).is_empty());
+    assert!(names(&harness.exec("SHOW TABLES LIKE 'nope%'").await, 1).is_empty());
     assert!(
-        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_'").await, 0).is_empty(),
+        names(&harness.exec("SHOW TABLES LIKE 'SHOW_FILTER_'").await, 1).is_empty(),
         "_ matches exactly one character"
     );
     assert_eq!(
@@ -3563,11 +3563,11 @@ async fn show_like_filters_by_name() {
     // `STARTS WITH` is a case-sensitive prefix (`show-tables`, parameters), so
     // the upper-case prefix matches and the lower-case one does not.
     assert_eq!(
-        names(&harness.exec("SHOW TABLES STARTS WITH 'SHOW'").await, 0),
+        names(&harness.exec("SHOW TABLES STARTS WITH 'SHOW'").await, 1),
         vec!["SHOW_FILTER_A", "SHOW_FILTER_B"]
     );
     assert!(
-        names(&harness.exec("SHOW TABLES STARTS WITH 'show'").await, 0).is_empty(),
+        names(&harness.exec("SHOW TABLES STARTS WITH 'show'").await, 1).is_empty(),
         "STARTS WITH is case sensitive"
     );
 
@@ -3687,21 +3687,21 @@ async fn show_in_resolves_the_named_scope() {
 
     // `IN SCHEMA` names that schema, not the session's.
     let scoped = harness.exec("SHOW TABLES IN SCHEMA other").await;
-    assert_eq!(names(&scoped, 0), vec!["OTHER_T"]);
+    assert_eq!(names(&scoped, 1), vec!["OTHER_T"]);
     assert_eq!(
-        names(&scoped, 2),
+        names(&scoped, 3),
         vec!["OTHER"],
         "schema_name reports the scope"
     );
     assert_eq!(
-        names(&scoped, 1),
+        names(&scoped, 2),
         vec!["EMULATOR_DB"],
         "database_name reports the database"
     );
 
     // A bare name is the documented shorthand for TABLES (`show-tables`).
     assert_eq!(
-        names(&harness.exec("SHOW TABLES IN other").await, 0),
+        names(&harness.exec("SHOW TABLES IN other").await, 1),
         vec!["OTHER_T"]
     );
 
@@ -3753,7 +3753,7 @@ async fn show_limit_and_from_page_lexicographically() {
     let names = |result: &snowflake_emulator::model::result::QueryResult| {
         rows(result)
             .into_iter()
-            .map(|row| row[0].clone())
+            .map(|row| row[1].clone())
             .collect::<Vec<_>>()
     };
 
@@ -3793,7 +3793,6 @@ async fn show_limit_and_from_page_lexicographically() {
 async fn show_output_flags_are_rejected_by_name() {
     let mut harness = Harness::new().await;
     for sql in [
-        "SHOW TERSE TABLES",
         "SHOW EXTENDED TABLES",
         "SHOW FULL TABLES",
         "SHOW FULL COLUMNS",
@@ -3809,16 +3808,21 @@ async fn show_output_flags_are_rejected_by_name() {
             "{sql}: {error}"
         );
     }
-    // `SHOW TERSE SCHEMAS` is the one `TERSE` shape with a handler, so it answers
-    // the documented subset instead of being rejected.
-    assert_eq!(
-        column_names(&harness.exec("SHOW TERSE SCHEMAS").await),
-        vec!["created_on", "name", "kind", "database_name", "schema_name"]
-    );
-    assert_eq!(
-        column_names(&harness.exec("SHOW TERSE DATABASES").await),
-        vec!["created_on", "name", "kind", "database_name", "schema_name"]
-    );
+    // The listed-object statements have a `TERSE` shape, so they answer the
+    // documented subset instead of being rejected.
+    for sql in [
+        "SHOW TERSE TABLES",
+        "SHOW TERSE VIEWS",
+        "SHOW TERSE OBJECTS",
+        "SHOW TERSE SCHEMAS",
+        "SHOW TERSE DATABASES",
+    ] {
+        assert_eq!(
+            column_names(&harness.exec(sql).await),
+            vec!["created_on", "name", "kind", "database_name", "schema_name"],
+            "{sql}"
+        );
+    }
     // `HISTORY` adds nothing (no dropped object is retained) and is accepted.
     assert!(harness.try_exec("SHOW TABLES HISTORY").await.is_ok());
     // `SHOW DATABASES` accepts `IN ACCOUNT` and refuses every other scope: a live
@@ -3844,7 +3848,7 @@ async fn show_in_schema_hides_another_sessions_temporary_table() {
 
     let listed = rows(&harness.exec("SHOW TABLES IN SCHEMA PUBLIC").await)
         .into_iter()
-        .map(|row| row[0].clone())
+        .map(|row| row[1].clone())
         .collect::<Vec<_>>();
     assert!(listed.iter().any(|name| name == "VISIBLE_T"), "{listed:?}");
     assert!(
@@ -3905,8 +3909,9 @@ async fn show_columns_describes_a_view() {
 }
 
 /// `SHOW VIEWS` is the first statement of the family to list view definitions:
-/// the shape is the documented 13 columns, the scope and filters are the ones
-/// `SHOW TABLES` uses, and `text` is the definition as issued.
+/// the shape is a live account's twelve columns — no `kind`, which sits where
+/// `SHOW TABLES` puts it and is not part of this shape — the scope and filters are
+/// the ones `SHOW TABLES` uses, and `text` is the definition as issued.
 #[tokio::test]
 async fn show_views_lists_definitions() {
     let mut harness = Harness::new().await;
@@ -3925,7 +3930,6 @@ async fn show_views_lists_definitions() {
             "created_on",
             "name",
             "reserved",
-            "kind",
             "database_name",
             "schema_name",
             "owner",
@@ -3950,10 +3954,13 @@ async fn show_views_lists_definitions() {
         .into_iter()
         .find(|row| row[1] == "ViewTwo")
         .expect("ViewTwo");
-    assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
-    assert_eq!(two[3], "VIEW");
     assert_eq!(
-        two[8], "CREATE SECURE VIEW \"ViewTwo\" AS SELECT a FROM views_src",
+        two[8], "true",
+        "a SECURE view reports is_secure = true, as a live account spells it"
+    );
+    assert_eq!(two[9], "false", "is_materialized");
+    assert_eq!(
+        two[7], "CREATE SECURE VIEW \"ViewTwo\" AS SELECT a FROM views_src",
         "text is the statement as issued"
     );
 
@@ -3976,7 +3983,18 @@ async fn show_views_lists_definitions() {
         "STARTS WITH is case sensitive"
     );
     assert_eq!(rows(&harness.exec("SHOW VIEWS LIMIT 1").await).len(), 1);
-    assert!(harness.try_exec("SHOW TERSE VIEWS").await.is_err());
+    // `TERSE` reports the five-column subset, with `kind` = `VIEW` — the column
+    // this shape otherwise does not have.
+    let terse = harness.exec("SHOW TERSE VIEWS").await;
+    assert_eq!(
+        column_names(&terse),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
+    let terse_two = rows(&terse)
+        .into_iter()
+        .find(|row| row[1] == "ViewTwo")
+        .expect("ViewTwo in the TERSE shape");
+    assert_eq!(terse_two[2], "VIEW");
 }
 
 /// The review of the SHOW metadata delta (`fedcaa9`) found these five: a quoted
@@ -4004,7 +4022,7 @@ async fn show_metadata_survives_quoted_names_and_comments() {
     let names = |result: &snowflake_emulator::model::result::QueryResult| {
         rows(result)
             .into_iter()
-            .map(|row| row[0].clone())
+            .map(|row| row[1].clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -4924,7 +4942,7 @@ async fn a_view_definition_is_reported_as_issued() {
     let shown = harness.exec("SHOW VIEWS").await;
     let texts = rows(&shown)
         .into_iter()
-        .map(|row| (row[1].clone(), row[8].clone()))
+        .map(|row| (row[1].clone(), row[7].clone()))
         .collect::<Vec<_>>();
     assert_eq!(
         texts,
@@ -5297,5 +5315,106 @@ async fn a_database_creation_time_survives_a_restart() {
         created_on(&mut harness).await,
         before,
         "created_on is read back, not re-stamped"
+    );
+}
+
+/// `SHOW TABLES` answers a live account's twenty-seven columns, with the facets
+/// the emulator does not model at the value a live account gives a plain table
+/// and `automatic_clustering` following the one it does model — the clustering
+/// key.
+#[tokio::test]
+async fn show_tables_reports_the_live_column_set() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE plain_t (a INT)").await;
+    harness
+        .exec("CREATE TABLE clustered_t (a INT) CLUSTER BY (a)")
+        .await;
+    let result = harness.exec("SHOW TABLES").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "kind",
+            "comment",
+            "cluster_by",
+            "rows",
+            "bytes",
+            "owner",
+            "retention_time",
+            "automatic_clustering",
+            "change_tracking",
+            "search_optimization",
+            "search_optimization_progress",
+            "search_optimization_bytes",
+            "is_external",
+            "enable_schema_evolution",
+            "owner_role_type",
+            "is_event",
+            "is_hybrid",
+            "is_iceberg",
+            "is_dynamic",
+            "is_immutable",
+            "is_interactive",
+            "row_timestamp",
+            "error_logging",
+        ]
+    );
+    let cells = rows(&result);
+    let plain = cells
+        .iter()
+        .find(|row| row[1] == "PLAIN_T")
+        .expect("PLAIN_T");
+    assert_eq!(plain[4], "TABLE", "kind");
+    assert_eq!(plain[9], "EMULATOR_USER", "owner");
+    assert_eq!(
+        plain[10], "1",
+        "an unset retention is the documented one day"
+    );
+    assert_eq!(
+        plain[11], "OFF",
+        "no clustering key, no automatic clustering"
+    );
+    for index in [12, 13, 25, 26] {
+        assert_eq!(plain[index], "OFF", "column {index}");
+    }
+    for index in [16, 17, 19, 20, 21, 22, 23, 24] {
+        assert_eq!(plain[index], "N", "column {index}");
+    }
+    assert_eq!(plain[18], "ROLE", "owner_role_type");
+    let clustered = cells
+        .iter()
+        .find(|row| row[1] == "CLUSTERED_T")
+        .expect("CLUSTERED_T");
+    assert_eq!(clustered[11], "ON", "a clustering key enables it");
+
+    // The two search-optimization metrics are NULL, not `""`.
+    assert_eq!(result.batches.len(), 1);
+    for row in 0..result.batches[0].num_rows() {
+        for index in [14, 15] {
+            assert!(
+                result.batches[0].column(index).is_null(row),
+                "column {index} must be NULL"
+            );
+        }
+    }
+
+    // `TERSE` reports the five-column subset with the object's own kind.
+    let terse = harness.exec("SHOW TERSE TABLES").await;
+    assert_eq!(
+        column_names(&terse),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
+    assert_eq!(
+        rows(&terse)
+            .into_iter()
+            .map(|row| (row[1].clone(), row[2].clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("CLUSTERED_T".to_string(), "TABLE".to_string()),
+            ("PLAIN_T".to_string(), "TABLE".to_string()),
+        ]
     );
 }

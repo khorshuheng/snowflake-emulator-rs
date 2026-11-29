@@ -614,7 +614,7 @@ impl Engine {
                 // Boxed: the resolved scope and the per-table metadata give this
                 // branch a large future, and a debug build overflows the test
                 // thread's 2 MiB stack when it is inlined here.
-                Box::pin(self.show_tables(session, show_options)).await
+                Box::pin(self.show_tables(session, show_options, *terse)).await
             }
             Statement::ShowVariable { variable }
                 if variable
@@ -722,7 +722,8 @@ impl Engine {
                     false,
                     false,
                 )?;
-                Box::pin(self.show_objects(session, &show_objects.show_options)).await
+                Box::pin(self.show_objects(session, &show_objects.show_options, show_objects.terse))
+                    .await
             }
             Statement::ShowViews {
                 terse,
@@ -736,7 +737,7 @@ impl Engine {
                             .to_string(),
                     ));
                 }
-                self.show_views(session, show_options).await
+                self.show_views(session, show_options, *terse).await
             }
             Statement::ShowColumns {
                 extended,

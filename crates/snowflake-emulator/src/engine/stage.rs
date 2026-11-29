@@ -16,6 +16,7 @@ use datafusion::sql::sqlparser::ast::{ObjectName, Statement};
 use uuid::Uuid;
 
 use crate::catalog::{ResolvedStage, StageDefinition, StageFileFormat, validate_path_identifier};
+use crate::engine::nullable_string_result;
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
 
@@ -640,23 +641,35 @@ impl Engine {
             }) {
                 continue;
             }
+            // A live account labels the `type` column `INTERNAL` or `EXTERNAL`;
+            // `Internal Named` is `INFORMATION_SCHEMA.STAGES.STAGE_TYPE`'s
+            // vocabulary, not this one. A stage with a `URL` is the emulator's
+            // external one (it reads a local directory), and an internal stage has
+            // no credentials, no encryption key, no directory table and no region
+            // or cloud, which is what a live account reports for it (NULL for the
+            // region, cloud, storage integration and endpoint).
+            let external = definition.url.is_some();
             rows.push(vec![
-                format_created_on(definition.created_on),
-                definition.display_name(),
-                session.database.clone(),
-                session.schema.clone(),
-                definition.url.clone().unwrap_or_default(),
-                "Internal Named".to_string(),
-                "EMULATOR_USER".to_string(),
-                definition.comment.clone().unwrap_or_default(),
-                "IN".to_string(),
-                String::new(),
-                "AES".to_string(),
-                String::new(),
-                String::new(),
+                Some(format_created_on(definition.created_on, &session.timezone)),
+                Some(definition.display_name()),
+                Some(session.database.clone()),
+                Some(session.schema.clone()),
+                Some(definition.url.clone().unwrap_or_default()),
+                Some("N".to_string()), // has_credentials
+                Some("N".to_string()), // has_encryption_key
+                Some("EMULATOR_USER".to_string()),
+                definition.comment.clone(),
+                None, // region
+                Some(if external { "EXTERNAL" } else { "INTERNAL" }.to_string()),
+                None, // cloud
+                None, // notification_channel
+                None, // storage_integration
+                None, // endpoint
+                Some("ROLE".to_string()),
+                Some("N".to_string()), // directory_enabled
             ]);
         }
-        Ok(string_result(
+        Ok(nullable_string_result(
             StatementKind::Show,
             &[
                 "created_on",
@@ -664,14 +677,18 @@ impl Engine {
                 "database_name",
                 "schema_name",
                 "url",
-                "type",
+                "has_credentials",
+                "has_encryption_key",
                 "owner",
                 "comment",
-                "direction",
-                "credentials",
-                "encryption",
                 "region",
+                "type",
+                "cloud",
+                "notification_channel",
                 "storage_integration",
+                "endpoint",
+                "owner_role_type",
+                "directory_enabled",
             ],
             rows,
         ))
@@ -1339,12 +1356,14 @@ pub(crate) fn stage_candidates(
         .collect())
 }
 
-pub(crate) fn format_created_on(created_on: Option<i64>) -> String {
+/// `created_on` as a live account renders a `TIMESTAMP_LTZ`: in the session's
+/// timezone with its offset, like every other `SHOW` timestamp.
+pub(crate) fn format_created_on(created_on: Option<i64>, timezone: &str) -> String {
     let Some(millis) = created_on else {
         return String::new();
     };
     DateTime::from_timestamp_millis(millis)
-        .map(|instant| instant.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        .map(|instant| super::show_timestamp(instant, timezone))
         .unwrap_or_default()
 }
 

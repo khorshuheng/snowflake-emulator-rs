@@ -107,7 +107,7 @@ pub(crate) const TABLES: Policy = Policy {
     bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: None,
+    terse: Some(TERSE_NAMESPACE),
 };
 
 pub(crate) const SCHEMAS: Policy = Policy {
@@ -141,7 +141,7 @@ pub(crate) const VIEWS: Policy = Policy {
     bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: None,
+    terse: Some(TERSE_NAMESPACE),
 };
 
 pub(crate) const OBJECTS: Policy = Policy {
@@ -151,7 +151,7 @@ pub(crate) const OBJECTS: Policy = Policy {
     bare_name: BareName::Schema,
     starts_with: true,
     limit: true,
-    terse: None,
+    terse: Some(TERSE_NAMESPACE),
 };
 
 pub(crate) const COLUMNS: Policy = Policy {
@@ -318,24 +318,9 @@ pub(crate) fn keeps_prefix(prefix: Option<&str>, name: &str) -> bool {
 /// `FROM` is a case-sensitive cursor: it keeps the rows whose object name is
 /// lexicographically greater than the string, which is also why
 /// `STARTS WITH 'A' … FROM 'B'` returns nothing
-/// (`sql-reference/sql/show-tables`, `LIMIT`).
+/// (`sql-reference/sql/show-tables`, `LIMIT`). A row whose name cell is NULL
+/// never matches: it has no name to compare, and no `SHOW` statement emits one.
 pub(crate) fn apply_limit(
-    rows: &mut Vec<Vec<String>>,
-    name_index: usize,
-    from: Option<&str>,
-    limit: Option<usize>,
-) {
-    if let Some(cursor) = from {
-        rows.retain(|row| row[name_index].as_str() > cursor);
-    }
-    cap(rows, limit);
-}
-
-/// [`apply_limit`] for a row whose cells can be SQL NULL.
-///
-/// A row whose name cell is NULL never matches the cursor: it has no name to
-/// compare, and no `SHOW` statement emits one.
-pub(crate) fn apply_limit_nullable(
     rows: &mut Vec<Vec<Option<String>>>,
     name_index: usize,
     from: Option<&str>,
