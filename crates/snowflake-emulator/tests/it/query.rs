@@ -3887,13 +3887,14 @@ async fn show_views_lists_definitions() {
         .into_iter()
         .map(|row| row[1].clone())
         .collect::<Vec<_>>();
-    // Rows are ordered by name, and a view's stored name is upper-cased: a quoted
-    // `"ViewTwo"` loses its spelling at creation (recorded as a separate defect).
-    assert_eq!(names, vec!["VIEWTWO", "VIEW_ONE"]);
+    // Rows are ordered by name. An unquoted name is upper-cased and a quoted one
+    // keeps its spelling, so a view created as `"ViewTwo"` is reported that way
+    // (`sql-reference/identifiers-syntax`).
+    assert_eq!(names, vec!["VIEW_ONE", "ViewTwo"]);
 
     let two = rows(&result)
         .into_iter()
-        .find(|row| row[1] == "VIEWTWO")
+        .find(|row| row[1] == "ViewTwo")
         .expect("ViewTwo");
     assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
     assert_eq!(two[3], "VIEW");
@@ -4336,6 +4337,35 @@ async fn information_schema_reports_the_same_spelling_as_show() {
             "INFORMATION_SCHEMA.COLUMNS: {sql}"
         );
     }
+
+    // A view is reported the same way by the three surfaces that list it.
+    harness
+        .exec("CREATE VIEW \"MixedView\" AS SELECT 1 AS i")
+        .await;
+    let shown = harness.exec("SHOW VIEWS").await;
+    let names = column_names(&shown);
+    let index = names
+        .iter()
+        .position(|name| name == "name")
+        .expect("SHOW VIEWS has a name column");
+    assert!(
+        rows(&shown)
+            .into_iter()
+            .any(|row| row[index] == "MixedView"),
+        "SHOW VIEWS must report the created spelling"
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_name FROM information_schema.views \
+                     WHERE table_name = 'MixedView'"
+                )
+                .await
+        ),
+        vec![vec!["MixedView".to_string()]],
+        "INFORMATION_SCHEMA.VIEWS must agree with SHOW VIEWS"
+    );
 }
 
 /// The `name` `SHOW TABLES` reports for the table that `expected` names.

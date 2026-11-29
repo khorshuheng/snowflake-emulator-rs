@@ -190,7 +190,12 @@ impl Engine {
                 }),
         )?;
         let definition = crate::catalog::ViewDefinition {
-            name: snowflake_name(&name),
+            // The spelling Snowflake reports, from the name the user wrote: an
+            // unquoted identifier is upper-cased and a quoted one is kept. The
+            // folded storage key stays the directory name (`table_path` folds
+            // whatever it is given) and the map key (`normalize`), so a view
+            // created as `"MixedView"` is reported as `MixedView`.
+            name: crate::model::ident::display_object_last(&create.name),
             sql,
             // A recursive view without a list is named by its anchor branch, so
             // its names are declared ones too (`DESCRIBE`, `SHOW COLUMNS`).

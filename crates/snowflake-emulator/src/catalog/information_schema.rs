@@ -699,7 +699,7 @@ impl InformationSchemaTable {
                         json!([
                             database.name.to_uppercase(),
                             schema.name.to_uppercase(),
-                            view.name.to_uppercase(),
+                            view.name.clone(),
                             Value::Null,
                             view.sql,
                             Value::Null,
