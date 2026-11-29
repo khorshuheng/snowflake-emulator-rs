@@ -680,6 +680,8 @@ impl Engine {
                 history,
                 show_options,
             } => {
+                // `TERSE` and `HISTORY` reach the handler: the first selects a
+                // shape and the second adds a column.
                 show_scope::reject_output_flags(
                     &show_scope::DATABASES,
                     *terse,
@@ -687,11 +689,10 @@ impl Engine {
                     false,
                     false,
                 )?;
-                show_scope::reject_history(*history)?;
                 // Boxed: the resolved scope and the per-table metadata give this
                 // branch a large future, and a debug build overflows the test
                 // thread's 2 MiB stack when it is inlined here.
-                Box::pin(self.show_databases(show_options)).await
+                Box::pin(self.show_databases(session, show_options, *terse, *history)).await
             }
             Statement::ShowSchemas {
                 terse,

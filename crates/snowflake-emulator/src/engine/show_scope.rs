@@ -56,12 +56,14 @@ pub(crate) enum Parent {
 }
 
 /// The namespace a statement lists when it has no `IN` clause. `SHOW TABLES`
-/// defaults to the session schema; `SHOW SCHEMAS` defaults to every schema of the
-/// session database (`sql-reference/sql/show-schemas`).
+/// defaults to the session schema, `SHOW SCHEMAS` to every schema of the session
+/// database (`sql-reference/sql/show-schemas`), and `SHOW DATABASES` to the whole
+/// account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultScope {
     Session,
     Database,
+    Account,
 }
 
 /// What `IN <name>`, with no object-type keyword in front of it, names.
@@ -91,10 +93,11 @@ pub(crate) struct Policy {
     pub terse: Option<&'static [&'static str]>,
 }
 
-/// `SHOW TERSE SCHEMAS`: `kind` and `schema_name` are part of the shape and
-/// always NULL, "because `kind` is not applicable for schemas and `schema_name`
-/// is redundant with `name`" (`sql-reference/sql/show-schemas`).
-pub(crate) const TERSE_SCHEMAS: &[&str] =
+/// `SHOW TERSE {SCHEMAS,DATABASES}`: both pages document the same five columns.
+/// `kind` is NULL for a schema — "not applicable", and `schema_name` is
+/// "redundant with `name`" (`sql-reference/sql/show-schemas`) — while a database
+/// fills `kind` in and leaves `database_name`/`schema_name` NULL.
+pub(crate) const TERSE_NAMESPACE: &[&str] =
     &["created_on", "name", "kind", "database_name", "schema_name"];
 
 pub(crate) const TABLES: Policy = Policy {
@@ -114,17 +117,21 @@ pub(crate) const SCHEMAS: Policy = Policy {
     bare_name: BareName::Database,
     starts_with: true,
     limit: true,
-    terse: Some(TERSE_SCHEMAS),
+    terse: Some(TERSE_NAMESPACE),
 };
 
+/// `SHOW DATABASES` lists the whole account; `IN ACCOUNT` is accepted (a live
+/// account accepts it even though the page's syntax block omits `IN`), and any
+/// other `IN` is refused — a live account answers `Cannot show objects of type
+/// DATABASE in DATABASE` (2041).
 pub(crate) const DATABASES: Policy = Policy {
     what: "DATABASES",
-    default: DefaultScope::Database,
-    parents: &[],
+    default: DefaultScope::Account,
+    parents: &[Parent::Account],
     bare_name: BareName::None,
     starts_with: true,
     limit: true,
-    terse: None,
+    terse: Some(TERSE_NAMESPACE),
 };
 
 pub(crate) const VIEWS: Policy = Policy {
@@ -198,9 +205,9 @@ pub(crate) fn reject_output_flags(
 }
 
 /// `SHOW [TERSE] … [ HISTORY ]`: nothing dropped is retained (there is no
-/// `UNDROP`), so `HISTORY` adds no rows and is accepted. The two statements whose
-/// shape it does change — `SCHEMAS` adds a `dropped_on` column, `DATABASES` does
-/// not — pass the flag to their handler themselves.
+/// `UNDROP`), so `HISTORY` adds no rows and is accepted. `SCHEMAS` and
+/// `DATABASES` also gain a `dropped_on` column under `HISTORY`, so those two pass
+/// the flag to their handler instead of calling this.
 pub(crate) fn reject_history(history: bool) -> Result<(), EmulatorError> {
     let _ = history;
     Ok(())
@@ -360,6 +367,10 @@ pub(crate) async fn resolve(
             DefaultScope::Session => Scope::session(session),
             DefaultScope::Database => Scope {
                 databases: Some(vec![session.database.clone()]),
+                schema: None,
+            },
+            DefaultScope::Account => Scope {
+                databases: None,
                 schema: None,
             },
         });

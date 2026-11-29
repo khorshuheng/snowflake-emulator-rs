@@ -262,6 +262,35 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Step over a `'…'` literal or a `"…"` identifier whole, where a doubled
+    /// quote is an escaped one. `false` (and no movement) when the next character
+    /// opens neither.
+    pub(crate) fn skip_quoted(&mut self) -> bool {
+        let rest = self.rest();
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        if first != '\'' && first != '"' {
+            return false;
+        }
+        let mut characters = rest.char_indices().skip(1).peekable();
+        while let Some((index, character)) = characters.next() {
+            if character != first {
+                continue;
+            }
+            if characters.peek().map(|(_, next)| *next) == Some(first) {
+                characters.next();
+                continue;
+            }
+            self.at += index + 1;
+            return true;
+        }
+        // An unterminated literal runs to the end of the statement, where the
+        // parse that follows reports it.
+        self.at += rest.len();
+        true
+    }
+
     /// Read `"…"`, where `""` is an escaped quote.
     fn quoted_identifier(&mut self) -> Result<String, EmulatorError> {
         let start = self.at;

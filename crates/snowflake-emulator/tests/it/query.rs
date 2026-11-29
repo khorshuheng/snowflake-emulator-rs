@@ -3326,7 +3326,22 @@ async fn system_labels_are_lower_case_and_user_aliases_are_not() {
     }
     assert_eq!(
         column_names(&harness.exec("SHOW DATABASES").await),
-        vec!["name"]
+        vec![
+            "created_on",
+            "name",
+            "is_default",
+            "is_current",
+            "origin",
+            "owner",
+            "comment",
+            "options",
+            "retention_time",
+            "kind",
+            "owner_role_type",
+            "object_visibility",
+            "data_quality_monitoring_settings",
+            "resharing_settings",
+        ]
     );
     // The documented 13-column set (`sql-reference/sql/desc-table`): this
     // emulator has no policy model or schema evolution, so the last three are
@@ -3765,7 +3780,7 @@ async fn show_limit_and_from_page_lexicographically() {
         .is_empty()
     );
     assert_eq!(
-        names(&harness.exec("SHOW DATABASES LIMIT 1").await).len(),
+        rows_of(&harness.exec("SHOW DATABASES LIMIT 1").await, 1).len(),
         1
     );
     // A LIMIT that is not a literal integer is an error, not a dropped clause.
@@ -3781,7 +3796,6 @@ async fn show_output_flags_are_rejected_by_name() {
         "SHOW TERSE TABLES",
         "SHOW EXTENDED TABLES",
         "SHOW FULL TABLES",
-        "SHOW TERSE DATABASES",
         "SHOW FULL COLUMNS",
     ] {
         let error = harness
@@ -3801,9 +3815,15 @@ async fn show_output_flags_are_rejected_by_name() {
         column_names(&harness.exec("SHOW TERSE SCHEMAS").await),
         vec!["created_on", "name", "kind", "database_name", "schema_name"]
     );
+    assert_eq!(
+        column_names(&harness.exec("SHOW TERSE DATABASES").await),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
     // `HISTORY` adds nothing (no dropped object is retained) and is accepted.
     assert!(harness.try_exec("SHOW TABLES HISTORY").await.is_ok());
-    // `SHOW DATABASES` documents no `IN` clause.
+    // `SHOW DATABASES` accepts `IN ACCOUNT` and refuses every other scope: a live
+    // account answers `Cannot show objects of type DATABASE in DATABASE` (2041).
+    assert!(harness.try_exec("SHOW DATABASES IN ACCOUNT").await.is_ok());
     assert!(
         harness
             .try_exec("SHOW DATABASES IN DATABASE EMULATOR_DB")
@@ -5047,5 +5067,235 @@ async fn a_view_definition_is_the_text_the_client_sent() {
     assert_eq!(
         definitions(&mut harness).await[0],
         vec!["CHAIN".to_string(), recursive.trim().to_string()]
+    );
+}
+
+/// `SHOW DATABASES` answers a live account's shape: fourteen columns, the
+/// session's database marked, and a real NULL wherever the emulator has no value
+/// rather than a guessed one.
+#[tokio::test]
+async fn show_databases_reports_the_live_column_set() {
+    let mut harness = Harness::new().await;
+    let result = harness.exec("SHOW DATABASES").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "name",
+            "is_default",
+            "is_current",
+            "origin",
+            "owner",
+            "comment",
+            "options",
+            "retention_time",
+            "kind",
+            "owner_role_type",
+            "object_visibility",
+            "data_quality_monitoring_settings",
+            "resharing_settings",
+        ]
+    );
+    let cells = rows(&result);
+    let emulator_db = cells
+        .iter()
+        .find(|row| row[1] == "EMULATOR_DB")
+        .expect("the session database");
+    assert!(
+        !emulator_db[0].is_empty(),
+        "{emulator_db:?}: created_on is reported"
+    );
+    assert_eq!(emulator_db[2], "N", "is_default");
+    assert_eq!(
+        emulator_db[3], "Y",
+        "the session database is the current one"
+    );
+    assert_eq!(emulator_db[4], "", "origin: no database came from a share");
+    assert_eq!(emulator_db[5], "EMULATOR_USER", "owner");
+    assert_eq!(emulator_db[6], "", "comment");
+    assert_eq!(emulator_db[7], "", "options");
+    assert_eq!(emulator_db[8], "1", "retention_time");
+    assert_eq!(emulator_db[9], "STANDARD", "kind");
+    assert_eq!(emulator_db[10], "ROLE", "owner_role_type");
+
+    // `object_visibility`, `data_quality_monitoring_settings` and
+    // `resharing_settings` are NULL on a live account's local databases.
+    assert_eq!(result.batches.len(), 1);
+    for index in 11..=13 {
+        for row in 0..result.batches[0].num_rows() {
+            assert!(
+                result.batches[0].column(index).is_null(row),
+                "column {index} must be NULL"
+            );
+        }
+    }
+
+    // A transient database is still `STANDARD`: a live account's `kind` has no
+    // `TRANSIENT` value (`sql-reference/sql/show-databases`, usage notes).
+    harness.exec("CREATE TRANSIENT DATABASE transient_db").await;
+    let transient = rows(&harness.exec("SHOW DATABASES LIKE 'TRANSIENT_DB'").await);
+    assert_eq!(transient[0][9], "STANDARD");
+}
+
+/// A database is reported under the name it was created with, the rule `SHOW
+/// SCHEMAS` already follows: the directory is the folded key, which cannot say
+/// whether `"MixedDb"` or `mixeddb` created it.
+#[tokio::test]
+async fn show_databases_reports_the_stored_name() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE \"MixedDb\"").await;
+    harness.exec("CREATE DATABASE plain_db").await;
+    let names = rows_of(&harness.exec("SHOW DATABASES").await, 1);
+    assert!(names.contains(&"MixedDb".to_string()), "{names:?}");
+    assert!(names.contains(&"PLAIN_DB".to_string()), "{names:?}");
+}
+
+/// `SHOW TERSE DATABASES` is the documented five-column subset, with `kind`
+/// populated — unlike `TERSE SCHEMAS`, where it is NULL — and
+/// `database_name`/`schema_name` NULL.
+#[tokio::test]
+async fn show_terse_databases_reports_kind() {
+    let mut harness = Harness::new().await;
+    let result = harness.exec("SHOW TERSE DATABASES").await;
+    assert_eq!(
+        column_names(&result),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"]
+    );
+    assert_eq!(result.batches.len(), 1);
+    for row in 0..result.batches[0].num_rows() {
+        assert!(
+            !result.batches[0].column(2).is_null(row),
+            "kind is reported"
+        );
+        assert!(result.batches[0].column(3).is_null(row), "database_name");
+        assert!(result.batches[0].column(4).is_null(row), "schema_name");
+    }
+    // `HISTORY` adds no column to the TERSE shape, as on a live account.
+    assert_eq!(
+        column_names(&harness.exec("SHOW TERSE DATABASES HISTORY").await),
+        column_names(&result)
+    );
+}
+
+/// `HISTORY` widens the shape by a `dropped_on` column after `retention_time` and
+/// adds no rows: the emulator retains no dropped database version.
+#[tokio::test]
+async fn show_databases_history_reports_a_null_dropped_on() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE history_db").await;
+    harness.exec("DROP DATABASE history_db").await;
+    let result = harness.exec("SHOW DATABASES HISTORY").await;
+    let names = column_names(&result);
+    assert_eq!(names[9], "dropped_on", "{names:?}");
+    assert_eq!(names.len(), 15);
+    assert_eq!(result.batches.len(), 1);
+    for row in 0..result.batches[0].num_rows() {
+        assert!(
+            result.batches[0].column(9).is_null(row),
+            "an active database has no dropped_on"
+        );
+    }
+    assert!(!rows_of(&result, 1).contains(&"HISTORY_DB".to_string()));
+}
+
+/// `IN ACCOUNT` is the one scope a live account accepts for `SHOW DATABASES`,
+/// although the page's syntax block omits `IN` entirely.
+#[tokio::test]
+async fn show_databases_in_account_lists_the_whole_account() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE account_db").await;
+    assert_eq!(
+        rows(&harness.exec("SHOW DATABASES IN ACCOUNT").await),
+        rows(&harness.exec("SHOW DATABASES").await),
+        "IN ACCOUNT is the plain listing"
+    );
+    let error = harness
+        .try_exec("SHOW DATABASES IN DATABASE account_db")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("only ACCOUNT is a documented scope"))
+        .to_string();
+    assert!(error.contains("not documented"), "{error}");
+}
+
+/// `WITH PRIVILEGES <p>` is a trailing filter with no grant model behind it: the
+/// clause parses and the rows are the unfiltered listing.
+#[tokio::test]
+async fn show_databases_with_privileges_parses_and_does_not_filter() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE granted_db").await;
+    let plain = rows(&harness.exec("SHOW DATABASES").await);
+    for sql in [
+        "SHOW DATABASES WITH PRIVILEGES USAGE",
+        "SHOW DATABASES WITH PRIVILEGES USAGE, MODIFY",
+        "SHOW DATABASES WITH PRIVILEGES CREATE SCHEMA",
+    ] {
+        assert_eq!(
+            rows(&harness.exec(sql).await),
+            plain,
+            "{sql}: every database is visible to the session, so none is filtered"
+        );
+    }
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("SHOW TERSE DATABASES WITH PRIVILEGES USAGE")
+                .await
+        ),
+        vec!["created_on", "name", "kind", "database_name", "schema_name"],
+        "the clause combines with TERSE"
+    );
+
+    // A `LIKE` pattern that contains the clause's words is a pattern, not a
+    // clause: the filter is kept and matches nothing.
+    assert!(
+        rows(
+            &harness
+                .exec("SHOW DATABASES LIKE '%WITH PRIVILEGES%'")
+                .await
+        )
+        .is_empty(),
+        "the pattern must not be mistaken for the clause"
+    );
+
+    // The combinations a live account refuses.
+    for sql in [
+        "SHOW DATABASES WITH PRIVILEGES",
+        "SHOW DATABASES WITH PRIVILEGES USAGE LIMIT 2",
+        "SHOW DATABASES HISTORY WITH PRIVILEGES USAGE",
+    ] {
+        assert!(
+            harness.try_exec(sql).await.is_err(),
+            "{sql} must be refused"
+        );
+    }
+}
+
+/// A database's creation time is read back from its sidecar, and
+/// `INFORMATION_SCHEMA.DATABASES` reports the same value.
+#[tokio::test]
+async fn a_database_creation_time_survives_a_restart() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE stamped_db").await;
+    async fn created_on(harness: &mut Harness) -> String {
+        rows(&harness.exec("SHOW DATABASES").await)
+            .into_iter()
+            .find(|row| row[1] == "STAMPED_DB")
+            .map(|row| row[0].clone())
+            .unwrap_or_default()
+    }
+    let before = created_on(&mut harness).await;
+    assert!(!before.is_empty(), "CREATE DATABASE records created_on");
+    let reported = rows(
+        &harness
+            .exec("SELECT created FROM emulator_db.information_schema.databases WHERE database_name = 'STAMPED_DB'")
+            .await,
+    );
+    assert!(!reported[0][0].is_empty(), "INFORMATION_SCHEMA agrees");
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        created_on(&mut harness).await,
+        before,
+        "created_on is read back, not re-stamped"
     );
 }

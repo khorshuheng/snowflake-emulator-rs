@@ -159,6 +159,8 @@ pub struct DatabaseSnapshot {
     pub display: String,
     /// `CREATE TRANSIENT DATABASE`, recorded by a marker file.
     pub is_transient: bool,
+    /// Epoch millis of the `CREATE DATABASE`, when [`CREATED_MARKER`] records it.
+    pub created_millis: Option<i64>,
     pub schemas: Vec<SchemaSnapshot>,
 }
 
@@ -187,11 +189,12 @@ const TRANSIENT_MARKER: &str = ".sfemu_transient";
 /// stored spelling is what `SHOW SCHEMAS` and `INFORMATION_SCHEMA` report.
 const NAME_MARKER: &str = ".sfemu_name";
 
-/// Marker inside a schema directory holding the epoch millis at which the schema
-/// was created, in the same spirit as [`NAME_MARKER`]: `SHOW SCHEMAS` and
-/// `INFORMATION_SCHEMA.SCHEMATA` report it, and a schema directory created
-/// before this marker existed carries none, so its `created_on` is empty rather
-/// than the time it was first opened.
+/// Marker inside a database or schema directory holding the epoch millis at
+/// which the namespace was created, in the same spirit as [`NAME_MARKER`]:
+/// `SHOW DATABASES`, `SHOW SCHEMAS`, `INFORMATION_SCHEMA.DATABASES` and
+/// `INFORMATION_SCHEMA.SCHEMATA` report it, and a directory created before this
+/// marker existed carries none, so its `created_on` is NULL rather than the time
+/// it was first opened.
 const CREATED_MARKER: &str = ".sfemu_created";
 
 #[derive(Debug, Clone)]
@@ -586,6 +589,9 @@ pub struct CatalogStore {
     schema_names: Arc<RwLock<HashMap<(String, String), String>>>,
     /// Schema creation time in epoch millis, keyed like [`Self::schema_names`].
     schema_created: Arc<RwLock<HashMap<(String, String), i64>>>,
+    /// Database creation time in epoch millis, keyed like
+    /// [`Self::database_names`].
+    database_created: Arc<RwLock<HashMap<String, i64>>>,
     /// Weak handles to every live session's temporary namespace. They are used
     /// to cascade `DROP DATABASE`/`DROP SCHEMA` across sessions.
     temp_stores: Arc<StdRwLock<Vec<Weak<TempStore>>>>,
@@ -625,6 +631,7 @@ impl CatalogStore {
             database_names: Arc::new(RwLock::new(HashMap::new())),
             schema_names: Arc::new(RwLock::new(HashMap::new())),
             schema_created: Arc::new(RwLock::new(HashMap::new())),
+            database_created: Arc::new(RwLock::new(HashMap::new())),
             temp_stores: Arc::new(StdRwLock::new(Vec::new())),
             table_locks: Arc::new(StdRwLock::new(HashMap::new())),
             txn_registry: Arc::new(TxnRegistry::default()),
@@ -1362,6 +1369,15 @@ impl CatalogStore {
                         .await
                         .insert(database.clone());
                 }
+                if let Ok(stored) =
+                    std::fs::read_to_string(database_entry.path().join(CREATED_MARKER))
+                    && let Ok(millis) = stored.trim().parse::<i64>()
+                {
+                    self.database_created
+                        .write()
+                        .await
+                        .insert(database.clone(), millis);
+                }
                 for schema_entry in std::fs::read_dir(database_entry.path())? {
                     let schema_entry = schema_entry?;
                     if !schema_entry.file_type()?.is_dir() {
@@ -1650,7 +1666,15 @@ impl CatalogStore {
         }
         let catalog = Arc::new(MemoryCatalogProvider::new());
         let _ = self.catalogs.register_catalog(key.clone(), catalog.clone());
-        std::fs::create_dir_all(self.root.join(&key))?;
+        // Same rule as [`Self::ensure_schema`]: only a directory this call creates
+        // is stamped, so a database opened from older storage reports a NULL
+        // `created_on` instead of the time it was first opened.
+        let path = self.root.join(&key);
+        let is_new = !path.is_dir();
+        std::fs::create_dir_all(&path)?;
+        if is_new {
+            self.record_database_created(&key, now_millis()).await?;
+        }
         databases.insert(key.clone(), Arc::clone(&catalog));
         drop(databases);
         let _ = self.register_information_schema(&key).await;
@@ -1763,10 +1787,17 @@ impl CatalogStore {
                     .cloned()
                     .unwrap_or_else(|| crate::model::types::snowflake_name(&database_name))
             };
+            let created_millis = self
+                .database_created
+                .read()
+                .await
+                .get(&database_name)
+                .copied();
             databases.push(DatabaseSnapshot {
                 display: database_display,
                 name: database_name,
                 is_transient,
+                created_millis,
                 schemas,
             });
         }
@@ -1823,6 +1854,34 @@ impl CatalogStore {
             .unwrap_or_else(|| crate::model::types::snowflake_name(&key))
     }
 
+    /// Record the epoch millis a database was created at, beside its directory.
+    async fn record_database_created(
+        &self,
+        database: &str,
+        millis: i64,
+    ) -> Result<(), EmulatorError> {
+        let key = normalize(database);
+        let path = self.root.join(&key);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join(CREATED_MARKER), millis.to_string().as_bytes())?;
+        self.database_created.write().await.insert(key, millis);
+        Ok(())
+    }
+
+    /// The epoch millis a database was created at, when one was recorded.
+    ///
+    /// `None` for a database directory that predates [`CREATED_MARKER`]: the
+    /// `created_on` of `SHOW DATABASES` and `INFORMATION_SCHEMA.DATABASES` is
+    /// then NULL, which is what those surfaces report for a value they do not
+    /// have.
+    pub async fn database_created_millis(&self, database: &str) -> Option<i64> {
+        self.database_created
+            .read()
+            .await
+            .get(&normalize(database))
+            .copied()
+    }
+
     /// Record the epoch millis a schema was created at, beside its directory.
     async fn record_schema_created(
         &self,
@@ -1842,7 +1901,7 @@ impl CatalogStore {
     ///
     /// `None` for a schema directory that predates [`CREATED_MARKER`]: the
     /// `created_on` of `SHOW SCHEMAS` and `INFORMATION_SCHEMA.SCHEMATA` is then
-    /// empty, which is what those surfaces report for a value they do not have.
+    /// NULL, which is what those surfaces report for a value they do not have.
     pub async fn schema_created_millis(&self, database: &str, schema: &str) -> Option<i64> {
         self.schema_created
             .read()
@@ -3072,6 +3131,7 @@ impl CatalogStore {
         let removed = self.databases.write().await.remove(&key).is_some();
         if removed {
             self.transient_databases.write().await.remove(&key);
+            self.database_created.write().await.remove(&key);
             self.transient_schemas
                 .write()
                 .await

@@ -592,7 +592,15 @@ impl Engine {
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
-            let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(piece) {
+            // `SHOW DATABASES … WITH PRIVILEGES <p>` has no `sqlparser` grammar:
+            // the clause is trailing, and it filters rows by grants the emulator
+            // does not model, so it is cut from the text and the rest parses as
+            // the statement it is.
+            let piece = match stmt_show::strip_show_with_privileges(piece)? {
+                Some(stripped) => stripped,
+                None => piece.clone(),
+            };
+            let (piece, names) = match ddl_rewrite::rewrite_alter_add_column_if_not_exists(&piece) {
                 Some((rewritten, names)) => (rewritten, names),
                 None => (piece.clone(), Vec::new()),
             };

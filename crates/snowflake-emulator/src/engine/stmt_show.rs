@@ -352,30 +352,115 @@ impl Engine {
         ))
     }
 
+    /// `SHOW [TERSE] DATABASES [ HISTORY ] [ LIKE ] [ IN ACCOUNT ] [ STARTS WITH ]
+    /// [ LIMIT n [ FROM ] ]` (`sql-reference/sql/show-databases`).
+    ///
+    /// The columns, their order and their NULLs are a live account's. Every
+    /// database the emulator holds is `STANDARD`: a live account reports
+    /// `APPLICATION`, `IMPORTED DATABASE` and `PERSONAL DATABASE` for kinds the
+    /// emulator does not model, and a transient database is not one of them.
+    ///
+    /// The rows are the whole account, so `IN ACCOUNT` — which a live account
+    /// accepts although the page's syntax block omits `IN` — is the only scope;
+    /// `WITH PRIVILEGES` is removed from the text by
+    /// [`strip_show_with_privileges`] because there is no grant to filter by.
     pub(crate) async fn show_databases(
         &self,
+        session: &Session,
         options: &datafusion::sql::sqlparser::ast::ShowStatementOptions,
+        terse: bool,
+        history: bool,
     ) -> Result<QueryResult, EmulatorError> {
         let policy = &show_scope::DATABASES;
         let filters = show_scope::filters(policy, options)?;
-        if options.show_in.is_some() {
-            return Err(EmulatorError::Unsupported(
-                "SHOW DATABASES IN is not documented".to_string(),
-            ));
+        let scope = show_scope::resolve(self, session, options, policy).await?;
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        for database in self.scoped_databases(&scope).await {
+            // The name the database was created under, like `SHOW SCHEMAS`: an
+            // unquoted identifier is stored upper-cased and a quoted one as
+            // written, and the folded key cannot tell the two apart.
+            let name = self.catalog.database_display(&database).await;
+            if !keeps_name(filters.like.as_deref(), &name) {
+                continue;
+            }
+            if !show_scope::keeps_prefix(filters.starts_with.as_deref(), &name) {
+                continue;
+            }
+            // `created_on` is a TIMESTAMP_LTZ like every other SHOW timestamp.
+            let created_on = self
+                .catalog
+                .database_created_millis(&database)
+                .await
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|time| show_timestamp(time, &session.timezone));
+            let name = Some(name);
+            let kind = Some("STANDARD".to_string());
+            if terse {
+                rows.push(vec![
+                    created_on, name, kind, None, // database_name
+                    None, // schema_name
+                ]);
+                continue;
+            }
+            // A live account reports `is_default = 'N'` on every row and
+            // `is_current = 'Y'` for the session's database.
+            let is_current = if database.eq_ignore_ascii_case(&session.database) {
+                "Y"
+            } else {
+                "N"
+            };
+            let mut row = vec![
+                created_on,
+                name,
+                Some("N".to_string()), // is_default
+                Some(is_current.to_string()),
+                Some(String::new()), // origin: no database here came from a share
+                Some("EMULATOR_USER".to_string()), // owner
+                Some(String::new()), // comment
+                Some(String::new()), // options
+                Some("1".to_string()), // retention_time
+            ];
+            if history {
+                row.push(None); // dropped_on
+            }
+            row.extend([
+                kind,
+                Some("ROLE".to_string()), // owner_role_type
+                None,                     // object_visibility
+                None,                     // data_quality_monitoring_settings
+                None,                     // resharing_settings
+            ]);
+            rows.push(row);
         }
-        let mut rows = self
-            .catalog
-            .database_names()
-            .await
-            .into_iter()
-            .map(|name| name.to_uppercase())
-            .filter(|name| keeps_name(filters.like.as_deref(), name))
-            .filter(|name| show_scope::keeps_prefix(filters.starts_with.as_deref(), name))
-            .map(|name| vec![name])
-            .collect::<Vec<_>>();
-        rows.sort_by(|a, b| a[0].cmp(&b[0]));
-        show_scope::apply_limit(&mut rows, 0, filters.from.as_deref(), filters.limit);
-        Ok(string_result(StatementKind::Show, &["name"], rows))
+        rows.sort_by(|a, b| a[1].cmp(&b[1]));
+        show_scope::apply_limit_nullable(&mut rows, 1, filters.from.as_deref(), filters.limit);
+        let names: Vec<&str> = if terse {
+            show_scope::TERSE_NAMESPACE.to_vec()
+        } else {
+            let mut names = vec![
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "origin",
+                "owner",
+                "comment",
+                "options",
+                "retention_time",
+            ];
+            if history {
+                names.push("dropped_on");
+            }
+            names.extend([
+                "kind",
+                "owner_role_type",
+                "object_visibility",
+                "data_quality_monitoring_settings",
+                "resharing_settings",
+            ]);
+            names
+        };
+        Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
     /// `SHOW [TERSE] SCHEMAS [ HISTORY ] [ LIKE ] [ IN … ] [ STARTS WITH ]
@@ -469,7 +554,7 @@ impl Engine {
         rows.sort_by(|a, b| (&a[4], &a[1]).cmp(&(&b[4], &b[1])));
         show_scope::apply_limit_nullable(&mut rows, 1, filters.from.as_deref(), filters.limit);
         let names: Vec<&str> = if terse {
-            show_scope::TERSE_SCHEMAS.to_vec()
+            show_scope::TERSE_NAMESPACE.to_vec()
         } else {
             let mut names = vec![
                 "created_on",
@@ -1112,6 +1197,114 @@ pub(crate) fn parse_show_warehouses(sql: &str) -> Result<Option<Option<String>>,
             )
         })?;
     Ok(Some(Some(inner.replace("''", "'"))))
+}
+
+/// `SHOW [TERSE] DATABASES … WITH PRIVILEGES <privilege> [ , … ]` → the statement
+/// text with that clause removed.
+///
+/// `sqlparser` has no node for the clause and stops at `WITH`, so the statement is
+/// read from the text. The clause is the last one `sql-reference/sql/show-databases`
+/// allows, and it only narrows the rows — the emulator has no grant model, so
+/// every database is visible to the session and removing the clause cannot change
+/// which rows it would list. Two consequences are named here rather than hidden:
+/// the listed privileges are not resolved against a catalog (so `WITH PRIVILEGES
+/// NOSUCH`, a live syntax error, is accepted), and a privilege the role does not
+/// hold would narrow the rows on a live account where this answers all of them.
+///
+/// `HISTORY` is the one combination a live account refuses as an unsupported
+/// feature, so it is refused here too.
+pub(crate) fn strip_show_with_privileges(sql: &str) -> Result<Option<String>, EmulatorError> {
+    let mut scan = text_scan::Cursor::new(sql);
+    scan.skip_trivia();
+    match scan.keyword() {
+        Some((_, word)) if word == "SHOW" => {}
+        _ => return Ok(None),
+    }
+    scan.skip_trivia();
+    // Peek: `DATABASES` is the next word when there is no `TERSE`, and consuming
+    // it here is what a `keyword()` check would do.
+    let after_show = scan.at;
+    if scan.keyword().is_some_and(|(_, word)| word == "TERSE") {
+        scan.skip_trivia();
+    } else {
+        scan.at = after_show;
+    }
+    match scan.keyword() {
+        Some((_, word)) if word == "DATABASES" => {}
+        _ => return Ok(None),
+    }
+    // Walk to the `WITH` that starts the clause. A `LIKE` pattern and a quoted
+    // name are stepped over whole, so their contents cannot look like it.
+    let mut history = false;
+    let clause = loop {
+        scan.skip_trivia();
+        if scan.at_end() {
+            return Ok(None);
+        }
+        if scan.skip_quoted() {
+            continue;
+        }
+        let Some(first) = scan.rest().chars().next() else {
+            return Ok(None);
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            scan.at += first.len_utf8();
+            continue;
+        }
+        let (start, word) = scan.keyword().expect("a leading word character");
+        if word == "WITH" {
+            break start;
+        }
+        history |= word == "HISTORY";
+    };
+    scan.skip_trivia();
+    match scan.keyword() {
+        Some((_, word)) if word == "PRIVILEGES" => {}
+        _ => return Ok(None),
+    }
+    if history {
+        return Err(EmulatorError::Unsupported(
+            "SHOW DATABASES HISTORY … WITH PRIVILEGES is not documented: the two clauses \
+             are mutually exclusive"
+                .to_string(),
+        ));
+    }
+    // One or more privilege names, comma separated, then the end of the statement.
+    // A privilege such as `CREATE SCHEMA` is two words, so an entry is a run of
+    // identifiers.
+    loop {
+        scan.skip_trivia();
+        scan.name()?;
+        loop {
+            scan.skip_trivia();
+            let word = scan
+                .rest()
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic() || character == '_');
+            if !word {
+                break;
+            }
+            scan.name()?;
+        }
+        scan.skip_trivia();
+        if scan.rest().starts_with(',') {
+            scan.at += 1;
+            continue;
+        }
+        if scan.at_end() || scan.rest().trim() == ";" {
+            break;
+        }
+        let token = text_scan::first_token(scan.rest());
+        return Err(text_scan::syntax_error(scan.at, &token));
+    }
+    let terminated = scan.rest().trim().ends_with(';');
+    let prefix = sql.get(..clause).unwrap_or("").trim_end();
+    Ok(Some(if terminated {
+        format!("{prefix};")
+    } else {
+        prefix.to_string()
+    }))
 }
 
 /// The statement [`parse_show_stages`] produces.

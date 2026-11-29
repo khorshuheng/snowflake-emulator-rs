@@ -769,7 +769,10 @@ impl InformationSchemaTable {
                     Value::Null,
                     yes_no(database.is_transient),
                     Value::Null,
-                    Value::Null,
+                    database
+                        .created_millis
+                        .map(|millis| Value::from(millis.saturating_mul(1000)))
+                        .unwrap_or(Value::Null),
                     Value::Null,
                     "STANDARD",
                     "N",
