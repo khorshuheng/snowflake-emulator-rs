@@ -2260,8 +2260,49 @@ struct ColumnReferenceResolver<'a> {
     resolved: &'a HashMap<String, String>,
 }
 
+impl ColumnReferenceResolver<'_> {
+    /// Rewrite the last part of a possibly qualified name to the spelling its
+    /// column was created under.
+    fn rewrite_object_name(&self, name: &mut ObjectName) {
+        let Some(ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
+            return;
+        };
+        if let Some(spelling) = self.resolved.get(&ident.value.to_lowercase()) {
+            *ident = ident::quote(spelling);
+        }
+    }
+}
+
 impl VisitorMut for ColumnReferenceResolver<'_> {
     type Break = ();
+
+    /// An `INSERT`'s column list and an `UPDATE`'s assignment target name columns
+    /// like any expression does, and neither is one.
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Insert(insert) => {
+                for name in &mut insert.columns {
+                    self.rewrite_object_name(name);
+                }
+            }
+            Statement::Update(update) => {
+                for assignment in &mut update.assignments {
+                    match &mut assignment.target {
+                        datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(name) => {
+                            self.rewrite_object_name(name)
+                        }
+                        datafusion::sql::sqlparser::ast::AssignmentTarget::Tuple(names) => {
+                            for name in names {
+                                self.rewrite_object_name(name);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         let ident = match expr {
