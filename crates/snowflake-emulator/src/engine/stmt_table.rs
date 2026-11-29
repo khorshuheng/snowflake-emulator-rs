@@ -312,11 +312,14 @@ impl Engine {
             ));
         }
 
-        let columns = create
+        let mut columns = create
             .columns
             .iter()
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
+        // Two columns may carry spellings that fold onto one key (`a` and `"a"`);
+        // the second one is stored under its own spelling's key.
+        crate::catalog::assign_column_keys(&mut columns);
         let columns = apply_table_constraints(columns, &create.constraints)?;
         let mut constraints = collect_constraints(create, &columns)?;
         normalize_check_constraints(session, &mut constraints)?;
@@ -413,11 +416,12 @@ impl Engine {
             .table_provider(&database, &schema, &table)
             .await
             .is_some();
-        let declared = create
+        let mut declared = create
             .columns
             .iter()
             .map(|column| declared_column(column, session.timestamp_type_mapping))
             .collect::<Result<Vec<_>, _>>()?;
+        crate::catalog::assign_column_keys(&mut declared);
         // The statement is the table's target state: columns keep their
         // position, declared ones are updated, undeclared ones are dropped, and
         // new ones are appended.
@@ -951,7 +955,7 @@ fn ctas_columns(
             result.len()
         )));
     }
-    Ok(result
+    let mut columns = result
         .iter()
         .enumerate()
         .map(|(index, column_result)| {
@@ -978,7 +982,9 @@ fn ctas_columns(
                 }
             }
         })
-        .collect())
+        .collect::<Vec<_>>();
+    crate::catalog::assign_column_keys(&mut columns);
+    Ok(columns)
 }
 
 fn create_like(

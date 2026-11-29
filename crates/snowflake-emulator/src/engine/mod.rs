@@ -884,6 +884,13 @@ impl Engine {
             for statement in statements.iter_mut() {
                 casing::rewrite_colliding_relations(session, statement);
             }
+            // A column reference carries the spelling its column was created
+            // under, and the plan names the column by its key: the resolver
+            // points a reference at that key and refuses a spelling that reaches
+            // none (`casing::resolve_column_spellings`).
+            for statement in statements.iter_mut() {
+                casing::resolve_column_spellings(session, statement).await?;
+            }
         }
         // Every column name a plan reads is its lower-cased key. `DELETE`'s
         // predicate, `MERGE`'s clauses and an `UPDATE … FROM` source are planned

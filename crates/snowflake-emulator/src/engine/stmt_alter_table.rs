@@ -50,7 +50,13 @@ impl Engine {
                     ..
                 } => {
                     let mut column = declared_column(column_def, session.timestamp_type_mapping)?;
-                    let absent = !columns.iter().any(|existing| existing.name == column.name);
+                    // A column is a duplicate when its *spelling* is taken, not when
+                    // its folded key is: `a` and `"a"` are two columns, `a` and
+                    // `"A"` are one name twice.
+                    let spelling = column.display_name();
+                    let absent = !columns
+                        .iter()
+                        .any(|existing| existing.display_name() == spelling);
                     if !absent {
                         let tolerated = *if_not_exists
                             || add_column_if_not_exists
@@ -65,7 +71,15 @@ impl Engine {
                             table
                         )));
                     }
-                    column.name = column.name.to_lowercase();
+                    let taken = columns
+                        .iter()
+                        .map(|existing| existing.name.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    let spellings = columns
+                        .iter()
+                        .map(DeclaredColumn::display_name)
+                        .collect::<std::collections::HashSet<_>>();
+                    column.name = crate::catalog::column_key(&spelling, &taken, &spellings);
                     let needs_rewrite = added_column_needs_rewrite(&column);
                     let projection_sql = added_column_projection(&column)?;
                     if column.default_sql.is_some() {

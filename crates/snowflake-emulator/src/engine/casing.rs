@@ -74,8 +74,16 @@
 //!
 //! What a live account does and this emulator still does not: a *schema* or a
 //! *database* whose name differs only by case from another cannot exist here (its
-//! directory is the folded key and nothing is derived from the spelling), and a
-//! quoted column is still folded at the planner.
+//! directory is the folded key and nothing is derived from the spelling).
+//!
+//! A column carries its spelling the same way ([`resolve_column_spellings`]): the
+//! planner names a column by its key, which is the lower-cased spelling or
+//! [`crate::catalog::collision_key`] when two spellings of one table fold onto the
+//! same key, and a reference is resolved to that key by the spelling it wrote. A
+//! spelling that folds onto a known column without matching it is `000904 invalid
+//! identifier`, which is what a live account answers for `SELECT "i" FROM t` when
+//! `t` has a column `i` — and `CREATE TABLE t (a INT, "a" INT)` is two columns
+//! there, `A` and `a`, while `(a INT, "A" INT)` is one name twice.
 //!
 //! Two limits of the collision scheme worth knowing: resolving a name probes the
 //! sidecars on disk (a few reads per resolved reference — a stale or missing one
@@ -83,15 +91,17 @@
 //! allocation is a read-then-create, so two sessions creating both spellings at
 //! the same instant can choose one key.
 
+use std::any::Any;
+
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, CreateTableLikeKind, Expr, FromTable, Ident, ObjectName, ObjectNamePart,
-    ObjectType, SchemaName, Statement, TableFactor, TableObject, Use, Visit, VisitMut, Visitor,
-    VisitorMut,
+    ObjectType, SchemaName, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Use,
+    Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use crate::catalog::CatalogStore;
+use crate::catalog::{CatalogStore, SnowflakeTable};
 use crate::engine::session::Session;
 use crate::error::EmulatorError;
 use crate::model::ident::{display_ident, key_ident};
@@ -891,4 +901,524 @@ async fn check_relation(
         });
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Column spellings
+// ---------------------------------------------------------------------------
+
+/// A column of one row source, in both spellings a statement needs: the one it
+/// was created under, and the key the plan names it by.
+#[derive(Debug, Clone)]
+struct ColumnSpelling {
+    display: String,
+    key: String,
+}
+
+impl ColumnSpelling {
+    fn of(column: &crate::model::types::DeclaredColumn) -> Self {
+        Self {
+            display: column.display_name(),
+            key: column.name.clone(),
+        }
+    }
+}
+
+/// One row source a column reference can bind to.
+#[derive(Debug, Clone)]
+struct SourceSpellings {
+    /// Key of the name that qualifies the source: its alias, or the relation's
+    /// own key.
+    qualifier: String,
+    columns: Vec<ColumnSpelling>,
+}
+
+/// What one query level offers a reference.
+#[derive(Debug, Clone, Default)]
+struct LevelSpellings {
+    sources: Vec<SourceSpellings>,
+    /// Output names the level itself declares (`SELECT 1 AS x`), which an
+    /// `ORDER BY` may name instead of a column of a source.
+    outputs: Vec<ColumnSpelling>,
+    /// `true` when every source's declared columns were read, so a spelling that
+    /// reaches none of them is a refusal rather than something only the planner
+    /// can decide.
+    complete: bool,
+}
+
+/// A spelling in the form Snowflake stores it: an unquoted identifier folds to
+/// upper case, a quoted one keeps its characters.
+fn written_spelling(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_uppercase(),
+    }
+}
+
+/// A spelling echoed the way Snowflake quotes it back: an unquoted part folded to
+/// upper case, a quoted one inside its quotes.
+fn echoed(part: &Ident) -> String {
+    match part.quote_style {
+        Some(_) => format!("\"{}\"", part.value.replace('"', "\"\"")),
+        None => part.value.to_uppercase(),
+    }
+}
+
+fn invalid_identifier(parts: &[Ident]) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "000904",
+        sql_state: "42000",
+        message: format!(
+            "invalid identifier '{}'",
+            parts.iter().map(echoed).collect::<Vec<_>>().join(".")
+        ),
+    }
+}
+
+fn last_ident(name: &ObjectName) -> Option<&Ident> {
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(ident)) => Some(ident),
+        _ => None,
+    }
+}
+
+/// The declared columns of every relation a statement names, keyed by the storage
+/// key the reference resolves to.
+async fn columns_by_key(
+    session: &Session,
+    statement: &Statement,
+) -> HashMap<String, Vec<ColumnSpelling>> {
+    let mut names = RelationNames::default();
+    let _ = Visit::visit(statement, &mut names);
+    for target in super::statement_targets(statement) {
+        names.relations.push(target);
+    }
+    let mut spellings: HashMap<String, Vec<ColumnSpelling>> = HashMap::new();
+    for name in &names.relations {
+        let Ok((database, schema, key)) = super::resolve_table_name(name, session) else {
+            continue;
+        };
+        let map_key = format!("{database}.{schema}.{key}");
+        if spellings.contains_key(&map_key) {
+            continue;
+        }
+        // Read-only on purpose: `Session::table_provider` creates the database
+        // and schema it is asked for, and a statement that names a namespace the
+        // session does not have must fail in the create path, not be handed one
+        // here. A temporary table shadows a permanent one, so it is read first.
+        let columns = match temp_columns(session, &database, &schema, &key).await {
+            Some(columns) => Some(columns),
+            None => crate::catalog::read_table_sidecar(
+                &session.catalog().table_path(&database, &schema, &key),
+            )
+            .map(|(columns, _)| columns),
+        };
+        let Some(columns) = columns else {
+            continue;
+        };
+        spellings.insert(
+            map_key,
+            columns.iter().map(ColumnSpelling::of).collect(),
+        );
+    }
+    spellings
+}
+
+/// Declared columns of a temporary table of this session, if one shadows the name.
+async fn temp_columns(
+    session: &Session,
+    database: &str,
+    schema: &str,
+    key: &str,
+) -> Option<Vec<crate::model::types::DeclaredColumn>> {
+    let provider = session.temp().table_provider(database, schema, key).await?;
+    let table = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()?;
+    Some(table.columns().to_vec())
+}
+
+/// Resolve every column reference a statement writes to the key its spelling
+/// names, and refuse one that spells an existing column another way.
+///
+/// A reference carries the spelling the column was created under: an unquoted
+/// identifier folds to upper case and a quoted one is exact, so `SELECT "i" FROM
+/// t` is `000904 invalid identifier '"i"'` when `t` has a column `i`
+/// (`sql-reference/identifiers-syntax`; measured on a live account). What a
+/// reference resolves to is the column's *key* — the folded spelling, which is the
+/// planner's own column name, or [`crate::catalog::collision_key`] when two
+/// spellings of one table fold onto the same key.
+///
+/// The pass is deliberately conservative: a level whose sources were not all read
+/// (a view, a table function, a stage) decides nothing and its references stay as
+/// written for the planner, which is what the blanket fold does today. Only a near
+/// miss — a spelling that folds onto a known column's name without matching it —
+/// is refused, so a statement that resolves today keeps resolving.
+pub(crate) async fn resolve_column_spellings(
+    session: &Session,
+    statement: &mut Statement,
+) -> Result<(), EmulatorError> {
+    // Reading a relation's columns is async and the visitor that rewrites the
+    // references is not, so every relation is read here and the rewrite looks a
+    // spelling up by key.
+    let spellings = columns_by_key(session, statement).await;
+    let mut resolver = ColumnResolver {
+        session,
+        spellings: &spellings,
+        ctes: Vec::new(),
+        frames: Vec::new(),
+        error: None,
+    };
+    let _ = VisitMut::visit(statement, &mut resolver);
+    match resolver.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+struct ColumnResolver<'a> {
+    session: &'a Session,
+    spellings: &'a HashMap<String, Vec<ColumnSpelling>>,
+    /// The CTE names each enclosing query declares, innermost last.
+    ctes: Vec<HashSet<String>>,
+    /// The levels a reference can bind to, outermost first.
+    frames: Vec<LevelSpellings>,
+    error: Option<EmulatorError>,
+}
+
+impl ColumnResolver<'_> {
+    /// Columns of a relation the statement names, when they are known: a table
+    /// this emulator created, whether permanent, temporary, or staged by the open
+    /// transaction. A view, a stage or a planner-registered relation is not.
+    fn relation_columns(&self, name: &ObjectName) -> Option<Vec<ColumnSpelling>> {
+        let (database, schema, key) = super::resolve_table_name(name, self.session).ok()?;
+        self.spellings
+            .get(&format!("{database}.{schema}.{key}"))
+            .cloned()
+    }
+
+    fn is_cte(&self, name: &ObjectName) -> bool {
+        let Some(ident) = last_ident(name) else {
+            return false;
+        };
+        let key = key_ident(ident);
+        self.ctes.iter().any(|scope| scope.contains(&key))
+    }
+
+    /// The source one name declares, or `None` when its columns are not known.
+    fn source_for_name(
+        &self,
+        name: &ObjectName,
+        alias: Option<&datafusion::sql::sqlparser::ast::TableAlias>,
+    ) -> Option<SourceSpellings> {
+        if self.is_cte(name) {
+            return None;
+        }
+        let columns = self.relation_columns(name)?;
+        let qualifier = match alias {
+            Some(alias) => key_ident(&alias.name),
+            None => key_ident(last_ident(name)?),
+        };
+        Some(SourceSpellings { qualifier, columns })
+    }
+
+    /// The source one `FROM` element names, when it is a table.
+    fn source(&self, factor: &TableFactor) -> Option<SourceSpellings> {
+        let TableFactor::Table {
+            name, alias, args, ..
+        } = factor
+        else {
+            return None;
+        };
+        if args.is_some() {
+            return None;
+        }
+        self.source_for_name(name, alias.as_ref())
+    }
+
+    fn sources_of(
+        &self,
+        from: &[datafusion::sql::sqlparser::ast::TableWithJoins],
+    ) -> (Vec<SourceSpellings>, bool) {
+        let mut sources = Vec::new();
+        let mut complete = true;
+        for element in from {
+            match self.source(&element.relation) {
+                Some(source) => sources.push(source),
+                None => complete = false,
+            }
+            for join in &element.joins {
+                match self.source(&join.relation) {
+                    Some(source) => sources.push(source),
+                    None => complete = false,
+                }
+            }
+        }
+        (sources, complete)
+    }
+
+    fn select_level(&self, select: &Select) -> LevelSpellings {
+        let (sources, complete) = self.sources_of(&select.from);
+        let outputs = select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(ColumnSpelling {
+                    display: display_ident(alias),
+                    key: key_ident(alias),
+                }),
+                _ => None,
+            })
+            .collect();
+        LevelSpellings {
+            sources,
+            outputs,
+            complete,
+        }
+    }
+
+    /// Rewrite one column reference to the key its spelling names, or refuse it.
+    fn resolve(&mut self, expr: &mut Expr) {
+        if self.error.is_some() {
+            return;
+        }
+        let (qualifier, index, parts) = match expr {
+            Expr::Identifier(ident) => (None, 0, std::slice::from_mut(ident)),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let last = parts.len() - 1;
+                let qualifier = key_ident(&parts[last - 1]);
+                (Some(qualifier), last, parts.as_mut_slice())
+            }
+            _ => return,
+        };
+        // A key this pass produced is internal, not a spelling.
+        if parts[index].value.contains('~') {
+            return;
+        }
+        let written = written_spelling(&parts[index]);
+        let folded = written.to_uppercase();
+        let key = parts[index].value.to_lowercase();
+        for frame in self.frames.iter().rev() {
+            let mut exact: Option<&ColumnSpelling> = frame
+                .outputs
+                .iter()
+                .find(|column| column.display == written);
+            let mut near = frame.outputs.iter().any(|column| {
+                column.display != written && column.display.to_uppercase() == folded
+            });
+            let mut matched = qualifier.is_none();
+            for source in &frame.sources {
+                if let Some(qualifier) = &qualifier {
+                    if &source.qualifier != qualifier {
+                        continue;
+                    }
+                    matched = true;
+                }
+                if exact.is_none() {
+                    exact = source
+                        .columns
+                        .iter()
+                        .find(|column| column.display == written);
+                }
+                if !near {
+                    near = source.columns.iter().any(|column| {
+                        column.display != written && column.display.to_uppercase() == folded
+                    });
+                }
+            }
+            if !matched {
+                continue;
+            }
+            if let Some(column) = exact {
+                if column.key != key {
+                    parts[index] = crate::model::ident::quote(&column.key);
+                }
+                return;
+            }
+            if !frame.complete {
+                // This level's own sources were not all readable, so the column
+                // may be one of theirs: the planner decides, as it does today.
+                return;
+            }
+            if near {
+                // A source this pass could not read may hold that very column, so
+                // only a level it read completely can refuse.
+                if frame.complete {
+                    self.error = Some(invalid_identifier(&parts[..=index]));
+                }
+                return;
+            }
+        }
+    }
+
+    /// Resolve a name that stands for a column without being an expression: an
+    /// `INSERT`'s column list and an `UPDATE`'s assignment target.
+    fn resolve_target_names(&mut self, target: &ObjectName, names: &mut [ObjectName]) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(columns) = self.relation_columns(target) else {
+            return;
+        };
+        for name in names.iter_mut() {
+            let Some(ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
+                continue;
+            };
+            if ident.value.contains('~') {
+                continue;
+            }
+            let written = written_spelling(ident);
+            let folded = written.to_uppercase();
+            if let Some(column) = columns.iter().find(|column| column.display == written) {
+                if column.key != ident.value.to_lowercase() {
+                    *ident = crate::model::ident::quote(&column.key);
+                }
+                continue;
+            }
+            if columns.iter().any(|column| {
+                column.display != written && column.display.to_uppercase() == folded
+            }) {
+                self.error = Some(invalid_identifier(std::slice::from_ref(ident)));
+                return;
+            }
+        }
+    }
+}
+
+impl VisitorMut for ColumnResolver<'_> {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        // A write target is a row source like any other, and the statement's own
+        // expressions (`SET`, `WHERE`) resolve against it. `MERGE` is left to the
+        // planner: its `ON` and `WHEN` clauses name the target and the source
+        // together, and its `USING` subquery is not always readable here.
+        let frame = match statement {
+            Statement::Insert(insert) => {
+                let TableObject::TableName(target) = &insert.table else {
+                    self.frames.push(LevelSpellings::default());
+                    return ControlFlow::Continue(());
+                };
+                let target = target.clone();
+                self.resolve_target_names(&target, &mut insert.columns);
+                match self.source_for_name(&target, None) {
+                    Some(source) => LevelSpellings {
+                        sources: vec![source],
+                        outputs: Vec::new(),
+                        complete: true,
+                    },
+                    None => LevelSpellings::default(),
+                }
+            }
+            Statement::Update(update) => {
+                let (mut sources, mut complete) = match self.source(&update.table.relation) {
+                    Some(source) => (vec![source], true),
+                    None => (Vec::new(), false),
+                };
+                if let Some(from) = &update.from {
+                    let tables = match from {
+                        datafusion::sql::sqlparser::ast::UpdateTableFromKind::BeforeSet(tables)
+                        | datafusion::sql::sqlparser::ast::UpdateTableFromKind::AfterSet(
+                            tables,
+                        ) => tables,
+                    };
+                    let (mut more, all) = self.sources_of(tables);
+                    sources.append(&mut more);
+                    complete &= all;
+                }
+                let target = match &update.table.relation {
+                    TableFactor::Table { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    for assignment in &mut update.assignments {
+                        match &mut assignment.target {
+                            datafusion::sql::sqlparser::ast::AssignmentTarget::ColumnName(
+                                name,
+                            ) => self.resolve_target_names(&target, std::slice::from_mut(name)),
+                            datafusion::sql::sqlparser::ast::AssignmentTarget::Tuple(names) => {
+                                self.resolve_target_names(&target, names);
+                            }
+                        }
+                    }
+                }
+                LevelSpellings {
+                    sources,
+                    outputs: Vec::new(),
+                    complete,
+                }
+            }
+            Statement::Delete(delete) => {
+                let tables = match &delete.from {
+                    FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                        tables
+                    }
+                };
+                let (sources, mut complete) = self.sources_of(tables);
+                // `USING` and a multi-table target add sources this level does
+                // not list, so it decides nothing.
+                if delete.using.is_some() || !delete.tables.is_empty() {
+                    complete = false;
+                }
+                LevelSpellings {
+                    sources,
+                    outputs: Vec::new(),
+                    complete,
+                }
+            }
+            _ => LevelSpellings::default(),
+        };
+        self.frames.push(frame);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, _statement: &mut Statement) -> ControlFlow<()> {
+        self.frames.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(
+        &mut self,
+        query: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        let declared = query
+            .with
+            .as_ref()
+            .map(|with| {
+                with.cte_tables
+                    .iter()
+                    .map(|cte| key_ident(&cte.alias.name))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        self.ctes.push(declared);
+        // A set operation's branches each have their own sources; the names it
+        // outputs come from the leftmost one, which is the branch a reference in
+        // the query's `ORDER BY` sees.
+        let mut body = query.body.as_ref();
+        while let SetExpr::SetOperation { left, .. } = body {
+            body = left.as_ref();
+        }
+        let frame = match body {
+            SetExpr::Select(select) => self.select_level(select),
+            _ => LevelSpellings::default(),
+        };
+        self.frames.push(frame);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(
+        &mut self,
+        _query: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        self.frames.pop();
+        self.ctes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.resolve(expr);
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
 }

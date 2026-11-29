@@ -719,3 +719,161 @@ async fn a_create_into_a_colliding_name_acts_on_its_own_object() {
         vec![vec!["1".to_string()]]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+/// Measured on `sf-live`, scratch schema, `identifiers-syntax`: an unquoted
+/// identifier is stored and resolved upper-cased, a quoted one keeps its
+/// characters, and a reference that spells an existing column another way is
+/// `000904 invalid identifier` rather than a resolution.
+#[tokio::test]
+async fn a_column_reference_carries_its_created_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE t (i INTEGER)").await;
+    harness.exec("INSERT INTO t VALUES (1)").await;
+
+    // `i` is stored as `I`, which is the spelling a reference has to carry.
+    for sql in ["SELECT I FROM t", "SELECT i FROM t", "SELECT \"I\" FROM t"] {
+        assert_eq!(
+            rows(&harness.exec(sql).await),
+            vec![vec!["1".to_string()]],
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT \"i\" FROM t",
+        "SELECT * FROM t WHERE \"i\" = 1",
+        "SELECT * FROM t ORDER BY \"i\"",
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message, "SQL compilation error: invalid identifier '\"i\"'",
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+    // A qualified reference is echoed qualified, with the qualifier folded.
+    assert_eq!(
+        refusal(&mut harness, "SELECT t.\"i\" FROM t").await.0,
+        "SQL compilation error: invalid identifier 'T.\"i\"'"
+    );
+}
+
+/// A quoted column is a different column from an unquoted one: `q` has one
+/// column, stored as `a`, which only `"a"` reaches.
+#[tokio::test]
+async fn a_quoted_column_is_a_different_column() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE q (\"a\" INTEGER)").await;
+    harness.exec("INSERT INTO q VALUES (7)").await;
+
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM q").await),
+        vec!["a".to_string()]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT \"a\" FROM q").await),
+        vec![vec!["7".to_string()]]
+    );
+    for sql in [
+        "SELECT a FROM q",
+        "SELECT A FROM q",
+        "UPDATE q SET a = 8",
+        "INSERT INTO q (a) VALUES (9)",
+    ] {
+        assert_eq!(
+            refusal(&mut harness, sql).await.0,
+            "SQL compilation error: invalid identifier 'A'",
+            "{sql}"
+        );
+    }
+    // A qualified reference is echoed with the parts the statement wrote.
+    assert_eq!(
+        refusal(&mut harness, "SELECT Q.A FROM q").await.0,
+        "SQL compilation error: invalid identifier 'Q.A'"
+    );
+    harness.exec("UPDATE q SET \"a\" = 8").await;
+    harness.exec("INSERT INTO q (\"a\") VALUES (9)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT \"a\" FROM q ORDER BY \"a\"").await),
+        vec![vec!["8".to_string()], vec!["9".to_string()]]
+    );
+}
+
+/// Two spellings that fold onto one key are two columns: `a` is stored as `A` and
+/// `"a"` as `a`, and both are addressable at once.
+#[tokio::test]
+async fn two_column_spellings_of_one_key_coexist() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE duo (a INTEGER, \"a\" INTEGER)").await;
+    harness.exec("INSERT INTO duo VALUES (1, 2)").await;
+
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM duo").await),
+        vec!["A".to_string(), "a".to_string()]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT a, \"a\" FROM duo").await),
+        vec![vec!["1".to_string(), "2".to_string()]]
+    );
+    // Each spelling reaches its own column, in a predicate and in a write.
+    assert_eq!(
+        rows(&harness.exec("SELECT \"a\" FROM duo WHERE a = 1").await),
+        vec![vec!["2".to_string()]]
+    );
+    harness
+        .exec("UPDATE duo SET \"a\" = 20 WHERE a = 1")
+        .await;
+    harness
+        .exec("INSERT INTO duo (\"a\", A) VALUES (5, 6)")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM duo ORDER BY A").await),
+        vec![
+            vec!["1".to_string(), "20".to_string()],
+            vec!["6".to_string(), "5".to_string()],
+        ]
+    );
+
+    // The same name twice is still one column twice.
+    assert_eq!(
+        refusal(&mut harness, "CREATE TABLE duo2 (a INTEGER, \"A\" INTEGER)")
+            .await
+            .0,
+        "SQL compilation error: duplicate column name 'A'"
+    );
+}
+
+/// An alias is not a column, so a reference that spells one another way is
+/// refused as the column it would have to be.
+#[tokio::test]
+async fn a_projection_alias_is_resolved_by_its_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("SELECT 1 AS i ORDER BY i").await;
+    harness.exec("SELECT 1 AS \"i\" ORDER BY \"i\"").await;
+    assert_eq!(
+        refusal(&mut harness, "SELECT 1 AS \"i\" ORDER BY i").await.0,
+        "SQL compilation error: invalid identifier 'I'"
+    );
+}
+
+/// Reading a relation's columns to resolve a reference creates nothing: a
+/// statement that names a namespace the session does not have is refused, and it
+/// stays absent for the next one.
+#[tokio::test]
+async fn resolving_a_reference_creates_no_namespace() {
+    let mut harness = Harness::new().await;
+    for sql in [
+        "CREATE TABLE no_such_db.no_such_schema.t (a INTEGER)",
+        "SELECT a FROM no_such_db.no_such_schema.t",
+        "INSERT INTO no_such_db.no_such_schema.t (a) VALUES (1)",
+        "UPDATE no_such_db.no_such_schema.t SET a = 1",
+    ] {
+        assert!(
+            harness.try_exec(sql).await.is_err(),
+            "{sql} resolved against a namespace that does not exist"
+        );
+    }
+}

@@ -8,12 +8,16 @@ use super::*;
 /// but a table's or a view's column list is keyed by it, so `CREATE TABLE … AS`
 /// and `CREATE VIEW` report the repeat here instead of creating an object the
 /// catalog cannot address. Live reports `002025 (42S21) duplicate column name`.
+///
+/// The names are compared as written, because a quoted column is a different
+/// column from an unquoted one: `CREATE TABLE t (a INT, "a" INT)` is two columns
+/// (`A` and `a`) and `(a INT, "A" INT)` is the same name twice.
 pub(crate) fn reject_duplicate_names(
     names: impl IntoIterator<Item = String>,
 ) -> Result<(), EmulatorError> {
     let mut seen = std::collections::HashSet::new();
     for name in names {
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(name.clone()) {
             return Err(EmulatorError::Compile {
                 code: "002025",
                 sql_state: "42S21",

@@ -1580,6 +1580,53 @@ pub fn collision_key(folded: &str, display: &str) -> String {
     format!("{folded}~{hash:016x}")
 }
 
+/// The key a column is stored under.
+///
+/// A column's key is the lower-cased spelling, which is what the planner folds a
+/// reference to. Two columns of one table may carry spellings that fold onto the
+/// same key — `CREATE TABLE t (a INT, "a" INT)` is two columns, `A` and `a` — so
+/// the second of them keeps its own spelling's digest instead
+/// ([`collision_key`]), exactly as a second object whose name folds onto a taken
+/// key does.
+///
+/// `taken` holds the keys already assigned in this table and `spellings` every
+/// column's visible spelling, so a digest that happens to equal another column's
+/// name is skipped as well.
+pub fn column_key(
+    display: &str,
+    taken: &std::collections::HashSet<String>,
+    spellings: &std::collections::HashSet<String>,
+) -> String {
+    let folded = display.to_lowercase();
+    if !taken.contains(&folded) {
+        return folded;
+    }
+    let mut key = collision_key(&folded, display);
+    let mut attempt = 1;
+    while taken.contains(&key) || spellings.contains(&key) {
+        key = format!("{}-{attempt}", collision_key(&folded, display));
+        attempt += 1;
+    }
+    key
+}
+
+/// Give a table's columns the keys their spellings resolve to.
+///
+/// Called wherever a column list is built from declarations, so the keys the
+/// planner sees and the resolver looks a spelling up in agree.
+pub fn assign_column_keys(columns: &mut [DeclaredColumn]) {
+    let spellings = columns
+        .iter()
+        .map(DeclaredColumn::display_name)
+        .collect::<std::collections::HashSet<_>>();
+    let mut taken = std::collections::HashSet::new();
+    for column in columns.iter_mut() {
+        let key = column_key(&column.display_name(), &taken, &spellings);
+        taken.insert(key.clone());
+        column.name = key;
+    }
+}
+
 pub fn read_table_sidecar(path: &Path) -> Option<(Vec<DeclaredColumn>, TableProperties)> {
     let contents = std::fs::read_to_string(path.join(".sfemu_schema.json")).ok()?;
     let sidecar: SchemaSidecar = serde_json::from_str(&contents).ok()?;
