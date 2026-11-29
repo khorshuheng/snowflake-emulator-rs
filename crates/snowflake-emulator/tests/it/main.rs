@@ -16,6 +16,7 @@ mod common;
 mod aggregates;
 mod array_functions;
 mod casing;
+mod conditional_types;
 mod ddl;
 mod dml;
 mod functions;
