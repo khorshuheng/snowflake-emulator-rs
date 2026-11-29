@@ -34,6 +34,20 @@ impl Engine {
         let mut properties = table_properties(create)?;
         properties.display_name = Some(crate::model::ident::display_object_last(&create.name));
         let temporary = properties.kind == TableKind::Temporary;
+        // The key this statement creates under. Not always the folded name: a
+        // second spelling of a name another object holds gets its own key, so the
+        // existence checks and the create itself have to look at that one — the
+        // folded key belongs to the other object. A temporary table keeps the
+        // folded key, because the session namespace has no collision scheme.
+        let table = if temporary {
+            table
+        } else {
+            session.catalog().creation_key(
+                &database,
+                &schema,
+                properties.display_name.as_deref().unwrap_or(table.as_str()),
+            )
+        };
         if !temporary {
             self.require_namespace(&database, &schema).await?;
             // A table and a view cannot share a name in Snowflake, and a live
@@ -633,6 +647,7 @@ impl Engine {
         self.catalog
             .create_table(database, schema, table, columns, properties, or_replace)
             .await
+            .map(|_key| ())
     }
 
     #[allow(

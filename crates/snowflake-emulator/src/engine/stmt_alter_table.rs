@@ -334,9 +334,17 @@ impl Engine {
                         datafusion::sql::sqlparser::ast::RenameTableNameKind::To(name)
                         | datafusion::sql::sqlparser::ast::RenameTableNameKind::As(name) => name,
                     };
-                    let (to_database, to_schema, to_table) = resolve_table_name(target, session)?;
+                    let (to_database, to_schema, _to_table) = resolve_table_name(target, session)?;
                     properties.display_name =
                         Some(crate::model::ident::display_object_last(target));
+                    // The key the new name is stored under: renaming onto a name
+                    // whose folded key another spelling holds takes that spelling's
+                    // own key, as `CREATE` would, instead of reporting a duplicate.
+                    let to_table = session.catalog().creation_key(
+                        &to_database,
+                        &to_schema,
+                        properties.display_name.as_deref().unwrap_or(&_to_table),
+                    );
                     if temporary {
                         session
                             .temp()

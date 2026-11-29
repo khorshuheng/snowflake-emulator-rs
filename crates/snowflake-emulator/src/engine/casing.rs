@@ -5,12 +5,20 @@
 //! mixed` does not find a table created as `"MiXeD"` (`sql-reference/
 //! identifiers-syntax`).
 //!
-//! The storage key is the lower-cased name, so two spellings of one name always
-//! reach one directory. That makes the rule cheap here: a reference is resolved
-//! the way it always was, and the *spelling* it used is then compared with the
-//! name the object was created under. The pass therefore only ever rejects a
-//! statement; it never rewrites one, which is what makes it safe to run on every
-//! statement before the rewrites do.
+//! Two spellings of one name are two objects, so the storage key cannot be the
+//! lower-cased name for both: the first object keeps that key and a second one is
+//! stored under a key derived from its own spelling (`catalog::collision_key`).
+//! That makes the rule cheap here: a reference is resolved to the key its spelling
+//! reaches, and the spelling is then compared with the name the object was created
+//! under.
+//!
+//! The pass rejects a statement whose spelling reaches nothing, and it *rewrites*
+//! one whose spelling reaches a collision key — the planner folds a relation name
+//! to the lower-cased key, which is the other object, so the relation and any
+//! qualifier written with that spelling are pointed at the resolved key
+//! ([`rewrite_colliding_relations`]). A spelling a `WITH` clause or a table alias
+//! declares is left to that binding. The rewrite only ever fires for a collision
+//! key, so an ordinary statement is planned exactly as written.
 //!
 //! What is checked is the object a statement names:
 //!
@@ -64,9 +72,16 @@
 //! - a namespace part is reported under its own kind, with sqlstate `02000`, and
 //!   `USE` reports a payload-free `002043` instead.
 //!
-//! The one thing a live account does and this emulator does not is keep two
-//! objects whose names differ only by case: they share a storage key here, so the
-//! second `CREATE` answers `already exists`.
+//! What a live account does and this emulator still does not: a *schema* or a
+//! *database* whose name differs only by case from another cannot exist here (its
+//! directory is the folded key and nothing is derived from the spelling), and a
+//! quoted column is still folded at the planner.
+//!
+//! Two limits of the collision scheme worth knowing: resolving a name probes the
+//! sidecars on disk (a few reads per resolved reference — a stale or missing one
+//! makes the name fall back to the folded key, which is the *other* object), and
+//! allocation is a read-then-create, so two sessions creating both spellings at
+//! the same instant can choose one key.
 
 use datafusion::sql::sqlparser::ast::{
     AlterTableOperation, CreateTableLikeKind, Expr, FromTable, Ident, ObjectName, ObjectNamePart,
@@ -594,8 +609,16 @@ impl CollidingNames {
     }
 
     /// Point an object name's last part at the key its spelling resolves to.
+    ///
+    /// The *last* part names the object, so a qualified reference
+    /// (`PUBLIC.MIXED`, `DB.PUBLIC.MIXED`) is rewritten like a bare one; matching
+    /// on the first part would leave it folded, which is the other object's key.
     fn rewrite_object(&self, name: &mut ObjectName) {
-        let Some(key) = self.key_for(&Self::parts_of(name)) else {
+        let parts = Self::parts_of(name);
+        let Some(last) = parts.last() else {
+            return;
+        };
+        let Some(key) = self.rewritten.get(&display_ident(last)).cloned() else {
             return;
         };
         if let Some(ObjectNamePart::Identifier(last)) = name.0.last_mut() {

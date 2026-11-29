@@ -96,8 +96,12 @@ impl Engine {
             .await
             .into_iter()
             .map(|view| {
+                // The *storage* key, not a folded display name: two views whose
+                // names differ only by case are two objects, and folding their
+                // names here would drop one of them from the listing.
                 (
-                    crate::model::types::snowflake_name(&view.name).to_lowercase(),
+                    self.catalog
+                        .resolve_storage_key(database, schema, &view.name),
                     view,
                 )
             })

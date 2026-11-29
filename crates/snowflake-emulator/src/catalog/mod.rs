@@ -467,7 +467,10 @@ impl TableProperties {
     pub fn display(&self, name: &str) -> String {
         match &self.display_name {
             Some(display) => display.clone(),
-            None => crate::model::types::snowflake_name(name),
+            // A name created without a recorded display is reported upper-cased;
+            // a collision key is reported without its digest, which no statement
+            // wrote, so no surface ever shows it.
+            None => crate::model::types::snowflake_name(strip_collision_suffix(name)),
         }
     }
 
@@ -1546,6 +1549,22 @@ impl CatalogStore {
 ///
 /// Also used for the archived pre-rebuild snapshots, whose directory has the
 /// same layout.
+/// A storage key without the collision suffix, for a name that has to be reported
+/// and carries no recorded spelling.
+pub fn strip_collision_suffix(key: &str) -> &str {
+    match key.rsplit_once('~') {
+        Some((folded, digest))
+            if digest.len() == 16
+                && digest
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit()) =>
+        {
+            folded
+        }
+        _ => key,
+    }
+}
+
 /// The key a second object is stored under when its name folds onto a key another
 /// spelling already holds.
 ///
@@ -2207,7 +2226,7 @@ impl CatalogStore {
         mut columns: Vec<DeclaredColumn>,
         properties: TableProperties,
         or_replace: bool,
-    ) -> Result<(), EmulatorError> {
+    ) -> Result<String, EmulatorError> {
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -2252,8 +2271,9 @@ impl CatalogStore {
             return Err(error.into());
         }
         let provider = SnowflakeTable::new(path, columns, properties).await?;
-        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
-        Ok(())
+        schema_provider
+            .register_table(key.clone(), Arc::new(provider) as Arc<dyn TableProvider>)?;
+        Ok(key)
     }
 
     async fn prepare_clone(
@@ -3010,7 +3030,7 @@ impl CatalogStore {
         columns: Vec<DeclaredColumn>,
         properties: TableProperties,
         or_replace: bool,
-    ) -> Result<(), EmulatorError> {
+    ) -> Result<String, EmulatorError> {
         if normalize(schema) == "information_schema" {
             return Err(EmulatorError::Unsupported(
                 "INFORMATION_SCHEMA is read-only".to_string(),
@@ -3050,8 +3070,11 @@ impl CatalogStore {
         create_delta_table(&path, &columns, &key).await?;
         write_schema_sidecar(&path, &columns, &properties)?;
         let provider = SnowflakeTable::new(path, columns, properties).await?;
-        schema_provider.register_table(key, Arc::new(provider) as Arc<dyn TableProvider>)?;
-        Ok(())
+        schema_provider
+            .register_table(key.clone(), Arc::new(provider) as Arc<dyn TableProvider>)?;
+        // The key the object was created under: a caller that writes into the
+        // table afterwards must use it, because it is not always the folded name.
+        Ok(key)
     }
 
     pub async fn create_table_from_batches(
@@ -3066,18 +3089,23 @@ impl CatalogStore {
     ) -> Result<(), EmulatorError> {
         // The table is registered first and populated afterwards so that a write
         // failure can be rolled back instead of leaving a half-built table behind.
-        self.create_table(
-            database,
-            schema,
-            table,
-            columns.clone(),
-            properties.clone(),
-            or_replace,
-        )
-        .await?;
-        let path = self.table_path(database, schema, table);
+        // `create_table` decides the storage key, so the write and the rollback use
+        // the key it returns: a name whose folded key another spelling holds is
+        // created at its own key, and writing to the folded one would land in the
+        // other object's directory.
+        let key = self
+            .create_table(
+                database,
+                schema,
+                table,
+                columns.clone(),
+                properties.clone(),
+                or_replace,
+            )
+            .await?;
+        let path = self.table_path(database, schema, &key);
         if let Err(error) = write_batches(&path, &columns, &batches).await {
-            let _ = self.drop_table(database, schema, table).await;
+            let _ = self.drop_table(database, schema, &key).await;
             return Err(error);
         }
         Ok(())
@@ -3189,11 +3217,15 @@ impl CatalogStore {
     pub fn stored_display(&self, database: &str, schema: &str, key: &str) -> Option<String> {
         let path = self.table_path(database, schema, key);
         if let Some((_, properties)) = read_table_sidecar(&path) {
-            return Some(
-                properties
-                    .display_name
-                    .unwrap_or_else(|| crate::model::types::snowflake_name(key)),
-            );
+            return Some(match properties.display_name {
+                Some(display) => display,
+                // An unquoted `CREATE` records no display; the upper-cased key is
+                // what a live account reports for it. A *collision* key must not be
+                // reported that way — it carries a digest no statement wrote — so
+                // it is left unknown, and the caller keeps its own spelling.
+                None if key.contains('~') => return None,
+                None => crate::model::types::snowflake_name(key),
+            });
         }
         ViewDefinition::read(&path).map(|definition| definition.name)
     }

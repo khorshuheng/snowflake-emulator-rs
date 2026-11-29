@@ -652,8 +652,15 @@ impl CatalogStore {
         let (directory, file_format, file_type_stated) = if reference.is_user() {
             (self.user_stage_dir(user), StageFileFormat::default(), false)
         } else if reference.is_table() {
-            let table = reference.table_name();
-            self.lookup_table_provider(&reference.database, &reference.schema, table)
+            // The table's own storage key: two tables whose names differ only by
+            // case have separate staging areas, and the reference is text the
+            // planner never sees.
+            let table = self.resolve_storage_key(
+                &reference.database,
+                &reference.schema,
+                reference.table_name(),
+            );
+            self.lookup_table_provider(&reference.database, &reference.schema, &table)
                 .await
                 .ok_or_else(|| {
                     EmulatorError::ObjectNotFound(format!(
@@ -662,7 +669,7 @@ impl CatalogStore {
                     ))
                 })?;
             (
-                self.table_stage_dir(&reference.database, &reference.schema, table),
+                self.table_stage_dir(&reference.database, &reference.schema, &table),
                 StageFileFormat::default(),
                 false,
             )

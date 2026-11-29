@@ -634,3 +634,88 @@ async fn a_declared_spelling_beats_a_colliding_table() {
         vec![vec!["5".to_string()]]
     );
 }
+
+/// A qualified reference reaches the table its own spelling names.
+///
+/// The rewrite that points a colliding reference at its storage key reads the
+/// *last* part of a name: matching the first part would match `PUBLIC`, leave the
+/// reference folded, and silently read the other object.
+#[tokio::test]
+async fn a_qualified_reference_reaches_its_own_table() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness.exec("INSERT INTO \"MiXeD\" VALUES (1)").await;
+    harness.exec("CREATE TABLE MIXED (i INTEGER)").await;
+    harness.exec("INSERT INTO PUBLIC.MIXED VALUES (2)").await;
+
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM PUBLIC.MIXED").await),
+        vec![vec!["2".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM EMULATOR_DB.PUBLIC.MIXED").await),
+        vec![vec!["2".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT * FROM EMULATOR_DB.PUBLIC.\"MiXeD\"")
+                .await
+        ),
+        vec![vec!["1".to_string()]]
+    );
+}
+
+/// A `CREATE` into a colliding name allocates before it looks for an existing
+/// object, so `IF NOT EXISTS`, `OR REPLACE` and `… AS SELECT` act on the object
+/// the statement spells and not on the other spelling's.
+#[tokio::test]
+async fn a_create_into_a_colliding_name_acts_on_its_own_object() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE \"MiXeD\" (i INTEGER)").await;
+    harness.exec("INSERT INTO \"MiXeD\" VALUES (1)").await;
+
+    // `IF NOT EXISTS` creates the second spelling instead of reporting success.
+    harness
+        .exec("CREATE TABLE IF NOT EXISTS MIXED (i INTEGER, j INTEGER)")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SHOW COLUMNS IN TABLE MIXED").await).len(),
+        2
+    );
+    assert_eq!(
+        rows(&harness.exec("SHOW COLUMNS IN TABLE \"MiXeD\"").await).len(),
+        1
+    );
+
+    // A CTAS writes into its own table, which is not the folded key's directory.
+    harness.exec("CREATE TABLE \"LosA\" (i INTEGER)").await;
+    harness.exec("INSERT INTO \"LosA\" VALUES (1)").await;
+    harness.exec("CREATE TABLE LOSA AS SELECT 2 AS i").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"LosA\"").await),
+        vec![vec!["1".to_string()]],
+        "the other spelling keeps its rows"
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM LOSA").await),
+        vec![vec!["2".to_string()]]
+    );
+
+    // `OR REPLACE` replaces the spelled object and leaves the other alone.
+    harness
+        .exec("CREATE OR REPLACE TABLE MIXED (k INTEGER)")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM MIXED").await),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM \"MiXeD\"").await),
+        vec![vec!["1".to_string()]]
+    );
+}
