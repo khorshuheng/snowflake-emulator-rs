@@ -368,6 +368,12 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             {
                 return Some(rewritten);
             }
+            // `TO_DATE(variant)` is the same conversion as `variant::DATE`: a
+            // VARIANT holding a string "is a string conversion"
+            // [docs: `functions/to_date`], which the cast functions already do.
+            if let Some(rewritten) = date_of_variant_argument(function, context) {
+                return Some(rewritten);
+            }
             let elements = array_udf::element_args(&name)?;
             let mut function = function.clone();
             let args = match &mut function.args {
@@ -404,16 +410,27 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             json_access_expr((**root).clone(), segments)
         }
         Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
+            kind,
             expr: inner,
             data_type,
             ..
-        } => {
+        } if matches!(
+            kind,
+            CastKind::Cast | CastKind::DoubleColon | CastKind::TryCast | CastKind::SafeCast
+        ) =>
+        {
+            // A `TRY_CAST` row that cannot be converted is NULL where the strict
+            // cast raises [docs: `functions/try_cast`], so it becomes the
+            // `sf_try_cast_*` spelling of the same conversion.
+            let try_cast = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
             // `CAST(x AS ARRAY)` / `x::ARRAY` is a documented way to validate a
             // semi-structured document, and `ARRAY` has no Arrow equivalent.
             // The assertion helpers keep the canonical text and raise on a
             // document of the wrong shape.
             if let Some(function) = container_cast_function(data_type) {
+                if try_cast {
+                    return None;
+                }
                 return Some(json_udf_expr(function, vec![(**inner).clone()]));
             }
             if is_variant_cast(data_type) {
@@ -444,16 +461,22 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             // written with, which `dt_rewrite` keeps in `TO_TIMESTAMP_TZ` and the
             // timezone layer reads back as a hidden column.
             if let Some(function) = offset_timestamp_function(data_type) {
+                if try_cast {
+                    return None;
+                }
                 return Some(json_udf_expr(function, vec![text]));
             }
             // Bare Snowflake type names map to dedicated functions: DataFusion
             // does not know `NUMBER`, and distinct function names also keep
             // projections of the same expression uniquely named.
-            if let Some(expression) = decimal_cast_expr(data_type, inner) {
+            if let Some(expression) = decimal_cast_expr(data_type, inner, try_cast) {
                 return Some(expression);
             }
-            if let Some(function) = variant_cast_function(data_type) {
+            if let Some(function) = variant_cast_function(data_type, try_cast) {
                 return Some(json_udf_expr(function, vec![(**inner).clone()]));
+            }
+            if try_cast {
+                return None;
             }
             let data_type = variant_cast_target(data_type)?;
             Some(Expr::Cast {
@@ -680,7 +703,7 @@ fn numeric_type_parts(data_type: &SqlDataType) -> Option<(Option<u64>, Option<u6
 /// `NUMBER(p,s)` with an explicit scale keeps exact precision through
 /// `sf_cast_decimal`, whose return type is derived from the literal arguments.
 /// The value argument is the variant itself: the conversion reads the document.
-fn decimal_cast_expr(data_type: &SqlDataType, value: &Expr) -> Option<Expr> {
+fn decimal_cast_expr(data_type: &SqlDataType, value: &Expr, try_cast: bool) -> Option<Expr> {
     let (precision, scale) = numeric_type_parts(data_type)?;
     if precision.is_none() && scale.is_none() {
         return None;
@@ -688,7 +711,11 @@ fn decimal_cast_expr(data_type: &SqlDataType, value: &Expr) -> Option<Expr> {
     let precision = precision.unwrap_or(crate::model::types::MAX_PRECISION as u64);
     let scale = scale.unwrap_or(0);
     Some(json_udf_expr(
-        "sf_cast_decimal",
+        if try_cast {
+            "sf_try_cast_decimal"
+        } else {
+            "sf_cast_decimal"
+        },
         vec![
             value.clone(),
             int_literal(precision as i64),
@@ -722,39 +749,50 @@ fn offset_timestamp_function(data_type: &SqlDataType) -> Option<&'static str> {
 }
 
 /// Dedicated function for a Snowflake cast target that DataFusion cannot plan.
-fn variant_cast_function(data_type: &SqlDataType) -> Option<&'static str> {
+fn variant_cast_function(data_type: &SqlDataType, try_cast: bool) -> Option<&'static str> {
+    let (strict, lenient) = variant_cast_functions(data_type)?;
+    Some(if try_cast { lenient } else { strict })
+}
+
+/// The strict and `TRY_` spellings of a variant cast target's conversion.
+fn variant_cast_functions(data_type: &SqlDataType) -> Option<(&'static str, &'static str)> {
+    const NUMBER: (&str, &str) = ("sf_cast_number", "sf_try_cast_number");
+    const DOUBLE: (&str, &str) = ("sf_cast_double", "sf_try_cast_double");
+    const INTEGER: (&str, &str) = ("sf_cast_integer", "sf_try_cast_integer");
+    const BOOLEAN: (&str, &str) = ("sf_cast_boolean", "sf_try_cast_boolean");
+    const DATE: (&str, &str) = ("sf_cast_date", "sf_try_cast_date");
+    const TIME: (&str, &str) = ("sf_cast_time", "sf_try_cast_time");
+    const TIMESTAMP: (&str, &str) = ("sf_cast_timestamp", "sf_try_cast_timestamp");
     // Bare `NUMBER` (no arguments) is a dedicated function; with arguments it
     // is handled by `decimal_cast_expr`. Accept both the `Custom` form and the
     // `Numeric` form that `num_rewrite` normalises to.
     if let Some((precision, scale)) = numeric_type_parts(data_type) {
-        return (precision.is_none() && scale.is_none()).then_some("sf_cast_number");
+        return (precision.is_none() && scale.is_none()).then_some(NUMBER);
     }
     match data_type {
         SqlDataType::Custom(name, arguments) => match name.to_string().to_uppercase().as_str() {
-            "NUMBER" | "DECIMAL" | "NUMERIC" if arguments.is_empty() => Some("sf_cast_number"),
-            "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => Some("sf_cast_double"),
-            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
-                Some("sf_cast_integer")
-            }
-            "BOOLEAN" => Some("sf_cast_boolean"),
-            "DATE" => Some("sf_cast_date"),
-            "TIME" => Some("sf_cast_time"),
-            "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => Some("sf_cast_timestamp"),
+            "NUMBER" | "DECIMAL" | "NUMERIC" if arguments.is_empty() => Some(NUMBER),
+            "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" => Some(DOUBLE),
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => Some(INTEGER),
+            "BOOLEAN" => Some(BOOLEAN),
+            "DATE" => Some(DATE),
+            "TIME" => Some(TIME),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => Some(TIMESTAMP),
             _ => None,
         },
         SqlDataType::Double(_) | SqlDataType::DoublePrecision | SqlDataType::Float(_) => {
-            Some("sf_cast_double")
+            Some(DOUBLE)
         }
         SqlDataType::TinyInt(_)
         | SqlDataType::SmallInt(_)
         | SqlDataType::Int(_)
         | SqlDataType::Integer(_)
         | SqlDataType::BigInt(_)
-        | SqlDataType::MediumInt(_) => Some("sf_cast_integer"),
-        SqlDataType::Boolean | SqlDataType::Bool => Some("sf_cast_boolean"),
-        SqlDataType::Date => Some("sf_cast_date"),
-        SqlDataType::Time(..) => Some("sf_cast_time"),
-        SqlDataType::Timestamp(..) | SqlDataType::TimestampNtz(_) => Some("sf_cast_timestamp"),
+        | SqlDataType::MediumInt(_) => Some(INTEGER),
+        SqlDataType::Boolean | SqlDataType::Bool => Some(BOOLEAN),
+        SqlDataType::Date => Some(DATE),
+        SqlDataType::Time(..) => Some(TIME),
+        SqlDataType::Timestamp(..) | SqlDataType::TimestampNtz(_) => Some(TIMESTAMP),
         _ => None,
     }
 }
@@ -883,6 +921,35 @@ fn text_of_variant_argument(
     };
     *value = json_udf_expr("sf_json_text", vec![value.clone()]);
     Some(Expr::Function(rewritten))
+}
+
+/// `TO_DATE(variant)` / `DATE(variant)` / `TRY_TO_DATE(variant)` → the variant
+/// cast to `DATE`, which is the same conversion.
+///
+/// `functions/to_date` states a format only for a string expression, and what a
+/// format would mean for a variant is unstated, so only the one-argument form is
+/// rewritten. `TRY_TO_DATE` keeps its tolerance: a value that cannot be
+/// converted is NULL rather than an error.
+fn date_of_variant_argument(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) -> Option<Expr> {
+    let name = function.name.0.last()?.as_ident()?;
+    let conversion = match name.value.to_ascii_uppercase().as_str() {
+        "TO_DATE" | "DATE" => "sf_cast_date",
+        "TRY_TO_DATE" => "sf_try_cast_date",
+        _ => return None,
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = list.args.as_slice() else {
+        return None;
+    };
+    if !is_variant_expression(value, context) {
+        return None;
+    }
+    Some(json_udf_expr(conversion, vec![value.clone()]))
 }
 
 /// `OBJECT_CONSTRUCT`'s key arguments must be `VARCHAR`.

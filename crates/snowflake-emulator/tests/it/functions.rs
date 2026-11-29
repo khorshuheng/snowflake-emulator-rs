@@ -515,6 +515,84 @@ async fn to_char_rejects_an_unsupported_binary_format() {
     }
 }
 
+/// A VARIANT converts to DATE through the string inside it: "For a VARIANT
+/// expression: If the VARIANT contains a string, a string conversion is
+/// performed" [docs: `functions/to_date`], and a string conversion accepts a
+/// timestamp and keeps its date part. `TRY_CAST`/`TRY_TO_DATE` differ only in
+/// what an unconvertible value answers.
+const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
+    ("SELECT '2030-01-01 00:00:00'::DATE", "2030-01-01"),
+    (
+        "SELECT PARSE_JSON('\"2030-01-01 00:00:00\"')::DATE",
+        "2030-01-01",
+    ),
+    (
+        "SELECT CAST(PARSE_JSON('\"2030-01-01 00:00:00\"') AS DATE)",
+        "2030-01-01",
+    ),
+    (
+        "SELECT TO_DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
+        "2030-01-01",
+    ),
+    ("SELECT DATE(PARSE_JSON('\"2030-01-01\"'))", "2030-01-01"),
+    (
+        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
+        "2030-01-01",
+    ),
+    (
+        "SELECT TRY_CAST(PARSE_JSON('\"2030-01-01 00:00:00\"') AS DATE)",
+        "2030-01-01",
+    ),
+    // A string holding an integer is an epoch reading, as it is for a VARCHAR.
+    (
+        "SELECT CAST(PARSE_JSON('\"31536000\"') AS DATE)",
+        "1971-01-01",
+    ),
+    // A value that cannot be converted is NULL for the `TRY_` spelling and an
+    // error for the strict one; a JSON null is SQL NULL either way.
+    ("SELECT TRY_CAST(PARSE_JSON('\"not a date\"') AS DATE)", ""),
+    ("SELECT TRY_TO_DATE(PARSE_JSON('\"not a date\"'))", ""),
+    ("SELECT CAST(PARSE_JSON('null') AS DATE)", ""),
+    // A JSON *number* is not a date: only a string is a documented reading
+    // inside a VARIANT.
+    ("SELECT TRY_CAST(PARSE_JSON('1') AS DATE)", ""),
+    // The other `TRY_CAST` targets take the same path.
+    (
+        "SELECT TRY_CAST(PARSE_JSON('\"1.5\"') AS NUMBER(5,2))",
+        "1.50",
+    ),
+    ("SELECT TRY_CAST(PARSE_JSON('\"abc\"') AS INTEGER)", ""),
+    (
+        "SELECT TO_CHAR(TRY_CAST(PARSE_JSON('\"2030-01-01\"') AS TIMESTAMP), 'YYYY-MM-DD')",
+        "2030-01-01",
+    ),
+];
+
+#[tokio::test]
+async fn variant_to_date() {
+    let mut harness = harness().await;
+    check(&mut harness, VARIANT_TO_DATE_CASES).await;
+}
+
+/// The strict cast answers a JSON number with the error live raises.
+#[tokio::test]
+async fn variant_number_has_no_date_reading() {
+    let mut harness = harness().await;
+    let error = match harness
+        .try_exec("SELECT CAST(PARSE_JSON('1') AS DATE)")
+        .await
+    {
+        Ok(result) => panic!("the cast was accepted, returned {:?}", rows(&result)),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Failed to cast variant value 1 to DATE"),
+        "{error}"
+    );
+}
+
 /// `test_to_binary` from `test_string_functions.py`.
 const TO_BINARY_CASES: &[(&str, &str)] = &[
     ("SELECT HEX_ENCODE(TO_BINARY('414243'))", "414243"),

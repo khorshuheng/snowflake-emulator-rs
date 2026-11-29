@@ -190,10 +190,15 @@ argument wins over the integer-string epoch rule (a digit string parsed with
 
 **`TO_DATE(x[, format])` / `DATE(x[, format])`** → DATE [docs]:
 
-- string: parsed (default `DATE_INPUT_FORMAT = AUTO`);
+- string: parsed (default `DATE_INPUT_FORMAT = AUTO`), and a string in timestamp
+  format keeps its date part — "The TO_DATE function accepts TIMESTAMP values
+  and strings in TIMESTAMP format, but discards the time information" [docs];
 - timestamp: date portion;
-- `VARIANT`: string / date / JSON null (VARIANT support is the JSON layer's,
-  out of scope here [code]);
+- `VARIANT`: the string inside it, by the string rules above — "If the VARIANT
+  contains a string, a string conversion is performed" [docs] — with a JSON
+  null → NULL and any other document a conversion error. The conversion itself
+  is the JSON layer's `::DATE` cast, which these calls are rewritten into
+  (`docs/semi-structured-types.md`);
 - string that *contains an integer*: interpreted by **magnitude** as
   seconds `< 31536000000`, milliseconds `≥ 31536000000`, microseconds
   `≥ 31536000000000`, nanoseconds `≥ 31536000000000000`, each measured from the

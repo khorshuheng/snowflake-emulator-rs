@@ -1681,17 +1681,7 @@ fn convert_to_date(
                     })?;
                 return Ok(Some(parsed.wallclock.date()));
             }
-            if let Ok(integer) = text.trim().parse::<i64>() {
-                let unit = EpochUnit::from_magnitude(integer);
-                let (seconds, _) = unit.split(integer);
-                return Ok(Some(
-                    DateTime::from_timestamp(seconds, 0)
-                        .map(|value| value.naive_utc().date())
-                        .ok_or_else(|| conversion_error(&text, "DATE"))?,
-                ));
-            }
-            parse_date(&text)
-                .or_else(|| parse_timestamp(&text).map(|(value, _)| value.date()))
+            auto_date(&text)
                 .map(Some)
                 .ok_or_else(|| conversion_error(&text, "DATE"))
         }
@@ -2144,6 +2134,23 @@ fn conversion_error(text: &str, target: &str) -> DataFusionError {
     DataFusionError::Execution(format!(
         "cannot parse '{text}' as {target} (TIMESTAMP/DATE input formats are AUTO only)"
     ))
+}
+
+/// AUTO date parsing for a string, which is what `TO_DATE` applies to a VARCHAR
+/// and, through the string conversion, to the string inside a VARIANT.
+///
+/// A timestamp string keeps its date part: "The TO_DATE function accepts
+/// TIMESTAMP values and strings in TIMESTAMP format, but discards the time
+/// information" [docs: `functions/to_date`]. A string holding an integer is an
+/// epoch reading whose unit the magnitude selects [docs:
+/// `functions/to_date#usage-notes`].
+pub(super) fn auto_date(text: &str) -> Option<NaiveDate> {
+    if let Ok(integer) = text.trim().parse::<i64>() {
+        let unit = EpochUnit::from_magnitude(integer);
+        let (seconds, _) = unit.split(integer);
+        return DateTime::from_timestamp(seconds, 0).map(|value| value.naive_utc().date());
+    }
+    parse_date(text).or_else(|| parse_timestamp(text).map(|(value, _)| value.date()))
 }
 
 fn parse_date(text: &str) -> Option<NaiveDate> {

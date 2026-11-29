@@ -97,6 +97,16 @@ pub enum JsonFunction {
     CastDate,
     CastTimestamp,
     CastTime,
+    /// The `TRY_CAST` spelling of the casts above: a value that cannot be
+    /// converted is NULL instead of an error [docs: `functions/try_cast`].
+    TryCastNumber,
+    TryCastDecimal,
+    TryCastDouble,
+    TryCastInteger,
+    TryCastBoolean,
+    TryCastDate,
+    TryCastTimestamp,
+    TryCastTime,
 }
 
 impl JsonFunction {
@@ -158,7 +168,34 @@ impl JsonFunction {
             Self::CastDate => "sf_cast_date",
             Self::CastTimestamp => "sf_cast_timestamp",
             Self::CastTime => "sf_cast_time",
+            Self::TryCastNumber => "sf_try_cast_number",
+            Self::TryCastDecimal => "sf_try_cast_decimal",
+            Self::TryCastDouble => "sf_try_cast_double",
+            Self::TryCastInteger => "sf_try_cast_integer",
+            Self::TryCastBoolean => "sf_try_cast_boolean",
+            Self::TryCastDate => "sf_try_cast_date",
+            Self::TryCastTimestamp => "sf_try_cast_timestamp",
+            Self::TryCastTime => "sf_try_cast_time",
         }
+    }
+
+    /// The cast this function performs, whether or not it is the `TRY_` form.
+    fn cast_base(self) -> Self {
+        match self {
+            Self::TryCastNumber => Self::CastNumber,
+            Self::TryCastDecimal => Self::CastDecimal,
+            Self::TryCastDouble => Self::CastDouble,
+            Self::TryCastInteger => Self::CastInteger,
+            Self::TryCastBoolean => Self::CastBoolean,
+            Self::TryCastDate => Self::CastDate,
+            Self::TryCastTimestamp => Self::CastTimestamp,
+            Self::TryCastTime => Self::CastTime,
+            other => other,
+        }
+    }
+
+    fn is_try_cast(self) -> bool {
+        self != self.cast_base()
     }
 }
 
@@ -249,7 +286,7 @@ impl ScalarUDFImpl for JsonUdf {
         &self,
         args: datafusion::logical_expr::ReturnFieldArgs,
     ) -> Result<Arc<datafusion::arrow::datatypes::Field>> {
-        if self.function == JsonFunction::CastDecimal
+        if self.function.cast_base() == JsonFunction::CastDecimal
             && let (Some(precision), Some(scale)) = (
                 args.scalar_arguments.get(1).and_then(|value| *value),
                 args.scalar_arguments.get(2).and_then(|value| *value),
@@ -277,7 +314,7 @@ impl ScalarUDFImpl for JsonUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(match self.function {
+        Ok(match self.function.cast_base() {
             JsonFunction::FlatSeq | JsonFunction::FlatIndex => DataType::Int64,
             JsonFunction::IsObject
             | JsonFunction::IsArray
@@ -830,7 +867,7 @@ impl ScalarUDFImpl for JsonUdf {
                 })?;
                 Ok(ColumnarValue::Array(column))
             }
-            JsonFunction::CastDecimal => {
+            JsonFunction::CastDecimal | JsonFunction::TryCastDecimal => {
                 // The declared return type is the authority: it is derived from
                 // the literal precision/scale by `return_field_from_args`.
                 let (precision, scale) = match args.return_field.data_type() {
@@ -844,21 +881,16 @@ impl ScalarUDFImpl for JsonUdf {
                         "NUMBER precision and scale must be constants".to_string(),
                     ));
                 }
+                let try_cast = self.function.is_try_cast();
                 let mut values: Vec<Option<i128>> = Vec::with_capacity(length);
                 for index in 0..length {
                     let Some(argument) = variant_argument(&arrays[0], index)? else {
                         values.push(None);
                         continue;
                     };
-                    let text = argument.number_text("FIXED")?;
-                    let value = text.and_then(|text| parse_decimal(text, scale, precision));
-                    if text.is_some() && value.is_none() {
-                        return Err(EmulatorError::variant_cast_datafusion(
-                            &argument.raw,
-                            "FIXED",
-                        ));
-                    }
-                    values.push(value);
+                    values.push(row_value(try_cast, || {
+                        decimal_value(&argument, precision, scale)
+                    })?);
                 }
                 let array = datafusion::arrow::array::Decimal128Array::from(values)
                     .with_precision_and_scale(precision, scale as i8)
@@ -871,7 +903,15 @@ impl ScalarUDFImpl for JsonUdf {
             | JsonFunction::CastBoolean
             | JsonFunction::CastDate
             | JsonFunction::CastTime
-            | JsonFunction::CastTimestamp => {
+            | JsonFunction::CastTimestamp
+            | JsonFunction::TryCastNumber
+            | JsonFunction::TryCastDouble
+            | JsonFunction::TryCastInteger
+            | JsonFunction::TryCastBoolean
+            | JsonFunction::TryCastDate
+            | JsonFunction::TryCastTime
+            | JsonFunction::TryCastTimestamp => {
+                let try_cast = self.function.is_try_cast();
                 let mut numbers = Vec::with_capacity(length);
                 let mut floats = Vec::with_capacity(length);
                 let mut integers = Vec::with_capacity(length);
@@ -881,7 +921,7 @@ impl ScalarUDFImpl for JsonUdf {
                 let mut times = Vec::with_capacity(length);
                 for index in 0..length {
                     let Some(argument) = variant_argument(&arrays[0], index)? else {
-                        match self.function {
+                        match self.function.cast_base() {
                             JsonFunction::CastNumber => numbers.push(None),
                             JsonFunction::CastDouble => floats.push(None),
                             JsonFunction::CastInteger => integers.push(None),
@@ -892,138 +932,31 @@ impl ScalarUDFImpl for JsonUdf {
                         }
                         continue;
                     };
-                    match self.function {
+                    match self.function.cast_base() {
                         JsonFunction::CastNumber => {
-                            let text = argument.number_text("FIXED")?;
-                            let value = text.and_then(parse_number);
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "FIXED",
-                                ));
-                            }
-                            numbers.push(value);
+                            numbers.push(row_value(try_cast, || number_value(&argument))?);
                         }
                         JsonFunction::CastDouble => {
-                            let text = argument.number_text("REAL")?;
-                            let value = text.and_then(|text| text.trim().parse::<f64>().ok());
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "REAL",
-                                ));
-                            }
-                            floats.push(value);
+                            floats.push(row_value(try_cast, || double_value(&argument))?);
                         }
                         JsonFunction::CastInteger => {
-                            let text = argument.number_text("FIXED")?;
-                            let value = match text.and_then(|text| text.trim().parse::<f64>().ok())
-                            {
-                                Some(value)
-                                    if value >= i64::MIN as f64 && value <= i64::MAX as f64 =>
-                                {
-                                    Some(value.round() as i64)
-                                }
-                                Some(value) => {
-                                    return Err(DataFusionError::Execution(format!(
-                                        "Numeric value '{value}' is out of range for an integer"
-                                    )));
-                                }
-                                None => None,
-                            };
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "FIXED",
-                                ));
-                            }
-                            integers.push(value);
+                            integers.push(row_value(try_cast, || integer_value(&argument))?);
                         }
                         JsonFunction::CastBoolean => {
-                            let value = match &argument.value {
-                                VariantValue::Bool(value) => Some(*value),
-                                _ => {
-                                    let text = argument.scalar_text("BOOLEAN")?;
-                                    // A number reads as zero/non-zero
-                                    // (`functions/to_boolean`).
-                                    let value = text.and_then(|text| {
-                                        match text.trim().to_ascii_lowercase().as_str() {
-                                            "true" | "1" => Some(true),
-                                            "false" | "0" => Some(false),
-                                            _ => text
-                                                .trim()
-                                                .parse::<f64>()
-                                                .ok()
-                                                .map(|value| value != 0.0),
-                                        }
-                                    });
-                                    if text.is_some() && value.is_none() {
-                                        return Err(EmulatorError::variant_cast_datafusion(
-                                            &argument.raw,
-                                            "BOOLEAN",
-                                        ));
-                                    }
-                                    value
-                                }
-                            };
-                            booleans.push(value);
+                            booleans.push(row_value(try_cast, || boolean_value(&argument))?);
                         }
                         JsonFunction::CastDate => {
-                            // A variant date comes out of a *string* only: live
-                            // refuses a JSON number (`Failed to cast variant value
-                            // 1 to DATE`).
-                            let text = argument.scalar_text("DATE")?;
-                            let value = text.and_then(|text| {
-                                chrono::NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()
-                            });
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "DATE",
-                                ));
-                            }
-                            dates.push(value.map(|date| {
-                                (date
-                                    - chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                                        .expect("epoch date"))
-                                .num_days() as i32
-                            }));
+                            dates.push(row_value(try_cast, || date_value(&argument))?);
                         }
                         JsonFunction::CastTime => {
-                            // TIME converts from a variant *string* only, like
-                            // DATE: live refuses a number.
-                            let text = argument.scalar_text("TIME")?;
-                            let value = text.and_then(parse_time_nanos);
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "TIME",
-                                ));
-                            }
-                            times.push(value);
+                            times.push(row_value(try_cast, || time_value(&argument))?);
                         }
                         _ => {
-                            let text = argument.scalar_text("TIMESTAMP_NTZ")?;
-                            // A JSON number is an epoch reading; a string is a
-                            // timestamp (`functions/to_timestamp`, usage notes).
-                            let value = text.and_then(|text| {
-                                if argument.is_number() {
-                                    parse_epoch_micros(text)
-                                } else {
-                                    parse_timestamp_micros(text)
-                                }
-                            });
-                            if text.is_some() && value.is_none() {
-                                return Err(EmulatorError::variant_cast_datafusion(
-                                    &argument.raw,
-                                    "TIMESTAMP_NTZ",
-                                ));
-                            }
-                            timestamps.push(value);
+                            timestamps.push(row_value(try_cast, || timestamp_value(&argument))?);
                         }
                     }
                 }
-                let array: ArrayRef = match self.function {
+                let array: ArrayRef = match self.function.cast_base() {
                     JsonFunction::CastNumber => Arc::new(
                         datafusion::arrow::array::Decimal128Array::from(numbers)
                             .with_precision_and_scale(crate::model::types::MAX_PRECISION, 0)
@@ -1571,6 +1504,156 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
     Ok(Some(VariantArgument { value, raw }))
 }
 
+/// One row of a `CAST`/`TRY_CAST` pair: a failing `TRY_CAST` row is NULL rather
+/// than an error [docs: `functions/try_cast`], and the strict cast raises the
+/// error unchanged.
+fn row_value<T>(try_cast: bool, convert: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+    match convert() {
+        Ok(value) => Ok(value),
+        Err(_) if try_cast => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `CAST(variant AS NUMBER)` — a number, or the text that reads as one
+/// [docs: `functions/to_number`].
+fn number_value(argument: &VariantArgument) -> Result<Option<i128>> {
+    let text = argument.number_text("FIXED")?;
+    let value = text.and_then(parse_number);
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "FIXED",
+        ));
+    }
+    Ok(value)
+}
+
+fn double_value(argument: &VariantArgument) -> Result<Option<f64>> {
+    let text = argument.number_text("REAL")?;
+    let value = text.and_then(|text| text.trim().parse::<f64>().ok());
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "REAL",
+        ));
+    }
+    Ok(value)
+}
+
+fn integer_value(argument: &VariantArgument) -> Result<Option<i64>> {
+    let text = argument.number_text("FIXED")?;
+    let value = match text.and_then(|text| text.trim().parse::<f64>().ok()) {
+        Some(value) if value >= i64::MIN as f64 && value <= i64::MAX as f64 => {
+            Some(value.round() as i64)
+        }
+        Some(value) => {
+            return Err(DataFusionError::Execution(format!(
+                "Numeric value '{value}' is out of range for an integer"
+            )));
+        }
+        None => None,
+    };
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "FIXED",
+        ));
+    }
+    Ok(value)
+}
+
+fn boolean_value(argument: &VariantArgument) -> Result<Option<bool>> {
+    match &argument.value {
+        VariantValue::Bool(value) => Ok(Some(*value)),
+        _ => {
+            let text = argument.scalar_text("BOOLEAN")?;
+            // A number reads as zero/non-zero (`functions/to_boolean`).
+            let value = text.and_then(|text| match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => text.trim().parse::<f64>().ok().map(|value| value != 0.0),
+            });
+            if text.is_some() && value.is_none() {
+                return Err(EmulatorError::variant_cast_datafusion(
+                    &argument.raw,
+                    "BOOLEAN",
+                ));
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// `CAST(variant AS DATE)` — a variant date comes out of a *string*: live
+/// refuses a JSON number (`Failed to cast variant value 1 to DATE`), and the
+/// string is converted by the rules `functions/to_date` states for a VARCHAR,
+/// because a VARIANT containing a string *is* a string conversion.
+fn date_value(argument: &VariantArgument) -> Result<Option<i32>> {
+    if argument.is_number() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "DATE",
+        ));
+    }
+    let Some(text) = argument.scalar_text("DATE")? else {
+        return Ok(None);
+    };
+    super::dt_udf::auto_date(text)
+        .map(|date| {
+            (date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch date")).num_days()
+                as i32
+        })
+        .ok_or_else(|| EmulatorError::variant_cast_datafusion(&argument.raw, "DATE"))
+        .map(Some)
+}
+
+fn time_value(argument: &VariantArgument) -> Result<Option<i64>> {
+    // TIME converts from a variant *string* only, like DATE: live refuses a
+    // number.
+    let text = argument.scalar_text("TIME")?;
+    let value = text.and_then(parse_time_nanos);
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "TIME",
+        ));
+    }
+    Ok(value)
+}
+
+fn timestamp_value(argument: &VariantArgument) -> Result<Option<i64>> {
+    let text = argument.scalar_text("TIMESTAMP_NTZ")?;
+    // A JSON number is an epoch reading; a string is a timestamp
+    // (`functions/to_timestamp`, usage notes).
+    let value = text.and_then(|text| {
+        if argument.is_number() {
+            parse_epoch_micros(text)
+        } else {
+            parse_timestamp_micros(text)
+        }
+    });
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "TIMESTAMP_NTZ",
+        ));
+    }
+    Ok(value)
+}
+
+fn decimal_value(argument: &VariantArgument, precision: u8, scale: u8) -> Result<Option<i128>> {
+    let text = argument.number_text("FIXED")?;
+    let value = text.and_then(|text| parse_decimal(text, scale, precision));
+    if text.is_some() && value.is_none() {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "FIXED",
+        ));
+    }
+    Ok(value)
+}
+
 /// A time read out of a variant string: `HH:MM`, `HH:MM:SS`, and a fractional
 /// second, which is what `TO_TIME`'s AUTO format accepts.
 fn parse_time_nanos(text: &str) -> Option<i64> {
@@ -2070,6 +2153,14 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::CastDate,
         JsonFunction::CastTime,
         JsonFunction::CastTimestamp,
+        JsonFunction::TryCastNumber,
+        JsonFunction::TryCastDecimal,
+        JsonFunction::TryCastDouble,
+        JsonFunction::TryCastInteger,
+        JsonFunction::TryCastBoolean,
+        JsonFunction::TryCastDate,
+        JsonFunction::TryCastTime,
+        JsonFunction::TryCastTimestamp,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(JsonUdf { function }))
