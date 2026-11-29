@@ -124,6 +124,33 @@ For the same reason a multi-table insert into a `TIMESTAMP_TZ` column needs a
 source that exposes the column's offset — select it with `*`. An explicit column
 list drops the hidden offset, so the shape is refused with a message saying so.
 
+## `UPDATE` with a subquery
+
+The `UPDATE` page allows an expression whose value comes from a subquery, and the
+subquery may read the row being updated:
+
+```sql
+UPDATE customers c SET total = (SELECT SUM(o.amount) FROM orders o WHERE o.cid = c.id)
+```
+
+The Delta update builder evaluates each assignment over the target row alone, so
+a correlated subquery there fails with `No field named "sum(o.amount)"`. The
+statement takes the row-at-a-time path instead — the same one `UPDATE … FROM`
+uses, with the target as the only joined relation — when either holds:
+
+* an assignment holds a correlated subquery, or
+* the predicate holds any subquery at all.
+
+The second is not an optimisation choice: the planner turns a predicate holding a
+subquery into a join above the provider, which leaves the write with an empty
+filter, so the update rewrote **every** row. One Delta commit per matched row is
+the documented cost of the path, and it is what keeps
+`WHERE EXISTS (SELECT … WHERE o.cid = c.id)` matching the rows it names.
+
+`CHECK` constraints are Delta table constraints, so they are enforced on either
+path, and a `NULL` an expression produced for a `NOT NULL` column fails the
+statement before the first write.
+
 ## `UPDATE … FROM`
 
 DataFusion rejects the statement outright, and the Delta `update` builder

@@ -46,7 +46,9 @@ pub enum EmulatorError {
     /// of the same kind answers `002002 (42710)` (see [`EmulatorError::ObjectExists`]).
     #[error("Object '{name}' already exists as {kind}")]
     ObjectExistsAs { name: String, kind: &'static str },
-    #[error("Declared return type '{declared}' is incompatible with actual return type '{actual}'")]
+    #[error(
+        "Declared return type '{declared}' is incompatible with actual return type '{actual}'"
+    )]
     FunctionReturnType { declared: String, actual: String },
     #[error("String '{value}' is too long and would be truncated")]
     TextTooLong { value: String },
@@ -130,7 +132,9 @@ pub enum EmulatorError {
     InvalidIdentifier(String),
     /// `000008 (0A000)`: the client's `MULTI_STATEMENT_COUNT` does not match the
     /// statements the request holds.
-    #[error("Actual statement count {actual} did not match the desired statement count {desired}.")]
+    #[error(
+        "Actual statement count {actual} did not match the desired statement count {desired}."
+    )]
     StatementCount { actual: usize, desired: usize },
     #[error("Cannot determine the current database or schema.")]
     NoNamespace,
@@ -219,6 +223,34 @@ fn is_too_long(error: &DataFusionError) -> bool {
         source = current.source();
     }
     error.to_string().contains(TOO_LONG_MESSAGE)
+}
+
+/// The plan's own refusal of a correlated subquery in a position it cannot
+/// decorrelate into a join.
+///
+/// Live answers `002031 (42601)` "Unsupported subquery type cannot be evaluated"
+/// for each of these: a correlated scalar that cannot be shown to return one row,
+/// a correlated subquery (scalar or set) that carries a `LIMIT`, and a
+/// correlation nested two levels. The clauses this engine *can* decorrelate are
+/// lifted before planning (`engine/correlated_rewrite`), so what is left is the
+/// set live refuses too.
+fn unsupported_subquery(error: &DataFusionError) -> Option<&'static str> {
+    const MESSAGES: &[&str] = &[
+        "Correlated scalar subquery must be aggregated to return at most one row",
+        "Correlated scalar subquery can only be used in Projection, Filter, Aggregate plan nodes",
+        "Correlated scalar subquery in the GROUP BY clause must also be in the aggregate expressions",
+    ];
+    const EXPRESSIONS: &[&str] = &["ScalarSubquery", "InSubquery", "Exists("];
+    let message = error.to_string();
+    if MESSAGES.iter().any(|known| message.contains(known)) {
+        return Some("Unsupported subquery type cannot be evaluated");
+    }
+    if message.contains("Physical plan does not support logical expression")
+        && EXPRESSIONS.iter().any(|kind| message.contains(kind))
+    {
+        return Some("Unsupported subquery type cannot be evaluated");
+    }
+    None
 }
 
 impl EmulatorError {
@@ -394,6 +426,13 @@ impl From<DataFusionError> for EmulatorError {
         // and for an out-of-range exponent such as `'1e40'::NUMBER(38,0)`.
         if let Some(text) = unparseable_numeric(&error.to_string()) {
             return Self::InvalidNumber(text);
+        }
+        if let Some(message) = unsupported_subquery(&error) {
+            return Self::Compile {
+                code: "002031",
+                sql_state: "42601",
+                message: message.to_string(),
+            };
         }
         match error {
             DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {

@@ -32,16 +32,16 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
+use datafusion::logical_expr::{col, lit, Expr as LogicalExpr};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
 
 use crate::catalog::SnowflakeTable;
 use crate::engine::session::Session;
-use crate::engine::{Engine, ExecuteRequest, resolve_table_name};
+use crate::engine::{resolve_table_name, Engine, ExecuteRequest};
 use crate::error::EmulatorError;
-use crate::model::types::{HIDDEN_OFFSET_PREFIX, is_hidden_column};
+use crate::model::types::{is_hidden_column, HIDDEN_OFFSET_PREFIX};
 
 /// One matched target row: how to find it, and the value each assigned column
 /// takes for it.
@@ -92,13 +92,15 @@ pub async fn rows_to_update(
             "UPDATE with a join in the target clause is not supported".to_string(),
         ));
     }
-    let Some(from) = &update.from else {
-        return Err(EmulatorError::Sql(
-            "UPDATE … FROM has no FROM clause".to_string(),
-        ));
-    };
-    let from_tables = match from {
-        UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables) => tables,
+    // A plain `UPDATE … SET c = (correlated subquery)` comes through here too:
+    // the Delta update builder evaluates an assignment over the target row alone,
+    // so a subquery that reads the target is the same problem as a join, and the
+    // same row-at-a-time path answers it. With no `FROM` the joined relation is
+    // the target alone.
+    let from_tables: &[TableWithJoins] = match &update.from {
+        Some(UpdateTableFromKind::BeforeSet(tables))
+        | Some(UpdateTableFromKind::AfterSet(tables)) => tables,
+        None => &[],
     };
     let target_reference = alias
         .as_ref()
