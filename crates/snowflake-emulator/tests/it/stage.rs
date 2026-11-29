@@ -2355,3 +2355,99 @@ async fn file_format_statements_are_read_from_text() {
         .expect_err("PATTERN is not a stage option");
     assert!(pattern.to_string().contains("PATTERN"), "{pattern}");
 }
+
+/// A stage is reported under the spelling it was created with, in every surface
+/// that names it.
+///
+/// Measured on a live account: `CREATE STAGE …."StgMixed"` answers `Stage area
+/// StgMixed successfully created.`, a second one answers `Object
+/// 'SNOWFLAKE_LEARNING_DB.SFEMU_CASE_PROBE."StgMixed"' already exists.`, `CREATE
+/// STAGE IF NOT EXISTS` answers `StgMixed already exists, statement succeeded.`,
+/// `DROP STAGE …."StgMixed"` answers `StgMixed successfully dropped.`, and
+/// `SHOW STAGES` plus `INFORMATION_SCHEMA.STAGES` list `StgMixed` — every surface
+/// that names a stage reports the spelling it was created with.
+#[tokio::test]
+async fn a_quoted_stage_reports_its_created_spelling() {
+    let mut harness = Harness::new().await;
+    assert_eq!(
+        rows(&harness.exec("CREATE STAGE \"StgMixed\"").await),
+        vec![vec![
+            "Stage area StgMixed successfully created.".to_string()
+        ]]
+    );
+    let duplicate = harness
+        .try_exec("CREATE STAGE \"StgMixed\"")
+        .await
+        .expect_err("a second stage of the same name");
+    assert_eq!(
+        duplicate.to_string(),
+        "Object '\"StgMixed\"' already exists.",
+        "the name is echoed as the statement wrote it, quotes included"
+    );
+    assert_eq!(
+        harness
+            .try_exec("CREATE STAGE emulator_db.public.\"StgMixed\"")
+            .await
+            .expect_err("the same stage, written qualified")
+            .to_string(),
+        "Object 'EMULATOR_DB.PUBLIC.\"StgMixed\"' already exists."
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("CREATE STAGE IF NOT EXISTS \"StgMixed\"")
+                .await
+        ),
+        vec![vec![
+            "StgMixed already exists, statement succeeded.".to_string()
+        ]]
+    );
+
+    let shown = harness.exec("SHOW STAGES").await;
+    let names = rows(&shown)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["StgMixed".to_string()], "SHOW STAGES");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT stage_name FROM information_schema.stages")
+                .await
+        ),
+        vec![vec!["StgMixed".to_string()]],
+        "INFORMATION_SCHEMA.STAGES"
+    );
+
+    assert_eq!(
+        rows(&harness.exec("DROP STAGE \"StgMixed\"").await),
+        vec![vec!["StgMixed successfully dropped.".to_string()]]
+    );
+}
+
+/// Two `CREATE STAGE` answers measured on a live account: the option pair is
+/// rejected before anything else, and an invalid option is reported ahead of a
+/// duplicate name.
+#[tokio::test]
+async fn stage_create_validates_its_options_first() {
+    let mut harness = Harness::new().await;
+    let error = harness
+        .try_exec("CREATE OR REPLACE STAGE IF NOT EXISTS both FILE_FORMAT=(TYPE=CSV)")
+        .await
+        .expect_err("the two options cannot be combined");
+    assert_eq!(
+        error.to_string(),
+        "options IF NOT EXISTS and OR REPLACE are incompatible."
+    );
+    assert_eq!((error.code(), error.sql_state()), ("001004", "0A000"));
+
+    harness.exec("CREATE STAGE held").await;
+    let error = harness
+        .try_exec("CREATE STAGE held FILE_FORMAT = (BOGUS = 1)")
+        .await
+        .expect_err("the option is not one Snowflake knows");
+    assert!(
+        !error.to_string().contains("already exists"),
+        "the invalid option is answered before the duplicate: {error}"
+    );
+}

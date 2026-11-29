@@ -14,6 +14,7 @@ impl Engine {
         session: &mut Session,
         create: &datafusion::sql::sqlparser::ast::CreateView,
         request: &ExecuteRequest<'_>,
+        text: &StatementText,
         recursive_view: bool,
         source_named: bool,
     ) -> Result<QueryResult, EmulatorError> {
@@ -191,6 +192,11 @@ impl Engine {
                     }
                 }),
         )?;
+        // The statement the user issued, which every surface that reports a view's
+        // definition echoes (`SHOW VIEWS`' `text`, `VIEW_DEFINITION`): its own
+        // spacing and identifier case, and no qualification the user did not
+        // write. Only a piece holding this one statement carries it.
+        let issued = text.issued.clone();
         let definition = crate::catalog::ViewDefinition {
             // The spelling Snowflake reports, from the name the user wrote: an
             // unquoted identifier is upper-cased and a quoted one is kept. The
@@ -199,6 +205,7 @@ impl Engine {
             // created as `"MixedView"` is reported as `MixedView`.
             name: crate::model::ident::display_object_last(&create.name),
             sql,
+            text: issued,
             // A recursive view without a list is named by its anchor branch, so
             // its names are declared ones too (`DESCRIBE`, `SHOW COLUMNS`).
             columns_declared: !create.columns.is_empty() || named_by_anchor,

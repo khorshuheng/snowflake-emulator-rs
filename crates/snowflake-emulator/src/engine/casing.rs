@@ -157,27 +157,17 @@ impl Reference {
         self.parts.get(index).map(display_ident)
     }
 
-    /// The first `count` parts the way Snowflake echoes them back: each part as
-    /// the statement resolved it — upper-cased when unquoted, verbatim inside
-    /// double quotes when quoted, with any internal quote doubled.
-    ///
-    /// A live account reports the resolved spelling, not the written one:
-    /// `SELECT * FROM …SFEMU_CASE_PROBE.mixed` answers `Object
-    /// 'SNOWFLAKE_LEARNING_DB.SFEMU_CASE_PROBE.MIXED'`, and the qualified parts
-    /// stay qualified because that is how the statement spelled the name.
+    /// The first `count` parts rendered the way Snowflake echoes them back, which
+    /// is [`crate::model::ident::resolved_object_name`] over that prefix.
     fn written_upto(&self, count: usize) -> String {
-        self.parts
-            .iter()
-            .take(count)
-            .map(|ident| match ident.quote_style {
-                Some(quote) => format!(
-                    "{quote}{}{quote}",
-                    ident.value.replace(quote, &format!("{quote}{quote}"))
-                ),
-                None => ident.value.to_uppercase(),
-            })
-            .collect::<Vec<_>>()
-            .join(".")
+        crate::model::ident::resolved_object_name(&ObjectName(
+            self.parts
+                .iter()
+                .take(count)
+                .cloned()
+                .map(ObjectNamePart::Identifier)
+                .collect(),
+        ))
     }
 }
 
@@ -190,6 +180,9 @@ impl Reference {
 /// `ALTER TABLE` and `SHOW COLUMNS` say `Table '…'`; `DROP VIEW` says `View '…'`.
 fn target_label(statement: &Statement) -> Option<Label> {
     match statement {
+        // `DESCRIBE TABLE` (and the `DESCRIBE VIEW` text rewrite, which parses
+        // the same way) answers `Table '…'` on a live account.
+        Statement::ExplainTable { .. } => Some(Label::Table),
         Statement::Insert(_)
         | Statement::Truncate(_)
         | Statement::AlterTable(_)
@@ -307,7 +300,10 @@ fn references(statement: &Statement) -> Vec<Reference> {
     if let Some(label) = label {
         let targets = target_keys(statement);
         for reference in collected.iter_mut() {
-            if reference.kind == Kind::Relation && targets.contains(&reference.keys()) {
+            if reference.kind == Kind::Relation
+                && (targets.contains(&reference.keys())
+                    || matches!(statement, Statement::ExplainTable { .. }))
+            {
                 reference.label = label;
             }
         }

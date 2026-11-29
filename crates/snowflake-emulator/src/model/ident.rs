@@ -40,6 +40,31 @@ pub fn display_object_name(name: &ObjectName) -> String {
         .join(".")
 }
 
+/// A qualified name echoed the way Snowflake quotes it back in an error: every
+/// part as the statement resolved it — an unquoted part folded to upper case, a
+/// quoted one kept verbatim inside its quotes, with any internal quote doubled —
+/// and only the parts the statement wrote, so an unqualified reference stays
+/// unqualified.
+///
+/// Measured on a live account: `SELECT * FROM ….mixed` answers
+/// `Object 'SNOWFLAKE_LEARNING_DB.SFEMU_CASE_PROBE.MIXED' does not exist or not
+/// authorized.`, `…."plain_tbl"` answers `Object '….\"plain_tbl\"'`, and a
+/// duplicate `CREATE STAGE …."StgMixed"` answers
+/// `Object '….\"StgMixed\"' already exists.`.
+pub fn resolved_object_name(name: &ObjectName) -> String {
+    idents(name)
+        .into_iter()
+        .map(|ident| match ident.quote_style {
+            Some(quote) => format!(
+                "{quote}{}{quote}",
+                ident.value.replace(quote, &format!("{quote}{quote}"))
+            ),
+            None => ident.value.to_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Snowflake-visible form of the last part of a qualified name.
 pub fn display_object_last(name: &ObjectName) -> String {
     idents(name)

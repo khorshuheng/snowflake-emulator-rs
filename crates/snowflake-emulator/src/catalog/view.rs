@@ -18,13 +18,57 @@ use crate::error::EmulatorError;
 
 pub const VIEW_SIDECAR: &str = ".sfemu_view.json";
 
+/// Whether a name can be written as an unquoted identifier: a leading letter or
+/// underscore, then letters, digits, `_` or `$` — the shape Snowflake accepts
+/// without quotes (`sql-reference/identifiers-syntax`).
+fn is_bare_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_')
+        && characters
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
+}
+
+impl ViewDefinition {
+    /// The definition text to report: the statement as issued, or the one this
+    /// definition stands for when the text was not recorded.
+    ///
+    /// The fallback names the view the way the reference rules resolve it — a name
+    /// that is not a bare identifier is quoted, so `"a b"` stays one identifier
+    /// rather than two.
+    pub fn definition_text(&self) -> String {
+        self.text.clone().unwrap_or_else(|| {
+            let name = if is_bare_identifier(&self.name) {
+                self.name.clone()
+            } else {
+                crate::model::ident::quote(&self.name).to_string()
+            };
+            format!("create view {name} as {}", self.sql)
+        })
+    }
+}
+
 /// A stored view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ViewDefinition {
     /// Snowflake display name (quoted identifiers keep their case).
     pub name: String,
-    /// The `SELECT` that defines the view.
+    /// The body the view expands to, as the planner needs it: qualified to the
+    /// view's own schema, so an unqualified reference resolves against the schema
+    /// that holds the view and not against the caller's.
     pub sql: String,
+    /// The `CREATE VIEW` statement as issued, which is what `SHOW VIEWS`' `text`
+    /// column and `INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION` report.
+    ///
+    /// Measured on a live account: `create view vw_unq as select  1  +  1 as c`
+    /// is reported with its own spacing, its own identifier case, and unqualified
+    /// — the stored body above is neither, because it is what the planner needs.
+    /// A sidecar without this field is defined by its body, and reports the
+    /// synthesised statement.
+    #[serde(default)]
+    pub text: Option<String>,
     /// Column names from `CREATE VIEW v (a, b) AS …`, when given.
     ///
     /// These are the *storage* spellings (lower-cased), which is what a reference

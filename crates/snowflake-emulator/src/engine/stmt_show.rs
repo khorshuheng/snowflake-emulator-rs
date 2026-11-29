@@ -283,8 +283,8 @@ impl Engine {
     /// (`sql-reference/sql/show-views`).
     ///
     /// A view has no Delta table, so its metadata comes from the sidecar; the
-    /// `text` column is the stored `SELECT`, which is what a live account reports
-    /// for a secure or non-secure view alike.
+    /// `text` column is the `CREATE VIEW` statement as issued, which is what a live
+    /// account reports for a secure or non-secure view alike.
     pub(crate) async fn show_views(
         &self,
         session: &Session,
@@ -320,7 +320,7 @@ impl Engine {
                         schema.to_uppercase(),
                         "EMULATOR_USER".to_string(),
                         view.comment.clone().unwrap_or_default(),
-                        view.sql.clone(),
+                        view.definition_text(),
                         if view.secure { "Y" } else { "N" }.to_string(),
                         "N".to_string(),    // is_materialized
                         "ROLE".to_string(), // owner_role_type

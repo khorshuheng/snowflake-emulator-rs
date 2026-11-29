@@ -1556,9 +1556,21 @@ async fn recursive_views_are_recursive_ctes() {
             vec!["Programmer", "10", "VP Engineering"],
         ]
     );
-    // The inferred type is written into the stored definition once, at creation,
-    // so reading the view plans its body once (`recursive_typing`).
-    let definition = rows(
+    // The inferred type is written into the body the view expands to, once, at
+    // creation, so reading the view plans its body once (`recursive_typing`).
+    let stored = harness
+        .catalog()
+        .view_definition("emulator_db", "public", "doc_hierarchy")
+        .await
+        .expect("the view is in the catalog");
+    assert!(
+        stored.sql.contains("CAST(NULL AS"),
+        "the body the view expands to keeps the anchor's inferred type: {}",
+        stored.sql
+    );
+    // What is *reported* is the statement as issued — its own spacing, and none
+    // of the qualification or typing the body carries.
+    let reported = rows(
         &harness
             .exec(
                 "SELECT view_definition FROM information_schema.views \
@@ -1567,9 +1579,14 @@ async fn recursive_views_are_recursive_ctes() {
             .await,
     );
     assert!(
-        definition[0][0].contains("CAST(NULL AS"),
-        "stored definition keeps the untyped anchor: {}",
-        definition[0][0]
+        reported[0][0].starts_with("CREATE VIEW doc_hierarchy (title, employee_id"),
+        "the reported definition is the statement as issued: {}",
+        reported[0][0]
+    );
+    assert!(
+        !reported[0][0].contains("CAST(NULL AS"),
+        "the reported definition is not the rewritten body: {}",
+        reported[0][0]
     );
 
     // No column list: the view takes the anchor branch's names.
@@ -3869,7 +3886,7 @@ async fn show_columns_describes_a_view() {
 
 /// `SHOW VIEWS` is the first statement of the family to list view definitions:
 /// the shape is the documented 13 columns, the scope and filters are the ones
-/// `SHOW TABLES` uses, and `text` is the stored `SELECT`.
+/// `SHOW TABLES` uses, and `text` is the definition as issued.
 #[tokio::test]
 async fn show_views_lists_definitions() {
     let mut harness = Harness::new().await;
@@ -3915,10 +3932,9 @@ async fn show_views_lists_definitions() {
         .expect("ViewTwo");
     assert_eq!(two[9], "Y", "a SECURE view reports is_secure = Y");
     assert_eq!(two[3], "VIEW");
-    assert!(
-        two[8].to_uppercase().contains("VIEWS_SRC"),
-        "text holds the definition: {}",
-        two[8]
+    assert_eq!(
+        two[8], "CREATE SECURE VIEW \"ViewTwo\" AS SELECT a FROM views_src",
+        "text is the statement as issued"
     );
 
     // The scope and the filters are the ones SHOW TABLES already had.
@@ -4847,4 +4863,170 @@ async fn a_schema_creation_time_survives_a_restart() {
     );
 }
 
-// scratch
+/// A view's definition is reported the way it was issued.
+///
+/// Measured on a live account: `create view vw_unq as select  1  +  1 as c` is
+/// reported by `SHOW VIEWS`' `text` and by
+/// `INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION` exactly like that — the statement's
+/// own spacing, its own identifier case, and no schema qualification. What the
+/// view *expands to* is a different string: qualified to the view's schema and
+/// carrying the rewrites' own spelling.
+#[tokio::test]
+async fn a_view_definition_is_reported_as_issued() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE base_tbl (a INT)").await;
+    let statements = [
+        "create view vw_unq as select  1  +  1 as c",
+        "create view \"VwQ\" as select a as \"ColA\" from base_tbl",
+    ];
+    for statement in statements {
+        harness.exec(statement).await;
+    }
+    let shown = harness.exec("SHOW VIEWS").await;
+    let texts = rows(&shown)
+        .into_iter()
+        .map(|row| (row[1].clone(), row[8].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            ("VW_UNQ".to_string(), statements[0].to_string()),
+            ("VwQ".to_string(), statements[1].to_string()),
+        ],
+        "SHOW VIEWS text"
+    );
+
+    let definitions = rows(
+        &harness
+            .exec(
+                "SELECT table_name, view_definition FROM information_schema.views \
+                 WHERE table_schema = 'PUBLIC'",
+            )
+            .await,
+    );
+    assert_eq!(
+        definitions,
+        vec![
+            vec!["VW_UNQ".to_string(), statements[0].to_string()],
+            vec!["VwQ".to_string(), statements[1].to_string()],
+        ],
+        "INFORMATION_SCHEMA.VIEWS.VIEW_DEFINITION"
+    );
+
+    // The definition the planner expands is still qualified to the view's own
+    // schema, so an unqualified reference resolves against the schema that holds
+    // the view rather than the caller's.
+    let stored = harness
+        .catalog()
+        .view_definition("emulator_db", "public", "vwq")
+        .await
+        .expect("the view is in the catalog");
+    assert!(
+        stored
+            .sql
+            .to_lowercase()
+            .contains(r#""emulator_db"."public".base_tbl"#),
+        "the expanded body is qualified: {}",
+        stored.sql
+    );
+}
+
+/// A dollar-quoted literal is kept exactly and only its derived name folds, and
+/// the fold survives characters whose upper case is a different string.
+///
+/// Measured on a live account, one statement per line — name, then value:
+///
+/// ```text
+/// SELECT $$Hello$$   $$HELLO$$   Hello
+/// SELECT $$ﬀ$$       $$FF$$      ﬀ        (U+FB00 uppercases to two characters)
+/// SELECT 'ﬀ'         'FF'        ﬀ
+/// SELECT $$ß$$       $$SS$$      ß
+/// SELECT $$İ$$       $$İ$$       İ
+/// $$
+/// ```
+///
+/// So the fold runs over the *slice* of source text and never over an offset: a
+/// character whose upper case changes its length leaves the value untouched and
+/// the name correct.
+#[tokio::test]
+async fn a_dollar_quoted_literal_is_kept_and_its_name_folds() {
+    let mut harness = Harness::new().await;
+    let cases: [(&str, &str, &str); 5] = [
+        ("SELECT $$Hello$$", "$$HELLO$$", "Hello"),
+        ("SELECT $$ﬀ$$", "$$FF$$", "ﬀ"),
+        ("SELECT 'ﬀ'", "'FF'", "ﬀ"),
+        ("SELECT $$ß$$", "$$SS$$", "ß"),
+        ("SELECT $$İ$$", "$$İ$$", "İ"),
+    ];
+    for (sql, name, value) in cases {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec![name], "{sql}");
+        assert_eq!(rows(&result), vec![vec![value.to_string()]], "{sql}");
+    }
+    // The tag form is an emulator extension, and `$$` closes at the next `$$`:
+    // `$` alone is content.
+    assert_eq!(
+        rows(&harness.exec("SELECT $tag$hi$tag$").await),
+        vec![vec!["hi".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT $$a$b$$").await),
+        vec![vec!["a$b".to_string()]]
+    );
+}
+
+/// The reported definition is the text the client sent, in the shapes where a
+/// text pass or the parse would otherwise rewrite it.
+///
+/// A `CREATE RECURSIVE VIEW` is rewritten into the recursive CTE it stands for
+/// before it is parsed and loses its comments on the way, so the text has to come
+/// from the request; a multi-statement request gives each view its own statement;
+/// `CREATE OR REPLACE` replaces the reported definition with the new one; and the
+/// text survives a restart, because it lives in the view's sidecar.
+#[tokio::test]
+async fn a_view_definition_is_the_text_the_client_sent() {
+    let mut harness = Harness::new().await;
+    // Rewritten before parsing: the keyword and the comment must both survive.
+    let recursive = "CREATE RECURSIVE VIEW chain (n) AS -- the anchor\n\
+                     (SELECT 1 UNION ALL SELECT n + 1 FROM chain WHERE n < 3)";
+    harness.exec(recursive).await;
+    // Two statements in one request, each with its own text.
+    harness
+        .exec("CREATE VIEW first AS SELECT 1 AS a; CREATE VIEW second AS SELECT 2 AS b")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW first AS SELECT 3 AS a")
+        .await;
+
+    async fn definitions(harness: &mut Harness) -> Vec<Vec<String>> {
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_name, view_definition FROM information_schema.views \
+                     WHERE table_schema = 'PUBLIC' ORDER BY table_name",
+                )
+                .await,
+        )
+    }
+    assert_eq!(
+        definitions(&mut harness).await,
+        vec![
+            vec!["CHAIN".to_string(), recursive.trim().to_string()],
+            vec![
+                "FIRST".to_string(),
+                "CREATE OR REPLACE VIEW first AS SELECT 3 AS a".to_string()
+            ],
+            vec![
+                "SECOND".to_string(),
+                "CREATE VIEW second AS SELECT 2 AS b".to_string()
+            ],
+        ]
+    );
+
+    // The sidecar keeps it: the text is not derived from anything at read time.
+    let mut harness = harness.restart().await;
+    assert_eq!(
+        definitions(&mut harness).await[0],
+        vec!["CHAIN".to_string(), recursive.trim().to_string()]
+    );
+}

@@ -248,6 +248,15 @@ pub(crate) struct StatementText {
     add_column_if_not_exists: Vec<String>,
     /// The `NAME` of a `BEGIN`.
     transaction_name: Option<String>,
+    /// The statement's own text as the client sent it, when its piece held this
+    /// one statement.
+    ///
+    /// A view's definition is reported the way it was issued — its spacing, its
+    /// identifier case, its comments, and only the qualification the user wrote —
+    /// and no AST rendering, and no text pass, reproduces that. Taken from the
+    /// request rather than from the rewritten text, so `CREATE RECURSIVE VIEW`
+    /// keeps its keyword and a decoded literal keeps its own spelling.
+    issued: Option<String>,
     /// Whether the outermost query projected an unaliased expression, which
     /// `source_text` has since named: `CREATE TABLE … AS` and `CREATE VIEW` need
     /// the names and demand them.
@@ -525,6 +534,13 @@ impl Engine {
         // parsed normally. Parsing the whole text at once and rewriting only its
         // first statement would drop the rest.
         let pieces = dml_rewrite::statement_texts(&normalized);
+        // The same split of the text as the client sent it, for the statements
+        // that have to report their own text (a view's definition). The text
+        // passes above rewrite a statement in place, so the two lists line up
+        // statement for statement; a count that disagrees means a pass added or
+        // merged a statement, and then no statement is given its own text.
+        let sent = dml_rewrite::statement_texts(request.sql);
+        let sent = (sent.len() == pieces.len()).then_some(sent);
         let mut statements: Vec<Statement> = Vec::new();
         // Per statement, aligned with `statements`: what the statement text says
         // and the AST does not (see [`StatementText`]).
@@ -532,7 +548,7 @@ impl Engine {
         // One entry per request statement: the range of generated statements and
         // whether they came from a multi-table insert.
         let mut piece_ranges: Vec<(usize, usize, Option<dml_rewrite::SplitKind>)> = Vec::new();
-        for piece in &pieces {
+        for (piece_index, piece) in pieces.iter().enumerate() {
             let start = statements.len();
             // The text as written, before the parse fixes below: `CREATE RECURSIVE
             // VIEW` loses its keyword there, and the flag has to be recovered.
@@ -633,6 +649,12 @@ impl Engine {
                 let source_named = source_text::name_from_source(&source, &mut statement);
                 texts.push(StatementText {
                     source_named,
+                    issued: if count == 1 {
+                        sent.as_ref()
+                            .and_then(|sent| sent.get(piece_index).cloned())
+                    } else {
+                        None
+                    },
                     or_alter: flags.get(index).copied().unwrap_or(false),
                     recursive_view: recursive.get(index).copied().unwrap_or(false),
                     clone_clause: clones.get(index).cloned().flatten(),

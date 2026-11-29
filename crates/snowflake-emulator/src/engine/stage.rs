@@ -506,23 +506,16 @@ impl Engine {
                 "temporary stages are not implemented".to_string(),
             ));
         }
+        if *or_replace && *if_not_exists {
+            return Err(EmulatorError::IncompatibleCreateOptions);
+        }
         let parts = object_name_text(name);
         let (database, schema, stage_name) = split_schema_object_name(&parts, session, "stage")?;
-        if *if_not_exists
-            && self
-                .catalog
-                .stage_definition(&database, &schema, &stage_name)
-                .await
-                .is_some()
-        {
-            return Ok(status_result(
-                StatementKind::CreateStage,
-                &format!("Stage area {stage_name} already exists."),
-            ));
-        }
         // `FILE_FORMAT = (FORMAT_NAME = 'fmt' TYPE = …)` is the same resolution a
         // read performs, so a stage created this way stores the options it will be
-        // read with rather than a reference to the object.
+        // read with rather than a reference to the object. Parsed before the
+        // existence check, because a live account answers an invalid option ahead
+        // of a duplicate.
         let (named, inline) = take_named_format(option_pairs(file_format)?)?;
         let read = read_format(
             &self.catalog,
@@ -533,8 +526,34 @@ impl Engine {
             &inline,
         )
         .await?;
+        // The spelling the statement used, which is what Snowflake reports for a
+        // quoted stage, and the name the duplicate answers with.
+        let display = crate::model::ident::display_object_last(name);
+        if !*or_replace
+            && let Some(existing) = self
+                .catalog
+                .stage_definition(&database, &schema, &stage_name)
+                .await
+        {
+            let stored = existing.display_name();
+            if *if_not_exists {
+                // Measured: `CREATE STAGE IF NOT EXISTS …."StgMixed"` answers
+                // `StgMixed already exists, statement succeeded.`
+                return Ok(status_result(
+                    StatementKind::CreateStage,
+                    &format!("{stored} already exists, statement succeeded."),
+                ));
+            }
+            // Measured: `CREATE STAGE …."StgMixed"` twice answers
+            // `Object '….\"StgMixed\"' already exists.` — as written, qualified
+            // only as far as the statement qualified it.
+            return Err(EmulatorError::ObjectExists(
+                crate::model::ident::resolved_object_name(name),
+            ));
+        }
         let definition = StageDefinition {
             name: stage_name.clone(),
+            display: Some(display.clone()),
             url: stage_params.url.clone(),
             file_format: read.format,
             file_type_stated: read.type_stated,
@@ -543,10 +562,19 @@ impl Engine {
         };
         self.catalog
             .create_stage(&database, &schema, definition, *or_replace)
-            .await?;
+            .await
+            // The catalog's own duplicate answer is reachable only when another
+            // session creates the stage between the check above and this write, so
+            // it is mapped to the same sentence rather than a bare key.
+            .map_err(|error| match error {
+                EmulatorError::ObjectExists(_) => {
+                    EmulatorError::ObjectExists(crate::model::ident::resolved_object_name(name))
+                }
+                other => other,
+            })?;
         Ok(status_result(
             StatementKind::CreateStage,
-            &format!("Stage area {stage_name} successfully created."),
+            &format!("Stage area {display} successfully created."),
         ))
     }
 
@@ -556,27 +584,35 @@ impl Engine {
         names: &[ObjectName],
         if_exists: bool,
     ) -> Result<QueryResult, EmulatorError> {
-        let mut dropped = 0usize;
+        let mut dropped: Vec<String> = Vec::new();
         for name in names {
             let parts = object_name_text(name);
             let (database, schema, stage_name) =
                 split_schema_object_name(&parts, session, "stage")?;
+            // The stored spelling, which is what a live account reports for the
+            // stage it dropped (`StgMixed successfully dropped.`).
+            let display = self
+                .catalog
+                .stage_definition(&database, &schema, &stage_name)
+                .await
+                .map(|definition| definition.display_name())
+                .unwrap_or_else(|| crate::model::ident::display_object_last(name));
             let removed = self
                 .catalog
                 .drop_stage(&database, &schema, &stage_name)
                 .await?;
             if removed {
-                dropped += 1;
+                dropped.push(display);
             } else if !if_exists {
                 return Err(EmulatorError::ObjectNotFound(format!(
                     "{database}.{schema}.{stage_name}"
                 )));
             }
         }
-        let message = if dropped == 0 {
-            "Statement executed successfully.".to_string()
-        } else {
-            "Stage area successfully dropped.".to_string()
+        let message = match dropped.as_slice() {
+            [] => "Statement executed successfully.".to_string(),
+            [only] => format!("{only} successfully dropped."),
+            _ => "Stage area successfully dropped.".to_string(),
         };
         Ok(status_result(StatementKind::DropStage, &message))
     }
@@ -606,7 +642,7 @@ impl Engine {
             }
             rows.push(vec![
                 format_created_on(definition.created_on),
-                name.clone(),
+                definition.display_name(),
                 session.database.clone(),
                 session.schema.clone(),
                 definition.url.clone().unwrap_or_default(),

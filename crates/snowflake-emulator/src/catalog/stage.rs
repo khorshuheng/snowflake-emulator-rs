@@ -236,6 +236,16 @@ fn is_none_option(value: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageDefinition {
     pub name: String,
+    /// The spelling the stage was created with.
+    ///
+    /// The name above is the upper-cased form of that spelling, which cannot say
+    /// whether `CREATE STAGE "StgMixed"` or `CREATE STAGE stgmixed` created it:
+    /// `SHOW STAGES` and the duplicate-object message report the stored spelling
+    /// (`sql-reference/sql/create-stage`). A sidecar without the field reads as
+    /// `None`, and the key is then the spelling a live account reports for a name
+    /// created unquoted.
+    #[serde(default)]
+    pub display: Option<String>,
     /// `URL = 'file:///...'` for a stage whose data lives outside the catalog.
     #[serde(default)]
     pub url: Option<String>,
@@ -258,6 +268,11 @@ pub struct StageDefinition {
 }
 
 impl StageDefinition {
+    /// The name to report for the stage: the created spelling, or the key.
+    pub fn display_name(&self) -> String {
+        self.display.clone().unwrap_or_else(|| self.name.clone())
+    }
+
     pub fn read(path: &Path) -> Option<Self> {
         let contents = std::fs::read_to_string(path.join(STAGE_SIDECAR)).ok()?;
         serde_json::from_str(&contents).ok()
@@ -562,7 +577,9 @@ impl CatalogStore {
             let mut stages = self.stage_storage().write().await;
             let entry = stages.entry(stage_key(database, schema)).or_default();
             if entry.contains_key(&key) && !or_replace {
-                return Err(EmulatorError::ObjectExists(definition.name.clone()));
+                // The stored spelling, which the engine also reports with the
+                // qualification the statement wrote.
+                return Err(EmulatorError::ObjectExists(definition.display_name()));
             }
             entry.insert(key.clone(), definition.clone());
         }

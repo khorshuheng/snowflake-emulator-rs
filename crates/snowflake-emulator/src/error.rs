@@ -27,6 +27,11 @@ pub enum EmulatorError {
     DatabaseNotFound(String),
     #[error("Schema '{0}' does not exist or not authorized.")]
     SchemaNotFound(String),
+    /// `CREATE … OR REPLACE … IF NOT EXISTS`: the two options cannot be combined.
+    /// Measured: `001004 (0A000) options IF NOT EXISTS and OR REPLACE are
+    /// incompatible.`, answered before the object's existence is looked at.
+    #[error("options IF NOT EXISTS and OR REPLACE are incompatible.")]
+    IncompatibleCreateOptions,
     /// `USE` of a name that does not resolve under the spelling it was written
     /// with. Snowflake names no object here: live answers
     /// `002043 (02000) Object does not exist, or operation cannot be performed.`
@@ -271,6 +276,7 @@ impl EmulatorError {
             // A namespace Snowflake cannot find reports `02000`, not the
             // `42S02` of an object.
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) | Self::ObjectMissing => "02000",
+            Self::IncompatibleCreateOptions => "0A000",
             // Every duplicate object Snowflake reports — table, view, stage,
             // sequence, function — is `42710`, not the `42S01` of a duplicate
             // base table.
@@ -325,6 +331,7 @@ impl EmulatorError {
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "002003",
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
             Self::ObjectMissing => "002043",
+            Self::IncompatibleCreateOptions => "001004",
             Self::ObjectExists(_) => "002002",
             Self::FunctionReturnType { .. } => "090207",
             // Snowflake's "String is too long and would be truncated" code.
