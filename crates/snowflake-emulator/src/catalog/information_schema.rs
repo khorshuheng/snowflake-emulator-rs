@@ -592,16 +592,20 @@ impl InformationSchemaTable {
                 }
                 let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
                 for table in &temp_tables {
+                    // A temporary table carries no properties sidecar here, so its
+                    // reported name is the unquoted-identifier fold.
+                    let reported = crate::model::types::snowflake_name(&table.name);
                     for (index, column) in table.columns.iter().enumerate() {
-                        rows.push(column_row(database, schema, &table.name, column, index + 1));
+                        rows.push(column_row(database, schema, &reported, column, index + 1));
                     }
                 }
                 for table in &schema.tables {
                     if temp_tables.iter().any(|temp| temp.name == table.name) {
                         continue;
                     }
+                    let reported = table.properties.display(&table.name);
                     for (index, column) in table.columns.iter().enumerate() {
-                        rows.push(column_row(database, schema, &table.name, column, index + 1));
+                        rows.push(column_row(database, schema, &reported, column, index + 1));
                     }
                 }
                 // `info-schema/columns` covers "columns in tables and views". A
@@ -913,7 +917,10 @@ fn table_row(
     json!([
         database.name.to_uppercase(),
         schema.name.to_uppercase(),
-        table.to_uppercase(),
+        // The spelling the object records, which is what `SHOW TABLES` reports:
+        // re-uppercasing the folded storage key would report `MIXEDCASE` for a
+        // table created as `"MixedCase"` and disagree with `SHOW`.
+        properties.display(table),
         Value::Null,
         kind.table_type(),
         kind.is_transient_flag(),
@@ -1130,8 +1137,8 @@ fn column_row(
     json!([
         database.name.to_uppercase(), // 1 TABLE_CATALOG
         schema.name.to_uppercase(),   // 2 TABLE_SCHEMA
-        table.to_uppercase(),         // 3 TABLE_NAME
-        column.name.to_uppercase(),   // 4 COLUMN_NAME
+        table.to_string(),            // 3 TABLE_NAME
+        column.display_name(),        // 4 COLUMN_NAME
         ordinal as i64,               // 5 ORDINAL_POSITION
         // 6 COLUMN_DEFAULT: the declared `DEFAULT` expression. An auto-incremented
         // column is not defaulted, so its clause appears only in `IDENTITY_*`.

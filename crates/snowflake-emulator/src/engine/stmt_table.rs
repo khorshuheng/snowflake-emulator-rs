@@ -27,7 +27,12 @@ impl Engine {
                 "The OR REPLACE and IF NOT EXISTS clauses are mutually exclusive.".to_string(),
             ));
         }
-        let properties = table_properties(create)?;
+        // The name Snowflake reports for the object: an unquoted identifier is
+        // upper-cased and a quoted one is kept as written. Recorded rather than
+        // derived from the folded storage key, which cannot tell `"MixedCase"`
+        // from `MIXEDCASE`.
+        let mut properties = table_properties(create)?;
+        properties.display_name = Some(crate::model::ident::display_object_last(&create.name));
         let temporary = properties.kind == TableKind::Temporary;
         if !temporary {
             self.require_namespace(&database, &schema).await?;
