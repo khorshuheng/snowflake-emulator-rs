@@ -283,6 +283,16 @@ impl Engine {
         alias_display: &std::collections::HashMap<String, String>,
     ) -> Result<SqlOutput, EmulatorError> {
         let frame = session.context.sql(sql).await?;
+        // A `CASE`/`IFF` whose branches disagree on a numeric type is converted,
+        // not rejected: Snowflake resolves one type for the column and prints
+        // every row at its scale. DataFusion declares the first `THEN` branch's
+        // type and converts the rest, so the plan has to be rewritten before it
+        // runs (`case_types`).
+        let plan = match case_types::coerce(frame.logical_plan().clone())? {
+            Some(plan) => plan,
+            None => frame.logical_plan().clone(),
+        };
+        let frame = DataFrame::new(session.context.state(), plan);
         // A set operation whose branches disagree on a column type is converted
         // rather than rejected: Snowflake resolves a common type per column
         // (`sql-reference/operators-query`). DataFusion keeps the first branch's

@@ -18,6 +18,9 @@ Citations name their source, because here the source is the point:
   literal's or an expression's type.
 - `[probe]` — the SQL and its result, quoted. Where the two differ it says
   whether the account or this engine answered.
+- `[live]` — observed on a live Snowflake account (key-pair auth, `PUBLIC` role,
+  `COMPUTE_WH`): the statement and its `SYSTEM$TYPEOF` or
+  `cursor.description`, quoted.
 
 Scope. The whole `functions-numeric` category is in scope (**35 rows / 37
 callable names**), plus everything the category silently depends on: the
@@ -356,8 +359,11 @@ Verified details:
 
 ### 4.4 Literals
 
-Three literal classes: integer, decimal, exponent. Decimals are already right;
-integers are right in *value* and wrong in both *range* and *precision*;
+Three literal classes: integer, decimal, exponent. Decimals carry the right
+*value*, but their type is the one they were written with: Snowflake drops a
+trailing zero (`1.0` is `NUMBER(1,0)`) and counts the `0` before the point
+(`0.1` is `NUMBER(2,1)`), while this engine keeps the digits as written.
+Integers are right in *value* and wrong in both *range* and *precision*;
 exponent literals are broken; and a literal's type is the one thing the docs
 state explicitly, through `SYSTEM$TYPEOF` [typedoc]:
 
@@ -368,9 +374,10 @@ state explicitly, through `SYSTEM$TYPEOF` [typedoc]:
 | `9223372036854775807` | `Int64`, p38 | `NUMBER(19,0)` [inferred from the digit rule] | precision wrong |
 | `99999999999999999999` (20 digits) | `Decimal128(20,0)` | `NUMBER(20,0)` [inferred] | **same** |
 | `999…9` (39 digits) | `Decimal256`, wire **`text`** | error, value out of range (100039/100046) | **wrong** |
-| `1.0` | `Decimal128(2,1)` | `NUMBER(2,1)` [inferred] | same |
+| `1.0` | `Decimal128(2,1)` | `NUMBER(1,0)` [live] | **type wrong**: the literal drops its trailing zeros |
+| `2.50` | `Decimal128(3,2)` | `NUMBER(2,1)` [live] | **type wrong**: same rule |
 | `12.3` | `Decimal128(3,1)` | `NUMBER(3,1)` (quoted) | **same** |
-| `0.0000000000001` | `Decimal128(13,13)` | `NUMBER(13,13)` [inferred] | same |
+| `0.0000000000001` | `Decimal128(13,13)` | `NUMBER(14,13)` [live] | **precision wrong**: the leading `0` counts |
 | `1e10` | `Decimal128(prec 1, scale −10)`, value **1** | `NUMBER(11,0)` (quoted) = `10000000000` | **value + type wrong** |
 | `1e3` | value **1** | `NUMBER(4,0)` [inferred] = `1000` | **value + type wrong** |
 | `1.5e3` / `1E2` | `15` / `1` | `1500` (`NUMBER(4,0)`) / `100` (`NUMBER(3,0)`) [inferred] | value wrong |
@@ -403,7 +410,7 @@ clients branch on them (Arrow/pandas, `NUMBER` vs `FLOAT` formatting,
 | `SELECT 1` | p38 s0 | `NUMBER(1,0)` [typedoc] — **different** |
 | `SELECT 9223372036854775807` | p38 s0 | `NUMBER(19,0)` [inferred] |
 | `SELECT 1e10` | p1 s-10, value 1 | `NUMBER(11,0)` [typedoc] |
-| `SELECT 1.0` | p2 s1 | p2 s1 — **same** |
+| `SELECT 1.0` | p2 s1 | `NUMBER(1,0)` [live] — **different**: a literal drops its trailing zeros |
 | `SUM(a)` on `NUMBER(10,2)` | `NUMBER(20,2)` | `NUMBER(38,2)` (SUM of NUMBER is NUMBER(38,S)) |
 | `AVG(b)` on `NUMBER(38,0)` | s4 | s6 **[inferred]** |
 | `ROUND(x, 1)` on `NUMBER(10,2)` | p10 s1 | `NUMBER(10,1)` — **matches** (input precision carried) [docs-archive] |
@@ -542,6 +549,40 @@ function. It is excluded explicitly, the way `SEARCH` is excluded from the strin
 surface, and the exclusion must be
 documented, because the docs now reference DECFLOAT in the `Returns` section of
 `ABS`-adjacent functions.
+
+### 4.10 `CASE`/`IFF` result branches
+
+A `CASE` whose `THEN`/`ELSE` branches are of different numeric types has one type
+in Snowflake, and every branch is converted to it, so a value is printed at the
+resolved scale [live]:
+
+| expression | emulator | Snowflake [live] |
+|---|---|---|
+| `IFF(TRUE, 1, 2.5)` | `1.0`, `NUMBER(38,1)` | `1.0`, `NUMBER(2,1)` |
+| `CASE WHEN b THEN 1 ELSE 2.5 END` | `1.0` / `2.5` | `1.0` / `2.5`, `NUMBER(2,1)` |
+| `IFF(b, 1, c)` on `c NUMBER(5,2)` | `1.00` / `7.00`, `NUMBER(38,2)` | `1.00` / `7.00`, `NUMBER(5,2)` |
+| `IFF(b, 1, 'a')` | `001003` | `NUMBER(18,5)`; `100038` when the text is a column |
+| `IFF(b, 1, TRUE)` | `100132` | `TRUE` — the `NUMBER` becomes `BOOLEAN` |
+
+Both pages are silent on the rule: `functions/case` has no returns section at
+all and `functions/iff` only says "can return a value of any type". The
+resolution is therefore the pair table of `sql-reference/data-type-conversion`,
+which `engine/common_types.rs` owns for every position that has to pick one type
+for several expressions — a `UNION`'s columns, an `INTERSECT`/`EXCEPT` key, and
+now a `CASE`'s result branches.
+
+`IFF` needs no rule of its own: `str_rewrite` turns it into
+`CASE WHEN c THEN a ELSE b END` before planning, so one implementation covers
+both spellings, nesting included. `engine/case_types.rs` writes the conversion
+into the plan — each branch is cast to the resolved type — because DataFusion
+declares a `CASE` column as its first `THEN` branch's type while its executor
+converts the branches; the cast is what keeps the declared type and the data in
+agreement.
+
+The resolved precision is wider than Snowflake's in every row above, and that is
+the integer-literal gap of §4.4, not this rule: `1` is `NUMBER(38,0)` here and
+`NUMBER(1,0)` in Snowflake, so the merged integer part is what the 38-digit cap
+leaves. The value, the scale and the `type_code` match.
 
 ---
 
@@ -759,6 +800,14 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
 - Outside an arithmetic operand, an integer literal is still `Int64`, so
   `SELECT 1` reports `NUMBER(38,0)` (Snowflake: `NUMBER(1,0)`). D4's global
   literal typing is not universal; only operator operands get the digit-count cast.
+  This is also why a resolved `CASE` (§4.10) declares `NUMBER(38,s)` where
+  Snowflake declares the digit count its literal had.
+- A `CASE`/`IFF` branch pair is resolved for numbers only, so `IFF(TRUE, 1, TRUE)`
+  is `100132` (Snowflake: `TRUE`) and `IFF(TRUE, 1, 'a')` is `001003`
+  (Snowflake: `NUMBER(18,5)`, or `100038` when the text branch is a column).
+  `common_types` cannot simply grow those rows: a set operation *rejects* the
+  same pairs (`1 UNION SELECT TRUE` is `001790` in Snowflake), so the `CASE`
+  rule needs its own entry.
 - `+`/`-` are only rewritten when both operands are statically numeric, so
   `column + 1` and `column + column` keep DataFusion's precision (values are
   correct). A typed planner hook would be needed to do better without breaking
@@ -851,7 +900,10 @@ There is currently no numeric-function test anywhere: `tests/connector/` holds
 `test_core_compat.py`, `test_create_table.py`, `test_semistructured.py`,
 `test_table_kinds.py`, and the numeric assertions in `test_core_compat.py` are
 about *storage* (`NUMBER(38,0)` round-trip, `DESCRIBE`) not about functions or
-scale [code].
+scale [code]. The one exception is the `CASE`/`IFF` branch rule of §4.10, which
+is covered by `tests/it/conditional_types.rs` (values and declared type) and by
+one wire case in `test_core_compat.py` (`cursor.description` precision and
+scale for a mixed pair).
 
 Three layers, because they catch different defects:
 
@@ -859,7 +911,8 @@ Three layers, because they catch different defects:
 |---|---|---|---|
 | Unit | `#[cfg(test)]` in `engine/num_semantics.rs` | the R2 operator table, scale clamping, rounding modes, bucket maths, domain checks | Pure functions; testing them once avoids 37 copies of the same check |
 | Unit | `#[cfg(test)]` in `engine/num_rewrite.rs` | AST shape: `+ − * / %` → UDF, `Ceil{Scale}` → call, `NUMBER(p,s)` → `Numeric`, `TRUNC` dispatch | Follows the existing `json_rewrite`/`tz_rewrite` inline-test precedent |
-| End-to-end | `tests/connector/test_number_functions.py` | `cursor.fetchall()` **and** `cursor.description` (`type_code`, `precision`, `scale`) | The wire is where `Int64`-vs-`NUMBER(p,0)`, scale and `type_code` regressions actually show |
+| End-to-end | `tests/connector/test_core_compat.py` | `cursor.fetchall()` **and** `cursor.description` (`type_code`, `precision`, `scale`) | The wire is where `Int64`-vs-`NUMBER(p,0)`, scale and `type_code` regressions actually show |
+| End-to-end | `tests/it/conditional_types.rs` | the resolved value and declared type of a `CASE`/`IFF` whose branches differ (§4.10) | One rule, two spellings, and a nested `CASE`; in-process because the answer is a value and a `SYSTEM$TYPEOF` |
 
 Table-driven rows, one per documented behaviour:
 

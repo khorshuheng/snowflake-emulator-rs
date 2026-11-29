@@ -302,6 +302,31 @@ def test_numeric_precision_and_scale(connection):
     ]
 
 
+def test_case_mixing_an_integer_and_a_decimal_is_one_number(connection):
+    """`CASE`/`IFF` branches of different numeric types resolve to one `NUMBER`.
+
+    The driver parses each value against the declared type, so the resolved scale
+    has to reach the wire: `THEN 1` next to `ELSE 2.5` prints `1.0`. Snowflake
+    declares `NUMBER(2,1)` here; the wider precision is the integer-literal gap
+    (a bare `1` is `NUMBER(38,0)`), not the branch rule.
+    """
+    cursor = connection.cursor()
+    cursor.execute("SELECT IFF(TRUE, 1, 2.5) AS A")
+    assert [
+        (d.type_code, d.precision, d.scale) for d in cursor.description
+    ] == [(0, 38, 1)]
+    assert cursor.fetchall() == [(decimal.Decimal("1.0"),)]
+
+    cursor.execute("CREATE OR REPLACE TABLE mixed_branches (b BOOLEAN, n NUMBER(5,2))")
+    cursor.execute("INSERT INTO mixed_branches VALUES (TRUE, 2.5), (FALSE, 7.0)")
+    cursor.execute("SELECT IFF(b, 1, n) AS A FROM mixed_branches ORDER BY b")
+    assert [(d.precision, d.scale) for d in cursor.description] == [(38, 2)]
+    assert cursor.fetchall() == [
+        (decimal.Decimal("7.00"),),
+        (decimal.Decimal("1.00"),),
+    ]
+
+
 def test_invalid_numeric_precision_rejected(connection):
     cursor = connection.cursor()
     for sql in (
