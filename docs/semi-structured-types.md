@@ -147,6 +147,33 @@ The emulator applies the same conversion in `json_rewrite::coerce_write_value`,
 which builds the cast the `::` form would have produced; see
 `docs/dml.md` for the value-rule table and §10 for what is left out.
 
+### A `CASE` over a semi-structured branch [probe]
+
+`CASE` — and `COALESCE`, `NVL`, `IFNULL` and `IFF`, which are written as a `CASE`
+before the JSON pass (`engine/conditional_rewrite.rs`) — resolves one type for its
+result branches. The pairs that involve a semi-structured value, as a live account
+answers them:
+
+| branches | result | the structured branch's value |
+|---|---|---|
+| `VARIANT` + `VARCHAR` | `VARCHAR` | the text the JSON string holds (`a`, not `"a"`) |
+| `VARIANT` + `BOOLEAN`, boolean first | `BOOLEAN` | read as a boolean |
+| `VARIANT` + `BOOLEAN` (variant first), number, `NULL`, another `VARIANT`, `OBJECT` | `VARIANT` | its JSON text |
+
+The resolution folds from the rightmost branch leftwards, so a three-branch mix
+applies the pairwise rule twice: `CASE WHEN id = 1 THEN v:num WHEN id = 2 THEN 7
+ELSE 'x' END` is `VARIANT` (the number keeps the text out), while
+`COALESCE(v:flag, TRUE, 'x')` is `VARIANT` as well but
+`CASE WHEN id = 1 THEN v:flag WHEN id = 2 THEN 'x' ELSE TRUE END` is `VARCHAR`.
+The branch that does not belong to the resolved type is converted in the plan
+(`to_variant` wraps a SQL value as its JSON counterpart, `sf_json_text` unwraps a
+JSON string), and `stmt_columns` declares the result from the branches, because
+the arrow type is `Utf8` either way — `SYSTEM$TYPEOF` reports the resolved type.
+
+`COALESCE`'s other type pairs are `case_types`' own (`sql-reference/data-type-conversion`):
+`COALESCE(text_col, TRUE)` is `VARCHAR`, `COALESCE(int_col, FALSE)` is `BOOLEAN`,
+and `COALESCE('foo', 1)` fails `100038` because the text cannot become a number.
+
 ---
 
 ## 3. Traversal and extraction

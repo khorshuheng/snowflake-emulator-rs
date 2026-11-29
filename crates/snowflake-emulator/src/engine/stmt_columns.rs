@@ -306,6 +306,34 @@ impl Engine {
             // decimal whose precision equals its scale.
             LogicalExpr::Literal(value, _) => literal_value_type(value)
                 .map(|snowflake_type| DeclaredColumn::new("literal", snowflake_type)),
+            // A `CASE` over a semi-structured branch is `VARIANT`/`OBJECT`/`ARRAY`
+            // in Snowflake while this engine stores it as JSON text, so the arrow
+            // type cannot tell it from `VARCHAR`; the branch types can, and they
+            // follow the same fold `conditional_rewrite` applies to the branches.
+            LogicalExpr::Case(case) => {
+                let mut kinds = Vec::with_capacity(case.when_then_expr.len() + 1);
+                for (_, then) in &case.when_then_expr {
+                    let declared = Box::pin(self.declared_expression(session, then)).await?;
+                    kinds.push(conditional_rewrite::kind_of_type(&declared.snowflake_type));
+                }
+                match case.else_expr.as_deref() {
+                    Some(else_expr) => {
+                        let declared =
+                            Box::pin(self.declared_expression(session, else_expr)).await?;
+                        kinds.push(conditional_rewrite::kind_of_type(&declared.snowflake_type));
+                    }
+                    None => kinds.push(conditional_rewrite::Kind::Null),
+                }
+                if !conditional_rewrite::has_structured(&kinds) {
+                    return None;
+                }
+                match conditional_rewrite::resolve(&kinds)? {
+                    conditional_rewrite::Kind::Structured(snowflake_type) => {
+                        Some(DeclaredColumn::new("case", snowflake_type))
+                    }
+                    _ => None,
+                }
+            }
             // A cast to text re-declares its own type. Inheriting the argument's
             // made `CAST(1 AS VARCHAR)` report `NUMBER` — `fixed` on the wire —
             // while the Arrow array carried text, so the result was rejected

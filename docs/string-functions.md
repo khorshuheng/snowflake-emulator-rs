@@ -106,8 +106,10 @@ Neighbouring rows the layer owns because nothing else will: `TO_CHAR`,
 `TRY_PARSE_JSON`, `PARSE_XML`, `TO_BOOLEAN`, `TRY_TO_BOOLEAN`, the
 `TO_*`/`TRY_TO_*` date/time/numeric converters, `LISTAGG`, `ARRAY_TO_STRING`,
 `EQUAL_NULL`, `RANDSTR`, `AS_CHAR`/`AS_VARCHAR`, `AS_BINARY`,
-`IS_CHAR`/`IS_VARCHAR`/`IS_BINARY`, `DECODE`, `IFF`, `NVL`, `NVL2`, `IFNULL`,
-`NULLIF`, `COALESCE`, `FORMAT_STRING_TEMPLATE`.
+`IS_CHAR`/`IS_VARCHAR`/`IS_BINARY`, `DECODE`, `IFF`, `NVL2`, `NULLIF`,
+`FORMAT_STRING_TEMPLATE`. `COALESCE`, `NVL` and `IFNULL` are the same call, and
+`engine/conditional_rewrite.rs` turns them into the `CASE` chain they mean before
+this layer runs, because their result type is resolved from the branches.
 
 Syntax and operator constructs with no function row: `''` doubling, backslash
 escapes, `$$…$$` dollar quoting, `VARCHAR(n)`/`CHAR(1)` defaults and the 128 MB /

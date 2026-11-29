@@ -412,3 +412,159 @@ async fn a_text_branch_beside_a_date_is_a_date() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Semi-structured branches, and `COALESCE` as the `CASE` chain it means
+// ---------------------------------------------------------------------------
+
+/// A branch pair that includes a semi-structured value, and the `COALESCE`
+/// spelling of it.
+///
+/// `functions/coalesce` defines the call as "the first non-NULL expression among
+/// its arguments" over a common type, which is the rule a `CASE` already follows
+/// here (`conditional_rewrite` writes the call that way). DataFusion's own
+/// `coalesce` instead insists the arguments already share a type, so
+/// `COALESCE(text_col, TRUE)` was refused as `coalesce(Utf8, Boolean)` before the
+/// rewrite existed. Every value and type below is `[live]`: a structured branch
+/// loses only to text (`COALESCE(v:name, s)` answers the text, unquoted) and to a
+/// boolean that comes first.
+#[tokio::test]
+async fn a_structured_branch_takes_snowflake_s_type() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE semi (id INTEGER, v VARIANT, s VARCHAR, b BOOLEAN, n INTEGER)",
+        )
+        .await;
+    harness
+        .exec(
+            "INSERT INTO semi SELECT 1, \
+             PARSE_JSON('{\"flag\": true, \"name\": \"a\", \"num\": 3}'), 'text2', TRUE, 5",
+        )
+        .await;
+    harness
+        .exec("INSERT INTO semi SELECT 2, PARSE_JSON('{\"name\": \"b\"}'), NULL, NULL, NULL")
+        .await;
+
+    check_rows(
+        &mut harness,
+        &[
+            // `VARIANT` beside a boolean, in both orders: the variant first keeps
+            // `VARIANT`, the boolean first keeps `BOOLEAN`.
+            (
+                "SELECT CASE WHEN TRUE THEN v:flag ELSE FALSE END FROM semi ORDER BY id",
+                &[&["true"], &[""]],
+            ),
+            (
+                "SELECT CASE WHEN TRUE THEN FALSE ELSE v:flag END FROM semi ORDER BY id",
+                &[&["false"], &["false"]],
+            ),
+            // A number yields to the variant, a JSON string keeps its quotes when
+            // nothing else is there to read it as text.
+            (
+                "SELECT CASE WHEN TRUE THEN v:num ELSE 7 END FROM semi ORDER BY id",
+                &[&["3"], &[""]],
+            ),
+            (
+                "SELECT CASE WHEN TRUE THEN v:name ELSE NULL END FROM semi ORDER BY id",
+                &[&["\"a\""], &["\"b\""]],
+            ),
+            // Text wins, and the JSON string is unwrapped to the text it holds.
+            (
+                "SELECT CASE WHEN TRUE THEN v:name ELSE 'x' END FROM semi ORDER BY id",
+                &[&["a"], &["b"]],
+            ),
+            // A typed `NULL` branch is a text branch; an untyped one takes the
+            // other side's type.
+            (
+                "SELECT CASE WHEN id = 1 THEN v:name ELSE CAST(NULL AS VARCHAR) END FROM semi ORDER BY id",
+                &[&["a"], &[""]],
+            ),
+            // Three branches resolve from the right: the number keeps the text
+            // beside it out of the result, while a boolean beside text stays.
+            (
+                "SELECT id, CASE WHEN id = 1 THEN v:num WHEN id = 2 THEN 7 ELSE 'x' END FROM semi ORDER BY id",
+                &[&["1", "3"], &["2", "7"]],
+            ),
+            (
+                "SELECT id, CASE WHEN id = 1 THEN v:flag WHEN id = 2 THEN 'x' ELSE TRUE END FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "x"]],
+            ),
+            // `COALESCE` is the same rule, and the reason it had to be rewritten.
+            (
+                "SELECT id, COALESCE(v:flag, FALSE) FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "false"]],
+            ),
+            (
+                "SELECT id, COALESCE(v:name, s) FROM semi ORDER BY id",
+                &[&["1", "a"], &["2", "b"]],
+            ),
+            (
+                "SELECT id, COALESCE(s, TRUE) FROM semi ORDER BY id",
+                &[&["1", "text2"], &["2", "true"]],
+            ),
+            (
+                "SELECT id, COALESCE(n, FALSE) FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "false"]],
+            ),
+            (
+                "SELECT id, COALESCE(b, TRUE) FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "true"]],
+            ),
+            // The other two spellings of the same call.
+            (
+                "SELECT id, NVL(v:flag, FALSE) FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "false"]],
+            ),
+            (
+                "SELECT id, IFNULL(v:flag, FALSE) FROM semi ORDER BY id",
+                &[&["1", "true"], &["2", "false"]],
+            ),
+        ],
+    )
+    .await;
+
+    // The declared type is the one Snowflake reports, which the arrow type — JSON
+    // text in a `Utf8` column — cannot say.
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT SYSTEM$TYPEOF(COALESCE(v:flag, FALSE)) FROM semi WHERE id = 1",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN TRUE THEN v:flag ELSE FALSE END) FROM semi WHERE id = 1",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(COALESCE(v:num, 7)) FROM semi WHERE id = 1",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN TRUE THEN FALSE ELSE v:flag END) FROM semi WHERE id = 1",
+                &["BOOLEAN[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(COALESCE(n, FALSE)) FROM semi WHERE id = 1",
+                &["BOOLEAN[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(COALESCE(v:name, s)) FROM semi WHERE id = 1",
+                &["VARCHAR(16777216)[LOB]"],
+            ),
+        ],
+    )
+    .await;
+
+    // A pair Snowflake cannot convert is still refused, at the value.
+    check_errors(
+        &mut harness,
+        &[(
+            "SELECT COALESCE('foo', 1)",
+            "100038",
+            "Numeric value 'foo' is not recognized",
+        )],
+    )
+    .await;
+}

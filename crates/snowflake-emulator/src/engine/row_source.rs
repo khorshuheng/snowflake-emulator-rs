@@ -59,7 +59,13 @@ impl Engine {
         // the catalog pass, and a reference to one has no type of its own.
         self.resolve_statement_relations(session, statement, &mut json)
             .await;
+        // First, so the JSON pass below sees the branches a `COALESCE` duplicates,
+        // and the branch-type pass sees the `CASE` it produced.
+        conditional_rewrite::rewrite_statement(statement);
         json_rewrite::rewrite_statement(statement, &json)?;
+        // After the JSON pass, so a path read is the call whose type the function
+        // tables declare.
+        conditional_rewrite::rewrite_branches(statement, &json);
         // A text operand compared with a timestamp is read by the engine's own
         // reader: DataFusion's coercion would build an `i64` nanosecond literal,
         // which cannot hold year 1 (see `dt_operands`).

@@ -772,6 +772,15 @@ out-of-range index is SQL NULL; JSON `null` is a distinct value — it renders a
 `null`, satisfies `IS_NULL_VALUE`, reports `TYPEOF` `NULL_VALUE`, and is *not*
 `IS NULL`.
 
+A `CASE` over a semi-structured branch — and therefore `COALESCE`, `NVL`,
+`IFNULL` and `IFF`, which are written as a `CASE` first
+(`engine/conditional_rewrite.rs`) — takes Snowflake's type for the pair: the branch
+that does not belong to it is converted, so `COALESCE(v:flag, FALSE)` is `VARIANT`
+(`true`/`false` as JSON text) while `COALESCE(v:name, 'x')` is `VARCHAR` holding
+`a`, not `"a"`. That rewrite is also what makes `COALESCE(v:path, FALSE)` plan at
+all: DataFusion's own `coalesce` needs one type for its arguments and refuses the
+pair as `coalesce(Utf8, Boolean)`.
+
 Bracket keys can be literals, dynamic expressions, or double-quoted identifiers:
 
 ```sql
