@@ -508,16 +508,29 @@ impl Engine {
         }
         let parts = object_name_text(name);
         let (database, schema, stage_name) = split_schema_object_name(&parts, session, "stage")?;
-        if *if_not_exists
-            && self
+        // The spelling the statement used, which is what Snowflake reports for a
+        // quoted stage, and the name the duplicate answers with.
+        let display = crate::model::ident::display_object_last(name);
+        if !*or_replace
+            && let Some(existing) = self
                 .catalog
                 .stage_definition(&database, &schema, &stage_name)
                 .await
-                .is_some()
         {
-            return Ok(status_result(
-                StatementKind::CreateStage,
-                &format!("Stage area {stage_name} already exists."),
+            let stored = existing.display_name();
+            if *if_not_exists {
+                // Measured: `CREATE STAGE IF NOT EXISTS …."StgMixed"` answers
+                // `StgMixed already exists, statement succeeded.`
+                return Ok(status_result(
+                    StatementKind::CreateStage,
+                    &format!("{stored} already exists, statement succeeded."),
+                ));
+            }
+            // Measured: `CREATE STAGE …."StgMixed"` twice answers
+            // `Object '….\"StgMixed\"' already exists.` — as written, qualified
+            // only as far as the statement qualified it.
+            return Err(EmulatorError::ObjectExists(
+                crate::model::ident::resolved_object_name(name),
             ));
         }
         // `FILE_FORMAT = (FORMAT_NAME = 'fmt' TYPE = …)` is the same resolution a
@@ -535,6 +548,7 @@ impl Engine {
         .await?;
         let definition = StageDefinition {
             name: stage_name.clone(),
+            display: Some(display.clone()),
             url: stage_params.url.clone(),
             file_format: read.format,
             file_type_stated: read.type_stated,
@@ -546,7 +560,7 @@ impl Engine {
             .await?;
         Ok(status_result(
             StatementKind::CreateStage,
-            &format!("Stage area {stage_name} successfully created."),
+            &format!("Stage area {display} successfully created."),
         ))
     }
 
@@ -556,27 +570,35 @@ impl Engine {
         names: &[ObjectName],
         if_exists: bool,
     ) -> Result<QueryResult, EmulatorError> {
-        let mut dropped = 0usize;
+        let mut dropped: Vec<String> = Vec::new();
         for name in names {
             let parts = object_name_text(name);
             let (database, schema, stage_name) =
                 split_schema_object_name(&parts, session, "stage")?;
+            // The stored spelling, which is what a live account reports for the
+            // stage it dropped (`StgMixed successfully dropped.`).
+            let display = self
+                .catalog
+                .stage_definition(&database, &schema, &stage_name)
+                .await
+                .map(|definition| definition.display_name())
+                .unwrap_or_else(|| crate::model::ident::display_object_last(name));
             let removed = self
                 .catalog
                 .drop_stage(&database, &schema, &stage_name)
                 .await?;
             if removed {
-                dropped += 1;
+                dropped.push(display);
             } else if !if_exists {
                 return Err(EmulatorError::ObjectNotFound(format!(
                     "{database}.{schema}.{stage_name}"
                 )));
             }
         }
-        let message = if dropped == 0 {
-            "Statement executed successfully.".to_string()
-        } else {
-            "Stage area successfully dropped.".to_string()
+        let message = match dropped.as_slice() {
+            [] => "Statement executed successfully.".to_string(),
+            [only] => format!("{only} successfully dropped."),
+            _ => "Stage area successfully dropped.".to_string(),
         };
         Ok(status_result(StatementKind::DropStage, &message))
     }
@@ -606,7 +628,7 @@ impl Engine {
             }
             rows.push(vec![
                 format_created_on(definition.created_on),
-                name.clone(),
+                definition.display_name(),
                 session.database.clone(),
                 session.schema.clone(),
                 definition.url.clone().unwrap_or_default(),

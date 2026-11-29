@@ -377,7 +377,7 @@ impl InformationSchemaTable {
                         json!([
                             database.display.clone(),
                             schema.display.clone(),
-                            name,
+                            definition.display_name(),
                             definition.url.clone().unwrap_or_default(),
                             Value::Null,
                             "Internal Named",

@@ -2355,3 +2355,72 @@ async fn file_format_statements_are_read_from_text() {
         .expect_err("PATTERN is not a stage option");
     assert!(pattern.to_string().contains("PATTERN"), "{pattern}");
 }
+
+/// A stage is reported under the spelling it was created with, in every surface
+/// that names it.
+///
+/// Measured on a live account: `CREATE STAGE …."StgMixed"` answers `Stage area
+/// StgMixed successfully created.`, a second one answers `Object
+/// 'SNOWFLAKE_LEARNING_DB.SFEMU_CASE_PROBE."StgMixed"' already exists.`, `CREATE
+/// STAGE IF NOT EXISTS` answers `StgMixed already exists, statement succeeded.`,
+/// `DROP STAGE …."StgMixed"` answers `StgMixed successfully dropped.`, and
+/// `SHOW STAGES` plus `INFORMATION_SCHEMA.STAGES` list `StgMixed`. The emulator
+/// stored only the upper-cased key, so every one of these said `STGMIXED`.
+#[tokio::test]
+async fn a_quoted_stage_reports_its_created_spelling() {
+    let mut harness = Harness::new().await;
+    assert_eq!(
+        rows(&harness.exec("CREATE STAGE \"StgMixed\"").await),
+        vec![vec![
+            "Stage area StgMixed successfully created.".to_string()
+        ]]
+    );
+    let duplicate = harness
+        .try_exec("CREATE STAGE \"StgMixed\"")
+        .await
+        .expect_err("a second stage of the same name");
+    assert_eq!(
+        duplicate.to_string(),
+        "Object '\"StgMixed\"' already exists.",
+        "the name is echoed as the statement wrote it, quotes included"
+    );
+    assert_eq!(
+        harness
+            .try_exec("CREATE STAGE emulator_db.public.\"StgMixed\"")
+            .await
+            .expect_err("the same stage, written qualified")
+            .to_string(),
+        "Object 'EMULATOR_DB.PUBLIC.\"StgMixed\"' already exists."
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("CREATE STAGE IF NOT EXISTS \"StgMixed\"")
+                .await
+        ),
+        vec![vec![
+            "StgMixed already exists, statement succeeded.".to_string()
+        ]]
+    );
+
+    let shown = harness.exec("SHOW STAGES").await;
+    let names = rows(&shown)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["StgMixed".to_string()], "SHOW STAGES");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT stage_name FROM information_schema.stages")
+                .await
+        ),
+        vec![vec!["StgMixed".to_string()]],
+        "INFORMATION_SCHEMA.STAGES"
+    );
+
+    assert_eq!(
+        rows(&harness.exec("DROP STAGE \"StgMixed\"").await),
+        vec![vec!["StgMixed successfully dropped.".to_string()]]
+    );
+}
