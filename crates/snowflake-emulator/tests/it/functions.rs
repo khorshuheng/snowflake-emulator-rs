@@ -1071,3 +1071,15 @@ async fn a_json_key_with_a_quote_survives_ctas() {
         vec![vec!["1".to_string()]]
     );
 }
+
+/// An unaliased projection is named after its own text, and that name is a quoted
+/// identifier. `Display` writes a backslash immediately before a `"` there
+/// without doubling the quote, so the boundary pass doubles it
+/// (`escape_quoted`); a live account reports the same value and name.
+#[tokio::test]
+async fn a_backslash_before_a_double_quote_survives_the_projection_name() {
+    let mut harness = harness().await;
+    let result = harness.exec(r#"SELECT $$a\"b$$"#).await;
+    assert_eq!(rows(&result), vec![vec![r#"a\"b"#.to_string()]]);
+    assert_eq!(column_names(&result), vec![r#"$$A\"B$$"#.to_string()]);
+}

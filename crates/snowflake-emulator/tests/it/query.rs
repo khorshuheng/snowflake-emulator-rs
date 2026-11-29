@@ -2982,7 +2982,7 @@ async fn a_derived_name_folds_its_literals_and_a_session_function_keeps_its_name
 async fn the_session_function_rewrite_leaves_literals_alone() {
     let mut harness = Harness::new().await;
     // The last two are the shapes a quote scanner gets wrong: the text arrives
-    // with literals escaped (`escape_literals` doubles a backslash) and a doubled
+    // with literals escaped (`escape_quoted` doubles a backslash) and a doubled
     // quote is one character of the value, not the end of the literal.
     let cases: [(&str, &str); 6] = [
         ("SELECT 'NVL(x)'", "NVL(x)"),

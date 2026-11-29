@@ -959,7 +959,7 @@ struct InsertClause {
 
 fn parse_statement(sql: &str) -> Result<Statement, EmulatorError> {
     let mut statements =
-        Parser::parse_sql(&SnowflakeDialect {}, &super::str_lex::escape_literals(sql)).map_err(
+        Parser::parse_sql(&SnowflakeDialect {}, &super::str_lex::escape_quoted(sql)).map_err(
             |error| {
                 EmulatorError::Sql(format!(
                     "MERGE could not be planned: generated SQL did not parse: {error}\nSQL: {sql}"

@@ -51,8 +51,7 @@ impl Engine {
             &alias_display,
         )?);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, bind_count) =
-            rewrite_parameters(&str_lex::escape_literals(&statement.to_string()));
+        let (sql, bind_count) = rewrite_parameters(&str_lex::escape_quoted(&statement.to_string()));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();
@@ -259,7 +258,7 @@ impl Engine {
             cast_rewrite::rewrite_statement(statement);
             type_rewrite::rewrite_statement(statement);
         }
-        Ok(str_lex::escape_literals(
+        Ok(str_lex::escape_quoted(
             &statements
                 .iter()
                 .map(|statement| statement.to_string())

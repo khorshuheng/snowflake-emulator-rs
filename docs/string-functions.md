@@ -472,7 +472,7 @@ statement through `CREATE TABLE AS`, which crosses that boundary twice.
    Snowflake reports `NUMBER(38,0)` (§4.9).
 6. **Putting a backslash immediately before a quote in a literal value.**
    `Display` writes that pair single (`\'`), the tokenizer reads it as a bare
-   quote, and `escape_literals` then doubles the backslash so the quote ends the
+   quote, and `escape_quoted` then doubles the backslash so the quote ends the
    literal; the statement fails to parse, far from the rewrite that built the
    value. A rewrite that produces a literal quotes with the character the value
    does not hold — `json_rewrite::push_key` writes `["a'b"]` rather than

@@ -1285,7 +1285,7 @@ fn json_access_expr(root: Expr, segments: Vec<Segment>) -> Option<Expr> {
 /// The built path becomes a SQL string literal, and `Display` cannot write a
 /// literal whose value holds a backslash immediately before a quote: it leaves
 /// the pair single (`\'`), which the tokenizer decodes as a bare quote and
-/// `str_lex::escape_literals` then doubles into the backslash alone, leaving the
+/// `str_lex::escape_quoted` then doubles into the backslash alone, leaving the
 /// quote to terminate the literal. So the segment is quoted with whichever quote
 /// the key does *not* hold — `["a'b"]` rather than `['a\'b']` — and only a key
 /// holding both is escaped inside one. A key holding a backslash immediately
@@ -1387,7 +1387,7 @@ mod tests {
     /// A key with a quote in it is quoted with the *other* quote, not escaped
     /// with a backslash: the path travels as a SQL string literal, and `Display`
     /// writes a backslash immediately before a quote in a form neither the
-    /// tokenizer nor `str_lex::escape_literals` can recover (see `str_lex`'s
+    /// tokenizer nor `str_lex::escape_quoted` can recover (see `str_lex`'s
     /// module note). The quote that replaces it is inert inside a single-quoted
     /// literal and `json::parse_path` accepts either.
     #[test]

@@ -283,7 +283,7 @@ impl Engine {
             let (columns, batches, tz_offsets) = self
                 .execute_query_data(
                     session,
-                    &str_lex::escape_literals(&query.to_string()),
+                    &str_lex::escape_quoted(&query.to_string()),
                     request,
                     &alias_display,
                 )
