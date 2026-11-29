@@ -490,6 +490,11 @@ impl InformationSchemaTable {
         name.eq_ignore_ascii_case(&self.database)
     }
 
+    /// One row per table, from the tables and the session's temporary tables.
+    ///
+    /// A view is *not* listed here. Snowflake lists views in `TABLES` with
+    /// `TABLE_TYPE = 'VIEW'`, so a client that enumerates `TABLES` to find both
+    /// kinds sees only the tables; `VIEWS` is the relation that has them.
     async fn table_rows(
         &self,
         snapshot: &CatalogSnapshot,

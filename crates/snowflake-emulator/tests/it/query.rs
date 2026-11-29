@@ -2957,11 +2957,16 @@ async fn a_literal_and_a_quoted_identifier_keep_their_spelling() {
 #[tokio::test]
 async fn the_session_function_rewrite_leaves_literals_alone() {
     let mut harness = Harness::new().await;
-    let cases: [(&str, &str); 4] = [
+    // The last two are the shapes a quote scanner gets wrong: the text arrives
+    // with literals escaped (`escape_literals` doubles a backslash) and a doubled
+    // quote is one character of the value, not the end of the literal.
+    let cases: [(&str, &str); 6] = [
         ("SELECT 'NVL(x)'", "NVL(x)"),
         ("SELECT 'CURRENT_SCHEMA()'", "CURRENT_SCHEMA()"),
         ("SELECT 'current_database()'", "current_database()"),
         ("SELECT 'NVL(' || 'x)'", "NVL(x)"),
+        ("SELECT 'it''s NVL(x)'", "it's NVL(x)"),
+        ("SELECT 'a\\'NVL(x)'", "a'NVL(x)"),
     ];
     for (sql, expected) in cases {
         let result = harness
@@ -4366,6 +4371,45 @@ async fn information_schema_reports_the_same_spelling_as_show() {
         vec![vec!["MixedView".to_string()]],
         "INFORMATION_SCHEMA.VIEWS must agree with SHOW VIEWS"
     );
+}
+
+/// The reported name follows the object: a rename, a `LIKE` copy or a `CLONE`
+/// reports the name *that* object has, never the source's.
+///
+/// `display_name` lives in `TableProperties`, which a `LIKE`/`CLONE` copies
+/// wholesale, so the copy path has to overwrite it — otherwise a copy of
+/// `renamed` would be listed as `RENAMED`.
+#[tokio::test]
+async fn a_copied_table_reports_its_own_name() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE orig (a INTEGER)").await;
+    harness.exec("ALTER TABLE orig RENAME TO renamed").await;
+    harness.exec("CREATE TABLE liked LIKE renamed").await;
+    harness.exec("CREATE TABLE cloned CLONE renamed").await;
+    harness
+        .exec("ALTER TABLE cloned RENAME TO \"Mixed Copy\"")
+        .await;
+
+    // `cloned` was renamed, so it answers to `Mixed Copy` only.
+    for expected in ["RENAMED", "LIKED", "Mixed Copy"] {
+        assert_eq!(
+            shown_table(&mut harness, expected).await,
+            expected,
+            "SHOW TABLES must report the object's own name"
+        );
+        assert_eq!(
+            rows(
+                &harness
+                    .exec(&format!(
+                        "SELECT table_name FROM information_schema.tables \
+                         WHERE table_name = '{expected}'"
+                    ))
+                    .await
+            ),
+            vec![vec![expected.to_string()]],
+            "INFORMATION_SCHEMA.TABLES must agree"
+        );
+    }
 }
 
 /// The `name` `SHOW TABLES` reports for the table that `expected` names.

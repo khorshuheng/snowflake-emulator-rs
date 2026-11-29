@@ -288,9 +288,18 @@ pub fn keeps_its_case(token: &Token) -> bool {
 /// `\"MiXeD\"`. One implementation, because a caller that repeats the rule folds
 /// a literal somewhere.
 pub fn fold_outside_literals(text: &str) -> String {
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location() else {
-        // Unparseable text keeps the plain fold rather than dropping the name.
+    // Nothing to protect: no quote of any kind, so the plain fold is the rule.
+    // This is the whole-expression fast path, and it keeps a tokenizer pass off
+    // every unnamed projection.
+    if !text.contains(['\'', '"', '$']) {
         return text.to_uppercase();
+    }
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location() else {
+        // A tokenizer that fails cannot say where a literal starts, and folding
+        // its contents is the defect this function exists to prevent. Return the
+        // text as it stands: an unfolded name is a cosmetic difference, a folded
+        // literal is a wrong one.
+        return text.to_string();
     };
     let line_starts = line_starts(text);
     let mut protected = Vec::new();
