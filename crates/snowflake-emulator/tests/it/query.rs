@@ -3952,7 +3952,9 @@ async fn show_metadata_survives_quoted_names_and_comments() {
     let described = harness.exec("SHOW COLUMNS IN VIEW \"a b\"").await;
     assert_eq!(column_names(&described)[2], "column_name");
     assert_eq!(rows(&described)[0][2], "X");
-    assert_eq!(rows(&described)[0][0], "A B");
+    // The view's stored name, as `SHOW VIEWS` reports it: an unquoted identifier
+    // is stored upper-cased and a quoted one as written, so `"a b"` stays `a b`.
+    assert_eq!(rows(&described)[0][0], "a b");
 
     // 2. A comment in front of the statement keeps the LIMIT cursor.
     for name in ["page_a", "page_b", "page_c"] {
@@ -4462,6 +4464,85 @@ async fn show_columns_reports_the_stored_column_name() {
         reported,
         vec!["MiXeD".to_string(), "PLAIN".to_string()],
         "a quoted column reports its stored spelling, an unquoted one its upper-cased form"
+    );
+
+    // The object's own name is reported the same way: a quoted table keeps its
+    // spelling, so `SHOW COLUMNS` agrees with `SHOW TABLES` and
+    // `INFORMATION_SCHEMA.TABLES` for the same object.
+    let table_of = |result: &snowflake_emulator::model::result::QueryResult| {
+        let names = column_names(result);
+        let index = names
+            .iter()
+            .position(|name| name == "table_name")
+            .expect("SHOW COLUMNS has a table_name column");
+        rows(result)
+            .into_iter()
+            .map(|row| row[index].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(table_of(&result), vec!["MixedCase".to_string(); 2]);
+    assert_eq!(
+        shown_table(&mut harness, "MixedCase").await,
+        "MixedCase",
+        "SHOW TABLES must report the same spelling"
+    );
+
+    let view = harness
+        .exec("CREATE VIEW \"QuotedView\" AS SELECT 1 AS \"OutCol\"")
+        .await;
+    drop(view);
+    let columns = harness.exec("SHOW COLUMNS IN VIEW \"QuotedView\"").await;
+    assert_eq!(table_of(&columns), vec!["QuotedView".to_string()]);
+}
+
+/// `INFORMATION_SCHEMA.TABLES` is a row per table *and view*.
+///
+/// `sql-reference/info-schema/tables`: "displays a row for each table and view in
+/// the specified (or current) database", with `TABLE_TYPE` one of `BASE TABLE`,
+/// `TEMPORARY TABLE`, `EXTERNAL TABLE`, `EVENT TABLE`, `VIEW` or
+/// `MATERIALIZED VIEW`. A client that enumerates `TABLES` to find both kinds saw
+/// only the tables.
+#[tokio::test]
+async fn information_schema_tables_lists_views_with_their_type() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE \"MixedTable\" (a INTEGER)")
+        .await;
+    harness
+        .exec("CREATE VIEW \"MixedView\" AS SELECT a FROM \"MixedTable\"")
+        .await;
+    harness
+        .exec("CREATE TEMPORARY TABLE temp_t (b INTEGER)")
+        .await;
+
+    let reported = rows(
+        &harness
+            .exec(
+                "SELECT table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema = 'PUBLIC' ORDER BY table_name",
+            )
+            .await,
+    );
+    assert_eq!(
+        reported,
+        vec![
+            vec!["MixedTable".to_string(), "BASE TABLE".to_string()],
+            vec!["MixedView".to_string(), "VIEW".to_string()],
+            vec!["TEMP_T".to_string(), "TEMPORARY TABLE".to_string()],
+        ],
+        "both kinds are listed, each under its stored name and documented type"
+    );
+
+    // The same view still answers from `VIEWS`, with the same spelling.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_name FROM information_schema.views WHERE table_schema = 'PUBLIC'"
+                )
+                .await
+        ),
+        vec![vec!["MixedView".to_string()]]
     );
 }
 

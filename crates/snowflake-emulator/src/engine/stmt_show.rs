@@ -561,7 +561,11 @@ impl Engine {
                     continue;
                 }
                 rows.push(ShowColumnRow {
-                    table_name: table.to_uppercase(),
+                    // The object's stored name, like `column_name` above: an
+                    // unquoted name is stored upper-cased and a quoted one as
+                    // written, so `SHOW COLUMNS` reports the table the same way
+                    // `SHOW TABLES` and `INFORMATION_SCHEMA` do.
+                    table_name: provider_table.properties().display(&table),
                     schema_name: schema.to_uppercase(),
                     column_name: column_name.clone(),
                     data_type: column.snowflake_type.show_data_type(column.nullable),
@@ -652,7 +656,8 @@ impl Engine {
                 continue;
             }
             rows.push(ShowColumnRow {
-                table_name: view.name.to_uppercase(),
+                // The view's stored name, for the same reason.
+                table_name: view.name.clone(),
                 schema_name: schema.to_uppercase(),
                 column_name,
                 data_type: snowflake_type.sql_type(),
