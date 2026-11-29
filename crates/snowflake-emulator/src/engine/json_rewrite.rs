@@ -1179,6 +1179,20 @@ pub(crate) fn coerce_write_value(
     if let Some(converted) = offset_timestamp_value(expr, context) {
         return Ok(Some(converted));
     }
+    // A written text value reaches a fixed-point column through Arrow's
+    // string-to-decimal cast unless it is converted here, and that cast is not
+    // Snowflake's grammar: it rejects `'0e-10'` (zero to Snowflake whatever the
+    // exponent) and truncates where Snowflake rounds half away from zero. The
+    // cast rewrite makes the same conversion for a literal; the write path can
+    // make it for a text column too, because it still knows the column's type.
+    if let Some(converted) = fixed_point_text_write(expr, target) {
+        return Ok(Some(converted));
+    }
+    if let Some((precision, scale)) = fixed_point_write_spec(target)
+        && matches!(context.column_type(expr), Some(SnowflakeType::Text { .. }))
+    {
+        return Ok(Some(to_number_write(expr.clone(), precision, scale)));
+    }
     let Some(source) = semi_structured_type(expr, context) else {
         return Ok(None);
     };
@@ -1264,6 +1278,53 @@ fn offset_timestamp_value(expr: &Expr, context: &JsonContext) -> Option<Expr> {
     let function = offset_timestamp_function(data_type)?;
     semi_structured_type(inner, context)?;
     Some(timestamp_call(function, inner))
+}
+
+/// The `(precision, scale)` a written value has to arrive at, for the two
+/// fixed-point types Snowflake has.
+fn fixed_point_write_spec(target: &SnowflakeType) -> Option<(u8, u8)> {
+    match target {
+        SnowflakeType::Integer => Some((crate::model::types::MAX_PRECISION, 0)),
+        SnowflakeType::Number { precision, scale } => Some((*precision, *scale)),
+        _ => None,
+    }
+}
+
+/// A text literal written to a fixed-point column, converted by Snowflake's own
+/// grammar rather than by Arrow's cast.
+///
+/// This is the `TO_NUMBER` call `num_rewrite` builds for `'1e3'::NUMBER(10,2)`
+/// (`num_rewrite::string_cast_spec`), which is `parse_decimal_outcome`:
+/// surrounding whitespace trimmed, a missing mantissa or exponent read as 0, and
+/// half-away-from-zero rounding into the target scale.
+///
+/// A `VALUES` row cannot read a column, so this is all the conversion that form
+/// needs, and it costs no resolved source context.
+pub(crate) fn fixed_point_text_write(expr: &Expr, target: &SnowflakeType) -> Option<Expr> {
+    let (precision, scale) = fixed_point_write_spec(target)?;
+    if !is_text_literal(expr) {
+        return None;
+    }
+    Some(to_number_write(expr.clone(), precision, scale))
+}
+
+fn is_text_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_text_literal(inner),
+        Expr::Value(value) => matches!(
+            value.value,
+            Value::SingleQuotedString(_) | Value::DollarQuotedString(_)
+        ),
+        _ => false,
+    }
+}
+
+fn to_number_write(value: Expr, precision: u8, scale: u8) -> Expr {
+    let number = |value: u8| Expr::Value(Value::Number(value.to_string(), false).into());
+    super::num_udf::call_expr(
+        super::num_udf::NumToNumberUdf::udf_name(false),
+        vec![value, number(precision), number(scale)],
+    )
 }
 
 /// The SQL type a write casts a coerced value to, or `None` for a target the

@@ -15,10 +15,10 @@ Pages: `sql-reference/sql/insert`, `sql-reference/sql/insert-multi-table`,
 |---|---|
 | `VARCHAR(n)` raises `100078 (22001)` instead of truncating | `INSERT`, `UPDATE` and `UPDATE … FROM` wrap the value in `sf_str_check_length` (`engine/mod.rs`, `guard_insert_text_lengths` / `guard_update_text_lengths`); the guard stops at the first wildcard in a `SELECT` source, because the columns after it are unknown, so the provider checks the projected columns on the write itself (`TextLengthCheckExec`); CTAS and other writes are caught in `catalog::write_batches` |
 | `NOT NULL` | `INSERT` via `NotNullCheckExec`; `UPDATE` via the Delta table's own not-null constraint (the error text is Delta's, not Snowflake's `100072`); `UPDATE … FROM` checks the computed row before the first write |
-| `NUMBER(p,s)` precision/scale | Arrow casts inside the write path |
+| `NUMBER(p,s)` precision/scale | a numeric value is rounded by the Arrow cast inside the write path; a **text** value is first read with Snowflake's grammar (`sf_num_to_number`, through `json_rewrite::coerce_write_value`), so `'0e-10'` is 0 and `'1.6'` rounds to 2 into `NUMBER(38,0)` — `coerce_insert_values` for `INSERT … VALUES`/`INSERT … SELECT`, `coerce_update_values` for `UPDATE`/`UPDATE … FROM`, and the merge's own coercion. A text *expression* the pass cannot type (a `CAST(… AS VARCHAR)` in the source) still reaches Arrow's cast |
 | text → `BINARY` is hex (`BINARY_INPUT_FORMAT` default) | every value written to a `BINARY` column goes through `sf_binary_from_hex`, which decodes text and passes binary through: `insert_rewrite::rewrite_insert_binary` for `INSERT … VALUES`/`INSERT … SELECT`, `rewrite_update_binary` for `UPDATE`/`UPDATE … FROM` |
 | `VARCHAR` → `VARIANT`/`OBJECT`/`ARRAY` is parse-or-error and stored canonical | `rewrite_insert_variant` / `rewrite_update_variant` |
-| `VARIANT` → a typed column is **converted**, not stored as JSON text | `rewrite_insert_semi_sources` / `rewrite_update_semi_sources`, and `convert_values` for a merge; the conversion itself is `json_rewrite::coerce_write_value`. `OBJECT`/`ARRAY` sources are not coercible to a SQL type (and `VARIANT` is not coercible to `BINARY`), so those are refused with `002023 (22000)` instead, and a value the target cannot read is `100071 (22000)` |
+| `VARIANT` → a typed column is **converted**, not stored as JSON text | `coerce_insert_values` / `coerce_update_values`, and `convert_values` for a merge; the conversion itself is `json_rewrite::coerce_write_value`. `OBJECT`/`ARRAY` sources are not coercible to a SQL type (and `VARIANT` is not coercible to `BINARY`), so those are refused with `002023 (22000)` instead, and a value the target cannot read is `100071 (22000)` |
 | a reference to a projection keeps the type of the expression behind it | `engine/query_types.rs` resolves the columns of every relation the statement reads — catalog table, stage, view, CTE and derived table, through a wildcard and a nested subquery — so the conversion reaches `INSERT … SELECT x FROM (SELECT v:a AS x)` and `MERGE … SET t.c = s.c` over a subquery source |
 | omitted columns take their `DEFAULT`; `AUTOINCREMENT`/`IDENTITY` columns take the next sequence value | `apply_insert_defaults` |
 | `DEFAULT` may stand in for a single value | `apply_insert_defaults` (see below) |
@@ -186,7 +186,7 @@ times that identity occurs in the table — a duplicated row is therefore counte
 once per copy in `number of multi-joined rows updated`, as Snowflake does.
 
 The value rules above apply here too: `rewrite_update_tz`,
-`rewrite_update_semi_sources`, `rewrite_update_binary`,
+`coerce_update_values`, `rewrite_update_binary`,
 `rewrite_update_variant` and `guard_update_text_lengths` run on the assignments
 before the join is built. An
 assignment that produces a `TIMESTAMP_TZ` instant takes its offset from the row

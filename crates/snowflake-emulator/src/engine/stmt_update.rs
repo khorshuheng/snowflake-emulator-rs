@@ -14,8 +14,7 @@ impl Engine {
         // declared length, the hidden `TIMESTAMP_TZ` offset) are rewrite passes
         // over the assignments, so they have to run for `UPDATE … FROM` too:
         // that path writes through the Delta provider as well.
-        let converted =
-            insert_rewrite::rewrite_update_semi_sources(self, session, &mut update).await?;
+        let converted = insert_rewrite::coerce_update_values(self, session, &mut update).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
         let ntz_rewritten = insert_rewrite::rewrite_update_ntz(self, session, &mut update).await?;

@@ -70,7 +70,7 @@ impl Engine {
         // call the offset plumbing can split before that pass looks for an
         // offset, and a `VARIANT` headed for `BINARY` is Snowflake's `002023`
         // rather than text the hex decoder rejects.
-        let converted = insert_rewrite::rewrite_insert_semi_sources(self, session, insert).await?;
+        let converted = insert_rewrite::coerce_insert_values(self, session, insert).await?;
         let tz_rewritten =
             insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
         let ntz_rewritten = insert_rewrite::rewrite_insert_ntz(self, session, insert).await?;
