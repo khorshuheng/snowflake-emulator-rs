@@ -61,7 +61,16 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
     let mut buffer = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buffer, &schema)?;
-        writer.write(&batch)?;
+        // A zero-row result ships the schema message and the end-of-stream marker
+        // but no record-batch message. A zero-row batch carries nothing, yet the
+        // connector's nanoarrow reader (snowflake-connector-python 4.x) answers it
+        // with one row of uninitialised memory -- a date or timestamp column then
+        // reads past the end of its array and takes the client process down. The
+        // schema cannot be dropped to dodge that: a body without one fails with
+        // "must either specify a row count or at least one column".
+        if batch.num_rows() > 0 {
+            writer.write(&batch)?;
+        }
         writer.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(buffer))
@@ -80,8 +89,11 @@ fn declared_schema(columns: &[ResultColumn]) -> Arc<Schema> {
     ))
 }
 
-/// A zero-row batch with the result's columns, so the arrow stream carries the
-/// schema even when nothing matched.
+/// A zero-row batch with the result's columns.
+///
+/// `encode_arrow` takes every field's array from the batch, so a result that
+/// produced no batches still needs one to shape its columns. It is not written
+/// to the stream; see the write in `encode_arrow`.
 fn empty_batch(
     columns: &[ResultColumn],
     schema: &Arc<Schema>,
