@@ -168,12 +168,35 @@ pub enum EmulatorError {
 /// The value in an Arrow "Cannot cast string '<value>' to value of Decimal128(…)"
 /// message, whatever prefix the optimizer added.
 fn unparseable_numeric(message: &str) -> Option<String> {
+    // Arrow's cast failure names the target type after "to value of":
+    // `Decimal128(38, 10)` for a fixed-point target and `Float64` for a float
+    // one, both of which live answers with `100038 Numeric value '…' is not
+    // recognized` (`'abc'::FLOAT`, `'1e'::FLOAT`). A *temporal* target fails the
+    // same way in Arrow but has its own error, so only the numeric types match.
     const PREFIX: &str = "Cannot cast string '";
-    const SUFFIX: &str = "' to value of Decimal128";
+    const MIDDLE: &str = "' to value of ";
     let start = message.find(PREFIX)? + PREFIX.len();
     let rest = &message[start..];
-    let end = rest.rfind(SUFFIX)?;
-    Some(rest[..end].to_string())
+    let end = rest.find(MIDDLE)?;
+    let target = &rest[end + MIDDLE.len()..];
+    let name = target.split(['(', ' ']).next().unwrap_or_default();
+    let numeric = matches!(
+        name,
+        "Decimal128"
+            | "Decimal256"
+            | "Float16"
+            | "Float32"
+            | "Float64"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+    );
+    numeric.then(|| rest[..end].to_string())
 }
 
 /// Snowflake's message for a value that overflows its declared `VARCHAR(n)`.

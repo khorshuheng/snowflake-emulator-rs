@@ -12,7 +12,8 @@
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, StringArray, StringViewArray,
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
+    StringArray, StringViewArray,
 };
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
@@ -59,6 +60,9 @@ pub enum StrFunction {
     ArrayToString,
     /// Internal: validates a `VARCHAR(n)` write and passes the value through.
     CheckLength,
+    /// Internal: `CAST(x AS VARCHAR)`, which renders a FLOAT the way Snowflake
+    /// prints doubles rather than the way Arrow does.
+    CastText,
     ToChar,
     ToBinary,
     TryToBinary,
@@ -95,6 +99,7 @@ impl StrFunction {
             Self::StrtokToArray => "sf_str_strtok_to_array",
             Self::ArrayToString => "sf_str_array_to_string",
             Self::CheckLength => "sf_str_check_length",
+            Self::CastText => "sf_str_cast_text",
             Self::ToChar => "sf_str_to_char",
             Self::ToBinary => "sf_str_to_binary",
             Self::TryToBinary => "sf_str_try_to_binary",
@@ -130,6 +135,7 @@ impl StrFunction {
             "sf_str_strtok_to_array" => Self::StrtokToArray,
             "sf_str_array_to_string" => Self::ArrayToString,
             "sf_str_check_length" => Self::CheckLength,
+            "sf_str_cast_text" => Self::CastText,
             "sf_str_to_char" => Self::ToChar,
             "sf_str_to_binary" => Self::ToBinary,
             "sf_str_try_to_binary" => Self::TryToBinary,
@@ -169,6 +175,7 @@ impl StrFunction {
             Self::ArrayToString => (2, Some(2)),
             // value, declared length
             Self::CheckLength => (2, Some(2)),
+            Self::CastText => (1, Some(1)),
             // value[, format]
             Self::ToChar => (1, Some(2)),
             // value[, format]
@@ -205,6 +212,9 @@ impl ScalarUDFImpl for StrUdf {
                 DataType::Utf8
             }
             StrFunction::ToBinary | StrFunction::TryToBinary => DataType::Binary,
+            // `CAST(x AS VARCHAR)`: text for every input, but a FLOAT renders with
+            // Snowflake's double format rather than Arrow's.
+            StrFunction::CastText => DataType::Utf8,
             _ => DataType::Utf8,
         })
     }
@@ -587,11 +597,18 @@ impl ScalarUDFImpl for StrUdf {
                             output.push(Some(encoding.encode(values.value(row))));
                         }
                     }
-                    // Numbers render as their plain decimal text. Snowflake's
-                    // numeric format models are a subsystem of their own; a
-                    // format argument here is rejected rather than ignored.
+                    // Numbers render as their plain decimal text without a
+                    // format. The text-minimal models (`TM`, `TM9`, `TME`) are
+                    // implemented; every other model is a subsystem of its own and
+                    // is rejected rather than ignored.
                     other if is_numeric(other) => {
                         let values = numeric_text_column(value)?;
+                        let decimal_scale = match other {
+                            DataType::Decimal128(_, scale) => Some((*scale).max(0) as u32),
+                            _ => None,
+                        };
+                        let decimals = decimal_scale
+                            .and_then(|_| value.as_any().downcast_ref::<Decimal128Array>());
                         for row in 0..length {
                             let format = optional_value(&formats, row).unwrap_or(None);
                             let Some(text_value) =
@@ -600,14 +617,21 @@ impl ScalarUDFImpl for StrUdf {
                                 output.push(None);
                                 continue;
                             };
-                            if let Some(format) = format
-                                && !format.is_empty()
-                            {
+                            let Some(format) = format.filter(|format| !format.is_empty()) else {
+                                output.push(Some(text_value.to_string()));
+                                continue;
+                            };
+                            let Some(minimal) = super::num_format::TextMinimal::parse(format)
+                            else {
                                 return Err(DataFusionError::Execution(format!(
                                     "numeric format model '{format}' is not supported by TO_CHAR yet"
                                 )));
-                            }
-                            output.push(Some(text_value.to_string()));
+                            };
+                            output.push(match (decimals, decimal_scale) {
+                                (Some(decimals), Some(scale)) => (!decimals.is_null(row))
+                                    .then(|| minimal.decimal(decimals.value(row), scale)),
+                                _ => double_value(value, row).map(|number| minimal.double(number)),
+                            });
                         }
                     }
                     other => {
@@ -661,6 +685,42 @@ impl ScalarUDFImpl for StrUdf {
                 Ok(ColumnarValue::Array(Arc::new(
                     datafusion::arrow::array::BinaryArray::from(borrowed),
                 )))
+            }
+            StrFunction::CastText => {
+                let value = &arrays[0];
+                match value.data_type() {
+                    DataType::Float64 => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or_else(|| type_error(value))?;
+                        let output: Vec<Option<String>> = (0..length)
+                            .map(|row| {
+                                (!values.is_null(row)).then(|| double_text(values.value(row)))
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+                    }
+                    DataType::Float32 => {
+                        let values = value
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or_else(|| type_error(value))?;
+                        let output: Vec<Option<String>> = (0..length)
+                            .map(|row| {
+                                (!values.is_null(row))
+                                    .then(|| double_text(f64::from(values.value(row))))
+                            })
+                            .collect();
+                        Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
+                    }
+                    // Everything else keeps Arrow's own cast, which is what the
+                    // emulator answered before this function existed.
+                    _ => Ok(ColumnarValue::Array(datafusion::arrow::compute::cast(
+                        value,
+                        &DataType::Utf8,
+                    )?)),
+                }
             }
             StrFunction::Repeat => {
                 // DataFusion's `repeat` only guards `i32::MAX`; Snowflake caps a
@@ -970,6 +1030,94 @@ pub(crate) fn any_text_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     }
 }
 
+/// One row of a float array, as `f64`.
+fn double_value(array: &ArrayRef, row: usize) -> Option<f64> {
+    match array.data_type() {
+        DataType::Float64 => {
+            let values = array.as_any().downcast_ref::<Float64Array>()?;
+            (!values.is_null(row)).then(|| values.value(row))
+        }
+        DataType::Float32 => {
+            let values = array.as_any().downcast_ref::<Float32Array>()?;
+            (!values.is_null(row)).then(|| f64::from(values.value(row)))
+        }
+        _ => None,
+    }
+}
+
+/// Snowflake's `FLOAT` → `VARCHAR` rendering, measured against a live account.
+///
+/// It is not the shortest round-trip form and not `%.15g`: a value below 1 keeps
+/// 10 significant digits (`0.1234567890123456` → `0.123456789`), a value at or
+/// above 1 keeps at most 9 decimals *and* at most 15 significant digits
+/// (`12345.678901234567` → `12345.678901235`, `1234567890123.4567` →
+/// `1234567890123.46`), scientific notation starts at `1e15` and below `1e-4`
+/// (`1e15` → `1e+15`, `1e-5` → `1e-05`, `1e-4` → `0.0001`), the exponent always
+/// carries a sign and at least two digits, and subnormals keep 10 significant
+/// digits (`5e-324` → `4.940656458e-324`) like any other value below 1.
+///
+/// `-0.0` renders as `-0`, and the special values use Snowflake's spellings
+/// (`inf`, `-inf`, `NaN`).
+pub(crate) fn double_text(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() { "-0" } else { "0" }.to_string();
+    }
+    let negative = value < 0.0;
+    let magnitude = value.abs();
+    let exponent = magnitude.log10().floor() as i32;
+    let digits = if magnitude < 1.0 { 10 } else { 15 };
+    let text = if !(-4..15).contains(&exponent) {
+        scientific_text(magnitude, digits)
+    } else if magnitude < 1.0 {
+        positional_text(magnitude, digits as i32 - 1 - exponent)
+    } else {
+        let decimals = (15 - (exponent + 1)).clamp(0, 9);
+        positional_text(magnitude, decimals)
+    };
+    if negative { format!("-{text}") } else { text }
+}
+
+/// The value written positionally with `decimals` places, trailing zeros
+/// dropped (Snowflake's text-minimal rendering).
+fn positional_text(magnitude: f64, decimals: i32) -> String {
+    let decimals = usize::try_from(decimals.max(0)).unwrap_or(0).min(400);
+    let mut text = format!("{magnitude:.*}", decimals);
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// `d.dddde±XX`, with `digits` significant digits and the exponent sign and
+/// width Snowflake prints (`1e-05`, not `1e-5`; `1e+16`, not `1e16`).
+fn scientific_text(magnitude: f64, digits: usize) -> String {
+    let formatted = format!("{:.*e}", digits - 1, magnitude);
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let mut mantissa = mantissa.to_string();
+    if mantissa.contains('.') {
+        while mantissa.ends_with('0') {
+            mantissa.pop();
+        }
+        if mantissa.ends_with('.') {
+            mantissa.pop();
+        }
+    }
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.abs())
+}
+
 /// Render numbers as text, preserving a decimal's scale.
 fn numeric_text_column(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     use datafusion::arrow::datatypes::{
@@ -986,8 +1134,10 @@ fn numeric_text_column(array: &ArrayRef) -> Result<Vec<Option<String>>> {
         DataType::UInt16 => collect_numeric::<UInt16Type>(array, |value| render(&value))?,
         DataType::UInt32 => collect_numeric::<UInt32Type>(array, |value| render(&value))?,
         DataType::UInt64 => collect_numeric::<UInt64Type>(array, |value| render(&value))?,
-        DataType::Float32 => collect_numeric::<Float32Type>(array, |value| render(&value))?,
-        DataType::Float64 => collect_numeric::<Float64Type>(array, |value| render(&value))?,
+        DataType::Float32 => {
+            collect_numeric::<Float32Type>(array, |value| double_text(f64::from(value)))?
+        }
+        DataType::Float64 => collect_numeric::<Float64Type>(array, double_text)?,
         DataType::Decimal128(_, scale) => {
             let scale = *scale as i32;
             collect_numeric::<Decimal128Type>(array, move |value| {
@@ -1256,6 +1406,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::StrtokToArray,
         StrFunction::ArrayToString,
         StrFunction::CheckLength,
+        StrFunction::CastText,
         StrFunction::ToChar,
         StrFunction::ToBinary,
         StrFunction::TryToBinary,
