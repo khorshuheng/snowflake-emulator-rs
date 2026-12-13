@@ -1645,7 +1645,17 @@ fn unsupported_lateral_subquery() -> EmulatorError {
 /// Classify the inline view and collect what the rewrite needs.
 fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, EmulatorError> {
     let SetExpr::Select(select) = inner.body.as_ref() else {
-        return Err(unsupported_lateral());
+        // A set operation or a `VALUES` body stays a derived table when it reads no
+        // outer column; a correlated one is what live refuses with `002031`.
+        if references_any(inner, outer) {
+            return Err(unsupported_lateral_subquery());
+        }
+        return Ok(LateralScan {
+            shape: LateralShape::Uncorrelated,
+            equalities: Vec::new(),
+            remaining: Vec::new(),
+            outer_predicates: Vec::new(),
+        });
     };
     let sources = inner_source_aliases(select);
     let mut aggregating = false;
@@ -1764,12 +1774,21 @@ fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, Emulator
         // a grouping key stays a join, so it takes the join path's rules.
         if aggregates_only(inner) {
             LateralShape::Aggregate
-        } else if uncovered_projection || clause_outer || equalities.is_empty() {
+        } else if clause_outer || select.qualify.is_some() {
+            return Err(unsupported_lateral_subquery());
+        } else if uncovered_projection || equalities.is_empty() {
             return Err(unsupported_lateral());
         } else {
             LateralShape::Aggregate
         }
-    } else if uncovered_projection || clause_outer {
+    } else if clause_outer
+        || (select.qualify.is_some() && (projection_outer || !equalities.is_empty()))
+    {
+        // An outer reference in `GROUP BY`/`HAVING`/`QUALIFY`/`ORDER BY`, and a
+        // correlated inline view carrying `QUALIFY` at all, are the shapes live
+        // refuses with `002031`.
+        return Err(unsupported_lateral_subquery());
+    } else if uncovered_projection {
         return Err(unsupported_lateral());
     } else {
         LateralShape::Correlated
@@ -1780,6 +1799,38 @@ fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, Emulator
         remaining,
         outer_predicates,
     })
+}
+
+/// Whether any expression in `query` reads one of `outer`'s aliases.
+fn references_any(query: &Query, outer: &[String]) -> bool {
+    use datafusion::sql::sqlparser::ast::{Visit as _, Visitor};
+
+    struct Any<'a> {
+        outer: &'a [String],
+        found: bool,
+    }
+    impl Visitor for Any<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::CompoundIdentifier(idents) = expr
+                && let [qualifier, _] = idents.as_slice()
+                && self
+                    .outer
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(&qualifier.value))
+            {
+                self.found = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut any = Any {
+        outer,
+        found: false,
+    };
+    let query = query.clone();
+    let _ = query.visit(&mut any);
+    any.found
 }
 
 /// The aliases of the inline view's own row sources.
@@ -2030,12 +2081,15 @@ async fn inline_lateral_columns(
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
-            ) if is_plain_wildcard(options)
-                && lateral_name
-                    .as_deref()
-                    .is_some_and(|lateral| last_ident_key(name).eq_ignore_ascii_case(lateral)) =>
+            ) if lateral_name
+                .as_deref()
+                .is_some_and(|lateral| last_ident_key(name).eq_ignore_ascii_case(lateral)) =>
             {
-                expanded.extend(column_items(&columns));
+                if is_plain_wildcard(options) {
+                    expanded.extend(column_items(&columns));
+                } else {
+                    expanded.extend(inlined_wildcard_items(&columns, options)?);
+                }
             }
             SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
                 wants_columns = true;
@@ -2195,6 +2249,62 @@ fn lateral_columns(
         columns.push((name, expr));
     }
     Ok(columns)
+}
+
+/// `lv.* ILIKE/EXCLUDE/REPLACE/RENAME` over a view that is being inlined: the
+/// options name columns of the inline view, so they are applied to its own column
+/// list and each surviving column keeps the expression the inlining computed.
+fn inlined_wildcard_items(
+    columns: &[(Option<String>, Expr)],
+    options: &WildcardAdditionalOptions,
+) -> Result<Vec<SelectItem>, EmulatorError> {
+    if columns.iter().any(|(name, _)| name.is_none()) {
+        return Err(EmulatorError::Unsupported(
+            "SELECT * with ILIKE / EXCLUDE / REPLACE / RENAME needs a column name, and one of the \
+             inline view's columns is named by its source text"
+                .to_string(),
+        ));
+    }
+    let names: Vec<(Option<String>, String)> = columns
+        .iter()
+        .filter_map(|(name, _)| name.clone().map(|name| (None, name)))
+        .collect();
+    let selected = expand_wildcard_items(&names, options, false)?;
+    let mut items = Vec::with_capacity(selected.len());
+    for item in selected {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            _ => continue,
+        };
+        // The options rewrite a column into a bare reference (EXCLUDE / RENAME) or
+        // into the REPLACE expression. A bare reference names the inline view's
+        // column, whose expression the inlining has already computed.
+        let source = match &expr {
+            Expr::Identifier(ident) => Some(ident.value.clone()),
+            _ => None,
+        };
+        let inlined = source.as_deref().and_then(|source| {
+            columns
+                .iter()
+                .find(|(name, _)| {
+                    name.as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(source))
+                })
+                .map(|(_, expression)| expression.clone())
+        });
+        match (inlined, alias) {
+            (Some(expression), Some(alias)) => items.push(SelectItem::ExprWithAlias {
+                expr: expression,
+                alias,
+            }),
+            (Some(expression), None) => items.push(SelectItem::UnnamedExpr(expression)),
+            // A REPLACE expression is the user's own, kept as written.
+            (None, Some(alias)) => items.push(SelectItem::ExprWithAlias { expr, alias }),
+            (None, None) => items.push(SelectItem::UnnamedExpr(expr)),
+        }
+    }
+    Ok(items)
 }
 
 fn column_items(columns: &[(Option<String>, Expr)]) -> Vec<SelectItem> {

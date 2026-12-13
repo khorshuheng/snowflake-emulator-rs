@@ -3404,6 +3404,78 @@ async fn lateral_reads_the_outer_row_beside_its_own() {
     assert!(error.to_string().contains("LATERAL"), "{error}");
 }
 
+/// A wildcard over a view that is being inlined takes its options with it: the
+/// columns it names are the inline view's, not a row source that is gone.
+#[tokio::test]
+async fn lateral_wildcard_options_apply_to_the_inlined_columns() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec("SELECT lv.* EXCLUDE (k) FROM lat_customers c, LATERAL (SELECT c.id AS k, c.name) lv ORDER BY 1")
+        .await;
+    assert_eq!(column_names(&result), vec!["NAME"]);
+    assert_eq!(rows(&result), vec![vec!["a"], vec!["b"], vec!["c"]]);
+
+    let result = harness
+        .exec("SELECT lv.* RENAME (k AS id_copy) FROM lat_customers c, LATERAL (SELECT c.id AS k, c.name) lv ORDER BY 1")
+        .await;
+    assert_eq!(column_names(&result), vec!["ID_COPY", "NAME"]);
+
+    let result = harness
+        .exec("SELECT lv.* REPLACE (k * 10 AS k) FROM lat_customers c, LATERAL (SELECT c.id AS k, c.name) lv ORDER BY 1")
+        .await;
+    assert_eq!(column_names(&result), vec!["K", "NAME"]);
+    assert_eq!(rows(&result)[0], vec!["10", "a"]);
+
+    // The unqualified `*` keeps taking every column, options or not.
+    let result = harness
+        .exec("SELECT * FROM lat_customers c, LATERAL (SELECT c.id AS k) lv ORDER BY 1")
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "NAME", "K"]);
+}
+
+/// A correlated inline view whose body or clause live cannot evaluate answers
+/// live's `002031`, and an uncorrelated body stays a plain derived table.
+#[tokio::test]
+async fn lateral_correlated_bodies_and_clauses_answer_live() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    for (sql, why) in [
+        (
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id \
+             UNION ALL SELECT c.id) lv",
+            "a correlated set operation",
+        ),
+        (
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id \
+             ORDER BY o.amount + c.id) lv",
+            "an outer reference in the inline view's ORDER BY",
+        ),
+        (
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id \
+             QUALIFY ROW_NUMBER() OVER (ORDER BY o.amount) = 1) lv",
+            "a correlated inline view carrying QUALIFY",
+        ),
+    ] {
+        let error = harness.try_exec(sql).await.expect_err(why);
+        assert_eq!(error.code(), "002031", "{why}: {error}");
+    }
+
+    // An uncorrelated set-operation body is an ordinary derived table.
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT amount FROM lat_orders o UNION ALL SELECT 99) lv ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(rows(&result).len(), 15);
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;
@@ -3418,7 +3490,7 @@ async fn lateral_outside_the_measured_shapes_is_an_error() {
         )
         .await
         .expect_err("an outer reference in GROUP BY");
-    assert!(error.to_string().contains("LATERAL"), "{error}");
+    assert_eq!(error.code(), "002031", "{error}");
 
     // An aggregate with no correlation is an uncorrelated inline view, which is a
     // one-row derived table: every outer row gets the same count, as live answers.
