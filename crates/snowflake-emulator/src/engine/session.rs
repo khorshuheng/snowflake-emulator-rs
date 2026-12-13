@@ -1033,6 +1033,13 @@ impl Session {
             }
             name if date_time_format_parameter(name).is_some() => {
                 let defaults = crate::engine::dt_format::DateTimeSettings::default();
+                // An input format resets to `AUTO`, which is only a legal value
+                // for an input parameter: validating it as a picture answers
+                // `'UTO' is not a date/time format element`.
+                let input = matches!(
+                    date_time_format_parameter(name),
+                    Some(DateTimeFormatKind::Input)
+                );
                 let value = match name {
                     "TIMESTAMP_LTZ_OUTPUT_FORMAT" => defaults.timestamp_ltz_output,
                     "TIMESTAMP_TZ_OUTPUT_FORMAT" => defaults.timestamp_tz_output,
@@ -1049,7 +1056,7 @@ impl Session {
                     }),
                 };
                 match value {
-                    Some(value) => self.set_date_time_format(name, &value, false)?,
+                    Some(value) => self.set_date_time_format(name, &value, input)?,
                     // `None` is the documented "not set" state.
                     None => {
                         if name == "TIMESTAMP_LTZ_OUTPUT_FORMAT" {

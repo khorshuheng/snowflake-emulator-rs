@@ -176,6 +176,14 @@ fn temporal_at(array: &ArrayRef, row: usize, tz: Tz) -> Result<Option<Temporal>>
 /// (`DATEADD(day, 0, '1700000000')` is `2023-11-14 22:13:20`), and an offset is
 /// dropped rather than applied (`'2024-01-31 00:00:00 +05:00'` keeps its
 /// wallclock).
+///
+/// No explicit format argument is passed, so `TIMESTAMP_INPUT_FORMAT` applies, as
+/// it does live: under `TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS'`,
+/// `ADD_MONTHS('2024/02/01 00:00:00', 0)` is read and the date-only spelling is
+/// refused, because the format's time element has nothing to match.
+/// `DATE_INPUT_FORMAT` does not reach this read (measured), and the session
+/// parameter that applies is the timestamp family's, which is why the family is
+/// named here rather than taken from the value.
 fn temporal_arg(
     array: &ArrayRef,
     row: usize,
@@ -185,7 +193,8 @@ fn temporal_arg(
     if !is_text(array.data_type()) {
         return temporal_at(array, row, session_tz);
     }
-    let converted = convert_to_timestamp(array, row, session_tz, None, settings, None)?;
+    let formats = FormatArgument::new(None, settings, InputFamily::Timestamp);
+    let converted = convert_to_timestamp(array, row, session_tz, None, settings, Some(&formats))?;
     Ok(converted.map(|converted| match converted {
         Converted::Wall { wallclock, .. } => resolve(Kind::Ntz, wallclock, session_tz),
         Converted::Instant(instant) => resolve(Kind::Ntz, instant.naive_utc(), session_tz),
