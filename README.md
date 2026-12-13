@@ -1212,7 +1212,14 @@ correlated scalar subquery, which reads `0` on its own.
 The inline view needs no alias, as live's syntax has none: its columns keep their
 own names (`SELECT * FROM t, LATERAL (SELECT t.a + 1)` answers `T.A + 1`, an
 unnamed `COUNT(*)` answers `COUNT(*)`), an alias keeps those names and `lv(c)`
-renames them, and only a view the statement named can be referenced by name.
+renames them, and only a view the statement named can be referenced by name. A
+bare name that both the inline view and its row source carry is `002028 ambiguous
+column name`; where that row source's columns cannot be known before planning (a
+table function), the name is refused instead of guessed at.
+
+Several laterals chain, each reading the previous one, and an inline view is a
+scope of its own: its names are not in scope inside a nested subquery, so a
+subquery's own row sources resolve first.
 
 Every spelling without an `ON` clause — `, LATERAL (…)`, `CROSS JOIN LATERAL`,
 `JOIN`/`INNER JOIN`/`LEFT JOIN LATERAL` — is the comma form: an outer row the

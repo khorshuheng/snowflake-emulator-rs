@@ -3113,6 +3113,176 @@ async fn lateral_correlated_aggregate_counts_zero() {
 }
 
 /// A shape outside the ones live evaluates keeps a clear error rather than a guess.
+/// A nested subquery is a scope of its own: the inline view's names are not in
+/// scope inside it, so its references resolve against its own row sources.
+#[tokio::test]
+async fn lateral_columns_are_not_substituted_inside_a_nested_subquery() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    // `x` is the subquery's own column, not the inline view's.
+    let result = harness
+        .exec(
+            "SELECT (SELECT x FROM (SELECT 5 AS x) q) AS five \
+             FROM lat_customers c, LATERAL (SELECT c.id AS x) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["FIVE"]);
+    assert_eq!(rows(&result), vec![vec!["5"], vec!["5"], vec!["5"]]);
+
+    // A bare name the subquery's own row source shadows stays its own.
+    let result = harness
+        .exec(
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 AS id) q WHERE id = 1) AS n \
+             FROM lat_customers c, LATERAL (SELECT c.id AS id) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["1"], vec!["1"]]);
+
+    // An aggregate over the subquery's own table reads that table.
+    let result = harness
+        .exec(
+            "SELECT (SELECT MAX(o.amount) FROM lat_orders o) AS top \
+             FROM lat_customers c, LATERAL (SELECT c.id AS amount) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["30"], vec!["30"], vec!["30"]]);
+}
+
+/// A bare name the inline view carries cannot be resolved against a row source
+/// whose columns are unknown before planning (a table function): it is refused
+/// rather than silently meaning the inline view's column.
+#[tokio::test]
+async fn lateral_bare_name_against_an_unknown_row_source_is_refused() {
+    let mut harness = Harness::new().await;
+
+    let error = harness
+        .try_exec(
+            "SELECT value FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) s, \
+             LATERAL (SELECT s.index AS value)",
+        )
+        .await
+        .expect_err("a bare name the table function may also carry");
+    assert!(error.to_string().contains("cannot be resolved"), "{error}");
+
+    // A qualified reference is unambiguous and keeps working.
+    let result = harness
+        .exec(
+            "SELECT s.index FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) s, \
+             LATERAL (SELECT s.value AS q) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+}
+
+/// An aggregate with a grouping key produces one row per group, so an outer row
+/// without a group is dropped — the join rewrite, not the inline one.
+#[tokio::test]
+async fn lateral_aggregate_with_a_grouping_key_reads_one_row_per_group() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.customer_id, lv.n FROM lat_customers c, LATERAL (\
+             SELECT customer_id, COUNT(*) AS n FROM lat_orders o \
+             WHERE o.customer_id = c.id GROUP BY customer_id) lv ORDER BY 1",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "CUSTOMER_ID", "N"]);
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "1", "3"], vec!["2", "2", "1"]]
+    );
+}
+
+/// A `HAVING` that rejects the group leaves the inline view with no row, so the
+/// outer row goes too — where the aggregate over no rows still answers one row.
+#[tokio::test]
+async fn lateral_aggregate_having_drops_the_outer_row() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.n FROM lat_customers c, LATERAL (\
+             SELECT COUNT(*) AS n FROM lat_orders o WHERE o.customer_id = c.id \
+             HAVING COUNT(*) > 1) lv ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "3"]]);
+}
+
+/// A chained lateral reads the one before it, in both spellings.
+#[tokio::test]
+async fn lateral_chains_on_the_previous_lateral() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec(
+            "SELECT c.id, l.amount, d.d FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id) l, \
+             LATERAL (SELECT l.amount * 2 AS d) d ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10", "20"],
+            vec!["1", "20", "40"],
+            vec!["1", "30", "60"],
+            vec!["2", "5", "10"],
+        ]
+    );
+
+    // The `ON`-carrying left join keeps the unmatched outer row, and the lateral
+    // that reads it reads the NULLs live reads.
+    let result = harness
+        .exec(
+            "SELECT c.id, l.amount, d.d FROM lat_customers c LEFT JOIN LATERAL (\
+             SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id) l ON TRUE \
+             CROSS JOIN LATERAL (SELECT l.amount * 2 AS d) d ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10", "20"],
+            vec!["1", "20", "40"],
+            vec!["1", "30", "60"],
+            vec!["2", "5", "10"],
+            vec!["3", "", ""],
+        ]
+    );
+}
+
+/// The rewrite's key column carries a generated name, so a statement that names a
+/// column the same way plans instead of colliding with it.
+#[tokio::test]
+async fn lateral_key_column_name_does_not_collide() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT o.customer_id AS __sf_hidden_lateral_key, o.amount \
+             FROM lat_orders o WHERE o.customer_id = c.id) lv ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "AMOUNT"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10"],
+            vec!["1", "20"],
+            vec!["1", "30"],
+            vec!["2", "5"],
+        ]
+    );
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;

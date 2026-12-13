@@ -1415,17 +1415,16 @@ async fn rewrite_match_recognize(
 // Correlated LATERAL
 // ---------------------------------------------------------------------------
 
-const LATERAL_KEY: &str = "__sf_hidden_lateral_key";
+/// Prefix of the key column the rewrite adds to a lateral's derived table. The
+/// name carries a counter, because a statement that names a column this way would
+/// otherwise collide with the one the join condition reads (`is_hidden_column`
+/// keeps it out of the result either way).
+static LATERAL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Names the generated alias of an unaliased inline view. Live needs no alias on
-/// the lateral element, and an alias is the only thing that changes what
-/// `SELECT lv.a` resolves to, so the rewrite invents a name no statement can write.
-static LATERAL_ALIAS: AtomicU64 = AtomicU64::new(0);
-
-fn generated_lateral_alias() -> String {
+fn generated_lateral_name(what: &str) -> String {
     format!(
-        "{HIDDEN_PREFIX}lateral_{}",
-        LATERAL_ALIAS.fetch_add(1, Ordering::Relaxed)
+        "{HIDDEN_PREFIX}lateral_{what}_{}",
+        LATERAL_COUNTER.fetch_add(1, Ordering::Relaxed)
     )
 }
 
@@ -1462,16 +1461,29 @@ enum LateralShape {
     Limited,
 }
 
+/// One lateral element and where it sits.
+struct LateralSite {
+    /// The row source the inline view reads.
+    base: usize,
+    /// The `FROM` element holding the inline view: the base element itself for a
+    /// join, the lateral's own element for the comma form.
+    element: usize,
+    /// The base element's join index for a joined lateral, `None` for the comma
+    /// form.
+    join: Option<usize>,
+}
+
 /// The inline view, scanned once for what both the classification and the rewrite
 /// need.
 struct LateralScan {
     shape: LateralShape,
-    correlation: Option<(String, String)>,
+    /// `(inner column, outer qualifier, outer column)` of the correlation equality.
+    correlation: Option<(String, String, String)>,
     /// The `WHERE` conjuncts that are not the correlation equality.
     remaining: Vec<Expr>,
 }
 
-/// Rewrite a `LATERAL` inline view the way live evaluates it.
+/// Rewrite every `LATERAL` inline view the way live evaluates it.
 ///
 /// DataFusion has no lateral join, so the shapes live accepts are rewritten, and
 /// the shapes it refuses keep its codes. Measured on connection `sf-live`, the
@@ -1489,66 +1501,74 @@ struct LateralScan {
 ///        SELECT amount FROM orders o WHERE o.customer_id = c.id) latest
 /// -- becomes
 /// FROM customers c JOIN (
-///        SELECT amount, customer_id AS __sf_hidden_lateral_key
+///        SELECT amount, customer_id AS __sf_hidden_lateral_key_0
 ///          FROM orders o) latest
-///   ON latest.__sf_hidden_lateral_key = c.id
+///   ON latest.__sf_hidden_lateral_key_0 = c.id
 /// ```
 ///
-/// * a projection of the outer row only (`LATERAL (SELECT c.id)`), and an
-///   aggregate over the correlated rows (`LATERAL (SELECT COUNT(*) …)`), cannot be
-///   a derived table at all: the first reads the outer row, which a derived table
-///   cannot see, and the second has to answer `0` for an outer row with no match,
-///   which a left join answers as NULL. Both are inlined as expressions — the
-///   aggregate as a correlated scalar subquery, which returns `0` for no rows on
-///   its own.
+/// * a projection of the outer row only (`LATERAL (SELECT c.id)`) and an aggregate
+///   whose projection is all aggregate calls (`LATERAL (SELECT COUNT(*) …)`)
+///   cannot be a derived table at all: the first reads the outer row, which a
+///   derived table cannot see, and the second has to answer `0` for an outer row
+///   with no match, which a left join answers as NULL. Both are inlined as
+///   expressions — the aggregate as a correlated scalar subquery, which answers `0`
+///   for no rows on its own, guarded by `EXISTS` when the inline view's `HAVING`
+///   can suppress its row (the outer row is then dropped, as live drops it).
+///
+/// An aggregate with a grouping key stays on the join path: the inline view
+/// produces one row per group and the join keeps only the outer rows that have one.
 async fn rewrite_lateral_join(
     session: &Session,
     select: &mut Select,
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
-    let Some((base, lateral_index)) = find_lateral(select) else {
-        return Ok(());
-    };
-    let outer_alias = factor_alias(&select.from[base].relation).ok_or_else(|| {
+    // One element per pass: a following lateral can read the previous one, which
+    // is only a row source once the first has been rewritten.
+    while let Some(site) = find_lateral(select) {
+        rewrite_one_lateral(session, select, &site, scope).await?;
+    }
+    Ok(())
+}
+
+async fn rewrite_one_lateral(
+    session: &Session,
+    select: &mut Select,
+    site: &LateralSite,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let base_alias = factor_alias(&select.from[site.base].relation).ok_or_else(|| {
         EmulatorError::Unsupported("LATERAL needs an alias on the outer row source".to_string())
     })?;
-    let spelling = lateral_spelling(select, base, lateral_index);
-    let inner = match lateral_factor(select, base, lateral_index) {
+    let outer = outer_aliases(select, site);
+    let spelling = lateral_spelling(select, site);
+    let inner = match lateral_factor(select, site) {
         TableFactor::Derived { subquery, .. } => subquery.as_ref().clone(),
         _ => return Ok(()),
     };
-    let scan = scan_lateral(&inner, &outer_alias)?;
+    let scan = scan_lateral(&inner, &outer)?;
     if let Some(error) = lateral_refusal(spelling, scan.shape) {
         return Err(error);
     }
     match scan.shape {
         LateralShape::Uncorrelated => {
-            detach_lateral(select, base, lateral_index, spelling);
+            detach_lateral(select, site, spelling);
             Ok(())
         }
         LateralShape::OuterOnly => {
-            inline_lateral_columns(session, select, base, lateral_index, scope, &inner, false).await
+            inline_lateral_columns(session, select, site, scope, &inner, false).await
         }
-        LateralShape::Aggregate => {
-            inline_lateral_columns(session, select, base, lateral_index, scope, &inner, true).await
+        LateralShape::Aggregate if aggregates_only(&inner) => {
+            inline_lateral_columns(session, select, site, scope, &inner, true).await
         }
-        _ => attach_correlated(
-            select,
-            base,
-            lateral_index,
-            spelling,
-            &outer_alias,
-            &inner,
-            &scan,
-        ),
+        _ => attach_correlated(select, site, spelling, &base_alias, &inner, &scan),
     }
 }
 
-fn lateral_spelling(select: &Select, base: usize, lateral_index: usize) -> LateralSpelling {
-    if lateral_index != base {
+fn lateral_spelling(select: &Select, site: &LateralSite) -> LateralSpelling {
+    let Some(index) = site.join else {
         return LateralSpelling::Bare;
-    }
-    match &select.from[base].joins[0].join_operator {
+    };
+    match &select.from[site.base].joins[index].join_operator {
         JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => match constraint {
             JoinConstraint::On(_) => LateralSpelling::LeftOn,
             _ => LateralSpelling::Bare,
@@ -1612,7 +1632,7 @@ fn unsupported_lateral_subquery() -> EmulatorError {
 }
 
 /// Classify the inline view and collect what the rewrite needs.
-fn scan_lateral(inner: &Query, outer_alias: &str) -> Result<LateralScan, EmulatorError> {
+fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, EmulatorError> {
     let SetExpr::Select(select) = inner.body.as_ref() else {
         return Err(unsupported_lateral());
     };
@@ -1625,7 +1645,9 @@ fn scan_lateral(inner: &Query, outer_alias: &str) -> Result<LateralScan, Emulato
     for item in &select.projection {
         aggregating |= projection_has_aggregate(item);
         let _ = visit_expressions(item, |expression| {
-            outer_in_projection |= references_alias(expression, outer_alias);
+            outer_in_projection |= outer
+                .iter()
+                .any(|alias| references_alias(expression, alias));
             ControlFlow::<()>::Continue(())
         });
     }
@@ -1636,10 +1658,13 @@ fn scan_lateral(inner: &Query, outer_alias: &str) -> Result<LateralScan, Emulato
         let mut conjuncts = Vec::new();
         split_and(selection.clone(), &mut conjuncts);
         for conjunct in conjuncts {
-            match inner_alias
-                .as_deref()
-                .and_then(|inner_alias| lateral_equality(&conjunct, inner_alias, outer_alias))
-            {
+            let pair = inner_alias.as_deref().and_then(|inner_alias| {
+                outer.iter().find_map(|outer_alias| {
+                    lateral_equality(&conjunct, inner_alias, outer_alias)
+                        .map(|(inner, column)| (inner, outer_alias.clone(), column))
+                })
+            });
+            match pair {
                 Some(pair) => {
                     if correlation.replace(pair).is_some() {
                         doubled = true;
@@ -1653,21 +1678,27 @@ fn scan_lateral(inner: &Query, outer_alias: &str) -> Result<LateralScan, Emulato
     // shapes the rewrite evaluates.
     let mut other_outer = doubled;
     for conjunct in &remaining {
-        other_outer |= references_alias(conjunct, outer_alias);
+        other_outer |= outer.iter().any(|alias| references_alias(conjunct, alias));
     }
     if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expression in expressions {
-            other_outer |= references_alias(expression, outer_alias);
+            other_outer |= outer
+                .iter()
+                .any(|alias| references_alias(expression, alias));
         }
     }
     for expression in select.having.iter().chain(select.qualify.iter()) {
-        other_outer |= references_alias(expression, outer_alias);
+        other_outer |= outer
+            .iter()
+            .any(|alias| references_alias(expression, alias));
     }
     if let Some(order_by) = inner.order_by.as_ref()
         && let OrderByKind::Expressions(expressions) = &order_by.kind
     {
         for expression in expressions {
-            other_outer |= references_alias(&expression.expr, outer_alias);
+            other_outer |= outer
+                .iter()
+                .any(|alias| references_alias(&expression.expr, alias));
         }
     }
     let has_limit = inner.limit_clause.is_some() || inner.fetch.is_some();
@@ -1698,19 +1729,51 @@ fn scan_lateral(inner: &Query, outer_alias: &str) -> Result<LateralScan, Emulato
     })
 }
 
-/// The index of the row source a lateral join is attached to, and of the lateral
-/// element itself.
-fn find_lateral(select: &Select) -> Option<(usize, usize)> {
-    for (base, element) in select.from.iter().enumerate() {
-        // `a, LATERAL (...)` — a following element.
-        for (candidate, other) in select.from.iter().enumerate().skip(base + 1) {
-            if is_lateral(&other.relation) && other.joins.is_empty() {
-                return Some((base, candidate));
+/// The aliases a lateral's inline view can read: every row source of the outer
+/// `FROM` except the lateral itself. A chained lateral reads the one before it,
+/// which is an ordinary row source by then.
+fn outer_aliases(select: &Select, site: &LateralSite) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for (index, element) in select.from.iter().enumerate() {
+        let is_site = site.join.is_none() && index == site.element;
+        if !is_site && let Some(alias) = factor_alias(&element.relation) {
+            aliases.push(alias);
+        }
+        for (join_index, join) in element.joins.iter().enumerate() {
+            if site.join == Some(join_index) && index == site.base {
+                continue;
+            }
+            if let Some(alias) = factor_alias(&join.relation) {
+                aliases.push(alias);
             }
         }
-        // `a JOIN LATERAL (...)` — a join of this element, with or without `ON`.
-        if element.joins.len() == 1 && is_lateral(&element.joins[0].relation) {
-            return Some((base, base));
+    }
+    aliases
+}
+
+/// The first lateral element, and where it sits.
+fn find_lateral(select: &Select) -> Option<LateralSite> {
+    for (base, element) in select.from.iter().enumerate() {
+        // A following `FROM` element.
+        for (index, other) in select.from.iter().enumerate().skip(base + 1) {
+            if is_lateral(&other.relation) && other.joins.is_empty() {
+                return Some(LateralSite {
+                    base,
+                    element: index,
+                    join: None,
+                });
+            }
+        }
+        // A join of this element, with or without `ON` — and a second one once the
+        // first has been rewritten in place.
+        for (index, join) in element.joins.iter().enumerate() {
+            if is_lateral(&join.relation) {
+                return Some(LateralSite {
+                    base,
+                    element: base,
+                    join: Some(index),
+                });
+            }
         }
     }
     None
@@ -1720,27 +1783,38 @@ fn is_lateral(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::Derived { lateral: true, .. })
 }
 
-/// The lateral element itself: a following `FROM` element, or the base element's
-/// only join.
-fn lateral_factor(select: &Select, base: usize, lateral_index: usize) -> &TableFactor {
-    if lateral_index == base {
-        &select.from[base].joins[0].relation
-    } else {
-        &select.from[lateral_index].relation
+/// The lateral element itself: the base element's joined factor, or a following
+/// `FROM` element.
+fn lateral_factor<'a>(select: &'a Select, site: &LateralSite) -> &'a TableFactor {
+    match site.join {
+        Some(join) => &select.from[site.base].joins[join].relation,
+        None => &select.from[site.element].relation,
     }
 }
 
-fn lateral_factor_mut(select: &mut Select, base: usize, lateral_index: usize) -> &mut TableFactor {
-    if lateral_index == base {
-        &mut select.from[base].joins[0].relation
-    } else {
-        &mut select.from[lateral_index].relation
+fn lateral_factor_mut<'a>(select: &'a mut Select, site: &LateralSite) -> &'a mut TableFactor {
+    match site.join {
+        Some(join) => &mut select.from[site.base].joins[join].relation,
+        None => &mut select.from[site.element].relation,
+    }
+}
+
+/// Drop the lateral element from the row source.
+fn remove_lateral(select: &mut Select, site: &LateralSite) {
+    match site.join {
+        Some(join) => {
+            select.from[site.base].joins.remove(join);
+        }
+        None => {
+            select.from.remove(site.element);
+        }
     }
 }
 
 /// The `ON` clause of an `ON`-carrying joined lateral, when it says anything.
-fn lateral_join_condition(select: &Select, base: usize) -> Option<Expr> {
-    let constraint = match &select.from[base].joins[0].join_operator {
+fn lateral_join_condition(select: &Select, site: &LateralSite) -> Option<Expr> {
+    let index = site.join?;
+    let constraint = match &select.from[site.base].joins[index].join_operator {
         JoinOperator::Inner(constraint)
         | JoinOperator::Join(constraint)
         | JoinOperator::Left(constraint)
@@ -1758,17 +1832,14 @@ fn lateral_join_condition(select: &Select, base: usize) -> Option<Expr> {
 /// An inline view with no outer reference needs no rewrite: it is an ordinary
 /// derived table. Live keeps only the rows the inline view produces, so a
 /// `LEFT JOIN` with no `ON` becomes an inner one.
-fn detach_lateral(
-    select: &mut Select,
-    base: usize,
-    lateral_index: usize,
-    spelling: LateralSpelling,
-) {
-    if let TableFactor::Derived { lateral, .. } = lateral_factor_mut(select, base, lateral_index) {
+fn detach_lateral(select: &mut Select, site: &LateralSite, spelling: LateralSpelling) {
+    if let TableFactor::Derived { lateral, .. } = lateral_factor_mut(select, site) {
         *lateral = false;
     }
-    if spelling == LateralSpelling::Bare && lateral_index == base {
-        let join = &mut select.from[base].joins[0];
+    if spelling == LateralSpelling::Bare
+        && let Some(index) = site.join
+    {
+        let join = &mut select.from[site.base].joins[index];
         if matches!(
             join.join_operator,
             JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
@@ -1776,6 +1847,22 @@ fn detach_lateral(
             join.join_operator = JoinOperator::Inner(JoinConstraint::None);
         }
     }
+}
+
+/// Whether the inline view's projection is nothing but aggregate calls, which is
+/// the only shape that can become a correlated scalar subquery per column.
+fn aggregates_only(inner: &Query) -> bool {
+    let SetExpr::Select(select) = inner.body.as_ref() else {
+        return false;
+    };
+    !select.projection.is_empty()
+        && select.projection.iter().all(|item| {
+            let expr = match item {
+                SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr,
+                _ => return false,
+            };
+            matches!(expr, Expr::Function(function) if function.over.is_none())
+        })
 }
 
 /// Inline the inline view as expressions in the outer select list.
@@ -1789,12 +1876,14 @@ fn detach_lateral(
 ///
 /// Live evaluates the inline view per outer row and names the columns as it does, so
 /// every reference to a column is replaced by the expression, an ambiguous bare name
-/// is refused, and `*` appends the columns after the outer row source's own.
+/// is refused, and `*` appends the columns after the outer row source's own. A
+/// reference is only replaced where the inline view's names are in scope: a nested
+/// subquery resolves against its own row sources first, so its references are left
+/// alone.
 async fn inline_lateral_columns(
     session: &Session,
     select: &mut Select,
-    base: usize,
-    lateral_index: usize,
+    site: &LateralSite,
     scope: &Scope,
     inner: &Query,
     aggregate: bool,
@@ -1802,7 +1891,7 @@ async fn inline_lateral_columns(
     let SetExpr::Select(inner_select) = inner.body.as_ref() else {
         return Err(unsupported_lateral());
     };
-    let alias = match lateral_factor(select, base, lateral_index) {
+    let alias = match lateral_factor(select, site) {
         TableFactor::Derived { alias, .. } => alias.clone(),
         _ => None,
     };
@@ -1816,39 +1905,55 @@ async fn inline_lateral_columns(
     }
     // The row source the lateral is attached to, without the lateral itself.
     let mut sources = select.from.clone();
-    if lateral_index == base {
-        sources[base].joins.clear();
-    } else {
-        sources.remove(lateral_index);
+    let join = site.join;
+    match join {
+        Some(index) => {
+            sources[site.base].joins.remove(index);
+        }
+        None => {
+            sources.remove(site.element);
+        }
     }
-    if let Some(relations) = from_columns(session, &sources, scope).await {
-        let row_source: HashSet<String> = relations
-            .iter()
-            .flat_map(|relation| relation.columns.iter().map(|column| column.to_lowercase()))
-            .collect();
-        let mut ambiguous = None;
-        for expression in select_expressions(select) {
-            let _ = visit_expressions(expression, |expression| {
-                if let Expr::Identifier(ident) = expression
-                    && row_source.contains(&ident.value.to_lowercase())
-                    && columns.iter().any(|(name, _)| {
-                        name.as_deref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&ident.value))
-                    })
-                {
-                    ambiguous = Some(ident.value.to_uppercase());
+    let row_source = from_columns(session, &sources, scope)
+        .await
+        .map(|relations| {
+            relations
+                .into_iter()
+                .flat_map(|relation| relation.columns)
+                .map(|column| column.to_lowercase())
+                .collect::<HashSet<String>>()
+        });
+    // A bare name is the inline view's only when the row source it is resolved
+    // against does not have it; when that list cannot be known before planning
+    // (a table function), the name cannot be resolved at all rather than being
+    // guessed.
+    let names: Vec<&str> = columns
+        .iter()
+        .filter_map(|(name, _)| name.as_deref())
+        .collect();
+    for expression in select_expressions(select) {
+        let mut found = Vec::new();
+        bare_names(expression, &names, &mut found);
+        for name in found {
+            match row_source.as_ref() {
+                Some(row_source) if row_source.contains(&name.to_lowercase()) => {
+                    return Err(EmulatorError::Compile {
+                        code: "002028",
+                        sql_state: "42601",
+                        message: format!("ambiguous column name '{}'", name.to_uppercase()),
+                    });
                 }
-                ControlFlow::<()>::Continue(())
-            });
-        }
-        if let Some(name) = ambiguous {
-            return Err(EmulatorError::Compile {
-                code: "002028",
-                sql_state: "42601",
-                message: format!("ambiguous column name '{name}'"),
-            });
+                Some(_) => {}
+                None => {
+                    return Err(EmulatorError::Unsupported(format!(
+                        "the bare name '{name}' cannot be resolved: a row source's columns are \
+                         unknown before planning, so it may name either it or the LATERAL view"
+                    )));
+                }
+            }
         }
     }
+    let bare_allowed = row_source.is_some();
     let mut wants_columns = false;
     let mut expanded = Vec::with_capacity(select.projection.len() + columns.len());
     for item in std::mem::take(&mut select.projection) {
@@ -1895,7 +2000,7 @@ async fn inline_lateral_columns(
                 continue;
             }
         };
-        substitute_columns(&mut expr, lateral_name.as_deref(), &columns);
+        substitute_columns(&mut expr, lateral_name.as_deref(), &columns, bare_allowed);
         renamed.push(match (alias_name, written) {
             (Some(alias), _) => SelectItem::ExprWithAlias { expr, alias },
             (None, Some(written))
@@ -1911,23 +2016,26 @@ async fn inline_lateral_columns(
     }
     select.projection = renamed;
     if let Some(selection) = select.selection.as_mut() {
-        substitute_columns(selection, lateral_name.as_deref(), &columns);
+        substitute_columns(selection, lateral_name.as_deref(), &columns, bare_allowed);
     }
     if let Some(having) = select.having.as_mut() {
-        substitute_columns(having, lateral_name.as_deref(), &columns);
+        substitute_columns(having, lateral_name.as_deref(), &columns, bare_allowed);
     }
     if let Some(qualify) = select.qualify.as_mut() {
-        substitute_columns(qualify, lateral_name.as_deref(), &columns);
+        substitute_columns(qualify, lateral_name.as_deref(), &columns, bare_allowed);
     }
     if wants_columns {
         select.projection.extend(column_items(&columns));
     }
     // An `ON`-carrying join of an aggregate keeps only the outer rows its condition
     // accepts, which is a predicate on the substituted value.
-    if lateral_index == base
-        && let Some(mut condition) = lateral_join_condition(select, base)
-    {
-        substitute_columns(&mut condition, lateral_name.as_deref(), &columns);
+    if let Some(mut condition) = lateral_join_condition(select, site) {
+        substitute_columns(
+            &mut condition,
+            lateral_name.as_deref(),
+            &columns,
+            bare_allowed,
+        );
         select.selection = Some(match select.selection.take() {
             Some(existing) => binary(
                 Expr::Nested(Box::new(existing)),
@@ -1937,12 +2045,39 @@ async fn inline_lateral_columns(
             None => condition,
         });
     }
-    if lateral_index == base {
-        select.from[base].joins.clear();
-    } else {
-        select.from.remove(lateral_index);
+    // An aggregate over no rows yields one row, so the outer row survives and reads
+    // `0` — but a `HAVING`/`QUALIFY` that rejects the group means the inline view
+    // produced no row at all, and live then drops the outer row.
+    if let Some(guard) = exists_guard(inner, aggregate) {
+        select.selection = Some(match select.selection.take() {
+            Some(existing) => binary(
+                Expr::Nested(Box::new(existing)),
+                BinaryOperator::And,
+                Expr::Nested(Box::new(guard)),
+            ),
+            None => guard,
+        });
     }
+    remove_lateral(select, site);
     Ok(())
+}
+
+/// `EXISTS (<inline view>)` for an aggregate whose `HAVING`/`QUALIFY` can suppress
+/// the row it would otherwise produce.
+fn exists_guard(inner: &Query, aggregate: bool) -> Option<Expr> {
+    if !aggregate {
+        return None;
+    }
+    let SetExpr::Select(select) = inner.body.as_ref() else {
+        return None;
+    };
+    if select.having.is_none() && select.qualify.is_none() {
+        return None;
+    }
+    Some(Expr::Exists {
+        subquery: Box::new(inner.clone()),
+        negated: false,
+    })
 }
 
 /// The columns an inlined inline view contributes, as `(name, expression)`.
@@ -2009,18 +2144,36 @@ fn column_items(columns: &[(Option<String>, Expr)]) -> Vec<SelectItem> {
 /// Replace every reference the inline view's columns cover: `lv.a` always, a bare
 /// name only where the row source does not have one (an ambiguous name is refused
 /// before this runs).
+///
+/// A nested subquery is a scope of its own — its own row sources shadow the outer
+/// name — so nothing inside one is replaced.
 fn substitute_columns<T: VisitMut>(
     node: &mut T,
     alias: Option<&str>,
     columns: &[(Option<String>, Expr)],
+    bare_allowed: bool,
 ) {
     struct Substitution<'a> {
         alias: Option<&'a str>,
         columns: &'a [(Option<String>, Expr)],
+        bare_allowed: bool,
+        /// How many nested queries the walk is inside.
+        nested: usize,
     }
     impl VisitorMut for Substitution<'_> {
         type Break = ();
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested -= 1;
+            ControlFlow::Continue(())
+        }
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.nested > 0 {
+                return ControlFlow::Continue(());
+            }
             let column = match expr {
                 Expr::CompoundIdentifier(idents) if idents.len() == 2 => match self.alias {
                     Some(alias) if idents[0].value.eq_ignore_ascii_case(alias) => {
@@ -2028,7 +2181,7 @@ fn substitute_columns<T: VisitMut>(
                     }
                     _ => None,
                 },
-                Expr::Identifier(ident) => Some(ident.value.clone()),
+                Expr::Identifier(ident) if self.bare_allowed => Some(ident.value.clone()),
                 _ => None,
             };
             if let Some(column) = column
@@ -2042,8 +2195,59 @@ fn substitute_columns<T: VisitMut>(
             ControlFlow::Continue(())
         }
     }
-    let mut substitution = Substitution { alias, columns };
+    let mut substitution = Substitution {
+        alias,
+        columns,
+        bare_allowed,
+        nested: 0,
+    };
     let _ = node.visit(&mut substitution);
+}
+
+/// The bare names in `expression` that the inline view also carries, as written.
+/// A nested subquery is skipped: its own row sources resolve a name first.
+fn bare_names(expression: &Expr, names: &[&str], found: &mut Vec<String>) {
+    // Imported here: the module's other visitors implement the mutable trait, and a
+    // module-level `Visit` would make their `visit` calls resolve to this one.
+    use datafusion::sql::sqlparser::ast::{Visit as _, Visitor};
+
+    struct Bare {
+        names: Vec<String>,
+        found: Vec<String>,
+        nested: usize,
+    }
+    impl Visitor for Bare {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.nested += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.nested -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if self.nested > 0 {
+                return ControlFlow::Continue(());
+            }
+            if let Expr::Identifier(ident) = expr
+                && self
+                    .names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&ident.value))
+            {
+                self.found.push(ident.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut bare = Bare {
+        names: names.iter().map(|name| name.to_string()).collect(),
+        found: Vec::new(),
+        nested: 0,
+    };
+    let _ = expression.visit(&mut bare);
+    found.extend(bare.found);
 }
 
 /// The expressions of the outer select that a substitution reaches.
@@ -2064,21 +2268,23 @@ fn select_expressions(select: &Select) -> Vec<&Expr> {
 /// source.
 fn attach_correlated(
     select: &mut Select,
-    base: usize,
-    lateral_index: usize,
+    site: &LateralSite,
     spelling: LateralSpelling,
-    outer_alias: &str,
+    base_alias: &str,
     inner: &Query,
     scan: &LateralScan,
 ) -> Result<(), EmulatorError> {
-    let Some((inner_column, outer_column)) = scan.correlation.clone() else {
+    let Some((inner_column, outer_qualifier, outer_column)) = scan.correlation.clone() else {
         return Err(unsupported_lateral());
     };
-    let supplied = match lateral_factor(select, base, lateral_index) {
+    let supplied = match lateral_factor(select, site) {
         TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
         _ => None,
     };
-    let alias = supplied.unwrap_or_else(generated_lateral_alias);
+    let _ = base_alias;
+    let alias = supplied.unwrap_or_else(|| generated_lateral_name("view"));
+    let alias_ident = ident::bare(&alias);
+    let key = generated_lateral_name("key");
     let mut inner = inner.clone();
     let SetExpr::Select(inner_select) = inner.body.as_mut() else {
         return Err(unsupported_lateral());
@@ -2094,19 +2300,25 @@ fn attach_correlated(
         )
     });
     // The correlation key has to be part of the derived table's output for the join
-    // condition to read it.
+    // condition to read it; when the inline view groups, it is one more key.
     inner_select.projection.push(SelectItem::ExprWithAlias {
         expr: Expr::Identifier(ident::quote(&inner_column)),
-        alias: Ident::new(LATERAL_KEY),
+        alias: Ident::new(&key),
     });
-    let mut on = binary(
-        Expr::CompoundIdentifier(vec![ident::quote(&alias), Ident::new(LATERAL_KEY)]),
-        BinaryOperator::Eq,
-        Expr::CompoundIdentifier(vec![ident::bare(outer_alias), ident::quote(&outer_column)]),
-    );
-    if lateral_index == base
-        && let Some(condition) = lateral_join_condition(select, base)
+    if matches!(scan.shape, LateralShape::Aggregate)
+        && let GroupByExpr::Expressions(expressions, _) = &mut inner_select.group_by
     {
+        expressions.push(Expr::Identifier(ident::quote(&inner_column)));
+    }
+    let mut on = binary(
+        Expr::CompoundIdentifier(vec![alias_ident.clone(), Ident::new(&key)]),
+        BinaryOperator::Eq,
+        Expr::CompoundIdentifier(vec![
+            ident::bare(&outer_qualifier),
+            ident::quote(&outer_column),
+        ]),
+    );
+    if let Some(condition) = lateral_join_condition(select, site) {
         on = binary(
             Expr::Nested(Box::new(on)),
             BinaryOperator::And,
@@ -2115,7 +2327,7 @@ fn attach_correlated(
     }
     // A `LEFT JOIN` carrying `ON` keeps the unmatched outer row NULL-filled, which
     // is the one `ON` cell live executes; every other spelling keeps the inline
-    // view's own rows.
+    // view's own rows, so an outer row without a group is dropped.
     let left = spelling == LateralSpelling::LeftOn;
     let join = Join {
         relation: TableFactor::Derived {
@@ -2123,7 +2335,7 @@ fn attach_correlated(
             subquery: Box::new(inner),
             alias: Some(TableAlias {
                 explicit: false,
-                name: Ident::new(&alias),
+                name: alias_ident,
                 columns: Vec::new(),
                 at: None,
             }),
@@ -2136,12 +2348,15 @@ fn attach_correlated(
             JoinOperator::Inner(JoinConstraint::On(on))
         },
     };
-    if lateral_index == base {
-        select.from[base].joins.clear();
-    } else {
-        select.from.remove(lateral_index);
+    match site.join {
+        Some(index) => {
+            select.from[site.base].joins[index] = join;
+        }
+        None => {
+            select.from.remove(site.element);
+            select.from[site.base].joins.push(join);
+        }
     }
-    select.from[base].joins.push(join);
     Ok(())
 }
 
