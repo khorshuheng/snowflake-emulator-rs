@@ -207,6 +207,13 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 "CHR" | "CHAR" => StrFunction::Chr,
                 "SPACE" => StrFunction::Space,
                 "REPEAT" => StrFunction::Repeat,
+                // `LEN` is documented as an alias of `LENGTH`, which DataFusion's
+                // own builtin answers: characters for a string, bytes for a
+                // binary value (`functions/length`).
+                "LEN" => {
+                    let args = plain_args(function)?;
+                    return Some(function_expr("length", args));
+                }
                 // CHARINDEX is documented as an alias of POSITION, with the
                 // same argument order.
                 "POSITION" | "CHARINDEX" => StrFunction::Position,

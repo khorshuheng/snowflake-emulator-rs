@@ -988,6 +988,17 @@ nothing is materialized. This matches Snowflake's documented
   reported once, as the temporary one.
 - Writes to `INFORMATION_SCHEMA` are rejected.
 
+## Metadata functions
+
+`GET_DDL('<type>', '<name>' [, <fully_qualified>])` returns the `CREATE`
+statement that recreates a table or a view, rendered from the catalog on every
+call — so a table altered, cloned or created by `CTAS` reports the shape it has
+now. `TABLE` and `VIEW` are interchangeable, `ICEBERG_TABLE` and `DYNAMIC_TABLE`
+answer a base table's DDL, and every other object type answers the not-found
+error live gives for it. See [docs/metadata-functions.md](docs/metadata-functions.md)
+for the rendering rules (live's own spacing, tabs and modifier order) and where
+the output differs.
+
 ## Views
 
 `CREATE [OR REPLACE] [SECURE] VIEW <name> [(<columns>)] AS <query>`, `DROP VIEW`

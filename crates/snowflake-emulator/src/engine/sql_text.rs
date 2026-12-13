@@ -712,6 +712,9 @@ pub(crate) fn rewrite_session_functions(sql: &str, session: &Session) -> String 
     output
 }
 
-fn quote_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// A string value written back as Snowflake SQL: the quote doubled and the
+/// backslash escaped, which is what a live account writes for a `COMMENT` holding
+/// either (`a\b` and `it's` come back as `'a\\b'` and `'it''s'`).
+pub(crate) fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }

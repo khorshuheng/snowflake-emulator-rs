@@ -61,6 +61,7 @@ mod dt_udf;
 mod file_format;
 mod flatten_rewrite;
 mod function_parse;
+mod get_ddl;
 mod insert_rewrite;
 mod json_rewrite;
 mod json_udf;

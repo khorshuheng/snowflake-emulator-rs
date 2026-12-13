@@ -107,9 +107,20 @@ Neighbouring rows the layer owns because nothing else will: `TO_CHAR`,
 `TO_*`/`TRY_TO_*` date/time/numeric converters, `LISTAGG`, `ARRAY_TO_STRING`,
 `EQUAL_NULL`, `RANDSTR`, `AS_CHAR`/`AS_VARCHAR`, `AS_BINARY`,
 `IS_CHAR`/`IS_VARCHAR`/`IS_BINARY`, `DECODE`, `IFF`, `NVL2`, `NULLIF`,
-`FORMAT_STRING_TEMPLATE`. `COALESCE`, `NVL` and `IFNULL` are the same call, and
-`engine/conditional_rewrite.rs` turns them into the `CASE` chain they mean before
-this layer runs, because their result type is resolved from the branches.
+`ZEROIFNULL`, `NULLIFZERO`, `FORMAT_STRING_TEMPLATE`. `COALESCE`, `NVL` and
+`IFNULL` are the same call, and `engine/conditional_rewrite.rs` turns them into
+the `CASE` chain they mean before this layer runs, because their result type is
+resolved from the branches.
+
+`ZEROIFNULL(x)` and `NULLIFZERO(x)` are written as the same `CASE`
+(`CASE WHEN x IS NULL THEN 0 ELSE x END`, and `CASE WHEN x = 0 THEN NULL ELSE x
+END`), which is what makes the answer keep the argument's own type: `ZEROIFNULL`
+of a `NUMBER(5,2)` is a `NUMBER(5,2)` — the literal `0` is converted to it — and
+of a `DOUBLE` a `DOUBLE`, as a live account reports
+[`functions/zeroifnull`, `functions/nullifzero`]. It also inherits the planner's
+refusal of a text or boolean argument, where a UDF would have to re-derive the
+numeric type; the refusal is the planner's message rather than Snowflake's
+`001044`, the same as every other name in this family.
 
 Syntax and operator constructs with no function row: `''` doubling, backslash
 escapes, `$$…$$` dollar quoting, `VARCHAR(n)`/`CHAR(1)` defaults and the 128 MB /

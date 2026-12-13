@@ -1,5 +1,6 @@
 //! The conditional expressions whose result type Snowflake resolves and
-//! DataFusion does not: `COALESCE`, and a `CASE` over a semi-structured value.
+//! DataFusion does not: `COALESCE`, `ZEROIFNULL`/`NULLIFZERO`, and a `CASE` over
+//! a semi-structured value.
 //!
 //! Two conversions, at two points of the pipeline, because each reads the
 //! statement in a different form.
@@ -15,6 +16,13 @@
 //! `BOOLEAN` — the same rule `case_types` already applies to a `CASE`'s result
 //! branches, so the expression is written the way `functions/coalesce` defines
 //! it: "returns the first non-NULL expression among its arguments".
+//!
+//! `ZEROIFNULL(x)` and `NULLIFZERO(x)` are the same shape with a fixed `0`: a
+//! `CASE` answers them with the argument's own type, which is what
+//! `functions/zeroifnull` and `functions/nullifzero` document ("The data type of
+//! the return value is `NUMBER(p, s)` … depend[ing] upon the input expression").
+//! Written as a `CASE` they also inherit the planner's refusal of a text or
+//! boolean argument, where a UDF would have to re-derive the numeric type.
 //!
 //! **A `CASE` with a semi-structured branch** ([`rewrite_branches`], after the
 //! JSON pass, so a path read is the `sf_json_get` call whose type the function
@@ -49,87 +57,137 @@ use super::json_udf;
 use super::str_udf;
 use crate::model::types::SnowflakeType;
 
-/// `COALESCE(a, b, …)` as the `CASE` chain it means.
+/// `COALESCE(a, b, …)` as the `CASE` chain it means, and the two `0` guards.
 ///
 /// `NVL` is spelled `COALESCE` only after the rewrites, on the final text
 /// (`sql_text`), and `IFNULL` is turned into a call by `str_rewrite` later, so
 /// both names are handled here as well.
 pub fn rewrite_statement(statement: &mut Statement) {
-    let mut rewriter = Coalesce;
+    let mut rewriter = Conditional;
     let _ = statement.visit(&mut rewriter);
 }
 
-struct Coalesce;
+struct Conditional;
 
-impl VisitorMut for Coalesce {
+impl VisitorMut for Conditional {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         let Expr::Function(function) = expr else {
             return ControlFlow::Continue(());
         };
-        if !is_coalesce(function) {
+        let Some(name) = plain_call_name(function) else {
             return ControlFlow::Continue(());
-        }
+        };
         let Some(arguments) = call_arguments(function) else {
             return ControlFlow::Continue(());
         };
-        match arguments.len() {
-            // No argument is the planner's arity error, and one argument is the
-            // value itself; neither is a `CASE`.
-            0 => {}
-            1 => {
-                if let Some(argument) = arguments.into_iter().next() {
-                    *expr = argument;
+        match name.as_str() {
+            "coalesce" | "nvl" | "ifnull" => {
+                // No argument is the planner's arity error; one argument is the
+                // value itself.
+                if let Some(replacement) = coalesce_case(arguments) {
+                    *expr = replacement;
                 }
             }
-            _ => {
-                let (last, earlier) = arguments.split_last().expect("more than one argument");
-                *expr = Expr::Case {
-                    case_token: AttachedToken::empty(),
-                    end_token: AttachedToken::empty(),
-                    operand: None,
-                    conditions: earlier
-                        .iter()
-                        .map(|argument| CaseWhen {
-                            condition: Expr::IsNotNull(Box::new(argument.clone())),
-                            result: argument.clone(),
-                        })
-                        .collect(),
-                    else_result: Some(Box::new(last.clone())),
-                };
+            // `ZEROIFNULL(x)` is `0` when the argument is NULL and the argument
+            // itself otherwise, and `NULLIFZERO(x)` is the mirror of it.
+            "zeroifnull" => {
+                if let [value] = arguments.as_slice() {
+                    *expr = case_expr(
+                        Some(Expr::IsNull(Box::new(value.clone()))),
+                        zero_literal(),
+                        value.clone(),
+                    );
+                }
             }
+            "nullifzero" => {
+                if let [value] = arguments.as_slice() {
+                    *expr = case_expr(
+                        Some(Expr::BinaryOp {
+                            left: Box::new(value.clone()),
+                            op: BinaryOperator::Eq,
+                            right: Box::new(zero_literal()),
+                        }),
+                        Expr::Value(Value::Null.into()),
+                        value.clone(),
+                    );
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
 }
 
-/// Whether a call is one of `COALESCE`'s spellings, with plain positional
-/// arguments.
-fn is_coalesce(function: &Function) -> bool {
+/// `CASE WHEN <condition> THEN <then> ELSE <otherwise> END`.
+fn case_expr(condition: Option<Expr>, then_value: Expr, otherwise: Expr) -> Expr {
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: condition
+            .map(|condition| CaseWhen {
+                condition,
+                result: then_value,
+            })
+            .into_iter()
+            .collect(),
+        else_result: Some(Box::new(otherwise)),
+    }
+}
+
+/// The `COALESCE` chain, or `None` for no argument (which stays a call, so the
+/// planner reports its own arity error).
+fn coalesce_case(arguments: Vec<Expr>) -> Option<Expr> {
+    match arguments.len() {
+        0 => None,
+        1 => arguments.into_iter().next(),
+        _ => {
+            let (last, earlier) = arguments.split_last().expect("more than one argument");
+            Some(Expr::Case {
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: None,
+                conditions: earlier
+                    .iter()
+                    .map(|argument| CaseWhen {
+                        condition: Expr::IsNotNull(Box::new(argument.clone())),
+                        result: argument.clone(),
+                    })
+                    .collect(),
+                else_result: Some(Box::new(last.clone())),
+            })
+        }
+    }
+}
+
+fn zero_literal() -> Expr {
+    Expr::Value(Value::Number("0".to_string(), false).into())
+}
+
+/// The lower-cased last part of a call's name, with plain positional arguments
+/// and no window frame, `FILTER` or `WITHIN GROUP`.
+fn plain_call_name(function: &Function) -> Option<String> {
     if function.over.is_some() || function.filter.is_some() || !function.within_group.is_empty() {
-        return false;
+        return None;
     }
-    let Some(name) = function
-        .name
-        .0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.to_ascii_lowercase())
-    else {
-        return false;
-    };
-    if !matches!(name.as_str(), "coalesce" | "nvl" | "ifnull") {
-        return false;
-    }
-    matches!(
+    if !matches!(
         &function.args,
         FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
             clauses,
             ..
         }) if clauses.is_empty()
-    )
+    ) {
+        return None;
+    }
+    function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())
+        .map(|ident| ident.value.to_ascii_lowercase())
 }
 
 /// Give every `CASE` with a semi-structured branch Snowflake's result type, and
