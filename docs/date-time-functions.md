@@ -194,7 +194,11 @@ both the accept list and the result type. The reader is the one `TO_TIMESTAMP`
 uses below, so a digit string is an epoch value whose unit the magnitude
 selects (`DATEADD(day, 0, '1700000000')` is `2023-11-14 22:13:20`), an offset is
 dropped rather than applied, and a string that does not parse is a conversion
-error rather than NULL. A `TIME` is never reached this way:
+error rather than NULL. The read follows `TIMESTAMP_INPUT_FORMAT` — under
+`TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS'`,
+`ADD_MONTHS('2024/02/01 00:00:00', 0)` is read and the date-only spelling is
+refused, because the picture's time element has nothing to match — while
+`DATE_INPUT_FORMAT` does not reach it. A `TIME` is never reached this way:
 `DATEADD(hour, 1, '12:00:00')` fails on the timestamp read.
 
 `LAST_DAY`, `DATE_TRUNC`, `EXTRACT` (and `DATE_PART`, `YEAR`, `MONTH`, `DAY`,

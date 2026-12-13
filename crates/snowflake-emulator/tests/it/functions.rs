@@ -1292,6 +1292,47 @@ async fn date_functions_answer_null_for_an_untyped_null() {
     check(&mut harness, NULL_ARGUMENT_CASES).await;
 }
 
+/// The implicit cast reads the session's `TIMESTAMP_INPUT_FORMAT`.
+///
+/// Measured on a live account: under `TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD
+/// HH24:MI:SS'`, `ADD_MONTHS('2024/02/01 00:00:00', 0)` is read and the date-only
+/// spelling is refused, because the format's time element has nothing to match.
+/// `DATE_INPUT_FORMAT` does not reach this read.
+#[tokio::test]
+async fn a_varchar_argument_follows_the_session_timestamp_format() {
+    let mut harness = harness().await;
+    harness
+        .exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS'")
+        .await;
+    let values = rows(
+        &harness
+            .exec("SELECT ADD_MONTHS('2024/02/01 00:00:00', 0)")
+            .await,
+    );
+    assert_eq!(values[0][0], "2024-02-01T00:00:00");
+    let error = harness
+        .try_exec("SELECT ADD_MONTHS('2024/02/01', 0)")
+        .await
+        .expect_err("a date-only string is not a TIMESTAMP under this format");
+    assert!(
+        error.to_string().contains("as TIMESTAMP with format"),
+        "{error}"
+    );
+    // The date format is a different family and does not describe this read.
+    harness
+        .exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'AUTO'")
+        .await;
+    harness
+        .exec("ALTER SESSION SET DATE_INPUT_FORMAT = 'YYYY/MM/DD'")
+        .await;
+    assert!(
+        harness
+            .try_exec("SELECT ADD_MONTHS('2024/02/01', 0)")
+            .await
+            .is_err()
+    );
+}
+
 /// A string the timestamp reader cannot parse is an error, not a NULL.
 #[tokio::test]
 async fn a_date_function_reports_an_unreadable_string() {

@@ -326,6 +326,45 @@ async fn an_unimplemented_session_parameter_is_reported() {
     );
 }
 
+/// `ALTER SESSION UNSET` restores a date/time format parameter to `AUTO`.
+///
+/// Live resets it and reads the default spellings again; the input formats reset
+/// to `AUTO`, which is not a format picture and must not be validated as one.
+#[tokio::test]
+async fn unsetting_a_format_parameter_restores_auto() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS'")
+        .await;
+    assert!(
+        harness
+            .try_exec("SELECT TO_TIMESTAMP_NTZ('2024-01-01 00:00:00')")
+            .await
+            .is_err(),
+        "the format should still be in force"
+    );
+    harness
+        .exec("ALTER SESSION UNSET TIMESTAMP_INPUT_FORMAT")
+        .await;
+    assert_eq!(
+        value(
+            &mut harness,
+            "SELECT TO_VARCHAR(TO_TIMESTAMP_NTZ('2024-01-01 00:00:00'))"
+        )
+        .await,
+        "2024-01-01 00:00:00.000"
+    );
+    // An output format resets to the documented default picture as well.
+    harness
+        .exec("ALTER SESSION SET DATE_OUTPUT_FORMAT = 'DD-MON-YYYY'")
+        .await;
+    harness.exec("ALTER SESSION UNSET DATE_OUTPUT_FORMAT").await;
+    assert_eq!(
+        value(&mut harness, "SELECT TO_VARCHAR('2024-01-31'::DATE)").await,
+        "2024-01-31"
+    );
+}
+
 #[tokio::test]
 async fn schema_variables_are_not_implemented() {
     let mut harness = Harness::new().await;

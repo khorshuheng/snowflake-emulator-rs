@@ -182,7 +182,9 @@ Implemented parameters [code]: `TIMEZONE`, `TIMESTAMP_TYPE_MAPPING`,
 `WEEK_START`, `WEEK_OF_YEAR_POLICY`, `TWO_DIGIT_CENTURY_START`, and the nine
 `DATE_*`/`TIME_*`/`TIMESTAMP_*` input and output formats. Applying/resetting one
 lives on `Session` (`apply_parameter`, `reset_parameter`) because the login
-request needs the same code.
+request needs the same code. `UNSET` puts the documented default back — for an
+input format that is `AUTO`, which is a value only an input parameter has and is
+validated as one.
 
 ### Login parameters
 
