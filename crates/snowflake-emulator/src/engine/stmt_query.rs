@@ -34,6 +34,7 @@ impl Engine {
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_column_rewrites(session, &mut statement).await?;
+        self.rewrite_ddl_functions(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
         window_rewrite::rewrite_statement(&mut statement)?;
@@ -254,6 +255,7 @@ impl Engine {
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
             self.apply_column_rewrites(session, statement).await?;
+            self.rewrite_ddl_functions(session, statement).await?;
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
             window_rewrite::rewrite_statement(statement)?;

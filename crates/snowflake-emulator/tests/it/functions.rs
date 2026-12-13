@@ -1660,3 +1660,306 @@ async fn numeric_conversion_errors_split_recognized_from_out_of_range() {
         assert_eq!(error.to_string(), message, "{sql}");
     }
 }
+
+/// `ZEROIFNULL`/`NULLIFZERO`: `0` for a NULL and the value itself otherwise,
+/// keeping the argument's own type.
+///
+/// Measured on a live account (`functions/zeroifnull`, `functions/nullifzero`):
+/// `ZEROIFNULL(NULL)` is `INTEGER`, a fixed-point argument stays `DECIMAL` and a
+/// `DOUBLE` one stays `DOUBLE`.
+const ZERO_GUARD_CASES: &[(&str, &str)] = &[
+    ("SELECT ZEROIFNULL(NULL)", "0"),
+    ("SELECT ZEROIFNULL(5)", "5"),
+    ("SELECT ZEROIFNULL(0)", "0"),
+    ("SELECT ZEROIFNULL(3.14159)", "3.14159"),
+    ("SELECT ZEROIFNULL(5::DOUBLE)", "5.000000"),
+    ("SELECT TYPEOF(ZEROIFNULL(NULL))", "INTEGER"),
+    ("SELECT TYPEOF(ZEROIFNULL(3.14159))", "DECIMAL"),
+    ("SELECT TYPEOF(ZEROIFNULL(5::DOUBLE))", "DOUBLE"),
+    ("SELECT NULLIFZERO(0)", ""),
+    ("SELECT NULLIFZERO(52)", "52"),
+    ("SELECT NULLIFZERO(3.14159)", "3.14159"),
+    ("SELECT NULLIFZERO(NULL)", ""),
+    ("SELECT NULLIFZERO(0::DOUBLE)", ""),
+    // The literal `0` is converted to the argument's type, so the answer keeps
+    // its scale: a live account reports `SYSTEM$TYPEOF` `NUMBER(5,2)` for both.
+    ("SELECT ZEROIFNULL(1.5::NUMBER(5,2))", "1.50"),
+    ("SELECT NULLIFZERO(1.5::NUMBER(5,2))", "1.50"),
+];
+
+#[tokio::test]
+async fn zero_if_null_and_null_if_zero() {
+    let mut harness = harness().await;
+    check(&mut harness, ZERO_GUARD_CASES).await;
+}
+
+/// `LEN` is the documented alias of `LENGTH`: characters for a string, bytes for
+/// a binary value, and `NUMBER(38,0)` for either.
+const LEN_CASES: &[(&str, &str)] = &[
+    ("SELECT LEN('abc')", "3"),
+    ("SELECT LEN('')", "0"),
+    ("SELECT LEN(NULL)", ""),
+    ("SELECT LEN('h\u{e9}llo\u{1f30f}')", "6"),
+    ("SELECT LEN(12.5)", "4"),
+    ("SELECT LEN(TO_BINARY('68656C6C6F', 'HEX'))", "5"),
+    ("SELECT TYPEOF(LEN('abc'))", "INTEGER"),
+    ("SELECT LEN('abc') || 'x'", "3x"),
+];
+
+#[tokio::test]
+async fn len_is_the_length_alias() {
+    let mut harness = harness().await;
+    check(&mut harness, LEN_CASES).await;
+}
+
+/// `GET_DDL` answers the statement that recreates an object.
+///
+/// Every expectation is a live account's output for the same object, quoted with
+/// its own newlines and tabs (`functions/get_ddl`).
+async fn created_smoke_table(harness: &mut Harness) {
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE smoke (id INTEGER NOT NULL PRIMARY KEY, \
+             name VARCHAR(10) DEFAULT 'x' COMMENT 'the name', amount NUMBER(10,2), \
+             created TIMESTAMP_NTZ) COMMENT = 'demo table'",
+        )
+        .await;
+}
+
+const SMOKE_TABLE_DDL: &str = "create or replace TABLE SMOKE (\n\
+\tID NUMBER(38,0) NOT NULL,\n\
+\tNAME VARCHAR(10) DEFAULT 'x' COMMENT 'the name',\n\
+\tAMOUNT NUMBER(10,2),\n\
+\tCREATED TIMESTAMP_NTZ(9),\n\
+\tprimary key (ID)\n\
+)COMMENT='demo table'\n\
+;";
+
+/// A `GET_DDL` value is the statement that recreates the object, so running it
+/// back through the engine has to rebuild the same shape.
+async fn ddl_round_trips(harness: &mut Harness, sql: &str, expected: &str) {
+    let result = harness.exec(sql).await;
+    let values = rows(&result);
+    assert_eq!(values.len(), 1, "{sql} returned {} rows", values.len());
+    assert_eq!(values[0][0], expected, "{sql}");
+}
+
+#[tokio::test]
+async fn get_ddl_answers_a_tables_create_statement() {
+    let mut harness = harness().await;
+    created_smoke_table(&mut harness).await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'smoke')",
+        SMOKE_TABLE_DDL,
+    )
+    .await;
+    // The third argument qualifies the object's own name, and nothing else.
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'smoke', TRUE)",
+        &SMOKE_TABLE_DDL.replace("TABLE SMOKE (", "TABLE EMULATOR_DB.PUBLIC.SMOKE ("),
+    )
+    .await;
+    // `TABLE` and `VIEW` are interchangeable, and so is a type that names a base
+    // table another way.
+    for object_type in ["TABLE", "VIEW", "ICEBERG_TABLE", "DYNAMIC_TABLE", "table"] {
+        ddl_round_trips(
+            &mut harness,
+            &format!("SELECT GET_DDL('{object_type}', 'smoke')"),
+            SMOKE_TABLE_DDL,
+        )
+        .await;
+    }
+    // The value is a string, and the projection is named after the call.
+    let result = harness.exec("SELECT LEN(GET_DDL('TABLE', 'smoke'))").await;
+    assert_eq!(
+        column_names(&result),
+        vec!["LEN(GET_DDL('TABLE', 'SMOKE'))".to_string()]
+    );
+    assert_eq!(
+        rows(&result)[0][0],
+        SMOKE_TABLE_DDL.chars().count().to_string()
+    );
+}
+
+#[tokio::test]
+async fn get_ddl_rebuilds_the_same_table() {
+    let mut harness = harness().await;
+    created_smoke_table(&mut harness).await;
+    let ddl = rows(&harness.exec("SELECT GET_DDL('TABLE', 'smoke')").await)[0][0].clone();
+    harness
+        .exec(&ddl.replace("TABLE SMOKE", "TABLE smoke_copy"))
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'smoke_copy')",
+        &SMOKE_TABLE_DDL.replace("SMOKE", "SMOKE_COPY"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn get_ddl_reports_every_column_modifier() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE ord (a VARCHAR COLLATE 'en-ci' NOT NULL DEFAULT 'x' \
+             COMMENT 'c', b NUMBER IDENTITY(2,3) NOT NULL COMMENT 'q', \
+             c NUMBER AUTOINCREMENT COMMENT 'it', d VARCHAR UNIQUE)",
+        )
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'ord')",
+        "create or replace TABLE ORD (\n\
+\tA VARCHAR(16777216) NOT NULL COLLATE 'en-ci' DEFAULT 'x' COMMENT 'c',\n\
+\tB NUMBER(38,0) NOT NULL autoincrement start 2 increment 3 noorder COMMENT 'q',\n\
+\tC NUMBER(38,0) autoincrement start 1 increment 1 noorder COMMENT 'it',\n\
+\tD VARCHAR(16777216),\n\
+\tunique (D)\n\
+);",
+    )
+    .await;
+}
+
+/// A view's declared column list, and a name written with all three parts, are
+/// both rendered the way the catalog resolves them.
+#[tokio::test]
+async fn get_ddl_names_a_view_and_a_qualified_object() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SCHEMA other").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE other.t (a NUMBER, b VARCHAR)")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'emulator_db.other.t')",
+        "create or replace TABLE T (\n\
+\tA NUMBER(38,0),\n\
+\tB VARCHAR(16777216)\n\
+);",
+    )
+    .await;
+    harness
+        .exec("CREATE OR REPLACE VIEW other.v (x, y) AS SELECT a, b FROM other.t")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('VIEW', 'emulator_db.other.v')",
+        "create or replace view V(\n\
+\tX,\n\
+\tY\n\
+) as SELECT a, b FROM other.t;",
+    )
+    .await;
+}
+
+/// A comment holding a backslash or a quote comes back escaped the way a live
+/// account writes it: `'a\\b'` and `'it''s'`.
+#[tokio::test]
+async fn get_ddl_escapes_a_comment() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE esc (a NUMBER COMMENT 'a\\\\b', b VARCHAR COMMENT 'it''s')")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'esc')",
+        "create or replace TABLE ESC (\n\
+\tA NUMBER(38,0) COMMENT 'a\\\\b',\n\
+\tB VARCHAR(16777216) COMMENT 'it''s'\n\
+);",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn get_ddl_answers_a_views_create_statement() {
+    let mut harness = Harness::new().await;
+    created_smoke_table(&mut harness).await;
+    harness
+        .exec("CREATE OR REPLACE VIEW smoke_view AS SELECT id, name FROM smoke WHERE id > 1")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('VIEW', 'smoke_view')",
+        "create or replace view SMOKE_VIEW(\n\
+\tID,\n\
+\tNAME\n\
+) as SELECT id, name FROM smoke WHERE id > 1;",
+    )
+    .await;
+    harness
+        .exec("CREATE OR REPLACE SECURE VIEW smoke_secure AS SELECT id FROM smoke")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('VIEW', 'smoke_secure')",
+        "create or replace secure view SMOKE_SECURE(\n\
+\tID\n\
+) as SELECT id FROM smoke;",
+    )
+    .await;
+}
+
+/// A type this emulator stores no object of, and a name that is not a type: live
+/// answers each under its own code, so the message says which one the call named.
+#[tokio::test]
+async fn get_ddl_reports_the_type_it_cannot_read() {
+    let mut harness = Harness::new().await;
+    for (sql, code, message) in [
+        (
+            "SELECT GET_DDL('SEQUENCE', 'nope')",
+            "002003",
+            "SQL compilation error: Sequence 'NOPE' does not exist or not authorized.",
+        ),
+        (
+            "SELECT GET_DDL('semantic_view', 'nope')",
+            "002003",
+            "SQL compilation error: Semantic View 'NOPE' does not exist or not authorized.",
+        ),
+        (
+            "SELECT GET_DDL('FUNCTION', 'nope')",
+            "002001",
+            "SQL compilation error: Object 'NOPE' does not exist or not authorized.",
+        ),
+        (
+            "SELECT GET_DDL('SCHEMA', 'nope')",
+            "002043",
+            "SQL compilation error: Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "SELECT GET_DDL('EVENT_TABLE', 'nope')",
+            "000002",
+            "SQL compilation error: Unsupported feature 'EVENT_TABLE'.",
+        ),
+        (
+            "SELECT GET_DDL('NOPE', 'nope')",
+            "002030",
+            "SQL compilation error: Invalid object type: 'NOPE'",
+        ),
+        (
+            "SELECT GET_DDL('TABLE', 'nope')",
+            "002003",
+            "SQL compilation error: Table 'NOPE' does not exist or not authorized.",
+        ),
+        (
+            "SELECT GET_DDL('VIEW', 'nope')",
+            "002003",
+            "SQL compilation error: View 'NOPE' does not exist or not authorized.",
+        ),
+        (
+            "SELECT GET_DDL('TABLE', name) FROM (SELECT 'nope' AS name)",
+            "001046",
+            "SQL compilation error: Invalid value for function '1', parameter EXPORT_DDL: constant arguments expected",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+}
