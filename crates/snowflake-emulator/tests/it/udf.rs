@@ -916,21 +916,23 @@ async fn a_table_function_runs_in_a_from_clause() {
 }
 
 #[tokio::test]
-async fn a_correlated_table_function_argument_says_so() {
+async fn a_correlated_table_function_argument_is_a_lateral() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE years (y NUMBER)").await;
     harness.exec("INSERT INTO years VALUES (2024)").await;
     harness
         .exec("CREATE FUNCTION per_year(x NUMBER) RETURNS TABLE (a NUMBER) AS 'SELECT x'")
         .await;
-    // The documented `JOIN TABLE(f(t.col))` shape needs a lateral join DataFusion
-    // cannot plan (plan section 9.1), so it is refused by name.
-    let message = error(
-        &mut harness,
+    // An argument that reads the outer row makes the expanded body a lateral inline
+    // view, which the lateral rewrite evaluates per outer row. `JOIN TABLE(f(t.col))`
+    // and `, LATERAL f(t.col)` are the two spellings live accepts.
+    for sql in [
         "SELECT * FROM years y JOIN TABLE(per_year(y.y)) m",
-    )
-    .await;
-    assert!(message.contains("correlated table function"), "{message}");
+        "SELECT * FROM years y, LATERAL per_year(y.y) m",
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result), vec![vec!["2024", "2024"]], "{sql}");
+    }
 }
 
 #[tokio::test]

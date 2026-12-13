@@ -337,6 +337,11 @@ impl VisitorMut for Inliner {
         };
         let caller_alias = table_factor_alias(table_factor).cloned();
         let mut chosen: Option<String> = None;
+        // An argument that reads a column of the query around the call is what
+        // `LATERAL` is for: the expanded body becomes a lateral inline view, which
+        // the lateral rewrite evaluates once per outer row. The `LATERAL` keyword is
+        // the only spelling live accepts for it.
+        let mut correlated = false;
         let outcome = bound_arguments(&arguments).and_then(|arguments| {
             let definition = resolve(&resolved.overloads, &arguments)?;
             if !returns_table(definition) {
@@ -345,18 +350,7 @@ impl VisitorMut for Inliner {
                     definition.qualified_signature()
                 )));
             }
-            if let Some(offender) = arguments
-                .iter()
-                .map(|(_, expr)| expr)
-                .find(|expr| !is_constant(expr))
-            {
-                return Err(EmulatorError::Unsupported(format!(
-                    "a correlated table function argument is not implemented by this emulator \
-                     ({}): {} reads a column of the outer query",
-                    definition.qualified_signature(),
-                    offender
-                )));
-            }
+            correlated = arguments.iter().any(|(_, expr)| !is_constant(expr));
             let prepared = resolved
                 .prepared
                 .get(&definition.signature_key())
@@ -384,7 +378,7 @@ impl VisitorMut for Inliner {
                     .find(|definition| definition.signature_key() == chosen)
                     .expect("the overload was resolved above");
                 *table_factor = datafusion::sql::sqlparser::ast::TableFactor::Derived {
-                    lateral: false,
+                    lateral: correlated,
                     subquery: query,
                     alias: table_alias(definition, caller_alias.as_ref()),
                     sample: None,
