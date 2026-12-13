@@ -28,7 +28,7 @@ use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, DataType as SqlDataType, DateTimeField, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Interval, Query, SelectItem, SetExpr,
-    Statement, Value, VisitMut, VisitorMut,
+    Statement, TypedString, Value, VisitMut, VisitorMut,
 };
 
 use super::dt_semantics::{Part, PartUse, part_allowed};
@@ -240,6 +240,7 @@ fn rewrite_expr(expr: &Expr, context: &DtContext) -> Result<Option<Expr>, Emulat
             data_type,
             ..
         } => Ok(cast_call(inner, data_type, context)),
+        Expr::TypedString(typed) => Ok(time_literal(typed, context)),
         Expr::Function(function) => rewrite_function(function, context),
         _ => Ok(None),
     }
@@ -259,6 +260,29 @@ fn extract_call(
     let mut args = vec![string_literal(&part_name(part)), inner.clone()];
     args.extend(context.session_args());
     Ok(Some(function_expr(DtFunction::Extract, args)))
+}
+
+/// `TIME '…'` is read by the TIME conversion, not by Arrow's cast.
+///
+/// Arrow's own parser disagrees with live on four shapes the conversion already
+/// answers: `'12:00:60'` (a leap second, which live refuses), `'120000'` (an epoch
+/// value, which Arrow reads as a fraction), `' 12:00:00 '` (trimmed) and
+/// `'0:0:0'` (one-digit fields). A typed `DATE` is left to the planner: its
+/// failures are mapped to Snowflake's `100040` and its accepted spellings already
+/// agree.
+fn time_literal(typed: &TypedString, context: &DtContext) -> Option<Expr> {
+    let SqlDataType::Time(precision, _) = typed.data_type else {
+        return None;
+    };
+    let Value::SingleQuotedString(text) = &typed.value.value else {
+        return None;
+    };
+    let mut args = vec![string_literal(text)];
+    if let Some(precision) = precision {
+        args.push(integer_literal(i64::try_from(precision).ok()?));
+    }
+    args.extend(context.session_args());
+    Some(function_expr(DtFunction::ToTime, args))
 }
 
 /// `CAST(x AS TIMESTAMP_NTZ)` and friends.

@@ -2331,8 +2331,10 @@ async fn a_time_bind_value_outside_the_documented_range_is_rejected() {
             .try_exec_bound("UPDATE time_range SET x = ?", &bindings)
             .await
             .expect_err("an out-of-range TIME is rejected, not stored");
+        assert_eq!(error.code(), "100108", "{out_of_range}: {error}");
+        assert_eq!(error.sql_state(), "22007", "{out_of_range}: {error}");
         assert!(
-            error.to_string().contains("Time64") || error.to_string().contains("time"),
+            error.to_string().ends_with("is not recognized"),
             "{out_of_range}: unexpected error {error}"
         );
     }

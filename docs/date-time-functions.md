@@ -282,6 +282,17 @@ but the resulting instant is reduced `% 86400` seconds to a time of day
 - string input: `TIMESTAMP_INPUT_FORMAT` (default AUTO);
 - `TRY_TO_*` variants return NULL instead of raising [docs].
 
+**A text that does not parse** answers Snowflake's own error, naming the type it
+read and the text as written: `100108 (22007) Time '25:00:00' is not
+recognized`, `100040` for a DATE and `100035` for a TIMESTAMP — whether the text
+arrives as a typed literal, a cast, a `TO_*` call or the implicit cast a date
+function applies. The TIME grammar is `H:M[:S[.f]]`, trimmed, with `AM`/`PM`
+honoured, a fraction truncated past the ninth digit, and a component outside
+`00..=23`/`00..=59`/`00..=59` refused rather than renormalised; an all-digit text
+is the epoch rule above. A typed `TIME '…'` is read by this conversion and not by
+the planner's cast, which disagrees on `'12:00:60'`, `'120000'`, `' 12:00:00 '`
+and `'0:0:0'`.
+
 **`TRY_TO_DATE` / `TRY_TO_TIME` / `TRY_TO_TIMESTAMP*`** — identical arguments,
 NULL on any conversion failure [docs].
 

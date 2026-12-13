@@ -79,6 +79,11 @@ pub enum EmulatorError {
     VariantCast { value: String, target: &'static str },
     #[error("Boolean value '{0}' is not recognized")]
     InvalidBoolean(String),
+    /// `100035`/`100040`/`100108 (22007)`: a temporal text that does not parse.
+    /// Snowflake names the type it read and the text as written, which is
+    /// `Time '25:00:00' is not recognized`.
+    #[error("{target} '{text}' is not recognized")]
+    TemporalNotRecognized { target: &'static str, text: String },
     #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
     InvalidArgumentTypes { function: String, types: String },
     /// `functions/object_construct`: a key argument that is not a VARIANT.
@@ -225,6 +230,35 @@ pub const VARIANT_CAST_MESSAGE: &str = "Failed to cast variant value";
 /// (an `INSERT` reports the plain message, an `INSERT OVERWRITE … DELETING WHERE`
 /// reported the wrapper too), and `DataFusionError::External` adds a second
 /// `External error:` in front. Keeping the cause makes the two agree.
+/// The temporal twin of [`unparseable_numeric`]: Arrow's cast failure for a
+/// `Time`/`Date`/`Timestamp` target, which live answers as `100108`, `100040` or
+/// `100035` with `<Type> '<text>' is not recognized`.
+fn unparseable_temporal(message: &str) -> Option<(&'static str, String)> {
+    const PREFIX: &str = "Cannot cast string '";
+    const MIDDLE: &str = "' to value of ";
+    let start = message.find(PREFIX)? + PREFIX.len();
+    let rest = &message[start..];
+    let end = rest.find(MIDDLE)?;
+    let text = rest[..end].to_string();
+    let name = rest[end + MIDDLE.len()..]
+        .split(['(', ' '])
+        .next()
+        .unwrap_or_default();
+    let target = match name {
+        "Time32" | "Time64" => "Time",
+        "Date32" | "Date64" => "Date",
+        "Timestamp" => "Timestamp",
+        _ => return None,
+    };
+    Some((target, text))
+}
+
+/// A rule's name is DataFusion's bookkeeping, not an answer for a client:
+/// `Optimizer rule 'simplify_expressions' failed`.
+fn is_optimizer_wrapper(message: &str) -> bool {
+    message.starts_with("Optimizer rule '") && message.ends_with("' failed")
+}
+
 fn strip_delta_wrapper(message: &str) -> Option<&str> {
     let rest = message.strip_prefix("Generic DeltaTable error: ")?;
     Some(rest.strip_prefix("External error: ").unwrap_or(rest))
@@ -345,6 +379,7 @@ impl EmulatorError {
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
+            Self::TemporalNotRecognized { .. } => "22007",
             Self::VariantCast { .. } => "22000",
             Self::InvalidArgumentTypes { .. } => "42P13",
             Self::InvalidKeyType { .. }
@@ -408,6 +443,12 @@ impl EmulatorError {
             Self::VariantCast { .. } => "100071",
             // Snowflake's "Boolean value … is not recognized".
             Self::InvalidBoolean(_) => "100037",
+            // "Time/Date/Timestamp '…' is not recognized", one code per type.
+            Self::TemporalNotRecognized { target, .. } => match *target {
+                "Time" => "100108",
+                "Date" => "100040",
+                _ => "100035",
+            },
             // Snowflake's "Invalid argument types for function …".
             Self::InvalidArgumentTypes { .. } => "001044",
             // Snowflake's "Invalid data type … for predicate …".
@@ -448,6 +489,11 @@ impl From<DataFusionError> for EmulatorError {
         if let Some(text) = unparseable_numeric(&error.to_string()) {
             return Self::InvalidNumber(text);
         }
+        // The temporal twin of the same Arrow cast failure: live names the type
+        // and the text as written.
+        if let Some((target, text)) = unparseable_temporal(&error.to_string()) {
+            return Self::TemporalNotRecognized { target, text };
+        }
         if let Some(message) = unsupported_subquery(&error) {
             return Self::Compile {
                 code: "002031",
@@ -469,6 +515,12 @@ impl From<DataFusionError> for EmulatorError {
                 }
             },
             DataFusionError::Context(message, inner) => {
+                // A rule's name says nothing about the value, so a cause that
+                // fails during optimization (`simplify_expressions` folding a
+                // cast) is answered without it.
+                if is_optimizer_wrapper(&message) {
+                    return Self::from(*inner);
+                }
                 let inner = Self::from(*inner);
                 match inner {
                     // An emulator error keeps its Snowflake code and message.
@@ -478,6 +530,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::NumericArgumentOutOfRange(_)
                     | Self::InvalidNumber(_)
                     | Self::InvalidBoolean(_)
+                    | Self::TemporalNotRecognized { .. }
                     | Self::InvalidArgumentTypes { .. }
                     | Self::InvalidKeyType { .. }
                     | Self::DuplicateFieldKey(_)
