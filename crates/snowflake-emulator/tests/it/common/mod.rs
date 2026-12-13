@@ -127,6 +127,21 @@ impl Harness {
             .await
     }
 
+    /// Two tables for the `LATERAL` cases: three customers, and orders for two of
+    /// them, so an outer row with no match is part of the fixture.
+    pub async fn setup_lateral_fixture(&mut self) {
+        self.exec("CREATE OR REPLACE TABLE lat_customers (id INTEGER, name VARCHAR)")
+            .await;
+        self.exec("INSERT INTO lat_customers VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .await;
+        self.exec(
+            "CREATE OR REPLACE TABLE lat_orders (id INTEGER, customer_id INTEGER, amount INTEGER)",
+        )
+        .await;
+        self.exec("INSERT INTO lat_orders VALUES (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 2, 5)")
+            .await;
+    }
+
     pub async fn setup_employee(&mut self) {
         self.exec(
             "CREATE OR REPLACE TABLE employee_table (\
