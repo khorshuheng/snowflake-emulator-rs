@@ -147,6 +147,22 @@ parts with **every month treated as 31 days**; the fraction is zero when both
 days-of-month are equal (even if times differ) or when both are last-day-of-month.
 `MONTHS_BETWEEN(d1, d2) = -MONTHS_BETWEEN(d2, d1)`.
 
+**`DATE`/`TIMESTAMP`/`TIME` ± `INTERVAL`.** The literal is composed into the
+same units live uses, and the components apply in one order whatever order the
+literal wrote them in: months (clamped, which is `ADD_MONTHS` and not
+`DATEADD(month, …)`), then whole days, then the sub-day seconds. A sub-day
+component makes the answer a `TIMESTAMP_NTZ`, so `DATE '2024-01-01' + INTERVAL
+'1 hour'` is `2024-01-01 01:00` and `… + INTERVAL '1 day'` stays a DATE. Each
+amount rounds to its own unit before the units combine (`'1.5 days'` is two days,
+`'1.5 hours'` two hours). The leading-field form is the exception: `INTERVAL '1'
+day` promotes a DATE where `INTERVAL '1 day'` does not. The syntax is
+comma-separated (`'1 year, 2 months'`); the space-separated spelling is a syntax
+error in live. There is no interval *value* in Snowflake — no column type, no
+comparison, no interval arithmetic — so a standalone literal is `002132 (42601)`
+and the interval-first operand order is `001044 (42P13)`, as live answers. The
+docs state the literal grammar; the composition order and the promotion are
+measured on a live account.
+
 **Date ± integer** (`date_expr + 1`, `date_expr - 4`) is a documented
 DATE-only shorthand for adding days; "TIME and TIMESTAMP values don't yet
 support simple arithmetic" [docs]. Whether it survives in the emulator depends
@@ -540,9 +556,10 @@ Consequences worth knowing:
 
 ## 3. What this layer does not do
 
-- INTERVAL data types and interval constants (`INTERVAL '3' DAY`,
-  `date + INTERVAL`): the emulator has no interval type; `DATEADD` covers the
-  arithmetic that matters.
+- An INTERVAL **value**: Snowflake has no interval data type either (a column
+  cannot hold one), so `INTERVAL '…'` is only ever the right-hand operand of
+  date/time arithmetic. See §2.3 for what that arithmetic answers — it is
+  implemented, but the literal itself is refused.
 - `VARIANT` inputs to `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP` (the JSON layer owns
   VARIANT representation; a VARIANT-to-timestamp conversion is a separate
   boundary).
@@ -707,8 +724,13 @@ resolved through `TIMESTAMP_TYPE_MAPPING`.
   supported function, e.g. `CASE … THEN tz_col END`) renders in the session zone:
   the offset column is added for a top-level projection and for a TZ argument of
   the family, not for a value buried in arbitrary arithmetic.
-- **`INTERVAL` values** and `date + INTERVAL '1' DAY`: the emulator has no
-  interval type. `DATE ± integer` works.
+- **An `INTERVAL` literal on its own**, and `INTERVAL '…' + DATE`: live refuses
+  both (`002132` and `001044`) and so does the emulator. What is left is a
+  malformed multi-unit literal: `INTERVAL '1 day 2 hours'` (no comma) is a syntax
+  error in live and answers `002132` here, because the layer leaves a literal it
+  cannot read to the same refusal as one it must not answer. `INTERVAL '1' day`
+  applied to a `TIME` is also live's `001044`, where the leading-field form here
+  promotes through `TO_TIMESTAMP_NTZ`.
 - **A year past 9999 is produced but not parsed back.** `DATEADD(year, 1, DATE
   '9999-12-31')` is `10000-12-31`, but the AUTO input format reads four-digit
   years, so `TO_TIMESTAMP_NTZ('10000-01-01')` fails where live converts it.

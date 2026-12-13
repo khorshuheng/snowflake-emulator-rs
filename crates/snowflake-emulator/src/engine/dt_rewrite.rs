@@ -26,13 +26,14 @@ use std::ops::ControlFlow;
 
 use chrono_tz::Tz;
 use datafusion::sql::sqlparser::ast::{
-    CastKind, DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, Query, SelectItem, SetExpr, Statement, Value, VisitMut,
-    VisitorMut,
+    BinaryOperator, CastKind, DataType as SqlDataType, DateTimeField, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Interval, Query, SelectItem, SetExpr,
+    Statement, Value, VisitMut, VisitorMut,
 };
 
 use super::dt_semantics::{Part, PartUse, part_allowed};
 use super::dt_udf::DtFunction;
+use super::num_udf;
 use crate::error::EmulatorError;
 use crate::model::types::HIDDEN_OFFSET_PREFIX;
 use crate::model::types::TimestampTypeMapping;
@@ -121,6 +122,48 @@ impl VisitorMut for DtVisitor<'_> {
             append_tz_offsets(query.body.as_mut());
         }
         ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        let Expr::BinaryOp { left, op, right } = expr else {
+            // An interval literal that is still reached here is one no
+            // arithmetic claimed, which live refuses rather than answering.
+            if let Expr::Interval(_) = expr {
+                self.error = Some(EmulatorError::Compile {
+                    code: "002132",
+                    sql_state: "42601",
+                    message: "interval literal is not supported in this form.".to_string(),
+                });
+                return ControlFlow::Break(());
+            }
+            return ControlFlow::Continue(());
+        };
+        if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+            return ControlFlow::Continue(());
+        }
+        match (left.as_ref(), right.as_ref()) {
+            // `<interval> + x`: live resolves no overload for that order.
+            (Expr::Interval(_), _) => {
+                self.error = Some(EmulatorError::InvalidArgumentTypes {
+                    function: op.to_string(),
+                    types: format!("(INTERVAL, {})", operand_label(right)),
+                });
+                ControlFlow::Break(())
+            }
+            (_, Expr::Interval(interval)) => {
+                // Rewritten here, in pre-order, so the calls it builds are the
+                // children this same pass converts below; an interval this layer
+                // cannot read is left for Arrow's own parser to report.
+                if let Some(rewritten) = interval_arithmetic(left, op, interval) {
+                    *expr = rewritten;
+                }
+                ControlFlow::Continue(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
@@ -832,6 +875,184 @@ fn plain_args(function: &Function) -> Option<Vec<Expr>> {
 /// construction itself lives in one place.
 fn function_expr(function: DtFunction, args: Vec<Expr>) -> Expr {
     ast_helpers::function_expr(function.name(), args)
+}
+
+/// The components a written interval literal stands for, in live's units.
+#[derive(Default)]
+struct IntervalParts {
+    months: i64,
+    days: i64,
+    seconds: i64,
+    /// The leading-field form (`INTERVAL '1' DAY`) answers a TIMESTAMP_NTZ for a
+    /// DATE operand even when the amount is a whole day, which the multi-unit
+    /// form does not.
+    promote: bool,
+}
+
+/// `x ± INTERVAL '<literal>'` as the calls live's arithmetic answers with.
+///
+/// The components apply in one order whatever order the literal wrote them in:
+/// months (clamped, which is `ADD_MONTHS` and not `DATEADD(month, …)`), then whole
+/// days, then the sub-day seconds. A sub-day component promotes a DATE to a
+/// TIMESTAMP_NTZ, which is `DATEADD`'s own rule, so the composition needs no type
+/// check of its own.
+fn interval_arithmetic(left: &Expr, op: &BinaryOperator, interval: &Interval) -> Option<Expr> {
+    let parts = parse_interval(interval)?;
+    let sign = if matches!(op, BinaryOperator::Minus) {
+        -1
+    } else {
+        1
+    };
+    let mut value = left.clone();
+    if parts.months != 0 {
+        value = num_udf::call_expr(
+            "ADD_MONTHS",
+            vec![value, integer_literal(sign * parts.months)],
+        );
+    }
+    if parts.days != 0 {
+        value = num_udf::call_expr(
+            "DATEADD",
+            vec![
+                string_literal("day"),
+                integer_literal(sign * parts.days),
+                value,
+            ],
+        );
+    }
+    if parts.seconds != 0 {
+        value = num_udf::call_expr(
+            "DATEADD",
+            vec![
+                string_literal("second"),
+                integer_literal(sign * parts.seconds),
+                value,
+            ],
+        );
+    }
+    if parts.promote {
+        value = num_udf::call_expr("TO_TIMESTAMP_NTZ", vec![value]);
+    }
+    Some(value)
+}
+
+fn parse_interval(interval: &Interval) -> Option<IntervalParts> {
+    if let Some(field) = &interval.leading_field {
+        let amount = interval_amount(interval.value.as_ref())?;
+        let mut parts = IntervalParts::default();
+        match field {
+            DateTimeField::Year | DateTimeField::Years => parts.months = 12 * amount,
+            DateTimeField::Month | DateTimeField::Months => parts.months = amount,
+            DateTimeField::Day | DateTimeField::Days => {
+                parts.days = amount;
+                parts.promote = true;
+            }
+            DateTimeField::Hour | DateTimeField::Hours => {
+                parts.seconds = 3600 * amount;
+                parts.promote = true;
+            }
+            DateTimeField::Minute | DateTimeField::Minutes => {
+                parts.seconds = 60 * amount;
+                parts.promote = true;
+            }
+            DateTimeField::Second | DateTimeField::Seconds => {
+                parts.seconds = amount;
+                parts.promote = true;
+            }
+            _ => return None,
+        }
+        return Some(parts);
+    }
+    let Expr::Value(value) = interval.value.as_ref() else {
+        return None;
+    };
+    let Value::SingleQuotedString(text) = &value.value else {
+        return None;
+    };
+    parse_interval_text(text)
+}
+
+/// `'1 year, 2 months, 3 days, 4 hours, 5 minutes, 6 seconds'`.
+///
+/// Each amount is rounded to its own unit before the units are combined, which is
+/// what live does (`INTERVAL '1.5 days'` is two days, `'1.5 hours'` two hours).
+/// The space-separated form (`'1 day 2 hours'`) is a syntax error in live and is
+/// left unrewritten here.
+fn parse_interval_text(text: &str) -> Option<IntervalParts> {
+    let mut parts = IntervalParts::default();
+    let mut seen = false;
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut tokens = entry.split_whitespace();
+        let amount: f64 = tokens.next()?.trim().parse().ok()?;
+        let unit = tokens.next()?.to_ascii_lowercase();
+        if tokens.next().is_some() {
+            return None;
+        }
+        let amount = amount.round() as i64;
+        match unit.trim_end_matches('s') {
+            "year" => parts.months = parts.months.checked_add(12 * amount)?,
+            "month" => parts.months = parts.months.checked_add(amount)?,
+            "day" => parts.days = parts.days.checked_add(amount)?,
+            "hour" => parts.seconds = parts.seconds.checked_add(3600 * amount)?,
+            "minute" => parts.seconds = parts.seconds.checked_add(60 * amount)?,
+            "second" => parts.seconds = parts.seconds.checked_add(amount)?,
+            _ => return None,
+        }
+        seen = true;
+    }
+    seen.then_some(parts)
+}
+
+/// The amount of a leading-field interval, which may be written as a number, a
+/// quoted string or a negated literal.
+fn interval_amount(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Number(number, _) => {
+                number.parse::<f64>().ok().map(|value| value.round() as i64)
+            }
+            Value::SingleQuotedString(number) => number
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|value| value.round() as i64),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } => interval_amount(expr).map(|amount| -amount),
+        _ => None,
+    }
+}
+
+fn integer_literal(value: i64) -> Expr {
+    Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+/// The type name an `Invalid argument types` message carries for an operand the
+/// AST can still recognise, `…` for one only the planner could type.
+fn operand_label(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::TypedString(typed) => match typed.data_type {
+            SqlDataType::Date => "DATE",
+            SqlDataType::Time(..) => "TIME",
+            SqlDataType::Timestamp(..) | SqlDataType::Datetime(_) => "TIMESTAMP_NTZ",
+            _ => "…",
+        },
+        Expr::Value(value) => match &value.value {
+            Value::Number(..) => "NUMBER",
+            Value::SingleQuotedString(_) => "VARCHAR",
+            Value::Null => "NULL",
+            _ => "…",
+        },
+        Expr::Interval(_) => "INTERVAL",
+        _ => "…",
+    }
 }
 
 fn string_literal(value: &str) -> Expr {

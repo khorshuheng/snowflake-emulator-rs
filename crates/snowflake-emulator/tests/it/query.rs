@@ -602,12 +602,16 @@ async fn syntax_shaped_words_are_column_names() {
     // So is a literal that merely spells them.
     let result = harness.exec("SELECT 'trim interval top identifier'").await;
     assert_eq!(rows(&result), vec![vec!["trim interval top identifier"]]);
-    let result = harness.exec("SELECT INTERVAL '1 DAY'").await;
-    assert_eq!(rows(&result), vec![vec!["1 days"]]);
     let result = harness
         .exec("SELECT TOP 1 identifier FROM named_words ORDER BY identifier DESC")
         .await;
     assert_eq!(rows(&result), vec![vec!["1"]]);
+    // An interval literal is not a value in live, so outside arithmetic the word
+    // is only ever the column it names.
+    assert!(
+        harness.try_exec("SELECT INTERVAL '1 DAY'").await.is_err(),
+        "a standalone interval literal is refused"
+    );
 }
 
 /// A table may be named `identifier`, and `IDENTIFIER('…')` still names it.
