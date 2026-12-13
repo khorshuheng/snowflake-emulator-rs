@@ -128,39 +128,69 @@ impl VisitorMut for DtVisitor<'_> {
         if self.error.is_some() {
             return ControlFlow::Break(());
         }
+        // `EXTRACT(part FROM interval)`: live's own typing refuses it.
+        if let Expr::Extract { expr: inner, .. } = expr
+            && matches!(inner.as_ref(), Expr::Interval(_))
+        {
+            self.error = Some(extract_refusal());
+            return ControlFlow::Break(());
+        }
+        if let Expr::Function(function) = expr
+            && let Some(error) = function_interval_refusal(function)
+        {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
         let Expr::BinaryOp { left, op, right } = expr else {
             // An interval literal that is still reached here is one no
             // arithmetic claimed, which live refuses rather than answering.
             if let Expr::Interval(_) = expr {
-                self.error = Some(EmulatorError::Compile {
-                    code: "002132",
-                    sql_state: "42601",
-                    message: "interval literal is not supported in this form.".to_string(),
-                });
+                self.error = Some(interval_value_refusal());
                 return ControlFlow::Break(());
             }
             return ControlFlow::Continue(());
         };
+        // Any operator other than `+`/`-` with an interval on the right resolves
+        // no overload in live (`INTERVAL = INTERVAL` is `001044`).
         if !matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+            if matches!(left.as_ref(), Expr::Interval(_))
+                || matches!(right.as_ref(), Expr::Interval(_))
+            {
+                self.error = Some(operator_refusal(op, left, right));
+                return ControlFlow::Break(());
+            }
             return ControlFlow::Continue(());
         }
         match (left.as_ref(), right.as_ref()) {
             // `<interval> + x`: live resolves no overload for that order.
             (Expr::Interval(_), _) => {
-                self.error = Some(EmulatorError::InvalidArgumentTypes {
-                    function: op.to_string(),
-                    types: format!("(INTERVAL, {})", operand_label(right)),
-                });
+                self.error = Some(operator_refusal(op, left, right));
                 ControlFlow::Break(())
             }
             (_, Expr::Interval(interval)) => {
-                // Rewritten here, in pre-order, so the calls it builds are the
-                // children this same pass converts below; an interval this layer
-                // cannot read is left for Arrow's own parser to report.
-                if let Some(rewritten) = interval_arithmetic(left, op, interval) {
-                    *expr = rewritten;
+                // A literal on the other side is already a type error in live
+                // (`'2024-01-01' + INTERVAL '1 day'` is `001044`), which the call
+                // the composition builds would only report from inside the UDF.
+                if let Some(label) = literal_label(left) {
+                    self.error = Some(EmulatorError::InvalidArgumentTypes {
+                        function: op.to_string(),
+                        types: format!("({label}, INTERVAL)"),
+                    });
+                    return ControlFlow::Break(());
                 }
-                ControlFlow::Continue(())
+                // Rewritten here, in pre-order, so the calls it builds are the
+                // children this same pass converts below.
+                match interval_arithmetic(left, op, interval) {
+                    Ok(Some(rewritten)) => {
+                        *expr = rewritten;
+                        ControlFlow::Continue(())
+                    }
+                    Ok(None) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        self.error = Some(error);
+                        ControlFlow::Break(())
+                    }
+                }
             }
             _ => ControlFlow::Continue(()),
         }
@@ -882,11 +912,126 @@ fn function_expr(function: DtFunction, args: Vec<Expr>) -> Expr {
 struct IntervalParts {
     months: i64,
     days: i64,
-    seconds: i64,
+    /// Seconds carry a fraction: a range literal's last field keeps it
+    /// (`INTERVAL '1 02:03:04.5' DAY TO SECOND` is half a second past 04).
+    seconds: f64,
     /// The leading-field form (`INTERVAL '1' DAY`) answers a TIMESTAMP_NTZ for a
     /// DATE operand even when the amount is a whole day, which the multi-unit
     /// form does not.
     promote: bool,
+}
+
+/// A literal that names no interval at all. Live's parser rejects the statement,
+/// so the code is the syntax error's rather than an interval-specific one.
+fn interval_value_refusal() -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002132",
+        sql_state: "42601",
+        message: "interval literal is not supported in this form.".to_string(),
+    }
+}
+
+/// `EXTRACT`-family typing refuses an interval argument where it rejects text.
+fn extract_refusal() -> EmulatorError {
+    EmulatorError::Compile {
+        code: "002016",
+        sql_state: "22000",
+        message: "Function EXTRACT does not support INTERVAL argument type".to_string(),
+    }
+}
+
+/// Any other operator position: live resolves no overload, and names it.
+fn operator_refusal(op: &BinaryOperator, left: &Expr, right: &Expr) -> EmulatorError {
+    let other = if matches!(left, Expr::Interval(_)) {
+        right
+    } else {
+        left
+    };
+    EmulatorError::InvalidArgumentTypes {
+        function: op.to_string(),
+        types: format!("(INTERVAL, {})", operand_label(other)),
+    }
+}
+
+/// Whether a function call hands an interval to something that is not date
+/// arithmetic. Live names the function it could not resolve, or `EXTRACT` when
+/// the argument is read through it.
+fn function_interval_refusal(function: &Function) -> Option<EmulatorError> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let has_interval = list.args.iter().any(|arg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => contains_interval(expr),
+        _ => false,
+    });
+    if !has_interval {
+        return None;
+    }
+    let name = function.name.to_string().to_ascii_uppercase();
+    // A rewritten internal name is not what the caller wrote, and live answers
+    // its own code for those (`TO_VARCHAR(INTERVAL …)` is `001007`); leaving the
+    // literal to the value refusal keeps an internal name out of the message.
+    if name.starts_with("SF_") {
+        return None;
+    }
+    if EXTRACT_FAMILY.contains(&name.as_str()) {
+        return Some(extract_refusal());
+    }
+    Some(EmulatorError::InvalidArgumentTypes {
+        function: name,
+        types: "(INTERVAL, …)".to_string(),
+    })
+}
+
+/// The functions live evaluates through `EXTRACT`, which report an interval
+/// argument under that name.
+const EXTRACT_FAMILY: &[&str] = &[
+    "DATE_PART",
+    "YEAR",
+    "YEAROFWEEK",
+    "YEAROFWEEKISO",
+    "MONTH",
+    "DAY",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFWEEKISO",
+    "DAYOFYEAR",
+    "WEEK",
+    "WEEKOFYEAR",
+    "WEEKISO",
+    "QUARTER",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+];
+
+fn contains_interval(expr: &Expr) -> bool {
+    match expr {
+        Expr::Interval(_) => true,
+        Expr::Nested(inner) => contains_interval(inner),
+        _ => false,
+    }
+}
+
+/// The `out of representable range` refusal live answers for an amount that
+/// cannot be scaled into its field.
+fn out_of_range(amount: f64) -> EmulatorError {
+    EmulatorError::NumberOutOfRange(format!(
+        "type FIXED[SB4](9,0){{not null}}, value {amount:e}"
+    ))
+}
+
+/// The syntax error a literal this layer cannot read stands for. Live's parser
+/// rejects the statement (`'1 day 2 hours'` and `'1 day,'` are both errors), so
+/// executing it as if it meant something would be the wrong answer.
+fn unreadable_literal() -> EmulatorError {
+    EmulatorError::Sql("Syntax error: invalid interval literal".to_string())
+}
+
+fn checked_scale(amount: i64, factor: i64) -> Result<i64, EmulatorError> {
+    amount
+        .checked_mul(factor)
+        .ok_or_else(|| out_of_range(amount as f64))
 }
 
 /// `x ± INTERVAL '<literal>'` as the calls live's arithmetic answers with.
@@ -896,142 +1041,357 @@ struct IntervalParts {
 /// days, then the sub-day seconds. A sub-day component promotes a DATE to a
 /// TIMESTAMP_NTZ, which is `DATEADD`'s own rule, so the composition needs no type
 /// check of its own.
-fn interval_arithmetic(left: &Expr, op: &BinaryOperator, interval: &Interval) -> Option<Expr> {
-    let parts = parse_interval(interval)?;
-    let sign = if matches!(op, BinaryOperator::Minus) {
-        -1
-    } else {
-        1
+fn interval_arithmetic(
+    left: &Expr,
+    op: &BinaryOperator,
+    interval: &Interval,
+) -> Result<Option<Expr>, EmulatorError> {
+    let Some(parts) = parse_interval(interval)? else {
+        return Err(unreadable_literal());
     };
+    let negative = matches!(op, BinaryOperator::Minus);
+    let months = if negative {
+        parts
+            .months
+            .checked_neg()
+            .ok_or_else(|| out_of_range(parts.months as f64))?
+    } else {
+        parts.months
+    };
+    let days = if negative {
+        parts
+            .days
+            .checked_neg()
+            .ok_or_else(|| out_of_range(parts.days as f64))?
+    } else {
+        parts.days
+    };
+    let seconds = if negative {
+        -parts.seconds
+    } else {
+        parts.seconds
+    };
+    // A displacement outside the timestamp storage range has no answer at all,
+    // which is `100046 (22003)`; letting it reach `DATEADD` would answer NULL.
+    // The month conversion is a bound, not a value: a month is at most 31 days.
+    let micros = (months as f64) * 31.0 * 86_400.0 * 1_000_000.0
+        + (days as f64) * 86_400.0 * 1_000_000.0
+        + seconds * 1_000_000.0;
+    if !micros.is_finite() || micros.abs() > i64::MAX as f64 {
+        return Err(out_of_range(micros));
+    }
     let mut value = left.clone();
-    if parts.months != 0 {
-        value = num_udf::call_expr(
-            "ADD_MONTHS",
-            vec![value, integer_literal(sign * parts.months)],
-        );
+    if months != 0 {
+        value = num_udf::call_expr("ADD_MONTHS", vec![value, integer_literal(months)]);
     }
-    if parts.days != 0 {
+    if days != 0 {
         value = num_udf::call_expr(
             "DATEADD",
-            vec![
-                string_literal("day"),
-                integer_literal(sign * parts.days),
-                value,
-            ],
+            vec![string_literal("day"), integer_literal(days), value],
         );
     }
-    if parts.seconds != 0 {
+    if seconds != 0.0 {
         value = num_udf::call_expr(
             "DATEADD",
-            vec![
-                string_literal("second"),
-                integer_literal(sign * parts.seconds),
-                value,
-            ],
+            vec![string_literal("second"), number_literal(seconds), value],
         );
     }
     if parts.promote {
         value = num_udf::call_expr("TO_TIMESTAMP_NTZ", vec![value]);
     }
-    Some(value)
+    Ok(Some(value))
 }
 
-fn parse_interval(interval: &Interval) -> Option<IntervalParts> {
-    if let Some(field) = &interval.leading_field {
-        let amount = interval_amount(interval.value.as_ref())?;
+fn parse_interval(interval: &Interval) -> Result<Option<IntervalParts>, EmulatorError> {
+    if let Some(leading) = &interval.leading_field {
+        if let Some(last) = &interval.last_field {
+            let Some(text) = interval_text(interval.value.as_ref()) else {
+                return Ok(None);
+            };
+            return parse_range(&text, leading, last);
+        }
+        let Some(amount) = interval_amount(interval.value.as_ref())? else {
+            return Ok(None);
+        };
         let mut parts = IntervalParts::default();
-        match field {
-            DateTimeField::Year | DateTimeField::Years => parts.months = 12 * amount,
+        match leading {
+            DateTimeField::Year | DateTimeField::Years => {
+                parts.months = checked_scale(amount, 12)?;
+            }
             DateTimeField::Month | DateTimeField::Months => parts.months = amount,
             DateTimeField::Day | DateTimeField::Days => {
                 parts.days = amount;
                 parts.promote = true;
             }
             DateTimeField::Hour | DateTimeField::Hours => {
-                parts.seconds = 3600 * amount;
+                parts.seconds = checked_scale(amount, 3_600)? as f64;
                 parts.promote = true;
             }
             DateTimeField::Minute | DateTimeField::Minutes => {
-                parts.seconds = 60 * amount;
+                parts.seconds = checked_scale(amount, 60)? as f64;
                 parts.promote = true;
             }
             DateTimeField::Second | DateTimeField::Seconds => {
-                parts.seconds = amount;
+                parts.seconds = amount as f64;
                 parts.promote = true;
             }
-            _ => return None,
+            _ => return Ok(None),
         }
-        return Some(parts);
+        return Ok(Some(parts));
     }
-    let Expr::Value(value) = interval.value.as_ref() else {
-        return None;
+    let Some(text) = interval_text(interval.value.as_ref()) else {
+        return Ok(None);
     };
-    let Value::SingleQuotedString(text) = &value.value else {
-        return None;
+    parse_interval_text(&text).map(Some)
+}
+
+fn interval_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A field's position in `YEAR, MONTH, DAY, HOUR, MINUTE, SECOND`.
+fn field_rank(field: &DateTimeField) -> Option<u8> {
+    Some(match field {
+        DateTimeField::Year | DateTimeField::Years => 0,
+        DateTimeField::Month | DateTimeField::Months => 1,
+        DateTimeField::Day | DateTimeField::Days => 2,
+        DateTimeField::Hour | DateTimeField::Hours => 3,
+        DateTimeField::Minute | DateTimeField::Minutes => 4,
+        DateTimeField::Second | DateTimeField::Seconds => 5,
+        _ => return None,
+    })
+}
+
+/// `'1-2' YEAR TO MONTH`, `'1 02:03:04.5' DAY TO SECOND`, `'1:2' HOUR TO MINUTE`.
+///
+/// The date part is separated from the time part by a space, the fields of the
+/// date part by `-`, and the fields of the time part by `:`. The last field keeps
+/// its fraction, which is why `seconds` is not an integer.
+fn parse_range(
+    text: &str,
+    leading: &DateTimeField,
+    last: &DateTimeField,
+) -> Result<Option<IntervalParts>, EmulatorError> {
+    let (Some(start), Some(end)) = (field_rank(leading), field_rank(last)) else {
+        return Ok(None);
     };
-    parse_interval_text(text)
+    if end <= start {
+        return Ok(None);
+    }
+    let trimmed = text.trim();
+    let negative = trimmed.starts_with('-');
+    let body = trimmed.trim_start_matches('-').trim();
+    let sign = if negative { -1.0 } else { 1.0 };
+    let mut parts = IntervalParts::default();
+    if start == 0 {
+        // YEAR TO MONTH is the only range that starts at YEAR.
+        if end != 1 {
+            return Ok(None);
+        }
+        let (years, months) = body.split_once('-').unwrap_or((body, "0"));
+        let years = parse_scaled_field(years, sign)?;
+        let months = parse_scaled_field(months, sign)?;
+        parts.months = checked_scale(years, 12)?;
+        parts.months = parts
+            .months
+            .checked_add(months)
+            .ok_or_else(|| out_of_range(months as f64))?;
+        return Ok(Some(parts));
+    }
+    // A DAY-leading range carries the days before the time part.
+    let (days, time) = if start == 2 {
+        body.split_once(' ').unwrap_or((body, "0"))
+    } else {
+        ("0", body)
+    };
+    parts.days = parse_scaled_field(days, sign)?;
+    parts.seconds = parse_time_part(time, sign, start, end)?;
+    Ok(Some(parts))
+}
+
+/// One whole-unit field of a range literal, rounded to its own unit as live does.
+fn parse_scaled_field(text: &str, sign: f64) -> Result<i64, EmulatorError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    let amount: f64 = text.parse().map_err(|_| unreadable_literal())?;
+    let amount = amount * sign;
+    if !amount.is_finite() || amount < i64::MIN as f64 || amount > i64::MAX as f64 {
+        return Err(out_of_range(amount));
+    }
+    Ok(amount.round() as i64)
+}
+
+/// The `h:m:s` part of a range literal, in seconds, keeping the last field's
+/// fraction.
+fn parse_time_part(text: &str, sign: f64, start: u8, end: u8) -> Result<f64, EmulatorError> {
+    let mut fields = text.trim().split(':');
+    let mut seconds = 0.0;
+    for rank in start.max(3)..=end {
+        let raw = fields.next().unwrap_or("0").trim();
+        let fraction: f64 = if raw.is_empty() {
+            0.0
+        } else {
+            raw.parse().map_err(|_| unreadable_literal())?
+        };
+        let fraction = fraction * sign;
+        // Only the last field keeps its fraction; the others round to their own
+        // unit, which is what `INTERVAL '1.5 hours'` answers.
+        let factor = match rank {
+            3 => 3_600.0,
+            4 => 60.0,
+            _ => 1.0,
+        };
+        let amount = if rank == end {
+            fraction * factor
+        } else {
+            fraction.round() * factor
+        };
+        if !amount.is_finite() {
+            return Err(out_of_range(amount));
+        }
+        seconds += amount;
+    }
+    if fields.next().is_some() {
+        return Err(unreadable_literal());
+    }
+    Ok(seconds)
 }
 
 /// `'1 year, 2 months, 3 days, 4 hours, 5 minutes, 6 seconds'`.
 ///
 /// Each amount is rounded to its own unit before the units are combined, which is
 /// what live does (`INTERVAL '1.5 days'` is two days, `'1.5 hours'` two hours).
-/// The space-separated form (`'1 day 2 hours'`) is a syntax error in live and is
-/// left unrewritten here.
-fn parse_interval_text(text: &str) -> Option<IntervalParts> {
+/// The space-separated form (`'1 day 2 hours'`) is a syntax error in live, and an
+/// empty entry (`'1 day,'`) is rejected rather than skipped.
+fn parse_interval_text(text: &str) -> Result<IntervalParts, EmulatorError> {
     let mut parts = IntervalParts::default();
     let mut seen = false;
     for entry in text.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
-            continue;
+            return Err(unreadable_literal());
         }
         let mut tokens = entry.split_whitespace();
-        let amount: f64 = tokens.next()?.trim().parse().ok()?;
-        let unit = tokens.next()?.to_ascii_lowercase();
+        let Some(amount) = tokens.next() else {
+            return Err(unreadable_literal());
+        };
+        let Some(unit) = tokens.next() else {
+            return Err(unreadable_literal());
+        };
         if tokens.next().is_some() {
-            return None;
+            return Err(unreadable_literal());
         }
-        let amount = amount.round() as i64;
+        let amount: f64 = amount.trim().parse().map_err(|_| unreadable_literal())?;
+        if !amount.is_finite() {
+            return Err(out_of_range(amount));
+        }
+        let unit = unit.to_ascii_lowercase();
+        let whole = amount.round();
+        if whole < i64::MIN as f64 || whole > i64::MAX as f64 {
+            return Err(out_of_range(amount));
+        }
+        let whole = whole as i64;
         match unit.trim_end_matches('s') {
-            "year" => parts.months = parts.months.checked_add(12 * amount)?,
-            "month" => parts.months = parts.months.checked_add(amount)?,
-            "day" => parts.days = parts.days.checked_add(amount)?,
-            "hour" => parts.seconds = parts.seconds.checked_add(3600 * amount)?,
-            "minute" => parts.seconds = parts.seconds.checked_add(60 * amount)?,
-            "second" => parts.seconds = parts.seconds.checked_add(amount)?,
-            _ => return None,
+            "year" => {
+                parts.months = parts
+                    .months
+                    .checked_add(checked_scale(whole, 12)?)
+                    .ok_or_else(|| out_of_range(amount))?;
+            }
+            "month" => {
+                parts.months = parts
+                    .months
+                    .checked_add(whole)
+                    .ok_or_else(|| out_of_range(amount))?;
+            }
+            "day" => {
+                parts.days = parts
+                    .days
+                    .checked_add(whole)
+                    .ok_or_else(|| out_of_range(amount))?;
+            }
+            "hour" => parts.seconds += checked_scale(whole, 3_600)? as f64,
+            "minute" => parts.seconds += checked_scale(whole, 60)? as f64,
+            "second" => parts.seconds += whole as f64,
+            _ => return Err(unreadable_literal()),
         }
         seen = true;
     }
-    seen.then_some(parts)
+    if !seen {
+        return Err(unreadable_literal());
+    }
+    Ok(parts)
 }
 
-/// The amount of a leading-field interval, which may be written as a number, a
-/// quoted string or a negated literal.
-fn interval_amount(expr: &Expr) -> Option<i64> {
-    match expr {
+/// The amount of a leading-field interval, which may be written as a number or a
+/// quoted string.
+fn interval_amount(expr: &Expr) -> Result<Option<i64>, EmulatorError> {
+    let amount = match expr {
         Expr::Value(value) => match &value.value {
-            Value::Number(number, _) => {
-                number.parse::<f64>().ok().map(|value| value.round() as i64)
-            }
+            Value::Number(number, _) => number.parse::<f64>().map_err(|_| unreadable_literal())?,
             Value::SingleQuotedString(number) => number
                 .trim()
                 .parse::<f64>()
-                .ok()
-                .map(|value| value.round() as i64),
-            _ => None,
+                .map_err(|_| unreadable_literal())?,
+            _ => return Ok(None),
         },
         Expr::UnaryOp {
             op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
             expr,
-        } => interval_amount(expr).map(|amount| -amount),
-        _ => None,
+        } => match interval_amount(expr)? {
+            Some(amount) => amount as f64,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if !amount.is_finite() {
+        return Err(out_of_range(amount));
     }
+    let rounded = amount.round();
+    if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+        return Err(out_of_range(amount));
+    }
+    Ok(Some(rounded as i64))
+}
+
+fn string_literal(value: &str) -> Expr {
+    Expr::Value(Value::SingleQuotedString(value.to_string()).into())
 }
 
 fn integer_literal(value: i64) -> Expr {
     Expr::Value(Value::Number(value.to_string(), false).into())
+}
+
+/// A numeric literal that keeps a fraction when it has one.
+fn number_literal(value: f64) -> Expr {
+    let text = if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    };
+    Expr::Value(Value::Number(text, false).into())
+}
+
+/// The type name a non-temporal literal carries in an `Invalid argument types`
+/// message, `None` for anything the AST cannot type.
+fn literal_label(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Number(..) => Some("NUMBER"),
+            Value::SingleQuotedString(_) => Some("VARCHAR"),
+            _ => None,
+        },
+        Expr::Nested(inner) => literal_label(inner),
+        _ => None,
+    }
 }
 
 /// The type name an `Invalid argument types` message carries for an operand the
@@ -1051,12 +1411,9 @@ fn operand_label(expr: &Expr) -> &'static str {
             _ => "…",
         },
         Expr::Interval(_) => "INTERVAL",
+        Expr::Nested(inner) => operand_label(inner),
         _ => "…",
     }
-}
-
-fn string_literal(value: &str) -> Expr {
-    Expr::Value(Value::SingleQuotedString(value.to_string()).into())
 }
 
 #[cfg(test)]

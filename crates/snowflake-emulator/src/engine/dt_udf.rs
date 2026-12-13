@@ -184,17 +184,21 @@ fn temporal_at(array: &ArrayRef, row: usize, tz: Tz) -> Result<Option<Temporal>>
 /// `DATE_INPUT_FORMAT` does not reach this read (measured), and the session
 /// parameter that applies is the timestamp family's, which is why the family is
 /// named here rather than taken from the value.
+///
+/// The picture is resolved once per call rather than once per row: `formats`
+/// comes from [`DtUdf::invoke_with_args`], because resolving it here re-parsed the
+/// session format for every value in a text scan.
 fn temporal_arg(
     array: &ArrayRef,
     row: usize,
     session_tz: Tz,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<Option<Temporal>> {
     if !is_text(array.data_type()) {
         return temporal_at(array, row, session_tz);
     }
-    let formats = FormatArgument::new(None, settings, InputFamily::Timestamp);
-    let converted = convert_to_timestamp(array, row, session_tz, None, settings, Some(&formats))?;
+    let converted = convert_to_timestamp(array, row, session_tz, None, settings, Some(formats))?;
     Ok(converted.map(|converted| match converted {
         Converted::Wall { wallclock, .. } => resolve(Kind::Ntz, wallclock, session_tz),
         Converted::Instant(instant) => resolve(Kind::Ntz, instant.naive_utc(), session_tz),
@@ -442,6 +446,13 @@ impl ScalarUDFImpl for DtUdf {
         // The value argument, which is not always the first one: `DATEADD` and
         // `DATE_TRUNC` take the part first, `TO_TIMESTAMP_TZ` may take a zone.
         let value = |index: usize| arg_types.get(index).cloned();
+        // An untyped NULL argument is the answer for the functions that derive
+        // their result from the argument, whatever the *other* arguments hold:
+        // live answers NULL for `LAST_DAY('abc', NULL)` and `TRUNC('abc', NULL)`,
+        // so this has to come before the VARCHAR refusal below.
+        if self.function.answers_null_argument() && arg_types.contains(&DataType::Null) {
+            return Ok(DataType::Null);
+        }
         // The other temporal functions resolve their value argument against DATE,
         // TIME and TIMESTAMP only. Live answers `002016 (22000)` for
         // `LAST_DAY('2024-02-10')` at compile time, not a parse failure at run
@@ -469,12 +480,6 @@ impl ScalarUDFImpl for DtUdf {
                 }
                 .into());
             }
-        }
-        // The functions that derive their result from the argument answer the
-        // NULL type for an untyped NULL, so the value argument (or a part) being
-        // NULL is the result, not an error.
-        if self.function.answers_null_argument() && arg_types.contains(&DataType::Null) {
-            return Ok(DataType::Null);
         }
         Ok(match self.function {
             DtFunction::DateFromParts
@@ -570,6 +575,10 @@ impl ScalarUDFImpl for DtUdf {
                 .unwrap_or(1970),
             ..DateTimeSettings::default()
         };
+        // The session's timestamp picture, resolved once for the batch: the
+        // VARCHAR cast reads through it, and doing that per row re-parsed the
+        // format for every value in a text scan.
+        let text_formats = FormatArgument::new(None, &settings, InputFamily::Timestamp);
         let rows = all
             .iter()
             .map(|value| match value {
@@ -600,19 +609,38 @@ impl ScalarUDFImpl for DtUdf {
                 timestamp_from_parts(self.function, &arrays, rows, session_tz)?
             }
             DtFunction::Extract => extract(&arrays, rows, session_tz, policy)?,
-            DtFunction::DateAdd | DtFunction::DateAddSubDay => {
-                date_add(self.function, &arrays, rows, session_tz, policy, &settings)?
+            DtFunction::DateAdd | DtFunction::DateAddSubDay => date_add(
+                self.function,
+                &arrays,
+                rows,
+                session_tz,
+                policy,
+                &settings,
+                &text_formats,
+            )?,
+            DtFunction::DateDiff => {
+                date_diff(&arrays, rows, session_tz, policy, &settings, &text_formats)?
             }
-            DtFunction::DateDiff => date_diff(&arrays, rows, session_tz, policy, &settings)?,
             DtFunction::DateTrunc => date_trunc(&arrays, rows, session_tz, policy)?,
-            DtFunction::AddMonths => add_months_udf(&arrays, rows, session_tz, &settings)?,
+            DtFunction::AddMonths => {
+                add_months_udf(&arrays, rows, session_tz, &settings, &text_formats)?
+            }
             DtFunction::MonthsBetween => months_between_udf(&arrays, rows, session_tz)?,
             DtFunction::LastDay => last_day(&arrays, rows, session_tz, policy)?,
-            DtFunction::NextDay | DtFunction::PreviousDay => {
-                adjacent_day(self.function, &arrays, rows, session_tz, &settings)?
+            DtFunction::NextDay | DtFunction::PreviousDay => adjacent_day(
+                self.function,
+                &arrays,
+                rows,
+                session_tz,
+                &settings,
+                &text_formats,
+            )?,
+            DtFunction::DayName => {
+                day_name(&arrays, rows, session_tz, policy, &settings, &text_formats)?
             }
-            DtFunction::DayName => day_name(&arrays, rows, session_tz, policy, &settings)?,
-            DtFunction::MonthName => month_name(&arrays, rows, session_tz, &settings)?,
+            DtFunction::MonthName => {
+                month_name(&arrays, rows, session_tz, &settings, &text_formats)?
+            }
             DtFunction::TimeSlice => time_slice(&arrays, rows, session_tz, policy)?,
             DtFunction::ToDate | DtFunction::TryToDate => {
                 to_date(self.function, &arrays, rows, session_tz, &settings)?
@@ -1217,6 +1245,7 @@ fn date_add(
     session_tz: Tz,
     policy: WeekPolicy,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     let _ = policy;
     let target = args[2].data_type().clone();
@@ -1237,7 +1266,7 @@ fn date_add(
             push_none(kind, &mut dates, &mut times, &mut stamps);
             continue;
         };
-        let Some(value) = temporal_arg(&args[2], row, session_tz, settings)? else {
+        let Some(value) = temporal_arg(&args[2], row, session_tz, settings, formats)? else {
             push_none(kind, &mut dates, &mut times, &mut stamps);
             continue;
         };
@@ -1251,17 +1280,10 @@ fn date_add(
                 if part.is_time_part() {
                     // A sub-day part promotes a DATE to TIMESTAMP_NTZ starting
                     // at midnight.
-                    stamps.push(
-                        value
-                            .wallclock
-                            .date()
-                            .and_hms_opt(0, 0, 0)
-                            .and_then(|base| {
-                                base.checked_add_signed(Duration::nanoseconds(
-                                    (amount * nanos_per_part(part) as f64).round() as i64,
-                                ))
-                            }),
-                    );
+                    let shifted = sub_day_duration(part, amount)
+                        .zip(value.wallclock.date().and_hms_opt(0, 0, 0))
+                        .and_then(|(shift, base)| base.checked_add_signed(shift));
+                    stamps.push(shifted);
                 } else {
                     dates.push(date_add_date(value.wallclock.date(), part, amount));
                 }
@@ -1333,8 +1355,14 @@ fn date_add_time(time: NaiveTime, part: Part, amount: f64) -> Result<Option<Naiv
             part_name(part)
         )));
     }
-    let nanos = (amount * nanos_per_part(part) as f64).round() as i64;
-    let shifted = time_nanos_of(time) + nanos;
+    // A TIME wraps inside the day, so the displacement is reduced before it is
+    // turned back into a time of day; `i128` nanoseconds hold any amount without
+    // the `i64` cast saturating.
+    let nanos = (amount * nanos_per_part(part) as f64).round();
+    if !nanos.is_finite() {
+        return Ok(None);
+    }
+    let shifted = i128::from(time_nanos_of(time)) + nanos as i128;
     Ok(NaiveTime::from_num_seconds_from_midnight_opt(
         u32::try_from(shifted.div_euclid(1_000_000_000).rem_euclid(86_400)).unwrap_or(0),
         u32::try_from(shifted.rem_euclid(1_000_000_000)).unwrap_or(0),
@@ -1350,6 +1378,25 @@ fn nanos_per_part(part: Part) -> i64 {
         Part::Microsecond => 1_000,
         _ => 1,
     }
+}
+
+/// The displacement a sub-day part and amount stand for.
+///
+/// The nanosecond spelling saturated: `DATEADD(second, 100000000000, DATE …)`
+/// answered 2316 where live answers 5192, because `amount * 1e9` leaves `i64` and
+/// the cast wraps down to its maximum (~292 years from the epoch). Microseconds
+/// are the storage unit and hold the whole timestamp range, so a shift that still
+/// does not fit has no answer rather than a wrong one.
+fn sub_day_duration(part: Part, amount: f64) -> Option<Duration> {
+    let micros = amount * (nanos_per_part(part) as f64) / 1_000.0;
+    if !micros.is_finite() {
+        return None;
+    }
+    let micros = micros.round();
+    if micros < i64::MIN as f64 || micros > i64::MAX as f64 {
+        return None;
+    }
+    Some(Duration::microseconds(micros as i64))
 }
 
 fn date_add_timestamp(
@@ -1377,12 +1424,11 @@ fn date_add_timestamp(
         let _ = session_tz;
         Some(shifted_date.and_time(wallclock.time()))
     } else {
-        let nanos = (amount * nanos_per_part(part) as f64).round() as i64;
         // Sub-day parts move the instant; the wallclock follows in the session
         // zone for LTZ/TZ and is the transformed value for NTZ.
         let instant = value
             .instant
-            .checked_add_signed(Duration::nanoseconds(nanos))?;
+            .checked_add_signed(sub_day_duration(part, amount)?)?;
         Some(match value.kind {
             Kind::Ntz => instant.naive_utc(),
             _ => instant.with_timezone(&session_tz).naive_local(),
@@ -1424,6 +1470,7 @@ fn date_diff(
     session_tz: Tz,
     policy: WeekPolicy,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
@@ -1432,8 +1479,8 @@ fn date_diff(
             continue;
         };
         let (Some(left), Some(right)) = (
-            temporal_arg(&args[1], row, session_tz, settings)?,
-            temporal_arg(&args[2], row, session_tz, settings)?,
+            temporal_arg(&args[1], row, session_tz, settings, formats)?,
+            temporal_arg(&args[2], row, session_tz, settings, formats)?,
         ) else {
             out.push(None);
             continue;
@@ -1592,6 +1639,7 @@ fn add_months_udf(
     rows: usize,
     session_tz: Tz,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     let Some(kind) = argument_kind(DtFunction::AddMonths, args[0].data_type()) else {
         return Err(DataFusionError::Execution(format!(
@@ -1603,7 +1651,7 @@ fn add_months_udf(
     let mut stamps = Vec::with_capacity(rows);
     for row in 0..rows {
         let months = number_at(&args[1], row)?;
-        let value = temporal_arg(&args[0], row, session_tz, settings)?;
+        let value = temporal_arg(&args[0], row, session_tz, settings, formats)?;
         match (months, value) {
             (Some(months), Some(value)) => {
                 let shifted =
@@ -1685,6 +1733,7 @@ fn adjacent_day(
     rows: usize,
     session_tz: Tz,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     let forward = function == DtFunction::NextDay;
     let mut out = Vec::with_capacity(rows);
@@ -1698,7 +1747,7 @@ fn adjacent_day(
                 "invalid day of week '{target}'; expected a day name such as 'Monday' or 'mo'"
             )));
         };
-        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings, formats)? else {
             out.push(None);
             continue;
         };
@@ -1741,10 +1790,11 @@ fn day_name(
     session_tz: Tz,
     _policy: WeekPolicy,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings, formats)? else {
             out.push(None);
             continue;
         };
@@ -1767,13 +1817,14 @@ fn month_name(
     rows: usize,
     session_tz: Tz,
     settings: &DateTimeSettings,
+    formats: &FormatArgument,
 ) -> Result<ArrayRef> {
     const NAMES: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings, formats)? else {
             out.push(None);
             continue;
         };
@@ -2280,22 +2331,26 @@ struct FormatArgument {
 impl FormatArgument {
     fn new(array: Option<&ArrayRef>, settings: &DateTimeSettings, family: InputFamily) -> Self {
         let mut error = None;
-        let constant = array
-            .filter(|array| array.len() <= 1 || matches!(array.data_type(), DataType::Null))
-            .map(|array| {
-                let explicit = text_at(array, 0);
-                let text = dt_format::resolve_input_format(
-                    explicit.as_deref(),
-                    settings.input_format(family),
-                )?;
-                match Format::parse(text) {
-                    Ok(format) => Some(format),
-                    Err(message) => {
-                        error = Some(format!("invalid {family:?} format '{text}': {message}"));
-                        None
-                    }
+        let mut parse = |explicit: Option<&str>| {
+            let text = dt_format::resolve_input_format(explicit, settings.input_format(family))?;
+            match Format::parse(text) {
+                Ok(format) => Some(format),
+                Err(message) => {
+                    error = Some(format!("invalid {family:?} format '{text}': {message}"));
+                    None
                 }
-            });
+            }
+        };
+        // A constant argument, or none at all. No argument means the session
+        // picture describes the whole batch, so it is resolved once: resolving it
+        // per row re-parsed it for every value in a text scan.
+        let constant = match array {
+            None => Some(parse(None)),
+            Some(array) if array.len() <= 1 || matches!(array.data_type(), DataType::Null) => {
+                Some(parse(text_at(array, 0).as_deref()))
+            }
+            Some(_) => None,
+        };
         Self {
             constant,
             error,

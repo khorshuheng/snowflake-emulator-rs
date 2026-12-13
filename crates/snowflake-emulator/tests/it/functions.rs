@@ -1243,6 +1243,11 @@ const NULL_ARGUMENT_CASES: &[(&str, &str)] = &[
     ("SELECT NEXT_DAY(NULL, 'mo')", ""),
     ("SELECT DAYNAME(NULL)", ""),
     ("SELECT MONTHNAME(NULL)", ""),
+    // A NULL part is the answer whatever the value's type is: the refusal that
+    // rejects a VARCHAR must not run first.
+    ("SELECT TRUNC('abc', NULL)", ""),
+    ("SELECT DATE_TRUNC(NULL, 'abc')", ""),
+    ("SELECT LAST_DAY('abc', NULL)", ""),
     // A NULL part, on the value side and on the part side alike.
     ("SELECT DATEADD(NULL, 1, DATE '2024-02-01')", ""),
     ("SELECT DATEADD(day, NULL, DATE '2024-02-01')", ""),
@@ -1405,6 +1410,128 @@ async fn interval_arithmetic_follows_live() {
     check(&mut harness, INTERVAL_ARITHMETIC_CASES).await;
 }
 
+/// Interval literals the layer must refuse rather than compute.
+///
+/// Live's parser rejects a literal it cannot read (`001003`) and its typing
+/// refuses an amount whose displacement leaves the timestamp range (`100046`);
+/// neither may panic or answer a wrapped date.
+#[tokio::test]
+async fn interval_literals_out_of_range_and_unreadable() {
+    let mut harness = harness().await;
+    for (sql, code, state) in [
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL '9223372036854775807 years'",
+            "100046",
+            "22003",
+        ),
+        (
+            "SELECT DATE '2024-01-01' - INTERVAL '-9223372036854775808 days'",
+            "100046",
+            "22003",
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL '1e300 days'",
+            "100046",
+            "22003",
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL '1 day,'",
+            "001003",
+            "42000",
+        ),
+        ("SELECT DATE '2024-01-01' + INTERVAL ''", "001003", "42000"),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL '1 day 2 hours'",
+            "001003",
+            "42000",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.sql_state(), state, "{sql}: {error}");
+    }
+}
+
+/// A sub-day shift keeps the whole timestamp range.
+///
+/// The nanosecond spelling saturated at about 292 years: `DATEADD(second,
+/// 100000000000, …)` answered 2316 where live answers 5192.
+#[tokio::test]
+async fn a_sub_day_shift_does_not_saturate() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT DATEADD(second, 100000000000, DATE '2024-01-01')",
+                "5192-11-15T09:46:40",
+            ),
+            (
+                "SELECT DATE '2024-01-01' + INTERVAL '100000000000 seconds'",
+                "5192-11-15T09:46:40",
+            ),
+            (
+                "SELECT DATEADD(hour, 1000000, DATE '2024-01-01')",
+                "2138-01-29T16:00:00",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The literal spellings a range covers.
+///
+/// Measured on a live account: the date part and the time part are separated by a
+/// space and the fields by `:` (or `-` between year and month), and the last
+/// field keeps its fraction.
+const INTERVAL_RANGE_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1-2' YEAR TO MONTH",
+        "2025-03-01",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '-1-2' YEAR TO MONTH",
+        "2022-11-01",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 02:03:04' DAY TO SECOND",
+        "2024-01-02T02:03:04",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 02:03:04.5' DAY TO SECOND",
+        "2024-01-02T02:03:04.500",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '2 3' DAY TO HOUR",
+        "2024-01-03T03:00:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 2:3' DAY TO MINUTE",
+        "2024-01-02T02:03:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1:2' HOUR TO MINUTE",
+        "2024-01-01T01:02:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1:2:3' HOUR TO SECOND",
+        "2024-01-01T01:02:03",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '25:0' HOUR TO MINUTE",
+        "2024-01-02T01:00:00",
+    ),
+];
+
+#[tokio::test]
+async fn interval_range_literals_follow_live() {
+    let mut harness = harness().await;
+    check(&mut harness, INTERVAL_RANGE_CASES).await;
+}
+
 /// The interval shapes live answers with an error.
 ///
 /// An interval is only ever the right-hand operand of date/time arithmetic in
@@ -1433,6 +1560,38 @@ async fn interval_shapes_are_refused() {
     assert_eq!(error.code(), "001044", "{error}");
     assert_eq!(error.sql_state(), "42P13", "{error}");
     assert!(error.to_string().contains("(INTERVAL, DATE)"), "{error}");
+    // Any other operand position resolves no overload either, and live names the
+    // operator or the function it could not resolve.
+    for (sql, fragment, code) in [
+        ("SELECT INTERVAL '1 day' = INTERVAL '1 day'", "=", "001044"),
+        (
+            "SELECT 1 + INTERVAL '1 day'",
+            "(NUMBER, INTERVAL)",
+            "001044",
+        ),
+        (
+            "SELECT '2024-01-01' + INTERVAL '1 day'",
+            "(VARCHAR, INTERVAL)",
+            "001044",
+        ),
+        (
+            "SELECT DAY(INTERVAL '3 days')",
+            "Function EXTRACT does not support INTERVAL argument type",
+            "002016",
+        ),
+        (
+            "SELECT DATE_PART(day, INTERVAL '3 days')",
+            "Function EXTRACT does not support INTERVAL argument type",
+            "002016",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert!(error.to_string().contains(fragment), "{sql}: {error}");
+    }
 }
 
 /// A string the timestamp reader cannot parse is an error, not a NULL.
