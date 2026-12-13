@@ -337,14 +337,8 @@ fn validate_part(name: &str, args: &[Expr]) -> Result<(), EmulatorError> {
         return Ok(());
     };
     let Some(part) = part_argument(argument) else {
-        // A NULL part would otherwise leave the call unrewritten and surface as
-        // "Invalid function 'dateadd'", which names an internal detail.
-        if matches!(argument, Expr::Value(value) if matches!(value.value, Value::Null)) {
-            return Err(EmulatorError::Unsupported(format!(
-                "{} requires a date part, not NULL",
-                use_.name()
-            )));
-        }
+        // A NULL part is answered with NULL rather than rejected; the rewrite
+        // passes it through and [`part_expression`] carries it into the call.
         return Ok(());
     };
     if part_allowed(use_, part) {
@@ -408,39 +402,55 @@ fn checked_part(expr: &Expr, use_: PartUse) -> Option<Part> {
     }
     Some(part)
 }
+
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(value) if matches!(value.value, Value::Null))
+}
+
+/// The argument a rewritten call carries in its part position.
+///
+/// A recognised part becomes its canonical name; a NULL part is passed through as
+/// it is, because live answers NULL rather than a compile error
+/// (`DATEADD(NULL, 1, d)`, `DATE_TRUNC(NULL, d)` and `LAST_DAY(d, NULL)` are all
+/// NULL). Leaving the call unrewritten would surface the internal function name.
+fn part_expression(expr: &Expr, use_: Option<PartUse>) -> Option<Expr> {
+    if is_null_literal(expr) {
+        return Some(expr.clone());
+    }
+    let part = part_argument(expr)?;
+    if let Some(use_) = use_
+        && !part_allowed(use_, part)
+    {
+        return None;
+    }
+    Some(string_literal(&part_name(part)))
+}
+
 fn date_add(args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let part = checked_part(args.first()?, PartUse::DateAdd)?;
+    let part = part_expression(args.first()?, Some(PartUse::DateAdd))?;
     // A sub-day part promotes a DATE result to TIMESTAMP_NTZ, which the plain
-    // `DATEADD` return type cannot express from argument types alone.
-    let function = if part.is_time_part() {
-        DtFunction::DateAddSubDay
-    } else {
-        DtFunction::DateAdd
+    // `DATEADD` return type cannot express from argument types alone. A NULL part
+    // answers NULL from either variant.
+    let function = match checked_part(args.first()?, PartUse::DateAdd) {
+        Some(part) if part.is_time_part() => DtFunction::DateAddSubDay,
+        _ => DtFunction::DateAdd,
     };
-    let mut call = vec![
-        string_literal(&part_name(part)),
-        args.get(1)?.clone(),
-        args.get(2)?.clone(),
-    ];
+    let mut call = vec![part, args.get(1)?.clone(), args.get(2)?.clone()];
     call.extend(context.session_args());
     Some(function_expr(function, call))
 }
 
 fn date_diff(args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let part = checked_part(args.first()?, PartUse::DateDiff)?;
-    let mut call = vec![
-        string_literal(&part_name(part)),
-        args.get(1)?.clone(),
-        args.get(2)?.clone(),
-    ];
+    let part = part_expression(args.first()?, Some(PartUse::DateDiff))?;
+    let mut call = vec![part, args.get(1)?.clone(), args.get(2)?.clone()];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::DateDiff, call))
 }
 
 /// `DATE_PART(part, x)` — the `FROM` form is `Expr::Extract`, handled above.
 fn extract_two_arg(args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let part = checked_part(args.first()?, PartUse::DatePart)?;
-    let mut call = vec![string_literal(&part_name(part)), args.get(1)?.clone()];
+    let part = part_expression(args.first()?, Some(PartUse::DatePart))?;
+    let mut call = vec![part, args.get(1)?.clone()];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::Extract, call))
 }
@@ -452,8 +462,8 @@ fn named_part(args: &[Expr], part: Part, context: &DtContext) -> Option<Expr> {
 }
 
 fn date_trunc(args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let part = checked_part(args.first()?, PartUse::DateTrunc)?;
-    let mut call = vec![string_literal(&part_name(part)), args.get(1)?.clone()];
+    let part = part_expression(args.first()?, Some(PartUse::DateTrunc))?;
+    let mut call = vec![part, args.get(1)?.clone()];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::DateTrunc, call))
 }
@@ -461,8 +471,8 @@ fn date_trunc(args: &[Expr], context: &DtContext) -> Option<Expr> {
 /// `TRUNC(value, part)` — the date/time overload, argument-reversed relative to
 /// `DATE_TRUNC`. A numeric second argument leaves the call to DataFusion.
 fn trunc(args: &[Expr], context: &DtContext) -> Option<Expr> {
-    let part = checked_part(args.get(1)?, PartUse::DateTrunc)?;
-    let mut call = vec![string_literal(&part_name(part)), args.first()?.clone()];
+    let part = part_expression(args.get(1)?, Some(PartUse::DateTrunc))?;
+    let mut call = vec![part, args.first()?.clone()];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::DateTrunc, call))
 }
@@ -482,11 +492,11 @@ fn months_between(args: &[Expr], context: &DtContext) -> Option<Expr> {
 fn last_day(args: &[Expr], context: &DtContext) -> Option<Expr> {
     let mut call = vec![args.first()?.clone()];
     match args.get(1) {
-        Some(expr) => {
-            let part = checked_part(expr, PartUse::LastDay)?;
-            call.push(string_literal(&part_name(part)));
-        }
-        None => call.push(Expr::Value(Value::Null.into())),
+        Some(expr) => call.push(part_expression(expr, Some(PartUse::LastDay))?),
+        // The default is the rewriter's, not the UDF's: `LAST_DAY(x)` and
+        // `LAST_DAY(x, NULL)` differ in the answer (the month's last day against
+        // NULL), and only the call's text still tells them apart.
+        None => call.push(string_literal(&part_name(Part::Month))),
     }
     call.extend(context.session_args());
     Some(function_expr(DtFunction::LastDay, call))
@@ -506,17 +516,12 @@ fn simple(function: DtFunction, args: &[Expr], context: &DtContext) -> Option<Ex
 
 fn time_slice(args: &[Expr], context: &DtContext) -> Option<Expr> {
     let length = args.get(1)?.clone();
-    let part = part_argument(args.get(2)?)?;
+    let part = part_expression(args.get(2)?, None)?;
     let start_or_end = match args.get(3) {
         Some(expr) => expr.clone(),
         None => string_literal("START"),
     };
-    let mut call = vec![
-        args.first()?.clone(),
-        length,
-        string_literal(&part_name(part)),
-        start_or_end,
-    ];
+    let mut call = vec![args.first()?.clone(), length, part, start_or_end];
     call.extend(context.session_args());
     Some(function_expr(DtFunction::TimeSlice, call))
 }

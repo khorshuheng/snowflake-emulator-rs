@@ -634,22 +634,23 @@ def test_null_arguments_yield_null(session):
     assert one(session, "SELECT TIME_FROM_PARTS(NULL, 0, 0) IS NULL") is True
     assert one(session, "SELECT DATEDIFF(day, NULL, '2024-01-01'::DATE)") is None
     assert one(session, "SELECT DATEDIFF(day, '2024-01-01'::DATE, NULL)") is None
-    assert one(session, "SELECT MONTHS_BETWEEN(NULL, '2024-01-01'::DATE)") is None
+    # `MONTHS_BETWEEN` is the exception: live reads its arguments through
+    # `EXTRACT`, which refuses the untyped NULL, so only a typed one answers NULL.
+    assert one(session, "SELECT MONTHS_BETWEEN(NULL::DATE, '2024-01-01'::DATE)") is None
     assert one(session, "SELECT DAYNAME(NULL)") is None
     assert one(session, "SELECT TO_DATE(NULL)") is None
     assert one(session, "SELECT TO_TIMESTAMP_NTZ(NULL)") is None
     assert one(session, "SELECT TIME_SLICE('2024-01-01'::DATE, NULL, 'DAY')") is None
     # An explicitly typed NULL behaves the same way.
     assert one(session, "SELECT DATEADD(day, CAST(NULL AS INT), '2024-02-15'::DATE)") is None
-
-
-def test_null_date_part_is_reported_as_such(session):
-    with pytest.raises(Exception) as error:
-        one(session, "SELECT DATEADD(NULL, 1, '2024-01-01'::DATE)")
-    assert "not NULL" in str(error.value)
-    with pytest.raises(Exception) as error:
-        one(session, "SELECT LAST_DAY('2024-01-31'::DATE, NULL)")
-    assert "not NULL" in str(error.value)
+    # A NULL part is a NULL result, not a compile error: the wire carries a column
+    # of the NULL type and the driver decodes it as None.
+    assert one(session, "SELECT DATEADD(NULL, 1, '2024-01-01'::DATE)") is None
+    assert one(session, "SELECT LAST_DAY('2024-01-31'::DATE, NULL)") is None
+    assert one(session, "SELECT DATE_TRUNC(NULL, '2024-01-31'::DATE)") is None
+    assert one(session, "SELECT TRUNC('2024-01-31'::DATE, NULL)") is None
+    # The default part is the rewriter's, so an absent part still answers.
+    assert one(session, "SELECT LAST_DAY('2024-01-31'::DATE)") == datetime.date(2024, 1, 31)
 
 
 # --- regressions: TIMESTAMP_TZ plumbing -------------------------------------

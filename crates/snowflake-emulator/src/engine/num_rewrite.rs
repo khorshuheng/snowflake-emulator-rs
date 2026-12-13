@@ -560,10 +560,13 @@ fn rewrite_rounding(
         return Ok(None);
     }
     // `TRUNC(date, 'MONTH')` is the temporal overload: it is `DATE_TRUNC`
-    // under a different name, so hand it to the temporal path.
+    // under a different name, so hand it to the temporal path. A NULL part is
+    // NULL for any value — live answers the NULL type for `TRUNC(123.456, NULL)`
+    // and even `TRUNC('abc', NULL)` — and `DATE_TRUNC` with a NULL part answers
+    // NULL whatever the value's type is, so it routes the same way.
     if name == "TRUNC"
         && let Some(Expr::Value(part)) = positional.get(1)
-        && matches!(part.value, Value::SingleQuotedString(_))
+        && matches!(part.value, Value::SingleQuotedString(_) | Value::Null)
     {
         if positional.len() != 2 {
             return Ok(None);
