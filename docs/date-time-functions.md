@@ -182,6 +182,29 @@ date/time form is `TRUNC(date_or_time, part)` — an *argument-reversed*
 
 ### 2.5 Conversion
 
+**A `VARCHAR` where a date or timestamp is expected** is read as a
+`TIMESTAMP_NTZ`: `ADD_MONTHS`, `DATEADD` (with its `TIMEADD`/`TIMESTAMPADD`
+aliases), `DATEDIFF` (with `TIMEDIFF`/`TIMESTAMPDIFF`), `NEXT_DAY`,
+`PREVIOUS_DAY`, `DAYNAME` and `MONTHNAME` accept one, and the result follows
+that cast — `ADD_MONTHS('2024-01-31', 1)` is `2024-02-29 00:00:00` and
+`SYSTEM$TYPEOF` says `TIMESTAMP_NTZ(9)`, while `ADD_MONTHS(DATE '2024-01-31', 1)`
+stays a DATE; `NEXT_DAY`/`PREVIOUS_DAY` return DATE for any input. Nothing in
+the docs states the cast; a live account is where it was read, and it decides
+both the accept list and the result type. The reader is the one `TO_TIMESTAMP`
+uses below, so a digit string is an epoch value whose unit the magnitude
+selects (`DATEADD(day, 0, '1700000000')` is `2023-11-14 22:13:20`), an offset is
+dropped rather than applied, and a string that does not parse is a conversion
+error rather than NULL. A `TIME` is never reached this way:
+`DATEADD(hour, 1, '12:00:00')` fails on the timestamp read.
+
+`LAST_DAY`, `DATE_TRUNC`, `EXTRACT` (and `DATE_PART`, `YEAR`, `MONTH`, `DAY`,
+`DAYOFWEEK`, `WEEKOFYEAR`), `TIME_SLICE` and `MONTHS_BETWEEN` take DATE, TIME and
+TIMESTAMP only. A `VARCHAR` there is `002016 (22000)`: "Function LAST_DAY does
+not support VARCHAR(10) argument type". The emulator answers the same code and
+SQL state at compile time, with a bare `VARCHAR` — arrow keeps no declared
+width — and names the function live names, which is `EXTRACT` for
+`MONTHS_BETWEEN` because that is what live reads its arguments through.
+
 The `format` argument is implemented for every conversion (see
 [§2.5](#35-format-parameters) for the supported tokens). Precedence is:
 explicit argument → the session input-format parameter → `AUTO`, and a format

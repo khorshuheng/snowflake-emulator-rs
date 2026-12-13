@@ -367,6 +367,18 @@ impl Engine {
                     && let Some(inherited) =
                         Box::pin(self.declared_expression(session, argument)).await
                 {
+                    // A VARCHAR argument is cast to TIMESTAMP_NTZ before the
+                    // function reads it, so the inherited VARCHAR is not the
+                    // declared type: live reports `TIMESTAMP_NTZ(9)` for
+                    // `ADD_MONTHS('2024-01-31', 1)`.
+                    if dt_udf::reads_text_argument(name)
+                        && matches!(inherited.snowflake_type, SnowflakeType::Text { .. })
+                    {
+                        return Some(DeclaredColumn::new(
+                            name.to_string(),
+                            SnowflakeType::TimestampNtz { precision: 9 },
+                        ));
+                    }
                     // A sub-day DATEADD on a DATE returns TIMESTAMP_NTZ, so the
                     // inherited DATE must be promoted rather than reused.
                     if dt_udf::promotes_date_to_timestamp(name)

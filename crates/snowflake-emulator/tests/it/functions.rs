@@ -1089,6 +1089,140 @@ async fn datediff_week_uses_the_calendar_week() {
     check(&mut harness, DATEDIFF_WEEK_USES_THE_CALENDAR_WEEK_CASES).await;
 }
 
+/// A VARCHAR argument to a date/time function.
+///
+/// Measured on a live account: `ADD_MONTHS`, `DATEADD`, `DATEDIFF`, `NEXT_DAY`,
+/// `PREVIOUS_DAY`, `DAYNAME` and `MONTHNAME` read the text and answer as if it
+/// had been cast to `TIMESTAMP_NTZ`, including the digit-string epoch rule and
+/// an offset being dropped; the functions in
+/// [`date_functions_refuse_a_varchar_argument`] do not. The value-argument
+/// cases also pin the result type, because it follows that cast rather than the
+/// argument.
+const TEXT_ARGUMENT_CASES: &[(&str, &str)] = &[
+    // `ADD_MONTHS('2024-01-31', 1)` is a TIMESTAMP_NTZ 2024-02-29, not a DATE.
+    ("SELECT ADD_MONTHS('2024-01-31', 1)", "2024-02-29T00:00:00"),
+    (
+        "SELECT SYSTEM$TYPEOF(ADD_MONTHS('2024-01-31', 1))",
+        "TIMESTAMP_NTZ(9)[SB16]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(ADD_MONTHS(DATE '2024-01-31', 1))",
+        "DATE[SB4]",
+    ),
+    (
+        "SELECT DATEADD(day, 1, '2024-02-01')",
+        "2024-02-02T00:00:00",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(DATEADD(day, 1, '2024-02-01'))",
+        "TIMESTAMP_NTZ(9)[SB16]",
+    ),
+    // A sub-day part still promotes to TIMESTAMP_NTZ, from the text as from a
+    // DATE.
+    (
+        "SELECT DATEADD(hour, 1, '2024-02-01')",
+        "2024-02-01T01:00:00",
+    ),
+    ("SELECT DATEDIFF(day, '2024-01-01', '2024-02-01')", "31"),
+    (
+        "SELECT DATEDIFF(hour, '2024-01-01 10:00:00', '2024-01-01 12:00:00')",
+        "2",
+    ),
+    // `NEXT_DAY`/`PREVIOUS_DAY` always return DATE, whatever the input.
+    ("SELECT NEXT_DAY('2024-02-10', 'mo')", "2024-02-12"),
+    ("SELECT PREVIOUS_DAY('2024-02-10', 'mo')", "2024-02-05"),
+    (
+        "SELECT SYSTEM$TYPEOF(NEXT_DAY('2024-02-10', 'mo'))",
+        "DATE[SB4]",
+    ),
+    ("SELECT DAYNAME('2024-02-10')", "Sat"),
+    ("SELECT MONTHNAME('2024-02-10')", "Feb"),
+    // A string of digits is an epoch value whose unit the magnitude selects.
+    (
+        "SELECT DATEADD(day, 0, '1700000000')",
+        "2023-11-14T22:13:20",
+    ),
+    // TIMESTAMP_NTZ has no zone to apply, so the offset is dropped.
+    (
+        "SELECT ADD_MONTHS('2024-01-31 00:00:00 +05:00', 0)",
+        "2024-01-31T00:00:00",
+    ),
+    // The coercion is per value, not per argument shape: a VARCHAR column reads
+    // the same as a literal.
+    (
+        "SELECT ADD_MONTHS(v, 1) FROM (VALUES ('2024-01-31')) t(v)",
+        "2024-02-29T00:00:00",
+    ),
+];
+
+#[tokio::test]
+async fn date_functions_read_a_varchar_argument() {
+    let mut harness = harness().await;
+    check(&mut harness, TEXT_ARGUMENT_CASES).await;
+}
+
+/// The functions that do *not* read a VARCHAR, and the text live answers.
+///
+/// `MONTHS_BETWEEN` answers under `EXTRACT` because live reads its arguments
+/// through that function. Live's message also carries the argument's declared
+/// width (`VARCHAR(10)`); arrow keeps no width, so this engine cannot.
+#[tokio::test]
+async fn date_functions_refuse_a_varchar_argument() {
+    let mut harness = harness().await;
+    for (sql, function) in [
+        ("SELECT LAST_DAY('2024-02-10')", "LAST_DAY"),
+        ("SELECT DATE_TRUNC(month, '2024-02-10')", "DATE_TRUNC"),
+        ("SELECT YEAR('2024-02-10')", "EXTRACT"),
+        ("SELECT DATE_PART(month, '2024-02-10')", "EXTRACT"),
+        ("SELECT TIME_SLICE('2024-02-10', 1, 'day')", "TIME_SLICE"),
+        (
+            "SELECT MONTHS_BETWEEN('2024-01-31', '2024-03-31')",
+            "EXTRACT",
+        ),
+        (
+            "SELECT LAST_DAY(v) FROM (VALUES ('2024-02-10')) t(v)",
+            "LAST_DAY",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "002016", "{sql}: {error}");
+        assert_eq!(error.sql_state(), "22000", "{sql}: {error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SQL compilation error: Function {function} does not support VARCHAR argument type"
+            ),
+            "{sql}"
+        );
+    }
+}
+
+/// A string the timestamp reader cannot parse is an error, not a NULL.
+#[tokio::test]
+async fn a_date_function_reports_an_unreadable_string() {
+    let mut harness = harness().await;
+    for sql in [
+        "SELECT ADD_MONTHS('not a date', 1)",
+        "SELECT DATEADD(day, 1, 'not a date')",
+        "SELECT DATEDIFF(day, 'not a date', '2024-02-01')",
+        // A bare time of day is not a timestamp either.
+        "SELECT DATEADD(hour, 1, '12:00:00')",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        let text = error.to_string();
+        assert!(
+            text.contains("as TIMESTAMP") && text.contains("input formats are AUTO only"),
+            "{sql}: {text}"
+        );
+    }
+}
+
 /// `test_months_between` from `test_date_time_functions.py`.
 const MONTHS_BETWEEN_CASES: &[(&str, &str)] = &[
     (

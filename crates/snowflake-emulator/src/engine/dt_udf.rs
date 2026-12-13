@@ -41,6 +41,7 @@ use super::dt_format::{self, Century, DateTimeSettings, Format, InputFamily};
 use super::dt_semantics::{
     self, EpochUnit, Part, WeekPolicy, day_of_year, last_day_of_month, months_between, quarter,
 };
+use crate::error::EmulatorError;
 
 /// How many session arguments the rewriter appends to every `sf_dt_*` call:
 /// the session zone, `WEEK_START`, `WEEK_OF_YEAR_POLICY`, the three input
@@ -76,6 +77,17 @@ fn kind_of(data_type: &DataType) -> Option<Kind> {
         }),
         _ => None,
     }
+}
+
+fn is_text(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8 | DataType::Utf8View)
+}
+
+/// The storage class a date/time argument stands for, reading a VARCHAR as
+/// `TIMESTAMP_NTZ` for the functions live casts one for.
+fn argument_kind(function: DtFunction, data_type: &DataType) -> Option<Kind> {
+    kind_of(data_type)
+        .or_else(|| (function.reads_text() && is_text(data_type)).then_some(Kind::Ntz))
 }
 
 /// A date/time value reduced to what the semantics module needs.
@@ -153,6 +165,31 @@ fn temporal_at(array: &ArrayRef, row: usize, tz: Tz) -> Result<Option<Temporal>>
         Kind::Ntz | Kind::Ltz | Kind::Tz => timestamp_at(array, row)?,
     };
     Ok(value.map(|naive| resolve(kind, naive, tz)))
+}
+
+/// Read one temporal argument, with the VARCHAR coercion live applies.
+///
+/// Only the functions in [`DtFunction::reads_text`] reach this reader: the rest
+/// refuse a VARCHAR before execution, in [`DtUdf::return_type`]. The text goes
+/// through the same reader `TO_TIMESTAMP_NTZ` uses, which is what the implicit
+/// cast is: a digit string is an epoch value whose unit the magnitude selects
+/// (`DATEADD(day, 0, '1700000000')` is `2023-11-14 22:13:20`), and an offset is
+/// dropped rather than applied (`'2024-01-31 00:00:00 +05:00'` keeps its
+/// wallclock).
+fn temporal_arg(
+    array: &ArrayRef,
+    row: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+) -> Result<Option<Temporal>> {
+    if !is_text(array.data_type()) {
+        return temporal_at(array, row, session_tz);
+    }
+    let converted = convert_to_timestamp(array, row, session_tz, None, settings, None)?;
+    Ok(converted.map(|converted| match converted {
+        Converted::Wall { wallclock, .. } => resolve(Kind::Ntz, wallclock, session_tz),
+        Converted::Instant(instant) => resolve(Kind::Ntz, instant.naive_utc(), session_tz),
+    }))
 }
 
 fn unsupported(array: &ArrayRef, row: usize) -> DataFusionError {
@@ -266,6 +303,46 @@ pub enum DtFunction {
 }
 
 impl DtFunction {
+    /// Whether live reads a VARCHAR argument as `TIMESTAMP_NTZ`.
+    ///
+    /// Measured on a live account, and the split is by function rather than by
+    /// argument shape: these accept a string literal and a string column alike,
+    /// and the result follows the cast — `ADD_MONTHS('2024-01-31', 1)` is
+    /// `2024-02-29 00:00:00`, a `TIMESTAMP_NTZ`, while
+    /// `ADD_MONTHS('2024-01-31'::DATE, 1)` keeps its DATE. A `TIME` is never
+    /// reached this way: `DATEADD(hour, 1, '12:00:00')` fails on the timestamp
+    /// read.
+    fn reads_text(self) -> bool {
+        matches!(
+            self,
+            Self::DateAdd
+                | Self::DateAddSubDay
+                | Self::DateDiff
+                | Self::AddMonths
+                | Self::NextDay
+                | Self::PreviousDay
+                | Self::DayName
+                | Self::MonthName
+        )
+    }
+
+    /// The function name live's `002016` refusal uses, and the argument
+    /// positions holding the temporal value, for the functions that take none of
+    /// a VARCHAR.
+    ///
+    /// `MONTHS_BETWEEN` answers under `EXTRACT`: live reads both of its
+    /// arguments through that function, so that is the name in the message.
+    fn text_refusal(self) -> Option<(&'static str, &'static [usize])> {
+        match self {
+            Self::Extract => Some(("EXTRACT", &[1])),
+            Self::LastDay => Some(("LAST_DAY", &[0])),
+            Self::DateTrunc => Some(("DATE_TRUNC", &[1])),
+            Self::TimeSlice => Some(("TIME_SLICE", &[0])),
+            Self::MonthsBetween => Some(("EXTRACT", &[0, 1])),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::DateFromParts => "sf_dt_date_from_parts",
@@ -323,6 +400,26 @@ impl ScalarUDFImpl for DtUdf {
         // The value argument, which is not always the first one: `DATEADD` and
         // `DATE_TRUNC` take the part first, `TO_TIMESTAMP_TZ` may take a zone.
         let value = |index: usize| arg_types.get(index).cloned();
+        // The other temporal functions resolve their value argument against DATE,
+        // TIME and TIMESTAMP only. Live answers `002016 (22000)` for
+        // `LAST_DAY('2024-02-10')` at compile time, not a parse failure at run
+        // time, so the refusal belongs here. Live's message carries the argument's
+        // declared width (`VARCHAR(10)`); arrow keeps no width, so the spelling is
+        // bare.
+        if let Some((function, positions)) = self.function.text_refusal() {
+            for &index in positions {
+                if arg_types.get(index).is_some_and(is_text) {
+                    return Err(EmulatorError::Compile {
+                        code: "002016",
+                        sql_state: "22000",
+                        message: format!(
+                            "Function {function} does not support VARCHAR argument type"
+                        ),
+                    }
+                    .into());
+                }
+            }
+        }
         Ok(match self.function {
             DtFunction::DateFromParts
             | DtFunction::LastDay
@@ -358,18 +455,29 @@ impl ScalarUDFImpl for DtUdf {
             DtFunction::MonthsBetween => DataType::Float64,
             DtFunction::DayName | DtFunction::MonthName => DataType::Utf8,
             // These follow their input: `DATEADD(day, …)` on a DATE is a DATE,
-            // on a TIME a TIME, on a TIMESTAMP the same timestamp type.
-            DtFunction::DateAdd => value(2).unwrap_or(DataType::Date32),
+            // on a TIME a TIME, on a TIMESTAMP the same timestamp type. A VARCHAR
+            // input was cast to TIMESTAMP_NTZ, so it answers a timestamp.
+            DtFunction::DateAdd => match value(2) {
+                Some(other) if is_text(&other) => DataType::Timestamp(TimeUnit::Microsecond, None),
+                Some(other) => other,
+                None => DataType::Date32,
+            },
             DtFunction::DateAddSubDay => match value(2) {
-                // A sub-day part promotes a DATE to TIMESTAMP_NTZ.
+                // A sub-day part promotes a DATE to TIMESTAMP_NTZ, and a VARCHAR
+                // argument is read as one.
                 Some(DataType::Date32) | Some(DataType::Date64) => {
                     DataType::Timestamp(TimeUnit::Microsecond, None)
                 }
+                Some(other) if is_text(&other) => DataType::Timestamp(TimeUnit::Microsecond, None),
                 Some(other) => other,
                 None => DataType::Timestamp(TimeUnit::Microsecond, None),
             },
             DtFunction::DateTrunc => value(1).unwrap_or(DataType::Date32),
-            DtFunction::AddMonths => value(0).unwrap_or(DataType::Date32),
+            DtFunction::AddMonths => match value(0) {
+                Some(other) if is_text(&other) => DataType::Timestamp(TimeUnit::Microsecond, None),
+                Some(other) => other,
+                None => DataType::Date32,
+            },
             DtFunction::TimeSlice => value(0).unwrap_or(DataType::Date32),
         })
     }
@@ -428,18 +536,18 @@ impl ScalarUDFImpl for DtUdf {
             }
             DtFunction::Extract => extract(&arrays, rows, session_tz, policy)?,
             DtFunction::DateAdd | DtFunction::DateAddSubDay => {
-                date_add(self.function, &arrays, rows, session_tz, policy)?
+                date_add(self.function, &arrays, rows, session_tz, policy, &settings)?
             }
-            DtFunction::DateDiff => date_diff(&arrays, rows, session_tz, policy)?,
+            DtFunction::DateDiff => date_diff(&arrays, rows, session_tz, policy, &settings)?,
             DtFunction::DateTrunc => date_trunc(&arrays, rows, session_tz, policy)?,
-            DtFunction::AddMonths => add_months_udf(&arrays, rows, session_tz)?,
+            DtFunction::AddMonths => add_months_udf(&arrays, rows, session_tz, &settings)?,
             DtFunction::MonthsBetween => months_between_udf(&arrays, rows, session_tz)?,
             DtFunction::LastDay => last_day(&arrays, rows, session_tz, policy)?,
             DtFunction::NextDay | DtFunction::PreviousDay => {
-                adjacent_day(self.function, &arrays, rows, session_tz)?
+                adjacent_day(self.function, &arrays, rows, session_tz, &settings)?
             }
-            DtFunction::DayName => day_name(&arrays, rows, session_tz, policy)?,
-            DtFunction::MonthName => month_name(&arrays, rows, session_tz)?,
+            DtFunction::DayName => day_name(&arrays, rows, session_tz, policy, &settings)?,
+            DtFunction::MonthName => month_name(&arrays, rows, session_tz, &settings)?,
             DtFunction::TimeSlice => time_slice(&arrays, rows, session_tz, policy)?,
             DtFunction::ToDate | DtFunction::TryToDate => {
                 to_date(self.function, &arrays, rows, session_tz, &settings)?
@@ -1043,10 +1151,11 @@ fn date_add(
     rows: usize,
     session_tz: Tz,
     policy: WeekPolicy,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let _ = policy;
     let target = args[2].data_type().clone();
-    let Some(kind) = kind_of(&target) else {
+    let Some(kind) = argument_kind(function, &target) else {
         return Err(DataFusionError::Execution(format!(
             "DATEADD expects a date, time, or timestamp, got {target}"
         )));
@@ -1063,7 +1172,7 @@ fn date_add(
             push_none(kind, &mut dates, &mut times, &mut stamps);
             continue;
         };
-        let Some(value) = temporal_at(&args[2], row, session_tz)? else {
+        let Some(value) = temporal_arg(&args[2], row, session_tz, settings)? else {
             push_none(kind, &mut dates, &mut times, &mut stamps);
             continue;
         };
@@ -1249,6 +1358,7 @@ fn date_diff(
     rows: usize,
     session_tz: Tz,
     policy: WeekPolicy,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
@@ -1257,8 +1367,8 @@ fn date_diff(
             continue;
         };
         let (Some(left), Some(right)) = (
-            temporal_at(&args[1], row, session_tz)?,
-            temporal_at(&args[2], row, session_tz)?,
+            temporal_arg(&args[1], row, session_tz, settings)?,
+            temporal_arg(&args[2], row, session_tz, settings)?,
         ) else {
             out.push(None);
             continue;
@@ -1412,8 +1522,13 @@ fn trunc_stamp(value: NaiveDateTime, part: Part, policy: WeekPolicy) -> Option<N
     trunc_date(value.date(), part, policy)?.and_hms_opt(0, 0, 0)
 }
 
-fn add_months_udf(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
-    let Some(kind) = kind_of(args[0].data_type()) else {
+fn add_months_udf(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+) -> Result<ArrayRef> {
+    let Some(kind) = argument_kind(DtFunction::AddMonths, args[0].data_type()) else {
         return Err(DataFusionError::Execution(format!(
             "ADD_MONTHS expects a date or timestamp, got {}",
             args[0].data_type()
@@ -1423,7 +1538,7 @@ fn add_months_udf(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<Arra
     let mut stamps = Vec::with_capacity(rows);
     for row in 0..rows {
         let months = number_at(&args[1], row)?;
-        let value = temporal_at(&args[0], row, session_tz)?;
+        let value = temporal_arg(&args[0], row, session_tz, settings)?;
         match (months, value) {
             (Some(months), Some(value)) => {
                 let shifted =
@@ -1502,6 +1617,7 @@ fn adjacent_day(
     args: &[ArrayRef],
     rows: usize,
     session_tz: Tz,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let forward = function == DtFunction::NextDay;
     let mut out = Vec::with_capacity(rows);
@@ -1515,7 +1631,7 @@ fn adjacent_day(
                 "invalid day of week '{target}'; expected a day name such as 'Monday' or 'mo'"
             )));
         };
-        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
             out.push(None);
             continue;
         };
@@ -1557,10 +1673,11 @@ fn day_name(
     rows: usize,
     session_tz: Tz,
     _policy: WeekPolicy,
+    settings: &DateTimeSettings,
 ) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
             out.push(None);
             continue;
         };
@@ -1578,13 +1695,18 @@ fn day_name(
     Ok(string_array(out))
 }
 
-fn month_name(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+fn month_name(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+) -> Result<ArrayRef> {
     const NAMES: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings)? else {
             out.push(None);
             continue;
         };
@@ -2451,6 +2573,18 @@ pub fn inherited_argument(name: &str) -> Option<usize> {
 /// encoder reinterpret a timestamp as a date.
 pub fn promotes_date_to_timestamp(name: &str) -> bool {
     name.eq_ignore_ascii_case("sf_dt_dateadd_subday")
+}
+
+/// Whether a text value argument makes the result a TIMESTAMP_NTZ.
+///
+/// These functions inherit their input type, but a VARCHAR argument is cast to
+/// TIMESTAMP_NTZ first ([`DtFunction::reads_text`]), so the inherited VARCHAR is
+/// not what live reports: `SYSTEM$TYPEOF(ADD_MONTHS('2024-01-31', 1))` is
+/// `TIMESTAMP_NTZ(9)[SB16]`.
+pub fn reads_text_argument(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sf_dt_dateadd")
+        || promotes_date_to_timestamp(name)
+        || name.eq_ignore_ascii_case("sf_dt_add_months")
 }
 
 pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
