@@ -3507,6 +3507,46 @@ async fn a_scalar_subquery_is_typed_like_the_aggregate_it_wraps() {
     assert_eq!(result.columns[0].precision, Some(18));
 }
 
+/// A table function is a row source, not a join partner: live answers a join
+/// predicate on one with `000002`, and evaluates the joined spelling that has none.
+#[tokio::test]
+async fn lateral_table_function_joins_answer_live() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    for sql in [
+        "SELECT * FROM lat_customers c \
+         INNER JOIN LATERAL SPLIT_TO_TABLE(c.name, ',') f ON TRUE",
+        "SELECT * FROM lat_customers c \
+         INNER JOIN LATERAL FLATTEN(input => ARRAY_CONSTRUCT(c.id)) f ON TRUE",
+        "SELECT * FROM lat_customers c \
+         LEFT JOIN LATERAL FLATTEN(input => ARRAY_CONSTRUCT(c.id)) f ON TRUE",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("an ON clause on a table function");
+        assert_eq!(error.code(), "000002", "{sql}: {error}");
+    }
+
+    // Without the `ON`, every joined spelling is the comma form.
+    for sql in [
+        "SELECT c.id, f.value FROM lat_customers c \
+         CROSS JOIN LATERAL SPLIT_TO_TABLE(c.name, ',') f ORDER BY 1, 2",
+        "SELECT c.id, f.value FROM lat_customers c \
+         JOIN LATERAL SPLIT_TO_TABLE(c.name, ',') f ORDER BY 1, 2",
+        "SELECT c.id, f.value FROM lat_customers c \
+         LEFT JOIN LATERAL SPLIT_TO_TABLE(c.name, ',') f ORDER BY 1, 2",
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(
+            rows(&result),
+            vec![vec!["1", "a"], vec!["2", "b"], vec!["3", "c"]],
+            "{sql}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;

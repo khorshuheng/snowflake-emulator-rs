@@ -554,7 +554,8 @@ async fn rewrite_from(
     from: &mut Vec<TableWithJoins>,
     scope: &Scope,
 ) -> Result<Vec<Expr>, EmulatorError> {
-    let filters = hoist_lateral_joins(from);
+    hoist_lateral_joins(from)?;
+    let filters = Vec::new();
     for element in from.iter_mut() {
         rewrite_factor(session, &mut element.relation, scope).await?;
         for join in &mut element.joins {
@@ -700,8 +701,7 @@ impl VisitorMut for WhereAliases<'_> {
 /// `JOIN LATERAL FLATTEN(...)` is a lateral table function, which DataFusion only
 /// accepts in the `FROM` list. It is hoisted into its own row source; an `ON`
 /// condition becomes a filter, which is equivalent for a lateral function.
-fn hoist_lateral_joins(from: &mut Vec<TableWithJoins>) -> Vec<Expr> {
-    let mut filters = Vec::new();
+fn hoist_lateral_joins(from: &mut Vec<TableWithJoins>) -> Result<(), EmulatorError> {
     let mut hoisted = Vec::new();
     for element in from.iter_mut() {
         let mut kept = Vec::with_capacity(element.joins.len());
@@ -710,8 +710,17 @@ fn hoist_lateral_joins(from: &mut Vec<TableWithJoins>) -> Vec<Expr> {
                 kept.push(join);
                 continue;
             }
-            if let JoinConstraint::On(condition) = join_constraint(&join.join_operator) {
-                filters.push(condition.clone());
+            // A table function is a row source, not a join partner: live answers a
+            // join predicate on one with `000002`, and the comma form is the spelling
+            // it documents (`sql-reference/constructs/join-lateral`).
+            if !matches!(join_constraint(&join.join_operator), JoinConstraint::None) {
+                return Err(EmulatorError::Compile {
+                    code: "000002",
+                    sql_state: "0A000",
+                    message: "Unsupported feature 'lateral table function called with OUTER JOIN \
+                              syntax or a join predicate (ON clause)'"
+                        .to_string(),
+                });
             }
             hoisted.push(join.relation);
         }
@@ -721,7 +730,7 @@ fn hoist_lateral_joins(from: &mut Vec<TableWithJoins>) -> Vec<Expr> {
         relation,
         joins: Vec::new(),
     }));
-    filters
+    Ok(())
 }
 
 fn join_constraint(operator: &JoinOperator) -> &JoinConstraint {
@@ -747,13 +756,15 @@ fn join_constraint(operator: &JoinOperator) -> &JoinConstraint {
 }
 
 fn is_lateral_table_function(factor: &TableFactor) -> bool {
-    match factor {
-        TableFactor::Function { name, .. } => last_ident_key(name).eq_ignore_ascii_case("flatten"),
-        TableFactor::TableFunction { expr, .. } => matches!(expr,
-            Expr::Function(function)
-                if last_ident_key(&function.name).eq_ignore_ascii_case("flatten")),
-        _ => false,
-    }
+    let name = match factor {
+        TableFactor::Function { name, .. } => last_ident_key(name),
+        TableFactor::TableFunction { expr, .. } => match expr {
+            Expr::Function(function) => last_ident_key(&function.name),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    super::flatten_rewrite::row_source_outputs(&name).is_some()
 }
 
 fn rewrite_factor<'a>(
