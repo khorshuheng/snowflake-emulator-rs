@@ -1333,6 +1333,108 @@ async fn a_varchar_argument_follows_the_session_timestamp_format() {
     );
 }
 
+/// `DATE ± INTERVAL '<literal>'`.
+///
+/// Measured on a live account: the components apply in one order — months
+/// (clamped like `ADD_MONTHS`), then whole days, then sub-day seconds — however
+/// the literal wrote them, and a sub-day component makes the answer a
+/// `TIMESTAMP_NTZ`. Each amount rounds to its own unit. The leading-field form
+/// (`INTERVAL '1' day`) promotes a DATE where the multi-unit form does not.
+const INTERVAL_ARITHMETIC_CASES: &[(&str, &str)] = &[
+    ("SELECT DATE '2024-01-01' + INTERVAL '1 day'", "2024-01-02"),
+    (
+        "SELECT DATE '2024-01-31' + INTERVAL '1 month'",
+        "2024-02-29",
+    ),
+    ("SELECT DATE '2024-02-29' + INTERVAL '1 year'", "2025-02-28"),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 hour'",
+        "2024-01-01T01:00:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 second'",
+        "2024-01-01T00:00:01",
+    ),
+    // A fractional amount rounds to its own unit before the units combine.
+    (
+        "SELECT DATE '2024-01-31' + INTERVAL '1.5 days'",
+        "2024-02-02",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1.5 hours'",
+        "2024-01-01T02:00:00",
+    ),
+    // The components apply in one order however the literal wrote them.
+    (
+        "SELECT DATE '2024-01-31' + INTERVAL '1 month, 1 day'",
+        "2024-03-01",
+    ),
+    (
+        "SELECT DATE '2024-01-31' + INTERVAL '1 day, 1 month'",
+        "2024-03-01",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1 second, 1 day'",
+        "2024-01-02T00:00:01",
+    ),
+    (
+        "SELECT TO_TIMESTAMP_NTZ('2024-01-31 10:00:00') + INTERVAL '1 month, 1 hour'",
+        "2024-02-29T11:00:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '36 hours'",
+        "2024-01-02T12:00:00",
+    ),
+    // The leading-field form promotes a DATE even for a whole day.
+    (
+        "SELECT DATE '2024-01-01' + INTERVAL '1' day",
+        "2024-01-02T00:00:00",
+    ),
+    (
+        "SELECT DATE '2024-01-01' - INTERVAL '1' day",
+        "2023-12-31T00:00:00",
+    ),
+    ("SELECT DATE '2024-01-01' + INTERVAL '1' year", "2025-01-01"),
+    ("SELECT DATE '2024-01-01' - INTERVAL '1 day'", "2023-12-31"),
+    ("SELECT DATE '2024-01-01' - INTERVAL '-1 day'", "2024-01-02"),
+];
+
+#[tokio::test]
+async fn interval_arithmetic_follows_live() {
+    let mut harness = harness().await;
+    check(&mut harness, INTERVAL_ARITHMETIC_CASES).await;
+}
+
+/// The interval shapes live answers with an error.
+///
+/// An interval is only ever the right-hand operand of date/time arithmetic in
+/// Snowflake: there is no interval value (`002132`) and no `INTERVAL + DATE`
+/// overload (`001044`). A malformed multi-unit literal with no comma is a syntax
+/// error in live and answers `002132` here, which is the shape this layer cannot
+/// read rather than one it refuses.
+#[tokio::test]
+async fn interval_shapes_are_refused() {
+    let mut harness = harness().await;
+    let error = harness
+        .try_exec("SELECT INTERVAL '1 day'")
+        .await
+        .expect_err("a standalone interval is not a value");
+    assert_eq!(error.code(), "002132", "{error}");
+    assert_eq!(error.sql_state(), "42601", "{error}");
+    assert_eq!(
+        error.to_string(),
+        "SQL compilation error: interval literal is not supported in this form.",
+        "{error}"
+    );
+    let error = harness
+        .try_exec("SELECT INTERVAL '1 day' + DATE '2024-01-01'")
+        .await
+        .expect_err("the interval cannot be the left operand");
+    assert_eq!(error.code(), "001044", "{error}");
+    assert_eq!(error.sql_state(), "42P13", "{error}");
+    assert!(error.to_string().contains("(INTERVAL, DATE)"), "{error}");
+}
+
 /// A string the timestamp reader cannot parse is an error, not a NULL.
 #[tokio::test]
 async fn a_date_function_reports_an_unreadable_string() {
