@@ -57,18 +57,20 @@ The details that are easy to get wrong, each measured:
 | statement prefix | `create or replace` lower case |
 | object type | `TABLE` upper case for a table, `TRANSIENT TABLE`, `TEMPORARY TABLE`; `view` lower case, `secure view` |
 | object name | the resolved spelling, unqualified unless the third argument is true; `"Mixed"` keeps its quotes, `SMOKE` does not |
-| `cluster by` | `TABLE CONS cluster by (b)(` — between the name and the column list, with no space before the `(` |
+| `cluster by` | `TABLE CL cluster by (a, b)(` — between the name and the column list, one `, ` per key, with no space before the `(`, and each key echoed as written |
 | columns | one per line, tab-indented, `,` separated, no comma after the last element |
 | closing | `\n)` — a newline before the parenthesis closes |
 | table `COMMENT` | `)COMMENT='demo table'` — glued to the `)`, with no space, followed by a newline and the `;` |
 | no table `COMMENT` | `\n);` — the `;` follows the `)` |
 | column modifiers | `NOT NULL`, `COLLATE '<spec>'`, `autoincrement start <n> increment <n> noorder`, `DEFAULT <expr>`, `COMMENT '<c>'`, in that order |
 | constraints | after the columns: `primary key (ID)`, `unique (A)`, `constraint PK1 primary key (A)`, `foreign key (B) references DB.S.T(ID)`, `check (b > 0)` — keywords lower case, column names as resolved |
+| a `UNIQUE` the key covers | dropped, name and all: `CONSTRAINT U1 UNIQUE (x)` beside `CONSTRAINT P1 PRIMARY KEY (x)` prints only the key. The comparison is the column *list*, so `UNIQUE (y, x)` beside `PRIMARY KEY (x, y)` keeps both lines, and a `UNIQUE` on a column a composite key merely includes is kept |
 | `INTEGER` | `NUMBER(38,0)`; an unbounded `VARCHAR` is `VARCHAR(16777216)`; `DOUBLE` is `FLOAT`; a bare `TIMESTAMP_NTZ` is `TIMESTAMP_NTZ(9)` |
 | a string in the statement | escaped the way live writes it: `'it''s'`, and a backslash doubled to `'a\\b'` |
 
 A view is rendered from its stored definition: live forces `OR REPLACE`, adds
-`SECURE` when the view is secure, and generates the column list
+`SECURE` when the view is secure, generates the column list, and keeps the body
+exactly as it was written — `select  1  +  1` comes back with its own spaces
 [`functions/get_ddl`]:
 
 ```text
@@ -77,6 +79,11 @@ create or replace view SMOKE_VIEW(
 \tNAME
 ) as SELECT id, name FROM smoke WHERE id > 1;
 ```
+
+The column is named after the call with its text folded: `GET_DDL('table',
+'smoke')` reports `GET_DDL('TABLE', 'SMOKE')`, a third argument folds with it
+(`'yes'` reports `'YES'`, `TRUE` reports `TRUE`), and a name argument is therefore
+reported upper case even when the object was created quoted.
 
 ### Which object types answer [live]
 
@@ -105,9 +112,6 @@ a live one on an account without that sequence answer the same sentence.
 | Case | Live | Here | Why |
 | --- | --- | --- | --- |
 | a constant *expression* as an argument (`GET_DDL(UPPER('table'), 't')`, `'db.' \|\| 'smoke'`) | folded at compile time and read | `001046 (22023)` `constant arguments expected` | the reader takes literals; live also folds expressions of literals |
-| the column name for a lower-case type argument | `GET_DDL('table', 'SMOKE')` | `GET_DDL('TABLE', 'SMOKE')` | the projection is named by the call's text under the engine's naming rule, which folds it; live echoes the first argument as written |
-| a column declared `UNIQUE` while a `PRIMARY KEY` covers it | the `unique (…)` line is dropped | printed | the emulator records the declaration, and dropping a covered one needs a rule measured on more shapes than this |
-| a view's body spacing | the body exactly as issued | re-rendered from the issued statement, so `select  1  +  1` comes back `SELECT 1 + 1` | the body is parsed to be separated from its `CREATE` prefix; values, identifiers and qualification are unchanged |
 | `GET_DDL('TABLE', t.name)` | `001046`, naming the expression internally | `001046`, the same sentence without the internal name | the internal spelling (`"values".COL`) is not reproducible |
 
 Out of scope, because the emulator stores no such object: the recursive
