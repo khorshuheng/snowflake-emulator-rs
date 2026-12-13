@@ -166,6 +166,21 @@ impl Engine {
                     return Box::pin(self.declared_from_plan(session, &projection.input, position))
                         .await;
                 }
+                // A scalar subquery's declared type is what its own single
+                // projection declares: live reports `(SELECT COUNT(*) …)` as
+                // `NUMBER(18,0)`, the type of the aggregate it wraps, where the
+                // Arrow type of the subquery is a bare integer.
+                if let LogicalExpr::ScalarSubquery(subquery) = expression
+                    && let LogicalPlan::Projection(inner) = subquery.subquery.as_ref()
+                    && inner.expr.len() == 1
+                {
+                    return Box::pin(self.declared_from_plan(
+                        session,
+                        subquery.subquery.as_ref(),
+                        0,
+                    ))
+                    .await;
+                }
                 None
             }
             LogicalPlan::Aggregate(aggregate) => {

@@ -3476,6 +3476,37 @@ async fn lateral_correlated_bodies_and_clauses_answer_live() {
     assert_eq!(rows(&result).len(), 15);
 }
 
+/// A scalar subquery is declared as its own single projection declares it, so the
+/// aggregate it wraps keeps live's type: `COUNT(*)` is `NUMBER(18,0)` whether it is
+/// the projection itself or wrapped in a subquery (the Arrow type of a subquery is
+/// a bare integer).
+#[tokio::test]
+async fn a_scalar_subquery_is_typed_like_the_aggregate_it_wraps() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    let result = harness
+        .exec("SELECT (SELECT COUNT(*) FROM lat_orders) AS n FROM lat_customers LIMIT 1")
+        .await;
+    assert_eq!(result.columns[0].name, "N");
+    assert_eq!(result.columns[0].precision, Some(18));
+    assert_eq!(result.columns[0].scale, 0);
+
+    let result = harness
+        .exec("SELECT (SELECT COUNT_IF(o.amount > 0) FROM lat_orders o) AS n FROM lat_customers LIMIT 1")
+        .await;
+    assert_eq!(result.columns[0].precision, Some(13));
+
+    // The lateral inlining path reaches the same declaration.
+    let result = harness
+        .exec(
+            "SELECT lv.n FROM lat_customers c, LATERAL (\
+               SELECT COUNT(*) AS n FROM lat_orders o WHERE o.customer_id = c.id) lv LIMIT 1",
+        )
+        .await;
+    assert_eq!(result.columns[0].precision, Some(18));
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;
