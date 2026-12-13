@@ -44,6 +44,30 @@ use crate::model::types::SnowflakeType;
 /// outright, and a body is prepared once per statement rather than per call.
 const MAX_DEPTH: usize = 8;
 
+/// The declared output columns of a table function, as `RETURNS TABLE(...)` wrote
+/// them, or `None` when the name is not a user-defined table function.
+///
+/// A call whose arguments pick an overload is resolved by the inliner; this answers
+/// before planning, where only the name is known.
+pub(crate) async fn table_function_columns(
+    session: &Session,
+    name: &ObjectName,
+) -> Option<Vec<String>> {
+    let resolved = lookup(session, name).await?;
+    resolved
+        .overloads
+        .iter()
+        .find_map(|definition| match &definition.returns {
+            FunctionReturn::Table { columns } => Some(
+                columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect::<Vec<String>>(),
+            ),
+            _ => None,
+        })
+}
+
 /// Expand every user-defined function call in `statement`.
 pub(crate) async fn expand(
     session: &Session,

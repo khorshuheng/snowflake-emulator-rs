@@ -3156,6 +3156,8 @@ async fn lateral_columns_are_not_substituted_inside_a_nested_subquery() {
 async fn lateral_bare_name_against_an_unknown_row_source_is_refused() {
     let mut harness = Harness::new().await;
 
+    // A row-generating table function's columns are its declared outputs, so a bare
+    // name it carries is ambiguous exactly as live answers it.
     let error = harness
         .try_exec(
             "SELECT value FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) s, \
@@ -3163,7 +3165,25 @@ async fn lateral_bare_name_against_an_unknown_row_source_is_refused() {
         )
         .await
         .expect_err("a bare name the table function may also carry");
-    assert!(error.to_string().contains("cannot be resolved"), "{error}");
+    assert_eq!(error.code(), "002028", "{error}");
+
+    // A bare name only the source carries is the source's: `SEQ` numbers the input
+    // row, so both tokens of one input row read 1.
+    let result = harness
+        .exec(
+            "SELECT seq FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) s, \
+             LATERAL (SELECT s.index AS q) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["1"]]);
+    // …and one only the inline view carries is the inline view's.
+    let result = harness
+        .exec(
+            "SELECT q FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) s, \
+             LATERAL (SELECT s.index AS q) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
 
     // A qualified reference is unambiguous and keeps working.
     let result = harness
@@ -3173,6 +3193,20 @@ async fn lateral_bare_name_against_an_unknown_row_source_is_refused() {
         )
         .await;
     assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+
+    // A user-defined table function declares its columns the same way.
+    harness
+        .exec("CREATE FUNCTION one_row() RETURNS TABLE (i NUMBER) AS 'SELECT 1 AS i'")
+        .await;
+    let error = harness
+        .try_exec("SELECT i FROM one_row() r, LATERAL (SELECT r.i AS i)")
+        .await
+        .expect_err("the declared column and the inline view's have one name");
+    assert_eq!(error.code(), "002028", "{error}");
+    let result = harness
+        .exec("SELECT q FROM one_row() r, LATERAL (SELECT r.i AS q) ORDER BY 1")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"]]);
 }
 
 /// An aggregate with a grouping key produces one row per group, so an outer row

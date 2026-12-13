@@ -4344,25 +4344,23 @@ pub async fn relation_columns(
             }
             Some(relation)
         }
-        TableFactor::Function { name, alias, .. } => {
-            if !last_ident_key(name).eq_ignore_ascii_case("flatten") {
-                return None;
-            }
-            Some(Relation {
-                qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
-                columns: apply_alias_columns(flatten_columns(), alias.as_ref()),
-            })
-        }
+        TableFactor::Function { name, alias, .. } => Some(Relation {
+            qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
+            columns: apply_alias_columns(
+                table_function_columns(session, name).await?,
+                alias.as_ref(),
+            ),
+        }),
         TableFactor::TableFunction { expr, alias } => {
             let Expr::Function(function) = expr else {
                 return None;
             };
-            if !last_ident_key(&function.name).eq_ignore_ascii_case("flatten") {
-                return None;
-            }
             Some(Relation {
                 qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
-                columns: apply_alias_columns(flatten_columns(), alias.as_ref()),
+                columns: apply_alias_columns(
+                    table_function_columns(session, &function.name).await?,
+                    alias.as_ref(),
+                ),
             })
         }
         _ => None,
@@ -4370,11 +4368,17 @@ pub async fn relation_columns(
 }
 
 /// The columns `FLATTEN` returns, in Snowflake's order.
-fn flatten_columns() -> Vec<String> {
-    ["seq", "key", "path", "index", "value", "this"]
-        .iter()
-        .map(|name| name.to_string())
-        .collect()
+/// The columns a table function in a `FROM` clause produces.
+///
+/// A row-generating built-in's list lives in [`super::flatten_rewrite`], which is
+/// what produces the columns; a user-defined table function declares them
+/// (`RETURNS TABLE(...)`). A factor that is neither has no column list before it is
+/// planned, and the caller has to cope with not knowing it.
+async fn table_function_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+    if let Some(outputs) = super::flatten_rewrite::row_source_outputs(&last_ident_key(name)) {
+        return Some(outputs.iter().map(|name| name.to_string()).collect());
+    }
+    super::udf_rewrite::table_function_columns(session, name).await
 }
 
 fn apply_alias_columns(columns: Vec<String>, alias: Option<&TableAlias>) -> Vec<String> {

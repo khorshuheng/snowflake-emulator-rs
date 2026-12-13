@@ -68,6 +68,22 @@ const SPLIT_SOURCE: RowSourceKind = RowSourceKind {
     shape: RowShape::Split,
 };
 
+/// The output columns of a row-generating table function (`FLATTEN`,
+/// `SPLIT_TO_TABLE`, …), in Snowflake's order, or `None` when the name is not one.
+///
+/// This is the one list: the column resolution every wildcard expansion and every
+/// name check reads has to agree with the rewrite that produces the columns.
+pub(crate) fn row_source_outputs(name: &str) -> Option<&'static [&'static str]> {
+    ROW_SOURCES
+        .iter()
+        .find(|kind| {
+            kind.names
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(name))
+        })
+        .map(|kind| kind.outputs)
+}
+
 impl RowSourceKind {
     /// Prefix of the generated `UNNEST` column.
     fn column_prefix(&self) -> &'static str {
