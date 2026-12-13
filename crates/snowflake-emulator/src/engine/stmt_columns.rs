@@ -359,6 +359,24 @@ impl Engine {
                         },
                     ));
                 }
+                // An untyped NULL argument is the result's type for the functions
+                // live derives from their input, so there is nothing to declare:
+                // the plan's Arrow type already says NULL, and
+                // `typeof_arrow_type` spells it `NULL[LOB]`. Without this an
+                // inherited argument or a fixed result type would win and report a
+                // DATE for `LAST_DAY(NULL)`, which live answers as the NULL type.
+                // `TO_DATE(NULL)` is outside the set and keeps its DATE, and a
+                // *typed* NULL (`NULL::DATE`) inherits its own type.
+                if dt_udf::answers_null_argument(name)
+                    && function.args.iter().any(|argument| {
+                        matches!(
+                            argument,
+                            LogicalExpr::Literal(datafusion::common::ScalarValue::Null, _)
+                        )
+                    })
+                {
+                    return None;
+                }
                 // Date/time functions that return their input type take it from
                 // the value argument, not from arrow (which cannot tell LTZ from
                 // TZ).

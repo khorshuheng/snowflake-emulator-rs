@@ -205,6 +205,19 @@ SQL state at compile time, with a bare `VARCHAR` — arrow keeps no declared
 width — and names the function live names, which is `EXTRACT` for
 `MONTHS_BETWEEN` because that is what live reads its arguments through.
 
+**An untyped `NULL` argument** is the result for the functions whose type comes
+from their input: `DATEADD`, `ADD_MONTHS`, `DATEDIFF`, `DATE_TRUNC`, `LAST_DAY`,
+`EXTRACT`/`DATE_PART` and `TIME_SLICE` answer the NULL type —
+`SYSTEM$TYPEOF(DATEADD(day, 1, NULL))` is `NULL[LOB]` — and so does a NULL *part*
+(`DATEADD(NULL, 1, d)`, `DATE_TRUNC(NULL, d)`, `LAST_DAY(d, NULL)`,
+`TRUNC(d, NULL)`, `TIME_SLICE(d, 1, NULL)`). The functions that build a value of a
+fixed type keep it: `TO_DATE(NULL)` is a DATE, `NEXT_DAY(NULL, 'mo')` a DATE,
+`DAYNAME(NULL)` a VARCHAR. A *typed* NULL follows its own type, so
+`DATEADD(day, 1, NULL::DATE)` is a DATE. `MONTHS_BETWEEN` is the exception again
+— an untyped NULL there is `002016 (22000) Function EXTRACT does not support NULL
+argument type`, which is live's own answer. The docs are silent on all of this;
+a live account is where it was read.
+
 The `format` argument is implemented for every conversion (see
 [§2.5](#35-format-parameters) for the supported tokens). Precedence is:
 explicit argument → the session input-format parameter → `AUTO`, and a format

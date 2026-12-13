@@ -27,7 +27,7 @@ use chrono_tz::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
     StringArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, new_null_array,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -343,6 +343,39 @@ impl DtFunction {
         }
     }
 
+    /// Whether the untyped NULL is refused as well as a VARCHAR.
+    ///
+    /// Only `MONTHS_BETWEEN`, which answers `002016 (22000) Function EXTRACT does
+    /// not support NULL argument type` where the other four answer NULL; live
+    /// reads its arguments through `EXTRACT`, and that function's typing rejects
+    /// an untyped NULL.
+    fn refuses_null(self) -> bool {
+        self == Self::MonthsBetween
+    }
+
+    /// Whether an untyped NULL argument makes the result a NULL.
+    ///
+    /// Measured on a live account: these answer the NULL type rather than their
+    /// own, because live derives the result from the argument —
+    /// `SYSTEM$TYPEOF(DATEADD(day, 1, NULL))` and `SYSTEM$TYPEOF(DATE_TRUNC(month,
+    /// NULL))` are `NULL[LOB]`. The functions that build a value of a fixed type
+    /// keep it (`TO_DATE(NULL)` is a DATE, `NEXT_DAY(NULL, 'mo')` a DATE,
+    /// `DAYNAME(NULL)` a VARCHAR), and a *typed* NULL follows its own type
+    /// (`DATEADD(day, 1, NULL::DATE)` is a DATE).
+    fn answers_null_argument(self) -> bool {
+        matches!(
+            self,
+            Self::Extract
+                | Self::DateAdd
+                | Self::DateAddSubDay
+                | Self::DateDiff
+                | Self::DateTrunc
+                | Self::AddMonths
+                | Self::LastDay
+                | Self::TimeSlice
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::DateFromParts => "sf_dt_date_from_parts",
@@ -408,17 +441,31 @@ impl ScalarUDFImpl for DtUdf {
         // bare.
         if let Some((function, positions)) = self.function.text_refusal() {
             for &index in positions {
-                if arg_types.get(index).is_some_and(is_text) {
-                    return Err(EmulatorError::Compile {
-                        code: "002016",
-                        sql_state: "22000",
-                        message: format!(
-                            "Function {function} does not support VARCHAR argument type"
-                        ),
-                    }
-                    .into());
+                let Some(data_type) = arg_types.get(index) else {
+                    continue;
+                };
+                let spelling = if is_text(data_type) {
+                    "VARCHAR"
+                } else if *data_type == DataType::Null && self.function.refuses_null() {
+                    "NULL"
+                } else {
+                    continue;
+                };
+                return Err(EmulatorError::Compile {
+                    code: "002016",
+                    sql_state: "22000",
+                    message: format!(
+                        "Function {function} does not support {spelling} argument type"
+                    ),
                 }
+                .into());
             }
+        }
+        // The functions that derive their result from the argument answer the
+        // NULL type for an untyped NULL, so the value argument (or a part) being
+        // NULL is the result, not an error.
+        if self.function.answers_null_argument() && arg_types.contains(&DataType::Null) {
+            return Ok(DataType::Null);
         }
         Ok(match self.function {
             DtFunction::DateFromParts
@@ -526,6 +573,15 @@ impl ScalarUDFImpl for DtUdf {
             .iter()
             .map(|value| materialize(value, rows))
             .collect::<Result<Vec<_>>>()?;
+        // An untyped NULL argument is the NULL type's value, which `return_type`
+        // has already promised.
+        if self.function.answers_null_argument()
+            && arrays
+                .iter()
+                .any(|array| array.data_type() == &DataType::Null)
+        {
+            return Ok(ColumnarValue::Array(new_null_array(&DataType::Null, rows)));
+        }
         let output = match self.function {
             DtFunction::DateFromParts => date_from_parts(&arrays, rows)?,
             DtFunction::TimeFromParts => time_from_parts(&arrays, rows)?,
@@ -1585,12 +1641,14 @@ fn last_day(
 ) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
+        // The rewriter always passes a part, defaulting to `month`; a NULL here
+        // is one the caller wrote, which live answers with NULL.
         let part = match part_at(args.get(1), row) {
-            Some(part) => part,
-            None if args.len() < 2 || is_null_value(&args[1], row) => Part::Month,
-            None => Part::Month,
+            Some(part) => Some(part),
+            None if args.get(1).is_some_and(|part| is_null_value(part, row)) => None,
+            None => Some(Part::Month),
         };
-        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+        let (Some(part), Some(value)) = (part, temporal_at(&args[0], row, session_tz)?) else {
             out.push(None);
             continue;
         };
@@ -2585,6 +2643,27 @@ pub fn reads_text_argument(name: &str) -> bool {
     name.eq_ignore_ascii_case("sf_dt_dateadd")
         || promotes_date_to_timestamp(name)
         || name.eq_ignore_ascii_case("sf_dt_add_months")
+}
+
+/// Whether an untyped NULL argument is the result's type, keyed by the rewritten
+/// name.
+///
+/// [`DtFunction::answers_null_argument`] is the rule; this is what
+/// `declared_expression` needs to know, since it sees the `sf_dt_*` name and not
+/// the variant.
+pub fn answers_null_argument(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sf_dt_extract"
+            | "sf_dt_dateadd"
+            | "sf_dt_dateadd_subday"
+            | "sf_dt_datediff"
+            | "sf_dt_date_trunc"
+            | "sf_dt_add_months"
+            | "sf_dt_last_day"
+            | "sf_dt_time_slice"
+    )
 }
 
 pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {

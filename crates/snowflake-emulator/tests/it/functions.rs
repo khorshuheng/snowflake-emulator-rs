@@ -1164,24 +1164,44 @@ async fn date_functions_read_a_varchar_argument() {
 /// The functions that do *not* read a VARCHAR, and the text live answers.
 ///
 /// `MONTHS_BETWEEN` answers under `EXTRACT` because live reads its arguments
-/// through that function. Live's message also carries the argument's declared
-/// width (`VARCHAR(10)`); arrow keeps no width, so this engine cannot.
+/// through that function, and it refuses an untyped NULL where the others answer
+/// it. Live's message also carries the argument's declared width (`VARCHAR(10)`);
+/// arrow keeps no width, so this engine cannot.
 #[tokio::test]
 async fn date_functions_refuse_a_varchar_argument() {
     let mut harness = harness().await;
-    for (sql, function) in [
-        ("SELECT LAST_DAY('2024-02-10')", "LAST_DAY"),
-        ("SELECT DATE_TRUNC(month, '2024-02-10')", "DATE_TRUNC"),
-        ("SELECT YEAR('2024-02-10')", "EXTRACT"),
-        ("SELECT DATE_PART(month, '2024-02-10')", "EXTRACT"),
-        ("SELECT TIME_SLICE('2024-02-10', 1, 'day')", "TIME_SLICE"),
+    for (sql, function, spelling) in [
+        ("SELECT LAST_DAY('2024-02-10')", "LAST_DAY", "VARCHAR"),
+        (
+            "SELECT DATE_TRUNC(month, '2024-02-10')",
+            "DATE_TRUNC",
+            "VARCHAR",
+        ),
+        ("SELECT YEAR('2024-02-10')", "EXTRACT", "VARCHAR"),
+        (
+            "SELECT DATE_PART(month, '2024-02-10')",
+            "EXTRACT",
+            "VARCHAR",
+        ),
+        (
+            "SELECT TIME_SLICE('2024-02-10', 1, 'day')",
+            "TIME_SLICE",
+            "VARCHAR",
+        ),
         (
             "SELECT MONTHS_BETWEEN('2024-01-31', '2024-03-31')",
             "EXTRACT",
+            "VARCHAR",
+        ),
+        (
+            "SELECT MONTHS_BETWEEN(NULL, DATE '2024-01-01')",
+            "EXTRACT",
+            "NULL",
         ),
         (
             "SELECT LAST_DAY(v) FROM (VALUES ('2024-02-10')) t(v)",
             "LAST_DAY",
+            "VARCHAR",
         ),
     ] {
         let error = harness
@@ -1193,11 +1213,83 @@ async fn date_functions_refuse_a_varchar_argument() {
         assert_eq!(
             error.to_string(),
             format!(
-                "SQL compilation error: Function {function} does not support VARCHAR argument type"
+                "SQL compilation error: Function {function} does not support {spelling} argument type"
             ),
             "{sql}"
         );
     }
+}
+
+/// An untyped NULL argument.
+///
+/// Measured on a live account: the functions that derive their answer from the
+/// argument answer the NULL type — `SYSTEM$TYPEOF(DATEADD(day, 1, NULL))` and
+/// `SYSTEM$TYPEOF(LAST_DAY(NULL))` are `NULL[LOB]` — and a NULL *part* is a NULL
+/// result too (`DATE_TRUNC(NULL, d)`, `LAST_DAY(d, NULL)`, `TRUNC(d, NULL)`).
+/// The functions that build a value of a fixed type keep it (`TO_DATE(NULL)` is a
+/// DATE, `NEXT_DAY(NULL, 'mo')` a DATE), and a typed NULL follows its own type.
+const NULL_ARGUMENT_CASES: &[(&str, &str)] = &[
+    ("SELECT DATEADD(day, 1, NULL)", ""),
+    ("SELECT ADD_MONTHS(NULL, 1)", ""),
+    ("SELECT DATEDIFF(day, NULL, '2024-02-01')", ""),
+    ("SELECT DATEDIFF(day, '2024-01-01', NULL)", ""),
+    ("SELECT LAST_DAY(NULL)", ""),
+    ("SELECT YEAR(NULL)", ""),
+    ("SELECT DATE_TRUNC(month, NULL)", ""),
+    // `MONTHS_BETWEEN` is the exception: an untyped NULL there is a compile
+    // error, which `date_functions_refuse_a_varchar_argument` asserts.
+    ("SELECT MONTHS_BETWEEN(NULL::DATE, DATE '2024-01-01')", ""),
+    ("SELECT TIME_SLICE(NULL, 1, 'day')", ""),
+    ("SELECT NEXT_DAY(NULL, 'mo')", ""),
+    ("SELECT DAYNAME(NULL)", ""),
+    ("SELECT MONTHNAME(NULL)", ""),
+    // A NULL part, on the value side and on the part side alike.
+    ("SELECT DATEADD(NULL, 1, DATE '2024-02-01')", ""),
+    ("SELECT DATEADD(day, NULL, DATE '2024-02-01')", ""),
+    ("SELECT DATE_TRUNC(NULL, DATE '2024-02-01')", ""),
+    (
+        "SELECT DATEDIFF(NULL, DATE '2024-01-01', DATE '2024-02-01')",
+        "",
+    ),
+    ("SELECT LAST_DAY(DATE '2024-02-01', NULL)", ""),
+    ("SELECT TIME_SLICE(DATE '2024-02-01', 1, NULL)", ""),
+    ("SELECT TRUNC(DATE '2024-02-01', NULL)", ""),
+    // The part defaults only when it is absent, so `LAST_DAY(x)` still answers
+    // the month's last day.
+    ("SELECT LAST_DAY(DATE '2024-02-01')", "2024-02-29"),
+    // The declared type is the NULL type, not the function's own.
+    ("SELECT SYSTEM$TYPEOF(DATEADD(day, 1, NULL))", "NULL[LOB]"),
+    ("SELECT SYSTEM$TYPEOF(ADD_MONTHS(NULL, 1))", "NULL[LOB]"),
+    (
+        "SELECT SYSTEM$TYPEOF(DATEDIFF(day, NULL, '2024-02-01'))",
+        "NULL[LOB]",
+    ),
+    ("SELECT SYSTEM$TYPEOF(LAST_DAY(NULL))", "NULL[LOB]"),
+    ("SELECT SYSTEM$TYPEOF(YEAR(NULL))", "NULL[LOB]"),
+    ("SELECT SYSTEM$TYPEOF(DATE_TRUNC(month, NULL))", "NULL[LOB]"),
+    (
+        "SELECT SYSTEM$TYPEOF(TIME_SLICE(NULL, 1, 'day'))",
+        "NULL[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(TRUNC(DATE '2024-02-01', NULL))",
+        "NULL[LOB]",
+    ),
+    // A NULL is not an error and does not poison an enclosing expression.
+    ("SELECT IFNULL(DATEADD(day, 1, NULL), 'x')", "x"),
+    // The fixed-type functions keep their type.
+    ("SELECT SYSTEM$TYPEOF(TO_DATE(NULL))", "DATE[SB4]"),
+    ("SELECT SYSTEM$TYPEOF(NEXT_DAY(NULL, 'mo'))", "DATE[SB4]"),
+    (
+        "SELECT SYSTEM$TYPEOF(DATEADD(day, 1, NULL::DATE))",
+        "DATE[SB4]",
+    ),
+];
+
+#[tokio::test]
+async fn date_functions_answer_null_for_an_untyped_null() {
+    let mut harness = harness().await;
+    check(&mut harness, NULL_ARGUMENT_CASES).await;
 }
 
 /// A string the timestamp reader cannot parse is an error, not a NULL.
