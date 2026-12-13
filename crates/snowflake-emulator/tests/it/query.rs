@@ -3596,6 +3596,75 @@ async fn lateral_inside_an_expression_subquery_is_rewritten() {
     assert_eq!(rows(&result), vec![vec!["4"]]);
 }
 
+/// A user-defined table function whose argument reads the outer row is what
+/// `LATERAL` is for: the expanded body becomes a lateral inline view and is
+/// evaluated once per outer row.
+#[tokio::test]
+async fn lateral_user_defined_table_function_reads_the_outer_row() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+    for sql in [
+        "CREATE FUNCTION one_row(n INTEGER) RETURNS TABLE (i INTEGER) AS 'SELECT 1 AS i'",
+        "CREATE FUNCTION filtered(n INTEGER) RETURNS TABLE (i INTEGER) AS \
+         'SELECT i FROM (SELECT 1 AS i UNION ALL SELECT 2 UNION ALL SELECT 3) q WHERE i <= n'",
+        "CREATE FUNCTION mirror(n INTEGER) RETURNS TABLE (i INTEGER) AS 'SELECT n AS i'",
+    ] {
+        harness.exec(sql).await;
+    }
+
+    // An argument the body ignores.
+    let result = harness
+        .exec("SELECT c.id, f.i FROM lat_customers c, LATERAL one_row(c.id) f ORDER BY 1")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "1"], vec!["2", "1"], vec!["3", "1"]]
+    );
+
+    // An argument the body filters with: the predicate reads the outer row, so it
+    // becomes a join predicate.
+    let result = harness
+        .exec("SELECT c.id, f.i FROM lat_customers c, LATERAL filtered(c.id) f ORDER BY 1, 2")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "1"],
+            vec!["2", "1"],
+            vec!["2", "2"],
+            vec!["3", "1"],
+            vec!["3", "2"],
+            vec!["3", "3"],
+        ]
+    );
+
+    // An argument the body projects.
+    let result = harness
+        .exec("SELECT c.id, f.i FROM lat_customers c, LATERAL mirror(c.id) f ORDER BY 1")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "1"], vec!["2", "2"], vec!["3", "3"]]
+    );
+
+    // A constant argument still expands to a plain derived table, one row set for
+    // every outer row.
+    let result = harness
+        .exec("SELECT c.id, f.i FROM lat_customers c, LATERAL filtered(2) f ORDER BY 1, 2")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "1"],
+            vec!["1", "2"],
+            vec!["2", "1"],
+            vec!["2", "2"],
+            vec!["3", "1"],
+            vec!["3", "2"],
+        ]
+    );
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;
