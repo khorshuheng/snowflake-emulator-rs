@@ -1473,14 +1473,25 @@ struct LateralSite {
     join: Option<usize>,
 }
 
+/// One correlation: an inner column equal to an outer one.
+struct Correlation {
+    inner_qualifier: String,
+    inner_column: String,
+    outer_qualifier: String,
+    outer_column: String,
+}
+
 /// The inline view, scanned once for what both the classification and the rewrite
 /// need.
 struct LateralScan {
     shape: LateralShape,
-    /// `(inner column, outer qualifier, outer column)` of the correlation equality.
-    correlation: Option<(String, String, String)>,
-    /// The `WHERE` conjuncts that are not the correlation equality.
+    /// The correlation equalities, one join key each.
+    equalities: Vec<Correlation>,
+    /// `WHERE` conjuncts over the inline view's own sources.
     remaining: Vec<Expr>,
+    /// `WHERE` conjuncts that read an outer column. They are constant per outer
+    /// row, so they are join predicates rather than a filter of the inline view.
+    outer_predicates: Vec<Expr>,
 }
 
 /// Rewrite every `LATERAL` inline view the way live evaluates it.
@@ -1636,59 +1647,87 @@ fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, Emulator
     let SetExpr::Select(select) = inner.body.as_ref() else {
         return Err(unsupported_lateral());
     };
-    let inner_alias = select
-        .from
-        .first()
-        .and_then(|element| factor_alias(&element.relation));
-    let mut outer_in_projection = false;
+    let sources = inner_source_aliases(select);
     let mut aggregating = false;
+    let mut projection_outer = false;
+    let mut uncovered_projection = false;
     for item in &select.projection {
         aggregating |= projection_has_aggregate(item);
         let _ = visit_expressions(item, |expression| {
-            outer_in_projection |= outer
+            if outer
                 .iter()
-                .any(|alias| references_alias(expression, alias));
+                .any(|alias| references_alias(expression, alias))
+            {
+                projection_outer = true;
+            }
             ControlFlow::<()>::Continue(())
         });
     }
-    let mut correlation = None;
-    let mut doubled = false;
+    let mut equalities: Vec<Correlation> = Vec::new();
     let mut remaining = Vec::new();
+    let mut outer_predicates = Vec::new();
     if let Some(selection) = select.selection.as_ref() {
         let mut conjuncts = Vec::new();
         split_and(selection.clone(), &mut conjuncts);
         for conjunct in conjuncts {
-            let pair = inner_alias.as_deref().and_then(|inner_alias| {
-                outer.iter().find_map(|outer_alias| {
-                    lateral_equality(&conjunct, inner_alias, outer_alias)
-                        .map(|(inner, column)| (inner, outer_alias.clone(), column))
+            let correlation = sources.iter().find_map(|inner_qualifier| {
+                outer.iter().find_map(|outer_qualifier| {
+                    lateral_equality(&conjunct, inner_qualifier, outer_qualifier).map(
+                        |(inner_column, outer_column)| Correlation {
+                            inner_qualifier: inner_qualifier.clone(),
+                            inner_column,
+                            outer_qualifier: outer_qualifier.clone(),
+                            outer_column,
+                        },
+                    )
                 })
             });
-            match pair {
-                Some(pair) => {
-                    if correlation.replace(pair).is_some() {
-                        doubled = true;
+            match correlation {
+                Some(correlation) => equalities.push(correlation),
+                None => {
+                    if outer.iter().any(|alias| references_alias(&conjunct, alias)) {
+                        outer_predicates.push(conjunct);
+                    } else {
+                        remaining.push(conjunct);
                     }
                 }
-                None => remaining.push(conjunct),
             }
         }
     }
-    // An outer reference anywhere but the correlation equality is outside the
-    // shapes the rewrite evaluates.
-    let mut other_outer = doubled;
-    for conjunct in &remaining {
-        other_outer |= outer.iter().any(|alias| references_alias(conjunct, alias));
+    // Every outer reference in the projection has to be a column a correlation
+    // equality covers: the rewrite then reads the inner column of that equality,
+    // which holds the same value for the row being produced.
+    for item in &select.projection {
+        let _ = visit_expressions(item, |expression| {
+            if let Expr::CompoundIdentifier(idents) = expression
+                && let [qualifier, column] = idents.as_slice()
+                && outer
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&qualifier.value))
+                && !equalities.iter().any(|correlation| {
+                    correlation
+                        .outer_qualifier
+                        .eq_ignore_ascii_case(&qualifier.value)
+                        && correlation.outer_column.eq_ignore_ascii_case(&column.value)
+                })
+            {
+                uncovered_projection = true;
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
+    // An outer reference in any other clause is outside the shapes the rewrite
+    // evaluates.
+    let mut clause_outer = false;
     if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expression in expressions {
-            other_outer |= outer
+            clause_outer |= outer
                 .iter()
                 .any(|alias| references_alias(expression, alias));
         }
     }
     for expression in select.having.iter().chain(select.qualify.iter()) {
-        other_outer |= outer
+        clause_outer |= outer
             .iter()
             .any(|alias| references_alias(expression, alias));
     }
@@ -1696,37 +1735,67 @@ fn scan_lateral(inner: &Query, outer: &[String]) -> Result<LateralScan, Emulator
         && let OrderByKind::Expressions(expressions) = &order_by.kind
     {
         for expression in expressions {
-            other_outer |= outer
+            clause_outer |= outer
                 .iter()
                 .any(|alias| references_alias(&expression.expr, alias));
         }
     }
     let has_limit = inner.limit_clause.is_some() || inner.fetch.is_some();
-    let outer_anywhere = outer_in_projection || correlation.is_some() || other_outer;
+    let outer_anywhere =
+        projection_outer || !equalities.is_empty() || !outer_predicates.is_empty() || clause_outer;
     let shape = if !outer_anywhere {
         LateralShape::Uncorrelated
     } else if has_limit {
         LateralShape::Limited
     } else if select.from.is_empty() {
-        if outer_in_projection && correlation.is_none() && !other_outer && !aggregating {
+        if projection_outer
+            && equalities.is_empty()
+            && outer_predicates.is_empty()
+            && !clause_outer
+            && !aggregating
+        {
             LateralShape::OuterOnly
         } else {
             return Err(unsupported_lateral());
         }
-    } else if correlation.is_some() && !outer_in_projection && !other_outer {
-        if aggregating {
+    } else if aggregating {
+        // An aggregate projection becomes one correlated scalar subquery per
+        // column, which can read the outer row however it likes; an aggregate with
+        // a grouping key stays a join, so it takes the join path's rules.
+        if aggregates_only(inner) {
             LateralShape::Aggregate
+        } else if uncovered_projection || clause_outer || equalities.is_empty() {
+            return Err(unsupported_lateral());
         } else {
-            LateralShape::Correlated
+            LateralShape::Aggregate
         }
-    } else {
+    } else if uncovered_projection || clause_outer {
         return Err(unsupported_lateral());
+    } else {
+        LateralShape::Correlated
     };
     Ok(LateralScan {
         shape,
-        correlation,
+        equalities,
         remaining,
+        outer_predicates,
     })
+}
+
+/// The aliases of the inline view's own row sources.
+fn inner_source_aliases(select: &Select) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for element in &select.from {
+        if let Some(alias) = factor_alias(&element.relation) {
+            aliases.push(alias);
+        }
+        for join in &element.joins {
+            if let Some(alias) = factor_alias(&join.relation) {
+                aliases.push(alias);
+            }
+        }
+    }
+    aliases
 }
 
 /// The aliases a lateral's inline view can read: every row source of the outer
@@ -2274,9 +2343,6 @@ fn attach_correlated(
     inner: &Query,
     scan: &LateralScan,
 ) -> Result<(), EmulatorError> {
-    let Some((inner_column, outer_qualifier, outer_column)) = scan.correlation.clone() else {
-        return Err(unsupported_lateral());
-    };
     let supplied = match lateral_factor(select, site) {
         TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
         _ => None,
@@ -2284,14 +2350,30 @@ fn attach_correlated(
     let _ = base_alias;
     let alias = supplied.unwrap_or_else(|| generated_lateral_name("view"));
     let alias_ident = ident::bare(&alias);
-    let key = generated_lateral_name("key");
     let mut inner = inner.clone();
     let SetExpr::Select(inner_select) = inner.body.as_mut() else {
         return Err(unsupported_lateral());
     };
-    if inner_select.from.len() != 1 || !inner_select.from[0].joins.is_empty() {
-        return Err(unsupported_lateral());
+    // Every correlation key has to be part of the derived table's output for the
+    // join condition to read it.
+    let mut keys: Vec<(String, Correlation)> = Vec::new();
+    for correlation in &scan.equalities {
+        let known = keys.iter().any(|(_, existing)| {
+            existing
+                .inner_qualifier
+                .eq_ignore_ascii_case(&correlation.inner_qualifier)
+                && existing
+                    .inner_column
+                    .eq_ignore_ascii_case(&correlation.inner_column)
+        });
+        if !known {
+            keys.push((
+                generated_lateral_name("key"),
+                clone_correlation(correlation),
+            ));
+        }
     }
+    // The inline view keeps only the predicates over its own sources.
     inner_select.selection = scan.remaining.iter().cloned().reduce(|left, right| {
         binary(
             Expr::Nested(Box::new(left)),
@@ -2299,32 +2381,62 @@ fn attach_correlated(
             Expr::Nested(Box::new(right)),
         )
     });
-    // The correlation key has to be part of the derived table's output for the join
-    // condition to read it; when the inline view groups, it is one more key.
-    inner_select.projection.push(SelectItem::ExprWithAlias {
-        expr: Expr::Identifier(ident::quote(&inner_column)),
-        alias: Ident::new(&key),
-    });
-    if matches!(scan.shape, LateralShape::Aggregate)
-        && let GroupByExpr::Expressions(expressions, _) = &mut inner_select.group_by
-    {
-        expressions.push(Expr::Identifier(ident::quote(&inner_column)));
+    // An outer column a correlation equality covers is read through the inner
+    // column of that equality: the two hold the same value on the rows the view
+    // produces, so the projection keeps its order and the view's `DISTINCT`.
+    substitute_outer_equalities(inner_select, &scan.equalities);
+    let aggregating = matches!(scan.shape, LateralShape::Aggregate);
+    for (name, correlation) in &keys {
+        inner_select.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![
+                ident::bare(&correlation.inner_qualifier),
+                ident::quote(&correlation.inner_column),
+            ]),
+            alias: Ident::new(name),
+        });
+        // A grouping aggregate groups by the correlation too: it is constant per
+        // outer row, so this adds no group.
+        if aggregating && let GroupByExpr::Expressions(expressions, _) = &mut inner_select.group_by
+        {
+            expressions.push(Expr::CompoundIdentifier(vec![
+                ident::bare(&correlation.inner_qualifier),
+                ident::quote(&correlation.inner_column),
+            ]));
+        }
     }
-    let mut on = binary(
-        Expr::CompoundIdentifier(vec![alias_ident.clone(), Ident::new(&key)]),
-        BinaryOperator::Eq,
-        Expr::CompoundIdentifier(vec![
-            ident::bare(&outer_qualifier),
-            ident::quote(&outer_column),
-        ]),
-    );
-    if let Some(condition) = lateral_join_condition(select, site) {
-        on = binary(
-            Expr::Nested(Box::new(on)),
-            BinaryOperator::And,
-            Expr::Nested(Box::new(condition)),
+    let mut on: Option<Expr> = None;
+    for ((key, _), correlation) in keys.iter().zip(scan.equalities.iter()) {
+        let predicate = binary(
+            Expr::CompoundIdentifier(vec![alias_ident.clone(), Ident::new(key)]),
+            BinaryOperator::Eq,
+            Expr::CompoundIdentifier(vec![
+                ident::bare(&correlation.outer_qualifier),
+                ident::quote(&correlation.outer_column),
+            ]),
         );
+        on = Some(match on {
+            Some(existing) => and(existing, predicate),
+            None => predicate,
+        });
     }
+    // An outer predicate reads the outer row, which the join has; its inner
+    // references become hidden pass-through columns.
+    for predicate in &scan.outer_predicates {
+        let mut exposed = predicate.clone();
+        let sources = inner_source_aliases(inner_select);
+        expose_inner_columns(&mut exposed, inner_select, &sources);
+        on = Some(match on {
+            Some(existing) => and(existing, exposed),
+            None => exposed,
+        });
+    }
+    if let Some(condition) = lateral_join_condition(select, site) {
+        on = Some(match on {
+            Some(existing) => and(existing, condition),
+            None => condition,
+        });
+    }
+    let on = on.unwrap_or_else(|| Expr::Value(Value::Boolean(true).into()));
     // A `LEFT JOIN` carrying `ON` keeps the unmatched outer row NULL-filled, which
     // is the one `ON` cell live executes; every other spelling keeps the inline
     // view's own rows, so an outer row without a group is dropped.
@@ -2358,6 +2470,107 @@ fn attach_correlated(
         }
     }
     Ok(())
+}
+
+fn and(left: Expr, right: Expr) -> Expr {
+    binary(
+        Expr::Nested(Box::new(left)),
+        BinaryOperator::And,
+        Expr::Nested(Box::new(right)),
+    )
+}
+
+fn clone_correlation(correlation: &Correlation) -> Correlation {
+    Correlation {
+        inner_qualifier: correlation.inner_qualifier.clone(),
+        inner_column: correlation.inner_column.clone(),
+        outer_qualifier: correlation.outer_qualifier.clone(),
+        outer_column: correlation.outer_column.clone(),
+    }
+}
+
+/// Read a covered outer column through the inner column that equals it.
+fn substitute_outer_equalities(select: &mut Select, equalities: &[Correlation]) {
+    struct Substitute<'a> {
+        equalities: &'a [Correlation],
+    }
+    impl VisitorMut for Substitute<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::CompoundIdentifier(idents) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let [qualifier, column] = idents.as_slice() else {
+                return ControlFlow::Continue(());
+            };
+            let Some(correlation) = self.equalities.iter().find(|correlation| {
+                correlation
+                    .outer_qualifier
+                    .eq_ignore_ascii_case(&qualifier.value)
+                    && correlation.outer_column.eq_ignore_ascii_case(&column.value)
+            }) else {
+                return ControlFlow::Continue(());
+            };
+            *expr = Expr::CompoundIdentifier(vec![
+                ident::bare(&correlation.inner_qualifier),
+                ident::quote(&correlation.inner_column),
+            ]);
+            ControlFlow::Continue(())
+        }
+    }
+    for item in &mut select.projection {
+        let _ = item.visit(&mut Substitute { equalities });
+    }
+}
+
+/// Replace the inline view's own column references in `expression` with hidden
+/// pass-through columns, which are added to the derived table so the join can read
+/// them after the substitution.
+fn expose_inner_columns(expression: &mut Expr, select: &mut Select, sources: &[String]) {
+    let mut exposed: Vec<(String, String, String)> = Vec::new();
+    let mut rewritten = expression.clone();
+    struct Expose<'a> {
+        sources: &'a [String],
+        exposed: &'a mut Vec<(String, String, String)>,
+        counter: usize,
+    }
+    impl VisitorMut for Expose<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::CompoundIdentifier(idents) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let [qualifier, column] = idents.as_slice() else {
+                return ControlFlow::Continue(());
+            };
+            if !self
+                .sources
+                .iter()
+                .any(|source| source.eq_ignore_ascii_case(&qualifier.value))
+            {
+                return ControlFlow::Continue(());
+            }
+            let name = format!("{}{}", generated_lateral_name("pass"), self.counter);
+            self.counter += 1;
+            self.exposed
+                .push((qualifier.value.clone(), column.value.clone(), name.clone()));
+            *expr = Expr::Identifier(Ident::new(name));
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expose = Expose {
+        sources,
+        exposed: &mut exposed,
+        counter: 0,
+    };
+    let _ = rewritten.visit(&mut expose);
+    *expression = rewritten;
+    for (qualifier, column, name) in exposed {
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![ident::bare(&qualifier), ident::quote(&column)]),
+            alias: Ident::new(name),
+        });
+    }
 }
 
 fn unsupported_lateral() -> EmulatorError {

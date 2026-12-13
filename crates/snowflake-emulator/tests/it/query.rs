@@ -3321,18 +3321,103 @@ async fn lateral_key_column_name_does_not_collide() {
     );
 }
 
+/// The shapes live evaluates beside a single correlation: an outer column read in
+/// the inline view's projection, a predicate that reads the outer row, several
+/// correlations, and an inline view carrying its own join.
+#[tokio::test]
+async fn lateral_reads_the_outer_row_beside_its_own() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    // An outer column in the projection, next to the inline view's own.
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.k, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT c.id AS k, o.amount FROM lat_orders o WHERE o.customer_id = c.id) lv \
+             ORDER BY 1, 3",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "K", "AMOUNT"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "1", "10"],
+            vec!["1", "1", "20"],
+            vec!["1", "1", "30"],
+            vec!["2", "2", "5"],
+        ]
+    );
+
+    // The same with `SELECT *`, whose column order live keeps.
+    let result = harness
+        .exec(
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT c.id AS k, o.amount FROM lat_orders o WHERE o.customer_id = c.id) lv \
+             ORDER BY 1, 4",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["ID", "NAME", "K", "AMOUNT"]);
+    assert_eq!(rows(&result).len(), 4);
+
+    // A predicate that reads the outer row beside the correlation.
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o \
+             WHERE o.customer_id = c.id AND o.amount > c.id * 10) lv ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "20"], vec!["1", "30"]]);
+
+    // Two correlations: both are join keys.
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o \
+             WHERE o.customer_id = c.id AND o.id = c.id) lv ORDER BY 1, 2",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "10"]]);
+
+    // An inline view with a join of its own.
+    let result = harness
+        .exec(
+            "SELECT c.id, lv.amount FROM lat_customers c, LATERAL (\
+             SELECT o.amount FROM lat_orders o JOIN lat_customers x ON x.id = o.id \
+             WHERE o.customer_id = c.id) lv ORDER BY 1, 2",
+        )
+        .await;
+    // Only orders whose id a customer has survive the inline view's own join.
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1", "10"], vec!["1", "20"], vec!["1", "30"]]
+    );
+
+    // An outer column no correlation covers is still refused rather than guessed.
+    let error = harness
+        .try_exec(
+            "SELECT * FROM lat_customers c, LATERAL (\
+             SELECT c.name AS n, o.amount FROM lat_orders o WHERE o.customer_id = c.id) lv",
+        )
+        .await
+        .expect_err("an outer column no equality covers");
+    assert!(error.to_string().contains("LATERAL"), "{error}");
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;
     harness.setup_lateral_fixture().await;
 
+    // An outer reference in a clause the rewrite does not move is refused.
     let error = harness
         .try_exec(
             "SELECT * FROM lat_customers c, LATERAL (\
-             SELECT o.id FROM lat_orders o WHERE o.customer_id = c.id AND o.amount > c.id) lv",
+             SELECT o.id FROM lat_orders o WHERE o.customer_id = c.id \
+             GROUP BY o.id, c.name) lv",
         )
         .await
-        .expect_err("an outer reference outside the correlation");
+        .expect_err("an outer reference in GROUP BY");
     assert!(error.to_string().contains("LATERAL"), "{error}");
 
     // An aggregate with no correlation is an uncorrelated inline view, which is a
