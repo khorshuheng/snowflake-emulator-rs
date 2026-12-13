@@ -1855,6 +1855,155 @@ async fn get_ddl_names_a_view_and_a_qualified_object() {
     .await;
 }
 
+/// The projection is named after the call with its text folded, which is what a
+/// live account reports: `GET_DDL('table', 'smoke')` is
+/// `GET_DDL('TABLE', 'SMOKE')`, and the third argument folds with it.
+#[tokio::test]
+async fn get_ddl_names_its_own_column() {
+    let mut harness = Harness::new().await;
+    created_smoke_table(&mut harness).await;
+    for (sql, expected) in [
+        (
+            "SELECT GET_DDL('table', 'smoke')",
+            "GET_DDL('TABLE', 'SMOKE')",
+        ),
+        (
+            "SELECT GET_DDL('TABLE', 'smoke', TRUE)",
+            "GET_DDL('TABLE', 'SMOKE', TRUE)",
+        ),
+        (
+            "SELECT GET_DDL('TABLE', 'smoke', 'yes')",
+            "GET_DDL('TABLE', 'SMOKE', 'YES')",
+        ),
+        (
+            "SELECT LEN(GET_DDL('table', 'smoke'))",
+            "LEN(GET_DDL('TABLE', 'SMOKE'))",
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec![expected.to_string()], "{sql}");
+    }
+}
+
+/// A `UNIQUE` whose column list is a primary key's is not printed, and keeps its
+/// own line when the key does not cover it [live].
+#[tokio::test]
+async fn get_ddl_drops_a_unique_the_primary_key_covers() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE covered (x NUMBER, CONSTRAINT U1 UNIQUE (x), \
+             CONSTRAINT P1 PRIMARY KEY (x))",
+        )
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'covered')",
+        "create or replace TABLE COVERED (\n\
+\tX NUMBER(38,0) NOT NULL,\n\
+\tconstraint P1 primary key (X)\n\
+);",
+    )
+    .await;
+    // A composite key leaves a column-level `UNIQUE` on one of its columns alone,
+    // and so does a key whose column list is the same columns in another order.
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE kept (x NUMBER UNIQUE, y NUMBER, CONSTRAINT P2 PRIMARY KEY (x, y))",
+        )
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'kept')",
+        "create or replace TABLE KEPT (\n\
+\tX NUMBER(38,0) NOT NULL,\n\
+\tY NUMBER(38,0) NOT NULL,\n\
+\tunique (X),\n\
+\tconstraint P2 primary key (X, Y)\n\
+);",
+    )
+    .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE ordered (x NUMBER, y NUMBER, CONSTRAINT U4 UNIQUE (y, x), \
+             CONSTRAINT P4 PRIMARY KEY (x, y))",
+        )
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'ordered')",
+        "create or replace TABLE ORDERED (\n\
+\tX NUMBER(38,0) NOT NULL,\n\
+\tY NUMBER(38,0) NOT NULL,\n\
+\tconstraint U4 unique (Y, X),\n\
+\tconstraint P4 primary key (X, Y)\n\
+);",
+    )
+    .await;
+}
+
+/// A view's body is the text the user wrote, spacing and all, and a recursive
+/// view reports the statement it was created with.
+#[tokio::test]
+async fn get_ddl_keeps_the_view_body_as_issued() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE VIEW spaced AS select  1  +  1 as c")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('VIEW', 'spaced')",
+        "create or replace view SPACED(\n\
+\tC\n\
+) as select  1  +  1 as c;",
+    )
+    .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE RECURSIVE VIEW counted (n) AS \
+             SELECT 1 AS n UNION ALL SELECT n + 1 FROM counted WHERE n < 3",
+        )
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('VIEW', 'counted')",
+        "create or replace view COUNTED(\n\
+\tN\n\
+) as SELECT 1 AS n UNION ALL SELECT n + 1 FROM counted WHERE n < 3;",
+    )
+    .await;
+}
+
+/// A temporary table reports its kind, and a multi-column clustering key its
+/// columns, in the place a live account prints them [live].
+#[tokio::test]
+async fn get_ddl_reports_a_temporary_and_clustered_table() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TEMPORARY TABLE temp_one (a NUMBER)")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'temp_one')",
+        "create or replace TEMPORARY TABLE TEMP_ONE (\n\
+\tA NUMBER(38,0)\n\
+);",
+    )
+    .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE clustered (a NUMBER, b NUMBER) CLUSTER BY (a, b)")
+        .await;
+    ddl_round_trips(
+        &mut harness,
+        "SELECT GET_DDL('TABLE', 'clustered')",
+        "create or replace TABLE CLUSTERED cluster by (a, b)(\n\
+\tA NUMBER(38,0),\n\
+\tB NUMBER(38,0)\n\
+);",
+    )
+    .await;
+}
+
 /// A comment holding a backslash or a quote comes back escaped the way a live
 /// account writes it: `'a\\b'` and `'it''s'`.
 #[tokio::test]

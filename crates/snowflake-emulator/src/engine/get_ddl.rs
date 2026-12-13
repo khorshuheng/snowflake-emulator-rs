@@ -41,6 +41,7 @@
 //! Where this differs from a live account, and the doc page with it:
 //! `docs/metadata-functions.md`.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -49,6 +50,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::Engine;
 use super::ast_helpers::call_arguments;
@@ -56,7 +58,8 @@ use super::bool_semantics;
 use super::query_names::ProjectionNamer;
 use super::sql_text::quote_literal;
 use crate::catalog::{
-    ConstraintDefinition, ConstraintKind, TableKind, TableProperties, ViewDefinition,
+    ConstraintDefinition, ConstraintKind, SnowflakeTable, TableKind, TableProperties,
+    ViewDefinition,
 };
 use crate::engine::session::Session;
 use crate::error::EmulatorError;
@@ -100,7 +103,7 @@ impl Engine {
         for call in &collector.0 {
             answers.push((call.written.clone(), self.ddl_text(session, call).await?));
         }
-        let mut rewriter = Answer {
+        let mut rewriter = Substitute {
             answers,
             names: ProjectionNamer::default(),
         };
@@ -132,16 +135,20 @@ impl Engine {
             .lookup_table_provider(session, &database, &schema, &resolved)
             .await
         {
-            let columns = self.catalog.columns_of(&provider, &resolved)?;
-            let properties = self
-                .catalog
-                .table_properties(&database, &schema, &resolved)
-                .await
-                .unwrap_or_default();
+            // The provider carries the declared shape, which is also the only
+            // place a temporary table's is: it lives in the session's own catalog,
+            // not in the one `CatalogStore::table_properties` reads.
+            let Some(table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                return Err(EmulatorError::Unsupported(format!(
+                    "'{resolved}' is not a table created by this emulator"
+                )));
+            };
+            let display = table.properties().display(&resolved);
             return Ok(table_ddl(
-                &qualified(&properties.display(&resolved)),
-                &columns,
-                &properties,
+                &qualified(&display),
+                table.columns(),
+                table.properties(),
             ));
         }
         if let Some(definition) = self
@@ -442,11 +449,7 @@ fn table_ddl(name: &str, columns: &[DeclaredColumn], properties: &TablePropertie
         .iter()
         .map(|column| (column.name.as_str(), sql_name(&column.display_name())))
         .collect();
-    let constraints = if properties.constraints.is_empty() {
-        TableProperties::derived_constraints(columns)
-    } else {
-        properties.constraints.clone()
-    };
+    let constraints = printed_constraints(columns, properties);
     let mut lines: Vec<String> = columns.iter().map(column_ddl).collect();
     lines.extend(
         constraints
@@ -468,6 +471,36 @@ fn table_ddl(name: &str, columns: &[DeclaredColumn], properties: &TablePropertie
     }
     sql.push(';');
     sql
+}
+
+/// The constraints a live account prints, in declaration order.
+///
+/// A `UNIQUE` whose column list is a primary key's is dropped, together with its
+/// name: `CONSTRAINT U1 UNIQUE (x)` beside `CONSTRAINT P1 PRIMARY KEY (x)` prints
+/// only the key [live]. The comparison is the list, not the set — `UNIQUE (y, x)`
+/// beside `PRIMARY KEY (x, y)` keeps both lines — and a `UNIQUE` on a column a
+/// composite key merely includes is kept.
+fn printed_constraints(
+    columns: &[DeclaredColumn],
+    properties: &TableProperties,
+) -> Vec<ConstraintDefinition> {
+    let constraints = if properties.constraints.is_empty() {
+        TableProperties::derived_constraints(columns)
+    } else {
+        properties.constraints.clone()
+    };
+    let keys: Vec<Vec<String>> = constraints
+        .iter()
+        .filter(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+        .map(|constraint| constraint.columns.clone())
+        .collect();
+    constraints
+        .into_iter()
+        .filter(|constraint| {
+            constraint.kind != ConstraintKind::Unique
+                || !keys.iter().any(|key| *key == constraint.columns)
+        })
+        .collect()
 }
 
 /// One column line: its type, then every modifier in the order a live account
@@ -586,17 +619,42 @@ fn view_ddl(name: &str, definition: &ViewDefinition) -> String {
     sql
 }
 
-/// The view's body, taken from the statement as issued so its own spelling and
-/// qualification survive, and re-rendered only when that text does not parse.
+/// The view's body, taken from the statement as issued so its own spelling,
+/// qualification and spacing survive: live reports `select  1  +  1` with the
+/// spaces the user wrote [live], and re-rendering the parsed query would not.
+///
+/// The fallback is the planner's body, for a definition whose issued text is
+/// missing or does not name an `AS`.
 fn view_body(definition: &ViewDefinition) -> String {
-    let issued = definition.definition_text();
-    let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, &issued) else {
-        return definition.sql.clone();
-    };
-    match statements.first() {
-        Some(Statement::CreateView(create)) => create.query.to_string(),
-        _ => definition.sql.clone(),
+    body_after_as(&definition.definition_text()).unwrap_or_else(|| definition.sql.clone())
+}
+
+/// The text after the first top-level `AS` of a `CREATE VIEW` statement.
+///
+/// `AS` inside the column list (`CREATE VIEW v (a, b) AS …`) sits in parentheses,
+/// and the word inside a string literal or a quoted identifier is not a token of
+/// its own, so the first `AS` at depth zero is the one that starts the body.
+fn body_after_as(sql: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let line_starts = ident::line_starts(sql);
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(word) if depth == 0 && word.value.eq_ignore_ascii_case("as") => {
+                let body_token = tokens.get(index + 1)?;
+                let start = ident::byte_offset(sql, &line_starts, body_token.span.start)?;
+                let body = sql.get(start..)?.trim();
+                let body = body.strip_suffix(';').unwrap_or(body);
+                return Some(body.trim_end().to_string());
+            }
+            _ => {}
+        }
     }
+    None
 }
 
 /// Whether a call is `GET_DDL`, whatever its arguments look like.
@@ -614,14 +672,14 @@ fn is_get_ddl(function: &Function) -> bool {
 }
 
 /// Replaces each call with the value it answers.
-struct Answer {
+struct Substitute {
     answers: Vec<(String, String)>,
     /// A projection this pass rewrote keeps the name the user wrote, which for
     /// this call is its own text.
     names: ProjectionNamer,
 }
 
-impl VisitorMut for Answer {
+impl VisitorMut for Substitute {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
