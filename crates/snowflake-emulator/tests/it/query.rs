@@ -5159,21 +5159,67 @@ async fn show_in_resolves_the_named_scope() {
         column_names(&harness.exec("SHOW TABLES").await)
     );
 
-    // A namespace that does not exist is an error, not "nothing there".
-    for sql in [
-        "SHOW TABLES IN SCHEMA EMULATOR_DB.nosuch",
-        "SHOW TABLES IN DATABASE nosuch",
-        "SHOW SCHEMAS IN DATABASE nosuch",
-        "SHOW COLUMNS IN SCHEMA EMULATOR_DB.nosuch",
-        "SHOW COLUMNS IN DATABASE nosuch",
+    // A namespace that does not exist is an error, not "nothing there", and the
+    // codes are live's: a listing answers the payload-free `002043 (02000)`,
+    // `SHOW COLUMNS` names the namespace kind it could not resolve (`002003`).
+    for (sql, code, state, fragment) in [
+        (
+            "SHOW TABLES IN SCHEMA EMULATOR_DB.nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "SHOW TABLES IN DATABASE nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "SHOW SCHEMAS IN DATABASE nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "SHOW VIEWS IN SCHEMA EMULATOR_DB.nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "SHOW COLUMNS IN SCHEMA EMULATOR_DB.nosuch",
+            "002003",
+            "02000",
+            "Schema 'EMULATOR_DB.NOSUCH' does not exist or not authorized.",
+        ),
+        (
+            "SHOW COLUMNS IN DATABASE nosuch",
+            "002003",
+            "02000",
+            "Database 'NOSUCH' does not exist or not authorized.",
+        ),
+        (
+            "USE DATABASE nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
+        (
+            "USE SCHEMA nosuch",
+            "002043",
+            "02000",
+            "Object does not exist, or operation cannot be performed.",
+        ),
     ] {
         let error = harness
             .try_exec(sql)
             .await
             .err()
-            .unwrap_or_else(|| panic!("{sql} should be rejected"))
-            .to_string();
-        assert!(error.contains("does not exist"), "{sql}: {error}");
+            .unwrap_or_else(|| panic!("{sql} should be rejected"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.sql_state(), state, "{sql}: {error}");
+        assert!(error.to_string().contains(fragment), "{sql}: {error}");
     }
 
     // `SHOW SCHEMAS` defaults to the database, and `IN DATABASE` spans its schemas.

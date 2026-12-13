@@ -34,10 +34,11 @@ pub enum EmulatorError {
     IncompatibleCreateOptions,
     /// `USE` of a name that does not resolve under the spelling it was written
     /// with. Snowflake names no object here: live answers
-    /// `002043 (02000) Object does not exist, or operation cannot be performed.`
+    /// `002043 (02000) SQL compilation error: Object does not exist, or operation
+    /// cannot be performed.`
     /// for `USE DATABASE "Snowflake"` (stored spelling `SNOWFLAKE`) as well as
     /// for a database that is not there at all.
-    #[error("Object does not exist, or operation cannot be performed.")]
+    #[error("SQL compilation error: Object does not exist, or operation cannot be performed.")]
     ObjectMissing,
     #[error("Object '{0}' already exists.")]
     ObjectExists(String),

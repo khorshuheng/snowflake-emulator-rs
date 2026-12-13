@@ -186,7 +186,7 @@ async fn a_quoted_schema_name_is_resolved_exactly() {
     let (message, code, state) = refusal(&mut harness, "USE SCHEMA MIXEDSCHEMA").await;
     assert_eq!(
         message,
-        "Object does not exist, or operation cannot be performed."
+        "SQL compilation error: Object does not exist, or operation cannot be performed."
     );
     assert_eq!((code, state), ("002043", "02000"));
     harness.exec("USE SCHEMA \"MiXeDSchema\"").await;
@@ -208,7 +208,7 @@ async fn a_quoted_database_name_is_resolved_exactly() {
     assert_eq!((code, state), ("002003", "02000"));
     assert_eq!(
         refusal(&mut harness, "USE DATABASE \"MiXedDb\"").await.0,
-        "Object does not exist, or operation cannot be performed."
+        "SQL compilation error: Object does not exist, or operation cannot be performed."
     );
     // The stored spelling still resolves.
     harness.exec("USE DATABASE \"MiXeDDb\"").await;

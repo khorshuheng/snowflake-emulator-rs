@@ -52,7 +52,7 @@ Evidence markers, as in `docs/string-functions.md` and `docs/aggregate-functions
 | `MEMOIZABLE` | accepted and reported as `is_memoizable = 'Y'`; no result cache (§5.5) |
 | `CREATE FUNCTION f(NUMBER(10,2))` then `f(NUMBER(20,4))` | `Object 'F' already exists.` — constraints are not part of the signature [live] |
 | a trailing `--`/`/* */` comment after the body | accepted (trailing SQL is not) |
-| `SHOW … IN DATABASE\|SCHEMA <missing>` | `does not exist or not authorized` |
+| `SHOW … IN DATABASE\|SCHEMA <missing>` | `002043 (02000) Object does not exist, or operation cannot be performed.` for a listing; `SHOW COLUMNS` names the namespace kind instead (`002003 (02000)`) |
 | `CREATE FUNCTION "MixedCase" …` | stored and reported as `MixedCase`; either spelling resolves |
 | `CREATE TABLE ".sfemu_functions" …` | rejected: a leading `.` is reserved for the emulator's own per-schema state |
 | `DROP SCHEMA` / `DROP DATABASE` | forgets the schema's functions, views and semantic views with its stages |
