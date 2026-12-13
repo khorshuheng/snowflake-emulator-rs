@@ -12,8 +12,12 @@ impl Engine {
             Use::Database(name) => {
                 let database = ast_helpers::last_ident_key(name);
                 crate::catalog::validate_path_identifier("database", &database)?;
-                // Snowflake refuses to switch to a database that does not exist.
-                self.require_namespace_database(&database).await?;
+                // Snowflake refuses to switch to a database that does not exist,
+                // and names no object when it does: `USE` answers the payload-free
+                // `002043 (02000)`, not the object-shaped `002003`.
+                self.require_namespace_database(&database)
+                    .await
+                    .map_err(|_| EmulatorError::ObjectMissing)?;
                 session.use_database(&database)?;
             }
             Use::Schema(name) => {
@@ -21,13 +25,17 @@ impl Engine {
                 match parts.as_slice() {
                     [schema] => {
                         crate::catalog::validate_path_identifier("schema", schema)?;
-                        self.require_namespace(&session.database, schema).await?;
+                        self.require_namespace(&session.database, schema)
+                            .await
+                            .map_err(|_| EmulatorError::ObjectMissing)?;
                         session.use_schema(schema)?;
                     }
                     [database, schema] => {
                         crate::catalog::validate_path_identifier("database", database)?;
                         crate::catalog::validate_path_identifier("schema", schema)?;
-                        self.require_namespace(database, schema).await?;
+                        self.require_namespace(database, schema)
+                            .await
+                            .map_err(|_| EmulatorError::ObjectMissing)?;
                         session.use_database(database)?;
                         session.use_schema(schema)?;
                     }

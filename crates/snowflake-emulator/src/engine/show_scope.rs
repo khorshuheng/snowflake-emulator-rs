@@ -395,7 +395,7 @@ pub(crate) async fn resolve(
                 Some(name) => crate::engine::ast_helpers::last_ident_key(name),
                 None => session.database.clone(),
             };
-            engine.require_database(&database).await?;
+            engine.require_show_database(&database).await?;
             Ok(Scope {
                 databases: Some(vec![database]),
                 schema: None,
@@ -406,8 +406,8 @@ pub(crate) async fn resolve(
                 Some(name) => super::resolve_schema_name(name, session)?,
                 None => (session.database.clone(), session.schema.clone()),
             };
-            engine.require_database(&database).await?;
-            engine.require_schema(&database, &schema).await?;
+            engine.require_show_database(&database).await?;
+            engine.require_show_schema(&database, &schema).await?;
             Ok(Scope {
                 databases: Some(vec![database]),
                 schema: Some(schema),
@@ -428,6 +428,87 @@ fn parent_keyword(parent: Parent) -> &'static str {
 }
 
 impl super::Engine {
+    /// A namespace a `SHOW` listing names must exist.
+    ///
+    /// Every listing answers the payload-free `002043 (02000) Object does not
+    /// exist, or operation cannot be performed.` for a scope it cannot resolve,
+    /// where a named object in a statement answers `002003` with its kind.
+    pub(crate) async fn require_show_database(&self, database: &str) -> Result<(), EmulatorError> {
+        if self
+            .catalog
+            .database_names()
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(database))
+        {
+            return Ok(());
+        }
+        Err(EmulatorError::ObjectMissing)
+    }
+
+    /// [`Self::require_show_database`] for a schema.
+    pub(crate) async fn require_show_schema(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<(), EmulatorError> {
+        if self
+            .catalog
+            .schema_names(database)
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(schema))
+        {
+            return Ok(());
+        }
+        Err(EmulatorError::ObjectMissing)
+    }
+
+    /// `SHOW COLUMNS` names the database it could not resolve.
+    ///
+    /// Measured on a live account: `SHOW COLUMNS IN DATABASE nosuch` and
+    /// `SHOW COLUMNS IN SCHEMA nosuch.x` answer `002003 (02000) Database 'NOSUCH'
+    /// does not exist or not authorized.`, while every other listing answers the
+    /// payload-free `002043`.
+    pub(crate) async fn require_describable_database(
+        &self,
+        database: &str,
+    ) -> Result<(), EmulatorError> {
+        if self
+            .catalog
+            .database_names()
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(database))
+        {
+            return Ok(());
+        }
+        Err(EmulatorError::DatabaseNotFound(database.to_uppercase()))
+    }
+
+    /// [`Self::require_describable_database`] for a schema, which live names
+    /// `DATABASE.SCHEMA`.
+    pub(crate) async fn require_describable_schema(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<(), EmulatorError> {
+        if self
+            .catalog
+            .schema_names(database)
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(schema))
+        {
+            return Ok(());
+        }
+        Err(EmulatorError::SchemaNotFound(format!(
+            "{}.{}",
+            database.to_uppercase(),
+            schema.to_uppercase()
+        )))
+    }
+
     /// The databases a scope covers, in catalog order.
     pub(crate) async fn scoped_databases(&self, scope: &Scope) -> Vec<String> {
         match &scope.databases {

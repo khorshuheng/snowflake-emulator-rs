@@ -1375,7 +1375,10 @@ async fn an_unreadable_temporal_text_names_its_type() {
             ("SELECT TIME '120000'", "09:20:00"),
             ("SELECT TIME '12:00:00 PM'", "12:00:00"),
             ("SELECT TO_TIME('12:00:00 AM')", "00:00:00"),
-            ("SELECT TO_TIME('12:00:00.1234567891')", "12:00:00.123456789"),
+            (
+                "SELECT TO_TIME('12:00:00.1234567891')",
+                "12:00:00.123456789",
+            ),
         ],
     )
     .await;

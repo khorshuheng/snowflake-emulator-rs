@@ -695,8 +695,11 @@ impl Engine {
                     };
                     // A schema that does not exist is an error, like the named
                     // table above: zero rows would read as "no columns here".
-                    self.require_database(&database).await?;
-                    self.require_schema(&database, &schema).await?;
+                    // `SHOW COLUMNS` is the one listing that names the namespace
+                    // kind it could not resolve (`002003`), where the others
+                    // answer the payload-free `002043`.
+                    self.require_describable_database(&database).await?;
+                    self.require_describable_schema(&database, &schema).await?;
                     (vec![database], Some(schema), None)
                 }
                 Some(ShowStatementInParentType::Database) => {
@@ -705,7 +708,7 @@ impl Engine {
                         .as_ref()
                         .map(ast_helpers::last_ident_key)
                         .unwrap_or_else(|| session.database.clone());
-                    self.require_database(&database).await?;
+                    self.require_describable_database(&database).await?;
                     (vec![database], None, None)
                 }
                 Some(ShowStatementInParentType::Account) => {
