@@ -3665,6 +3665,29 @@ async fn lateral_user_defined_table_function_reads_the_outer_row() {
     );
 }
 
+/// A `USING` list names columns the join can read, and the lateral view is not in
+/// scope for it — live answers `002004`, where dropping the list would silently join
+/// on the correlation alone.
+#[tokio::test]
+async fn lateral_join_using_answers_live() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    for sql in [
+        "SELECT * FROM lat_customers c INNER JOIN LATERAL (\
+         SELECT o.customer_id, o.amount FROM lat_orders o WHERE o.customer_id = c.id) lv \
+         USING (amount)",
+        "SELECT * FROM lat_customers c INNER JOIN LATERAL (\
+         SELECT o.amount FROM lat_orders o WHERE o.customer_id = c.id) lv USING (id)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("a USING list over a lateral view");
+        assert_eq!(error.code(), "002004", "{sql}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;

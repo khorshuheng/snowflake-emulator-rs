@@ -1716,6 +1716,30 @@ async fn rewrite_one_lateral(
         EmulatorError::Unsupported("LATERAL needs an alias on the outer row source".to_string())
     })?;
     let outer = outer_aliases(select, site);
+    // A `USING` list names columns both sides of the join carry, and the lateral
+    // view is not in scope for it: live answers `002004`, and dropping the list would
+    // silently join on the correlation alone.
+    if let Some(index) = site.join
+        && let JoinOperator::Inner(constraint)
+        | JoinOperator::Join(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint) =
+            &select.from[site.base].joins[index].join_operator
+        && let JoinConstraint::Using(columns) = constraint
+    {
+        let name = columns
+            .first()
+            .map(|column| column.to_string().to_uppercase())
+            .unwrap_or_default();
+        return Err(EmulatorError::Compile {
+            code: "002004",
+            sql_state: "42601",
+            message: format!("Invalid identifier {name}"),
+        });
+    }
     let spelling = lateral_spelling(select, site);
     let inner = match lateral_factor(select, site) {
         TableFactor::Derived { subquery, .. } => subquery.as_ref().clone(),
