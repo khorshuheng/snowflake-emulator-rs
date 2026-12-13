@@ -625,7 +625,7 @@ async fn clone_at_a_statement_reads_that_version() {
     )
     .await;
     assert!(
-        message.contains("older than the table's first version"),
+        message.contains("Time travel data is not available"),
         "unexpected error: {message}"
     );
 }
@@ -991,7 +991,7 @@ async fn dropping_a_table_discards_its_history() {
     )
     .await;
     assert!(
-        message.contains("older than the table's first version"),
+        message.contains("Time travel data is not available"),
         "unexpected error: {message}"
     );
 }
@@ -1012,7 +1012,7 @@ async fn a_transient_rebuild_keeps_no_history() {
     )
     .await;
     assert!(
-        message.contains("Time Travel"),
+        message.contains("Time travel"),
         "unexpected error: {message}"
     );
 }
@@ -1076,7 +1076,7 @@ async fn replacing_a_table_discards_its_history() {
     )
     .await;
     assert!(
-        message.contains("older than the table's first version"),
+        message.contains("Time travel data is not available"),
         "unexpected error: {message}"
     );
 }

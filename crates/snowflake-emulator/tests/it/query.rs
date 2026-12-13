@@ -1082,10 +1082,11 @@ async fn time_travel_before_the_first_version_is_an_error() {
         .try_exec("SELECT * FROM early AT(TIMESTAMP => '2000-01-01 00:00:00'::TIMESTAMP_TZ)")
         .await
         .expect_err("a timestamp before the table existed must be rejected");
+    assert_eq!(error.code(), "000707", "{error}");
     assert!(
         error
             .to_string()
-            .contains("Time Travel data is not available"),
+            .contains("Time travel data is not available"),
         "{error}"
     );
 }
@@ -3685,6 +3686,33 @@ async fn lateral_join_using_answers_live() {
             .await
             .expect_err("a USING list over a lateral view");
         assert_eq!(error.code(), "002004", "{sql}: {error}");
+    }
+}
+
+/// A time range the table does not keep answers live's `000707 (02000)`, with its two
+/// sentences.
+#[tokio::test]
+async fn time_travel_outside_the_retention_is_000707() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE travel_target (a INTEGER)").await;
+    harness.exec("INSERT INTO travel_target VALUES (1)").await;
+
+    for sql in [
+        "SELECT * FROM travel_target AT(OFFSET => -3600)",
+        "SELECT * FROM travel_target BEFORE(TIMESTAMP => '2020-01-01'::TIMESTAMP_NTZ)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err("a time the table does not have");
+        assert_eq!(error.code(), "000707", "{sql}: {error}");
+        assert_eq!(error.sql_state(), "02000", "{sql}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Time travel data is not available"),
+            "{error}"
+        );
     }
 }
 

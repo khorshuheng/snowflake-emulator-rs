@@ -266,6 +266,19 @@ fn parse_timestamp(session: &Session, text: &str) -> Result<i64, EmulatorError> 
     )))
 }
 
+/// `000707 (02000)`: live's answer for a time range the object does not keep, with
+/// the two sentences it prints. The qualified name is not part of the provider (it
+/// knows its storage path), so the sentence names no table.
+fn no_travel_data() -> EmulatorError {
+    EmulatorError::Compile {
+        code: "000707",
+        sql_state: "02000",
+        message: "Time travel data is not available. The requested time is either beyond the \
+                  allowed time travel period or before the object creation time."
+            .to_string(),
+    }
+}
+
 /// The latest Delta version committed at or before `timestamp`.
 pub async fn version_at(table: &SnowflakeTable, timestamp: i64) -> Result<u64, EmulatorError> {
     let url = Url::from_file_path(table.path())
@@ -279,24 +292,14 @@ pub async fn version_at(table: &SnowflakeTable, timestamp: i64) -> Result<u64, E
         .with_timestamp(datetime)
         .load()
         .await
-        .map_err(|error| {
-            EmulatorError::Sql(format!(
-                "Time Travel data is not available for this table: {error}"
-            ))
-        })?;
-    let version = delta.version().ok_or_else(|| {
-        EmulatorError::Sql("Time Travel data is not available for this table".to_string())
-    })?;
+        .map_err(|_| no_travel_data())?;
+    let version = delta.version().ok_or_else(no_travel_data)?;
     // Delta resolves a timestamp older than the first commit to the first
     // version; Snowflake fails the statement instead.
     if let Some(first) = table.first_version_timestamp().await?
         && timestamp < first
     {
-        return Err(EmulatorError::Sql(
-            "Time Travel data is not available for this table: the requested timestamp is older \
-             than the table's first version"
-                .to_string(),
-        ));
+        return Err(no_travel_data());
     }
     Ok(version)
 }
@@ -467,10 +470,7 @@ pub async fn resolve_table(
         match found {
             Some(found) => found,
             None => {
-                return Err(EmulatorError::Sql(
-                    "Time Travel data is not available for this table: the requested timestamp is older than the table's first version"
-                        .to_string(),
-                ));
+                return Err(no_travel_data());
             }
         }
     };
