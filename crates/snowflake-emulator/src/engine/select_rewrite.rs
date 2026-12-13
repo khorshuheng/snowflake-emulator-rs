@@ -467,8 +467,162 @@ fn rewrite_query<'a>(
             }
             *query.body = body;
         }
+        // A subquery in an *expression* (a scalar subquery in the select list, a
+        // predicate, `HAVING`) is not part of the `FROM`/set-operation walk, so it
+        // would reach the planner unrewritten — a `LATERAL` inside one kept its
+        // outer reference.
+        if let SetExpr::Select(select) = &mut *query.body {
+            rewrite_expression_subqueries(session, select, query.order_by.as_mut(), &scope).await?;
+        }
         Ok(())
     })
+}
+
+/// Rewrite the queries a select's expressions carry: `(SELECT …)`, `IN (SELECT …)`
+/// and `EXISTS (SELECT …)`.
+///
+/// The clauses are walked twice in the same order — once to collect each subquery,
+/// once to put its rewritten form back — because rewriting is async and the
+/// traversal is not. A subquery's own inner subqueries are not collected here:
+/// rewriting it recurses into them.
+async fn rewrite_expression_subqueries(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let order_by = order_by;
+    let mut found = Vec::new();
+    collect_expression_subqueries(select, order_by.as_deref(), &mut found);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut rewritten = Vec::with_capacity(found.len());
+    for mut query in found {
+        Box::pin(rewrite_query(session, &mut query, scope)).await?;
+        rewritten.push(query);
+    }
+    let mut queue = rewritten.into_iter();
+    overwrite_expression_subqueries(select, order_by, &mut queue);
+    Ok(())
+}
+
+/// The clauses whose expressions can carry a subquery.
+fn select_expression_slices(select: &mut Select) -> Vec<&mut Expr> {
+    let mut expressions = Vec::new();
+    for item in &mut select.projection {
+        match item {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
+                expressions.push(expr)
+            }
+            _ => {}
+        }
+    }
+    expressions.extend(select.selection.iter_mut());
+    if let GroupByExpr::Expressions(group_by, _) = &mut select.group_by {
+        expressions.extend(group_by.iter_mut());
+    }
+    expressions.extend(select.having.iter_mut());
+    expressions.extend(select.qualify.iter_mut());
+    expressions
+}
+
+fn collect_expression_subqueries(
+    select: &Select,
+    order_by: Option<&OrderBy>,
+    out: &mut Vec<Query>,
+) {
+    let mut select = select.clone();
+    let mut order_by = order_by.cloned();
+    struct Collect<'a> {
+        out: &'a mut Vec<Query>,
+        nested: usize,
+    }
+    impl VisitorMut for Collect<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            // `nested` is the depth *before* this expression's own query, so a
+            // top-level subquery is the one at zero.
+            if self.nested > 0 {
+                return ControlFlow::Continue(());
+            }
+            match expr {
+                Expr::Subquery(query) => self.out.push((**query).clone()),
+                Expr::InSubquery { subquery, .. } => self.out.push((**subquery).clone()),
+                Expr::Exists { subquery, .. } => self.out.push((**subquery).clone()),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collect = Collect { out, nested: 0 };
+    for expression in select_expression_slices(&mut select) {
+        let _ = expression.visit(&mut collect);
+    }
+    if let Some(order_by) = order_by.as_mut() {
+        let _ = order_by.visit(&mut collect);
+    }
+}
+
+fn overwrite_expression_subqueries(
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    queue: &mut std::vec::IntoIter<Query>,
+) {
+    struct Overwrite<'a> {
+        queue: &'a mut std::vec::IntoIter<Query>,
+        nested: usize,
+    }
+    impl VisitorMut for Overwrite<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nested -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.nested > 0 {
+                return ControlFlow::Continue(());
+            }
+            // Only a subquery node consumes the next rewritten query: this pass
+            // visits every expression at this depth, in the order the collecting
+            // pass saw them.
+            if !matches!(
+                expr,
+                Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }
+            ) {
+                return ControlFlow::Continue(());
+            }
+            let Some(next) = self.queue.next() else {
+                return ControlFlow::Continue(());
+            };
+            match expr {
+                Expr::Subquery(query) => *query = Box::new(next),
+                Expr::InSubquery { subquery, .. } => *subquery = Box::new(next),
+                Expr::Exists { subquery, .. } => *subquery = Box::new(next),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut overwrite = Overwrite { queue, nested: 0 };
+    for expression in select_expression_slices(select) {
+        let _ = expression.visit(&mut overwrite);
+    }
+    if let Some(order_by) = order_by {
+        let _ = order_by.visit(&mut overwrite);
+    }
 }
 
 async fn rewrite_set_expr(

@@ -3547,6 +3547,55 @@ async fn lateral_table_function_joins_answer_live() {
     }
 }
 
+/// A subquery carried by an *expression* is rewritten like any other: the
+/// `FROM`/set-operation walk does not reach it, so its own pass does — a `LATERAL`,
+/// a `TOP` or a wildcard inside one behaves as it does at the top level.
+#[tokio::test]
+async fn lateral_inside_an_expression_subquery_is_rewritten() {
+    let mut harness = Harness::new().await;
+    harness.setup_lateral_fixture().await;
+
+    // A scalar subquery in the select list.
+    let result = harness
+        .exec("SELECT (SELECT MAX(l.k) FROM lat_customers t2, LATERAL (SELECT t2.id AS k) l) AS m")
+        .await;
+    assert_eq!(column_names(&result), vec!["M"]);
+    assert_eq!(rows(&result), vec![vec!["3"]]);
+
+    // …in a predicate.
+    let result = harness
+        .exec(
+            "SELECT c.id FROM lat_customers c WHERE \
+             (SELECT MAX(l.k) FROM lat_customers t2, LATERAL (SELECT t2.id AS k) l) >= c.id \
+             ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    // …and in `EXISTS` / `IN`, which carry their subquery as an expression too.
+    let result = harness
+        .exec(
+            "SELECT c.id FROM lat_customers c WHERE EXISTS (\
+             SELECT 1 FROM lat_orders o, LATERAL (SELECT o.customer_id AS k) \
+             WHERE o.customer_id = c.id) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"]]);
+    let result = harness
+        .exec(
+            "SELECT c.id FROM lat_customers c WHERE c.id IN (\
+             SELECT l.k FROM lat_customers t2, LATERAL (SELECT t2.id AS k) l) ORDER BY 1",
+        )
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    // The whole rewrite applies inside such a subquery, not only the lateral.
+    let result = harness
+        .exec("SELECT (SELECT COUNT(*) FROM (SELECT * FROM lat_orders) q) AS n")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["4"]]);
+}
+
 #[tokio::test]
 async fn lateral_outside_the_measured_shapes_is_an_error() {
     let mut harness = Harness::new().await;
