@@ -243,8 +243,9 @@ Not implemented yet:
   are not)
 - `INTERVAL` data types and interval constants; `DATE ± integer` works, and
   `DATEADD` covers the arithmetic that intervals would express
-- Correlated `LATERAL` subqueries outside the top-N-per-group shape (`JOIN
-  LATERAL FLATTEN` works)
+- A `LATERAL` inline view outside the shapes below: more than one correlation
+  equality, an outer reference in its projection alongside its own row source, or
+  a `LIMIT`/`FETCH` (`JOIN LATERAL FLATTEN` works too)
 - `TIMESTAMP_LTZ` display after `ALTER SESSION SET TIMEZONE` in an existing
   `snowflake-connector-python` connection (the driver caches the login timezone;
   reconnect to pick up a new default)
@@ -1192,20 +1193,37 @@ levels reports the planner's schema error rather than `002031`.
 
 ## Correlated `LATERAL`
 
-DataFusion has no lateral join, so the recognisable shape is rewritten into a
-windowed join (`engine/select_rewrite.rs`):
+DataFusion has no lateral join, so the shapes live evaluates are rewritten
+(`engine/select_rewrite.rs`):
 
 ```sql
 FROM customers c, LATERAL (
-       SELECT amount FROM orders o
-        WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) latest
--- becomes a join on ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC)
+       SELECT amount FROM orders o WHERE o.customer_id = c.id) latest
+-- becomes a join on the correlation key
 ```
 
-Supported: exactly one correlation equality in the subquery's `WHERE`, no other
-outer references, an optional `ORDER BY`/`LIMIT` (top-N per group), and correlated
-aggregates (`COUNT(*)`, `SUM(…)`), which become a left join with `COUNT` reading as
-`0`. `LEFT JOIN LATERAL … ON TRUE` keeps unmatched outer rows. Anything else keeps
+Supported: one correlation equality in the inline view's `WHERE` with a projection
+over the inner row, a projection of the outer row only (`LATERAL (SELECT c.id)`),
+and an aggregate over the correlated rows (`COUNT(*)`, `SUM(…)`). The last two are
+inlined rather than joined — a derived table cannot read the outer row, and an
+aggregate has to answer `0` for an outer row with no match — the aggregate as a
+correlated scalar subquery, which reads `0` on its own.
+
+The inline view needs no alias, as live's syntax has none: its columns keep their
+own names (`SELECT * FROM t, LATERAL (SELECT t.a + 1)` answers `T.A + 1`, an
+unnamed `COUNT(*)` answers `COUNT(*)`), an alias keeps those names and `lv(c)`
+renames them, and only a view the statement named can be referenced by name.
+
+Every spelling without an `ON` clause — `, LATERAL (…)`, `CROSS JOIN LATERAL`,
+`JOIN`/`INNER JOIN`/`LEFT JOIN LATERAL` — is the comma form: an outer row the
+inline view does not match is dropped for a projection and counted `0` for an
+aggregate. `LIMIT`/`FETCH` under correlation is `002031 (42601)`.
+
+The `ON`-carrying spellings follow live cell for cell, because live refuses spells
+its own page calls equivalent (`INNER JOIN LATERAL` is the comma form there):
+`INNER JOIN … ON` answers `000603` for a correlated projection, `LEFT JOIN … ON`
+executes that one NULL-filled on the unmatched outer row, and the rest of the
+`ON` cells answer `002031`/`000603` per shape. Anything outside these shapes keeps
 a clear error rather than a guess.
 
 ## Semantic views
