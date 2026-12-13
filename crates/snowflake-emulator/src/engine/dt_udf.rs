@@ -2051,10 +2051,15 @@ fn convert_to_time(
                     nanos as u32,
                 ));
             }
-            if let Ok(time) = NaiveTime::parse_from_str(&text, "%H:%M:%S%.f") {
+            if let Some(time) = parse_time_text(&text) {
                 return Ok(Some(time));
             }
-            Ok(parse_timestamp(&text).map(|(value, _)| value.time()))
+            if let Some((value, _)) = parse_timestamp(&text) {
+                return Ok(Some(value.time()));
+            }
+            // A text that is neither a time nor a timestamp is an error, which
+            // `TRY_TO_TIME` turns into NULL on the way out.
+            Err(conversion_error(&text, "TIME"))
         }
         DataType::Int64 | DataType::Int32 | DataType::Float64 | DataType::Float32 => {
             let Some(number) = number_at(array, row)? else {
@@ -2411,10 +2416,22 @@ fn format_source(
         .unwrap_or_else(|| settings.input_format(family).to_string())
 }
 
+/// The error a temporal text that does not parse raises.
+///
+/// Snowflake names the type it read and the text as written — `Time '25:00:00'
+/// is not recognized` — under one code per type, so an unreadable value is a
+/// data error the client can classify rather than a generic execution failure.
 fn conversion_error(text: &str, target: &str) -> DataFusionError {
-    DataFusionError::Execution(format!(
-        "cannot parse '{text}' as {target} (TIMESTAMP/DATE input formats are AUTO only)"
-    ))
+    let target = match target {
+        "DATE" => "Date",
+        "TIME" => "Time",
+        _ => "Timestamp",
+    };
+    EmulatorError::TemporalNotRecognized {
+        target,
+        text: text.to_string(),
+    }
+    .into()
 }
 
 /// AUTO date parsing for a string, which is what `TO_DATE` applies to a VARCHAR
@@ -2432,6 +2449,70 @@ pub(super) fn auto_date(text: &str) -> Option<NaiveDate> {
         return DateTime::from_timestamp(seconds, 0).map(|value| value.naive_utc().date());
     }
     parse_date(text).or_else(|| parse_timestamp(text).map(|(value, _)| value.date()))
+}
+
+/// The `H:M[:S[.f]]` a TIME accepts, with each component inside the documented
+/// range.
+///
+/// `NaiveTime` reads `12:00:60` as a leap second and reports the next second,
+/// where live answers `100108`; taking the fields here keeps `60` out.
+/// `AM`/`PM` is honoured the way live reads it (`'12:00:00 PM'` is noon).
+fn parse_time_text(text: &str) -> Option<NaiveTime> {
+    let text = text.trim();
+    let (text, hour_meridiem) = match text.rsplit_once(' ') {
+        Some((rest, meridiem)) if meridiem.eq_ignore_ascii_case("am") => {
+            (rest.trim_end(), Some(false))
+        }
+        Some((rest, meridiem)) if meridiem.eq_ignore_ascii_case("pm") => {
+            (rest.trim_end(), Some(true))
+        }
+        _ => (text, None),
+    };
+    let mut fields = text.split(':');
+    let hour: u32 = fields.next()?.trim().parse().ok()?;
+    let minute: u32 = fields.next()?.trim().parse().ok()?;
+    let (second, nanos) = match fields.next() {
+        Some(field) => {
+            let (whole, fraction) = field.trim().split_once('.').unwrap_or((field.trim(), ""));
+            let second: u32 = whole.parse().ok()?;
+            (second, fraction_nanos(fraction)?)
+        }
+        None => (0, 0),
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    let hour = match hour_meridiem {
+        Some(false) if (1..=12).contains(&hour) => hour % 12,
+        Some(true) if (1..=12).contains(&hour) => hour % 12 + 12,
+        Some(_) => return None,
+        None => hour,
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)
+}
+
+/// The nanoseconds a written fraction stands for, truncated past the ninth
+/// digit.
+///
+/// A TIME keeps nanoseconds, so `'23:59:59.999999999'` is a value and not a
+/// rounded microsecond; the driver truncates on read, as it does against live.
+fn fraction_nanos(fraction: &str) -> Option<u32> {
+    if fraction.is_empty() {
+        return Some(0);
+    }
+    if !fraction.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    fraction
+        .chars()
+        .chain(std::iter::repeat('0'))
+        .take(9)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 fn parse_date(text: &str) -> Option<NaiveDate> {

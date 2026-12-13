@@ -589,7 +589,7 @@ def test_timestamp_parsing_of_multibyte_text_does_not_kill_the_request(session):
     for text in ("€ü€ü€", "2024-01-01 €ü€ü€", "áéíóú"):
         with pytest.raises(Exception) as error:
             one(session, f"SELECT TO_TIMESTAMP('{text}')")
-        assert "cannot parse" in str(error.value)
+        assert "is not recognized" in str(error.value), text
 
 
 def test_time_slice_length_is_bounded(session):

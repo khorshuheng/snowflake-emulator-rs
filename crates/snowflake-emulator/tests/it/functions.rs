@@ -1297,6 +1297,90 @@ async fn date_functions_answer_null_for_an_untyped_null() {
     check(&mut harness, NULL_ARGUMENT_CASES).await;
 }
 
+/// A temporal text that does not parse answers Snowflake's own error.
+///
+/// Measured on a live account: `100108 (22007) Time '…' is not recognized`,
+/// `100040` for a DATE and `100035` for a TIMESTAMP, whether the text arrives as a
+/// typed literal, a cast, a conversion call or the implicit cast in a date
+/// function — and `TRY_*`/`TRY_CAST` answer NULL instead.
+#[tokio::test]
+async fn an_unreadable_temporal_text_names_its_type() {
+    let mut harness = harness().await;
+    for (sql, code, message) in [
+        (
+            "SELECT TIME '25:00:00'",
+            "100108",
+            "Time '25:00:00' is not recognized",
+        ),
+        (
+            "SELECT TIME '12:00:60'",
+            "100108",
+            "Time '12:00:60' is not recognized",
+        ),
+        (
+            "SELECT TO_TIME('24:00:00')",
+            "100108",
+            "Time '24:00:00' is not recognized",
+        ),
+        (
+            "SELECT 'garbage'::TIME",
+            "100108",
+            "Time 'garbage' is not recognized",
+        ),
+        (
+            "SELECT CAST('garbage' AS TIME)",
+            "100108",
+            "Time 'garbage' is not recognized",
+        ),
+        (
+            "SELECT DATE 'garbage'",
+            "100040",
+            "Date 'garbage' is not recognized",
+        ),
+        (
+            "SELECT DATE '2024-02-30'",
+            "100040",
+            "Date '2024-02-30' is not recognized",
+        ),
+        (
+            "SELECT TO_DATE('2024/01/01')",
+            "100040",
+            "Date '2024/01/01' is not recognized",
+        ),
+        (
+            "SELECT TO_TIMESTAMP('garbage')",
+            "100035",
+            "Timestamp 'garbage' is not recognized",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.sql_state(), "22007", "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+    // The TRY forms answer NULL instead of raising.
+    check(
+        &mut harness,
+        &[
+            ("SELECT TRY_TO_TIME('24:00:00')", ""),
+            ("SELECT TRY_CAST('garbage' AS TIME)", ""),
+            ("SELECT TRY_CAST('garbage' AS DATE)", ""),
+            // The TIME text grammar live reads, which Arrow's cast does not.
+            ("SELECT TIME '12:00'", "12:00:00"),
+            ("SELECT TIME '0:0:0'", "00:00:00"),
+            ("SELECT TIME ' 12:00:00 '", "12:00:00"),
+            ("SELECT TIME '120000'", "09:20:00"),
+            ("SELECT TIME '12:00:00 PM'", "12:00:00"),
+            ("SELECT TO_TIME('12:00:00 AM')", "00:00:00"),
+            ("SELECT TO_TIME('12:00:00.1234567891')", "12:00:00.123456789"),
+        ],
+    )
+    .await;
+}
+
 /// The implicit cast reads the session's `TIMESTAMP_INPUT_FORMAT`.
 ///
 /// Measured on a live account: under `TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD
@@ -1598,6 +1682,8 @@ async fn interval_shapes_are_refused() {
 #[tokio::test]
 async fn a_date_function_reports_an_unreadable_string() {
     let mut harness = harness().await;
+    // Snowflake names the type it read and the text as written, under one code
+    // per type: the cast in these functions reads a TIMESTAMP.
     for sql in [
         "SELECT ADD_MONTHS('not a date', 1)",
         "SELECT DATEADD(day, 1, 'not a date')",
@@ -1609,10 +1695,12 @@ async fn a_date_function_reports_an_unreadable_string() {
             .try_exec(sql)
             .await
             .expect_err(&format!("{sql} should fail"));
-        let text = error.to_string();
+        assert_eq!(error.code(), "100035", "{sql}: {error}");
+        assert_eq!(error.sql_state(), "22007", "{sql}: {error}");
         assert!(
-            text.contains("as TIMESTAMP") && text.contains("input formats are AUTO only"),
-            "{sql}: {text}"
+            error.to_string().starts_with("Timestamp '")
+                && error.to_string().ends_with("is not recognized"),
+            "{sql}: {error}"
         );
     }
 }
