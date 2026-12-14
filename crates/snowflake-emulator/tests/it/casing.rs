@@ -1404,3 +1404,84 @@ async fn ctas_and_view_bodies_keep_the_stored_spelling() {
         vec!["MAX(\"MIXED\")".to_string()]
     );
 }
+
+/// A column whose name is also a date-part keyword still resolves by its
+/// spelling: only the part argument inside a date function is skipped.
+#[tokio::test]
+async fn a_date_part_keyword_as_a_column_still_resolves_by_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE kw (\"day\" INTEGER)").await;
+    harness.exec("INSERT INTO kw VALUES (42)").await;
+    harness.exec("CREATE TABLE kwplain (a INTEGER)").await;
+
+    assert_eq!(
+        rows(&harness.exec("SELECT \"day\" FROM kw").await),
+        vec![vec!["42".to_string()]]
+    );
+    for (sql, echo) in [
+        ("SELECT day FROM kw", "DAY"),
+        ("SELECT DAY FROM kw", "DAY"),
+        ("SELECT day FROM kwplain", "DAY"),
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message,
+            format!("SQL compilation error: invalid identifier '{echo}'"),
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+    harness
+        .exec("SELECT DATEADD(day, 1, DATE '2024-01-01')")
+        .await;
+    harness
+        .exec("SELECT DATE_PART(year, DATE '2024-02-15')")
+        .await;
+    harness
+        .exec("SELECT DATE_PART(year FROM DATE '2024-02-15')")
+        .await;
+}
+
+/// A view over a bare quoted lowercase column reports that lowercase spelling,
+/// so the quoted reference works and the unquoted spelling is a near miss.
+#[tokio::test]
+async fn a_view_keeps_a_bare_quoted_lowercase_column_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE vql_src (\"a\" INTEGER)").await;
+    harness.exec("INSERT INTO vql_src VALUES (7)").await;
+    harness
+        .exec("CREATE VIEW vql AS SELECT \"a\" FROM vql_src")
+        .await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM vql").await),
+        vec!["a".to_string()]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT \"a\" FROM vql").await),
+        vec![vec!["7".to_string()]]
+    );
+    for sql in ["SELECT a FROM vql", "SELECT A FROM vql"] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message, "SQL compilation error: invalid identifier 'A'",
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+}
+
+/// A quoted JSON bracket key is an object field, while an unquoted one is a
+/// column reference and must refuse an unknown name.
+#[tokio::test]
+async fn json_bracket_keys_resolve_unquoted_identifiers() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE jb (v VARIANT)").await;
+    harness
+        .exec("INSERT INTO jb SELECT OBJECT_CONSTRUCT('a', 1)")
+        .await;
+    harness.exec("SELECT v[\"a b\"] FROM jb").await;
+    harness.exec("SELECT v['a b'] FROM jb").await;
+    let (message, code, state) = refusal(&mut harness, "SELECT v[a] FROM jb").await;
+    assert_eq!(message, "SQL compilation error: invalid identifier 'A'");
+    assert_eq!((code, state), ("000904", "42000"));
+}
