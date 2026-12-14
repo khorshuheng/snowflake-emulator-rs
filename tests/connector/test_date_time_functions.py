@@ -454,6 +454,16 @@ def test_convert_timezone_three_arguments_returns_ntz(session):
         "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', "
         "TO_TIMESTAMP_NTZ('2024-02-15 11:22:33'))",
     ) == TIMESTAMP_NTZ
+    # A VARCHAR source is read as TIMESTAMP_NTZ, as a literal or a column.
+    assert one(
+        session,
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024-01-01 00:00:00')",
+    ) == datetime.datetime(2023, 12, 31, 16, 0)
+    assert one(
+        session,
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', v) "
+        "FROM (VALUES ('2024-01-01 00:00:00')) t(v)",
+    ) == datetime.datetime(2023, 12, 31, 16, 0)
 
 
 def test_convert_timezone_two_arguments_returns_tz(session):
@@ -467,6 +477,18 @@ def test_convert_timezone_two_arguments_returns_tz(session):
     assert value == datetime.datetime(
         2024, 2, 15, 14, 22, 33, tzinfo=datetime.timezone(datetime.timedelta(hours=-5))
     )
+    # A VARCHAR source goes through the same TIMESTAMP_NTZ reader, and the
+    # result keeps its offset column: the written offset is dropped and the
+    # target zone supplies the display offset.
+    for sql in (
+        "SELECT CONVERT_TIMEZONE('UTC', '2024-01-01 00:00:00')",
+        "SELECT CONVERT_TIMEZONE('UTC', v) FROM (VALUES ('2024-01-01 00:00:00')) t(v)",
+        "SELECT CONVERT_TIMEZONE('UTC', '2024-01-01 00:00:00 +05:00')",
+    ):
+        assert type_code(session, sql) == TIMESTAMP_TZ, sql
+        assert one(session, sql) == datetime.datetime(
+            2024, 1, 1, 8, 0, tzinfo=datetime.timezone.utc
+        ), sql
 
 
 def test_timestamp_ltz_holds_the_instant(session):

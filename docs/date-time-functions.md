@@ -208,10 +208,11 @@ date/time form is `TRUNC(date_or_time, part)` — an *argument-reversed*
 **A `VARCHAR` where a date or timestamp is expected** is read as a
 `TIMESTAMP_NTZ`: `ADD_MONTHS`, `DATEADD` (with its `TIMEADD`/`TIMESTAMPADD`
 aliases), `DATEDIFF` (with `TIMEDIFF`/`TIMESTAMPDIFF`), `NEXT_DAY`,
-`PREVIOUS_DAY`, `DAYNAME` and `MONTHNAME` accept one, and the result follows
-that cast — `ADD_MONTHS('2024-01-31', 1)` is `2024-02-29 00:00:00` and
-`SYSTEM$TYPEOF` says `TIMESTAMP_NTZ(9)`, while `ADD_MONTHS(DATE '2024-01-31', 1)`
-stays a DATE; `NEXT_DAY`/`PREVIOUS_DAY` return DATE for any input. Nothing in
+`PREVIOUS_DAY`, `DAYNAME`, `MONTHNAME` and `CONVERT_TIMEZONE` (both forms)
+accept one, and the result follows that cast — `ADD_MONTHS('2024-01-31', 1)` is
+`2024-02-29 00:00:00` and `SYSTEM$TYPEOF` says `TIMESTAMP_NTZ(9)`, while
+`ADD_MONTHS(DATE '2024-01-31', 1)` stays a DATE; `NEXT_DAY`/`PREVIOUS_DAY`
+return DATE for any input. Nothing in
 the docs states the cast; a live account is where it was read, and it decides
 both the accept list and the result type. The reader is the one `TO_TIMESTAMP`
 uses below, so a digit string is an epoch value whose unit the magnitude
@@ -336,6 +337,11 @@ CONVERT_TIMEZONE(target_tz, source_timestamp)                 -- returns TIMESTA
 - 2-arg: the source zone comes from the value: TZ → its own offset; LTZ →
   session timezone; NTZ → session timezone (the value is read as wallclock
   there); DATE → cast to NTZ midnight first.
+- A VARCHAR `source_timestamp` in either form is read as `TIMESTAMP_NTZ`
+  through the same reader as the other date/time functions (§2.5), so a
+  written offset is dropped, a digit string is an epoch value, and
+  `TIMESTAMP_INPUT_FORMAT` applies. The 2-arg form still produces its hidden
+  offset column, taken from `target_tz` at the resulting instant.
 - Zone names are IANA, **case-sensitive**, and must be quoted; abbreviations
   (`PDT`, `EST`) are not supported [docs].
 

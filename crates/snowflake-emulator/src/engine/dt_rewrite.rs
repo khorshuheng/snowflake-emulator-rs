@@ -813,14 +813,17 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
     let args = plain_args(function)?;
     let payload = args.len().saturating_sub(SESSION_ARGS);
     // The offset is read from the *source* expression, not from the instant: a
-    // string keeps the offset it was written with, and `TO_TIMESTAMP_TZ` has
-    // already converted the value by the time the instant exists.
-    let (source, zone) = match name.as_str() {
+    // `TO_TIMESTAMP_TZ` string keeps the offset it was written with, and the
+    // conversion has already produced the instant by the time this runs. The
+    // fourth payload argument tells the offset UDF when the value came from
+    // `CONVERT_TIMEZONE`, whose string input is read as TIMESTAMP_NTZ instead.
+    let (source, zone, read_text_as_ntz) = match name.as_str() {
         // `CONVERT_TIMEZONE(target_tz, value)` → the target zone, which the
         // offset UDF validates (its second argument is always a zone).
         "sf_dt_tz_convert" => (
             args.first()?.clone(),
             (payload >= 2).then(|| args.get(1)).flatten().cloned(),
+            true,
         ),
         // `TO_TIMESTAMP_TZ(value[, zone | format])`: a literal that is not a
         // zone is a format, so the offset is read from the value with that
@@ -834,6 +837,7 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
                 zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
             ];
             offset_args.push(format.unwrap_or_else(|| Expr::Value(Value::Null.into())));
+            offset_args.push(Expr::Value(Value::Boolean(false).into()));
             offset_args.extend(args.iter().skip(payload).cloned());
             return Some((
                 Expr::Function(function.clone()),
@@ -854,6 +858,7 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
                 7 => args.get(6).cloned().and_then(zone_literal),
                 _ => None,
             },
+            false,
         ),
         _ => return None,
     };
@@ -861,6 +866,7 @@ pub fn tz_parts(expr: &Expr) -> Option<(Expr, Expr)> {
         source,
         zone.unwrap_or_else(|| Expr::Value(Value::Null.into())),
         Expr::Value(Value::Null.into()),
+        Expr::Value(Value::Boolean(read_text_as_ntz).into()),
     ];
     // The session arguments the instant call already carries ride along.
     offset_args.extend(args.iter().skip(payload).cloned());

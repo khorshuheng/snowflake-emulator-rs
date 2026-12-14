@@ -1425,6 +1425,215 @@ async fn a_varchar_argument_follows_the_session_timestamp_format() {
     );
 }
 
+/// The two physical columns a visible `TIMESTAMP_TZ` value carries.
+///
+/// The hidden offset is stripped from `rows`, but `QueryResult::tz_offsets`
+/// keeps it: asserting it pins the offset column `CONVERT_TIMEZONE` must still
+/// produce after reading a VARCHAR source.
+fn timestamp_tz_cell(result: &snowflake_emulator::model::result::QueryResult) -> (String, i64) {
+    use datafusion::arrow::array::{Array as _, Int64Array};
+    let values = rows(result);
+    assert_eq!(values.len(), 1, "expected one row");
+    assert_eq!(values[0].len(), 1, "expected one visible column");
+    let offsets = result
+        .tz_offsets
+        .get(&0)
+        .expect("a TIMESTAMP_TZ projection carries its hidden offset column");
+    let offsets = offsets
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("the hidden offset column is Int64");
+    assert_eq!(offsets.len(), 1);
+    (values[0][0].clone(), offsets.value(0))
+}
+
+/// `CONVERT_TIMEZONE` reads a VARCHAR source as TIMESTAMP_NTZ.
+///
+/// Measured on a live account: both the three-argument NTZ form and the
+/// two-argument TZ form coerce a string through the same TIMESTAMP_NTZ reader
+/// the other date/time functions use. The two-argument form still carries its
+/// hidden offset column, and a written offset is dropped before the session
+/// zone is applied — the target zone supplies the display offset.
+#[tokio::test]
+async fn convert_timezone_reads_a_varchar_argument() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024-01-01 00:00:00')",
+                "2023-12-31T16:00:00",
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024-01-01 00:00:00'))",
+                "TIMESTAMP_NTZ(9)[SB16]",
+            ),
+            (
+                "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', v) \
+                 FROM (VALUES ('2024-01-01 00:00:00')) t(v)",
+                "2023-12-31T16:00:00",
+            ),
+            // The NTZ reader drops a written offset rather than applying it.
+            (
+                "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024-01-01 00:00:00 +05:00')",
+                "2023-12-31T16:00:00",
+            ),
+            // A digit string is an epoch value, as it is for ADD_MONTHS.
+            (
+                "SELECT CONVERT_TIMEZONE('UTC', 'UTC', '1700000000')",
+                "2023-11-14T22:13:20",
+            ),
+            (
+                "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', NULL::VARCHAR)",
+                "",
+            ),
+        ],
+    )
+    .await;
+
+    for (sql, instant, offset) in [
+        (
+            "SELECT CONVERT_TIMEZONE('UTC', '2024-01-01 00:00:00')",
+            "2024-01-01T08:00:00Z",
+            0,
+        ),
+        (
+            "SELECT CONVERT_TIMEZONE('UTC', v) \
+             FROM (VALUES ('2024-01-01 00:00:00')) t(v)",
+            "2024-01-01T08:00:00Z",
+            0,
+        ),
+        // Target zone America/New_York: the same instant displays as 03:00 -0500.
+        (
+            "SELECT CONVERT_TIMEZONE('America/New_York', '2024-01-01 00:00:00')",
+            "2024-01-01T08:00:00Z",
+            -300,
+        ),
+        // A written +05:00 is dropped, so the offset is not +300.
+        (
+            "SELECT CONVERT_TIMEZONE('UTC', '2024-01-01 00:00:00 +05:00')",
+            "2024-01-01T08:00:00Z",
+            0,
+        ),
+        // The epoch string is read as an NTZ wallclock, then localized.
+        (
+            "SELECT CONVERT_TIMEZONE('UTC', '1700000000')",
+            "2023-11-15T06:13:20Z",
+            0,
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        let (value, actual_offset) = timestamp_tz_cell(&result);
+        assert_eq!(value, instant, "{sql}");
+        assert_eq!(actual_offset, offset, "{sql}");
+    }
+
+    // An untyped NULL::VARCHAR answers NULL in the TZ form too, with its offset
+    // column NULL rather than a stale number.
+    let result = harness
+        .exec("SELECT CONVERT_TIMEZONE('UTC', NULL::VARCHAR)")
+        .await;
+    assert_eq!(rows(&result)[0][0], "");
+    let offsets = result
+        .tz_offsets
+        .get(&0)
+        .expect("a NULL TIMESTAMP_TZ still carries its hidden offset column");
+    assert!(offsets.is_null(0));
+
+    // Unreadable and empty text keep the temporal conversion error in both forms.
+    for sql in [
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '')",
+        "SELECT CONVERT_TIMEZONE('UTC', '')",
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024-01-01 00:00:00 \u{1f550}')",
+        "SELECT CONVERT_TIMEZONE('UTC', '2024-01-01 00:00:00 \u{1f550}')",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "100035", "{sql}: {error}");
+        assert!(
+            error.to_string().contains("is not recognized"),
+            "{sql}: {error}"
+        );
+    }
+
+    // A numeric source is still the wrong type, and an unknown zone still names
+    // the zone it could not read.
+    for sql in [
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', 123)",
+        "SELECT CONVERT_TIMEZONE('UTC', 123)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert!(
+            error
+                .to_string()
+                .contains("expected a date, time, or timestamp, got Int64"),
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
+        "SELECT CONVERT_TIMEZONE('PDT', 'America/Los_Angeles', '2024-01-01 00:00:00')",
+        "SELECT CONVERT_TIMEZONE('PDT', '2024-01-01 00:00:00')",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert!(error.to_string().contains("PDT"), "{sql}: {error}");
+    }
+}
+
+/// Both `CONVERT_TIMEZONE` forms read a VARCHAR through the session timestamp
+/// input format, because it is the same reader as the other date/time
+/// functions.
+#[tokio::test]
+async fn convert_timezone_varchar_follows_the_session_timestamp_format() {
+    let mut harness = harness().await;
+    harness
+        .exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'YYYY/MM/DD HH24:MI:SS'")
+        .await;
+    check(
+        &mut harness,
+        &[(
+            "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024/01/02 00:00:00')",
+            "2024-01-01T16:00:00",
+        )],
+    )
+    .await;
+    let result = harness
+        .exec("SELECT CONVERT_TIMEZONE('UTC', '2024/01/02 00:00:00')")
+        .await;
+    let (value, offset) = timestamp_tz_cell(&result);
+    assert_eq!(value, "2024-01-02T08:00:00Z");
+    assert_eq!(offset, 0);
+    for sql in [
+        "SELECT CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', '2024/01/02')",
+        "SELECT CONVERT_TIMEZONE('UTC', '2024/01/02')",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail under the session format"));
+        assert!(
+            error.to_string().contains("as TIMESTAMP with format"),
+            "{sql}: {error}"
+        );
+    }
+    // The session format parameter still refuses an unknown format unchanged.
+    let error = harness
+        .try_exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'NOT-A-FORMAT'")
+        .await
+        .expect_err("an unknown format is refused");
+    assert!(
+        error.to_string().to_lowercase().contains("format element"),
+        "{error}"
+    );
+}
+
 /// `DATE ± INTERVAL '<literal>'`.
 ///
 /// Measured on a live account: the components apply in one order — months
