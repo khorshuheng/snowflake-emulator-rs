@@ -322,12 +322,17 @@ impl Engine {
             let updated = utc(variable.updated_on)
                 .map(|time| show_timestamp(time, &session.timezone))
                 .unwrap_or_default();
+            let value = if variable.type_name() == "variant" {
+                crate::model::json::display_text(variable.text())
+            } else {
+                variable.text().to_string()
+            };
             rows.push(vec![
                 session.session_id.to_string(),
                 created,
                 updated,
                 name.clone(),
-                variable.text().to_string(),
+                value,
                 variable.type_name().to_string(),
                 String::new(),
             ]);

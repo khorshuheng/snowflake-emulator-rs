@@ -2506,3 +2506,66 @@ async fn show_stages_labels_the_stage_the_way_a_live_account_does() {
         "created_on should end with the session offset: {created_on}"
     );
 }
+
+#[tokio::test]
+async fn copy_into_location_unloads_typed_variant_without_the_tag() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE STAGE out_stage").await;
+    harness
+        .exec(
+            "COPY INTO @out_stage/json \
+             FROM (SELECT TO_VARIANT(TO_DATE('2024-10-10')) AS v) \
+             FILE_FORMAT=(TYPE=JSON) HEADER=FALSE SINGLE=TRUE",
+        )
+        .await;
+    harness
+        .exec(
+            "COPY INTO @out_stage/csv \
+             FROM (SELECT TO_VARIANT(TO_DATE('2024-10-10')) AS v) \
+             FILE_FORMAT=(TYPE=CSV) HEADER=FALSE SINGLE=TRUE",
+        )
+        .await;
+    harness
+        .exec(
+            "COPY INTO @out_stage/pq \
+             FROM (SELECT TO_VARIANT(TO_DATE('2024-10-10')) AS v) \
+             FILE_FORMAT=(TYPE=PARQUET) SINGLE=TRUE",
+        )
+        .await;
+
+    let json_file = harness
+        .stage_dir("out_stage")
+        .join("json")
+        .join("data_0_0_0.json.gz");
+    let json_contents = {
+        use std::io::Read as _;
+        let mut decoder =
+            flate2::read::MultiGzDecoder::new(std::fs::File::open(&json_file).unwrap());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    };
+    assert_eq!(json_contents.trim(), "\"2024-10-10\"");
+
+    let csv_file = harness
+        .stage_dir("out_stage")
+        .join("csv")
+        .join("data_0_0_0.csv.gz");
+    let csv_contents = {
+        use std::io::Read as _;
+        let mut decoder =
+            flate2::read::MultiGzDecoder::new(std::fs::File::open(&csv_file).unwrap());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    };
+    assert!(csv_contents.contains("2024-10-10"), "{csv_contents:?}");
+    assert!(!csv_contents.contains("sf-variant:"), "{csv_contents:?}");
+
+    let loaded = harness
+        .exec("SELECT * FROM @out_stage/pq (FILE_FORMAT => (TYPE=PARQUET))")
+        .await;
+    let values = rows(&loaded);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0][0], "\"2024-10-10\"");
+}

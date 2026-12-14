@@ -873,7 +873,11 @@ pub fn literal_for(kind: &LiteralKind, text: &str) -> Result<(Expr, String), Emu
             "binary".to_string(),
         ),
         LiteralKind::Variant => (
-            parse_literal(&format!("PARSE_JSON('{}')", text.replace('\'', "''")))?,
+            // Build the call directly: rendering the raw JSON into a SQL
+            // string literal and reparsing it would decode the `\u0001` /
+            // backslash escapes a second time. The internal canonicaliser keeps
+            // the stored typed tags and escaped user strings intact.
+            crate::engine::ast_helpers::function_expr("sf_json_canon", vec![string_literal(text)]),
             "variant".to_string(),
         ),
     })

@@ -426,6 +426,40 @@ async fn a_semi_structured_variable_stays_semi_structured() {
 }
 
 #[tokio::test]
+async fn a_typed_variant_variable_round_trips_and_shows_plain_json() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("SET dated = TO_VARIANT(TO_DATE('2024-10-24'))")
+        .await;
+    assert_eq!(value(&mut harness, "SELECT IS_DATE($dated)").await, "true");
+    assert_eq!(
+        value(&mut harness, "SELECT AS_DATE($dated)").await,
+        "2024-10-24"
+    );
+    assert_eq!(value(&mut harness, "SELECT TYPEOF($dated)").await, "DATE");
+    assert_eq!(
+        value(&mut harness, "SELECT TO_VARCHAR($dated)").await,
+        "2024-10-24"
+    );
+    let shown = rows(&harness.exec("SHOW VARIABLES").await);
+    let row = shown
+        .iter()
+        .find(|row| row[3] == "DATED")
+        .expect("the typed variant variable is listed");
+    assert_eq!(row[4], "\"2024-10-24\"");
+    assert_eq!(row[5], "variant");
+
+    harness
+        .exec("SET text = TO_VARIANT(CHR(1) || 'sf-variant:DATE' || CHR(2) || '2020-01-01')")
+        .await;
+    assert_eq!(value(&mut harness, "SELECT IS_DATE($text)").await, "false");
+    assert_eq!(
+        value(&mut harness, "SELECT TO_VARCHAR($text)").await,
+        "\u{1}sf-variant:DATE\u{2}2020-01-01"
+    );
+}
+
+#[tokio::test]
 async fn unset_of_a_qualified_name_is_rejected_like_the_assignment() {
     let mut harness = Harness::new().await;
     assert_eq!(

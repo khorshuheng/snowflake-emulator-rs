@@ -1583,6 +1583,11 @@ async fn typed_variant_predicates_and_casts() {
             "SELECT IS_CHAR(TO_VARIANT('x')) AND NOT IS_VARCHAR(TO_VARIANT(1))",
             "true",
         ),
+        (
+            "SELECT IS_VARCHAR(TO_VARIANT(TO_DATE('2024-10-10'))) \
+                    OR IS_CHAR(TO_VARIANT(TO_TIME('12:34:56')))",
+            "false",
+        ),
         ("SELECT IS_REAL(PARSE_JSON('1.5'))", "true"),
         // AS_* is strict: same tag only, mismatch/NULL yields NULL.
         (
@@ -1658,6 +1663,45 @@ async fn typed_variant_predicates_and_casts() {
             "SELECT TO_VARCHAR(TO_VARIANT(TO_DATE('2024-10-10')))",
             "2024-10-10",
         ),
+        // A user string that spells the internal marker is escaped, not typed.
+        (
+            "SELECT TYPEOF(TO_VARIANT(CHR(1) || 'sf-variant:DATE' || CHR(2) || '2020-01-01'))",
+            "VARCHAR",
+        ),
+        (
+            "SELECT IS_DATE(TO_VARIANT(CHR(1) || 'sf-variant:DATE' || CHR(2) || '2020-01-01'))",
+            "false",
+        ),
+        (
+            "SELECT TO_VARCHAR(TO_VARIANT(CHR(1) || 'sf-variant:DATE' || CHR(2) || '2020-01-01'))",
+            "\u{1}sf-variant:DATE\u{2}2020-01-01",
+        ),
+        (
+            r#"SELECT TYPEOF(PARSE_JSON('"\\u0001sf-variant:DATE\\u00022020-01-01"'))"#,
+            "VARCHAR",
+        ),
+        (
+            r#"SELECT TO_VARCHAR(PARSE_JSON('"\\u0001sf-variant:DATE\\u00022020-01-01"'))"#,
+            "\u{1}sf-variant:DATE\u{2}2020-01-01",
+        ),
+        // Display uses the same default formats as the typed SQL values.
+        (
+            "SELECT TO_VARCHAR(TO_VARIANT(TO_TIME('20:57:01.123456789')))",
+            "20:57:01",
+        ),
+        (
+            "SELECT AS_TIME(TO_VARIANT(TO_TIME('20:57:01.123456789'))) = \
+                    TO_TIME('20:57:01.123456789')",
+            "true",
+        ),
+        (
+            "SELECT TO_VARCHAR(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "2024-10-10 12:34:56.000",
+        ),
+        (
+            "SELECT TO_VARCHAR(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56.456789')))",
+            "2024-10-10 12:34:56.456",
+        ),
     ];
     for (sql, expected) in cases {
         assert_eq!(&h.value(sql).await, expected, "{sql}");
@@ -1701,6 +1745,30 @@ async fn typed_variant_predicates_and_casts() {
             "2024-02-24".to_string(),
             "DATE".to_string(),
             "\"2024-02-24\"".to_string(),
+        ]]
+    );
+
+    // Copying a typed VARIANT keeps its tag; writing raw user JSON that spells
+    // the marker escapes it instead.
+    h.rows("CREATE TABLE typed_variants_copy (id INTEGER, v VARIANT)")
+        .await;
+    h.rows("INSERT INTO typed_variants_copy SELECT id, v FROM typed_variants")
+        .await;
+    assert_eq!(
+        h.rows("SELECT IS_DATE(v), TYPEOF(v) FROM typed_variants_copy")
+            .await,
+        vec![vec!["true".to_string(), "DATE".to_string()]]
+    );
+    h.rows("CREATE TABLE raw_marker (v VARIANT)").await;
+    h.rows(r#"INSERT INTO raw_marker (v) VALUES ('"\\u0001sf-variant:DATE\\u00022020-01-01"')"#)
+        .await;
+    assert_eq!(
+        h.rows("SELECT TYPEOF(v), IS_DATE(v), TO_VARCHAR(v) FROM raw_marker")
+            .await,
+        vec![vec![
+            "VARCHAR".to_string(),
+            "false".to_string(),
+            "\u{1}sf-variant:DATE\u{2}2020-01-01".to_string(),
         ]]
     );
 }

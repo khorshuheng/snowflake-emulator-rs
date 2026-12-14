@@ -454,7 +454,7 @@ impl ScalarUDFImpl for JsonUdf {
                 for value in parsed {
                     output.push(value.map(|value| match self.function {
                         JsonFunction::IsVarchar | JsonFunction::IsChar => {
-                            matches!(value, serde_json::Value::String(_))
+                            matches!(value, serde_json::Value::String(text) if json::split_tagged(&text).is_none())
                         }
                         JsonFunction::IsNumber => value.is_number(),
                         JsonFunction::IsInteger => {
@@ -510,16 +510,35 @@ impl ScalarUDFImpl for JsonUdf {
             }
             JsonFunction::ParseJson | JsonFunction::JsonCanonical => {
                 let mut output = Vec::with_capacity(length);
+                let parse_json = self.function == JsonFunction::ParseJson;
                 for index in 0..length {
-                    // The internal canonicaliser never takes a parameter.
-                    let allow_duplicates = if self.function == JsonFunction::ParseJson {
+                    // `PARSE_JSON` keeps its duplicate-key parameter; the internal
+                    // canonicaliser accepts an optional escape flag used by the
+                    // VARIANT write path for a user document.
+                    let allow_duplicates = if parse_json {
                         parse_parameter(arrays.get(1), index)?
                     } else {
                         false
                     };
+                    let escape_user = if parse_json {
+                        true
+                    } else {
+                        is_text(arrays[0].data_type())
+                            && arrays
+                                .get(1)
+                                .and_then(|array| boolean_argument(array, index))
+                                .unwrap_or(false)
+                    };
                     output.push(
                         strict_document_mode(&arrays[0], index, allow_duplicates)?
-                            .map(|value| emit(&value))
+                            .map(|value| {
+                                let value = if escape_user {
+                                    json::escape_user_value(&value)
+                                } else {
+                                    value
+                                };
+                                emit(&value)
+                            })
                             .transpose()?,
                     );
                 }
@@ -533,7 +552,7 @@ impl ScalarUDFImpl for JsonUdf {
                         strict_document_mode(&arrays[0], index, allow_duplicates)
                             .ok()
                             .flatten()
-                            .map(|value| emit(&value))
+                            .map(|value| emit(&json::escape_user_value(&value)))
                             .transpose()?,
                     );
                 }
@@ -695,7 +714,9 @@ impl ScalarUDFImpl for JsonUdf {
                         Some(Value::String(text)) => {
                             // A tagged scalar (DATE/TIME/...) is not a VARCHAR,
                             // even though its storage is a JSON string.
-                            json::split_tagged(&text).is_none().then_some(text)
+                            json::split_tagged(&text)
+                                .is_none()
+                                .then(|| json::unescape_user_string(&text))
                         }
                         _ => None,
                     });
@@ -1164,7 +1185,7 @@ impl ScalarUDFImpl for JsonUdf {
                     let document = strict_document(&arrays[0], index)?;
                     let canonical = match document {
                         None => None,
-                        Some(value) => {
+                        Some(mut value) => {
                             let matches = match self.function {
                                 JsonFunction::AssertObject => value.is_object(),
                                 _ => value.is_array(),
@@ -1179,6 +1200,14 @@ impl ScalarUDFImpl for JsonUdf {
                                     "Expression of type {} cannot be inserted into a column of type {expected}",
                                     json::type_name(&value)
                                 )));
+                            }
+                            let escape_user = is_text(arrays[0].data_type())
+                                && arrays
+                                    .get(1)
+                                    .and_then(|array| boolean_argument(array, index))
+                                    .unwrap_or(false);
+                            if escape_user {
+                                value = json::escape_user_value(&value);
                             }
                             Some(emit(&value)?)
                         }
@@ -1556,7 +1585,7 @@ pub(crate) fn canonical_argument(array: &ArrayRef, row: usize) -> Option<Value> 
 fn key_argument(array: &ArrayRef, row: usize) -> Option<String> {
     match canonical_argument(array, row)? {
         Value::Null => None,
-        Value::String(text) => Some(text),
+        Value::String(text) => Some(json::unescape_user_string(&text)),
         other => Some(json::text_value(&other)),
     }
 }
@@ -1579,7 +1608,9 @@ fn wrap_argument(array: &ArrayRef, row: usize) -> Option<Value> {
         return None;
     }
     if is_text(array.data_type()) {
-        return Some(Value::String(text_at(array, row).unwrap_or_default()));
+        return Some(Value::String(json::escape_user_string(
+            &text_at(array, row).unwrap_or_default(),
+        )));
     }
     native_value(array, row)
 }
@@ -1837,7 +1868,7 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
                 raw = payload.clone();
                 VariantValue::Text(payload)
             }
-            None => VariantValue::Text(text),
+            None => VariantValue::Text(json::unescape_user_string(&text)),
         },
         Value::Number(number) => VariantValue::Number(number.to_string()),
         Value::Bool(value) => VariantValue::Bool(value),

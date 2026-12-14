@@ -692,7 +692,12 @@ impl Engine {
             .iter()
             .map(|column| column.name.clone())
             .collect();
-        Ok((names, result.batches))
+        let batches = result
+            .batches
+            .iter()
+            .map(|batch| crate::service::encoding::decode_variant_batch(batch, &result.columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((names, batches))
     }
 
     async fn unload(

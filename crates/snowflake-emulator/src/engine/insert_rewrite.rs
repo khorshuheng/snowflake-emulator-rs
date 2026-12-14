@@ -545,6 +545,16 @@ pub async fn rewrite_insert_variant(
     {
         return Ok(false);
     }
+    // Type the source alone: the target column of the same name must not make a
+    // text source look like an already-typed VARIANT value.
+    let context_statement = match insert.source.as_ref() {
+        Some(source) => Statement::Query(source.clone()),
+        None => Statement::Insert(insert.clone()),
+    };
+    let (mut json, _) = engine.column_context(session, &context_statement).await;
+    engine
+        .resolve_statement_relations(session, &context_statement, &mut json)
+        .await;
     let Some(source) = insert.source.as_mut() else {
         return Ok(false);
     };
@@ -555,14 +565,16 @@ pub async fn rewrite_insert_variant(
                     if let Some(shape) = shape
                         && is_semi_structured(shape)
                     {
-                        *value = variant_shape_expr(value.clone(), shape);
+                        let escape_user =
+                            super::json_rewrite::semi_structured_type(value, &json).is_none();
+                        *value = variant_shape_expr(value.clone(), shape, escape_user);
                     }
                 }
             }
             Ok(true)
         }
         body => {
-            rewrite_variant_source(body, &shapes);
+            rewrite_variant_source(body, &shapes, &json);
             Ok(true)
         }
     }
@@ -849,6 +861,11 @@ pub async fn rewrite_update_variant(
         return Ok(false);
     };
     let columns = provider_table.columns().to_vec();
+    let statement = Statement::Update(update.clone());
+    let (mut json, _) = engine.column_context(session, &statement).await;
+    engine
+        .resolve_statement_relations(session, &statement, &mut json)
+        .await;
     let mut rewritten = false;
     for assignment in &mut update.assignments {
         let AssignmentTarget::ColumnName(target) = &assignment.target else {
@@ -862,18 +879,28 @@ pub async fn rewrite_update_variant(
             continue;
         };
         if is_semi_structured(&column.snowflake_type) {
-            assignment.value = variant_shape_expr(assignment.value.clone(), &column.snowflake_type);
+            let escape_user =
+                super::json_rewrite::semi_structured_type(&assignment.value, &json).is_none();
+            assignment.value = variant_shape_expr(
+                assignment.value.clone(),
+                &column.snowflake_type,
+                escape_user,
+            );
             rewritten = true;
         }
     }
     Ok(rewritten)
 }
 
-fn rewrite_variant_source(body: &mut SetExpr, shapes: &[Option<SnowflakeType>]) {
+fn rewrite_variant_source(
+    body: &mut SetExpr,
+    shapes: &[Option<SnowflakeType>],
+    json: &super::json_rewrite::JsonContext,
+) {
     match body {
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_variant_source(left, shapes);
-            rewrite_variant_source(right, shapes);
+            rewrite_variant_source(left, shapes, json);
+            rewrite_variant_source(right, shapes, json);
         }
         SetExpr::Select(select) => {
             for (index, shape) in shapes.iter().enumerate() {
@@ -889,21 +916,25 @@ fn rewrite_variant_source(body: &mut SetExpr, shapes: &[Option<SnowflakeType>]) 
                     SelectItem::ExprWithAlias { expr, .. } => expr,
                     _ => continue,
                 };
-                *expr = variant_shape_expr(expr.clone(), shape);
+                let escape_user = super::json_rewrite::semi_structured_type(expr, json).is_none();
+                *expr = variant_shape_expr(expr.clone(), shape, escape_user);
             }
         }
-        SetExpr::Query(query) => rewrite_variant_source(&mut query.body, shapes),
+        SetExpr::Query(query) => rewrite_variant_source(&mut query.body, shapes, json),
         _ => {}
     }
 }
 
-fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType) -> Expr {
+fn variant_shape_expr(expr: Expr, snowflake_type: &SnowflakeType, escape_user: bool) -> Expr {
     let name = match snowflake_type {
         SnowflakeType::Object => "sf_json_object",
         SnowflakeType::Array => "sf_json_array",
         _ => "sf_json_canon",
     };
-    super::ast_helpers::function_expr(name, vec![expr])
+    super::ast_helpers::function_expr(
+        name,
+        vec![expr, Expr::Value(Value::Boolean(escape_user).into())],
+    )
 }
 
 /// Convert a written value to the type of the column it is written to.

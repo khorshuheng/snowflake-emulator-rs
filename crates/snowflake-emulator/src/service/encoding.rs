@@ -211,6 +211,28 @@ fn variant_array_to_utf8(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
     Ok(Arc::new(decoded))
 }
 
+/// Decode the variant-shaped columns of a batch before a non-HTTP consumer
+/// (unloading to a stage) writes it out, so the internal type tags never reach
+/// an exported file.
+pub(crate) fn decode_variant_batch(
+    batch: &datafusion::arrow::array::RecordBatch,
+    columns: &[ResultColumn],
+) -> Result<datafusion::arrow::array::RecordBatch, EmulatorError> {
+    let mut arrays = Vec::with_capacity(batch.num_columns());
+    for (index, array) in batch.columns().iter().enumerate() {
+        let variant = columns.get(index).is_some_and(|column| {
+            matches!(column.wire_type.as_str(), "variant" | "object" | "array")
+        });
+        if variant {
+            arrays.push(variant_array_to_utf8(array.clone())?);
+        } else {
+            arrays.push(array.clone());
+        }
+    }
+    datafusion::arrow::array::RecordBatch::try_new(batch.schema(), arrays)
+        .map_err(|error| EmulatorError::Sql(error.to_string()))
+}
+
 fn cast_to_binary(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
     match array.data_type() {
         DataType::Binary => Ok(array),

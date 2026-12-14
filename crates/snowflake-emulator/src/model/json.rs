@@ -100,13 +100,65 @@ pub fn split_tagged(text: &str) -> Option<(VariantTag, &str)> {
     Some((VariantTag::from_name(name)?, payload))
 }
 
+/// Escape a user-originated string that begins with the internal marker
+/// character, so it cannot pose as a tagged scalar. The stored form prefixes a
+/// second marker character; `unescape_user_string` reverses it on read.
+pub fn escape_user_string(text: &str) -> String {
+    if text.starts_with('\u{1}') {
+        format!("\u{1}{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn unescape_user_string(text: &str) -> String {
+    match text.strip_prefix("\u{1}\u{1}") {
+        Some(rest) => format!("\u{1}{rest}"),
+        None => text.to_string(),
+    }
+}
+
+/// Escape every string value in a user-supplied document.
+pub fn escape_user_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(escape_user_string(text)),
+        Value::Array(items) => Value::Array(items.iter().map(escape_user_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), escape_user_value(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The text a typed variant displays with Snowflake's default output formats:
+/// a TIME drops its fractional part under `HH24:MI:SS`, and timestamps carry a
+/// three-digit fraction (`FF3`); DATE and BINARY keep their payload.
+fn render_tag_payload(tag: VariantTag, payload: &str) -> String {
+    match tag {
+        VariantTag::Date | VariantTag::Binary => payload.to_string(),
+        VariantTag::Time => payload
+            .split_once('.')
+            .map_or_else(|| payload.to_string(), |(seconds, _)| seconds.to_string()),
+        VariantTag::TimestampNtz | VariantTag::TimestampTz => {
+            let (base, fraction) = payload.split_once('.').unwrap_or((payload, ""));
+            let mut fraction = fraction.chars().take(3).collect::<String>();
+            while fraction.len() < 3 {
+                fraction.push('0');
+            }
+            format!("{base}.{fraction}")
+        }
+    }
+}
+
 /// Drop every tag from a parsed document, replacing a tagged scalar with its
 /// plain JSON string so display and `TO_JSON` see the value Snowflake shows.
 pub fn untag(value: &Value) -> Value {
     match value {
         Value::String(text) => match split_tagged(text) {
-            Some((_, payload)) => Value::String(payload.to_string()),
-            None => value.clone(),
+            Some((tag, payload)) => Value::String(render_tag_payload(tag, payload)),
+            None => Value::String(unescape_user_string(text)),
         },
         Value::Array(items) => Value::Array(items.iter().map(untag).collect()),
         Value::Object(map) => Value::Object(
@@ -121,11 +173,16 @@ pub fn untag(value: &Value) -> Value {
 /// Canonical JSON text with internal type tags removed, for a value leaving the
 /// engine (wire response, Arrow encoding, or an engine-level test read).
 pub fn display_text(text: &str) -> String {
+    // Ordinary variant text has no marker and is already canonical; avoid
+    // parsing, cloning and re-serialising it on every result cell.
+    if !text.contains("\\u0001") {
+        return text.to_string();
+    }
     match serde_json::from_str::<Value>(text) {
         Ok(value) => canonical(&untag(&value)),
         Err(_) => match split_tagged(text) {
-            Some((_, payload)) => payload.to_string(),
-            None => text.to_string(),
+            Some((tag, payload)) => render_tag_payload(tag, payload),
+            None => unescape_user_string(text),
         },
     }
 }
@@ -385,8 +442,8 @@ pub fn type_name(value: &Value) -> &'static str {
 pub fn text_value(value: &Value) -> String {
     match value {
         Value::String(text) => match split_tagged(text) {
-            Some((_, payload)) => payload.to_string(),
-            None => text.clone(),
+            Some((tag, payload)) => render_tag_payload(tag, payload),
+            None => unescape_user_string(text),
         },
         other => canonical(other),
     }
@@ -782,5 +839,24 @@ mod tests {
         );
         assert_eq!(display_text(&canonical(&value)), r#"{"d":"2024-10-10"}"#);
         assert_eq!(text_value(&value["d"]), "2024-10-10");
+    }
+
+    #[test]
+    fn escaped_user_strings_do_not_pose_as_tags_and_display_uses_default_formats() {
+        let marker = tagged_string(VariantTag::Date, "2020-01-01");
+        let escaped = escape_user_string(&marker);
+        assert_ne!(escaped, marker);
+        assert_eq!(split_tagged(&escaped), None);
+        assert_eq!(type_name(&Value::String(escaped.clone())), "VARCHAR");
+        assert_eq!(text_value(&Value::String(escaped.clone())), marker);
+        assert_eq!(untag(&Value::String(escaped)), Value::String(marker));
+
+        let time = Value::String(tagged_string(VariantTag::Time, "20:57:01.123456789"));
+        assert_eq!(text_value(&time), "20:57:01");
+        let timestamp = Value::String(tagged_string(
+            VariantTag::TimestampNtz,
+            "2024-10-10 12:34:56",
+        ));
+        assert_eq!(text_value(&timestamp), "2024-10-10 12:34:56.000");
     }
 }

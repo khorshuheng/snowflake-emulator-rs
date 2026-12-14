@@ -502,6 +502,7 @@ pub(crate) fn read_json(
         } else {
             value
         };
+        let value = json::escape_user_value(&value);
         rows.push(vec![Some(json::canonical_checked(&value)?)]);
     }
     Ok(StagedFile {

@@ -590,9 +590,13 @@ never rely on it alone.
 13. A typed scalar inside a `VARIANT` is stored as a JSON string carrying an
     internal tag (`model::json::VariantTag`), derived from the wrapped value's
     Arrow type: `DATE`, `TIME`, `TIMESTAMP_NTZ`, `TIMESTAMP_TZ` or `BINARY`.
-    The tag is removed at the wire and Arrow display boundary, so a client sees
-    the ordinary JSON string (`"2024-10-10"`), and an untagged JSON string is
-    always `VARCHAR`. `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` collapse onto the one
+    The tag is removed on every output path (wire, Arrow, `COPY INTO @stage`
+    unload and `SHOW VARIABLES`), so a client sees the ordinary JSON string
+    (`"2024-10-10"`), and an untagged JSON string is always `VARCHAR`. A user
+    string that starts with the private marker character is escaped at the
+    entry boundary, so it cannot pose as a tagged scalar. Display uses
+    Snowflake's default temporal formats (a `TIME` drops its fractional part
+    and a timestamp carries `FF3`). `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` collapse onto the one
     zone-bearing Arrow timestamp type, so both encode as `TIMESTAMP_TZ`: both
     `IS_TIMESTAMP_LTZ`/`IS_TIMESTAMP_TZ` predicates answer alike, both
     `AS_TIMESTAMP_LTZ`/`AS_TIMESTAMP_TZ` casts match, `TYPEOF` reports

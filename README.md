@@ -807,8 +807,10 @@ parameter), `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`, `CHECK_JSON`,
 A typed value inside a `VARIANT` (a `DATE`, `TIME`, `TIMESTAMP_*` or `BINARY`
 wrapped by `TO_VARIANT` or `::VARIANT`) is stored as a JSON string with an
 internal type tag: the tag is derived from the cast's Arrow type and is removed
-at the wire/Arrow boundary, so the client sees the ordinary JSON string
-`"2024-10-10"`. `TYPEOF` reports the stored type (`DATE`, `TIME`,
+on every output path (wire, Arrow, unload and `SHOW VARIABLES`), so the client
+sees the ordinary JSON string `"2024-10-10"`. A user string starting with the
+private marker character is escaped so it cannot pose as a tagged scalar.
+`TYPEOF` reports the stored type (`DATE`, `TIME`,
 `TIMESTAMP_NTZ`, `TIMESTAMP_TZ`, `BINARY`) and the `IS_*`/`AS_*` typed family
 reads that tag; an untagged JSON string is `VARCHAR`, so
 `IS_DATE(TO_VARIANT('2020-01-01'))` is `false`. `TIMESTAMP_LTZ` and
