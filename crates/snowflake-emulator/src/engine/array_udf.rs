@@ -1207,6 +1207,17 @@ impl AggregateUDFImpl for ArrayUdaf {
         Ok(DataType::Utf8)
     }
 
+    /// A sliding frame that is empty for a row reaches DataFusion's
+    /// `default_value` instead of `evaluate`; the array aggregates answer the
+    /// empty array there (live: `ARRAY_AGG` over an empty frame is `[]`), except
+    /// `ARRAY_SUM`, whose empty state is NULL.
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        match self.function {
+            ArrayAggregate::ArraySum => ScalarValue::try_from(data_type),
+            _ => Ok(ScalarValue::Utf8(Some("[]".to_string()))),
+        }
+    }
+
     /// `ARRAY_AGG` is the only one Snowflake lets you order:
     /// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)`. Opting in makes DataFusion
     /// prepend the ordering expression to the argument list and report it
