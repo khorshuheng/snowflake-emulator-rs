@@ -19,6 +19,7 @@ use crate::error::EmulatorError;
 use chrono::Offset as _;
 
 use crate::engine::dt_format::{BinaryOutput, DateTimeSettings, Format};
+use crate::model::json;
 use crate::model::result::QueryResult;
 use crate::model::types::ResultColumn;
 
@@ -183,7 +184,8 @@ fn arrow_shape(
         "time" => time_to_int64(column, array),
         "fixed" => fixed_shape(column, array),
         "binary" => cast_to_binary(array),
-        "text" | "variant" | "object" | "array" => cast_to_utf8(array),
+        "text" => cast_to_utf8(array),
+        "variant" | "object" | "array" => variant_array_to_utf8(array),
         _ => Ok(array),
     }
 }
@@ -193,6 +195,20 @@ fn cast_to_utf8(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
         DataType::Utf8 => Ok(array),
         _ => Ok(cast(&array, &DataType::Utf8)?),
     }
+}
+
+/// Variant storage carries internal type tags on typed scalars (see
+/// `model::json::VariantTag`); the Arrow payload a client reads must show the
+/// plain JSON string, so every variant-shaped column is decoded here.
+fn variant_array_to_utf8(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
+    let array = cast_to_utf8(array)?;
+    let Some(values) = array.as_any().downcast_ref::<StringArray>() else {
+        return Ok(array);
+    };
+    let decoded: StringArray = (0..values.len())
+        .map(|row| (!values.is_null(row)).then(|| json::display_text(values.value(row))))
+        .collect();
+    Ok(Arc::new(decoded))
 }
 
 fn cast_to_binary(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
@@ -458,6 +474,7 @@ fn wire_cell(array: &ArrayRef, row: usize, column: &ResultColumn) -> Value {
         "timestamp_ntz" => json!(timestamp_wire(array, row, false)),
         "timestamp_tz" | "timestamp_ltz" => json!(timestamp_wire(array, row, true)),
         "binary" => json!(binary_hex(array, row)),
+        "variant" | "object" | "array" => json!(json::display_text(&string_value(array, row))),
         _ => json!(string_value(array, row)),
     }
 }
@@ -762,7 +779,7 @@ fn sql_api_cell(
         }
         "binary" => json!(binary_text(array, row, formats.binary)),
         "variant" | "object" | "array" => {
-            let text = string_value(array, row);
+            let text = json::display_text(&string_value(array, row));
             serde_json::from_str(&text).unwrap_or(Value::String(text))
         }
         _ => json!(string_value(array, row)),
@@ -928,6 +945,50 @@ mod tests {
                 .map(String::as_str),
             Some("TEXT")
         );
+    }
+
+    #[test]
+    fn variant_wire_and_arrow_drop_the_internal_type_tag() {
+        let tagged =
+            crate::model::json::tagged_string(crate::model::json::VariantTag::Date, "2024-10-10");
+        let array: ArrayRef = Arc::new(StringArray::from(vec![
+            serde_json::to_string(&tagged).expect("json string"),
+            "\"plain\"".to_string(),
+        ]));
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema, vec![array]).expect("a valid batch");
+        let mut column = ResultColumn::from_arrow("v", &DataType::Utf8, true);
+        column.wire_type = "variant".to_string();
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Select,
+            vec![column],
+            vec![batch],
+        );
+        let rows = sql_api_data(&result).expect("the result encodes");
+        assert_eq!(rows, vec![vec![json!("2024-10-10")], vec![json!("plain")],]);
+        let classic = wire_rowset(&result).expect("classic rows");
+        assert_eq!(
+            classic,
+            vec![vec![json!("\"2024-10-10\"")], vec![json!("\"plain\"")],]
+        );
+        let encoded = encode_arrow(&result).expect("encodes");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let mut reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(bytes),
+            None,
+        )
+        .expect("valid ipc stream");
+        let batch = reader.next().expect("a batch").expect("readable");
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("string column");
+        assert_eq!(values.value(0), "\"2024-10-10\"");
+        assert_eq!(values.value(1), "\"plain\"");
     }
 
     #[test]

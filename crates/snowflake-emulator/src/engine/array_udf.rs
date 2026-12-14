@@ -1106,8 +1106,9 @@ pub fn element_args(name: &str) -> Option<ElementArgs> {
         // argument keeps a VARCHAR that spells JSON a string, so
         // `AS_OBJECT('{"a":1}')` is NULL and `CHECK_JSON('{"a":}')` reports
         // the error inside the string.
-        "as_object" | "as_array" | "as_varchar" | "as_boolean" | "as_integer" | "as_double"
-        | "as_real" | "check_json" => ElementArgs::All,
+        "as_object" | "as_array" | "as_varchar" | "as_char" | "as_boolean" | "as_integer"
+        | "as_double" | "as_real" | "as_date" | "as_time" | "as_timestamp_ntz"
+        | "as_timestamp_ltz" | "as_timestamp_tz" | "as_binary" | "check_json" => ElementArgs::All,
         _ => return None,
     })
 }

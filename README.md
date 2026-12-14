@@ -798,8 +798,24 @@ parameter), `TRY_PARSE_JSON`, `TO_VARIANT`, `TO_JSON`, `CHECK_JSON`,
 `OBJECT_CONSTRUCT`, `OBJECT_CONSTRUCT_KEEP_NULL`, `OBJECT_KEYS`, `TYPEOF`,
 `IS_OBJECT`, `IS_ARRAY`, `IS_NULL_VALUE`, `STRIP_NULL_VALUE`, `OBJECT_INSERT`,
 `OBJECT_DELETE`, `OBJECT_PICK`, `OBJECT_AGG`, `GET`, `GET_PATH`,
-`GET_IGNORE_CASE`, `AS_OBJECT`, `AS_ARRAY`, `AS_VARCHAR`, `AS_BOOLEAN`,
-`AS_INTEGER`, `AS_DOUBLE`/`AS_REAL`, `TO_ARRAY`, `TO_OBJECT`.
+`GET_IGNORE_CASE`, `IS_DATE`/`IS_DATE_VALUE`, `IS_TIME`, `IS_TIMESTAMP_NTZ`,
+`IS_TIMESTAMP_LTZ`, `IS_TIMESTAMP_TZ`, `IS_BINARY`, `IS_CHAR`, `AS_OBJECT`,
+`AS_ARRAY`, `AS_VARCHAR`/`AS_CHAR`, `AS_BOOLEAN`, `AS_INTEGER`,
+`AS_DOUBLE`/`AS_REAL`, `AS_DATE`, `AS_TIME`, `AS_TIMESTAMP_NTZ`,
+`AS_TIMESTAMP_LTZ`, `AS_TIMESTAMP_TZ`, `AS_BINARY`, `TO_ARRAY`, `TO_OBJECT`.
+
+A typed value inside a `VARIANT` (a `DATE`, `TIME`, `TIMESTAMP_*` or `BINARY`
+wrapped by `TO_VARIANT` or `::VARIANT`) is stored as a JSON string with an
+internal type tag: the tag is derived from the cast's Arrow type and is removed
+at the wire/Arrow boundary, so the client sees the ordinary JSON string
+`"2024-10-10"`. `TYPEOF` reports the stored type (`DATE`, `TIME`,
+`TIMESTAMP_NTZ`, `TIMESTAMP_TZ`, `BINARY`) and the `IS_*`/`AS_*` typed family
+reads that tag; an untagged JSON string is `VARCHAR`, so
+`IS_DATE(TO_VARIANT('2020-01-01'))` is `false`. `TIMESTAMP_LTZ` and
+`TIMESTAMP_TZ` share one stored tag (and one Arrow type) in a `VARIANT`: both
+predicates answer alike, both casts match, and `TYPEOF` reports
+`TIMESTAMP_TZ`. Existing `VARIANT` columns written before the tag are untagged
+strings and must be recreated (`docs/semi-structured-types.md` §10).
 
 `GET_PATH` accepts `:` wherever `.` is allowed (`'vehicle[0]:make'`), and a
 quoted key that contains one stays literal (`v:"a:b"`). `ARRAY_CONSTRUCT()` and
@@ -904,10 +920,7 @@ Known limitations:
   fails as a duplicate projection name.
 - Not implemented over array **columns**: `FILTER`/`TRANSFORM`/`REDUCE` work over
   array literals (see below); a `VARIANT`/`ARRAY` column and a NULL array are recorded
-  defects, `engine/lambda.rs`, not silently degraded, the typed-VARIANT predicates and casts
-  (`IS_DATE`, `IS_TIME`, `IS_TIMESTAMP_*`, `AS_DATE`, `AS_TIME`,
-  `AS_TIMESTAMP_*`, `AS_BINARY` — a DATE/TIME/TIMESTAMP stored in a VARIANT has
-  no JSON form, and `TYPEOF` has the same limitation), and
+  defects, `engine/lambda.rs`, not silently degraded, and
   `OBJECT_CONSTRUCT(*)`/`(* ILIKE …)`/`(* EXCLUDE …)`.
 - `CHECK_JSON` reports the JSON parser's message rather than Snowflake's wording;
   `PARSE_JSON` rejects the `undefined`/trailing-comma arrays that appear in some

@@ -1534,3 +1534,173 @@ async fn higher_order_functions_evaluate_per_element() {
         assert!(error.contains(message), "{sql}: {error}");
     }
 }
+
+/// The typed-VARIANT predicates and casts read the tag `to_variant` derives
+/// from the SQL type: an untagged JSON string is a VARCHAR, and a SQL NULL
+/// answers NULL for every `IS_*` and `AS_*` call.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_variant_predicates_and_casts() {
+    let mut h = ArrayHarness::new().await;
+    let cases: &[(&str, &str)] = &[
+        // IS_DATE / IS_DATE_VALUE only match the DATE tag, never a plain string.
+        ("SELECT IS_DATE(TO_VARIANT(TO_DATE('2020-01-01')))", "true"),
+        (
+            "SELECT IS_DATE_VALUE(TO_VARIANT(TO_DATE('2020-01-01')))",
+            "true",
+        ),
+        ("SELECT IS_DATE(TO_VARIANT('2020-01-01'))", "false"),
+        ("SELECT IS_DATE(PARSE_JSON('\"2020-01-01\"'))", "false"),
+        ("SELECT IS_DATE(NULL)", ""),
+        // TIME and the three timestamp tags.
+        ("SELECT IS_TIME(TO_VARIANT(TO_TIME('12:34:56')))", "true"),
+        (
+            "SELECT IS_TIME(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "false",
+        ),
+        (
+            "SELECT IS_TIMESTAMP_NTZ(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "true",
+        ),
+        (
+            "SELECT IS_TIMESTAMP_NTZ(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00')))",
+            "false",
+        ),
+        // LTZ and TZ share one stored tag, so both predicates answer alike.
+        (
+            "SELECT IS_TIMESTAMP_LTZ(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56'))) \
+                    AND IS_TIMESTAMP_TZ(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56')))",
+            "true",
+        ),
+        (
+            "SELECT IS_TIMESTAMP_LTZ(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00'))) \
+                    AND IS_TIMESTAMP_TZ(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00')))",
+            "true",
+        ),
+        // BINARY, and the existing untyped aliases still answer.
+        ("SELECT IS_BINARY(TO_VARIANT(TO_BINARY('F0A5')))", "true"),
+        ("SELECT IS_BINARY(TO_VARIANT('F0A5'))", "false"),
+        (
+            "SELECT IS_CHAR(TO_VARIANT('x')) AND NOT IS_VARCHAR(TO_VARIANT(1))",
+            "true",
+        ),
+        ("SELECT IS_REAL(PARSE_JSON('1.5'))", "true"),
+        // AS_* is strict: same tag only, mismatch/NULL yields NULL.
+        (
+            "SELECT AS_DATE(TO_VARIANT(TO_DATE('2024-10-10')))",
+            "2024-10-10",
+        ),
+        ("SELECT AS_DATE(TO_VARIANT('2024-10-10'))", ""),
+        (
+            "SELECT AS_DATE(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "",
+        ),
+        ("SELECT AS_DATE(PARSE_JSON('{\"a\":1}'))", ""),
+        ("SELECT AS_DATE(NULL)", ""),
+        (
+            "SELECT AS_TIME(TO_VARIANT(TO_TIME('12:34:56')))",
+            "12:34:56",
+        ),
+        ("SELECT AS_TIME(TO_VARIANT(TO_DATE('2024-10-10')))", ""),
+        (
+            "SELECT AS_TIMESTAMP_NTZ(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "2024-10-10T12:34:56",
+        ),
+        (
+            "SELECT AS_TIMESTAMP_LTZ(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56')))",
+            "2024-10-10T19:34:56Z",
+        ),
+        (
+            "SELECT AS_TIMESTAMP_TZ(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00')))",
+            "2024-10-10T12:34:56Z",
+        ),
+        (
+            "SELECT AS_TIMESTAMP_NTZ(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56')))",
+            "",
+        ),
+        (
+            "SELECT HEX_ENCODE(AS_BINARY(TO_VARIANT(TO_BINARY('F0A5'))))",
+            "F0A5",
+        ),
+        ("SELECT AS_BINARY(TO_VARIANT('F0A5'))", ""),
+        // AS_CHAR is AS_VARCHAR.
+        ("SELECT AS_CHAR(TO_VARIANT('x'))", "x"),
+        ("SELECT AS_CHAR(TO_VARIANT(1))", ""),
+        // TYPEOF agrees with the predicates; LTZ/TZ report the collapsed type.
+        ("SELECT TYPEOF(TO_VARIANT(TO_DATE('2024-10-10')))", "DATE"),
+        ("SELECT TYPEOF(TO_VARIANT(TO_TIME('12:34:56')))", "TIME"),
+        (
+            "SELECT TYPEOF(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "TIMESTAMP_NTZ",
+        ),
+        (
+            "SELECT TYPEOF(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56')))",
+            "TIMESTAMP_TZ",
+        ),
+        (
+            "SELECT TYPEOF(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00')))",
+            "TIMESTAMP_TZ",
+        ),
+        ("SELECT TYPEOF(TO_VARIANT(TO_BINARY('F0A5')))", "BINARY"),
+        // A tagged value survives nesting and display drops the tag.
+        (
+            "SELECT OBJECT_CONSTRUCT('d', TO_VARIANT(TO_DATE('2024-02-24')))",
+            "{\"d\":\"2024-02-24\"}",
+        ),
+        (
+            "SELECT IS_DATE(OBJECT_CONSTRUCT('d', TO_VARIANT(TO_DATE('2024-02-24'))):d)",
+            "true",
+        ),
+        (
+            "SELECT TO_JSON(TO_VARIANT(TO_DATE('2024-10-10')))",
+            "\"2024-10-10\"",
+        ),
+        (
+            "SELECT TO_VARCHAR(TO_VARIANT(TO_DATE('2024-10-10')))",
+            "2024-10-10",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(&h.value(sql).await, expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT AS_DATE(TO_VARIANT(TO_DATE('2024-10-10')))", "date"),
+        ("SELECT AS_TIME(TO_VARIANT(TO_TIME('12:34:56')))", "time"),
+        (
+            "SELECT AS_TIMESTAMP_NTZ(TO_VARIANT(TO_TIMESTAMP_NTZ('2024-10-10 12:34:56')))",
+            "timestamp_ntz",
+        ),
+        (
+            "SELECT AS_TIMESTAMP_LTZ(TO_VARIANT(TO_TIMESTAMP_LTZ('2024-10-10 12:34:56')))",
+            "timestamp_ltz",
+        ),
+        (
+            "SELECT AS_TIMESTAMP_TZ(TO_VARIANT(TO_TIMESTAMP_TZ('2024-10-10 12:34:56 +00:00')))",
+            "timestamp_tz",
+        ),
+        ("SELECT AS_BINARY(TO_VARIANT(TO_BINARY('F0A5')))", "binary"),
+        (
+            "SELECT IS_DATE(TO_VARIANT(TO_DATE('2024-10-10')))",
+            "boolean",
+        ),
+    ] {
+        assert_eq!(h.wire_type(sql).await, expected, "{sql}");
+    }
+
+    h.rows("CREATE TABLE typed_variants (id INTEGER, v VARIANT)")
+        .await;
+    h.rows(
+        "INSERT INTO typed_variants \
+         SELECT 1, TO_VARIANT(TO_DATE('2024-02-24'))",
+    )
+    .await;
+    assert_eq!(
+        h.rows("SELECT IS_DATE(v), AS_DATE(v), TYPEOF(v), v FROM typed_variants")
+            .await,
+        vec![vec![
+            "true".to_string(),
+            "2024-02-24".to_string(),
+            "DATE".to_string(),
+            "\"2024-02-24\"".to_string(),
+        ]]
+    );
+}

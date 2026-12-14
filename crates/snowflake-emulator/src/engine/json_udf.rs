@@ -59,16 +59,31 @@ pub enum JsonFunction {
     AsObject,
     AsArray,
     AsVarchar,
+    AsChar,
     AsBoolean,
     AsInteger,
     AsDouble,
     AsReal,
+    AsDate,
+    AsTime,
+    AsTimestampNtz,
+    AsTimestampLtz,
+    AsTimestampTz,
+    AsBinary,
     IsVarchar,
+    IsChar,
     IsNumber,
     IsInteger,
     IsDecimal,
     IsDouble,
     IsBoolean,
+    IsDate,
+    IsDateValue,
+    IsTime,
+    IsTimestampNtz,
+    IsTimestampLtz,
+    IsTimestampTz,
+    IsBinary,
     ToArray,
     ToObject,
     Get,
@@ -130,16 +145,31 @@ impl JsonFunction {
             Self::AsObject => "as_object",
             Self::AsArray => "as_array",
             Self::AsVarchar => "as_varchar",
+            Self::AsChar => "as_char",
             Self::AsBoolean => "as_boolean",
             Self::AsInteger => "as_integer",
             Self::AsDouble => "as_double",
             Self::AsReal => "as_real",
+            Self::AsDate => "as_date",
+            Self::AsTime => "as_time",
+            Self::AsTimestampNtz => "as_timestamp_ntz",
+            Self::AsTimestampLtz => "as_timestamp_ltz",
+            Self::AsTimestampTz => "as_timestamp_tz",
+            Self::AsBinary => "as_binary",
             Self::IsVarchar => "is_varchar",
+            Self::IsChar => "is_char",
             Self::IsNumber => "is_number",
             Self::IsInteger => "is_integer",
             Self::IsDecimal => "is_decimal",
             Self::IsDouble => "is_double",
             Self::IsBoolean => "is_boolean",
+            Self::IsDate => "is_date",
+            Self::IsDateValue => "is_date_value",
+            Self::IsTime => "is_time",
+            Self::IsTimestampNtz => "is_timestamp_ntz",
+            Self::IsTimestampLtz => "is_timestamp_ltz",
+            Self::IsTimestampTz => "is_timestamp_tz",
+            Self::IsBinary => "is_binary",
             Self::ToArray => "to_array",
             Self::ToObject => "to_object",
             Self::Get => "get",
@@ -225,6 +255,15 @@ pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
         "sf_flat_value" | "sf_flat_this" => SnowflakeType::Variant,
         "sf_flat_seq" | "sf_flat_index" => SnowflakeType::Integer,
         "sf_flat_key" | "sf_flat_path" => SnowflakeType::Text { length: None },
+        "as_varchar" | "as_char" => SnowflakeType::Text { length: None },
+        "as_date" => SnowflakeType::Date,
+        "as_time" => SnowflakeType::Time { precision: 9 },
+        "as_timestamp_ntz" => SnowflakeType::TimestampNtz { precision: 9 },
+        "as_timestamp_ltz" => SnowflakeType::TimestampLtz { precision: 9 },
+        "as_timestamp_tz" => SnowflakeType::TimestampTz { precision: 9 },
+        "as_binary" => SnowflakeType::Binary { length: None },
+        "is_date" | "is_date_value" | "is_time" | "is_timestamp_ntz" | "is_timestamp_ltz"
+        | "is_timestamp_tz" | "is_binary" | "is_char" => SnowflakeType::Boolean,
         _ => return None,
     })
 }
@@ -320,11 +359,19 @@ impl ScalarUDFImpl for JsonUdf {
             | JsonFunction::IsArray
             | JsonFunction::IsNullValue
             | JsonFunction::IsVarchar
+            | JsonFunction::IsChar
             | JsonFunction::IsNumber
             | JsonFunction::IsInteger
             | JsonFunction::IsDecimal
             | JsonFunction::IsDouble
             | JsonFunction::IsBoolean
+            | JsonFunction::IsDate
+            | JsonFunction::IsDateValue
+            | JsonFunction::IsTime
+            | JsonFunction::IsTimestampNtz
+            | JsonFunction::IsTimestampLtz
+            | JsonFunction::IsTimestampTz
+            | JsonFunction::IsBinary
             | JsonFunction::JsonEq => DataType::Boolean,
             JsonFunction::CastNumber => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             JsonFunction::CastDecimal => {
@@ -352,6 +399,19 @@ impl ScalarUDFImpl for JsonUdf {
             // all 38 digits; `Int64` would silently drop the top half.
             JsonFunction::AsInteger => DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
             JsonFunction::AsDouble | JsonFunction::AsReal => DataType::Float64,
+            JsonFunction::AsVarchar | JsonFunction::AsChar => DataType::Utf8,
+            JsonFunction::AsDate => DataType::Date32,
+            JsonFunction::AsTime => {
+                DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond)
+            }
+            JsonFunction::AsTimestampNtz => {
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)
+            }
+            JsonFunction::AsTimestampLtz | JsonFunction::AsTimestampTz => DataType::Timestamp(
+                datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                Some("UTC".into()),
+            ),
+            JsonFunction::AsBinary => DataType::Binary,
             // Hex text whose lexicographic order is Snowflake's VARIANT order.
             // Text rather than `Binary` because DataFusion refuses a *range*
             // frame over `Binary` ("Cannot run range queries on datatype:
@@ -376,16 +436,24 @@ impl ScalarUDFImpl for JsonUdf {
             | JsonFunction::IsArray
             | JsonFunction::IsNullValue
             | JsonFunction::IsVarchar
+            | JsonFunction::IsChar
             | JsonFunction::IsNumber
             | JsonFunction::IsInteger
             | JsonFunction::IsDecimal
             | JsonFunction::IsDouble
-            | JsonFunction::IsBoolean => {
+            | JsonFunction::IsBoolean
+            | JsonFunction::IsDate
+            | JsonFunction::IsDateValue
+            | JsonFunction::IsTime
+            | JsonFunction::IsTimestampNtz
+            | JsonFunction::IsTimestampLtz
+            | JsonFunction::IsTimestampTz
+            | JsonFunction::IsBinary => {
                 let parsed = parse_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for value in parsed {
                     output.push(value.map(|value| match self.function {
-                        JsonFunction::IsVarchar => {
+                        JsonFunction::IsVarchar | JsonFunction::IsChar => {
                             matches!(value, serde_json::Value::String(_))
                         }
                         JsonFunction::IsNumber => value.is_number(),
@@ -404,6 +472,19 @@ impl ScalarUDFImpl for JsonUdf {
                         JsonFunction::IsBoolean => value.is_boolean(),
                         JsonFunction::IsObject => value.is_object(),
                         JsonFunction::IsArray => value.is_array(),
+                        JsonFunction::IsDate | JsonFunction::IsDateValue => {
+                            has_variant_tag(&value, json::VariantTag::Date)
+                        }
+                        JsonFunction::IsTime => has_variant_tag(&value, json::VariantTag::Time),
+                        JsonFunction::IsTimestampNtz => {
+                            has_variant_tag(&value, json::VariantTag::TimestampNtz)
+                        }
+                        // `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` share one Arrow type,
+                        // so one tag answers both predicates.
+                        JsonFunction::IsTimestampLtz | JsonFunction::IsTimestampTz => {
+                            has_variant_tag(&value, json::VariantTag::TimestampTz)
+                        }
+                        JsonFunction::IsBinary => has_variant_tag(&value, json::VariantTag::Binary),
                         _ => value.is_null(),
                     }));
                 }
@@ -472,11 +553,16 @@ impl ScalarUDFImpl for JsonUdf {
             JsonFunction::ToJson => {
                 let mut output = Vec::with_capacity(length);
                 for index in 0..length {
-                    output.push(
-                        lenient_document(&arrays[0], index)
-                            .map(|value| emit(&value))
-                            .transpose()?,
-                    );
+                    // Parse a stored variant document first: a string variant is
+                    // already JSON text, and a typed scalar carries an internal
+                    // tag that the VARCHAR result must not show. Plain text that
+                    // is not a document keeps the lenient string fallback.
+                    let document = strict_document(&arrays[0], index)
+                        .ok()
+                        .flatten()
+                        .or_else(|| lenient_document(&arrays[0], index))
+                        .map(|value| json::untag(&value));
+                    output.push(document.map(|value| emit(&value)).transpose()?);
                 }
                 Ok(text_array(output))
             }
@@ -598,7 +684,7 @@ impl ScalarUDFImpl for JsonUdf {
                 }
                 Ok(text_array(output))
             }
-            JsonFunction::AsVarchar => {
+            JsonFunction::AsVarchar | JsonFunction::AsChar => {
                 let parsed = canonical_arguments(&arrays[0], length);
                 let mut output = Vec::with_capacity(length);
                 for value in parsed {
@@ -606,11 +692,89 @@ impl ScalarUDFImpl for JsonUdf {
                     // or container is a type mismatch and yields NULL
                     // [docs: `functions/as_char-varchar`].
                     output.push(match value {
-                        Some(Value::String(text)) => Some(text),
+                        Some(Value::String(text)) => {
+                            // A tagged scalar (DATE/TIME/...) is not a VARCHAR,
+                            // even though its storage is a JSON string.
+                            json::split_tagged(&text).is_none().then_some(text)
+                        }
                         _ => None,
                     });
                 }
                 Ok(text_array(output))
+            }
+            JsonFunction::AsDate
+            | JsonFunction::AsTime
+            | JsonFunction::AsTimestampNtz
+            | JsonFunction::AsTimestampLtz
+            | JsonFunction::AsTimestampTz
+            | JsonFunction::AsBinary => {
+                let parsed = canonical_arguments(&arrays[0], length);
+                let mut dates = Vec::with_capacity(length);
+                let mut times = Vec::with_capacity(length);
+                let mut timestamps = Vec::with_capacity(length);
+                let mut binaries: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
+                for value in parsed {
+                    let tagged = value.as_ref().and_then(|value| match value {
+                        Value::String(text) => json::split_tagged(text),
+                        _ => None,
+                    });
+                    match self.function {
+                        JsonFunction::AsDate => dates.push(match tagged {
+                            Some((json::VariantTag::Date, payload)) => tagged_scalar_value(payload)
+                                .and_then(|argument| date_value(&argument).ok().flatten()),
+                            _ => None,
+                        }),
+                        JsonFunction::AsTime => times.push(match tagged {
+                            Some((json::VariantTag::Time, payload)) => tagged_scalar_value(payload)
+                                .and_then(|argument| time_value(&argument).ok().flatten()),
+                            _ => None,
+                        }),
+                        JsonFunction::AsTimestampNtz => timestamps.push(match tagged {
+                            Some((json::VariantTag::TimestampNtz, payload)) => {
+                                tagged_scalar_value(payload)
+                                    .and_then(|argument| timestamp_value(&argument).ok().flatten())
+                            }
+                            _ => None,
+                        }),
+                        // One stored timestamp tag backs both zone-bearing
+                        // types because Arrow collapses LTZ and TZ.
+                        JsonFunction::AsTimestampLtz | JsonFunction::AsTimestampTz => timestamps
+                            .push(match tagged {
+                                Some((json::VariantTag::TimestampTz, payload)) => {
+                                    tagged_scalar_value(payload).and_then(|argument| {
+                                        timestamp_value(&argument).ok().flatten()
+                                    })
+                                }
+                                _ => None,
+                            }),
+                        JsonFunction::AsBinary => binaries.push(match tagged {
+                            Some((json::VariantTag::Binary, payload)) => hex::decode(payload).ok(),
+                            _ => None,
+                        }),
+                        _ => unreachable!("matched the AS_* family above"),
+                    }
+                }
+                let array: ArrayRef = match self.function {
+                    JsonFunction::AsDate => {
+                        Arc::new(datafusion::arrow::array::Date32Array::from(dates))
+                    }
+                    JsonFunction::AsTime => {
+                        Arc::new(datafusion::arrow::array::Time64NanosecondArray::from(times))
+                    }
+                    JsonFunction::AsBinary => {
+                        let slices: Vec<Option<&[u8]>> =
+                            binaries.iter().map(|bytes| bytes.as_deref()).collect();
+                        Arc::new(datafusion::arrow::array::BinaryArray::from(slices))
+                    }
+                    JsonFunction::AsTimestampLtz | JsonFunction::AsTimestampTz => Arc::new(
+                        datafusion::arrow::array::TimestampMicrosecondArray::from(timestamps)
+                            .with_timezone("UTC"),
+                    ),
+                    _ => Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(
+                        timestamps,
+                    )),
+                };
+                Ok(ColumnarValue::Array(array))
             }
             JsonFunction::AsBoolean
             | JsonFunction::AsInteger
@@ -1424,13 +1588,173 @@ fn native_value(array: &ArrayRef, row: usize) -> Option<Value> {
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return None;
     }
-    match array.data_type() {
-        DataType::Boolean => boolean_argument(array, row).map(Value::Bool),
-        _ => {
-            let text = array_value_to_string(array, row).ok()?;
-            Some(json::try_parse(&text).unwrap_or(Value::String(text)))
-        }
+    if matches!(array.data_type(), DataType::Boolean) {
+        return boolean_argument(array, row).map(Value::Bool);
     }
+    if let Some((tag, payload)) = typed_payload(array, row) {
+        return Some(Value::String(json::tagged_string(tag, &payload)));
+    }
+    let text = array_value_to_string(array, row).ok()?;
+    Some(json::try_parse(&text).unwrap_or(Value::String(text)))
+}
+
+/// The cast-derived tag and text payload of a typed SQL value wrapped as a
+/// VARIANT. The tags follow the Arrow types the engine uses, which collapse
+/// `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` onto one zone-bearing timestamp.
+fn typed_payload(array: &ArrayRef, row: usize) -> Option<(json::VariantTag, String)> {
+    match array.data_type() {
+        DataType::Date32 | DataType::Date64 => {
+            Some((json::VariantTag::Date, date_payload(array, row)?))
+        }
+        DataType::Time32(_) | DataType::Time64(_) => {
+            Some((json::VariantTag::Time, time_payload(array, row)?))
+        }
+        DataType::Timestamp(_, timezone) => {
+            let tag = if timezone.is_some() {
+                json::VariantTag::TimestampTz
+            } else {
+                json::VariantTag::TimestampNtz
+            };
+            Some((tag, timestamp_payload(array, row)?))
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            Some((json::VariantTag::Binary, binary_payload(array, row)?))
+        }
+        _ => None,
+    }
+}
+
+fn date_payload(array: &ArrayRef, row: usize) -> Option<String> {
+    let days = if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Date32Array>()
+    {
+        i64::from(values.value(row))
+    } else {
+        array
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Date64Array>()?
+            .value(row)
+            .div_euclid(86_400_000)
+    };
+    let date = chrono::DateTime::from_timestamp(days * 86_400, 0)?.date_naive();
+    Some(date.format("%Y-%m-%d").to_string())
+}
+
+fn time_payload(array: &ArrayRef, row: usize) -> Option<String> {
+    let nanos = if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time64NanosecondArray>()
+    {
+        i128::from(values.value(row))
+    } else if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time64MicrosecondArray>()
+    {
+        i128::from(values.value(row)) * 1_000
+    } else if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time32SecondArray>()
+    {
+        i128::from(values.value(row)) * 1_000_000_000
+    } else {
+        i128::from(
+            array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Time32MillisecondArray>()?
+                .value(row),
+        ) * 1_000_000
+    };
+    let seconds = u32::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
+    let fraction = u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?;
+    let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(seconds, fraction)?;
+    Some(format_time(time))
+}
+
+fn format_time(time: chrono::NaiveTime) -> String {
+    use chrono::Timelike;
+    let base = time.format("%H:%M:%S").to_string();
+    let nanos = time.nanosecond();
+    if nanos == 0 {
+        base
+    } else {
+        let digits = format!("{nanos:09}");
+        format!("{base}.{}", digits.trim_end_matches('0'))
+    }
+}
+
+fn timestamp_payload(array: &ArrayRef, row: usize) -> Option<String> {
+    use datafusion::arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    use datafusion::arrow::datatypes::TimeUnit;
+    let (value, unit_nanos) = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => (
+            array
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()?
+                .value(row),
+            1_000_000_000i128,
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => (
+            array
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()?
+                .value(row),
+            1_000_000i128,
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => (
+            array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()?
+                .value(row),
+            1_000i128,
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => (
+            array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()?
+                .value(row),
+            1i128,
+        ),
+        _ => return None,
+    };
+    let total = i128::from(value) * unit_nanos;
+    let seconds = i64::try_from(total.div_euclid(1_000_000_000)).ok()?;
+    let nanos = u32::try_from(total.rem_euclid(1_000_000_000)).ok()?;
+    let naive = chrono::DateTime::from_timestamp(seconds, nanos)?.naive_utc();
+    use chrono::Timelike;
+    let base = naive.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fraction = naive.nanosecond();
+    if fraction == 0 {
+        Some(base)
+    } else {
+        let digits = format!("{fraction:09}");
+        Some(format!("{base}.{}", digits.trim_end_matches('0')))
+    }
+}
+
+fn binary_payload(array: &ArrayRef, row: usize) -> Option<String> {
+    if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+    {
+        return Some(hex::encode_upper(values.value(row)));
+    }
+    if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::LargeBinaryArray>()
+    {
+        return Some(hex::encode_upper(values.value(row)));
+    }
+    if let Some(values) = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BinaryViewArray>()
+    {
+        return Some(hex::encode_upper(values.value(row)));
+    }
+    None
 }
 
 fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
@@ -1497,7 +1821,7 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
     if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
         return Ok(None);
     }
-    let raw = text_at(array, row).unwrap_or_default();
+    let mut raw = text_at(array, row).unwrap_or_default();
     let Some(document) = json::try_parse(&raw) else {
         // Not a document: a plain string, which the casts read as text.
         return Ok(Some(VariantArgument {
@@ -1507,12 +1831,33 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
     };
     let value = match document {
         Value::Null => VariantValue::Null,
-        Value::String(text) => VariantValue::Text(text),
+        Value::String(text) => match json::split_tagged(&text) {
+            Some((_, payload)) => {
+                let payload = payload.to_string();
+                raw = payload.clone();
+                VariantValue::Text(payload)
+            }
+            None => VariantValue::Text(text),
+        },
         Value::Number(number) => VariantValue::Number(number.to_string()),
         Value::Bool(value) => VariantValue::Bool(value),
         Value::Object(_) | Value::Array(_) => VariantValue::Container,
     };
     Ok(Some(VariantArgument { value, raw }))
+}
+
+fn has_variant_tag(value: &Value, wanted: json::VariantTag) -> bool {
+    matches!(
+        value,
+        Value::String(text) if json::split_tagged(text).is_some_and(|(tag, _)| tag == wanted)
+    )
+}
+
+fn tagged_scalar_value(payload: &str) -> Option<VariantArgument> {
+    Some(VariantArgument {
+        value: VariantValue::Text(payload.to_string()),
+        raw: payload.to_string(),
+    })
 }
 
 /// One row of a `CAST`/`TRY_CAST` pair: a failing `TRY_CAST` row is NULL rather
@@ -2203,11 +2548,19 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::TypeOf,
         JsonFunction::IsObject,
         JsonFunction::IsVarchar,
+        JsonFunction::IsChar,
         JsonFunction::IsNumber,
         JsonFunction::IsInteger,
         JsonFunction::IsDecimal,
         JsonFunction::IsDouble,
         JsonFunction::IsBoolean,
+        JsonFunction::IsDate,
+        JsonFunction::IsDateValue,
+        JsonFunction::IsTime,
+        JsonFunction::IsTimestampNtz,
+        JsonFunction::IsTimestampLtz,
+        JsonFunction::IsTimestampTz,
+        JsonFunction::IsBinary,
         JsonFunction::IsArray,
         JsonFunction::IsNullValue,
         JsonFunction::StripNullValue,
@@ -2217,10 +2570,17 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::AsObject,
         JsonFunction::AsArray,
         JsonFunction::AsVarchar,
+        JsonFunction::AsChar,
         JsonFunction::AsBoolean,
         JsonFunction::AsInteger,
         JsonFunction::AsDouble,
         JsonFunction::AsReal,
+        JsonFunction::AsDate,
+        JsonFunction::AsTime,
+        JsonFunction::AsTimestampNtz,
+        JsonFunction::AsTimestampLtz,
+        JsonFunction::AsTimestampTz,
+        JsonFunction::AsBinary,
         JsonFunction::ToArray,
         JsonFunction::ToObject,
         JsonFunction::Get,

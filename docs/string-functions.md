@@ -417,9 +417,11 @@ is a decision, and one that is not is a bug waiting to be reported.
     so a typed error cannot survive `INSERT … SELECT`; the 100078 mapping there
     falls back to Snowflake's own message, pinned by a wire test. Fixing it means
     owning the write execution instead of delegating to the Delta provider.
-21. `IS_DATE`/`IS_TIME`/`IS_TIMESTAMP_*` are not implemented: a value stored in a
-    `VARIANT` is JSON text here, so the SQL type it arrived with is not
-    recoverable. The `IS_*` family covers the shapes JSON can represent.
+21. The typed `IS_*`/`AS_*` family over `VARIANT` reads the cast-derived type
+    tag and does not convert between tags; `TIMESTAMP_LTZ` and `TIMESTAMP_TZ`
+    share one tag (and one Arrow type), so both predicates answer alike and
+    `TYPEOF` reports `TIMESTAMP_TZ`. An untagged JSON string is never typed.
+    See `docs/semi-structured-types.md`.
 22. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
     format specifications (`{:…}`) are rejected rather than ignored.
 23. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH

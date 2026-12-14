@@ -1081,6 +1081,7 @@ fn boolean_function(name: &str) -> bool {
             | "IS_DECIMAL"
             | "IS_DOUBLE"
             | "IS_DATE"
+            | "IS_DATE_VALUE"
             | "IS_TIME"
             | "IS_TIMESTAMP_LTZ"
             | "IS_TIMESTAMP_NTZ"

@@ -42,6 +42,94 @@ pub enum NumberKind {
 /// `VARIANT`/`OBJECT`/`ARRAY` limit).
 pub const MAX_DOCUMENT_BYTES: usize = 134_217_728;
 
+/// The non-JSON type carried by a typed VARIANT scalar.
+///
+/// A VARIANT stores canonical JSON text, which has no spelling for a DATE,
+/// TIME, TIMESTAMP or BINARY value. `to_variant` therefore tags those values
+/// as a JSON string with a private prefix, and the tag is removed at every
+/// display boundary, so a client still sees the ordinary JSON string. The tag
+/// is derived from the Arrow type of the wrapped value; `TIMESTAMP_LTZ` and
+/// `TIMESTAMP_TZ` share one Arrow type here, so both encode as `TimestampTz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantTag {
+    Date,
+    Time,
+    TimestampNtz,
+    TimestampTz,
+    Binary,
+}
+
+impl VariantTag {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Date => "DATE",
+            Self::Time => "TIME",
+            Self::TimestampNtz => "TIMESTAMP_NTZ",
+            Self::TimestampTz => "TIMESTAMP_TZ",
+            Self::Binary => "BINARY",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "DATE" => Self::Date,
+            "TIME" => Self::Time,
+            "TIMESTAMP_NTZ" => Self::TimestampNtz,
+            "TIMESTAMP_TZ" => Self::TimestampTz,
+            "BINARY" => Self::Binary,
+            _ => return None,
+        })
+    }
+}
+
+const VARIANT_TAG_PREFIX: &str = "\u{1}sf-variant:";
+const VARIANT_TAG_SEPARATOR: char = '\u{2}';
+
+/// The stored string content of a tagged VARIANT scalar.
+pub fn tagged_string(tag: VariantTag, payload: &str) -> String {
+    format!(
+        "{VARIANT_TAG_PREFIX}{}{VARIANT_TAG_SEPARATOR}{payload}",
+        tag.name()
+    )
+}
+
+/// Split a stored tag off a VARIANT scalar's text, if it carries one.
+pub fn split_tagged(text: &str) -> Option<(VariantTag, &str)> {
+    let rest = text.strip_prefix(VARIANT_TAG_PREFIX)?;
+    let (name, payload) = rest.split_once(VARIANT_TAG_SEPARATOR)?;
+    Some((VariantTag::from_name(name)?, payload))
+}
+
+/// Drop every tag from a parsed document, replacing a tagged scalar with its
+/// plain JSON string so display and `TO_JSON` see the value Snowflake shows.
+pub fn untag(value: &Value) -> Value {
+    match value {
+        Value::String(text) => match split_tagged(text) {
+            Some((_, payload)) => Value::String(payload.to_string()),
+            None => value.clone(),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(untag).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), untag(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Canonical JSON text with internal type tags removed, for a value leaving the
+/// engine (wire response, Arrow encoding, or an engine-level test read).
+pub fn display_text(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => canonical(&untag(&value)),
+        Err(_) => match split_tagged(text) {
+            Some((_, payload)) => payload.to_string(),
+            None => text.to_string(),
+        },
+    }
+}
+
 /// Parse JSON text into a value, rejecting duplicate object keys.
 pub fn parse(text: &str) -> Result<Value, EmulatorError> {
     reject_duplicate_keys(text)?;
@@ -283,7 +371,10 @@ pub fn type_name(value: &Value) -> &'static str {
             Some(NumberKind::Double) => "DOUBLE",
             None => "VARCHAR",
         },
-        Value::String(_) => "VARCHAR",
+        Value::String(text) => match split_tagged(text) {
+            Some((tag, _)) => tag.name(),
+            None => "VARCHAR",
+        },
         Value::Array(_) => "ARRAY",
         Value::Object(_) => "OBJECT",
     }
@@ -293,7 +384,10 @@ pub fn type_name(value: &Value) -> &'static str {
 /// loses its quotes, everything else keeps the canonical document text.
 pub fn text_value(value: &Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => match split_tagged(text) {
+            Some((_, payload)) => payload.to_string(),
+            None => text.clone(),
+        },
         other => canonical(other),
     }
 }
@@ -667,5 +761,26 @@ mod tests {
         // With a trailing zero the value does change, and still fits the guard.
         let input = format!("0.{zeros}10");
         assert_eq!(canonicalise_numbers(&input), format!("0.{zeros}1"));
+    }
+
+    #[test]
+    fn typed_variant_tags_round_trip_and_display_unwraps() {
+        let tagged = tagged_string(VariantTag::Date, "2024-10-10");
+        assert_eq!(
+            split_tagged(&tagged),
+            Some((VariantTag::Date, "2024-10-10"))
+        );
+        assert_eq!(split_tagged("2024-10-10"), None);
+        let value = Value::Object(
+            [("d".to_string(), Value::String(tagged))]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            type_name(&Value::String(tagged_string(VariantTag::Time, "12:00:00"))),
+            "TIME"
+        );
+        assert_eq!(display_text(&canonical(&value)), r#"{"d":"2024-10-10"}"#);
+        assert_eq!(text_value(&value["d"]), "2024-10-10");
     }
 }

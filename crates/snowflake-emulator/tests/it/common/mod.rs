@@ -162,13 +162,24 @@ pub fn rows(result: &QueryResult) -> Vec<Vec<String>> {
         for row in 0..batch.num_rows() {
             let mut values = Vec::with_capacity(batch.num_columns());
             for column in 0..batch.num_columns() {
-                values.push(
-                    datafusion::arrow::util::display::array_value_to_string(
-                        batch.column(column),
-                        row,
-                    )
-                    .unwrap_or_default(),
-                );
+                let mut text = datafusion::arrow::util::display::array_value_to_string(
+                    batch.column(column),
+                    row,
+                )
+                .unwrap_or_default();
+                // The in-process harness reads the engine's Arrow batch
+                // directly, while a client reads the wire encoding; both show
+                // the variant value without its internal type tag.
+                if matches!(
+                    result
+                        .columns
+                        .get(column)
+                        .map(|column| column.wire_type.as_str()),
+                    Some("variant" | "object" | "array")
+                ) {
+                    text = snowflake_emulator::model::json::display_text(&text);
+                }
+                values.push(text);
             }
             rows.push(values);
         }

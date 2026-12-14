@@ -278,7 +278,9 @@ SELECT src['salesperson']['name']  FROM car_sales;
 | `CHECK_JSON(expr)` | → `VARCHAR` | NULL for a valid document and for SQL NULL, otherwise the parser's message. A VARIANT that holds a *string* is checked by content, which is what the docs' example table shows [docs: `functions/check_json`]. |
 | `GET_IGNORE_CASE(obj, field_name)` | → `VARIANT` | Case-insensitive `GET` on an object; an empty `field_name` raises. |
 | `AS_BOOLEAN` / `AS_INTEGER` / `AS_DOUBLE` / `AS_REAL` | strict cast | The VARIANT must already hold that type — an INTEGER is *not* a DOUBLE (`IS_*` widens, `AS_*` does not) — so a mismatch returns NULL rather than an error [docs: `functions/as`]. `AS_INTEGER` is `NUMBER(38,0)` and raises past 38 digits, because a JSON integer can hold all of them. |
-| `AS_OBJECT` / `AS_ARRAY` / `AS_VARCHAR` | strict cast | Only a value of the matching type converts: `AS_VARCHAR` accepts the VARCHAR type alone (a JSON null, number or container yields NULL), and a VARCHAR argument stays a string, so `AS_OBJECT('{"a":1}')` is NULL. |
+| `AS_OBJECT` / `AS_ARRAY` / `AS_VARCHAR` / `AS_CHAR` | strict cast | Only a value of the matching type converts: `AS_VARCHAR`/`AS_CHAR` accept the VARCHAR type alone (a JSON null, number, container or tagged typed scalar yields NULL), and a VARCHAR argument stays a string, so `AS_OBJECT('{"a":1}')` is NULL. |
+| `AS_DATE` / `AS_TIME` / `AS_TIMESTAMP_NTZ` / `AS_TIMESTAMP_LTZ` / `AS_TIMESTAMP_TZ` / `AS_BINARY` | strict cast | Only the matching tagged VARIANT scalar converts; a mismatch or SQL NULL yields NULL [docs: `functions/as_date`, `functions/as_time`, `functions/as_timestamp`, `functions/as_binary`]. `AS_TIMESTAMP_LTZ` and `AS_TIMESTAMP_TZ` share one tag. |
+| `IS_DATE` / `IS_DATE_VALUE` / `IS_TIME` / `IS_TIMESTAMP_NTZ` / `IS_TIMESTAMP_LTZ` / `IS_TIMESTAMP_TZ` / `IS_BINARY` / `IS_CHAR` | predicate | TRUE only for the matching stored tag (or the JSON type for the untyped predicates); SQL NULL yields NULL and a JSON null yields FALSE [docs: `functions/is_date-value`, `functions/is_time`, `functions/is_timestamp`, `functions/is_binary`]. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
 
 ### Array functions (`engine/array_udf.rs`)
@@ -426,7 +428,8 @@ keys via `OBJECT_CONSTRUCT` are undocumented [open].
 ### `TYPEOF` strings [docs: `functions/typeof#examples`]
 
 `NULL_VALUE` (JSON null), `NULL` (SQL null), `BOOLEAN`, `INTEGER`, `DECIMAL`,
-`DOUBLE`, `VARCHAR`, `ARRAY`, `OBJECT`, `TIMESTAMP_NTZ`.
+`DOUBLE`, `VARCHAR`, `ARRAY`, `OBJECT`, `TIMESTAMP_NTZ`, and the tagged types
+`DATE`, `TIME`, `TIMESTAMP_TZ`, `BINARY` (see §10).
 
 Number rendering inside a VARIANT: DOUBLEs print scientifically
 (`1.230000000000000e+00`), DECIMAL/INTEGER print plainly (`3.14`, `4`, `-17`).
@@ -584,6 +587,20 @@ never rely on it alone.
     is a cast error, as live's is (`1::DATE`), and the string converts by the
     DATE rules — a timestamp keeps its date part and an integer string is an
     epoch reading.
+13. A typed scalar inside a `VARIANT` is stored as a JSON string carrying an
+    internal tag (`model::json::VariantTag`), derived from the wrapped value's
+    Arrow type: `DATE`, `TIME`, `TIMESTAMP_NTZ`, `TIMESTAMP_TZ` or `BINARY`.
+    The tag is removed at the wire and Arrow display boundary, so a client sees
+    the ordinary JSON string (`"2024-10-10"`), and an untagged JSON string is
+    always `VARCHAR`. `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` collapse onto the one
+    zone-bearing Arrow timestamp type, so both encode as `TIMESTAMP_TZ`: both
+    `IS_TIMESTAMP_LTZ`/`IS_TIMESTAMP_TZ` predicates answer alike, both
+    `AS_TIMESTAMP_LTZ`/`AS_TIMESTAMP_TZ` casts match, `TYPEOF` reports
+    `TIMESTAMP_TZ` for either, and the variant tag does not keep the per-row
+    offset a `TIMESTAMP_TZ` column has. Existing untagged `VARIANT` columns
+    must be recreated; the representation note at the top permits that. The
+    untyped predicates widen as before, while the typed `AS_*` family follows
+    the strict matching-tag rule.
 
 ## 11. Open questions, as answered by a live probe
 
@@ -640,6 +657,7 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | pytest | `FLATTEN` : `LATERAL FLATTEN(input => t.obj)`, `OUTER => TRUE`, `PATH => 'a'`, chained two-level flatten |
 | Rust (`array_functions.rs`) | Write-time conversion of a semi-structured value into `VARCHAR`/`NUMBER`/`INTEGER`/`DOUBLE`/`BOOLEAN`/`DATE`/`TIME`/`TIMESTAMP_NTZ`, the JSON-null and document cases, the `100078` length guard, and the `002023` refusal of `OBJECT`/`ARRAY`/`BINARY` targets |
 | Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
+| Rust (`array_functions.rs`) | Typed VARIANT tags: `IS_DATE`/`IS_DATE_VALUE`/`IS_TIME`/`IS_TIMESTAMP_*`/`IS_BINARY`, strict `AS_*` casts and `AS_CHAR`, `TYPEOF`, SQL NULL, mismatch NULL, nested tags and a table round trip |
 | Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column, a wildcard and a `FLATTEN` row (both spellings), and a qualifier deciding a same-named column of two relations |
 | Rust (`array_functions.rs`) | `100071 (22000)` for every target type a variant cannot be read as, the JSON-null and boolean/epoch cases, and the offset a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` write keeps |
 | Rust (`functions.rs`) | A variant string to DATE through `::DATE`, `TO_DATE`/`DATE` and `TRY_TO_DATE`, including a timestamp string, an integer string, a JSON number and a JSON null, and the `001065` refusal of a variant-source `TRY_CAST` |
