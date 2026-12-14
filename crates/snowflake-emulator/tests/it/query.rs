@@ -3953,18 +3953,24 @@ async fn ordered_set_aggregates_have_a_window_form() {
         "a descending WITHIN GROUP reverses the element order"
     );
 
-    // "When this function is called as a window function, it does not support an
-    // ORDER BY clause within the OVER clause" nor explicit window frames.
-    for sql in [
-        "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) OVER (PARTITION BY g ORDER BY id) FROM grouped",
-        "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) \
-         OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM grouped",
+    // Live refuses the cumulative and sliding frames over LISTAGG with
+    // `002303`; an explicit frame also needs an `ORDER BY` (`002305`).
+    for (sql, expected) in [
+        (
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) OVER (PARTITION BY g ORDER BY id) FROM grouped",
+            "Cumulative window frame unsupported for function LISTAGG",
+        ),
+        (
+            "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY id) \
+             OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM grouped",
+            "Window frame requires an ORDER BY clause.",
+        ),
     ] {
         let error = harness
             .try_exec(sql)
             .await
             .expect_err("the window form takes PARTITION BY only");
-        assert!(error.to_string().contains("LISTAGG"), "{sql}: {error}");
+        assert!(error.to_string().contains(expected), "{sql}: {error}");
     }
 }
 
@@ -4285,9 +4291,9 @@ async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
         .exec("INSERT INTO reversed VALUES (1,'A',10),(2,'A',20)")
         .await;
 
-    // `functions/listagg` and `functions/hash_agg` both say the window form "does
-    // not support an ORDER BY clause within the OVER clause". Both names are
-    // replaced before the aggregate rules run, which is what rejects the clause.
+    // Both names are replaced before the aggregate rules run; the frame rule
+    // has to see through the internal names and answer live's cumulative-frame
+    // refusal with the documented function name.
     for (sql, name) in [
         (
             "SELECT LISTAGG(v, ',') OVER (PARTITION BY g ORDER BY id) FROM reversed",
@@ -4301,9 +4307,11 @@ async fn order_by_inside_over_is_rejected_for_the_renamed_aggregates() {
         let error = harness
             .try_exec(sql)
             .await
-            .expect_err("the window form takes no ORDER BY");
+            .expect_err("ORDER BY implies the cumulative default frame");
         assert!(
-            error.to_string().contains(name) && error.to_string().contains("ORDER BY"),
+            error.to_string().contains(&format!(
+                "Cumulative window frame unsupported for function {name}"
+            )),
             "{sql}: {error}"
         );
     }

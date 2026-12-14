@@ -586,6 +586,24 @@ impl Accumulator for CountIfAccumulator {
         Ok(())
     }
 
+    /// `COUNT_IF`'s running count is the SUM-like state: the rows leaving a
+    /// sliding frame decrement exactly the rows `update_batch` counted.
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let Some(condition) = values.first() else {
+            return Ok(());
+        };
+        for row in 0..condition.len() {
+            if cell_bool(condition, row)? == Some(true) {
+                self.count -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(ScalarValue::Int64(Some(self.count)))
     }

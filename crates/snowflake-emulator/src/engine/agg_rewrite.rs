@@ -13,9 +13,13 @@
 //!   argument is wrapped in `sf_agg_numeric`, which is a no-op for every other
 //!   type.
 //! - **Syntax the doc pages forbid.** `DISTINCT` on `MEDIAN`, `MODE`, `CORR`,
-//!   `COVAR_*`, `PERCENTILE_*` and `REGR_*`; an `ORDER BY` inside `OVER` for the
-//!   list in [`OVER_ORDER_FORBIDDEN`]; and `OVER` itself on the aggregates whose
-//!   pages document no window form.
+//!   `COVAR_*`, `PERCENTILE_*` and `REGR_*`; `OVER` itself on the aggregates
+//!   whose pages document no window form; and the window-frame forms live
+//!   rejects: a frame with no `ORDER BY` (`002305`), a `DISTINCT` aggregate
+//!   window with an order or a non-whole `ROWS` frame (`002336`), and a
+//!   cumulative or sliding frame over the whole-frame-only functions in
+//!   [`WHOLE_FRAME_ONLY`] (`002303`). A whole-partition frame still reaches the
+//!   planner and keeps DataFusion's single-pass accumulator.
 //!
 //! Like [`super::str_rewrite`], a projection this pass rewrites keeps the text the
 //! user wrote, so `cursor.description` reports `COUNT_IF(X > 1)` rather than the
@@ -27,7 +31,7 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query,
-    Statement, VisitMut, VisitorMut,
+    Statement, VisitMut, VisitorMut, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
 };
 
 use crate::error::EmulatorError;
@@ -98,16 +102,30 @@ const DISTINCT_FORBIDDEN: &[&str] = &[
     "REGR_SYY",
 ];
 
-/// "When this function is called as a window function, it does not support an
-/// ORDER BY clause within the OVER clause." (one bullet on each of these pages)
-const OVER_ORDER_FORBIDDEN: &[&str] = &[
+/// Functions whose window form accepts only the whole-partition frame. Live
+/// Snowflake answers a cumulative or sliding frame with
+/// `002303 (0A000) Cumulative/Sliding window frame unsupported for function X`;
+/// the whole-partition frame still works and keeps the single-pass accumulator.
+const WHOLE_FRAME_ONLY: &[&str] = &[
     "ANY_VALUE",
     "APPROX_COUNT_DISTINCT",
     "APPROX_PERCENTILE",
+    "APPROX_PERCENTILE_ACCUMULATE",
+    "APPROX_PERCENTILE_COMBINE",
+    "APPROX_PERCENTILE_ESTIMATE",
     "APPROX_TOP_K",
-    "DATASKETCHES_HLL",
-    "HLL",
+    "APPROX_TOP_K_ACCUMULATE",
+    "APPROX_TOP_K_COMBINE",
+    "APPROX_TOP_K_ESTIMATE",
+    "APPROXIMATE_JACCARD_INDEX",
+    "APPROXIMATE_SIMILARITY",
+    "ARRAY_SUM",
+    "ARRAY_UNION_AGG",
+    "ARRAY_UNIQUE_AGG",
     "BITAND_AGG",
+    "BITMAP_AND_AGG",
+    "BITMAP_CONSTRUCT_AGG",
+    "BITMAP_OR_AGG",
     "BITOR_AGG",
     "BITXOR_AGG",
     "BOOLAND_AGG",
@@ -116,10 +134,22 @@ const OVER_ORDER_FORBIDDEN: &[&str] = &[
     "CORR",
     "COVAR_POP",
     "COVAR_SAMP",
+    "DATASKETCHES_HLL",
+    "DATASKETCHES_HLL_ACCUMULATE",
+    "DATASKETCHES_HLL_COMBINE",
+    "DATASKETCHES_HLL_ESTIMATE",
     "HASH_AGG",
+    "HLL",
+    "HLL_ACCUMULATE",
+    "HLL_COMBINE",
+    "HLL_ESTIMATE",
+    "HLL_EXPORT",
+    "HLL_IMPORT",
     "KURTOSIS",
     "LISTAGG",
     "MEDIAN",
+    "MINHASH",
+    "MINHASH_COMBINE",
     "MODE",
     "OBJECT_AGG",
     "PERCENTILE_CONT",
@@ -282,12 +312,10 @@ fn numeric_arguments(name: &str) -> Option<&'static [usize]> {
 /// The documented spelling of a function that an earlier rewrite has already
 /// replaced with its internal name.
 ///
-/// The rules below are stated about the names the pages use, but
+/// The frame rule is stated about the names the pages use, but
 /// [`super::str_rewrite`] runs first and installs `sf_agg_listagg` for `LISTAGG`
-/// and `sf_codec_hash_agg` for `HASH_AGG`. Without this mapping their rules
-/// never fired: the visitor bailed out on the unknown name before reaching them,
-/// so `LISTAGG(x) OVER (PARTITION BY g ORDER BY y)` was accepted although
-/// `functions/listagg` says the window form has no `ORDER BY` in `OVER`.
+/// and `sf_codec_hash_agg` for `HASH_AGG`. Without this mapping the rule would
+/// neither fire nor name the documented function in live's `002303` error.
 fn documented_name(upper: &str) -> Option<&'static str> {
     Some(match upper {
         "SF_AGG_LISTAGG" => "LISTAGG",
@@ -305,13 +333,16 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     // `upper` is what the planner will resolve; `documented` is what the rules
     // and their messages talk about.
     let documented = documented_name(&upper).unwrap_or(upper.as_str());
-    if !is_known(&upper) && documented == upper {
-        return Ok(None);
-    }
     let distinct = matches!(
         &function.args,
         FunctionArguments::List(list) if list.duplicate_treatment.is_some()
     );
+    if function.over.is_some() {
+        check_window_frame(function, documented, distinct)?;
+    }
+    if !is_known(&upper) && documented == upper {
+        return Ok(None);
+    }
     if distinct && DISTINCT_FORBIDDEN.contains(&documented) {
         return Err(EmulatorError::Sql(format!(
             "SQL compilation error: {documented} does not support DISTINCT"
@@ -320,14 +351,6 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     if function.over.is_some() && AGGREGATE_ONLY.contains(&documented) {
         return Err(EmulatorError::Sql(format!(
             "SQL compilation error: {documented} cannot be used as a window function"
-        )));
-    }
-    if function.over.is_some()
-        && OVER_ORDER_FORBIDDEN.contains(&documented)
-        && over_has_order_by(function)
-    {
-        return Err(EmulatorError::Sql(format!(
-            "SQL compilation error: {documented} does not support an ORDER BY clause within the OVER clause"
         )));
     }
     let mut rewritten = function.clone();
@@ -359,7 +382,7 @@ fn is_known(upper: &str) -> bool {
         || numeric_arguments(upper).is_some()
         || DISTINCT_FORBIDDEN.contains(&upper)
         || AGGREGATE_ONLY.contains(&upper)
-        || OVER_ORDER_FORBIDDEN.contains(&upper)
+        || WHOLE_FRAME_ONLY.contains(&upper)
 }
 
 /// Wrap the listed arguments in `sf_agg_numeric`. Returns whether anything
@@ -401,17 +424,181 @@ fn first_argument_contains_aggregate(function: &Function) -> bool {
     contains_aggregate(expr)
 }
 
-fn over_has_order_by(function: &Function) -> bool {
-    use datafusion::sql::sqlparser::ast::WindowType;
-    let Some(window) = &function.over else {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Whole,
+    Cumulative,
+    Sliding,
+}
+
+/// How a window spec's frame behaves. Without an explicit frame the default is
+/// the whole partition when there is no `ORDER BY`, and the cumulative
+/// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` otherwise.
+fn window_frame_kind(frame: Option<&WindowFrame>, has_order_by: bool) -> FrameKind {
+    let Some(frame) = frame else {
+        return if has_order_by {
+            FrameKind::Cumulative
+        } else {
+            FrameKind::Whole
+        };
     };
-    let WindowType::WindowSpec(spec) = window else {
-        // `OVER window_name` is a named window; its ORDER BY is defined
-        // elsewhere, which this pass does not follow.
-        return false;
+    let start_unbounded = matches!(frame.start_bound, WindowFrameBound::Preceding(None));
+    let end_unbounded = matches!(
+        frame.end_bound.as_ref(),
+        Some(WindowFrameBound::Following(None))
+    );
+    if start_unbounded && end_unbounded {
+        FrameKind::Whole
+    } else if start_unbounded || end_unbounded {
+        FrameKind::Cumulative
+    } else {
+        FrameKind::Sliding
+    }
+}
+
+/// Whether the planner will accept these frame bounds. An invalid frame keeps
+/// its existing planning error (`Invalid window frame`) rather than a
+/// frame-kind error: live reports `002309` before any function support check.
+fn window_frame_is_valid(frame: &WindowFrame) -> bool {
+    use WindowFrameBound::{CurrentRow, Following, Preceding};
+    let end = match frame.end_bound.as_ref() {
+        Some(bound) => bound,
+        None => &CurrentRow,
     };
-    !spec.order_by.is_empty()
+    match (&frame.start_bound, end) {
+        (Following(None), _) => false,
+        (_, Preceding(None)) => false,
+        (Following(_), Preceding(_)) | (Following(_), CurrentRow) => false,
+        (CurrentRow, Preceding(_)) => false,
+        (Preceding(lhs), Preceding(rhs)) => match (
+            lhs.as_deref().and_then(literal_offset),
+            rhs.as_deref().and_then(literal_offset),
+        ) {
+            // `start` must not be closer to the current row than `end`.
+            (Some(start), Some(end)) => start >= end,
+            _ => true,
+        },
+        (Following(lhs), Following(rhs)) => match (
+            lhs.as_deref().and_then(literal_offset),
+            rhs.as_deref().and_then(literal_offset),
+        ) {
+            (Some(start), Some(end)) => start <= end,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn literal_offset(expr: &Expr) -> Option<i128> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    match &value.value {
+        datafusion::sql::sqlparser::ast::Value::Number(text, _) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn window_frame_error(
+    code: &'static str,
+    sql_state: &'static str,
+    message: String,
+) -> EmulatorError {
+    EmulatorError::Compile {
+        code,
+        sql_state,
+        message,
+    }
+}
+
+/// The window-frame rules live enforces before planning.
+///
+/// * An explicit frame needs an `ORDER BY` (`002305`).
+/// * `DISTINCT` cannot be combined with an order or a frame except the
+///   whole-partition `ROWS` frame (`002336`).
+/// * Functions in [`WHOLE_FRAME_ONLY`] refuse cumulative/sliding frames
+///   (`002303`); a whole-partition frame stays on the single-pass accumulator.
+fn check_window_frame(
+    function: &Function,
+    documented: &str,
+    distinct: bool,
+) -> Result<(), EmulatorError> {
+    let Some(WindowType::WindowSpec(spec)) = function.over.as_ref() else {
+        return Ok(());
+    };
+    if let Some(frame) = spec.window_frame.as_ref()
+        && !window_frame_is_valid(frame)
+    {
+        return Err(window_frame_error(
+            "002309",
+            "42601",
+            "Invalid window frame".to_string(),
+        ));
+    }
+    let has_order_by = !spec.order_by.is_empty();
+    if spec.window_frame.is_some() && !has_order_by {
+        return Err(window_frame_error(
+            "002305",
+            "42601",
+            "Window frame requires an ORDER BY clause.".to_string(),
+        ));
+    }
+    if distinct {
+        let whole_rows = spec.window_frame.as_ref().is_some_and(|frame| {
+            frame.units == WindowFrameUnits::Rows
+                && window_frame_kind(Some(frame), has_order_by) == FrameKind::Whole
+        });
+        if (has_order_by || spec.window_frame.is_some()) && !whole_rows {
+            return Err(window_frame_error(
+                "002336",
+                "42601",
+                "distinct cannot be used with a window frame or an order.".to_string(),
+            ));
+        }
+    }
+    if documented == "RATIO_TO_REPORT" {
+        // `ORDER BY` alone is syntax-only for RATIO_TO_REPORT (window_rewrite
+        // drops it), and live also accepts the explicit RANGE form of the
+        // default frame; every other explicit frame is refused like the
+        // whole-frame-only family.
+        let Some(frame) = spec.window_frame.as_ref() else {
+            return Ok(());
+        };
+        let default_range = frame.units == WindowFrameUnits::Range
+            && matches!(&frame.start_bound, WindowFrameBound::Preceding(None))
+            && matches!(
+                frame.end_bound.as_ref(),
+                None | Some(WindowFrameBound::CurrentRow)
+            );
+        if window_frame_kind(Some(frame), has_order_by) == FrameKind::Whole || default_range {
+            return Ok(());
+        }
+    }
+    if !WHOLE_FRAME_ONLY.contains(&documented) && documented != "RATIO_TO_REPORT" {
+        let whole_rows = spec.window_frame.as_ref().is_some_and(|frame| {
+            frame.units == WindowFrameUnits::Rows
+                && window_frame_kind(Some(frame), has_order_by) == FrameKind::Whole
+        });
+        if !function.within_group.is_empty() && has_order_by && !whole_rows {
+            return Err(window_frame_error(
+                "010059",
+                "0A000",
+                "WITHIN GROUP clause is not supported when the OVER clause contains an ORDER BY clause."
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let unsupported = match window_frame_kind(spec.window_frame.as_ref(), has_order_by) {
+        FrameKind::Whole => return Ok(()),
+        FrameKind::Cumulative => "Cumulative",
+        FrameKind::Sliding => "Sliding",
+    };
+    Err(window_frame_error(
+        "002303",
+        "0A000",
+        format!("{unsupported} window frame unsupported for function {documented}"),
+    ))
 }
 
 #[cfg(test)]
@@ -430,16 +617,15 @@ mod tests {
 
     #[test]
     fn the_rules_see_through_the_internal_names() {
-        // `str_rewrite` runs first and installs these names, so the rules above
-        // have to recognise them: `functions/listagg` and `functions/hash_agg`
-        // both say the window form has no ORDER BY in its OVER clause.
+        // `str_rewrite` runs first and installs these names, so the frame rule
+        // has to recognise them and name the documented function in its error.
         assert_eq!(
             error("SELECT LISTAGG(v, ',') OVER (PARTITION BY g ORDER BY id) FROM t"),
-            "SQL compilation error: LISTAGG does not support an ORDER BY clause within the OVER clause"
+            "SQL compilation error: Cumulative window frame unsupported for function LISTAGG"
         );
         assert_eq!(
             error("SELECT HASH_AGG(v) OVER (PARTITION BY g ORDER BY id) FROM t"),
-            "SQL compilation error: HASH_AGG does not support an ORDER BY clause within the OVER clause"
+            "SQL compilation error: Cumulative window frame unsupported for function HASH_AGG"
         );
     }
 }

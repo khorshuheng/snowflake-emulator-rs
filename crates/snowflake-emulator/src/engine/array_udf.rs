@@ -1459,6 +1459,51 @@ impl Accumulator for ArrayAccumulator {
         Ok(())
     }
 
+    /// A sliding frame retracts the rows that left the window. `ARRAY_AGG` is
+    /// the only array aggregate live lets use a moving frame (`ARRAY_UNIQUE_AGG`,
+    /// `ARRAY_UNION_AGG` and `ARRAY_SUM` answer `002303` before planning); its
+    /// state is the multiset of frame rows in arrival order, so removing one
+    /// matching `(key, value)` pair restores the frame's exact contents.
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if self.function != ArrayAggregate::ArrayAgg {
+            return Err(DataFusionError::NotImplemented(format!(
+                "{} does not support a sliding window frame",
+                self.function.name()
+            )));
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        let index = self.value_index();
+        if values.len() <= index {
+            return Ok(());
+        }
+        let value_array = &values[index];
+        let keys = self.sort.is_some().then(|| &values[0]);
+        for row in 0..value_array.len() {
+            let Some(value) = json_argument(value_array, row) else {
+                continue;
+            };
+            let key = keys
+                .and_then(|keys| json_argument(keys, row))
+                .unwrap_or(Value::Null);
+            let Some(position) = self.pairs.iter().position(|(candidate_key, candidate)| {
+                json_equal(candidate, &value) && json_equal(candidate_key, &key)
+            }) else {
+                return Err(DataFusionError::Execution(format!(
+                    "ARRAY_AGG retracted a value not present in the window: {}",
+                    crate::model::json::canonical(&value)
+                )));
+            };
+            self.pairs.remove(position);
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        self.function == ArrayAggregate::ArrayAgg
+    }
+
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let Some(state) = states.first() else {
             return Ok(());
