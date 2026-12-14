@@ -795,7 +795,7 @@ fn is_statically_numeric(expr: &Expr) -> bool {
 /// Snowflake types an integer literal by its digit count (`1` is
 /// `NUMBER(1,0)`), which is what feeds the operator's result type. Wrap it so
 /// the UDF sees that precision instead of `Int64`'s 38.
-fn arithmetic_operand(expr: Expr) -> Expr {
+pub(crate) fn arithmetic_operand(expr: Expr) -> Expr {
     match expr {
         Expr::UnaryOp { op, expr } if matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) => {
             Expr::UnaryOp {

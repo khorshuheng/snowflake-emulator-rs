@@ -68,6 +68,7 @@ pub enum ArrayFunction {
     ArrayCompact,
     ArrayContains,
     ArrayDistinct,
+    ArrayUnique,
     ArrayExcept,
     ArrayFlatten,
     ArrayGenerateRange,
@@ -90,7 +91,7 @@ pub enum ArrayFunction {
 
 impl ArrayFunction {
     /// Every function, in discriminant order, which is the order signatures follow.
-    const ALL: [ArrayFunction; 28] = [
+    const ALL: [ArrayFunction; 29] = [
         Self::ArrayConstruct,
         Self::ArrayConstructCompact,
         Self::ArrayConstructStructured,
@@ -101,6 +102,7 @@ impl ArrayFunction {
         Self::ArrayCompact,
         Self::ArrayContains,
         Self::ArrayDistinct,
+        Self::ArrayUnique,
         Self::ArrayExcept,
         Self::ArrayFlatten,
         Self::ArrayGenerateRange,
@@ -133,6 +135,7 @@ impl ArrayFunction {
             Self::ArrayCompact => "array_compact",
             Self::ArrayContains => "array_contains",
             Self::ArrayDistinct => "array_distinct",
+            Self::ArrayUnique => "array_unique",
             Self::ArrayExcept => "array_except",
             Self::ArrayFlatten => "array_flatten",
             Self::ArrayGenerateRange => "array_generate_range",
@@ -162,10 +165,11 @@ impl ArrayFunction {
             Self::ArraySize
             | Self::ArrayCompact
             | Self::ArrayDistinct
-            | Self::ArrayFlatten
+            | Self::ArrayUnique
             | Self::ArrayMax
             | Self::ArrayMin
             | Self::ArrayReverse => (1, Some(1)),
+            Self::ArrayFlatten => (1, Some(2)),
             Self::ArrayGenerateRange | Self::ArraySort => (1, Some(3)),
             // `ARRAYS_ZIP` is variadic but needs at least one array;
             // `BITMAP_TO_ARRAY` takes an optional bucket number.
@@ -246,6 +250,11 @@ impl ScalarUDFImpl for ArrayUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let flatten_depth = if self.function == ArrayFunction::ArrayFlatten && args.args.len() > 1 {
+            Some(constant_depth(&args.args[1])?)
+        } else {
+            None
+        };
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let length = args.number_rows;
         let (min, max) = self.function.arity();
@@ -286,7 +295,7 @@ impl ScalarUDFImpl for ArrayUdf {
             _ => {
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
-                    output.push(self.function.text_row(&arrays, row)?);
+                    output.push(self.function.text_row(&arrays, row, flatten_depth)?);
                 }
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
@@ -350,7 +359,12 @@ impl ArrayFunction {
     }
 
     /// Functions whose row value is canonical JSON text.
-    fn text_row(self, arrays: &[ArrayRef], row: usize) -> Result<Option<String>> {
+    fn text_row(
+        self,
+        arrays: &[ArrayRef],
+        row: usize,
+        flatten_depth: Option<usize>,
+    ) -> Result<Option<String>> {
         Ok(match self {
             Self::ArrayConstruct | Self::ArrayConstructStructured => {
                 Some(emit(&Value::Array(construct(arrays, row, false)))?)
@@ -387,7 +401,7 @@ impl ArrayFunction {
                     items.into_iter().filter(|item| !item.is_null()).collect(),
                 ))?)
             }
-            Self::ArrayDistinct => {
+            Self::ArrayDistinct | Self::ArrayUnique => {
                 let Some(items) = array_items(&arrays[0], row) else {
                     return Ok(None);
                 };
@@ -413,22 +427,28 @@ impl ArrayFunction {
                 let Some(items) = array_items(&arrays[0], row) else {
                     return Ok(None);
                 };
-                let mut flattened = Vec::new();
-                for item in items {
-                    match item {
-                        Value::Array(inner) => flattened.extend(inner),
-                        // Snowflake returns NULL when an element is NULL.
-                        Value::Null => return Ok(None),
-                        other => {
-                            return Err(DataFusionError::Execution(format!(
-                                "ARRAY_FLATTEN requires an ARRAY of ARRAYs; found an element of \
-                                 type {}",
-                                crate::model::json::type_name(&other)
-                            )));
+                match flatten_depth {
+                    None => {
+                        // The documented one-argument form: one level, a NULL element yields
+                        // NULL, and a non-ARRAY element is an error.
+                        let mut flattened = Vec::new();
+                        for item in items {
+                            match item {
+                                Value::Array(inner) => flattened.extend(inner),
+                                // Snowflake returns NULL when an element is NULL.
+                                Value::Null => return Ok(None),
+                                other => return Err(flatten_element_error(&other)),
+                            }
                         }
+                        Some(emit(&Value::Array(flattened))?)
+                    }
+                    Some(levels) => {
+                        let Some(flattened) = flatten_legacy(items, levels)? else {
+                            return Ok(None);
+                        };
+                        Some(emit(&Value::Array(flattened))?)
                     }
                 }
-                Some(emit(&Value::Array(flattened))?)
             }
             Self::ArrayGenerateRange => {
                 let Some(start) = int_argument(&arrays[0], row)? else {
@@ -646,6 +666,56 @@ fn element(array: &ArrayRef, row: usize) -> Value {
 /// `to_variant`.
 fn element_value(array: &ArrayRef, row: usize) -> Option<Value> {
     canonical_argument(array, row)
+}
+
+/// The legacy `ARRAY_FLATTEN(arr, depth)` depth: a constant integer between 1
+/// and 10. A column or computed expression is refused instead of being read
+/// per row, and the bound is not clamped.
+fn constant_depth(argument: &ColumnarValue) -> Result<usize> {
+    let message = "ARRAY_FLATTEN depth must be a constant between 1 and 10".to_string();
+    let ColumnarValue::Scalar(scalar) = argument else {
+        return Err(DataFusionError::Execution(message));
+    };
+    let array = scalar.to_array_of_size(1)?;
+    let Ok(Some(depth)) = int_argument(&array, 0) else {
+        return Err(DataFusionError::Execution(message));
+    };
+    if !(1..=10).contains(&depth) {
+        return Err(DataFusionError::Execution(format!(
+            "ARRAY_FLATTEN depth must be between 1 and 10, got {depth}"
+        )));
+    }
+    Ok(depth as usize)
+}
+
+/// `ARRAY_FLATTEN(arr, depth)` removes up to `levels` levels and stops when the
+/// elements are no longer arrays; a NULL array or element yields NULL, as the
+/// documented one-argument form does. The depth has already been validated by
+/// [`constant_depth`].
+fn flatten_legacy(mut items: Vec<Value>, levels: usize) -> Result<Option<Vec<Value>>> {
+    for _ in 0..levels {
+        if items.iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        if !items.iter().all(Value::is_array) {
+            break;
+        }
+        items = items
+            .into_iter()
+            .flat_map(|item| match item {
+                Value::Array(inner) => inner,
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    Ok(Some(items))
+}
+
+fn flatten_element_error(value: &Value) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "ARRAY_FLATTEN requires an ARRAY of ARRAYs; found an element of type {}",
+        crate::model::json::type_name(value)
+    ))
 }
 
 /// Parse one array argument. Non-arrays, invalid JSON, and SQL NULL all yield
@@ -1062,6 +1132,7 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         | "array_cat"
         | "array_compact"
         | "array_distinct"
+        | "array_unique"
         | "array_except"
         | "array_flatten"
         | "array_generate_range"

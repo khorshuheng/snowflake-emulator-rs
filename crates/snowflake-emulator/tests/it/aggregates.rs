@@ -510,6 +510,174 @@ async fn rewritten_aggregates_keep_their_sql_name() {
 }
 
 #[tokio::test]
+async fn ratio_to_report_divides_by_the_partition_sum() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ratio (g INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO ratio VALUES (1, 1), (1, 3), (2, 5), (2, 5)")
+        .await;
+
+    // `functions/ratio_to_report`: the row's value over its partition's sum.
+    let values = rows(
+        &harness
+            .exec(
+                "SELECT g, v, RATIO_TO_REPORT(v) OVER (PARTITION BY g) AS r \
+                 FROM ratio ORDER BY g, v",
+            )
+            .await,
+    );
+    assert_eq!(
+        values,
+        vec![
+            vec!["1".to_string(), "1".to_string(), "0.250000".to_string()],
+            vec!["1".to_string(), "3".to_string(), "0.750000".to_string()],
+            vec!["2".to_string(), "5".to_string(), "0.500000".to_string()],
+            vec!["2".to_string(), "5".to_string(), "0.500000".to_string()],
+        ]
+    );
+
+    // ORDER BY inside OVER is allowed for syntax only and does not affect the
+    // calculation: without dropping it the sum would become a running total.
+    let ordered = rows(
+        &harness
+            .exec(
+                "SELECT RATIO_TO_REPORT(v) OVER (PARTITION BY g ORDER BY v) \
+                 FROM ratio ORDER BY g, v",
+            )
+            .await,
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            vec!["0.250000".to_string()],
+            vec!["0.750000".to_string()],
+            vec!["0.500000".to_string()],
+            vec!["0.500000".to_string()],
+        ]
+    );
+
+    // The literal-argument observable from the task: a group summing to 4
+    // gives 2/4 = 0.5.
+    let literal = rows(
+        &harness
+            .exec("SELECT RATIO_TO_REPORT(2) OVER (PARTITION BY g) FROM ratio WHERE g = 1")
+            .await,
+    );
+    assert_eq!(
+        literal,
+        vec![vec!["0.500000".to_string()], vec!["0.500000".to_string()]]
+    );
+
+    // Without PARTITION BY the sum spans the whole result.
+    let whole = harness
+        .exec("SELECT RATIO_TO_REPORT(2) OVER () FROM ratio")
+        .await;
+    assert_eq!(rows(&whole)[0], vec!["0.250000".to_string()]);
+
+    // A NULL value is NULL; a partition summing to zero yields NULL rather
+    // than a division error.
+    harness
+        .exec("CREATE OR REPLACE TABLE ratio_null (g INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO ratio_null VALUES (1, NULL), (1, 4), (2, 0), (2, 0)")
+        .await;
+    let nulls = rows(
+        &harness
+            .exec(
+                "SELECT g, RATIO_TO_REPORT(v) OVER (PARTITION BY g) \
+                 FROM ratio_null ORDER BY g, v NULLS FIRST",
+            )
+            .await,
+    );
+    assert_eq!(
+        nulls,
+        vec![
+            vec!["1".to_string(), String::new()],
+            vec!["1".to_string(), "1.000000".to_string()],
+            vec!["2".to_string(), String::new()],
+            vec!["2".to_string(), String::new()],
+        ]
+    );
+
+    // The page's own `store_profit` example: a fixed-point argument keeps
+    // Snowflake's division scale (8 here) through the 100 * ratio.
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE store_profit \
+             (store_id INTEGER, province VARCHAR, profit NUMERIC(11, 2))",
+        )
+        .await;
+    harness
+        .exec(
+            "INSERT INTO store_profit VALUES (1, 'Ontario', 300), \
+             (2, 'Saskatchewan', 250), (3, 'Ontario', 450), (4, 'Ontario', NULL)",
+        )
+        .await;
+    let doc = rows(
+        &harness
+            .exec(
+                "SELECT store_id, \
+                 100 * RATIO_TO_REPORT(profit) OVER (PARTITION BY province) AS percent_profit \
+                 FROM store_profit ORDER BY store_id",
+            )
+            .await,
+    );
+    assert_eq!(
+        doc,
+        vec![
+            vec!["1".to_string(), "40.00000000".to_string()],
+            vec!["2".to_string(), "100.00000000".to_string()],
+            vec!["3".to_string(), "60.00000000".to_string()],
+            vec!["4".to_string(), String::new()],
+        ]
+    );
+
+    let names = harness
+        .exec("SELECT RATIO_TO_REPORT(v) OVER (PARTITION BY g) FROM ratio")
+        .await;
+    assert_eq!(
+        names.columns[0].name,
+        "RATIO_TO_REPORT(V) OVER (PARTITION BY G)"
+    );
+}
+
+#[tokio::test]
+async fn ratio_to_report_rejects_the_shapes_the_page_forbids() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ratio (g INTEGER, v INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO ratio VALUES (1, 1), (1, 3)")
+        .await;
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "SELECT RATIO_TO_REPORT(v) FROM ratio",
+                "RATIO_TO_REPORT requires an OVER clause",
+            ),
+            (
+                "SELECT RATIO_TO_REPORT(v) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ratio",
+                "RATIO_TO_REPORT does not support explicit window frames",
+            ),
+            (
+                "SELECT RATIO_TO_REPORT(v, 2) OVER () FROM ratio",
+                "RATIO_TO_REPORT takes a single expression",
+            ),
+            (
+                "SELECT RATIO_TO_REPORT(DISTINCT v) OVER () FROM ratio",
+                "RATIO_TO_REPORT does not support DISTINCT",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn bitmap_functions_round_trip_positions() {
     // `functions/bitmap_absolute_position` example table, and the worked example
     // on `user-guide/querying-bitmaps-for-distinct-counts`.

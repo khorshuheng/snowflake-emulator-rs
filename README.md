@@ -837,11 +837,15 @@ SELECT '[1,2]'::ARRAY;                         -- validates and canonicalises
 - Scalars: `ARRAY_CONSTRUCT` (including `ARRAY_CONSTRUCT()` → `[]`),
   `ARRAY_CONSTRUCT_COMPACT`, `ARRAY_CONSTRUCT_STRUCTURED`, `ARRAY_APPEND`,
   `ARRAY_PREPEND`, `ARRAY_CAT`, `ARRAY_COMPACT`, `ARRAY_CONTAINS`,
-  `ARRAY_DISTINCT`, `ARRAY_EXCEPT`, `ARRAY_FLATTEN`, `ARRAY_GENERATE_RANGE`,
-  `ARRAY_INSERT`, `ARRAY_INTERSECTION`, `ARRAY_MAX`, `ARRAY_MIN`,
-  `ARRAY_POSITION`, `ARRAY_REMOVE`, `ARRAY_REMOVE_AT`, `ARRAY_REPEAT`,
-  `ARRAY_REVERSE`, `ARRAY_SIZE`, `ARRAY_SLICE`, `ARRAY_SORT`, `ARRAYS_OVERLAP`,
-  `ARRAYS_TO_OBJECT`, `ARRAYS_ZIP`.
+  `ARRAY_DISTINCT` (and the legacy spelling `ARRAY_UNIQUE`), `ARRAY_EXCEPT`,
+  `ARRAY_FLATTEN`, `ARRAY_GENERATE_RANGE`, `ARRAY_INSERT`, `ARRAY_INTERSECTION`,
+  `ARRAY_MAX`, `ARRAY_MIN`, `ARRAY_POSITION`, `ARRAY_REMOVE`, `ARRAY_REMOVE_AT`,
+  `ARRAY_REPEAT`, `ARRAY_REVERSE`, `ARRAY_SIZE`, `ARRAY_SLICE`, `ARRAY_SORT`,
+  `ARRAYS_OVERLAP`, `ARRAYS_TO_OBJECT`, `ARRAYS_ZIP`.
+- `ARRAY_FLATTEN(arr, depth)` accepts the legacy depth argument for compatibility
+  only: Snowflake's documented signature is `ARRAY_FLATTEN(arr)` (one level). The
+  depth must be a constant between 1 and 10; a computed depth is rejected, and
+  flattening stops once the elements are no longer arrays.
 - Aggregates: `ARRAY_AGG` (with `DISTINCT` and
   `WITHIN GROUP (ORDER BY …)`), `ARRAY_UNIQUE_AGG`, `ARRAY_UNION_AGG` (multiset
   union), `ARRAY_SUM` (element-wise, across rows). All work as window functions.
@@ -1379,6 +1383,10 @@ SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(id))) FROM events;
   so both forms agree.
 - `MEDIAN`/`PERCENTILE_CONT` declare `NUMBER(38, s + 3)` for a fixed-point
   argument, which is the scale the doc examples print.
+- `RATIO_TO_REPORT(x) OVER (…)` is lowered to `x / NULLIF(SUM(x) OVER (…), 0)`
+  by `engine/window_rewrite.rs`: an `ORDER BY` inside `OVER` is allowed but
+  ignored as the page says, an explicit frame is rejected, and a partition whose
+  sum is zero yields NULL.
 - `AVG`, `SUM`, `STDDEV`, `VAR_*`, `MEDIAN`, `CORR`, `COVAR_*` and `REGR_*` apply
   Snowflake's implicit VARCHAR-to-number cast.
 - `DISTINCT` and `ORDER BY` inside `OVER` are rejected on the pages that forbid
