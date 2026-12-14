@@ -179,7 +179,8 @@ impl Engine {
         } else {
             columns
                 .iter()
-                .map(|column| {
+                .enumerate()
+                .map(|(position, column)| {
                     alias_display
                         .get(&column.to_lowercase())
                         .map(|display| {
@@ -188,6 +189,8 @@ impl Engine {
                                 .unwrap_or(display)
                                 .to_string()
                         })
+                        .filter(|display| !display.is_empty())
+                        .or_else(|| typed.get(position).map(|column| column.name.clone()))
                         .unwrap_or_default()
                 })
                 .collect()

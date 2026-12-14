@@ -94,9 +94,10 @@
 use std::any::Any;
 
 use datafusion::sql::sqlparser::ast::{
-    AlterTableOperation, CreateTableLikeKind, Expr, FromTable, Ident, ObjectName, ObjectNamePart,
-    ObjectType, Query, SchemaName, Select, SelectItem, SetExpr, Statement, TableFactor,
-    TableObject, Use, Visit, VisitMut, Visitor, VisitorMut,
+    AlterTableOperation, CreateTableLikeKind, Expr, FromTable, FunctionArg, FunctionArgExpr,
+    FunctionArguments, Ident, JsonPathElem, ObjectName, ObjectNamePart, ObjectType, Query,
+    SchemaName, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Use, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -1002,7 +1003,7 @@ fn is_rewritten_keyword(ident: &Ident) -> bool {
             | "CURRENT_TIMESTAMP"
             | "LOCALTIME"
             | "LOCALTIMESTAMP"
-    ) || super::dt_semantics::Part::parse(&ident.value).is_some()
+    )
 }
 
 fn last_ident(name: &ObjectName) -> Option<&Ident> {
@@ -1076,7 +1077,7 @@ async fn columns_by_key(
     queue.extend(functions.names.clone());
     let mut spellings: HashMap<String, Vec<ColumnSpelling>> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut pending_views: Vec<(String, Box<Query>)> = Vec::new();
+    let mut pending_views: Vec<(String, Option<Vec<String>>, Box<Query>)> = Vec::new();
     let mut index = 0usize;
     while index < queue.len() {
         let name = queue[index].clone();
@@ -1106,7 +1107,14 @@ async fn columns_by_key(
         else {
             continue;
         };
-        if !definition.columns.is_empty() {
+        let complete_display = definition.columns.is_empty()
+            || (definition.column_display.len() >= definition.columns.len()
+                && definition
+                    .column_display
+                    .iter()
+                    .take(definition.columns.len())
+                    .all(|display| !display.is_empty()));
+        if !definition.columns.is_empty() && complete_display {
             let columns = definition
                 .columns
                 .iter()
@@ -1128,6 +1136,23 @@ async fn columns_by_key(
             continue;
         }
         let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql) else {
+            if !definition.columns.is_empty() {
+                let columns = definition
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(position, column)| ColumnSpelling {
+                        display: definition
+                            .column_display
+                            .get(position)
+                            .filter(|display| !display.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| crate::model::types::snowflake_name(column)),
+                        key: column.to_lowercase(),
+                    })
+                    .collect();
+                spellings.insert(map_key, columns);
+            }
             continue;
         };
         let Some(Statement::Query(query)) = statements.into_iter().next() else {
@@ -1140,7 +1165,8 @@ async fn columns_by_key(
         for relation in inner.relations {
             queue.push(relation);
         }
-        pending_views.push((map_key, query));
+        let base = (!definition.columns.is_empty()).then(|| definition.columns.clone());
+        pending_views.push((map_key, base, query));
     }
     // A table function's declared output columns are read from the catalog the
     // same way; a built-in row source (`FLATTEN`, …) is known without a lookup.
@@ -1169,9 +1195,30 @@ async fn columns_by_key(
             );
         }
     }
-    for (map_key, query) in pending_views {
-        if let Some(columns) = fallback_view_columns(session, &spellings, &query) {
-            spellings.insert(map_key, columns);
+    for (map_key, base, query) in pending_views {
+        let computed = fallback_view_columns(session, &spellings, &query);
+        match base {
+            Some(base) => {
+                let columns = base
+                    .iter()
+                    .enumerate()
+                    .map(|(position, column)| ColumnSpelling {
+                        display: computed
+                            .as_ref()
+                            .and_then(|computed| computed.get(position))
+                            .map(|computed| computed.display.clone())
+                            .filter(|display| !display.is_empty())
+                            .unwrap_or_else(|| crate::model::types::snowflake_name(column)),
+                        key: column.to_lowercase(),
+                    })
+                    .collect();
+                spellings.insert(map_key, columns);
+            }
+            None => {
+                if let Some(columns) = computed {
+                    spellings.insert(map_key, columns);
+                }
+            }
         }
     }
     spellings
@@ -1534,7 +1581,7 @@ pub(crate) async fn resolve_column_spellings(
         index,
         ctes: Vec::new(),
         frames: Vec::new(),
-        json_depth: 0,
+        skip_exprs: HashSet::new(),
         error: None,
     };
     let _ = VisitMut::visit(statement, &mut resolver);
@@ -1550,9 +1597,9 @@ struct ColumnResolver<'a> {
     ctes: Vec<CteScope>,
     /// The levels a reference can bind to, outermost first.
     frames: Vec<LevelSpellings>,
-    /// Depth inside a `v:path`/`v['key']` expression: the bracket keys and path
-    /// parts are object fields, not column references.
-    json_depth: usize,
+    /// Expressions whose identifier is a keyword, a date part or a quoted JSON
+    /// path key rather than a column reference.
+    skip_exprs: HashSet<usize>,
     error: Option<EmulatorError>,
 }
 
@@ -1698,18 +1745,18 @@ impl ColumnResolver<'_> {
                 saw_incomplete = true;
                 continue;
             }
-            // A date-part keyword (`DATEADD(day, …)`), a bare context function,
-            // `DEFAULT`, `ORDER BY ALL`, a `LEVEL` pseudo-column or a `$1`
-            // virtual column is not a column reference; a later rewrite or the
-            // planner owns it. Exact matches above still win (a column named
-            // `"day"`).
-            if parts[index].value.starts_with('$')
-                || (qualifier.is_none() && is_rewritten_keyword(&parts[index]))
-            {
+            if parts[index].value.starts_with('$') {
                 return;
             }
             if near {
                 self.error = Some(invalid_identifier(&parts[..=index]));
+                return;
+            }
+            // A bare context function, `DEFAULT`, `ORDER BY ALL`, a `LEVEL`
+            // pseudo-column or a `$1` virtual column is not a column reference;
+            // a later rewrite or the planner owns it. Exact and near matches
+            // above still win (a column named `"day"` or `"level"`).
+            if qualifier.is_none() && is_rewritten_keyword(&parts[index]) {
                 return;
             }
             if qualifier.is_some() {
@@ -1773,6 +1820,38 @@ impl ColumnResolver<'_> {
         scope: &CteScope,
     ) -> (Vec<SourceSpellings>, bool) {
         self.index.sources_of_from(tables, scope)
+    }
+}
+
+impl ColumnResolver<'_> {
+    /// A date part written bare inside a date function (`DATEADD(day, …)`,
+    /// `DATE_PART(year FROM …)`) is a keyword, not a column reference. Mark the
+    /// part argument position only, so a column named `day` elsewhere still
+    /// resolves and is refused as a near miss.
+    fn mark_date_part_arguments(&mut self, expr: &Expr) {
+        let Expr::Function(function) = expr else {
+            return;
+        };
+        let name = function.name.to_string().to_ascii_uppercase();
+        let position = match name.as_str() {
+            "DATEADD" | "TIMEADD" | "TIMESTAMPADD" | "DATEDIFF" | "TIMEDIFF" | "TIMESTAMPDIFF"
+            | "DATE_TRUNC" | "DATE_PART" | "EXTRACT" => 0,
+            "TRUNC" | "TRUNCATE" | "LAST_DAY" => 1,
+            _ => return,
+        };
+        let FunctionArguments::List(list) = &function.args else {
+            return;
+        };
+        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))) = list.args.get(position)
+        else {
+            return;
+        };
+        if let Expr::Identifier(ident) = argument
+            && ident.quote_style.is_none()
+            && super::dt_semantics::Part::parse(&ident.value).is_some()
+        {
+            self.skip_exprs.insert(argument as *const Expr as usize);
+        }
     }
 }
 
@@ -1983,25 +2062,24 @@ impl VisitorMut for ColumnResolver<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        if let Expr::JsonAccess { value, .. } = expr {
-            // The root of a traversal is an ordinary expression; the path and
-            // bracket keys are object fields, not column references.
-            self.resolve(value);
-            self.json_depth += 1;
-            return ControlFlow::Continue(());
+        self.mark_date_part_arguments(expr);
+        if let Expr::JsonAccess { path, .. } = expr {
+            for element in &path.path {
+                if let JsonPathElem::Bracket { key } | JsonPathElem::ColonBracket { key } = element
+                    && let Expr::Identifier(ident) = key
+                    && ident.quote_style.is_some()
+                {
+                    // A quoted bracket key is an object field name, not a
+                    // column; an unquoted one stays a column reference.
+                    self.skip_exprs.insert(key as *const Expr as usize);
+                }
+            }
         }
-        if self.json_depth == 0 {
+        if !self.skip_exprs.contains(&(expr as *const Expr as usize)) {
             self.resolve(expr);
         }
         if self.error.is_some() {
             return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        if matches!(expr, Expr::JsonAccess { .. }) {
-            self.json_depth = self.json_depth.saturating_sub(1);
         }
         ControlFlow::Continue(())
     }
