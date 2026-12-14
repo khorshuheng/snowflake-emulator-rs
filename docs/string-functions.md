@@ -327,8 +327,10 @@ means different things for date/time, numeric and binary input, and for VARIANT
 input the function serialises the document. The emulator rewrites
 `TO_CHAR`/`TO_VARCHAR` to `sf_tz_to_char` when the argument is timestamp-shaped,
 with a 9-token format subset, and `json_rewrite` handles the VARIANT case
-(`sf_json_text`). A numeric argument without a format model works; a numeric
-format model is rejected by name rather than ignored. A binary argument renders
+(`sf_json_text`). A numeric argument without a format model works; fixed-position
+numeric pictures use the same element subset as `TO_NUMBER` (see
+`docs/number-functions.md` §4.4b), and an unsupported numeric format element is
+rejected by name rather than ignored. A binary argument renders
 through `dt_format::BinaryOutput` — `HEX` (uppercase, the documented default
 when no format is given) or `BASE64` (standard, padded) — the same encoder the
 SQL API's text rowset uses, so a `BINARY` column reads the same in a result and
@@ -398,10 +400,11 @@ is a decision, and one that is not is a bug waiting to be reported.
 13. `PARSE_URL.port` is text, and `PARSE_IP` implements the documented key set
     (family, ip_type, host, ip_fields, ranges, `hex_ipv6`) but not
     `entity_analyzer`-based fields.
-14. `TO_CHAR` supports numeric values only without a format model; a numeric
-    format string (`'999,990.00'`) is rejected with a clear error rather than
-    silently ignored. `CAST(x AS NUMBER(p,s))` is supported through
-    `cast_rewrite`, so a cast decimal formats with its scale intact.
+14. `TO_CHAR` supports fixed-position numeric format models in the element
+    subset described by `docs/number-functions.md` §4.4b; an unsupported model
+    element is rejected with a clear error rather than silently ignored.
+    `CAST(x AS NUMBER(p,s))` is supported through `cast_rewrite`, so a cast
+    decimal formats with its scale intact.
 15. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; `ON OVERFLOW`
     is not modelled.
 16. `HASH_AGG` is self-consistent (item 11) and reports `0` for an empty group.
@@ -427,9 +430,10 @@ is a decision, and one that is not is a bug waiting to be reported.
 23. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so a
     query that needs them fails instead of returning wrong results.
-24. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
-    are rejected with a clear error; they are a subsystem of their own and nothing
-    else in the surface depends on them.
+24. Numeric format models cover the fixed-position `TO_CHAR` subset and the
+    `TO_NUMBER` subset described in `docs/number-functions.md` §4.4b and the
+    known-limits table; elements outside those subsets are rejected with a clear
+    error.
 25. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
     ASCII byte values, and an escape above 127 here produces U+0080–U+00FF rather
     than a raw byte that would leave the value invalid UTF-8.

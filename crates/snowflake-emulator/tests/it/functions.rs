@@ -508,6 +508,78 @@ async fn to_char() {
     check(&mut harness, TO_CHAR_CASES).await;
 }
 
+/// Fixed-position numeric `TO_CHAR` pictures, measured on a live account.
+const TO_CHAR_NUMERIC_FORMAT_MODEL_CASES: &[(&str, &str)] = &[
+    ("SELECT TO_CHAR(1234.5, '999.99')", " ###.##"),
+    ("SELECT TO_CHAR(1234.5, '9999.99')", " 1234.5 "),
+    ("SELECT TO_CHAR(1.2, '999,999.999')", "       1.2  "),
+    ("SELECT TO_CHAR(1234.56, 'S000,000.000')", "+001,234.560"),
+    ("SELECT TO_CHAR(-1234.5, '$9,999.99')", "-$1,234.5 "),
+    ("SELECT TO_CHAR(-1234.5, '9,999.99MI')", "1,234.5 -"),
+    ("SELECT TO_CHAR(1234.5, '9,999.99MI')", "1,234.5  "),
+    ("SELECT TO_CHAR(1234.5, 'FM9,999.99')", "1,234.5"),
+    ("SELECT TO_CHAR(0, '999.99')", "   0.  "),
+    ("SELECT TO_CHAR(0, 'FM999.99')", "0."),
+    ("SELECT TO_CHAR(1234.5, '9G999D99')", " 1,234.5 "),
+    ("SELECT TO_CHAR(12, '0000')", " 0012"),
+    ("SELECT TO_CHAR(1.2, '9.090')", " 1.200"),
+    ("SELECT TO_CHAR(1.2, 'FM9.090')", "1.200"),
+    ("SELECT TO_CHAR(-12345, '$9,999')", "-$#,###"),
+    ("SELECT TO_CHAR(CAST(1.5 AS NUMBER(10,2)), '9.99')", " 1.5 "),
+    ("SELECT TO_CHAR(1.005::FLOAT, '9.99')", " 1.01"),
+    ("SELECT TO_CHAR(-7, '99')", " -7"),
+    ("SELECT TO_CHAR(12, '$99')", " $12"),
+    ("SELECT TO_CHAR(-7, '$99')", " -$7"),
+    ("SELECT TO_CHAR(12, '99S')", "12+"),
+    ("SELECT TO_CHAR(-7, '99S')", " 7-"),
+    ("SELECT TO_CHAR(12, 'MI99')", " 12"),
+    ("SELECT TO_CHAR(-7, 'MI99')", "- 7"),
+    ("SELECT TO_CHAR(12, '99MI')", "12 "),
+    ("SELECT TO_CHAR(-7, '99MI')", " 7-"),
+    ("SELECT TO_CHAR(1.2, 'FM9.9FM99')", "1.2  "),
+    ("SELECT TO_CHAR(999.9, '999.99')", " 999.9 "),
+    ("SELECT TO_CHAR(1.2, '999.99')", "   1.2 "),
+    ("SELECT TO_CHAR(0, '990.99')", "   0.  "),
+    ("SELECT TO_CHAR(1.2, '9.009')", " 1.20 "),
+    ("SELECT TO_CHAR(0.3, '9.090')", " 0.300"),
+    ("SELECT TO_CHAR(12, '99FM00')", "  12"),
+    ("SELECT TO_CHAR(1.2, '9,000.00')", "   001.20"),
+    ("SELECT TO_CHAR(12, 'FM999')", "12"),
+    ("SELECT TO_VARCHAR(1234567.5, '999,999.99')", " ###,###.##"),
+];
+
+#[tokio::test]
+async fn to_char_renders_numeric_format_models() {
+    let mut harness = harness().await;
+    check(&mut harness, TO_CHAR_NUMERIC_FORMAT_MODEL_CASES).await;
+}
+
+#[tokio::test]
+async fn to_char_rejects_an_unsupported_numeric_format_model() {
+    let mut harness = harness().await;
+    for (sql, fragment) in [
+        (
+            "SELECT TO_CHAR(1234.5, 'X')",
+            "element 'X' is not supported",
+        ),
+        (
+            "SELECT TO_CHAR(1234.5, '0X')",
+            "element 'X' is not supported",
+        ),
+        (
+            "SELECT TO_VARCHAR(1234.5, 'EEEE')",
+            "element 'EEEE' is not supported",
+        ),
+        ("SELECT TO_CHAR(12, 'S9S')", "occurs more than once"),
+    ] {
+        let error = match harness.try_exec(sql).await {
+            Ok(result) => panic!("{sql} was accepted, returned {:?}", rows(&result)),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(fragment), "{sql}: {error}");
+    }
+}
+
 /// A binary value has no picture, only the two encodings; `UTF-8` converts the
 /// other way, into BINARY (`sql-reference/binary-input-output`).
 #[tokio::test]

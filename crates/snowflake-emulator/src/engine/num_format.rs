@@ -1,15 +1,21 @@
-//! The numeric subset of Snowflake's SQL format models, for `TO_NUMBER`.
+//! The numeric subset of Snowflake's SQL format models, for `TO_NUMBER` and the
+//! fixed-position `TO_CHAR`/`TO_VARCHAR` pictures.
 //!
 //! The full format-model language is large (hexadecimal `X`, exponent `EE…`,
-//! roman `RN`, currency `C`/`L`, `%`, `D`/`G` separators, exact `FX` mode,
-//! quoted literals). This module implements the elements that actually appear
-//! in numeric conversion code — `9`, `0`, `.`, `,`, `$`, `S`, `MI`, the `FM`
-//! modifier and `TM9` — and rejects everything else at rewrite time, so an
-//! unsupported mask is a clear error rather than a silently different number.
+//! roman `RN`, currency `C`/`L`, `%`, exact `FX` mode, quoted literals, the
+//! `TM9(n,g)` parameters). This module implements the elements that actually
+//! appear in numeric conversion code — `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`,
+//! `MI`, the `FM` modifier and the text-minimal `TM`/`TM9`/`TME` — and rejects
+//! everything else by name, so an unsupported mask is a clear error rather than
+//! a silently different number.
 //!
-//! Parsing follows Snowflake's default *lax* mode: spaces are padding (so they
-//! are stripped), digit-group separators are optional, `MI` also matches `+`,
-//! and a `0` element still requires a digit in that position.
+//! `TO_NUMBER` parsing follows Snowflake's default *lax* mode: spaces are
+//! padding (so they are stripped), digit-group separators are optional, `MI`
+//! also matches `+`, and a `0` element still requires a digit in that position.
+//! The output side keeps the layout of every element because fill mode is
+//! positional: blank `9` positions and unused group separators are spaces in
+//! fill mode and disappear under `FM`, while `0` positions and trailing zeros
+//! up to a fractional `0` element are always printed.
 
 use std::borrow::Cow;
 
@@ -366,6 +372,462 @@ fn group_matches(mask: &NumberMask, integer: &str) -> bool {
         }
     }
     true
+}
+
+/// One digit position of a fixed-position output model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DigitSlot {
+    /// `0` preserves a zero in this position; `9` renders an unused leading
+    /// (or trailing, in the fraction) position as a space in fill mode.
+    zero: bool,
+    /// Fill mode is active at this element (`FM` not toggled off).
+    fill: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignKind {
+    /// `S`: always prints `+` or `-`.
+    PlusMinus,
+    /// `MI`: prints `-` or a space.
+    MinusSpace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignSlot {
+    kind: SignKind,
+    leading: bool,
+    fill: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrencyPosition {
+    Leading,
+    Trailing,
+}
+
+/// A parsed fixed-position numeric output model for `TO_CHAR`/`TO_VARCHAR`.
+///
+/// It covers the elements the input side understands (`9`, `0`, `.`, `,`, `D`,
+/// `G`, `$`, `S`, `MI`) plus `FM`'s fill/compact toggle. The layout is kept
+/// per element because Snowflake's fill mode is positional: blank `9` positions
+/// and unused group separators are spaces in fill mode and disappear in compact
+/// mode, while `0` positions are always printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutputMask {
+    integer: Vec<DigitSlot>,
+    fraction: Vec<DigitSlot>,
+    /// Group separators as `(number of integer slots to their left, fill)`.
+    separators: Vec<(usize, bool)>,
+    decimal: bool,
+    currency: Option<CurrencyPosition>,
+    sign: Option<SignSlot>,
+}
+
+fn output_unsupported(mask: &str, element: &str) -> EmulatorError {
+    EmulatorError::Unsupported(format!(
+        "TO_CHAR format model '{mask}': element '{element}' is not supported \
+         (supported: 9, 0, ., ,, D, G, $, S, MI, FM, TM, TM9, TME)"
+    ))
+}
+
+fn output_invalid(mask: &str, reason: &str) -> EmulatorError {
+    EmulatorError::Unsupported(format!("TO_CHAR format model '{mask}': {reason}"))
+}
+
+/// Parse a fixed-position numeric output model, or reject it by element.
+pub(crate) fn parse_output_mask(mask: &str) -> Result<OutputMask, EmulatorError> {
+    let characters: Vec<char> = mask.chars().collect();
+    let mut parsed = OutputMask {
+        integer: Vec::new(),
+        fraction: Vec::new(),
+        separators: Vec::new(),
+        decimal: false,
+        currency: None,
+        sign: None,
+    };
+    let mut fill = true;
+    let mut seen_digit = false;
+    let mut after_decimal = false;
+    let mut decimal_seen = false;
+    let mut digits_since_separator = 0usize;
+    let mut currency_before_digits: Option<usize> = None;
+    let mut sign_before_digits: Option<(SignKind, usize, bool)> = None;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character.is_ascii_alphabetic() {
+            // Adjacent elements are not delimited: `FMS999` is `FM` then `S`,
+            // and `FMFM999` toggles fill mode twice.
+            let at = |offset: usize, expected: char| {
+                characters
+                    .get(index + offset)
+                    .is_some_and(|value| value.to_ascii_uppercase() == expected)
+            };
+            if at(0, 'F') && at(1, 'M') {
+                fill = !fill;
+                index += 2;
+                continue;
+            }
+            if at(0, 'M') && at(1, 'I') {
+                if sign_before_digits.is_some() {
+                    return Err(output_invalid(mask, "a sign element occurs more than once"));
+                }
+                sign_before_digits = Some((
+                    SignKind::MinusSpace,
+                    parsed.integer.len() + parsed.fraction.len(),
+                    fill,
+                ));
+                index += 2;
+                continue;
+            }
+            if at(0, 'S') {
+                if sign_before_digits.is_some() {
+                    return Err(output_invalid(mask, "a sign element occurs more than once"));
+                }
+                sign_before_digits = Some((
+                    SignKind::PlusMinus,
+                    parsed.integer.len() + parsed.fraction.len(),
+                    fill,
+                ));
+                index += 1;
+                continue;
+            }
+            if at(0, 'D') {
+                if decimal_seen {
+                    return Err(output_unsupported(mask, "D"));
+                }
+                decimal_seen = true;
+                parsed.decimal = true;
+                after_decimal = true;
+                index += 1;
+                continue;
+            }
+            if at(0, 'G') {
+                if !seen_digit
+                    || after_decimal
+                    || digits_since_separator == 0
+                    || parsed.integer.is_empty()
+                {
+                    return Err(output_unsupported(mask, "G"));
+                }
+                parsed.separators.push((parsed.integer.len(), fill));
+                digits_since_separator = 0;
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < characters.len() && characters[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            let run: String = characters[start..index].iter().collect();
+            return Err(output_unsupported(mask, &run));
+        }
+        index += 1;
+        match character {
+            '9' | '0' => {
+                seen_digit = true;
+                let slot = DigitSlot {
+                    zero: character == '0',
+                    fill,
+                };
+                if after_decimal {
+                    parsed.fraction.push(slot);
+                } else {
+                    parsed.integer.push(slot);
+                    digits_since_separator += 1;
+                }
+            }
+            '.' => {
+                if decimal_seen {
+                    return Err(output_unsupported(mask, "."));
+                }
+                decimal_seen = true;
+                parsed.decimal = true;
+                after_decimal = true;
+            }
+            ',' => {
+                if !seen_digit
+                    || after_decimal
+                    || digits_since_separator == 0
+                    || parsed.integer.is_empty()
+                {
+                    return Err(output_unsupported(mask, ","));
+                }
+                parsed.separators.push((parsed.integer.len(), fill));
+                digits_since_separator = 0;
+            }
+            '$' => {
+                if currency_before_digits.is_some() {
+                    return Err(output_invalid(
+                        mask,
+                        "a currency element occurs more than once",
+                    ));
+                }
+                currency_before_digits = Some(parsed.integer.len() + parsed.fraction.len());
+            }
+            other => return Err(output_unsupported(mask, &other.to_string())),
+        }
+    }
+    if !seen_digit {
+        return Err(output_invalid(mask, "the model has no digit element"));
+    }
+    if parsed.integer.is_empty() {
+        return Err(output_invalid(
+            mask,
+            "a fixed-digit model with no integer digit position is not supported",
+        ));
+    }
+    if !parsed.separators.is_empty() && digits_since_separator == 0 {
+        return Err(output_unsupported(mask, ","));
+    }
+    let total_digits = parsed.integer.len() + parsed.fraction.len();
+    if let Some((kind, before, sign_fill)) = sign_before_digits {
+        let leading = before == 0;
+        let trailing = before == total_digits;
+        if !leading && !trailing {
+            return Err(output_invalid(
+                mask,
+                "a sign element must be leading or trailing",
+            ));
+        }
+        parsed.sign = Some(SignSlot {
+            kind,
+            leading,
+            fill: sign_fill,
+        });
+    }
+    if let Some(before) = currency_before_digits {
+        let position = if before == 0 {
+            CurrencyPosition::Leading
+        } else if before == total_digits {
+            CurrencyPosition::Trailing
+        } else {
+            return Err(output_invalid(
+                mask,
+                "a currency element must be leading or trailing",
+            ));
+        };
+        parsed.currency = Some(position);
+    }
+    Ok(parsed)
+}
+
+/// Round `integer.frac` to `places` fractional digits, half away from zero.
+fn round_parts(integer: &str, fraction: &str, places: usize) -> (String, String) {
+    if fraction.len() > places {
+        let mut combined: Vec<u8> = Vec::with_capacity(integer.len() + places);
+        combined.extend_from_slice(integer.as_bytes());
+        combined.extend_from_slice(&fraction.as_bytes()[..places]);
+        if fraction.as_bytes()[places] >= b'5' {
+            increment_digits(&mut combined);
+        }
+        let split = combined.len() - places;
+        let whole = String::from_utf8(combined[..split].to_vec()).unwrap_or_default();
+        let digits = String::from_utf8(combined[split..].to_vec()).unwrap_or_default();
+        (whole, digits)
+    } else {
+        let mut digits = String::with_capacity(places);
+        digits.push_str(fraction);
+        digits.extend(std::iter::repeat_n('0', places - fraction.len()));
+        (integer.to_string(), digits)
+    }
+}
+
+fn increment_digits(digits: &mut Vec<u8>) {
+    let mut index = digits.len();
+    while index > 0 {
+        index -= 1;
+        if digits[index] < b'9' {
+            digits[index] += 1;
+            return;
+        }
+        digits[index] = b'0';
+    }
+    digits.insert(0, b'1');
+}
+
+impl OutputMask {
+    /// Render a signed positional decimal string (`-123.45`, `123`, or a float
+    /// special spelling such as `inf`/`NaN`).
+    pub(crate) fn render_text(&self, text: &str) -> String {
+        let (negative, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let well_formed = !body.is_empty()
+            && body
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            && body.bytes().filter(|byte| *byte == b'.').count() <= 1;
+        if !well_formed {
+            return self.render_overflow(negative);
+        }
+        let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+        let trimmed = whole.trim_start_matches('0');
+        let integer = if trimmed.is_empty() { "0" } else { trimmed };
+        self.render_parts(negative, integer, fraction)
+    }
+
+    fn render_parts(&self, negative: bool, integer: &str, fraction: &str) -> String {
+        let (mut digits, frac_digits) = round_parts(integer, fraction, self.fraction.len());
+        if digits.len() > self.integer.len() {
+            return self.render_overflow(negative);
+        }
+        // The leftmost `0` element fixes the integer width from its position to
+        // the least significant slot, so those positions are zero-padded.
+        if let Some(zero_index) = self.integer.iter().position(|slot| slot.zero) {
+            let required = self.integer.len() - zero_index;
+            if digits.len() < required {
+                digits = format!("{}{digits}", "0".repeat(required - digits.len()));
+            }
+        }
+        let first_digit = self.integer.len() - digits.len();
+        let first_fill = self.integer[first_digit].fill;
+        let mut output = String::new();
+        if let Some(sign) = self.sign
+            && sign.leading
+            && sign.kind == SignKind::MinusSpace
+        {
+            if negative {
+                output.push('-');
+            } else if sign.fill {
+                output.push(' ');
+            }
+        }
+        for slot in &self.integer[..first_digit] {
+            if slot.fill {
+                output.push(' ');
+            }
+        }
+        for (left, fill) in &self.separators {
+            if *left <= first_digit && *fill {
+                output.push(' ');
+            }
+        }
+        match self.sign {
+            Some(sign) if sign.leading && sign.kind == SignKind::PlusMinus => {
+                output.push(if negative { '-' } else { '+' });
+            }
+            Some(_) => {}
+            None => {
+                if negative {
+                    output.push('-');
+                } else if first_fill {
+                    output.push(' ');
+                }
+            }
+        }
+        if self.currency == Some(CurrencyPosition::Leading) {
+            output.push('$');
+        }
+        for (offset, digit) in digits.chars().enumerate() {
+            let slot = first_digit + offset;
+            output.push(digit);
+            if slot + 1 < self.integer.len()
+                && self.separators.iter().any(|(left, _)| *left == slot + 1)
+            {
+                output.push(',');
+            }
+        }
+        if self.decimal {
+            output.push('.');
+        }
+        let last_nonzero = frac_digits
+            .rfind(|character| character != '0')
+            .map_or(0, |index| index + 1);
+        let rightmost_zero = self
+            .fraction
+            .iter()
+            .rposition(|slot| slot.zero)
+            .map_or(0, |index| index + 1);
+        let cutoff = last_nonzero.max(rightmost_zero);
+        for (index, slot) in self.fraction.iter().enumerate() {
+            if index < cutoff {
+                output.push(frac_digits.as_bytes()[index] as char);
+            } else if slot.fill {
+                output.push(' ');
+            }
+        }
+        if self.currency == Some(CurrencyPosition::Trailing) {
+            output.push('$');
+        }
+        if let Some(sign) = self.sign
+            && !sign.leading
+        {
+            match sign.kind {
+                SignKind::PlusMinus => output.push(if negative { '-' } else { '+' }),
+                SignKind::MinusSpace => {
+                    if negative {
+                        output.push('-');
+                    } else if sign.fill {
+                        output.push(' ');
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn render_overflow(&self, negative: bool) -> String {
+        let mut output = String::new();
+        if let Some(sign) = self.sign
+            && sign.leading
+            && sign.kind == SignKind::MinusSpace
+        {
+            if negative {
+                output.push('-');
+            } else if sign.fill {
+                output.push(' ');
+            }
+        }
+        match self.sign {
+            Some(sign) if sign.leading && sign.kind == SignKind::PlusMinus => {
+                output.push(if negative { '-' } else { '+' });
+            }
+            Some(_) => {}
+            None => {
+                if negative {
+                    output.push('-');
+                } else if self.integer.first().is_some_and(|slot| slot.fill) {
+                    output.push(' ');
+                }
+            }
+        }
+        if self.currency == Some(CurrencyPosition::Leading) {
+            output.push('$');
+        }
+        let length = self.integer.len();
+        for index in 0..length {
+            output.push('#');
+            if index + 1 < length && self.separators.iter().any(|(left, _)| *left == index + 1) {
+                output.push(',');
+            }
+        }
+        if self.decimal {
+            output.push('.');
+        }
+        for _ in 0..self.fraction.len() {
+            output.push('#');
+        }
+        if self.currency == Some(CurrencyPosition::Trailing) {
+            output.push('$');
+        }
+        if let Some(sign) = self.sign
+            && !sign.leading
+        {
+            match sign.kind {
+                SignKind::PlusMinus => output.push(if negative { '-' } else { '+' }),
+                SignKind::MinusSpace => {
+                    if negative {
+                        output.push('-');
+                    } else if sign.fill {
+                        output.push(' ');
+                    }
+                }
+            }
+        }
+        output
+    }
 }
 
 #[cfg(test)]
@@ -794,5 +1256,160 @@ mod text_minimal_tests {
         assert_eq!(double("TME", 123456789.123), "1.23456789123E8");
         assert_eq!(double("TM9", -0.0), "-0");
         assert_eq!(double("TME", -0.0), "-0E0");
+    }
+}
+
+/// Fixed-position output models, measured on a live account.
+#[cfg(test)]
+mod output_mask_tests {
+    use super::parse_output_mask;
+
+    fn render(format: &str, value: &str) -> String {
+        parse_output_mask(format)
+            .unwrap_or_else(|error| panic!("{format}: {error}"))
+            .render_text(value)
+    }
+
+    #[test]
+    fn digit_positions_and_fill_mode_match_live() {
+        for (format, value, expected) in [
+            ("999.99", "1234.5", " ###.##"),
+            ("9999.99", "1234.5", " 1234.5 "),
+            ("999,999.999", "1.2", "       1.2  "),
+            ("999.99", "0", "   0.  "),
+            ("FM999.99", "0", "0."),
+            ("0000", "12", " 0012"),
+            ("9,000", "1", "   001"),
+            ("99,000", "1", "    001"),
+            ("90,000", "1", "  0,001"),
+            ("00,000", "1234", " 01,234"),
+            ("0,000", "12", " 0,012"),
+            ("999.99", "999.9", " 999.9 "),
+            ("999.99", "999.996", " ###.##"),
+            ("9.99", "1.005", " 1.01"),
+            ("9", "-2.5", "-3"),
+            ("990.99", "0", "   0.  "),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn group_and_decimal_elements_render_their_default_locale() {
+        for (format, value, expected) in [
+            ("9G999D99", "1234.5", " 1,234.5 "),
+            ("FM9,999.99", "1234.5", "1,234.5"),
+            ("9,000.00", "1.2", "   001.20"),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn zero_elements_pad_integer_and_preserve_fraction_zeros() {
+        for (format, value, expected) in [
+            ("S000,000.000", "1234.56", "+001,234.560"),
+            ("9.090", "1.2", " 1.200"),
+            ("FM9.090", "1.2", "1.200"),
+            ("9.009", "1.2", " 1.20 "),
+            ("9.090", "0.3", " 0.300"),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn sign_and_currency_elements_render_where_the_model_places_them() {
+        for (format, value, expected) in [
+            ("99", "-7", " -7"),
+            ("$99", "12", " $12"),
+            ("$99", "-7", " -$7"),
+            ("99$", "12", " 12$"),
+            ("99$", "-7", " -7$"),
+            ("99S", "12", "12+"),
+            ("99S", "-7", " 7-"),
+            ("MI99", "12", " 12"),
+            ("MI99", "-7", "- 7"),
+            ("99MI", "12", "12 "),
+            ("99MI", "-7", " 7-"),
+            ("S$99", "-7", " -$7"),
+            ("$S99", "-7", " -$7"),
+            ("99$S", "-7", " 7$-"),
+            ("MI$99", "-7", "- $7"),
+            ("$MI99", "-7", "- $7"),
+            ("$9,999.99", "-1234.5", "-$1,234.5 "),
+            ("$9,999", "-12345", "-$#,###"),
+            ("$9,999.99", "1234.5", " $1,234.5 "),
+            ("FM$99", "0", "$0"),
+            ("FMS999", "0", "+0"),
+            ("FMS999", "1234", "+###"),
+            ("FMFM999", "0", "   0"),
+            ("FMFM999", "-7", "  -7"),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn trailing_sign_sits_after_fractional_fill_positions() {
+        for (format, value, expected) in [
+            ("9,999.99MI", "-1234.5", "1,234.5 -"),
+            ("9,999.99MI", "1234.5", "1,234.5  "),
+            ("999,999.99MI", "-1.2", "      1.2 -"),
+            ("999,999.99MI", "1.2", "      1.2  "),
+            ("FM999,999.99MI", "-1.2", "1.2-"),
+            ("FM$9,999.99MI", "-1234", "$1,234.-"),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn fm_toggles_fill_mode_for_following_elements() {
+        for (format, value, expected) in [
+            ("99FM99", "12", "  12"),
+            ("99FM99", "123", "  123"),
+            ("99FM99", "1234", " 1234"),
+            ("9FM99", "12", " 12"),
+            ("99FM00", "12", "  12"),
+            ("99FM99", "0", "  0"),
+            ("S99FM99", "12", "  +12"),
+            ("S9FM999", "12", " +12"),
+            ("FM9.9FM99", "1.2", "1.2  "),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn special_float_spellings_overflow_to_hashes() {
+        for (format, value, expected) in [
+            ("9.99", "inf", " #.##"),
+            ("9.99", "-inf", "-#.##"),
+            ("$99.99MI", "NaN", "$##.## "),
+        ] {
+            assert_eq!(render(format, value), expected, "{format} / {value}");
+        }
+    }
+
+    #[test]
+    fn unsupported_or_malformed_models_are_rejected_by_element() {
+        for (format, fragment) in [
+            ("0X", "element 'X'"),
+            ("EEEE", "element 'EEEE'"),
+            ("RN", "element 'RN'"),
+            ("%", "element '%'"),
+            ("B", "element 'B'"),
+            ("FX999", "element 'FX'"),
+            ("\"x\"999", "element '\"'"),
+            ("S999MI", "occurs more than once"),
+            ("99DD", "element 'D'"),
+            ("9,", "element ','"),
+            (".99", "no integer digit position"),
+            ("S9S", "occurs more than once"),
+        ] {
+            let error = parse_output_mask(format).expect_err(format);
+            assert!(error.to_string().contains(fragment), "{format} -> {error}");
+        }
     }
 }
