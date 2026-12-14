@@ -1173,7 +1173,7 @@ async fn update_from_assigns_dates_times_binaries_and_variants() {
             "2025-02-02T11:00:00".to_string(),
             "2025-02-02T08:00:00Z".to_string(),
             "4344".to_string(),
-            "{\"b\":2}".to_string(),
+            "{\n  \"b\": 2\n}".to_string(),
             "11:00:00".to_string(),
             "new".to_string(),
         ]]
@@ -1443,7 +1443,10 @@ async fn update_from_enforces_the_value_rules() {
         "UPDATE uvr SET j = uvrs.j FROM uvrs WHERE uvr.id = uvrs.id",
     )
     .await;
-    assert_eq!(exec(&mut h, "SELECT j FROM uvr").await[0][0], "{\"b\":2}");
+    assert_eq!(
+        exec(&mut h, "SELECT j FROM uvr").await[0][0],
+        "{\n  \"b\": 2\n}"
+    );
     exec(
         &mut h,
         "UPDATE uvr SET tz = uvrs.tz FROM uvrs WHERE uvr.id = uvrs.id",
@@ -1863,7 +1866,7 @@ async fn an_omitted_default_keeps_the_shapes_of_the_columns_before_it() {
             ],
             vec![
                 "y".to_string(),
-                "{\"a\":2,\"b\":1}".to_string(),
+                "{\n  \"a\": 2,\n  \"b\": 1\n}".to_string(),
                 "ff".to_string(),
                 "P".to_string(),
             ],
@@ -1907,7 +1910,10 @@ async fn a_wildcard_source_is_canonicalised_into_a_variant_column() {
     exec(&mut h, "INSERT INTO wv_target SELECT * FROM wv_source").await;
     assert_eq!(
         select_all(&mut h, "wv_target").await,
-        vec![vec!["x".to_string(), "{\"a\":2,\"b\":1}".to_string()]]
+        vec![vec![
+            "x".to_string(),
+            "{\n  \"a\": 2,\n  \"b\": 1\n}".to_string(),
+        ]]
     );
 }
 

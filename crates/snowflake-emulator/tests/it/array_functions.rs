@@ -77,68 +77,107 @@ async fn scalar_functions_match_the_documented_shapes() {
     let mut h = ArrayHarness::new().await;
     let cases: &[(&str, &str)] = &[
         ("SELECT ARRAY_CONSTRUCT()", "[]"),
-        ("SELECT ARRAY_CONSTRUCT('1', 1)", "[\"1\",1]"),
+        ("SELECT ARRAY_CONSTRUCT('1', 1)", "[\n  \"1\",\n  1\n]"),
         (
             "SELECT ARRAY_CONSTRUCT_COMPACT(NULL, 'hello', 3)",
-            "[\"hello\",3]",
+            "[\n  \"hello\",\n  3\n]",
         ),
-        ("SELECT ARRAY_CONSTRUCT_STRUCTURED(1, '1')", "[1,\"1\"]"),
+        (
+            "SELECT ARRAY_CONSTRUCT_STRUCTURED(1, '1')",
+            "[\n  1,\n  \"1\"\n]",
+        ),
         ("SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1,2,3))", "3"),
-        ("SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1,2), 3)", "[1,2,3]"),
-        ("SELECT ARRAY_PREPEND(ARRAY_CONSTRUCT(1,2), 0)", "[0,1,2]"),
-        ("SELECT ARRAY_CAT([1], [2,3])", "[1,2,3]"),
-        ("SELECT ARRAY_COMPACT([10, NULL, 30])", "[10,30]"),
+        (
+            "SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1,2), 3)",
+            "[\n  1,\n  2,\n  3\n]",
+        ),
+        (
+            "SELECT ARRAY_PREPEND(ARRAY_CONSTRUCT(1,2), 0)",
+            "[\n  0,\n  1,\n  2\n]",
+        ),
+        ("SELECT ARRAY_CAT([1], [2,3])", "[\n  1,\n  2,\n  3\n]"),
+        ("SELECT ARRAY_COMPACT([10, NULL, 30])", "[\n  10,\n  30\n]"),
         (
             "SELECT ARRAY_DISTINCT(['A','A','B',NULL,NULL])",
-            "[\"A\",\"B\",null]",
+            "[\n  \"A\",\n  \"B\",\n  null\n]",
         ),
-        ("SELECT ARRAY_UNIQUE([1,1,2])", "[1,2]"),
+        ("SELECT ARRAY_UNIQUE([1,1,2])", "[\n  1,\n  2\n]"),
         (
             "SELECT ARRAY_UNIQUE(['A','A','B',NULL,NULL])",
-            "[\"A\",\"B\",null]",
+            "[\n  \"A\",\n  \"B\",\n  null\n]",
         ),
         ("SELECT ARRAY_UNIQUE([])", "[]"),
-        ("SELECT ARRAY_UNIQUE(['表','表','a'])", "[\"表\",\"a\"]"),
-        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[1,2,3]"),
+        (
+            "SELECT ARRAY_UNIQUE(['表','表','a'])",
+            "[\n  \"表\",\n  \"a\"\n]",
+        ),
+        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[\n  1,\n  2,\n  3\n]"),
         ("SELECT ARRAY_FLATTEN([], 2)", "[]"),
-        ("SELECT ARRAY_FLATTEN([[1],[2],[3]], 2)", "[1,2,3]"),
-        ("SELECT ARRAY_FLATTEN([[1],[2]], 1)", "[1,2]"),
-        ("SELECT ARRAY_FLATTEN([[[1,2]],[[3]]], 2)", "[1,2,3]"),
-        ("SELECT ARRAY_FLATTEN([[[1]]], 1)", "[[1]]"),
-        ("SELECT ARRAY_FLATTEN([[1,2],[3]], 10)", "[1,2,3]"),
-        ("SELECT ARRAY_FLATTEN([1,2,3], 2)", "[1,2,3]"),
-        ("SELECT ARRAY_EXCEPT([1,1,1], [1])", "[1,1]"),
-        ("SELECT ARRAY_INTERSECTION([1,1,2], [1])", "[1]"),
-        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[1,2,3]"),
-        ("SELECT ARRAY_GENERATE_RANGE(0, 16, 5)", "[0,5,10,15]"),
-        ("SELECT ARRAY_GENERATE_RANGE(0, -16, -5)", "[0,-5,-10,-15]"),
+        (
+            "SELECT ARRAY_FLATTEN([[1],[2],[3]], 2)",
+            "[\n  1,\n  2,\n  3\n]",
+        ),
+        ("SELECT ARRAY_FLATTEN([[1],[2]], 1)", "[\n  1,\n  2\n]"),
+        (
+            "SELECT ARRAY_FLATTEN([[[1,2]],[[3]]], 2)",
+            "[\n  1,\n  2,\n  3\n]",
+        ),
+        ("SELECT ARRAY_FLATTEN([[[1]]], 1)", "[\n  [\n    1\n  ]\n]"),
+        (
+            "SELECT ARRAY_FLATTEN([[1,2],[3]], 10)",
+            "[\n  1,\n  2,\n  3\n]",
+        ),
+        ("SELECT ARRAY_FLATTEN([1,2,3], 2)", "[\n  1,\n  2,\n  3\n]"),
+        ("SELECT ARRAY_EXCEPT([1,1,1], [1])", "[\n  1,\n  1\n]"),
+        ("SELECT ARRAY_INTERSECTION([1,1,2], [1])", "[\n  1\n]"),
+        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[\n  1,\n  2,\n  3\n]"),
+        (
+            "SELECT ARRAY_GENERATE_RANGE(0, 16, 5)",
+            "[\n  0,\n  5,\n  10,\n  15\n]",
+        ),
+        (
+            "SELECT ARRAY_GENERATE_RANGE(0, -16, -5)",
+            "[\n  0,\n  -5,\n  -10,\n  -15\n]",
+        ),
         (
             "SELECT ARRAY_INSERT([0,1,2,3], 2, 'hello')",
-            "[0,1,\"hello\",2,3]",
+            "[\n  0,\n  1,\n  \"hello\",\n  2,\n  3\n]",
         ),
         (
             "SELECT ARRAY_INSERT([0,1,2,3], -1, 'hello')",
-            "[0,1,2,\"hello\",3]",
+            "[\n  0,\n  1,\n  2,\n  \"hello\",\n  3\n]",
         ),
         ("SELECT ARRAY_MAX([20,0,NULL,10])", "20"),
         ("SELECT ARRAY_MIN([20,0,NULL,10])", "0"),
         ("SELECT ARRAY_POSITION(9, [1,9])", "1"),
-        ("SELECT ARRAY_REMOVE([1,5,'5'], 5)", "[1,\"5\"]"),
-        ("SELECT ARRAY_REMOVE_AT([2,5,7], -1)", "[2,5]"),
-        ("SELECT ARRAY_REPEAT('x', 3)", "[\"x\",\"x\",\"x\"]"),
-        ("SELECT ARRAY_REVERSE([1,2,3])", "[3,2,1]"),
-        ("SELECT ARRAY_SLICE([0,1,2,3,4,5,6], 1, 3)", "[1,2]"),
-        ("SELECT ARRAY_SLICE([0,1,2,3,4,5,6], -2, 7)", "[5,6]"),
-        ("SELECT ARRAY_SORT([3,1,2])", "[1,2,3]"),
-        ("SELECT ARRAY_SORT([3,1,2], FALSE)", "[3,2,1]"),
-        ("SELECT ARRAY_SORT([3,NULL,1], TRUE, TRUE)", "[null,1,3]"),
+        ("SELECT ARRAY_REMOVE([1,5,'5'], 5)", "[\n  1,\n  \"5\"\n]"),
+        ("SELECT ARRAY_REMOVE_AT([2,5,7], -1)", "[\n  2,\n  5\n]"),
+        (
+            "SELECT ARRAY_REPEAT('x', 3)",
+            "[\n  \"x\",\n  \"x\",\n  \"x\"\n]",
+        ),
+        ("SELECT ARRAY_REVERSE([1,2,3])", "[\n  3,\n  2,\n  1\n]"),
+        (
+            "SELECT ARRAY_SLICE([0,1,2,3,4,5,6], 1, 3)",
+            "[\n  1,\n  2\n]",
+        ),
+        (
+            "SELECT ARRAY_SLICE([0,1,2,3,4,5,6], -2, 7)",
+            "[\n  5,\n  6\n]",
+        ),
+        ("SELECT ARRAY_SORT([3,1,2])", "[\n  1,\n  2,\n  3\n]"),
+        ("SELECT ARRAY_SORT([3,1,2], FALSE)", "[\n  3,\n  2,\n  1\n]"),
+        (
+            "SELECT ARRAY_SORT([3,NULL,1], TRUE, TRUE)",
+            "[\n  null,\n  1,\n  3\n]",
+        ),
         (
             "SELECT ARRAYS_TO_OBJECT(['a','b'], [1,2])",
-            "{\"a\":1,\"b\":2}",
+            "{\n  \"a\": 1,\n  \"b\": 2\n}",
         ),
         (
             "SELECT ARRAYS_ZIP([1,2,3], ['one'])",
-            "[{\"$1\":1,\"$2\":\"one\"},{\"$1\":2,\"$2\":null},{\"$1\":3,\"$2\":null}]",
+            "[\n  {\n    \"$1\": 1,\n    \"$2\": \"one\"\n  },\n  {\n    \"$1\": 2,\n    \"$2\": null\n  },\n  {\n    \"$1\": 3,\n    \"$2\": null\n  }\n]",
         ),
     ];
     for (sql, expected) in cases {
@@ -209,12 +248,15 @@ async fn null_and_non_array_inputs_yield_null() {
 #[tokio::test(flavor = "multi_thread")]
 async fn array_literals_become_semi_structured_text() {
     let mut h = ArrayHarness::new().await;
-    assert_eq!(h.value("SELECT [1,2,3]").await, "[1,2,3]");
-    assert_eq!(h.value("SELECT [1,2]::ARRAY").await, "[1,2]");
-    assert_eq!(h.value("SELECT '[1,2]'::ARRAY").await, "[1,2]");
+    assert_eq!(h.value("SELECT [1,2,3]").await, "[\n  1,\n  2,\n  3\n]");
+    assert_eq!(h.value("SELECT [1,2]::ARRAY").await, "[\n  1,\n  2\n]");
+    assert_eq!(h.value("SELECT '[1,2]'::ARRAY").await, "[\n  1,\n  2\n]");
     assert_eq!(h.value("SELECT ARRAY_SIZE([1,2,3])").await, "3");
     // Nested literals keep their shape.
-    assert_eq!(h.value("SELECT [[1],[2]]").await, "[[1],[2]]");
+    assert_eq!(
+        h.value("SELECT [[1],[2]]").await,
+        "[\n  [\n    1\n  ],\n  [\n    2\n  ]\n]"
+    );
     assert!(
         h.error("SELECT '{\"a\":1}'::ARRAY")
             .await
@@ -228,12 +270,12 @@ async fn variant_elements_keep_their_json_type() {
     // `PARSE_JSON('null')` is a JSON null, not the string "null".
     assert_eq!(
         h.value("SELECT ARRAY_CONSTRUCT(PARSE_JSON('null'))").await,
-        "[null]"
+        "[\n  null\n]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1), PARSE_JSON('null'))")
             .await,
-        "[1,null]"
+        "[\n  1,\n  null\n]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_CONTAINS(PARSE_JSON('null'), ARRAY_CONSTRUCT(PARSE_JSON('null')))")
@@ -268,7 +310,7 @@ async fn variant_columns_flow_into_array_functions() {
     assert_eq!(
         h.value("SELECT ARRAY_APPEND(v:tags, 'c') FROM events")
             .await,
-        "[\"a\",\"b\",\"c\"]"
+        "[\n  \"a\",\n  \"b\",\n  \"c\"\n]"
     );
 }
 
@@ -281,19 +323,19 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
             "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) FROM {source}"
         ))
         .await,
-        "[1,2,3]"
+        "[\n  1,\n  2,\n  3\n]"
     );
     assert_eq!(
         h.value(&format!(
             "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x DESC) FROM {source}"
         ))
         .await,
-        "[3,2,1]"
+        "[\n  3,\n  2,\n  1\n]"
     );
     assert_eq!(
         h.value(&format!("SELECT ARRAY_AGG(x ORDER BY x) FROM {source}"))
             .await,
-        "[1,2,3]"
+        "[\n  1,\n  2,\n  3\n]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_AGG(x) FROM (SELECT 1 x WHERE 1 = 0)")
@@ -304,7 +346,7 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
     assert_eq!(
         h.value("SELECT ARRAY_AGG(x) FROM (SELECT 1 x UNION ALL SELECT NULL)")
             .await,
-        "[1]"
+        "[\n  1\n]"
     );
     assert_eq!(
         h.value(
@@ -313,14 +355,14 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
             "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
         )
         .await,
-        "[1,2]"
+        "[\n  1,\n  2\n]"
     );
     assert_eq!(
         h.value(
             "SELECT ARRAY_SORT(ARRAY_UNIQUE_AGG(x)) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT NULL)"
         )
         .await,
-        "[1,2]"
+        "[\n  1,\n  2\n]"
     );
     // Multiset semantics: the largest number of copies in one input array wins.
     assert_eq!(
@@ -328,7 +370,7 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
             "SELECT ARRAY_SORT(ARRAY_UNION_AGG(x)) FROM (SELECT ARRAY_CONSTRUCT(1,2) x UNION ALL SELECT ARRAY_CONSTRUCT(2,3))"
         )
         .await,
-        "[1,2,3]"
+        "[\n  1,\n  2,\n  3\n]"
     );
     assert_eq!(
         h.value(
@@ -336,7 +378,7 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
         )
         .await,
         // Numbers render canonically (`1.0` is `1`).
-        "[4,6]"
+        "[\n  4,\n  6\n]"
     );
     // GROUP BY, and the window form Snowflake documents.
     let grouped = h
@@ -347,8 +389,8 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
     assert_eq!(
         grouped,
         vec![
-            vec!["1".to_string(), "[\"a\",\"b\"]".to_string()],
-            vec!["2".to_string(), "[\"c\"]".to_string()],
+            vec!["1".to_string(), "[\n  \"a\",\n  \"b\"\n]".to_string()],
+            vec!["2".to_string(), "[\n  \"c\"\n]".to_string()],
         ]
     );
     let window = h
@@ -356,7 +398,10 @@ async fn aggregates_follow_the_documented_order_and_null_rules() {
         .await;
     assert_eq!(
         window,
-        vec![vec!["[1,2]".to_string()], vec!["[1,2]".to_string()]]
+        vec![
+            vec!["[\n  1,\n  2\n]".to_string()],
+            vec!["[\n  1,\n  2\n]".to_string()]
+        ]
     );
 }
 
@@ -458,7 +503,10 @@ async fn insert_select_keeps_array_values_and_types() {
             .collect::<Vec<_>>(),
         vec!["array".to_string(), "boolean".to_string()]
     );
-    assert_eq!(rows, vec![vec!["[1,3]".to_string(), "true".to_string()]]);
+    assert_eq!(
+        rows,
+        vec![vec!["[\n  1,\n  3\n]".to_string(), "true".to_string()]]
+    );
 }
 
 /// A semi-structured value written to a typed column is converted, not stored
@@ -872,7 +920,7 @@ async fn oversized_element_counts_are_rejected_not_allocated() {
     assert_eq!(
         h.value("SELECT ARRAY_GENERATE_RANGE(0, 9223372036854775807, 4611686018427387904)")
             .await,
-        "[0,4611686018427387904]"
+        "[\n  0,\n  4611686018427387904\n]"
     );
 }
 
@@ -885,13 +933,13 @@ async fn array_sum_ignores_null_array_rows_across_partitions() {
         h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0) a UNION ALL SELECT NULL)")
             .await,
         // `1.0` renders as `1`, its canonical spelling.
-        "[1]"
+        "[\n  1\n]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_SUM(a) FROM (SELECT ARRAY_CONSTRUCT(1.0,2.0) a UNION ALL SELECT NULL UNION ALL SELECT ARRAY_CONSTRUCT(3.0,4.0))")
             .await,
         // Numbers render canonically (`1.0` is `1`).
-        "[4,6]"
+        "[\n  4,\n  6\n]"
     );
     // A group with no array value at all stays NULL.
     assert_eq!(
@@ -924,7 +972,7 @@ async fn variant_casts_wrap_values_and_keep_their_type() {
         ("SELECT 54::VARIANT", "54"),
         // The difference from PARSE_JSON: text stays text.
         ("SELECT '[1,2]'::VARIANT", "\"[1,2]\""),
-        ("SELECT PARSE_JSON('[1,2]')", "[1,2]"),
+        ("SELECT PARSE_JSON('[1,2]')", "[\n  1,\n  2\n]"),
         ("SELECT '[1,2]'::VARIANT = PARSE_JSON('[1,2]')", "false"),
         ("SELECT CAST(NULL AS VARIANT)", ""),
         // JSON is an alias for the same target.
@@ -984,51 +1032,57 @@ async fn object_values_keep_their_sql_type() {
     let mut h = ArrayHarness::new().await;
     for (sql, expected) in [
         // A VARCHAR that looks like a document stays a string.
-        ("SELECT OBJECT_CONSTRUCT('k', '[1]')", "{\"k\":\"[1]\"}"),
+        (
+            "SELECT OBJECT_CONSTRUCT('k', '[1]')",
+            "{\n  \"k\": \"[1]\"\n}",
+        ),
         (
             // ... and one that looks like a number stays a string.
             "SELECT OBJECT_CONSTRUCT('k', '1')",
-            "{\"k\":\"1\"}",
+            "{\n  \"k\": \"1\"\n}",
         ),
-        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\"k\":1}"),
+        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\n  \"k\": 1\n}"),
         // A variant expression contributes its value, not its text.
         (
             "SELECT OBJECT_CONSTRUCT('k', PARSE_JSON('[1]'))",
-            "{\"k\":[1]}",
+            "{\n  \"k\": [\n    1\n  ]\n}",
         ),
         (
             "SELECT OBJECT_CONSTRUCT('s', v:s, 'n', v:n, 'a', v:a) FROM (SELECT PARSE_JSON('{\"s\":\"x\",\"n\":7,\"a\":[1]}') v)",
-            "{\"a\":[1],\"n\":7,\"s\":\"x\"}",
+            "{\n  \"a\": [\n    1\n  ],\n  \"n\": 7,\n  \"s\": \"x\"\n}",
         ),
         // JSON null from a variant stays JSON null.
         (
             "SELECT OBJECT_CONSTRUCT('n', v:nil) FROM (SELECT PARSE_JSON('{\"nil\":null}') v)",
-            "{\"n\":null}",
+            "{\n  \"n\": null\n}",
         ),
         // SQL NULL: the pair is dropped, unless the KEEP_NULL variant is used.
-        ("SELECT OBJECT_CONSTRUCT('a', NULL, 'b', 1)", "{\"b\":1}"),
+        (
+            "SELECT OBJECT_CONSTRUCT('a', NULL, 'b', 1)",
+            "{\n  \"b\": 1\n}",
+        ),
         (
             "SELECT OBJECT_CONSTRUCT_KEEP_NULL('a', NULL, 'b', 1)",
-            "{\"a\":null,\"b\":1}",
+            "{\n  \"a\": null,\n  \"b\": 1\n}",
         ),
         (
             "SELECT OBJECT_CONSTRUCT_KEEP_NULL('key_1', 'one', NULL, 'two')",
-            "{\"key_1\":\"one\"}",
+            "{\n  \"key_1\": \"one\"\n}",
         ),
         // NULL keys are dropped by both.
         ("SELECT OBJECT_CONSTRUCT_KEEP_NULL(NULL, 'two')", "{}"),
         // OBJECT_INSERT's value argument follows the same rule.
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', '[2]')",
-            "{\"a\":1,\"b\":\"[2]\"}",
+            "{\n  \"a\": 1,\n  \"b\": \"[2]\"\n}",
         ),
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', PARSE_JSON('[2]'))",
-            "{\"a\":1,\"b\":[2]}",
+            "{\n  \"a\": 1,\n  \"b\": [\n    2\n  ]\n}",
         ),
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', 2)",
-            "{\"a\":1,\"b\":2}",
+            "{\n  \"a\": 1,\n  \"b\": 2\n}",
         ),
     ] {
         assert_eq!(h.value(sql).await, expected, "{sql}");
@@ -1069,7 +1123,7 @@ async fn ctas_applies_the_same_rewrites_as_select() {
     assert_eq!(
         rows,
         vec![vec![
-            "[1,2]".to_string(),
+            "[\n  1,\n  2\n]".to_string(),
             "true".to_string(),
             "\"abc\"".to_string(),
             "2".to_string(),
@@ -1090,7 +1144,7 @@ async fn ctas_applies_the_same_rewrites_as_select() {
         "CREATE TABLE ctas_agg AS SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) AS a FROM (SELECT 1 x UNION ALL SELECT 2)",
     )
     .await;
-    assert_eq!(h.value("SELECT a FROM ctas_agg").await, "[1,2]");
+    assert_eq!(h.value("SELECT a FROM ctas_agg").await, "[\n  1,\n  2\n]");
 }
 
 /// Snowflake rejects `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY y)`: the
@@ -1112,12 +1166,12 @@ async fn distinct_within_group_on_another_column_is_rejected() {
             "SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) FROM (SELECT 1 x UNION ALL SELECT 1 UNION ALL SELECT 2)"
         )
         .await,
-        "[1,2]"
+        "[\n  1,\n  2\n]"
     );
     assert_eq!(
         h.value("SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY g DESC) FROM (SELECT 'a' x, 1 g UNION ALL SELECT 'b', 2)")
             .await,
-        "[\"b\",\"a\"]"
+        "[\n  \"b\",\n  \"a\"\n]"
     );
 }
 
@@ -1127,28 +1181,31 @@ async fn distinct_within_group_on_another_column_is_rejected() {
 async fn object_keys_are_read_as_values() {
     let mut h = ArrayHarness::new().await;
     for (sql, expected) in [
-        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\"k\":1}"),
+        ("SELECT OBJECT_CONSTRUCT('k', 1)", "{\n  \"k\": 1\n}"),
         // `OBJECT_CONSTRUCT` takes VARCHAR keys only; a variant key is a compile
         // error (live `002270`), so a cast is the documented way to use one.
         (
             "SELECT OBJECT_CONSTRUCT(v:k::VARCHAR, 1) FROM (SELECT PARSE_JSON('{\"k\":7}') v)",
-            "{\"7\":1}",
+            "{\n  \"7\": 1\n}",
         ),
         // A text column is a fine key.
         (
             "SELECT OBJECT_CONSTRUCT(column1, 1) FROM (VALUES ('a'))",
-            "{\"a\":1}",
+            "{\n  \"a\": 1\n}",
         ),
         // `OBJECT_INSERT` *does* coerce its key, unlike the constructor.
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), v:k, 2) FROM (SELECT PARSE_JSON('{\"k\":\"b\"}') v)",
-            "{\"a\":1,\"b\":2}",
+            "{\n  \"a\": 1,\n  \"b\": 2\n}",
         ),
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 1, 2)",
-            "{\"1\":2,\"a\":1}",
+            "{\n  \"1\": 2,\n  \"a\": 1\n}",
         ),
-        ("SELECT OBJECT_KEYS(OBJECT_CONSTRUCT('k', 1))", "[\"k\"]"),
+        (
+            "SELECT OBJECT_KEYS(OBJECT_CONSTRUCT('k', 1))",
+            "[\n  \"k\"\n]",
+        ),
     ] {
         assert_eq!(h.value(sql).await, expected, "{sql}");
     }
@@ -1180,18 +1237,21 @@ async fn object_keys_are_read_as_values() {
 async fn object_keys_that_look_like_json_stay_keys() {
     let mut h = ArrayHarness::new().await;
     for (sql, expected) in [
-        ("SELECT OBJECT_CONSTRUCT('null', 1)", "{\"null\":1}"),
-        ("SELECT OBJECT_CONSTRUCT('true', 1)", "{\"true\":1}"),
-        ("SELECT OBJECT_CONSTRUCT('5', 1)", "{\"5\":1}"),
+        ("SELECT OBJECT_CONSTRUCT('null', 1)", "{\n  \"null\": 1\n}"),
+        ("SELECT OBJECT_CONSTRUCT('true', 1)", "{\n  \"true\": 1\n}"),
+        ("SELECT OBJECT_CONSTRUCT('5', 1)", "{\n  \"5\": 1\n}"),
         // The value side keeps the same spelling as a string.
-        ("SELECT OBJECT_CONSTRUCT('k', 'null')", "{\"k\":\"null\"}"),
+        (
+            "SELECT OBJECT_CONSTRUCT('k', 'null')",
+            "{\n  \"k\": \"null\"\n}",
+        ),
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'null', 2)",
-            "{\"a\":1,\"null\":2}",
+            "{\n  \"a\": 1,\n  \"null\": 2\n}",
         ),
         (
             "SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'true', 2)",
-            "{\"a\":1,\"true\":2}",
+            "{\n  \"a\": 1,\n  \"true\": 2\n}",
         ),
     ] {
         assert_eq!(h.value(sql).await, expected, "{sql}");
@@ -1210,7 +1270,7 @@ async fn distinct_within_group_accepts_a_qualified_argument() {
         "SELECT ARRAY_AGG(DISTINCT qg.x) WITHIN GROUP (ORDER BY x) FROM qg",
         "SELECT ARRAY_AGG(DISTINCT qg.x) WITHIN GROUP (ORDER BY qg.x) FROM qg",
     ] {
-        assert_eq!(h.value(sql).await, "[1,2]", "{sql}");
+        assert_eq!(h.value(sql).await, "[\n  1,\n  2\n]", "{sql}");
     }
 }
 
@@ -1246,7 +1306,7 @@ async fn ctas_keeps_columns_after_a_timestamp_tz() {
         vec![vec![
             "2024-01-02T01:04:05Z".to_string(),
             "7".to_string(),
-            "{\"tags\":[\"a\"]}".to_string(),
+            "{\n  \"tags\": [\n    \"a\"\n  ]\n}".to_string(),
         ]]
     );
     // The original offset still round-trips through the created table.
@@ -1264,7 +1324,7 @@ async fn ctas_keeps_columns_after_a_timestamp_tz() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][1], "7");
-    assert_eq!(rows[0][3], "{\"tags\":[\"a\"]}");
+    assert_eq!(rows[0][3], "{\n  \"tags\": [\n    \"a\"\n  ]\n}");
     assert_eq!(
         h.value("SELECT TO_VARCHAR(t2) FROM tz_b").await,
         "2024-01-02 03:04:05.000 +0200"
@@ -1353,7 +1413,14 @@ async fn variant_semantics_follow_a_live_account() {
     // Ordering is by type rank, then numerically inside a rank; equality and
     // `DISTINCT` compare values, so `1` and `1.0` are the same value.
     h.0.exec("CREATE TABLE ordered (v VARIANT)").await;
-    for value in ["null", "true", "2", "\"a\"", "[1]", "{\"k\":1}"] {
+    for value in [
+        "null",
+        "true",
+        "2",
+        "\"a\"",
+        "[\n  1\n]",
+        "{\n  \"k\": 1\n}",
+    ] {
         h.0.exec(&format!("INSERT INTO ordered SELECT PARSE_JSON('{value}')"))
             .await;
     }
@@ -1649,7 +1716,7 @@ async fn typed_variant_predicates_and_casts() {
         // A tagged value survives nesting and display drops the tag.
         (
             "SELECT OBJECT_CONSTRUCT('d', TO_VARIANT(TO_DATE('2024-02-24')))",
-            "{\"d\":\"2024-02-24\"}",
+            "{\n  \"d\": \"2024-02-24\"\n}",
         ),
         (
             "SELECT IS_DATE(OBJECT_CONSTRUCT('d', TO_VARIANT(TO_DATE('2024-02-24'))):d)",

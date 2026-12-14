@@ -215,10 +215,10 @@ const CONSTRUCTORS_AND_ACCESSORS_STEPS: &[(&str, &[&[&str]])] = &[
         // constructor drops the pair.
         "SELECT OBJECT_CONSTRUCT('b', 1, 'a', 2), OBJECT_CONSTRUCT_KEEP_NULL('a', NULL, 'b', 1), ARRAY_CONSTRUCT(1, 'two'), OBJECT_KEYS(OBJECT_CONSTRUCT('b', 1, 'a', 2)), ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))",
         &[&[
-            "{\"a\":2,\"b\":1}",
-            "{\"a\":null,\"b\":1}",
-            "[1,\"two\"]",
-            "[\"a\",\"b\"]",
+            "{\n  \"a\": 2,\n  \"b\": 1\n}",
+            "{\n  \"a\": null,\n  \"b\": 1\n}",
+            "[\n  1,\n  \"two\"\n]",
+            "[\n  \"a\",\n  \"b\"\n]",
             "3",
         ]],
     ),

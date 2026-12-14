@@ -467,9 +467,11 @@ Number rendering inside a VARIANT: DOUBLEs print scientifically
 
 Consequences for this repo [code]:  (`cast_to_utf8`),
  (`logicalType`) and  (inline JSON in
-`rowset`) are **already correct**; the only additions are compact (no-space)
-serialisation and making the `unwrap_or(Value::String(text))` fallback
-unreachable via write-time canonicalisation.
+`rowset`) are **already correct**. Storage is compact (no-space) canonical JSON;
+a whole document leaving the engine is rendered with two-space indentation like
+a live account, while a JSON scalar keeps the compact canonical spelling. The
+`unwrap_or(Value::String(text))` fallback is unreachable via write-time
+canonicalisation.
 
 ---
 

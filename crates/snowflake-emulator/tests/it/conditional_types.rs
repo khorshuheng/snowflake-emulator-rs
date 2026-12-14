@@ -271,7 +271,7 @@ async fn text_beside_a_boolean_is_decided_by_the_first_branch() {
             ("SELECT IFF(FALSE, 'true', FALSE)", &["false"]),
             (
                 "SELECT SYSTEM$TYPEOF(IFF(TRUE, 'x', TRUE))",
-                &["VARCHAR(16777216)[LOB]"],
+                &["VARCHAR(134217728)[LOB]"],
             ),
             // Boolean first keeps `BOOLEAN`; the text is read on the accept list.
             ("SELECT IFF(TRUE, TRUE, 'a')", &["true"]),
@@ -292,7 +292,7 @@ async fn text_beside_a_boolean_is_decided_by_the_first_branch() {
             (
                 "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 'a' WHEN b THEN 1 ELSE TRUE END) \
                  FROM (VALUES (TRUE)) AS t(b)",
-                &[&["VARCHAR(16777216)[LOB]"]],
+                &[&["VARCHAR(134217728)[LOB]"]],
             ),
             (
                 "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 1 WHEN b THEN 'a' ELSE TRUE END) \
@@ -302,13 +302,13 @@ async fn text_beside_a_boolean_is_decided_by_the_first_branch() {
             (
                 "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN 'a' WHEN b THEN 1 \
                  WHEN b THEN TRUE ELSE 2.5 END) FROM (VALUES (TRUE)) AS t(b)",
-                &[&["VARCHAR(16777216)[LOB]"]],
+                &[&["VARCHAR(134217728)[LOB]"]],
             ),
             // A `NULL` branch takes no part in the decision.
             (
                 "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN NULL WHEN b THEN 'a' ELSE TRUE END) \
                  FROM (VALUES (TRUE)) AS t(b)",
-                &[&["VARCHAR(16777216)[LOB]"]],
+                &[&["VARCHAR(134217728)[LOB]"]],
             ),
         ],
     )
@@ -551,7 +551,7 @@ async fn a_structured_branch_takes_snowflake_s_type() {
             ),
             (
                 "SELECT SYSTEM$TYPEOF(COALESCE(v:name, s)) FROM semi WHERE id = 1",
-                &["VARCHAR(16777216)[LOB]"],
+                &["VARCHAR(134217728)[LOB]"],
             ),
         ],
     )
@@ -567,4 +567,132 @@ async fn a_structured_branch_takes_snowflake_s_type() {
         )],
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_branch_type_resolves_arithmetic_subqueries_and_a_udf_body() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE branches (b BOOLEAN, v VARIANT, s VARCHAR, x NUMBER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO branches SELECT TRUE, \
+             PARSE_JSON('{\"flag\":true,\"name\":\"a\",\"num\":3}'), 'abc', 4",
+        )
+        .await;
+    harness
+        .exec("CREATE OR REPLACE FUNCTION plus_one(n NUMBER) RETURNS NUMBER AS 'n + 1'")
+        .await;
+    harness
+        .exec("CREATE OR REPLACE FUNCTION add_b(t VARCHAR) RETURNS VARCHAR AS 't || ''b'''")
+        .await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:flag ELSE plus_one(x) END) FROM branches",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:flag ELSE x + 1 END) FROM branches",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:num ELSE (SELECT 7) END) FROM branches",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:name ELSE add_b(s) END) FROM branches",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+        ],
+    )
+    .await;
+    check_rows(
+        &mut harness,
+        &[
+            (
+                "SELECT CASE WHEN b THEN v:flag ELSE plus_one(x) END FROM branches",
+                &[&["true"]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:flag ELSE plus_one(x) END FROM branches",
+                &[&["5"]],
+            ),
+            (
+                "SELECT CASE WHEN b THEN v:num ELSE (SELECT 7) END FROM branches",
+                &[&["3"]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:num ELSE (SELECT 7) END FROM branches",
+                &[&["7"]],
+            ),
+            (
+                "SELECT CASE WHEN b THEN v:name ELSE add_b(s) END FROM branches",
+                &[&["a"]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:name ELSE add_b(s) END FROM branches",
+                &[&["abcb"]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_computed_text_expression_reports_the_maximum_length() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE semi (id INTEGER, v VARIANT, s VARCHAR, b BOOLEAN)")
+        .await;
+    harness
+        .exec("INSERT INTO semi SELECT 1, PARSE_JSON('{\"name\":\"a\"}'), 'text', TRUE")
+        .await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT SYSTEM$TYPEOF(s) FROM semi",
+                &["VARCHAR(16777216)[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(UPPER(s)) FROM semi",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN TRUE THEN v:name ELSE 'x' END) FROM semi",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(COALESCE(s, TRUE)) FROM semi",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CAST(1 AS VARCHAR))",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+        ],
+    )
+    .await;
+    let result = harness
+        .exec(
+            "SELECT UPPER(s), CASE WHEN TRUE THEN v:name ELSE 'x' END, \
+             COALESCE(s, TRUE), s FROM semi",
+        )
+        .await;
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.length)
+            .collect::<Vec<_>>(),
+        vec![
+            Some(134_217_728),
+            Some(134_217_728),
+            Some(134_217_728),
+            Some(16_777_216),
+        ]
+    );
 }

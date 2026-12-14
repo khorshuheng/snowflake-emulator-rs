@@ -741,6 +741,10 @@ Storage is compact canonical JSON text in a Delta `STRING` field:
 - the declared type is preserved per column, so a restart keeps `VARIANT`,
   `OBJECT`, and `ARRAY` distinct instead of degrading them to `VARCHAR`.
 
+The storage form is compact, but a whole document returned in a result column is
+rendered with Snowflake's two-space indentation; a JSON scalar (`true`, `3`,
+`"a"`) keeps its compact spelling.
+
 Writes are strict: a value inserted into a semi-structured column must be valid
 JSON, `OBJECT` columns reject non-object documents, and `ARRAY` columns reject
 non-array documents. Duplicate object keys are rejected, matching `PARSE_JSON`'s

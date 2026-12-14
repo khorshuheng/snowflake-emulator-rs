@@ -37,7 +37,7 @@ use datafusion::sql::sqlparser::ast::{
 use super::ast_helpers::function_expr;
 use super::json_rewrite::JsonContext;
 use super::query_names::ProjectionNamer;
-use super::{array_udf, dt_udf, json_udf};
+use super::{array_udf, dt_udf, json_udf, str_codec, str_convert, str_misc, str_udf};
 use crate::error::EmulatorError;
 use crate::model::types::{
     DEFAULT_VARCHAR_LENGTH, MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH, SnowflakeType,
@@ -653,6 +653,10 @@ fn function_type(
     if let Some(data_type) = json_udf::function_type(&name)
         .or_else(|| array_udf::function_type(&name))
         .or_else(|| dt_udf::function_type(&name))
+        .or_else(|| str_udf::function_type(&name))
+        .or_else(|| str_codec::function_type(&name))
+        .or_else(|| str_misc::function_type(&name))
+        .or_else(|| str_convert::function_type(&name))
     {
         return Source::Known(data_type);
     }

@@ -57,7 +57,18 @@ pub(crate) fn typeof_arrow_type_at(data_type: &DataType, scaled: Option<i128>) -
     if matches!(data_type, DataType::Null) {
         return "NULL[LOB]".to_string();
     }
-    snowflake_type_for_arrow(data_type).system_typeof_at(scaled)
+    match data_type {
+        // A computed text expression whose length is not derived reports
+        // Snowflake's maximum length, not the 16 MB default of a declared
+        // column.
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            crate::model::types::SnowflakeType::Text {
+                length: Some(crate::model::types::MAX_VARCHAR_LENGTH),
+            }
+            .system_typeof_at(scaled)
+        }
+        _ => snowflake_type_for_arrow(data_type).system_typeof_at(scaled),
+    }
 }
 
 pub fn rewrite_statement(statement: &mut Statement) {

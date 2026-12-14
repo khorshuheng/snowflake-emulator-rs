@@ -46,15 +46,18 @@ def test_insert_canonicalises_documents(connection):
     cursor.execute("INSERT INTO semi_canon VALUES (' { \"b\" : 1 , \"a\" : [ 3, 2 ] } ')")
     cursor.execute("SELECT v FROM semi_canon")
     rows = cursor.fetchall()
-    # Compact separators and ascending keys make equal documents compare equal.
-    assert rows == [('{"a":[3,2],"b":1}',)]
+    # Ascending keys are rendered with Snowflake's two-space indentation.
+    assert rows == [('{\n  "a": [\n    3,\n    2\n  ],\n  "b": 1\n}',)]
     assert json.loads(rows[0][0]) == {"a": [3, 2], "b": 1}
 
     # A differently ordered document canonicalises to the same text, so an
     # equality filter finds both rows.
     cursor.execute("INSERT INTO semi_canon VALUES ('{\"a\": [3, 2], \"b\": 1}')")
     cursor.execute("SELECT v FROM semi_canon WHERE v = '{\"a\": [3, 2], \"b\": 1}'")
-    assert cursor.fetchall() == [('{"a":[3,2],"b":1}',), ('{"a":[3,2],"b":1}',)]
+    assert cursor.fetchall() == [
+        ('{\n  "a": [\n    3,\n    2\n  ],\n  "b": 1\n}',),
+        ('{\n  "a": [\n    3,\n    2\n  ],\n  "b": 1\n}',),
+    ]
 
 
 def test_insert_rejects_invalid_json(connection):
@@ -87,7 +90,7 @@ def test_object_and_array_columns_enforce_shape(connection):
 
     cursor.execute("INSERT INTO semi_shape (o, a) VALUES ('{\"a\": 1}', '[1, 2]')")
     cursor.execute("SELECT o, a FROM semi_shape")
-    assert cursor.fetchall() == [('{"a":1}', "[1,2]")]
+    assert cursor.fetchall() == [('{\n  "a": 1\n}', "[\n  1,\n  2\n]")]
 
 
 
@@ -112,11 +115,11 @@ def test_casts_on_variant_expressions(connection):
 def test_object_insert_and_array_append(connection):
     cursor = connection.cursor()
     cursor.execute("SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'b', 2)")
-    assert cursor.fetchall() == [('{"a":1,"b":2}',)]
+    assert cursor.fetchall() == [('{\n  "a": 1,\n  "b": 2\n}',)]
     cursor.execute("SELECT ARRAY_APPEND(ARRAY_CONSTRUCT(1), 2)")
-    assert cursor.fetchall() == [("[1,2]",)]
+    assert cursor.fetchall() == [("[\n  1,\n  2\n]",)]
     cursor.execute("SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'a', 9, TRUE)")
-    assert cursor.fetchall() == [('{"a":9}',)]
+    assert cursor.fetchall() == [('{\n  "a": 9\n}',)]
     with pytest.raises(snowflake.connector.ProgrammingError):
         cursor.execute("SELECT OBJECT_INSERT(OBJECT_CONSTRUCT('a', 1), 'a', 9)")
 
@@ -147,7 +150,7 @@ def test_update_and_where_on_variant(connection):
     cursor.execute("UPDATE semi_update SET v = '{\"state\": \"done\"}' WHERE v:state = 'new'")
     assert cursor.rowcount == 1
     cursor.execute("SELECT v FROM semi_update")
-    assert cursor.fetchall() == [('{"state":"done"}',)]
+    assert cursor.fetchall() == [('{\n  "state": "done"\n}',)]
 
 
 def test_variant_binds(connection, emulator_port):
@@ -166,7 +169,7 @@ def test_variant_binds(connection, emulator_port):
         cursor.execute("CREATE OR REPLACE TABLE semi_bind (v VARIANT)")
         cursor.execute("INSERT INTO semi_bind VALUES (?)", ('{"b": 1, "a": 2}',))
         cursor.execute("SELECT v:a, v FROM semi_bind")
-        assert cursor.fetchall() == [("2", '{"a":2,"b":1}')]
+        assert cursor.fetchall() == [("2", '{\n  "a": 2,\n  "b": 1\n}')]
 
         cursor.execute("INSERT INTO semi_bind VALUES (?)", ('{"nested": [1, 2]}',))
         cursor.execute("SELECT ARRAY_SIZE(v:nested) FROM semi_bind")
@@ -208,7 +211,12 @@ def test_arrow_path_returns_json_text(connection):
     table = cursor.fetch_arrow_all()
     assert table is not None
     assert table.to_pylist() == [
-        {"ID": 1, "V": '{"a":1}', "O": '{"b":2}', "A": "[1,2]"}
+        {
+            "ID": 1,
+            "V": '{\n  "a": 1\n}',
+            "O": '{\n  "b": 2\n}',
+            "A": "[\n  1,\n  2\n]",
+        }
     ]
 
 
@@ -218,7 +226,7 @@ def test_alter_table_add_semi_structured_column(connection):
     cursor.execute("ALTER TABLE semi_alter ADD COLUMN v VARIANT")
     cursor.execute("INSERT INTO semi_alter (id, v) VALUES (1, '{\"a\": 1}')")
     cursor.execute("SELECT id, v FROM semi_alter")
-    assert cursor.fetchall() == [(1, '{"a":1}')]
+    assert cursor.fetchall() == [(1, '{\n  "a": 1\n}')]
     cursor.execute("DESCRIBE TABLE semi_alter")
     assert [(row[0], row[1]) for row in cursor.fetchall()] == [("ID", "NUMBER(38,0)"), ("V", "VARIANT")]
 
@@ -231,8 +239,15 @@ def test_flatten_object_and_array(connection):
     )
     rows = cursor.fetchall()
     assert rows == [
-        (1, "a", "a", None, "1", '{"a":1,"b":[77,88]}'),
-        (1, "b", "b", None, "[77,88]", '{"a":1,"b":[77,88]}'),
+        (1, "a", "a", None, "1", '{\n  "a": 1,\n  "b": [\n    77,\n    88\n  ]\n}'),
+        (
+            1,
+            "b",
+            "b",
+            None,
+            "[\n  77,\n  88\n]",
+            '{\n  "a": 1,\n  "b": [\n    77,\n    88\n  ]\n}',
+        ),
     ]
     assert [column.name for column in cursor.description] == [
         "SEQ",
@@ -248,8 +263,8 @@ def test_flatten_object_and_array(connection):
         "FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{\"a\": 1, \"b\": [77, 88]}'), PATH => 'b')) f"
     )
     assert cursor.fetchall() == [
-        (0, "77", "[77,88]"),
-        (1, "88", "[77,88]"),
+        (0, "77", "[\n  77,\n  88\n]"),
+        (1, "88", "[\n  77,\n  88\n]"),
     ]
 
 
@@ -301,7 +316,9 @@ def test_flatten_wildcard_expands_columns(connection):
         "VALUE",
         "THIS",
     ]
-    assert cursor.fetchall() == [(1, '{"a":1}', 1, "a", "a", None, "1", '{"a":1}')]
+    assert cursor.fetchall() == [
+        (1, '{\n  "a": 1\n}', 1, "a", "a", None, "1", '{\n  "a": 1\n}')
+    ]
 
     cursor.execute("SELECT f.* FROM flat_wild, LATERAL FLATTEN(INPUT => v) f")
     assert [column.name for column in cursor.description] == [
@@ -508,7 +525,7 @@ def test_parse_json_duplicate_key_parameter(connection):
     """[docs: functions/parse_json#arguments]"""
     cursor = connection.cursor()
     cursor.execute("SELECT PARSE_JSON('{\"a\":1,\"a\":2}', 'd'), TRY_PARSE_JSON('{\"a\":1,\"a\":2}', 'd')")
-    assert cursor.fetchall() == [('{"a":2}', '{"a":2}')]
+    assert cursor.fetchall() == [('{\n  "a": 2\n}', '{\n  "a": 2\n}')]
     cursor.execute("SELECT TRY_PARSE_JSON('{\"a\":1,\"a\":2}')")
     assert cursor.fetchall() == [(None,)]
 
@@ -565,13 +582,15 @@ def test_object_delete_and_pick(connection):
         "OBJECT_PICK(OBJECT_CONSTRUCT('a', 1, 'b', 2, 'c', 3), 'a', 'c'), "
         "OBJECT_PICK(OBJECT_CONSTRUCT('a', 1, 'b', 2), ARRAY_CONSTRUCT('b'))"
     )
-    assert cursor.fetchall() == [('{"c":3}', '{"a":1,"c":3}', '{"b":2}')]
+    assert cursor.fetchall() == [
+        ('{\n  "c": 3\n}', '{\n  "a": 1,\n  "c": 3\n}', '{\n  "b": 2\n}')
+    ]
     # Unknown keys are ignored.
     cursor.execute("SELECT OBJECT_PICK(OBJECT_CONSTRUCT('a', 1), 'zzz')")
     assert cursor.fetchall() == [("{}",)]
     # Only OBJECT_PICK documents the ARRAY-of-keys form.
     cursor.execute("SELECT OBJECT_DELETE(OBJECT_CONSTRUCT('a', 1, 'b', 2), ARRAY_CONSTRUCT('a'))")
-    assert cursor.fetchall() == [('{"a":1,"b":2}',)]
+    assert cursor.fetchall() == [('{\n  "a": 1,\n  "b": 2\n}',)]
 
 
 def test_object_agg_collects_pairs_per_group(connection):
@@ -586,7 +605,10 @@ def test_object_agg_collects_pairs_per_group(connection):
 
     cursor.execute("SELECT OBJECT_AGG(k, v) FROM object_agg_example GROUP BY g ORDER BY g")
     rows = cursor.fetchall()
-    assert rows == [('{"age":21,"name":"Joe"}',), ('{"name":"Sue"}',)]
+    assert rows == [
+        ('{\n  "age": 21,\n  "name": "Joe"\n}',),
+        ('{\n  "name": "Sue"\n}',),
+    ]
     assert cursor.description[0].type_code == OBJECT
 
     # A duplicate key inside one group is an error.
@@ -690,3 +712,20 @@ def test_is_predicates_widen_towards_the_general_type(connection):
 
     cursor.execute("SELECT IS_DOUBLE(NULL), IS_ARRAY(NULL), IS_NULL_VALUE(NULL)")
     assert cursor.fetchall() == [(None, None, None)]
+
+
+def test_result_rendering_indents_documents_but_not_scalars(connection):
+    cursor = connection.cursor()
+    cursor.execute(
+        "SELECT PARSE_JSON('true'), PARSE_JSON('3'), PARSE_JSON('\"a\"'), "
+        "PARSE_JSON('{\"x\":1}'), PARSE_JSON('[1,2]')"
+    )
+    assert cursor.fetchall() == [
+        (
+            "true",
+            "3",
+            '"a"',
+            '{\n  "x": 1\n}',
+            "[\n  1,\n  2\n]",
+        )
+    ]

@@ -172,18 +172,45 @@ pub fn untag(value: &Value) -> Value {
 
 /// Canonical JSON text with internal type tags removed, for a value leaving the
 /// engine (wire response, Arrow encoding, or an engine-level test read).
+///
+/// A scalar keeps the compact canonical spelling, while a whole document (an
+/// object or array) is indented the way Snowflake prints one in a result
+/// column. The stored form stays compact; only this rendering differs.
 pub fn display_text(text: &str) -> String {
-    // Ordinary variant text has no marker and is already canonical; avoid
-    // parsing, cloning and re-serialising it on every result cell.
+    // Ordinary variant text has no marker and is already canonical; a scalar
+    // needs no parse, while a whole document still gets the indented rendering.
     if !text.contains("\\u0001") {
-        return text.to_string();
+        if !(text.starts_with('{') || text.starts_with('[')) {
+            return text.to_string();
+        }
+        return match serde_json::from_str::<Value>(text) {
+            Ok(value) => pretty(&value),
+            Err(_) => text.to_string(),
+        };
     }
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => canonical(&untag(&value)),
+        Ok(value) => {
+            let value = untag(&value);
+            if value.is_object() || value.is_array() {
+                pretty(&value)
+            } else {
+                canonical(&value)
+            }
+        }
         Err(_) => match split_tagged(text) {
             Some((tag, payload)) => render_tag_payload(tag, payload),
             None => unescape_user_string(text),
         },
+    }
+}
+
+/// A document rendered with two-space indentation and Snowflake's canonical
+/// number spelling, matching what a live account prints for a document cell.
+fn pretty(value: &Value) -> String {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_string());
+    match canonicalise_numbers(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
     }
 }
 
@@ -837,7 +864,10 @@ mod tests {
             type_name(&Value::String(tagged_string(VariantTag::Time, "12:00:00"))),
             "TIME"
         );
-        assert_eq!(display_text(&canonical(&value)), r#"{"d":"2024-10-10"}"#);
+        assert_eq!(
+            display_text(&canonical(&value)),
+            "{\n  \"d\": \"2024-10-10\"\n}"
+        );
         assert_eq!(text_value(&value["d"]), "2024-10-10");
     }
 

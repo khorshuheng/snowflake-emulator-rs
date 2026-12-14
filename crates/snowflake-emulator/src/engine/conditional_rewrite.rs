@@ -55,7 +55,8 @@ use super::ast_helpers::{call_arguments, function_expr};
 use super::json_rewrite::{self, JsonContext};
 use super::json_udf;
 use super::str_udf;
-use crate::model::types::SnowflakeType;
+use super::try_cast_rules;
+use crate::model::types::{SnowflakeType, TimestampTypeMapping};
 
 /// `COALESCE(a, b, …)` as the `CASE` chain it means, and the two `0` guards.
 ///
@@ -335,6 +336,17 @@ fn case_kinds(
 /// decided here — the branch is then left as written, and the planner reports
 /// whatever it would have reported.
 fn branch_kind(expr: &Expr, context: &JsonContext) -> Option<Kind> {
+    branch_kind_direct(expr, context).or_else(|| {
+        // The expression-type resolver already owns literals, arithmetic, a
+        // scalar subquery and the calls the UDF layers declare. Ask it before
+        // declining, so a branch the direct match does not name still gets its
+        // `VARIANT` pair resolved instead of leaving the `CASE` as planned.
+        try_cast_rules::expression_type(expr, context, TimestampTypeMapping::Ntz)
+            .map(|snowflake_type| kind_of_type(&snowflake_type))
+    })
+}
+
+fn branch_kind_direct(expr: &Expr, context: &JsonContext) -> Option<Kind> {
     if let Some(snowflake_type) = json_rewrite::semi_structured_type(expr, context) {
         return Some(Kind::Structured(snowflake_type));
     }

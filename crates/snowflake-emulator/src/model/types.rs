@@ -820,7 +820,17 @@ impl ResultColumn {
     /// as Snowflake reports `SELECT 1 AS x` as `X`.
     pub fn from_arrow(name: &str, data_type: &DataType, nullable: bool) -> Self {
         let name = snowflake_name(name);
-        Self::from_arrow_verbatim(&name, data_type, nullable)
+        let mut column = Self::from_arrow_verbatim(&name, data_type, nullable);
+        // A computed text expression has no declared length; Snowflake reports
+        // the maximum (128 MB) rather than leaving it unset or at the 16 MB
+        // default of a declared column.
+        if matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            column.length = Some(MAX_VARCHAR_LENGTH);
+        }
+        column
     }
 
     /// Like [`Self::from_arrow`], but the column name is used exactly as given.
@@ -912,7 +922,13 @@ impl ResultColumn {
             wire_type: column.snowflake_type.wire_type().to_string(),
             precision,
             scale,
-            length: column.snowflake_type.length(),
+            // A declared bare VARCHAR carries the 16 MB default in its column
+            // metadata, while a computed text expression with an unknown length
+            // is declared with the maximum by `stmt_columns`.
+            length: match &column.snowflake_type {
+                SnowflakeType::Text { length: None } => Some(DEFAULT_VARCHAR_LENGTH),
+                other => other.length(),
+            },
             nullable: column.nullable,
             arrow_type: column.snowflake_type.arrow_type(),
         }
