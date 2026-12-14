@@ -642,6 +642,72 @@ async fn ratio_to_report_divides_by_the_partition_sum() {
         names.columns[0].name,
         "RATIO_TO_REPORT(V) OVER (PARTITION BY G)"
     );
+
+    // A literal NULL still takes the documented NULL branch.
+    let null_literal = rows(&harness.exec("SELECT RATIO_TO_REPORT(NULL) OVER ()").await);
+    assert_eq!(null_literal, vec![vec![String::new()]]);
+
+    // The cookbook shape: the argument is the per-group aggregate, and the
+    // window ratio runs over the grouped rows.
+    let grouped = rows(
+        &harness
+            .exec(
+                "SELECT g, RATIO_TO_REPORT(SUM(v)) OVER () \
+                 FROM (SELECT 1 g, 1 v UNION ALL SELECT 1, 2 UNION ALL SELECT 2, 3) \
+                 GROUP BY g ORDER BY g",
+            )
+            .await,
+    );
+    assert_eq!(
+        grouped,
+        vec![
+            vec!["1".to_string(), "0.500000".to_string()],
+            vec!["2".to_string(), "0.500000".to_string()],
+        ]
+    );
+
+    // Fixed-point and FLOAT partitions whose sum is zero follow the same NULL
+    // branch as the integer case.
+    let decimal_zero = rows(
+        &harness
+            .exec(
+                "SELECT RATIO_TO_REPORT(v) OVER () FROM (\
+                 SELECT 0.00::NUMERIC(10,2) v UNION ALL SELECT 0.00::NUMERIC(10,2))",
+            )
+            .await,
+    );
+    assert_eq!(decimal_zero, vec![vec![String::new()], vec![String::new()]]);
+    let float_zero = rows(
+        &harness
+            .exec(
+                "SELECT RATIO_TO_REPORT(0.0::FLOAT) OVER () FROM (\
+                 SELECT 1 UNION ALL SELECT 1)",
+            )
+            .await,
+    );
+    assert_eq!(float_zero, vec![vec![String::new()], vec![String::new()]]);
+}
+
+#[tokio::test]
+async fn ratio_to_report_evaluates_a_volatile_argument_once_per_row() {
+    let mut harness = Harness::new().await;
+    // If the argument were evaluated twice (once for the numerator and once
+    // inside SUM), the two independent RANDOM() sequences would make the
+    // ratios disagree with the partition's own sum.
+    let values = rows(
+        &harness
+            .exec(
+                "SELECT SUM(r) FROM (\
+                 SELECT RATIO_TO_REPORT(RANDOM()) OVER () AS r \
+                 FROM TABLE(GENERATOR(ROWCOUNT => 8)))",
+            )
+            .await,
+    );
+    let total: f64 = values[0][0].parse().expect("a float sum");
+    assert!(
+        (total - 1.0).abs() < 1e-9,
+        "RATIO_TO_REPORT of a volatile argument must sum to 1, got {total}"
+    );
 }
 
 #[tokio::test]

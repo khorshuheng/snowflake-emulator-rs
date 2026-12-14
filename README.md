@@ -1383,8 +1383,9 @@ SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(id))) FROM events;
   so both forms agree.
 - `MEDIAN`/`PERCENTILE_CONT` declare `NUMBER(38, s + 3)` for a fixed-point
   argument, which is the scale the doc examples print.
-- `RATIO_TO_REPORT(x) OVER (…)` is lowered to `x / NULLIF(SUM(x) OVER (…), 0)`
-  by `engine/window_rewrite.rs`: an `ORDER BY` inside `OVER` is allowed but
+- `RATIO_TO_REPORT(x) OVER (…)` is an internal window function
+  (`engine/window_rewrite.rs` + `engine/num_udf.rs`), so `x` is evaluated once
+  per row even when it is volatile; an `ORDER BY` inside `OVER` is allowed but
   ignored as the page says, an explicit frame is rejected, and a partition whose
   sum is zero yields NULL.
 - `AVG`, `SUM`, `STDDEV`, `VAR_*`, `MEDIAN`, `CORR`, `COVAR_*` and `REGR_*` apply

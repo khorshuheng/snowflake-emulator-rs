@@ -1195,6 +1195,7 @@ fn build_context(
     for udf in crate::engine::num_udf::extra_udfs() {
         context.register_udf(udf);
     }
+    context.register_udwf(crate::engine::num_udf::ratio_to_report_udwf());
     for udf in crate::engine::str_udf::udfs() {
         context.register_udf(udf);
     }

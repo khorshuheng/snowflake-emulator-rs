@@ -15,11 +15,13 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, i256};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility, WindowUDF, WindowUDFImpl,
 };
 
 use crate::engine::num_semantics::{self, NumOp};
@@ -425,6 +427,161 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(NumUdf { function }))
     .collect()
+}
+
+// ---------------------------------------------------------------------------
+// RATIO_TO_REPORT
+// ---------------------------------------------------------------------------
+
+static RATIO_SIGNATURE: LazyLock<Signature> =
+    LazyLock::new(|| Signature::any(1, Volatility::Immutable));
+
+/// Snowflake's `RATIO_TO_REPORT` (`functions/ratio_to_report`).
+///
+/// Implemented as a window UDF rather than an AST rewrite to
+/// `x / NULLIF(SUM(x) OVER (…), 0)` so the argument expression is evaluated
+/// once per row: duplicating a volatile argument (`RANDOM()`, …) would make the
+/// numerator and the partition sum disagree. The rewrite in
+/// [`super::window_rewrite`] still owns the syntax rules, dropping `ORDER BY`
+/// from the window and rejecting explicit frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RatioToReport;
+
+impl WindowUDFImpl for RatioToReport {
+    fn name(&self) -> &str {
+        "sf_ratio_to_report"
+    }
+
+    fn signature(&self) -> &Signature {
+        &RATIO_SIGNATURE
+    }
+
+    fn partition_evaluator(
+        &self,
+        args: PartitionEvaluatorArgs,
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        let input = args.input_fields().first().ok_or_else(|| {
+            DataFusionError::Plan("RATIO_TO_REPORT takes a single expression".to_string())
+        })?;
+        Ok(Box::new(RatioToReportEvaluator {
+            result: ratio_result_type(input.data_type())?,
+        }))
+    }
+
+    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
+        let input = args.get_input_field(0).ok_or_else(|| {
+            DataFusionError::Plan("RATIO_TO_REPORT takes a single expression".to_string())
+        })?;
+        Ok(Arc::new(Field::new(
+            args.name(),
+            ratio_result_type(input.data_type())?,
+            true,
+        )))
+    }
+}
+
+pub(crate) fn ratio_to_report_udwf() -> WindowUDF {
+    WindowUDF::new_from_impl(RatioToReport)
+}
+
+/// The result type of `RATIO_TO_REPORT(x)`: the same `(precision, scale)` as
+/// `x / SUM(x)`, which is Snowflake's division rule on the argument's type.
+fn ratio_result_type(input: &DataType) -> Result<DataType> {
+    let operand = operand(input)?;
+    if matches!(operand, Operand::Float) {
+        return Ok(DataType::Float64);
+    }
+    let (precision, scale) = operand.precision_scale();
+    let (precision, scale) =
+        num_semantics::binary_result(NumOp::Div, (precision, scale), (precision, scale));
+    Ok(DataType::Decimal128(precision, scale as i8))
+}
+
+#[derive(Debug)]
+struct RatioToReportEvaluator {
+    result: DataType,
+}
+
+impl PartitionEvaluator for RatioToReportEvaluator {
+    fn evaluate_all(&mut self, values: &[ArrayRef], _num_rows: usize) -> Result<ArrayRef> {
+        let input = values.first().ok_or_else(|| {
+            DataFusionError::Plan("RATIO_TO_REPORT takes a single expression".to_string())
+        })?;
+        match self.result {
+            DataType::Float64 => ratio_float(input),
+            DataType::Decimal128(precision, scale) => {
+                ratio_decimal(input, precision, scale.max(0) as u8)
+            }
+            ref other => Err(DataFusionError::Plan(format!(
+                "RATIO_TO_REPORT cannot return {other}"
+            ))),
+        }
+    }
+}
+
+fn ratio_float(input: &ArrayRef) -> Result<ArrayRef> {
+    let values = float_values(input)?;
+    let mut sum = 0.0;
+    let mut any = false;
+    for value in values.iter().flatten() {
+        sum += *value;
+        any = true;
+    }
+    let output = if !any || sum == 0.0 {
+        vec![None; values.len()]
+    } else {
+        values
+            .iter()
+            .map(|value| value.map(|value| value / sum))
+            .collect()
+    };
+    Ok(Arc::new(Float64Array::from(output)))
+}
+
+fn ratio_decimal(input: &ArrayRef, precision: u8, scale: u8) -> Result<ArrayRef> {
+    let (values, input_scale) = decimal_values(input)?;
+    let mut sum = i256::ZERO;
+    let mut any = false;
+    for value in values.iter().flatten() {
+        sum = sum
+            .checked_add(i256::from_i128(*value))
+            .ok_or_else(overflow)?;
+        any = true;
+    }
+    let limit = i256::from_i128(10i128.pow(u32::from(precision)));
+    let output = if !any || sum == i256::ZERO {
+        vec![None; values.len()]
+    } else {
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(value) = value else {
+                output.push(None);
+                continue;
+            };
+            let ratio = decimal_op(
+                NumFunction::Div,
+                i256::from_i128(value),
+                input_scale,
+                sum,
+                input_scale,
+                scale,
+            )?;
+            let magnitude = ratio.checked_abs().ok_or_else(overflow)?;
+            if magnitude >= limit {
+                return Err(EmulatorError::NumberOutOfRange(format!(
+                    "{} at scale {scale}",
+                    ratio.to_i128().unwrap_or(i128::MAX)
+                ))
+                .into());
+            }
+            output.push(Some(ratio.to_i128().ok_or_else(overflow)?));
+        }
+        output
+    };
+    let array = Decimal128Array::from(output)
+        .with_precision_and_scale(precision, scale as i8)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(Arc::new(array))
 }
 
 /// `sf_num_<op>(left, right)` as an AST expression.
