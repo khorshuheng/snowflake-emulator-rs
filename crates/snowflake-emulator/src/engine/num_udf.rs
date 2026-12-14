@@ -1063,6 +1063,75 @@ fn width_bucket(value: f64, min: f64, max: f64, buckets: f64) -> Result<f64> {
     Ok(((value - min) / (max - min) * buckets).floor() + 1.0)
 }
 
+/// The Snowflake result type of a numeric function, for AST-level expression
+/// typing (`CASE` branches, `TRY_CAST` source checks). Internal `sf_num_*`
+/// names and the SQL spellings their rewrites replace are both covered.
+pub(crate) fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
+    use crate::model::types::SnowflakeType;
+    let number = || SnowflakeType::Number {
+        precision: crate::model::types::MAX_PRECISION,
+        scale: 0,
+    };
+    Some(match name.to_ascii_lowercase().as_str() {
+        "sf_num_add"
+        | "sf_num_sub"
+        | "sf_num_mul"
+        | "sf_num_div"
+        | "sf_num_mod"
+        | "sf_num_round"
+        | "sf_num_ceil"
+        | "sf_num_floor"
+        | "sf_num_trunc"
+        | "sf_num_to_number"
+        | "sf_num_try_to_number"
+        | "sf_num_sign"
+        | "sf_num_factorial"
+        | "sf_num_div0"
+        | "sf_num_div0null"
+        | "sf_num_width_bucket"
+        | "sf_num_bitand"
+        | "sf_num_bitor"
+        | "sf_num_bitxor"
+        | "sf_num_bitnot"
+        | "sf_num_bitshiftleft"
+        | "sf_num_bitshiftright"
+        | "sign"
+        | "factorial"
+        | "div0"
+        | "div0null"
+        | "width_bucket"
+        | "mod"
+        | "round"
+        | "ceil"
+        | "floor"
+        | "trunc"
+        | "truncate"
+        | "abs"
+        | "bitand"
+        | "bitor"
+        | "bitxor"
+        | "bitnot"
+        | "bitshiftleft"
+        | "bitshiftright"
+        | "to_number"
+        | "to_decimal"
+        | "to_numeric"
+        | "try_to_number"
+        | "try_to_decimal"
+        | "try_to_numeric"
+        | "as_number" => number(),
+        "sf_num_square" | "sf_num_ln" | "sf_num_log" | "sf_num_normal" | "sf_num_uniform"
+        | "square" | "ln" | "log" | "sqrt" | "cbrt" | "power" | "pow" | "exp" | "log10"
+        | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh"
+        | "tanh" | "asinh" | "acosh" | "atanh" | "degrees" | "radians" | "pi" | "normal"
+        | "uniform" => SnowflakeType::Float,
+        "sf_num_bin" | "bin" => SnowflakeType::Text { length: None },
+        "sf_num_is_integer" | "sf_num_is_decimal" | "sf_num_is_double" | "is_integer"
+        | "is_decimal" | "is_double" | "is_real" => SnowflakeType::Boolean,
+        _ => return None,
+    })
+}
+
 pub(crate) fn scalar_udfs() -> Vec<ScalarUDF> {
     [
         NumScalar::Sign,

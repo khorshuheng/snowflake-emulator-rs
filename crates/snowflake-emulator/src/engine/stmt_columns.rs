@@ -485,7 +485,7 @@ impl Engine {
             // `sf_str_check_length` wrapper `CAST(x AS VARCHAR(n))` becomes, which
             // is a scalar function, not this arm.
             LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
-                Some(DeclaredColumn::new(
+                Some(DeclaredColumn::expression(
                     "cast",
                     SnowflakeType::Text {
                         length: Some(MAX_VARCHAR_LENGTH),
@@ -505,6 +505,28 @@ impl Engine {
                         name,
                         SnowflakeType::Text {
                             length: Some(u64::try_from(*limit).unwrap_or_default().max(1)),
+                        },
+                    ));
+                }
+                // A variant `NUMBER(p,s)` cast carries its precision and scale
+                // in the two literal arguments the JSON rewriter appended.
+                if matches!(name, "sf_cast_decimal" | "sf_try_cast_decimal")
+                    && let (
+                        Some(LogicalExpr::Literal(
+                            datafusion::common::ScalarValue::Int64(Some(precision)),
+                            _,
+                        )),
+                        Some(LogicalExpr::Literal(
+                            datafusion::common::ScalarValue::Int64(Some(scale)),
+                            _,
+                        )),
+                    ) = (function.args.get(1), function.args.get(2))
+                {
+                    return Some(DeclaredColumn::new(
+                        name.to_string(),
+                        SnowflakeType::Number {
+                            precision: u8::try_from(*precision).unwrap_or(MAX_PRECISION),
+                            scale: u8::try_from(*scale).unwrap_or(0),
                         },
                     ));
                 }
@@ -577,7 +599,14 @@ impl Engine {
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
                     .map(|snowflake_type| {
-                        DeclaredColumn::new(name.to_string(), expression_text_type(snowflake_type))
+                        let computed =
+                            matches!(snowflake_type, SnowflakeType::Text { length: None });
+                        let mut column = DeclaredColumn::new(
+                            name.to_string(),
+                            expression_text_type(snowflake_type),
+                        );
+                        column.computed_text_length = computed;
+                        column
                     })
             }
             // `ARRAY_UNIQUE_AGG(x) OVER (...)` keeps returning ARRAY.

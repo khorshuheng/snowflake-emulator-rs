@@ -1335,3 +1335,13 @@ def test_a_computed_text_expression_reports_the_maximum_length(connection):
             "VARCHAR(16777216)[LOB]",
         )
     ]
+    cursor.execute(
+        "CREATE OR REPLACE TABLE ctas_lengths AS SELECT UPPER(s) AS u, s, "
+        "CAST(1 AS VARCHAR(134217728)) AS m FROM text_lengths"
+    )
+    cursor.execute("DESCRIBE TABLE ctas_lengths")
+    assert [(row[0], row[1]) for row in cursor.fetchall()] == [
+        ("U", "VARCHAR(16777216)"),
+        ("S", "VARCHAR(16777216)"),
+        ("M", "VARCHAR(134217728)"),
+    ]

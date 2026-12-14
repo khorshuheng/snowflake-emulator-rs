@@ -196,17 +196,6 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
         Expr::Function(function) => {
             let name = function.name.to_string().to_ascii_uppercase();
             let target = match name.as_str() {
-                "SUBSTR" | "SUBSTRING" => StrFunction::Substr,
-                "LEFT" => StrFunction::Left,
-                "RIGHT" => StrFunction::Right,
-                "INSERT" => StrFunction::Insert,
-                "INITCAP" => StrFunction::Initcap,
-                "CONCAT" => StrFunction::Concat,
-                "ASCII" => StrFunction::Ascii,
-                "UNICODE" => StrFunction::Unicode,
-                "CHR" | "CHAR" => StrFunction::Chr,
-                "SPACE" => StrFunction::Space,
-                "REPEAT" => StrFunction::Repeat,
                 // `LEN` is documented as an alias of `LENGTH`, which DataFusion's
                 // own builtin answers: characters for a string, bytes for a
                 // binary value (`functions/length`).
@@ -214,23 +203,6 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                     let args = plain_args(function)?;
                     return Some(function_expr("length", args));
                 }
-                // CHARINDEX is documented as an alias of POSITION, with the
-                // same argument order.
-                "POSITION" | "CHARINDEX" => StrFunction::Position,
-                "RLIKE" | "REGEXP_LIKE" | "REGEXP" => StrFunction::Rlike,
-                "REGEXP_COUNT" => StrFunction::RegexpCount,
-                "REGEXP_INSTR" => StrFunction::RegexpInstr,
-                "REGEXP_SUBSTR" => StrFunction::RegexpSubstr,
-                "REGEXP_SUBSTR_ALL" | "REGEXP_EXTRACT_ALL" => StrFunction::RegexpSubstrAll,
-                "REGEXP_REPLACE" => StrFunction::RegexpReplace,
-                "SPLIT" => StrFunction::Split,
-                "SPLIT_PART" => StrFunction::SplitPart,
-                "STRTOK" => StrFunction::Strtok,
-                "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
-                "ARRAY_TO_STRING" => StrFunction::ArrayToString,
-                // `TO_CHAR` for TIMESTAMP_TZ is rewritten earlier by
-                // `tz_rewrite`; everything else dispatches on the runtime type.
-                "TO_CHAR" | "TO_VARCHAR" => StrFunction::ToChar,
                 // Conversion functions live in `str_convert`.
                 "TO_BOOLEAN"
                 | "TRY_TO_BOOLEAN"
@@ -247,8 +219,6 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 | "FORMAT_STRING_TEMPLATE" => {
                     return convert_call(function, &name);
                 }
-                "TO_BINARY" => StrFunction::ToBinary,
-                "TRY_TO_BINARY" => StrFunction::TryToBinary,
                 // STARTSWITH/ENDSWITH are spelled with underscores upstream.
                 "STARTSWITH" => {
                     let args = plain_args(function)?;
@@ -258,13 +228,117 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                     let args = plain_args(function)?;
                     return Some(function_expr("ends_with", args));
                 }
-                _ => return codec_function(function, &name),
+                _ => match string_function(&name) {
+                    Some(target) => target,
+                    None => return codec_function(function, &name),
+                },
             };
             let args = plain_args(function)?;
             Some(function_expr(target.name(), args))
         }
         _ => None,
     }
+}
+
+/// The `StrFunction` an SQL function name rewrites to, when it is one this
+/// layer lowers to the string UDF family.
+fn string_function(name: &str) -> Option<StrFunction> {
+    Some(match name {
+        "SUBSTR" | "SUBSTRING" => StrFunction::Substr,
+        "LEFT" => StrFunction::Left,
+        "RIGHT" => StrFunction::Right,
+        "INSERT" => StrFunction::Insert,
+        "INITCAP" => StrFunction::Initcap,
+        "CONCAT" => StrFunction::Concat,
+        "ASCII" => StrFunction::Ascii,
+        "UNICODE" => StrFunction::Unicode,
+        "CHR" | "CHAR" => StrFunction::Chr,
+        "SPACE" => StrFunction::Space,
+        "REPEAT" => StrFunction::Repeat,
+        // CHARINDEX is documented as an alias of POSITION, with the same order.
+        "POSITION" | "CHARINDEX" => StrFunction::Position,
+        "RLIKE" | "REGEXP_LIKE" | "REGEXP" => StrFunction::Rlike,
+        "REGEXP_COUNT" => StrFunction::RegexpCount,
+        "REGEXP_INSTR" => StrFunction::RegexpInstr,
+        "REGEXP_SUBSTR" => StrFunction::RegexpSubstr,
+        "REGEXP_SUBSTR_ALL" | "REGEXP_EXTRACT_ALL" => StrFunction::RegexpSubstrAll,
+        "REGEXP_REPLACE" => StrFunction::RegexpReplace,
+        "SPLIT" => StrFunction::Split,
+        "SPLIT_PART" => StrFunction::SplitPart,
+        "STRTOK" => StrFunction::Strtok,
+        "STRTOK_TO_ARRAY" => StrFunction::StrtokToArray,
+        "ARRAY_TO_STRING" => StrFunction::ArrayToString,
+        // `TO_CHAR` for TIMESTAMP_TZ is rewritten earlier by `tz_rewrite`;
+        // everything else dispatches on the runtime type.
+        "TO_CHAR" | "TO_VARCHAR" => StrFunction::ToChar,
+        "TO_BINARY" => StrFunction::ToBinary,
+        "TRY_TO_BINARY" => StrFunction::TryToBinary,
+        _ => return None,
+    })
+}
+
+/// The Snowflake result type of an SQL string/codec/misc function name before
+/// its rewrite, for AST-level expression typing (`CASE` branches, `TRY_CAST`
+/// source checks).
+pub(crate) fn sql_function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
+    use crate::model::types::SnowflakeType;
+    let upper = name.to_ascii_uppercase();
+    if let Some(target) = string_function(&upper) {
+        return super::str_udf::function_type(target.name());
+    }
+    let number = || SnowflakeType::Number {
+        precision: crate::model::types::MAX_PRECISION,
+        scale: 0,
+    };
+    Some(match upper.as_str() {
+        "LEN" | "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => number(),
+        "STARTSWITH" | "ENDSWITH" | "CONTAINS" | "TO_BOOLEAN" | "TRY_TO_BOOLEAN" => {
+            SnowflakeType::Boolean
+        }
+        "UPPER"
+        | "LOWER"
+        | "TRIM"
+        | "LTRIM"
+        | "RTRIM"
+        | "BTRIM"
+        | "LPAD"
+        | "RPAD"
+        | "REPLACE"
+        | "REVERSE"
+        | "FORMAT_STRING_TEMPLATE"
+        | "BASE64_ENCODE"
+        | "BASE64_DECODE_STRING"
+        | "TRY_BASE64_DECODE_STRING"
+        | "HEX_ENCODE"
+        | "HEX_DECODE_STRING"
+        | "TRY_HEX_DECODE_STRING"
+        | "MD5"
+        | "MD5_HEX"
+        | "SHA1"
+        | "SHA1_HEX"
+        | "SHA2"
+        | "SHA2_HEX"
+        | "DECOMPRESS_STRING"
+        | "UUID_STRING"
+        | "RANDSTR"
+        | "SOUNDEX"
+        | "SOUNDEX_P123"
+        | "TRANSLATE" => SnowflakeType::Text { length: None },
+        "BASE64_DECODE_BINARY"
+        | "TRY_BASE64_DECODE_BINARY"
+        | "HEX_DECODE_BINARY"
+        | "TRY_HEX_DECODE_BINARY"
+        | "MD5_BINARY"
+        | "SHA1_BINARY"
+        | "SHA2_BINARY"
+        | "COMPRESS"
+        | "DECOMPRESS_BINARY" => SnowflakeType::Binary { length: None },
+        "MD5_NUMBER_LOWER64" | "MD5_NUMBER_UPPER64" | "HASH" | "EDITDISTANCE"
+        | "RTRIMMED_LENGTH" => number(),
+        "JAROWINKLER_SIMILARITY" => SnowflakeType::Float,
+        "PARSE_URL" | "PARSE_IP" => SnowflakeType::Object,
+        _ => return None,
+    })
 }
 
 /// Codec/digest functions live in [`super::str_codec`]; their names are mapped

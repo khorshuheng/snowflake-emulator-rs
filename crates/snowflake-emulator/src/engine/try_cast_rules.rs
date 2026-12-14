@@ -37,7 +37,10 @@ use datafusion::sql::sqlparser::ast::{
 use super::ast_helpers::function_expr;
 use super::json_rewrite::JsonContext;
 use super::query_names::ProjectionNamer;
-use super::{array_udf, dt_udf, json_udf, str_codec, str_convert, str_misc, str_udf};
+use super::{
+    array_udf, bool_udf, dt_udf, json_udf, num_udf, str_codec, str_convert, str_misc, str_rewrite,
+    str_udf,
+};
 use crate::error::EmulatorError;
 use crate::model::types::{
     DEFAULT_VARCHAR_LENGTH, MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH, SnowflakeType,
@@ -760,6 +763,10 @@ fn function_type(
         "DAYNAME" | "MONTHNAME" => Some(SnowflakeType::Text { length: None }),
         _ => None,
     };
+    let known = known
+        .or_else(|| str_rewrite::sql_function_type(&name))
+        .or_else(|| num_udf::function_type(&name))
+        .or_else(|| bool_udf::function_type(&name));
     known.map(Source::Known).unwrap_or(Source::Unknown)
 }
 

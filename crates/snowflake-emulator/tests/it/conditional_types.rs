@@ -696,3 +696,108 @@ async fn a_computed_text_expression_reports_the_maximum_length() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_json_cast_or_scalar_function_branch_keeps_the_variant_pair() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE semi2 (b BOOLEAN, v VARIANT, s VARCHAR, n NUMBER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO semi2 SELECT TRUE, \
+             PARSE_JSON('{\"name\":\"a\",\"other\":\"b\",\"num\":3,\"flag\":true}'), 'abc', 4",
+        )
+        .await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:other ELSE v:name::VARCHAR END) FROM semi2",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:name ELSE v:num::NUMBER END) FROM semi2",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:name ELSE SQRT(n) END) FROM semi2",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:flag ELSE BOOLAND(1, 1) END) FROM semi2",
+                &["VARIANT[LOB]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CASE WHEN b THEN v:other ELSE UPPER(s) END) FROM semi2",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
+        ],
+    )
+    .await;
+    check_rows(
+        &mut harness,
+        &[
+            (
+                "SELECT CASE WHEN b THEN v:other ELSE v:name::VARCHAR END FROM semi2",
+                &[&["b"]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:other ELSE v:name::VARCHAR END FROM semi2",
+                &[&["a"]],
+            ),
+            (
+                "SELECT CASE WHEN b THEN v:name ELSE v:num::NUMBER END FROM semi2",
+                &[&["\"a\""]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:name ELSE v:num::NUMBER END FROM semi2",
+                &[&["3"]],
+            ),
+            (
+                "SELECT CASE WHEN b THEN v:name ELSE SQRT(n) END FROM semi2",
+                &[&["\"a\""]],
+            ),
+            (
+                "SELECT CASE WHEN b THEN v:other ELSE UPPER(s) END FROM semi2",
+                &[&["b"]],
+            ),
+            (
+                "SELECT CASE WHEN FALSE THEN v:other ELSE UPPER(s) END FROM semi2",
+                &[&["ABC"]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ctas_keeps_the_ddl_default_for_computed_text_expressions() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ctas_len (b BOOLEAN, v VARIANT, s VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO ctas_len SELECT TRUE, PARSE_JSON('{\"name\":\"a\"}'), 'abc'")
+        .await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE ctas_text AS SELECT \
+             CASE WHEN b THEN v:name ELSE 'x' END AS c, UPPER(s) AS u, \
+             CAST(1 AS VARCHAR(134217728)) AS m, s FROM ctas_len",
+        )
+        .await;
+    let described = harness.exec("DESCRIBE TABLE ctas_text").await;
+    assert_eq!(
+        rows(&described)
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            "VARCHAR(16777216)",
+            "VARCHAR(16777216)",
+            "VARCHAR(134217728)",
+            "VARCHAR(16777216)",
+        ]
+    );
+}
