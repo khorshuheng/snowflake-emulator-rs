@@ -34,7 +34,7 @@ use datafusion::sql::sqlparser::ast::{
     OrderBy, OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
     TableVersion, TableWithJoins, Top, TopQuantity, Value, Values, VisitMut, VisitorMut,
-    WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions,
+    WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
 };
 use datafusion::sql::sqlparser::ast::{
     CaseWhen, ConnectByKind, Cte, ExcludeSelectItem, ExprWithAlias, IlikeSelectItem, Join,
@@ -53,21 +53,33 @@ use crate::engine::session::Session;
 use crate::engine::time_travel;
 use crate::error::EmulatorError;
 use crate::model::ident;
-use crate::model::types::HIDDEN_PREFIX;
+use crate::model::types::{HIDDEN_PREFIX, snowflake_name};
 
 /// Columns of one row source, in the order `SELECT *` returns them.
 #[derive(Debug, Clone, Default)]
 pub struct Relation {
     /// Alias (or table name) that qualifies the columns, when there is one.
     pub qualifier: Option<String>,
+    /// Storage keys, parallel to `displays`.
     pub columns: Vec<String>,
+    /// Snowflake-visible spellings of `columns`: a quoted identifier keeps its
+    /// case and an unquoted one folds to upper case.
+    pub displays: Vec<String>,
+}
+
+/// The output columns of a `WITH` binding, in the two spellings a statement
+/// needs: the plan's storage keys and the Snowflake-visible spellings.
+#[derive(Debug, Clone, Default)]
+struct CteColumns {
+    keys: Vec<String>,
+    displays: Vec<String>,
 }
 
 /// `WITH` bindings visible to the query being rewritten, plus the temporary
 /// tables the rewrite registered (Time Travel versions, `RESULT_SCAN` payloads).
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
-    ctes: HashMap<String, Vec<String>>,
+    ctes: HashMap<String, CteColumns>,
     registered: Arc<Mutex<Vec<String>>>,
     /// The name the client sees for every output column whose storage name had to
     /// be made unique, keyed by the storage name (`query_names::unique_projection`).
@@ -123,7 +135,12 @@ impl Scope {
 
     /// Columns of the `WITH` binding `name`, matched case-insensitively.
     pub fn cte_columns(&self, name: &str) -> Option<&Vec<String>> {
-        self.ctes.get(&name.to_lowercase())
+        self.ctes.get(&name.to_lowercase()).map(|cte| &cte.keys)
+    }
+
+    /// Snowflake-visible spellings of the `WITH` binding's columns.
+    fn cte_displays(&self, name: &str) -> Option<&Vec<String>> {
+        self.ctes.get(&name.to_lowercase()).map(|cte| &cte.displays)
     }
 
     fn enter_view(&self) -> Result<(), EmulatorError> {
@@ -400,7 +417,13 @@ fn rewrite_query<'a>(
                 // body is rewritten. Without a column list the columns are only
                 // known after the body has been rewritten.
                 if !declared.is_empty() {
-                    scope.ctes.insert(name.to_lowercase(), declared.clone());
+                    scope.ctes.insert(
+                        name.to_lowercase(),
+                        CteColumns {
+                            keys: declared.clone(),
+                            displays: declared_cte_displays(cte),
+                        },
+                    );
                 }
                 rewrite_query(session, &mut cte.query, &scope).await?;
                 let repeated = name_output_columns(&scope, &mut cte.query)?;
@@ -409,14 +432,18 @@ fn rewrite_query<'a>(
                     // repeats are not what the binding exposes.
                     scope.record_ambiguous(Some(&name), repeated);
                 }
-                let columns = if declared.is_empty() {
-                    query_output_columns(session, &cte.query, &scope)
+                let cte_columns = if declared.is_empty() {
+                    query_output_spelled(session, &cte.query, &scope)
                         .await
+                        .map(|(keys, displays)| CteColumns { keys, displays })
                         .unwrap_or_default()
                 } else {
-                    declared
+                    CteColumns {
+                        keys: declared,
+                        displays: declared_cte_displays(cte),
+                    }
                 };
-                scope.ctes.insert(name.to_lowercase(), columns);
+                scope.ctes.insert(name.to_lowercase(), cte_columns);
             }
         }
 
@@ -699,6 +726,7 @@ async fn rewrite_select(
         scope,
     )
     .await?;
+    expand_object_construct_wildcards(session, select, scope).await?;
     rewrite_column_positions(session, select, scope).await?;
     Ok(())
 }
@@ -4813,18 +4841,24 @@ pub async fn relation_columns(
             if args.is_some() {
                 return None;
             }
-            let columns = match scope.cte_columns(&last_ident_key(name)) {
-                Some(columns) => columns.clone(),
+            let cte_key = last_ident_key(name);
+            let (columns, displays) = match scope.cte_columns(&cte_key) {
+                Some(columns) => (
+                    columns.clone(),
+                    scope.cte_displays(&cte_key).cloned().unwrap_or_default(),
+                ),
                 None => table_columns(session, name).await?,
             };
+            let (columns, displays) = apply_alias_columns(columns, displays, alias.as_ref());
             Some(Relation {
                 qualifier: Some(
                     alias
                         .as_ref()
                         .map(|alias| alias.name.value.clone())
-                        .unwrap_or_else(|| last_ident_key(name)),
+                        .unwrap_or(cte_key),
                 ),
-                columns: apply_alias_columns(columns, alias.as_ref()),
+                columns,
+                displays,
             })
         }
         TableFactor::Derived {
@@ -4832,22 +4866,31 @@ pub async fn relation_columns(
         } => {
             // `FROM (VALUES ...) AS v(a, b)` is a derived table over a `VALUES`
             // body; its column names only exist in the alias.
-            let columns = match Box::pin(query_output_columns(session, subquery, scope)).await {
-                Some(columns) => columns,
+            let (columns, displays) = match query_output_spelled(session, subquery, scope).await {
+                Some((columns, displays)) => (columns, displays),
                 None => alias
                     .as_ref()
                     .map(|alias| {
-                        alias
-                            .columns
-                            .iter()
-                            .map(|column| column.name.value.clone())
-                            .collect()
+                        (
+                            alias
+                                .columns
+                                .iter()
+                                .map(|column| column.name.value.clone())
+                                .collect(),
+                            alias
+                                .columns
+                                .iter()
+                                .map(|column| ident::display_ident(&column.name))
+                                .collect(),
+                        )
                     })
                     .unwrap_or_default(),
             };
+            let (columns, displays) = apply_alias_columns(columns, displays, alias.as_ref());
             Some(Relation {
                 qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
-                columns: apply_alias_columns(columns, alias.as_ref()),
+                columns,
+                displays,
             })
         }
         TableFactor::NestedJoin {
@@ -4859,29 +4902,40 @@ pub async fn relation_columns(
             for join in &table_with_joins.joins {
                 let joined = Box::pin(relation_columns(session, &join.relation, scope)).await?;
                 relation.columns.extend(joined.columns);
+                relation.displays.extend(joined.displays);
             }
             if let Some(alias) = alias {
                 relation.qualifier = Some(alias.name.value.clone());
             }
             Some(relation)
         }
-        TableFactor::Function { name, alias, .. } => Some(Relation {
-            qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
-            columns: apply_alias_columns(
-                table_function_columns(session, name).await?,
-                alias.as_ref(),
-            ),
-        }),
+        TableFactor::Function { name, alias, .. } => {
+            let columns = table_function_columns(session, name).await?;
+            let displays = columns
+                .iter()
+                .map(|column| snowflake_name(column))
+                .collect();
+            let (columns, displays) = apply_alias_columns(columns, displays, alias.as_ref());
+            Some(Relation {
+                qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
+                columns,
+                displays,
+            })
+        }
         TableFactor::TableFunction { expr, alias } => {
             let Expr::Function(function) = expr else {
                 return None;
             };
+            let columns = table_function_columns(session, &function.name).await?;
+            let displays = columns
+                .iter()
+                .map(|column| snowflake_name(column))
+                .collect();
+            let (columns, displays) = apply_alias_columns(columns, displays, alias.as_ref());
             Some(Relation {
                 qualifier: alias.as_ref().map(|alias| alias.name.value.clone()),
-                columns: apply_alias_columns(
-                    table_function_columns(session, &function.name).await?,
-                    alias.as_ref(),
-                ),
+                columns,
+                displays,
             })
         }
         _ => None,
@@ -4902,14 +4956,25 @@ async fn table_function_columns(session: &Session, name: &ObjectName) -> Option<
     super::udf_rewrite::table_function_columns(session, name).await
 }
 
-fn apply_alias_columns(columns: Vec<String>, alias: Option<&TableAlias>) -> Vec<String> {
+fn apply_alias_columns(
+    columns: Vec<String>,
+    displays: Vec<String>,
+    alias: Option<&TableAlias>,
+) -> (Vec<String>, Vec<String>) {
     match alias {
-        Some(alias) if !alias.columns.is_empty() => alias
-            .columns
-            .iter()
-            .map(|column| column.name.value.clone())
-            .collect(),
-        _ => columns,
+        Some(alias) if !alias.columns.is_empty() => (
+            alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.clone())
+                .collect(),
+            alias
+                .columns
+                .iter()
+                .map(|column| ident::display_ident(&column.name))
+                .collect(),
+        ),
+        _ => (columns, displays),
     }
 }
 
@@ -4941,8 +5006,9 @@ pub async fn visible_relation_columns(
         .map(|relation| relation.columns)
 }
 
-/// Resolve a table name against the session and return its visible columns.
-async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+/// Resolve a table name against the session and return its visible columns and
+/// their Snowflake-visible spellings.
+async fn table_columns(session: &Session, name: &ObjectName) -> Option<(Vec<String>, Vec<String>)> {
     if let Some(columns) = view_columns(session, name).await {
         return Some(columns);
     }
@@ -4971,19 +5037,22 @@ async fn table_columns(session: &Session, name: &ObjectName) -> Option<Vec<Strin
             snowflake
                 .columns()
                 .iter()
-                .map(|column| column.name.clone())
-                .collect(),
+                .map(|column| (column.name.clone(), column.display_name()))
+                .unzip(),
         );
     }
-    Some(
-        provider
-            .schema()
-            .fields()
-            .iter()
-            .filter(|field| !field.name().starts_with(HIDDEN_PREFIX))
-            .map(|field| field.name().clone())
-            .collect(),
-    )
+    let columns: Vec<String> = provider
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| !field.name().starts_with(HIDDEN_PREFIX))
+        .map(|field| field.name().clone())
+        .collect();
+    let displays = columns
+        .iter()
+        .map(|column| snowflake_name(column))
+        .collect();
+    Some((columns, displays))
 }
 
 /// The column list a CTE declares explicitly (`WITH c (a, b) AS ...`).
@@ -4992,6 +5061,15 @@ fn declared_cte_columns(cte: &Cte) -> Vec<String> {
         .columns
         .iter()
         .map(|column| column.name.value.clone())
+        .collect()
+}
+
+/// Snowflake-visible spellings of the column list a CTE declares.
+fn declared_cte_displays(cte: &Cte) -> Vec<String> {
+    cte.alias
+        .columns
+        .iter()
+        .map(|column| ident::display_ident(&column.name))
         .collect()
 }
 
@@ -5013,21 +5091,27 @@ pub async fn register_query_ctes(session: &Session, query: &Query, scope: &mut S
         return;
     };
     for cte in &with.cte_tables {
-        let columns = if cte.alias.columns.is_empty() {
-            Box::pin(query_output_columns(session, &cte.query, scope))
+        let cte_columns = if cte.alias.columns.is_empty() {
+            query_output_spelled(session, &cte.query, scope)
                 .await
+                .map(|(keys, displays)| CteColumns { keys, displays })
                 .unwrap_or_default()
         } else {
-            declared_cte_columns(cte)
+            CteColumns {
+                keys: declared_cte_columns(cte),
+                displays: declared_cte_displays(cte),
+            }
         };
         scope
             .ctes
-            .insert(cte.alias.name.value.to_lowercase(), columns);
+            .insert(cte.alias.name.value.to_lowercase(), cte_columns);
     }
 }
 
-/// Columns a view exposes, from its stored definition.
-async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String>> {
+/// Columns a view exposes, from its stored definition: the storage keys and
+/// the Snowflake-visible spellings the view recorded (or that the column names
+/// fold to when no list was recorded).
+async fn view_columns(session: &Session, name: &ObjectName) -> Option<(Vec<String>, Vec<String>)> {
     let parts = object_name_parts(name);
     let (database, schema, view) = match parts.as_slice() {
         [view] => (
@@ -5044,13 +5128,26 @@ async fn view_columns(session: &Session, name: &ObjectName) -> Option<Vec<String
         .view_definition(&database, &schema, &view)
         .await?;
     if !definition.columns.is_empty() {
-        return Some(definition.columns);
+        let displays = definition
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(position, column)| {
+                definition
+                    .column_display
+                    .get(position)
+                    .filter(|display| !display.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| snowflake_name(column))
+            })
+            .collect();
+        return Some((definition.columns, displays));
     }
     let statements = Parser::parse_sql(&SnowflakeDialect {}, &definition.sql).ok()?;
     let Some(Statement::Query(query)) = statements.into_iter().next() else {
         return None;
     };
-    Box::pin(query_output_columns(session, &query, &Scope::default())).await
+    Box::pin(query_output_spelled(session, &query, &Scope::default())).await
 }
 
 /// Output columns of a query, as a `SELECT *` over it would see them.
@@ -5059,6 +5156,18 @@ pub async fn query_output_columns(
     query: &Query,
     scope: &Scope,
 ) -> Option<Vec<String>> {
+    query_output_spelled(session, query, scope)
+        .await
+        .map(|(columns, _)| columns)
+}
+
+/// Output columns of a query in both spellings: the storage keys a plan names
+/// and the Snowflake-visible spellings an object-construct key keeps.
+async fn query_output_spelled(
+    session: &Session,
+    query: &Query,
+    scope: &Scope,
+) -> Option<(Vec<String>, Vec<String>)> {
     // The query's own `WITH` bindings are visible to its body, and a binding
     // shadows a table of the same name (`WITH t AS (...) SELECT * FROM t`), so
     // they are registered here and not only by the rewrite chain: `CREATE VIEW`
@@ -5068,14 +5177,20 @@ pub async fn query_output_columns(
     Box::pin(register_query_ctes(session, query, &mut scope)).await;
     let scope = &scope;
     match query.body.as_ref() {
-        SetExpr::Select(select) => select_output_columns(session, select, scope).await,
+        SetExpr::Select(select) => select_output_spelled(session, select, scope).await,
         SetExpr::SetOperation { left, .. } => match left.as_ref() {
-            SetExpr::Select(select) => select_output_columns(session, select, scope).await,
-            SetExpr::Query(query) => Box::pin(query_output_columns(session, query, scope)).await,
+            SetExpr::Select(select) => select_output_spelled(session, select, scope).await,
+            SetExpr::Query(query) => Box::pin(query_output_spelled(session, query, scope)).await,
             _ => None,
         },
-        SetExpr::Query(query) => Box::pin(query_output_columns(session, query, scope)).await,
-        SetExpr::Values(values) => values_output_columns(values),
+        SetExpr::Query(query) => Box::pin(query_output_spelled(session, query, scope)).await,
+        SetExpr::Values(values) => values_output_columns(values).map(|columns| {
+            let displays = columns
+                .iter()
+                .map(|column| snowflake_name(column))
+                .collect();
+            (columns, displays)
+        }),
         _ => None,
     }
 }
@@ -5097,18 +5212,30 @@ fn values_output_columns(values: &Values) -> Option<Vec<String>> {
     )
 }
 
-async fn select_output_columns(
+async fn select_output_spelled(
     session: &Session,
     select: &Select,
     scope: &Scope,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, Vec<String>)> {
+    let has_plain_wildcard = select.projection.iter().any(|item| match item {
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+            is_plain_wildcard(options)
+        }
+        _ => false,
+    });
+    let mut relations = if has_plain_wildcard {
+        Box::pin(from_columns(session, &select.from, scope)).await
+    } else {
+        None
+    };
     let mut columns = Vec::new();
+    let mut displays = Vec::new();
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(options) if is_plain_wildcard(options) => {
-                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
-                for relation in relations {
-                    columns.extend(relation.columns);
+                for relation in relations.as_ref()? {
+                    columns.extend(relation.columns.iter().cloned());
+                    displays.extend(relation.displays.iter().cloned());
                 }
             }
             SelectItem::QualifiedWildcard(kind, options) if is_plain_wildcard(options) => {
@@ -5116,23 +5243,107 @@ async fn select_output_columns(
                     SelectItemQualifiedWildcardKind::ObjectName(name) => last_ident_key(name),
                     SelectItemQualifiedWildcardKind::Expr(_) => return None,
                 };
-                let relations = Box::pin(from_columns(session, &select.from, scope)).await?;
                 let relation = relations
-                    .into_iter()
+                    .as_ref()?
+                    .iter()
                     .find(|relation| relation.qualifier.as_deref() == Some(qualifier.as_str()))?;
-                columns.extend(relation.columns);
+                columns.extend(relation.columns.iter().cloned());
+                displays.extend(relation.displays.iter().cloned());
             }
-            SelectItem::UnnamedExpr(expr) => columns.push(
-                expr_output_name(expr).unwrap_or_else(|| super::query_names::expression_text(expr)),
-            ),
-            SelectItem::ExprWithAlias { alias, .. } => columns.push(alias.value.clone()),
+            SelectItem::UnnamedExpr(expr) => {
+                columns.push(
+                    expr_output_name(expr)
+                        .unwrap_or_else(|| super::query_names::expression_text(expr)),
+                );
+                let needs_source = match expr {
+                    Expr::Identifier(ident) => ident.value.contains('~'),
+                    Expr::CompoundIdentifier(parts) => {
+                        parts.last().is_some_and(|ident| ident.value.contains('~'))
+                    }
+                    _ => false,
+                };
+                if needs_source && relations.is_none() {
+                    relations = Box::pin(from_columns(session, &select.from, scope)).await;
+                }
+                displays.push(expr_output_display(
+                    expr,
+                    relations.as_deref().unwrap_or(&[]),
+                ));
+            }
+            SelectItem::ExprWithAlias { alias, .. } => {
+                columns.push(alias.value.clone());
+                displays.push(ident::display_ident(alias));
+            }
             SelectItem::ExprWithAliases { aliases, .. } => {
-                columns.extend(aliases.iter().map(|alias| alias.value.clone()));
+                for alias in aliases {
+                    columns.push(alias.value.clone());
+                    displays.push(ident::display_ident(alias));
+                }
             }
             _ => return None,
         }
     }
-    Some(columns)
+    Some((columns, displays))
+}
+
+/// The Snowflake-visible spelling of an unnamed projection expression: a bare
+/// column carries the spelling it was written with (an unquoted one folds to
+/// upper case, a quoted one keeps its case), which is the source column's
+/// spelling after the casing pass. An internal collision key (`a~<digest>`) is
+/// not a spelling, so its source column's display is looked up instead.
+fn expr_output_display(expr: &Expr, relations: &[Relation]) -> String {
+    match expr {
+        Expr::Identifier(ident) if ident.value.contains('~') => {
+            bare_column_display(None, ident, relations)
+        }
+        Expr::Identifier(ident) => ident::display_ident(ident),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let last = parts.len() - 1;
+            if parts[last].value.contains('~') {
+                bare_column_display(
+                    Some(&parts[last - 1].value.to_lowercase()),
+                    &parts[last],
+                    relations,
+                )
+            } else {
+                ident::display_ident(&parts[last])
+            }
+        }
+        _ => super::query_names::expression_text(expr),
+    }
+}
+
+fn bare_column_display(qualifier: Option<&str>, ident: &Ident, relations: &[Relation]) -> String {
+    let key = ident.value.to_lowercase();
+    let written = ident::display_ident(ident);
+    let visible: Vec<&Relation> = relations
+        .iter()
+        .filter(|relation| match qualifier {
+            Some(qualifier) => relation.qualifier.as_deref() == Some(qualifier),
+            None => true,
+        })
+        .collect();
+    for relation in &visible {
+        if let Some(display) = relation
+            .displays
+            .iter()
+            .find(|display| **display == written)
+        {
+            return display.clone();
+        }
+    }
+    for relation in &visible {
+        for (index, column) in relation.columns.iter().enumerate() {
+            if column.eq_ignore_ascii_case(&key) {
+                return relation
+                    .displays
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| snowflake_name(column));
+            }
+        }
+    }
+    written
 }
 
 fn is_plain_wildcard(options: &WildcardAdditionalOptions) -> bool {
@@ -5552,24 +5763,7 @@ fn expand_wildcard_items(
     options: &WildcardAdditionalOptions,
     multiple_relations: bool,
 ) -> Result<Vec<SelectItem>, EmulatorError> {
-    let mut columns: Vec<(Option<String>, String)> = columns.to_vec();
-
-    if options.opt_exclude.is_some() && options.opt_ilike.is_some() {
-        return Err(EmulatorError::Unsupported(
-            "ILIKE and EXCLUDE cannot be combined in one SELECT *".to_string(),
-        ));
-    }
-    if let Some(ilike) = options.opt_ilike.as_ref() {
-        columns = apply_ilike(columns, ilike);
-        if columns.is_empty() {
-            return Err(EmulatorError::Sql(
-                "001080 (42601): SELECT with no columns".to_string(),
-            ));
-        }
-    }
-    if let Some(exclude) = options.opt_exclude.as_ref() {
-        columns = apply_exclude(columns, exclude)?;
-    }
+    let columns = filter_wildcard_columns(columns.to_vec(), options, None)?;
     let replacements: Vec<ReplaceSelectElement> = options
         .opt_replace
         .as_ref()
@@ -5632,6 +5826,34 @@ fn renames(rename: Option<&RenameSelectItem>) -> Vec<(String, String)> {
     }
 }
 
+/// Apply `ILIKE` / `EXCLUDE` to a wildcard's `(qualifier, name)` columns in the
+/// documented order. `callee` names the function whose `*` is being expanded
+/// (`OBJECT_CONSTRUCT`, …) so a refusal reports that call; `None` is `SELECT *`.
+fn filter_wildcard_columns(
+    mut columns: Vec<(Option<String>, String)>,
+    options: &WildcardAdditionalOptions,
+    callee: Option<&str>,
+) -> Result<Vec<(Option<String>, String)>, EmulatorError> {
+    if options.opt_exclude.is_some() && options.opt_ilike.is_some() {
+        return Err(EmulatorError::Unsupported(match callee {
+            Some(name) => format!("ILIKE and EXCLUDE cannot be combined in {name}(*)"),
+            None => "ILIKE and EXCLUDE cannot be combined in one SELECT *".to_string(),
+        }));
+    }
+    if let Some(ilike) = options.opt_ilike.as_ref() {
+        columns = apply_ilike(columns, ilike);
+        if columns.is_empty() {
+            return Err(EmulatorError::Sql(
+                "001080 (42601): SELECT with no columns".to_string(),
+            ));
+        }
+    }
+    if let Some(exclude) = options.opt_exclude.as_ref() {
+        columns = apply_exclude(columns, exclude, callee)?;
+    }
+    Ok(columns)
+}
+
 fn apply_ilike(
     columns: Vec<(Option<String>, String)>,
     ilike: &IlikeSelectItem,
@@ -5669,6 +5891,7 @@ pub(crate) fn like_matches(pattern: &str, text: &str) -> bool {
 fn apply_exclude(
     columns: Vec<(Option<String>, String)>,
     exclude: &ExcludeSelectItem,
+    callee: Option<&str>,
 ) -> Result<Vec<(Option<String>, String)>, EmulatorError> {
     let excluded: Vec<String> = match exclude {
         ExcludeSelectItem::Single(name) => vec![last_ident_key(name)],
@@ -5679,9 +5902,10 @@ fn apply_exclude(
             .iter()
             .any(|(_, column)| column.eq_ignore_ascii_case(name))
         {
-            return Err(EmulatorError::InvalidIdentifier(format!(
-                "invalid identifier '{name}' in SELECT * EXCLUDE"
-            )));
+            return Err(EmulatorError::InvalidIdentifier(match callee {
+                Some(callee) => format!("invalid identifier '{name}' in {callee}(* EXCLUDE)"),
+                None => format!("invalid identifier '{name}' in SELECT * EXCLUDE"),
+            }));
         }
     }
     Ok(columns
@@ -5692,6 +5916,244 @@ fn apply_exclude(
                 .any(|name| name.eq_ignore_ascii_case(column))
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// OBJECT_CONSTRUCT(*) wildcard
+// ---------------------------------------------------------------------------
+
+/// `OBJECT_CONSTRUCT(*)` and `OBJECT_CONSTRUCT_KEEP_NULL(*)` construct the
+/// object from the columns of the row source in scope. `sqlparser` parses the
+/// wildcard (and its `ILIKE` / `EXCLUDE` forms) as a function argument the
+/// planner cannot turn into columns, so the key/value pairs are expanded here
+/// from the same column walk and modifier rules `SELECT *` uses
+/// (<https://docs.snowflake.com/en/sql-reference/functions/object_construct>).
+async fn expand_object_construct_wildcards(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let has_wildcard = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } => has_object_construct_wildcard(expression),
+        _ => false,
+    });
+    if !has_wildcard {
+        return Ok(());
+    }
+    let relations = from_columns(session, &select.from, scope)
+        .await
+        .ok_or_else(|| object_construct_columns_error("OBJECT_CONSTRUCT"))?;
+    let multiple = relations.len() > 1;
+    let mut error = None;
+    for item in select.projection.iter_mut() {
+        let expression = match item {
+            SelectItem::UnnamedExpr(expression) => expression,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        let _ = visit_expressions_mut(expression, |expression| {
+            if error.is_some() {
+                return ControlFlow::Break(());
+            }
+            let Expr::Function(function) = expression else {
+                return ControlFlow::Continue(());
+            };
+            match expand_object_construct_wildcard(function, &relations, multiple) {
+                Ok(_) => ControlFlow::Continue(()),
+                Err(found) => {
+                    error = Some(found);
+                    ControlFlow::Break(())
+                }
+            }
+        });
+        if error.is_some() {
+            break;
+        }
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn object_construct_columns_error(name: &str) -> EmulatorError {
+    EmulatorError::Unsupported(format!(
+        "{name}(*) cannot enumerate the row source's columns"
+    ))
+}
+
+fn has_object_construct_wildcard(expression: &Expr) -> bool {
+    let mut found = false;
+    let _ = visit_expressions(expression, |expression| {
+        if let Expr::Function(function) = expression
+            && object_construct_name(function).is_some()
+            && let FunctionArguments::List(list) = &function.args
+            && list.args.iter().any(is_wildcard_argument)
+        {
+            found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+fn is_wildcard_argument(argument: &FunctionArg) -> bool {
+    matches!(
+        argument,
+        FunctionArg::Unnamed(
+            FunctionArgExpr::Wildcard
+                | FunctionArgExpr::WildcardWithOptions(_)
+                | FunctionArgExpr::QualifiedWildcard(_)
+        )
+    )
+}
+
+/// The upper-cased name when `function` is one of the two object constructors.
+fn object_construct_name(function: &Function) -> Option<String> {
+    let name = function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())?
+        .value
+        .to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "OBJECT_CONSTRUCT" | "OBJECT_CONSTRUCT_KEEP_NULL"
+    )
+    .then_some(name)
+}
+
+fn expand_object_construct_wildcard(
+    function: &mut Function,
+    relations: &[Relation],
+    multiple: bool,
+) -> Result<bool, EmulatorError> {
+    let Some(name) = object_construct_name(function) else {
+        return Ok(false);
+    };
+    let FunctionArguments::List(list) = &mut function.args else {
+        return Ok(false);
+    };
+    let Some(position) = list.args.iter().position(is_wildcard_argument) else {
+        return Ok(false);
+    };
+    if list.args.len() != 1 {
+        return Err(EmulatorError::Sql(format!(
+            "{name}(*) takes no other arguments"
+        )));
+    }
+    let columns = match &list.args[position] {
+        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => visible_object_columns(relations),
+        FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(options)) => {
+            reject_unsupported_object_options(options, &name)?;
+            let all = visible_object_columns(relations);
+            filter_object_columns(all, options, &name)?
+        }
+        FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(qualifier)) => {
+            let wanted = last_ident_key(qualifier);
+            let relation = relations
+                .iter()
+                .find(|relation| relation.qualifier.as_deref() == Some(wanted.as_str()))
+                .ok_or_else(|| {
+                    EmulatorError::InvalidIdentifier(format!(
+                        "invalid identifier '{wanted}' in {name}({wanted}.*)"
+                    ))
+                })?;
+            relation_visible_object_columns(relation)
+        }
+        _ => return Ok(false),
+    };
+    if columns.is_empty() {
+        return Err(object_construct_columns_error(&name));
+    }
+    let mut expanded = Vec::with_capacity(columns.len() * 2);
+    for (qualifier, key, display) in columns {
+        expanded.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+            Value::SingleQuotedString(display).into(),
+        ))));
+        expanded.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(column_ident(
+            qualifier.as_deref(),
+            &key,
+            multiple,
+        ))));
+    }
+    list.args = expanded;
+    Ok(true)
+}
+
+fn reject_unsupported_object_options(
+    options: &WildcardAdditionalOptions,
+    name: &str,
+) -> Result<(), EmulatorError> {
+    if options.opt_except.is_some()
+        || options.opt_replace.is_some()
+        || options.opt_rename.is_some()
+        || options.opt_alias.is_some()
+    {
+        return Err(EmulatorError::Unsupported(format!(
+            "{name}(*) supports only ILIKE and EXCLUDE on the wildcard"
+        )));
+    }
+    Ok(())
+}
+
+fn visible_object_columns(relations: &[Relation]) -> Vec<(Option<String>, String, String)> {
+    relations
+        .iter()
+        .flat_map(relation_visible_object_columns)
+        .collect()
+}
+
+fn relation_visible_object_columns(relation: &Relation) -> Vec<(Option<String>, String, String)> {
+    relation
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| !column.starts_with(HIDDEN_PREFIX))
+        .map(|(index, column)| {
+            (
+                relation.qualifier.clone(),
+                column.clone(),
+                relation
+                    .displays
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| snowflake_name(column)),
+            )
+        })
+        .collect()
+}
+
+/// Apply the wildcard's `ILIKE` / `EXCLUDE` to the visible columns while keeping
+/// each surviving column's storage key for the value reference.
+fn filter_object_columns(
+    columns: Vec<(Option<String>, String, String)>,
+    options: &WildcardAdditionalOptions,
+    name: &str,
+) -> Result<Vec<(Option<String>, String, String)>, EmulatorError> {
+    let names = columns
+        .iter()
+        .map(|(qualifier, _, display)| (qualifier.clone(), display.clone()))
+        .collect();
+    let filtered = filter_wildcard_columns(names, options, Some(name))?;
+    let mut selected = Vec::with_capacity(filtered.len());
+    let mut cursor = 0usize;
+    for wanted in filtered {
+        while cursor < columns.len() {
+            let candidate = &columns[cursor];
+            cursor += 1;
+            if candidate.0 == wanted.0 && candidate.2 == wanted.1 {
+                selected.push(candidate.clone());
+                break;
+            }
+        }
+    }
+    Ok(selected)
 }
 
 // ---------------------------------------------------------------------------
