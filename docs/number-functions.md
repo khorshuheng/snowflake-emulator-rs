@@ -467,8 +467,31 @@ models `TM`, `TM9` and `TME` [docs: `sql-reference/sql-format-models`]:
 - `TM` uses the exponent form from 18 digits out (`1e17` positional, `1e18` →
   `1E18`), which is where a live account switches.
 
-Every other numeric format model is still rejected with an explicit "not
-supported by TO_CHAR yet" rather than silently ignored.
+Fixed-position numeric pictures use the same element subset as `TO_NUMBER`:
+`9`/`0` digit positions, `.` and `D` for the decimal point, `,` and `G` for the
+group separator, `$` leading or trailing, `S`/`MI` leading or trailing, and `FM`
+toggling fill and compact modes [probe]:
+
+- In fill mode (the default), unused `9` positions and unused group separators
+  are spaces; `0` elements zero-pad the integer from the leftmost `0` onward
+  (`TO_CHAR(1.2, '9,000.00')` → `   001.20`) and preserve fractional zeros up to
+  the last fractional `0` (`TO_CHAR(1.2, '9.090')` → ` 1.200`). `FM` drops those
+  spaces for the elements after it, so `TO_CHAR(0, 'FM999.99')` → `0.`.
+- A default sign reserves one leading position, blank for non-negative values
+  and `-` for negatives; `S` prints `+`/`-`, `MI` prints a space/`-`, and `$`
+  renders at its model position, so `TO_CHAR(12, '$99')` → ` $12` and
+  `TO_CHAR(-7, '99MI')` → ` 7-`.
+- Values are rounded half away from zero to the model's fractional width
+  (`TO_CHAR(1.005, '9.99')` → ` 1.01`, `TO_CHAR(-2.5, '9')` → `-3`). An integer
+  that overflows the model's positions replaces every digit position with `#`
+  (`TO_CHAR(1234.5, '999.99')` → ` ###.##`, `TO_CHAR(-12345, '$9,999')` →
+  `-$#,###`), and non-finite floats overflow the same way.
+
+Still rejected by name: hexadecimal `X`, exponent `EE…`, roman `RN`, `%`, `B`,
+`FX`, quoted/literal characters (`_`, `|` alternatives, `AUTO`), the `TM9(n,g)`
+parameters and text-minimal models combined with `$`/`S`/`MI`, and fixed models
+with no integer digit position. A format element outside the supported set is an
+explicit error rather than a silently ignored picture.
 
 ### 4.5 Precision/scale metadata
 
@@ -991,6 +1014,7 @@ deviation — there are no silent gaps:
 | Item | State | Why it is not done |
 |---|---|---|
 | `TO_NUMBER` format models outside the numeric subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, `TM9`, with group positions, currency position and the `0`-digit rule enforced; everything else (`X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals) rejected explicitly | the remaining elements are output-oriented or hexadecimal forms; a wrong guess would silently misparse |
+| `TO_CHAR` format models outside the fixed-position subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, with fill/compact mode, per-element layout, half-away-from-zero rounding, `#` overflow and the leftmost-`0`/fractional-`0` rules; remaining: `X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals, `TM9(n,g)` parameters, text-minimal models combined with sign/currency, and models with no integer digit position | the remaining elements are exponent, hexadecimal or literal forms, and a fixed picture with no integer digit position has no natural reading |
 | `MEDIAN` type and value precision | DataFusion's (the argument's own type), so an even-count median is rounded to the input scale | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`. The deviation is not metadata-only: `MEDIAN` over `(1.25, 2.50)` at `NUMBER(10,2)` returns `1.87`, where Snowflake keeps five decimals (`1.87500`). Fixing it means declaring `NUMBER(38,?)` *and* rescaling the batch, and the `?` needs one `SYSTEM$TYPEOF(MEDIAN(x))` probe. |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
 | `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |

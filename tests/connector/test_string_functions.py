@@ -303,9 +303,9 @@ def test_parse_ip_object(connection):
 
 
 
-def test_to_char_rejects_numeric_format_models(connection):
-    with pytest.raises(Exception):
-        one(connection, "SELECT TO_CHAR(42, '999')")
+def test_to_char_applies_numeric_format_models(connection):
+    assert one(connection, "SELECT TO_CHAR(42, '999')") == "  42"
+    assert one(connection, "SELECT TO_CHAR(-7, '99.99MI')") == " 7.  -"
 
 
 

@@ -626,9 +626,9 @@ impl ScalarUDFImpl for StrUdf {
                         }
                     }
                     // Numbers render as their plain decimal text without a
-                    // format. The text-minimal models (`TM`, `TM9`, `TME`) are
-                    // implemented; every other model is a subsystem of its own and
-                    // is rejected rather than ignored.
+                    // format, or through a numeric model: the text-minimal
+                    // models (`TM`, `TM9`, `TME`) or the fixed-position picture
+                    // parsed by `num_format::parse_output_mask`.
                     other if is_numeric(other) => {
                         let values = numeric_text_column(value)?;
                         let decimal_scale = match other {
@@ -649,17 +649,35 @@ impl ScalarUDFImpl for StrUdf {
                                 output.push(Some(text_value.to_string()));
                                 continue;
                             };
-                            let Some(minimal) = super::num_format::TextMinimal::parse(format)
-                            else {
-                                return Err(DataFusionError::Execution(format!(
-                                    "numeric format model '{format}' is not supported by TO_CHAR yet"
-                                )));
+                            if let Some(minimal) = super::num_format::TextMinimal::parse(format) {
+                                output.push(match (decimals, decimal_scale) {
+                                    (Some(decimals), Some(scale)) => (!decimals.is_null(row))
+                                        .then(|| minimal.decimal(decimals.value(row), scale)),
+                                    _ => double_value(value, row)
+                                        .map(|number| minimal.double(number)),
+                                });
+                                continue;
+                            }
+                            let mask = super::num_format::parse_output_mask(format)
+                                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                            let text = match other {
+                                DataType::Float64 => {
+                                    let numbers = value
+                                        .as_any()
+                                        .downcast_ref::<Float64Array>()
+                                        .ok_or_else(|| type_error(value))?;
+                                    format!("{}", numbers.value(row))
+                                }
+                                DataType::Float32 => {
+                                    let numbers = value
+                                        .as_any()
+                                        .downcast_ref::<Float32Array>()
+                                        .ok_or_else(|| type_error(value))?;
+                                    format!("{}", numbers.value(row))
+                                }
+                                _ => text_value.to_string(),
                             };
-                            output.push(match (decimals, decimal_scale) {
-                                (Some(decimals), Some(scale)) => (!decimals.is_null(row))
-                                    .then(|| minimal.decimal(decimals.value(row), scale)),
-                                _ => double_value(value, row).map(|number| minimal.double(number)),
-                            });
+                            output.push(Some(mask.render_text(&text)));
                         }
                     }
                     other => {
@@ -2241,13 +2259,26 @@ mod tests {
         // A VARCHAR passes through.
         let out = run(StrFunction::ToChar, vec![strings(vec![Some("as-is")])]).unwrap();
         assert_eq!(text(out), vec![Some("as-is".to_string())]);
-        // A numeric format model is rejected rather than ignored.
+        // A fixed-digit numeric model renders the picture.
+        let out = run(
+            StrFunction::ToChar,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(42), Some(-7)])) as Arc<dyn Array>,
+                strings(vec![Some("999"), Some("999")]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text(out),
+            vec![Some("  42".to_string()), Some("  -7".to_string())]
+        );
+        // An unsupported element is rejected rather than ignored.
         assert!(
             run(
                 StrFunction::ToChar,
                 vec![
                     Arc::new(Int64Array::from(vec![Some(42)])) as Arc<dyn Array>,
-                    strings(vec![Some("999")]),
+                    strings(vec![Some("X")]),
                 ],
             )
             .is_err()
