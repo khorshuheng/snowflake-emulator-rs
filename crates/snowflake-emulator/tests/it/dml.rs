@@ -7,7 +7,7 @@
 //! `sql-reference/binary-input-output`, and the documented error example
 //! `100038 (22018): … Numeric value 'd' is not recognized`.
 
-use crate::common::{Harness, rows};
+use crate::common::{Harness, column_names, rows};
 use snowflake_emulator::error::EmulatorError;
 
 /// Run one statement and return its rows.
@@ -2408,5 +2408,77 @@ async fn insert_and_update_target_syntax_shaped_columns() {
     assert_eq!(
         exec(&mut h, "SELECT COUNT(*) FROM named_targets").await,
         vec![vec!["2"]]
+    );
+}
+
+/// A storage key can carry characters an unquoted identifier cannot: two
+/// spellings of one `TIMESTAMP_TZ` column fold onto one key and the second is
+/// stored under a collision key (`ts~…`), and a quoted name may contain a dot.
+/// Every generated identifier (the hidden offset, the insert column list, the
+/// update's offset assignment) still has to parse.
+#[tokio::test]
+async fn timestamp_tz_collision_columns_keep_their_generated_keys_parseable() {
+    let mut h = Harness::new().await;
+    exec(
+        &mut h,
+        "CREATE TABLE tzcol (\"Ts\" TIMESTAMP_TZ, ts TIMESTAMP_TZ)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO tzcol (\"Ts\", ts) VALUES \
+         ('2024-01-01 10:00:00 +0100', '2024-01-02 10:00:00 +0100')",
+    )
+    .await;
+    assert_eq!(
+        column_names(&h.exec("SELECT * FROM tzcol").await),
+        vec!["Ts".to_string(), "TS".to_string()]
+    );
+
+    exec(
+        &mut h,
+        "CREATE TABLE tzcol_copy (\"Ts\" TIMESTAMP_TZ, ts TIMESTAMP_TZ)",
+    )
+    .await;
+    exec(
+        &mut h,
+        "INSERT INTO tzcol_copy (\"Ts\", ts) SELECT \"Ts\", ts FROM tzcol",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT * FROM tzcol_copy").await,
+        exec(&mut h, "SELECT * FROM tzcol").await
+    );
+
+    exec(&mut h, "UPDATE tzcol SET ts = '2024-01-03 10:00:00 +0100'").await;
+    exec(&mut h, "UPDATE tzcol SET ts = \"Ts\"").await;
+    assert_eq!(
+        exec(&mut h, "SELECT \"Ts\" = ts FROM tzcol").await,
+        vec![vec!["true".to_string()]]
+    );
+
+    exec(
+        &mut h,
+        "ALTER TABLE tzcol ADD COLUMN extra INTEGER DEFAULT 5",
+    )
+    .await;
+    assert_eq!(
+        column_names(&h.exec("SELECT * FROM tzcol").await),
+        vec!["Ts".to_string(), "TS".to_string(), "EXTRA".to_string()]
+    );
+    assert_eq!(
+        exec(&mut h, "SELECT \"Ts\" = ts, extra FROM tzcol").await,
+        vec![vec!["true".to_string(), "5".to_string()]]
+    );
+
+    exec(&mut h, "CREATE TABLE tzdot (\"a.b\" TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO tzdot (\"a.b\") VALUES ('2024-01-04 10:00:00 +0100')",
+    )
+    .await;
+    assert_eq!(
+        column_names(&h.exec("SELECT * FROM tzdot").await),
+        vec!["a.b".to_string()]
     );
 }

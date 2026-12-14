@@ -165,7 +165,7 @@ pub fn rewrite_select_for_insert(
         };
         additions.push(SelectItem::ExprWithAlias {
             expr: offset,
-            alias: Ident::new(target_hidden),
+            alias: crate::model::ident::quote(&target_hidden),
         });
     }
     select.projection.extend(additions);
@@ -814,11 +814,17 @@ fn direct_column_parts(expr: &Expr) -> Option<(Option<String>, String)> {
 }
 
 fn qualified_expr(qualifier: Option<&str>, column: &str) -> Expr {
+    // A storage key can carry characters an unquoted identifier cannot
+    // (`a~…` for a second spelling of one key, a dot or space from a quoted
+    // column); quoting keeps the generated SQL parseable and matches the plan's
+    // field name exactly. The lowercase pass after this rewrite folds any
+    // quoted qualifier to the same storage form.
+    let column = crate::model::ident::quote(column);
     match qualifier {
         Some(qualifier) => {
-            Expr::CompoundIdentifier(vec![Ident::new(qualifier), Ident::new(column)])
+            Expr::CompoundIdentifier(vec![crate::model::ident::quote(qualifier), column])
         }
-        None => Expr::Identifier(Ident::new(column)),
+        None => Expr::Identifier(column),
     }
 }
 

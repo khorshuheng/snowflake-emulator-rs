@@ -113,9 +113,9 @@ pub async fn rewrite_insert_tz(
             if had_columns {
                 insert.columns = target_names
                     .iter()
-                    .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
+                    .map(|name| ObjectName::from(vec![crate::model::ident::quote(name)]))
                     .chain(tz_targets.iter().map(|column| {
-                        ObjectName::from(vec![Ident::new(format!(
+                        ObjectName::from(vec![crate::model::ident::quote(&format!(
                             "{HIDDEN_OFFSET_PREFIX}{}",
                             column.name
                         ))])
@@ -135,15 +135,14 @@ pub async fn rewrite_insert_tz(
                 .map(|(index, column)| (index, format!("{HIDDEN_OFFSET_PREFIX}{}", column.name)))
                 .collect::<Vec<_>>();
             rewrite_insert_source(engine, session, body, &positions, &scope).await?;
-            insert.columns = target_names
-                .iter()
-                .map(|name| ObjectName::from(vec![Ident::new(name.clone())]))
-                .chain(
-                    positions
-                        .iter()
-                        .map(|(_, hidden)| ObjectName::from(vec![Ident::new(hidden.clone())])),
-                )
-                .collect();
+            insert.columns =
+                target_names
+                    .iter()
+                    .map(|name| ObjectName::from(vec![crate::model::ident::quote(name)]))
+                    .chain(positions.iter().map(|(_, hidden)| {
+                        ObjectName::from(vec![crate::model::ident::quote(hidden)])
+                    }))
+                    .collect();
             Ok(true)
         }
     }
@@ -1168,11 +1167,16 @@ pub async fn rewrite_update_tz(
                 tz_parts(&assignment.value, &mut cursor, session)?
             } else {
                 let instant = inline_value(&assignment.value, &mut cursor)?;
-                (instant, Expr::Identifier(Ident::new(hidden.clone())))
+                (
+                    instant,
+                    Expr::Identifier(crate::model::ident::quote(&hidden)),
+                )
             };
             assignment.value = instant;
             additions.push(Assignment {
-                target: AssignmentTarget::ColumnName(ObjectName::from(vec![Ident::new(hidden)])),
+                target: AssignmentTarget::ColumnName(ObjectName::from(vec![
+                    crate::model::ident::quote(&hidden),
+                ])),
                 value: offset,
             });
         } else {
