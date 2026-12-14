@@ -2523,6 +2523,19 @@ async fn varchar_column_casts_use_the_number_grammar() {
                 "10000000000",
             ),
             ("SELECT c::INT FROM (VALUES ('1.6')) t(c)", "2"),
+            ("SELECT c::INT FROM (VALUES (' 1e10 ')) t(c)", "10000000000"),
+            (
+                "SELECT c::INT FROM (VALUES ('2147483648')) t(c)",
+                "2147483648",
+            ),
+            (
+                "SELECT c::SMALLINT FROM (VALUES ('1e10')) t(c)",
+                "10000000000",
+            ),
+            (
+                "SELECT c::BIGINT FROM (VALUES ('10000000000000000000')) t(c)",
+                "10000000000000000000",
+            ),
             ("SELECT c::NUMBER(2,0) FROM (VALUES ('2.5')) t(c)", "3"),
             (
                 "SELECT c::NUMBER FROM (VALUES ('1e3')) t(c) WHERE c::NUMBER = 1000",
@@ -2531,6 +2544,29 @@ async fn varchar_column_casts_use_the_number_grammar() {
             (
                 "SELECT x FROM (SELECT c::NUMBER(10,2) AS x FROM (VALUES ('1e3')) t(c)) s",
                 "1000.00",
+            ),
+            (
+                "SELECT SUM(c::NUMBER) OVER (ORDER BY c::NUMBER) FROM (VALUES ('1e3')) t(c)",
+                "1000",
+            ),
+            (
+                "SELECT SUM(s) FROM (SELECT SUM(c::NUMBER) OVER (ORDER BY c::NUMBER) AS s \
+                 FROM (VALUES ('1e3'), ('2e3')) t(c)) q",
+                "4000",
+            ),
+            (
+                "SELECT ROW_NUMBER() OVER (ORDER BY c::NUMBER) FROM (VALUES ('1e3')) t(c)",
+                "1",
+            ),
+            (
+                "SELECT c::NUMBER AS n FROM (VALUES ('1e3')) t(c) \
+                 QUALIFY ROW_NUMBER() OVER (ORDER BY c::NUMBER) = 1",
+                "1000",
+            ),
+            (
+                "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c::NUMBER) \
+                 FROM (VALUES ('1e3')) t(c)",
+                "1000",
             ),
         ],
     )

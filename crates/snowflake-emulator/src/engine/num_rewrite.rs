@@ -29,9 +29,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::{
-    Cast as LogicalCast, Expr as LogicalExpr, ExprSchemable, LogicalPlan,
-};
+use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
     SelectItem, Statement, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
@@ -39,6 +37,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::engine::num_semantics::{self, PositionalNumber};
 use crate::engine::num_udf::{self, NumFunction};
+use crate::engine::plan_names::{Renamed, renamed_column, renamed_fields};
 use crate::error::EmulatorError;
 
 /// Apply every context-free numeric rewrite to `statement`.
@@ -59,9 +58,11 @@ pub(crate) fn rewrite_statement(statement: &mut Statement) -> Result<(), Emulato
 /// type is known only after planning; without this pass it reaches Arrow's
 /// string-to-decimal cast, which rejects exponent notation (`'1e3'`) and
 /// truncates where Snowflake rounds. The UDF returns the cast's declared
-/// `NUMBER(p, s)` type; an integer target keeps its Arrow type through a cast
-/// back, and the original field name is restored with an alias so rebuilding
-/// the plan does not rename a column another node refers to.
+/// `NUMBER(p, s)` type, and an integer target reads as Snowflake's
+/// `NUMBER(38,0)` rather than the planner's narrower Arrow integer, so values
+/// up to 38 digits convert the way a literal cast does. Rebuilding a node can
+/// rename a derived field (a window's `ORDER BY` names the window column), so
+/// column references in its ancestors follow the rename.
 pub(crate) fn rewrite_plan(plan: LogicalPlan) -> Result<LogicalPlan, EmulatorError> {
     let rewritten = rewrite_plan_node(plan).map_err(EmulatorError::from)?;
     Ok(rewritten.data)
@@ -79,9 +80,18 @@ fn rewrite_plan_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, Data
         .map(|input| (*input).clone())
         .collect::<Vec<_>>();
     let mut inputs = Vec::with_capacity(children.len());
+    let mut renamed = Vec::new();
     for child in children {
+        let before = child
+            .schema()
+            .iter()
+            .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
+            .collect::<Vec<_>>();
         let rewritten = rewrite_plan_node(child)?;
         changed |= rewritten.transformed;
+        if rewritten.transformed {
+            renamed.extend(renamed_fields(&before, rewritten.data.schema()));
+        }
         inputs.push(rewritten.data);
     }
     // Expression columns come from the node's inputs; a join's predicate can
@@ -89,7 +99,7 @@ fn rewrite_plan_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, Data
     let scope = expression_scope(&inputs, &plan);
     let mut expressions = Vec::new();
     for expression in plan.expressions() {
-        let rewritten = rewrite_expression(expression, &scope)?;
+        let rewritten = rewrite_expression(expression, &scope, &renamed)?;
         changed |= rewritten.transformed;
         expressions.push(rewritten.data);
     }
@@ -120,8 +130,18 @@ fn expression_scope(inputs: &[LogicalPlan], plan: &LogicalPlan) -> Arc<DFSchema>
 fn rewrite_expression(
     expression: LogicalExpr,
     scope: &DFSchema,
+    renamed: &[Renamed],
 ) -> Result<Transformed<LogicalExpr>, DataFusionError> {
-    expression.transform_up(|expression| Ok(rewrite_string_cast(expression, scope)))
+    expression.transform_up(|expression| match expression {
+        LogicalExpr::Column(mut column) => match renamed_column(&column, renamed) {
+            Some(after) => {
+                column.name = after;
+                Ok(Transformed::yes(LogicalExpr::Column(column)))
+            }
+            None => Ok(Transformed::no(LogicalExpr::Column(column))),
+        },
+        other => Ok(rewrite_string_cast(other, scope)),
+    })
 }
 
 fn rewrite_string_cast(expression: LogicalExpr, scope: &DFSchema) -> Transformed<LogicalExpr> {
@@ -149,14 +169,7 @@ fn rewrite_string_cast(expression: LogicalExpr, scope: &DFSchema) -> Transformed
             LogicalExpr::Literal(ScalarValue::Int64(Some(scale)), None),
         ],
     ));
-    let target = cast.field.data_type().clone();
-    let udf_type = ArrowDataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0));
-    let value = if udf_type == target {
-        call
-    } else {
-        LogicalExpr::Cast(LogicalCast::new(Box::new(call), target))
-    };
-    Transformed::yes(value.alias(name))
+    Transformed::yes(call.alias(name))
 }
 
 /// The `(precision, scale)` an Arrow cast target reads as under Snowflake's
