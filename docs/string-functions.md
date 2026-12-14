@@ -346,21 +346,17 @@ defaults.
 
 ## 5. Result metadata and `VARCHAR(n)`
 
-Two independent gaps, both observable through `cursor.description`.
+`cursor.description` and `SYSTEM$TYPEOF` read the declared result type from
+`stmt_columns::declared_expression`, which consults the function type tables and
+the text-length rules. A declared bare `VARCHAR` column keeps Snowflake's 16 MB
+DDL default (`VARCHAR(16777216)`); a text expression whose length is not derived
+reports the 128 MB maximum (`VARCHAR(134217728)`), and a bounded `VARCHAR(n)` /
+`CAST(x AS VARCHAR(n))` carries its own length. `CHAR(n)` maps to
+`Text { length: Some(n) }` and is **not** space-padded.
 
-**Metadata.** `declared_expression` knows only `json_udf::function_type`, so a
-string expression loses its Snowflake type and `ResultColumn::from_arrow` sets
-`wire_type = "text"`, `length = None`, leaving the encoder to emit
-`charLength: 0` where Snowflake reports `16777216` for a bare `VARCHAR`.
-`str_udf::function_type(name) -> Option<SnowflakeType>` is consulted alongside the
-existing `json_udf` call, so `UPPER`, `INITCAP`, the `_HEX` hashes and the rest
-report their type from one place.
-
-**Length enforcement.** `SnowflakeType::Text { length }` survives DDL, `DESCRIBE`
-and `INFORMATION_SCHEMA`, but `arrow_type()` discards it and nothing checks it on
-write. Enforcement belongs at the points that already enforce `NUMBER(p,s)` and
-`OBJECT`/`ARRAY` shape — the insert rewriter and the cast path — not in the UDFs.
-`CHAR(n)` must map to `Text { length: Some(n) }` and must **not** space-pad.
+`SnowflakeType::Text { length }` is preserved through DDL, `DESCRIBE` and
+`INFORMATION_SCHEMA`, and writes enforce a declared length with `100078` rather
+than truncating.
 
 ## 6. Deviations from Snowflake
 
@@ -371,69 +367,67 @@ is a decision, and one that is not is a bug waiting to be reported.
    `SUBSTR`, `LEFT`, `RIGHT`, `INSERT`, `LENGTH`, `TRIM`.
 2. A non-whole-number `NUMBER`/`DECIMAL` used as a position is an error rather
    than being truncated; a whole-number decimal is a valid position.
-3. Computed text columns report `charLength: 0` (§5); only table columns carry a
-   declared length.
-4. `INSERT` clamps like a live account for a position at or before the first
+3. `INSERT` clamps like a live account for a position at or before the first
    character and for a length past the end, but **not** for a *negative* length
    with `pos ∈ {0,1}`: live answers `'X'` for `INSERT('abc',1,-5,'X')` where this
    returns `'Xabc'`. `pos ≥ 2` matches, and a negative length is not a documented
    input.
-5. Tagged dollar quotes (`$tag$…$tag$`) are accepted; Snowflake documents only
+4. Tagged dollar quotes (`$tag$…$tag$`) are accepted; Snowflake documents only
    `$$…$$`.
-6. A malformed unicode escape (`\u` with fewer than four hex digits) consumes the
+5. A malformed unicode escape (`\u` with fewer than four hex digits) consumes the
    hex digits it finds instead of raising; a surrogate code point falls back to the
    literal letter.
-7. Patterns are POSIX-ERE-compatible in practice (the `regex` crate), but patterns
+6. Patterns are POSIX-ERE-compatible in practice (the `regex` crate), but patterns
    Snowflake rejects (non-greedy quantifiers) are accepted rather than refused.
-8. `LIKE ANY (subquery)` is left unrewritten: the planner rejects it rather than
+7. `LIKE ANY (subquery)` is left unrewritten: the planner rejects it rather than
    this layer expanding a subquery into an `OR` chain.
-9. `SPLIT`/`SPLIT_PART` accept a column separator where Snowflake requires a
+8. `SPLIT`/`SPLIT_PART` accept a column separator where Snowflake requires a
    constant, and an omitted separator is an error rather than a parse failure.
-10. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
+9. `ARRAY_TO_STRING` reads the emulator's JSON-text ARRAY representation, so it
     cannot see JSON `undefined` elements (the documented `ARRAY_CONSTRUCT(NULL)`
     deviation).
-11. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit
+10. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit
     value; above 2^63-1 the emulator's `Int64` carries it negative.
-12. `HASH` is self-consistent and order-insensitive, but not bit-compatible with
+11. `HASH` is self-consistent and order-insensitive, but not bit-compatible with
     Snowflake's unpublished algorithm.
-13. `RANDSTR` is deterministic per `gen` (xorshift) rather than reproducing
+12. `RANDSTR` is deterministic per `gen` (xorshift) rather than reproducing
     Snowflake's MT19937-64 sequence.
-14. `PARSE_URL.port` is text, and `PARSE_IP` implements the documented key set
+13. `PARSE_URL.port` is text, and `PARSE_IP` implements the documented key set
     (family, ip_type, host, ip_fields, ranges, `hex_ipv6`) but not
     `entity_analyzer`-based fields.
-15. `TO_CHAR` supports numeric values only without a format model; a numeric
+14. `TO_CHAR` supports numeric values only without a format model; a numeric
     format string (`'999,990.00'`) is rejected with a clear error rather than
     silently ignored. `CAST(x AS NUMBER(p,s))` is supported through
     `cast_rewrite`, so a cast decimal formats with its scale intact.
-16. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; `ON OVERFLOW`
+15. `LISTAGG` supports `DISTINCT` and `WITHIN GROUP (ORDER BY …)`; `ON OVERFLOW`
     is not modelled.
-17. `HASH_AGG` is self-consistent (item 12) and reports `0` for an empty group.
-18. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
+16. `HASH_AGG` is self-consistent (item 11) and reports `0` for an empty group.
+17. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
     Snowflake's precision/scale *limits* are not enforced beyond `DECIMAL`'s.
-19. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as metadata
+18. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as metadata
     and enforced on `INSERT`, but a cast returns the full value. The docs are
     ambiguous about `CAST`, so changing this needs a live probe.
-20. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
+19. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
     so a typed error cannot survive `INSERT … SELECT`; the 100078 mapping there
     falls back to Snowflake's own message, pinned by a wire test. Fixing it means
     owning the write execution instead of delegating to the Delta provider.
-21. The typed `IS_*`/`AS_*` family over `VARIANT` reads the cast-derived type
+20. The typed `IS_*`/`AS_*` family over `VARIANT` reads the cast-derived type
     tag and does not convert between tags; `TIMESTAMP_LTZ` and `TIMESTAMP_TZ`
     share one tag (and one Arrow type), so both predicates answer alike and
     `TYPEOF` reports `TIMESTAMP_TZ`. An untagged JSON string is never typed.
     See `docs/semi-structured-types.md`.
-22. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
+21. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
     format specifications (`{:…}`) are rejected rather than ignored.
-23. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
+22. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
     AM/PM` tokens plus literal separators; an unsupported alphabetic token errors
     by name.
-24. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+23. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so a
     query that needs them fails instead of returning wrong results.
-25. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
+24. Numeric format models (`TO_CHAR(n, '999,990.00')`, `TO_NUMBER` with a format)
     are rejected with a clear error; they are a subsystem of their own and nothing
     else in the surface depends on them.
-26. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
+25. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
     ASCII byte values, and an escape above 127 here produces U+0080–U+00FF rather
     than a raw byte that would leave the value invalid UTF-8.
 
@@ -451,7 +445,7 @@ is a decision to take (ideally against a live account) rather than a fact to rea
 4. **`STARTSWITH`/`ENDSWITH` empty-needle** and the missing underscore in the
    builtin's registration are the same open question.
 5. **`CAST(x AS VARCHAR(n))` overflow** — whether the cast or only the write
-   raises 100078 (item 19 above).
+   raises 100078 (item 18 above).
 
 ## 8. Test coverage
 

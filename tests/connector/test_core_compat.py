@@ -1296,3 +1296,42 @@ def test_update_from_moves_the_timestamp_tz_offset_with_the_instant(connection):
     value = cursor.fetchone()[0]
     assert value.utcoffset() == datetime.timedelta(hours=3)
     assert value.replace(tzinfo=None) == datetime.datetime(2024, 6, 1, 10, 0)
+
+
+def test_a_computed_text_expression_reports_the_maximum_length(connection):
+    """A text expression whose length is unknown is `VARCHAR(134217728)`.
+
+    Bare `VARCHAR` columns keep Snowflake's 16 MB DDL default; a computed text
+    expression such as `UPPER(s)` or a rewritten `CASE`/`COALESCE` reports the
+    128 MB maximum in `cursor.description` and `SYSTEM$TYPEOF`.
+    """
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE OR REPLACE TABLE text_lengths (v VARIANT, s VARCHAR, b BOOLEAN)"
+    )
+    cursor.execute(
+        "INSERT INTO text_lengths SELECT PARSE_JSON('{\"name\":\"a\"}'), 'text', TRUE"
+    )
+    cursor.execute(
+        "SELECT UPPER(s), CASE WHEN TRUE THEN v:name ELSE 'x' END, "
+        "COALESCE(s, TRUE), s FROM text_lengths"
+    )
+    assert [column[3] for column in cursor.description] == [
+        134217728,
+        134217728,
+        134217728,
+        16777216,
+    ]
+    cursor.execute(
+        "SELECT SYSTEM$TYPEOF(UPPER(s)), "
+        "SYSTEM$TYPEOF(CASE WHEN TRUE THEN v:name ELSE 'x' END), "
+        "SYSTEM$TYPEOF(COALESCE(s, TRUE)), SYSTEM$TYPEOF(s) FROM text_lengths"
+    )
+    assert cursor.fetchall() == [
+        (
+            "VARCHAR(134217728)[LOB]",
+            "VARCHAR(134217728)[LOB]",
+            "VARCHAR(134217728)[LOB]",
+            "VARCHAR(16777216)[LOB]",
+        )
+    ]

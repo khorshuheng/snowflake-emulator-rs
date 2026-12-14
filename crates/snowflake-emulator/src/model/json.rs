@@ -120,13 +120,34 @@ pub fn untag(value: &Value) -> Value {
 
 /// Canonical JSON text with internal type tags removed, for a value leaving the
 /// engine (wire response, Arrow encoding, or an engine-level test read).
+///
+/// A scalar keeps the compact canonical spelling, while a whole document (an
+/// object or array) is indented the way Snowflake prints one in a result
+/// column. The stored form stays compact; only this rendering differs.
 pub fn display_text(text: &str) -> String {
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => canonical(&untag(&value)),
+        Ok(value) => {
+            let value = untag(&value);
+            if value.is_object() || value.is_array() {
+                pretty(&value)
+            } else {
+                canonical(&value)
+            }
+        }
         Err(_) => match split_tagged(text) {
             Some((_, payload)) => payload.to_string(),
             None => text.to_string(),
         },
+    }
+}
+
+/// A document rendered with two-space indentation and Snowflake's canonical
+/// number spelling, matching what a live account prints for a document cell.
+fn pretty(value: &Value) -> String {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_string());
+    match canonicalise_numbers(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
     }
 }
 
@@ -780,7 +801,10 @@ mod tests {
             type_name(&Value::String(tagged_string(VariantTag::Time, "12:00:00"))),
             "TIME"
         );
-        assert_eq!(display_text(&canonical(&value)), r#"{"d":"2024-10-10"}"#);
+        assert_eq!(
+            display_text(&canonical(&value)),
+            "{\n  \"d\": \"2024-10-10\"\n}"
+        );
         assert_eq!(text_value(&value["d"]), "2024-10-10");
     }
 }

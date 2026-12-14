@@ -1,6 +1,7 @@
 //! Result-column metadata: what a query's columns declare on the wire (, ,  resolution).
 
 use super::*;
+use crate::model::types::MAX_VARCHAR_LENGTH;
 
 /// Reject two output columns that carry one name.
 ///
@@ -483,9 +484,14 @@ impl Engine {
             // instead of returned. A declared length comes from the
             // `sf_str_check_length` wrapper `CAST(x AS VARCHAR(n))` becomes, which
             // is a scalar function, not this arm.
-            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => Some(
-                DeclaredColumn::new("cast", SnowflakeType::Text { length: None }),
-            ),
+            LogicalExpr::Cast(cast) if is_text_arrow_type(cast.field.data_type()) => {
+                Some(DeclaredColumn::new(
+                    "cast",
+                    SnowflakeType::Text {
+                        length: Some(MAX_VARCHAR_LENGTH),
+                    },
+                ))
+            }
             LogicalExpr::ScalarFunction(function) => {
                 let name = function.func.name();
                 // The `VARCHAR(n)` guard keeps the declared length: it is the
@@ -570,7 +576,9 @@ impl Engine {
                     .or_else(|| str_codec::function_type(name))
                     .or_else(|| str_misc::function_type(name))
                     .or_else(|| str_convert::function_type(name))
-                    .map(|snowflake_type| DeclaredColumn::new(name.to_string(), snowflake_type))
+                    .map(|snowflake_type| {
+                        DeclaredColumn::new(name.to_string(), expression_text_type(snowflake_type))
+                    })
             }
             // `ARRAY_UNIQUE_AGG(x) OVER (...)` keeps returning ARRAY.
             LogicalExpr::WindowFunction(window) => {
@@ -1170,6 +1178,17 @@ fn dt_function_type(name: &str, args: &[LogicalExpr]) -> Option<SnowflakeType> {
         (SnowflakeType::Time { .. }, Some(precision)) => SnowflakeType::Time { precision },
         (declared, _) => declared,
     })
+}
+
+/// A text expression whose length is not known reports Snowflake's maximum
+/// length (128 MB); the 16 MB default is the one a declared column carries.
+fn expression_text_type(snowflake_type: SnowflakeType) -> SnowflakeType {
+    match snowflake_type {
+        SnowflakeType::Text { length: None } => SnowflakeType::Text {
+            length: Some(MAX_VARCHAR_LENGTH),
+        },
+        other => other,
+    }
 }
 
 fn is_text_arrow_type(data_type: &DataType) -> bool {

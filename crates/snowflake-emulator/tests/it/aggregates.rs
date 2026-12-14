@@ -798,16 +798,19 @@ async fn bitmap_aggregates_count_distinct_values() {
         (
             "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v))) FROM bt \
              WHERE BITMAP_BUCKET_NUMBER(v) = 2",
-            "[17232]",
+            "[\n  17232\n]",
         ),
         // `functions/bitmap_to_array`: the second argument converts the relative
         // positions of bucket 2 back to absolute values.
         (
             "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(BITMAP_BIT_POSITION(v)), 2) FROM bt \
              WHERE BITMAP_BUCKET_NUMBER(v) = 2",
-            "[50000]",
+            "[\n  50000\n]",
         ),
-        ("SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(0))", "[1]"),
+        (
+            "SELECT BITMAP_TO_ARRAY(BITMAP_CONSTRUCT_AGG(0))",
+            "[\n  1\n]",
+        ),
         (
             "SELECT BITMAP_COUNT(BITMAP_CONSTRUCT_AGG(v)) FROM (SELECT 1 v WHERE 1 = 0)",
             "",
