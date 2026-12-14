@@ -92,6 +92,21 @@ async fn scalar_functions_match_the_documented_shapes() {
             "SELECT ARRAY_DISTINCT(['A','A','B',NULL,NULL])",
             "[\"A\",\"B\",null]",
         ),
+        ("SELECT ARRAY_UNIQUE([1,1,2])", "[1,2]"),
+        (
+            "SELECT ARRAY_UNIQUE(['A','A','B',NULL,NULL])",
+            "[\"A\",\"B\",null]",
+        ),
+        ("SELECT ARRAY_UNIQUE([])", "[]"),
+        ("SELECT ARRAY_UNIQUE(['表','表','a'])", "[\"表\",\"a\"]"),
+        ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[1,2,3]"),
+        ("SELECT ARRAY_FLATTEN([], 2)", "[]"),
+        ("SELECT ARRAY_FLATTEN([[1],[2],[3]], 2)", "[1,2,3]"),
+        ("SELECT ARRAY_FLATTEN([[1],[2]], 1)", "[1,2]"),
+        ("SELECT ARRAY_FLATTEN([[[1,2]],[[3]]], 2)", "[1,2,3]"),
+        ("SELECT ARRAY_FLATTEN([[[1]]], 1)", "[[1]]"),
+        ("SELECT ARRAY_FLATTEN([[1,2],[3]], 10)", "[1,2,3]"),
+        ("SELECT ARRAY_FLATTEN([1,2,3], 2)", "[1,2,3]"),
         ("SELECT ARRAY_EXCEPT([1,1,1], [1])", "[1,1]"),
         ("SELECT ARRAY_INTERSECTION([1,1,2], [1])", "[1]"),
         ("SELECT ARRAY_FLATTEN([[1,2],[3]])", "[1,2,3]"),
@@ -145,6 +160,8 @@ async fn wire_types_follow_the_snowflake_shape() {
     let mut h = ArrayHarness::new().await;
     for (sql, expected) in [
         ("SELECT ARRAY_CONSTRUCT(1)", "array"),
+        ("SELECT ARRAY_UNIQUE([1,1])", "array"),
+        ("SELECT ARRAY_FLATTEN([[1],[2]], 2)", "array"),
         ("SELECT ARRAY_SORT([3,1])", "array"),
         ("SELECT ARRAYS_TO_OBJECT(['a'], [1])", "object"),
         ("SELECT ARRAY_MAX([1])", "variant"),
@@ -171,6 +188,8 @@ async fn null_and_non_array_inputs_yield_null() {
         "SELECT ARRAY_APPEND(NULL, 1)",
         "SELECT ARRAY_CAT([1], NULL)",
         "SELECT ARRAY_DISTINCT(NULL)",
+        "SELECT ARRAY_UNIQUE(NULL)",
+        "SELECT ARRAY_UNIQUE('not an array')",
         "SELECT ARRAY_SLICE(NULL, 0, 1)",
         "SELECT ARRAY_SORT(NULL)",
         "SELECT ARRAY_REMOVE_AT([1,2], NULL)",
@@ -178,6 +197,8 @@ async fn null_and_non_array_inputs_yield_null() {
         "SELECT ARRAYS_OVERLAP([1], NULL)",
         "SELECT ARRAYS_ZIP([1], NULL)",
         "SELECT ARRAY_FLATTEN([[1], NULL])",
+        "SELECT ARRAY_FLATTEN(NULL, 2)",
+        "SELECT ARRAY_FLATTEN([[1], NULL], 2)",
         "SELECT ARRAY_MIN(NULL)",
     ] {
         let (_, rows) = h.try_run(sql).await.expect(sql);
@@ -367,6 +388,25 @@ async fn documented_argument_errors_are_reported() {
             .await
             .contains("requires an ARRAY of ARRAYs")
     );
+    for (sql, expected) in [
+        ("SELECT ARRAY_FLATTEN([[1]], 0)", "between 1 and 10"),
+        ("SELECT ARRAY_FLATTEN([[1]], 11)", "between 1 and 10"),
+        (
+            "SELECT ARRAY_FLATTEN([[1]], 1 + 0)",
+            "constant between 1 and 10",
+        ),
+        (
+            "SELECT ARRAY_FLATTEN([[1]], n) FROM (SELECT 1 n)",
+            "constant between 1 and 10",
+        ),
+        (
+            "SELECT ARRAY_FLATTEN([[1]], 2, 3)",
+            "takes an array, and optionally a constant depth",
+        ),
+    ] {
+        let error = h.error(sql).await;
+        assert!(error.contains(expected), "{sql}\n  got {error}");
+    }
     assert!(
         h.error("SELECT ARRAY_GENERATE_RANGE(0, 5, 0)")
             .await

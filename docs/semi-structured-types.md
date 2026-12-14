@@ -294,8 +294,9 @@ bitmap family itself lives in `engine/bitmap.rs` (see
 | `ARRAY_COMPACT` | → `ARRAY` | JSON `null` elements dropped (the only null an array can hold here). |
 | `ARRAY_CONTAINS(v, arr)` | → `BOOLEAN` | NULL value → TRUE iff a NULL element exists, else NULL; JSON null matches JSON null; numbers compare across representations (`5` = `5.00`), strings do not. |
 | `ARRAY_DISTINCT` | → `ARRAY` | First occurrence kept; NULL is a value like any other. |
+| `ARRAY_UNIQUE` | → `ARRAY` | Legacy alias of `ARRAY_DISTINCT`: same first-occurrence dedupe and NULL handling. |
 | `ARRAY_EXCEPT` / `ARRAY_INTERSECTION` | → `ARRAY` | Multiset ("bag") semantics — one copy removed/kept per copy in the other array. |
-| `ARRAY_FLATTEN` | → `ARRAY` | One level; a NULL element (or element that is not an array) → NULL / error. |
+| `ARRAY_FLATTEN` / `ARRAY_FLATTEN(arr, depth)` | → `ARRAY` | One level (the documented form): a NULL element → NULL, a non-array element → error. The legacy constant depth (1–10) removes up to `depth` levels and stops when the elements are no longer arrays; a computed depth is rejected. |
 | `ARRAY_GENERATE_RANGE(start, stop[, step])` | → `ARRAY` | Exclusive `stop`, negative steps, `step` 0 rejected, 10 M-element cap. |
 | `ARRAY_INSERT(arr, pos, e)` | → `ARRAY` | Negative `pos` counts from the back; past-the-end pads with JSON null (`undefined` has no JSON form). |
 | `ARRAY_MAX` / `ARRAY_MIN` | → `VARIANT` | NULL elements skipped; Snowflake's VARIANT ordering (§6). |

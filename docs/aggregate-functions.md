@@ -214,6 +214,13 @@ window* ("this behavior does not comply with the ANSI standard",
 CURRENT ROW` and turns `LAST_VALUE` into the current row's value. The same module
 writes the frame out.
 
+The same module lowers `RATIO_TO_REPORT(x) OVER (…)` to
+`x / NULLIF(SUM(x) OVER (…), 0)` (`functions/ratio_to_report`). The page says an
+`ORDER BY` inside `OVER` is allowed but "does not affect the calculation", so it
+is dropped from the summed window; the syntax lists no explicit frame, so one is
+rejected; and a partition summing to zero becomes NULL through `NULLIF` instead
+of raising a division-by-zero error.
+
 ### 4.9 `AGG` in a semantic view query
 
 `functions/agg` returns a metric of a semantic view. The view expansion already

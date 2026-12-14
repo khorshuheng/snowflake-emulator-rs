@@ -241,10 +241,80 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
     if WHOLE_WINDOW_BY_DEFAULT.contains(&upper.as_str()) {
         return Ok(whole_window_default(function));
     }
+    if upper == "RATIO_TO_REPORT" {
+        return ratio_to_report(function).map(Some);
+    }
     let Some(name) = ordered_set_name(&upper) else {
         return Ok(None);
     };
     ordered_set_window(function, name)
+}
+
+/// `RATIO_TO_REPORT(x) OVER (...)` is the row's value over its partition's
+/// sum ([docs: `functions/ratio_to_report`]).
+///
+/// The page allows `ORDER BY` inside `OVER` only "for syntactic consistency"
+/// and says it "does not affect the calculation", so the ordering is dropped
+/// from the synthesised `SUM(x) OVER (...)` (leaving it would turn the sum
+/// into a running total). The syntax lists no window frame, so an explicit
+/// frame is rejected the way the ordered-set window forms reject one. A
+/// partition whose sum is zero yields NULL through `NULLIF`.
+fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
+    let Some(window) = function.over.as_ref() else {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: RATIO_TO_REPORT requires an OVER clause".to_string(),
+        ));
+    };
+    let WindowType::WindowSpec(spec) = window else {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: RATIO_TO_REPORT requires a window specification".to_string(),
+        ));
+    };
+    if spec.window_frame.is_some() {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: RATIO_TO_REPORT does not support explicit window frames"
+                .to_string(),
+        ));
+    }
+    if !function.within_group.is_empty() {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: RATIO_TO_REPORT does not support WITHIN GROUP".to_string(),
+        ));
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return Err(ratio_argument_error());
+    };
+    if list.duplicate_treatment.is_some() {
+        return Err(EmulatorError::Sql(
+            "SQL compilation error: RATIO_TO_REPORT does not support DISTINCT".to_string(),
+        ));
+    }
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = list.args.as_slice() else {
+        return Err(ratio_argument_error());
+    };
+    let value = super::num_rewrite::arithmetic_operand(value.clone());
+    let mut sum_spec = spec.clone();
+    sum_spec.order_by.clear();
+    let sum = match super::ast_helpers::function_expr("SUM", vec![value.clone()]) {
+        Expr::Function(mut sum) => {
+            sum.over = Some(WindowType::WindowSpec(sum_spec));
+            Expr::Function(sum)
+        }
+        other => other,
+    };
+    let zero = Expr::Value(Value::Number("0".to_string(), false).into());
+    let guarded = super::ast_helpers::function_expr("NULLIF", vec![sum, zero]);
+    Ok(super::num_udf::binary_expr(
+        super::num_udf::NumFunction::Div,
+        value,
+        guarded,
+    ))
+}
+
+fn ratio_argument_error() -> EmulatorError {
+    EmulatorError::Sql(
+        "SQL compilation error: RATIO_TO_REPORT takes a single expression".to_string(),
+    )
 }
 
 /// `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` with no explicit frame get the whole

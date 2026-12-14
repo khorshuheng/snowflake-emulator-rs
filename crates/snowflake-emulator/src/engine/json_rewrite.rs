@@ -266,10 +266,15 @@ impl VisitorMut for JsonVisitor<'_> {
                 .last()
                 .and_then(|part| part.as_ident())
                 .map(|ident| ident.value.clone())
-            && let Err(error) = check_key_argument_types(&name, function, self.context)
         {
-            self.error = Some(error);
-            return ControlFlow::Break(());
+            if let Err(error) = check_key_argument_types(&name, function, self.context) {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+            if let Err(error) = check_flatten_depth(&name, function) {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
         }
         // A window's or `WITHIN GROUP`'s ordering is the same VARIANT order as a
         // top-level `ORDER BY`, so it takes the same key.
@@ -1073,6 +1078,64 @@ fn check_key_argument_types(
         });
     }
     Ok(())
+}
+
+/// `ARRAY_FLATTEN(arr, depth)`: the depth is an emulator-only legacy argument
+/// and must be a literal integer between 1 and 10. A column, computed
+/// expression, NULL or out-of-range value is refused before planning rather
+/// than clamped or read per row.
+fn check_flatten_depth(
+    name: &str,
+    function: &datafusion::sql::sqlparser::ast::Function,
+) -> Result<(), EmulatorError> {
+    if !name.eq_ignore_ascii_case("array_flatten") {
+        return Ok(());
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return Ok(());
+    };
+    if list.args.len() < 2 {
+        return Ok(());
+    }
+    if list.args.len() > 2 {
+        return Err(EmulatorError::Sql(
+            "ARRAY_FLATTEN takes an array, and optionally a constant depth".to_string(),
+        ));
+    }
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(depth)) = &list.args[1] else {
+        return Err(flatten_depth_constant_error());
+    };
+    let depth = flatten_depth_literal(depth)?;
+    if !(1..=10).contains(&depth) {
+        return Err(EmulatorError::Sql(format!(
+            "ARRAY_FLATTEN depth must be between 1 and 10, got {depth}"
+        )));
+    }
+    Ok(())
+}
+
+fn flatten_depth_literal(expr: &Expr) -> Result<i64, EmulatorError> {
+    match expr {
+        Expr::Nested(inner) => flatten_depth_literal(inner),
+        Expr::Value(value) => match &value.value {
+            Value::Number(text, _) => text
+                .parse::<i64>()
+                .map_err(|_| flatten_depth_constant_error()),
+            _ => Err(flatten_depth_constant_error()),
+        },
+        Expr::UnaryOp { op, expr } if matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) => {
+            let value = flatten_depth_literal(expr)?;
+            match op {
+                UnaryOperator::Minus => Ok(-value),
+                _ => Ok(value),
+            }
+        }
+        _ => Err(flatten_depth_constant_error()),
+    }
+}
+
+fn flatten_depth_constant_error() -> EmulatorError {
+    EmulatorError::Sql("ARRAY_FLATTEN depth must be a constant between 1 and 10".to_string())
 }
 
 /// The type label of a key argument that cannot be a `VARCHAR`.
