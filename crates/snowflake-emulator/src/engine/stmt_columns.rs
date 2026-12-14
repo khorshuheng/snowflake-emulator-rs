@@ -157,12 +157,19 @@ impl Engine {
                     expression = &alias.expr;
                 }
                 if let LogicalExpr::Column(column) = expression {
-                    let position = projection
-                        .input
-                        .schema()
-                        .fields()
-                        .iter()
-                        .position(|field| field.name() == &column.name)?;
+                    // A qualified reference names the side it came from, which
+                    // matters when a join has the same output name on both
+                    // sides: `SELECT t.a, u."a" FROM … JOIN …` keeps the two
+                    // declared names apart only if the qualifier is matched
+                    // too. An unqualified reference (or a derived one) falls
+                    // back to the name it is bound to in the input schema.
+                    let schema = projection.input.schema();
+                    let position = schema.index_of_column(column).ok().or_else(|| {
+                        schema
+                            .fields()
+                            .iter()
+                            .position(|field| field.name() == &column.name)
+                    })?;
                     return Box::pin(self.declared_from_plan(session, &projection.input, position))
                         .await;
                 }
@@ -231,10 +238,22 @@ impl Engine {
                             | DataType::Float64
                     )
                 {
-                    return Some(DeclaredColumn::new(
+                    // The union schema carries the common numeric type, but not
+                    // the visible spelling of the leftmost branch's column;
+                    // take the display name from that branch when it declares
+                    // one.
+                    let mut declared = DeclaredColumn::new(
                         field.name(),
                         crate::model::types::snowflake_type_for_arrow(field.data_type()),
-                    ));
+                    );
+                    if let Some(input) = union.inputs.first()
+                        && let Some(first) =
+                            Box::pin(self.declared_from_plan(session, input, index)).await
+                        && first.name.eq_ignore_ascii_case(field.name())
+                    {
+                        declared.display = first.display;
+                    }
+                    return Some(declared);
                 }
                 for input in &union.inputs {
                     if let Some(declared) =
@@ -279,6 +298,66 @@ impl Engine {
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 Box::pin(self.declared_from_plan(session, &alias.input, index)).await
+            }
+            // An aliased relation under a join stops the index walk at the join
+            // node. The join schema keeps the qualifier and name of each side,
+            // so the output field names the side and position to recurse into.
+            LogicalPlan::Join(join) => {
+                let (qualifier, field) = join.schema.qualified_field(index);
+                let name = field.name();
+                let same_field = |plan: &LogicalPlan, position: usize| {
+                    let (other_qualifier, other) = plan.schema().qualified_field(position);
+                    other.name() == name
+                        && match (qualifier, other_qualifier) {
+                            (Some(left), Some(right)) => left.resolved_eq(right),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                };
+                let left_len = join.left.schema().fields().len();
+                if index < left_len && same_field(&join.left, index) {
+                    return Box::pin(self.declared_from_plan(session, &join.left, index)).await;
+                }
+                if let Some(right_index) = index.checked_sub(left_len)
+                    && right_index < join.right.schema().fields().len()
+                    && same_field(&join.right, right_index)
+                {
+                    return Box::pin(self.declared_from_plan(session, &join.right, right_index))
+                        .await;
+                }
+                // The output schema can reorder sides (semi/anti joins keep one
+                // side only), so look the qualified field up on each input.
+                let position = |plan: &LogicalPlan| {
+                    plan.schema()
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(position, _)| same_field(plan, position).then_some(position))
+                };
+                if let Some(left_index) = position(&join.left) {
+                    return Box::pin(self.declared_from_plan(session, &join.left, left_index))
+                        .await;
+                }
+                if let Some(right_index) = position(&join.right) {
+                    return Box::pin(self.declared_from_plan(session, &join.right, right_index))
+                        .await;
+                }
+                None
+            }
+            // A wildcard over a table alias reaches this node with the alias as
+            // its qualifier, so `declared_column` looked up a table that does
+            // not exist by that name. The scan knows the table it reads; ask the
+            // provider for the column by the field's storage key instead.
+            LogicalPlan::TableScan(scan) => {
+                let field = scan.projected_schema.fields().get(index)?;
+                let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+                let table = (provider.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<crate::catalog::SnowflakeTable>()?;
+                table
+                    .columns()
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(field.name()))
+                    .cloned()
             }
             LogicalPlan::Filter(filter) => {
                 Box::pin(self.declared_from_plan(session, &filter.input, index)).await

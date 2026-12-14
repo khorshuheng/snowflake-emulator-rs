@@ -955,3 +955,111 @@ async fn resolving_a_reference_creates_no_namespace() {
         );
     }
 }
+
+/// A wildcard over an aliased table keeps the stored display spelling of every
+/// column. The plan's qualifier is the alias, so the result layer has to reach
+/// the scan to recover the declared column instead of folding its key.
+#[tokio::test]
+async fn a_qualified_wildcard_keeps_the_stored_column_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE wmixed (\"MiXeD\" INTEGER, plain INTEGER)")
+        .await;
+    harness.exec("INSERT INTO wmixed VALUES (9, 1)").await;
+
+    let expected = vec!["MiXeD".to_string(), "PLAIN".to_string()];
+    for sql in [
+        "SELECT * FROM wmixed",
+        "SELECT * FROM wmixed t",
+        "SELECT t.* FROM wmixed t",
+    ] {
+        assert_eq!(column_names(&harness.exec(sql).await), expected, "{sql}");
+    }
+
+    harness
+        .exec("CREATE TABLE wcoll (a INTEGER, \"a\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO wcoll VALUES (1, 2)").await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT x.* FROM wcoll x").await),
+        vec!["A".to_string(), "a".to_string()]
+    );
+
+    harness
+        .exec("CREATE TABLE wctas AS SELECT t.* FROM wmixed t")
+        .await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM wctas").await),
+        expected
+    );
+}
+
+/// A join's output schema keeps each side's qualifier, so a wildcard over an
+/// aliased join still finds the declared display spelling on the right side.
+#[tokio::test]
+async fn a_join_keeps_the_stored_column_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE jleft (\"MiXeD\" INTEGER, plain INTEGER)")
+        .await;
+    harness
+        .exec("CREATE TABLE jright (a INTEGER, \"a\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO jleft VALUES (9, 1)").await;
+    harness.exec("INSERT INTO jright VALUES (1, 2)").await;
+
+    for sql in [
+        "SELECT t.* FROM jleft t, jright u",
+        "SELECT t.* FROM jleft t JOIN jright u ON t.plain = u.a",
+        "SELECT t.* FROM jleft t LEFT JOIN jright u ON t.plain = u.a",
+    ] {
+        assert_eq!(
+            column_names(&harness.exec(sql).await),
+            vec!["MiXeD".to_string(), "PLAIN".to_string()],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("SELECT x.* FROM jright x JOIN jleft t ON 1 = 1")
+                .await,
+        ),
+        vec!["A".to_string(), "a".to_string()]
+    );
+    // Same output name on both sides: the qualifier picks the right declared
+    // column, so the quoted `"a"` is not reported with the unquoted `a`'s name.
+    harness.exec("CREATE TABLE jsame_left (a INTEGER)").await;
+    harness
+        .exec("CREATE TABLE jsame_right (\"a\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO jsame_left VALUES (1)").await;
+    harness.exec("INSERT INTO jsame_right VALUES (2)").await;
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("SELECT l.a, r.\"a\" FROM jsame_left l JOIN jsame_right r ON 1 = 1")
+                .await,
+        ),
+        vec!["A".to_string(), "a".to_string()]
+    );
+}
+
+/// A numeric set operation keeps the common type from the union schema but
+/// reports the quoted column spelling from its leftmost branch.
+#[tokio::test]
+async fn a_set_operation_keeps_the_stored_column_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE union_src (\"MiXeD\" INTEGER, plain INTEGER)")
+        .await;
+    harness.exec("INSERT INTO union_src VALUES (9, 1)").await;
+
+    let expected = vec!["MiXeD".to_string(), "PLAIN".to_string()];
+    for sql in [
+        "SELECT * FROM union_src UNION ALL SELECT * FROM union_src",
+        "SELECT * FROM union_src UNION SELECT * FROM union_src",
+    ] {
+        assert_eq!(column_names(&harness.exec(sql).await), expected, "{sql}");
+    }
+}
