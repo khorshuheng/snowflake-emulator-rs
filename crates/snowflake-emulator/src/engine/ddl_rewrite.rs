@@ -647,18 +647,20 @@ fn skip_whitespace(bytes: &[u8], index: &mut usize) {
     }
 }
 
-/// Read a bare or double-quoted identifier. Returns its storage key.
+/// Read a bare or double-quoted identifier. Returns the spelling the statement
+/// wrote: unquoted folded to upper case, quoted exact (the same rule the column
+/// catalog compares stored display names under).
 fn read_identifier(text: &str, start: usize) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(start) == Some(&b'"') {
         let end = skip_quoted(bytes, start, b'"')?;
         let inner = text.get(start + 1..end.saturating_sub(1))?;
-        return Some((inner.replace("\"\"", "\"").to_lowercase(), end));
+        return Some((inner.replace("\"\"", "\""), end));
     }
     match bytes.get(start) {
         Some(byte) if byte.is_ascii_alphabetic() || *byte == b'_' => {
             let (word, end) = read_word(text, start)?;
-            Some((word.to_lowercase(), end))
+            Some((word.to_uppercase(), end))
         }
         _ => None,
     }
@@ -907,8 +909,12 @@ fn rewrite_alter_set_statement(statement: &str) -> Option<String> {
                 if word_at(cursor).as_deref() == Some("COLUMN") {
                     cursor += 1;
                 }
+                // Carry the spelling the statement wrote, not the folded key: a
+                // column is reached by the spelling it was created under, so
+                // `ALTER COLUMN b COMMENT` is a different column from `"b"`.
                 let column = match tokens.get(cursor)? {
-                    AlterToken::Word(column) | AlterToken::Quoted(column) => column.clone(),
+                    AlterToken::Word(column) => column.to_uppercase(),
+                    AlterToken::Quoted(column) => column.clone(),
                     _ => return None,
                 };
                 cursor += 1;
@@ -918,10 +924,7 @@ fn rewrite_alter_set_statement(statement: &str) -> Option<String> {
                         let AlterToken::Literal(text) = tokens.get(cursor)? else {
                             return None;
                         };
-                        markers.push((
-                            format!("__sf_col_comment_{}", column.to_lowercase()),
-                            text.clone(),
-                        ));
+                        markers.push((format!("__sf_col_comment_{column}"), text.clone()));
                         cursor += 1;
                     }
                     Some("UNSET") => {
@@ -930,10 +933,7 @@ fn rewrite_alter_set_statement(statement: &str) -> Option<String> {
                             return None;
                         }
                         cursor += 1;
-                        markers.push((
-                            format!("__sf_col_comment_unset_{}", column.to_lowercase()),
-                            "1".to_string(),
-                        ));
+                        markers.push((format!("__sf_col_comment_unset_{column}"), "1".to_string()));
                     }
                     _ => return None,
                 }
@@ -1006,7 +1006,7 @@ mod tests {
         .unwrap();
         assert!(sql.to_uppercase().contains("ADD COLUMN  A INT"), "{sql}");
         assert!(!sql.to_uppercase().contains("IF NOT EXISTS"));
-        assert_eq!(flags, vec![vec!["a".to_string()], vec![]]);
+        assert_eq!(flags, vec![vec!["A".to_string()], vec![]]);
         assert!(rewrite_alter_add_column_if_not_exists("CREATE TABLE t (a INT)").is_none());
     }
 
@@ -1029,10 +1029,10 @@ mod tests {
         assert!(sql.contains("'__sf_unset_comment' = '1'"), "{sql}");
 
         let sql = rewrite_alter_set("ALTER TABLE t ALTER COLUMN a COMMENT 'note'").unwrap();
-        assert!(sql.contains("'__sf_col_comment_a' = 'note'"), "{sql}");
+        assert!(sql.contains("'__sf_col_comment_A' = 'note'"), "{sql}");
 
         let sql = rewrite_alter_set("ALTER TABLE t MODIFY COLUMN a UNSET COMMENT").unwrap();
-        assert!(sql.contains("'__sf_col_comment_unset_a' = '1'"), "{sql}");
+        assert!(sql.contains("'__sf_col_comment_unset_A' = '1'"), "{sql}");
 
         let sql = rewrite_alter_set("ALTER TABLE t RENAME CONSTRAINT old TO new").unwrap();
         assert!(

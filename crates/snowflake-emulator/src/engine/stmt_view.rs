@@ -83,7 +83,7 @@ impl Engine {
             let columns = create
                 .columns
                 .iter()
-                .map(|column| column.name.value.to_lowercase())
+                .map(|column| column.name.clone())
                 .collect::<Vec<_>>();
             (query, derived_display) = select_rewrite::recursive_view_body(&name, &columns, query)?;
         }
@@ -182,7 +182,12 @@ impl Engine {
                 .map(|column| {
                     alias_display
                         .get(&column.to_lowercase())
-                        .cloned()
+                        .map(|display| {
+                            display
+                                .strip_prefix(crate::engine::query_names::COLUMN_DISPLAY_MARKER)
+                                .unwrap_or(display)
+                                .to_string()
+                        })
                         .unwrap_or_default()
                 })
                 .collect()

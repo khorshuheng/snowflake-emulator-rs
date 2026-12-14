@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// The spelling a column operation compares against a stored column's display
+/// name: unquoted folds to upper case, quoted is kept exactly as written.
+fn written_column_spelling(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_uppercase(),
+    }
+}
+
+fn column_index_by_spelling(columns: &[DeclaredColumn], ident: &Ident) -> Option<usize> {
+    let spelling = written_column_spelling(ident);
+    columns
+        .iter()
+        .position(|column| column.display_name() == spelling)
+}
+
+fn invalid_column_identifier(column: &str) -> EmulatorError {
+    EmulatorError::Compile {
+        code: "000904",
+        sql_state: "42000",
+        message: format!("invalid identifier '{column}'"),
+    }
+}
+
 impl Engine {
     pub(crate) async fn alter_table(
         &self,
@@ -58,18 +82,17 @@ impl Engine {
                         .iter()
                         .any(|existing| existing.display_name() == spelling);
                     if !absent {
+                        // `IF NOT EXISTS` names the spelling the statement wrote:
+                        // with `"a"` and `a` both present, `ADD IF NOT EXISTS a`
+                        // tolerates `A` and does not hide a different spelling.
                         let tolerated = *if_not_exists
                             || add_column_if_not_exists
                                 .iter()
-                                .any(|name| name == &column.name);
+                                .any(|name| name == &spelling);
                         if tolerated {
                             continue;
                         }
-                        return Err(EmulatorError::Sql(format!(
-                            "Column '{}' already exists in table '{}'.",
-                            column.display_name(),
-                            table
-                        )));
+                        return Err(EmulatorError::AlterColumnExists(spelling));
                     }
                     let taken = columns
                         .iter()
@@ -110,24 +133,22 @@ impl Engine {
                     old_column_name,
                     new_column_name,
                 } => {
-                    let old_key = old_column_name.value.to_lowercase();
-                    let new_key = new_column_name.value.to_lowercase();
-                    let Some(index) = columns.iter().position(|column| column.name == old_key)
-                    else {
-                        return Err(EmulatorError::Sql(format!(
-                            "Column '{}' does not exist in table '{}'.",
-                            old_column_name.value, table
-                        )));
+                    let old_spelling = written_column_spelling(old_column_name);
+                    let new_spelling = written_column_spelling(new_column_name);
+                    let Some(index) = column_index_by_spelling(&columns, old_column_name) else {
+                        return Err(EmulatorError::AlterColumnObjectNotFound(old_spelling));
                     };
                     if columns
                         .iter()
-                        .any(|column| column.name == new_key && column.name != old_key)
+                        .any(|column| column.display_name() == new_spelling)
                     {
-                        return Err(EmulatorError::Sql(format!(
-                            "Column '{}' already exists in table '{}'.",
-                            new_column_name.value, table
+                        return Err(EmulatorError::AlterColumnRenameExists(format!(
+                            "{}.{}",
+                            properties.display(&table),
+                            new_spelling
                         )));
                     }
+                    let old_key = columns[index].name.clone();
                     if properties
                         .cluster_by
                         .iter()
@@ -138,6 +159,20 @@ impl Engine {
                             old_column_name.value
                         )));
                     }
+                    let taken = columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(position, _)| *position != index)
+                        .map(|(_, column)| column.name.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    let spellings = columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(position, _)| *position != index)
+                        .map(|(_, column)| column.display_name())
+                        .chain(std::iter::once(new_spelling.clone()))
+                        .collect::<std::collections::HashSet<_>>();
+                    let new_key = crate::catalog::column_key(&new_spelling, &taken, &spellings);
                     rename_identifier_in_metadata(
                         &mut columns,
                         &mut properties,
@@ -145,8 +180,7 @@ impl Engine {
                         &new_key,
                     );
                     columns[index].name = new_key;
-                    columns[index].display =
-                        Some(crate::model::ident::display_ident(new_column_name));
+                    columns[index].display = Some(new_spelling);
                     rewrite = true;
                 }
                 AlterTableOperation::DropColumn {
@@ -155,17 +189,15 @@ impl Engine {
                     ..
                 } => {
                     for column_name in column_names {
-                        let key = column_name.value.to_lowercase();
-                        let Some(index) = columns.iter().position(|column| column.name == key)
-                        else {
+                        let Some(index) = column_index_by_spelling(&columns, column_name) else {
                             if *if_exists {
                                 continue;
                             }
-                            return Err(EmulatorError::Sql(format!(
-                                "Column '{}' does not exist in table '{}'.",
-                                column_name.value, table
-                            )));
+                            return Err(EmulatorError::AlterColumnNotFound(
+                                written_column_spelling(column_name),
+                            ));
                         };
+                        let key = columns[index].name.clone();
                         columns.remove(index);
                         projection.remove(index);
                         properties
@@ -183,12 +215,10 @@ impl Engine {
                     }
                 }
                 AlterTableOperation::AlterColumn { column_name, op } => {
-                    let key = column_name.value.to_lowercase();
-                    let Some(index) = columns.iter().position(|column| column.name == key) else {
-                        return Err(EmulatorError::Sql(format!(
-                            "Column '{}' does not exist in table '{}'.",
-                            column_name.value, table
-                        )));
+                    let Some(index) = column_index_by_spelling(&columns, column_name) else {
+                        return Err(invalid_column_identifier(
+                            &crate::model::ident::display_ident(column_name),
+                        ));
                     };
                     match op {
                         datafusion::sql::sqlparser::ast::AlterColumnOperation::SetNotNull => {
@@ -1460,7 +1490,25 @@ fn apply_alter_markers(
             SqlExpr::Value(value) => sql_value_string(&value.value),
             other => other.to_string(),
         };
-        if let Some(property) = key_text.strip_prefix("__sf_set_") {
+        // A column comment carries the spelling the statement wrote, which the
+        // lower-cased property keys would erase (`"MiXeD"` and `MIXED` differ).
+        if let Some(spelling) = key.value.strip_prefix("__sf_col_comment_unset_") {
+            let Some(column) = columns
+                .iter_mut()
+                .find(|entry| entry.display_name() == spelling)
+            else {
+                return Err(invalid_column_identifier(spelling));
+            };
+            column.comment = None;
+        } else if let Some(spelling) = key.value.strip_prefix("__sf_col_comment_") {
+            let Some(column) = columns
+                .iter_mut()
+                .find(|entry| entry.display_name() == spelling)
+            else {
+                return Err(invalid_column_identifier(spelling));
+            };
+            column.comment = Some(value_text);
+        } else if let Some(property) = key_text.strip_prefix("__sf_set_") {
             set_table_property(properties, property, &value_text)?;
         } else if let Some(property) = key_text.strip_prefix("__sf_unset_") {
             unset_table_property(properties, property)?;
@@ -1480,20 +1528,6 @@ fn apply_alter_markers(
                 )));
             };
             properties.constraints[index].name = Some(value_text);
-        } else if let Some(column) = key_text.strip_prefix("__sf_col_comment_unset_") {
-            let Some(column) = columns.iter_mut().find(|entry| entry.name == column) else {
-                return Err(EmulatorError::Sql(format!(
-                    "Column '{column}' does not exist."
-                )));
-            };
-            column.comment = None;
-        } else if let Some(column) = key_text.strip_prefix("__sf_col_comment_") {
-            let Some(column) = columns.iter_mut().find(|entry| entry.name == column) else {
-                return Err(EmulatorError::Sql(format!(
-                    "Column '{column}' does not exist."
-                )));
-            };
-            column.comment = Some(value_text);
         } else {
             return Err(EmulatorError::Unsupported(format!(
                 "ALTER TABLE ... SET {} is not implemented",
