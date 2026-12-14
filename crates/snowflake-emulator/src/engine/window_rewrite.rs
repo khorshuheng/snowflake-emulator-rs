@@ -18,15 +18,13 @@
 //!   `functions/percentile_disc`). DataFusion rejects the combination outright
 //!   ("OVER and WITHIN GROUP clause cannot be used together"), so the ordering
 //!   is moved into the `OVER` clause and the frame is pinned to the whole
-//!   partition, which is what the pages describe: the window form "does not
-//!   support an ORDER BY clause within the OVER clause" nor explicit frames.
+//!   partition, which is what the pages describe.
 //!
 //! This pass runs *after* [`super::agg_rewrite`], so it also sees the internal
 //! spellings those passes install (`LISTAGG` becomes `sf_agg_listagg` in
 //! [`super::str_rewrite`], `PERCENTILE_DISC` becomes `sf_agg_percentile_disc`),
-//! and so the `OVER` clause it synthesises — which carries an `ORDER BY` that
-//! `LISTAGG`'s page forbids a *user* from writing — is not checked again by the
-//! rules in [`super::agg_rewrite`].
+//! and so the `OVER` clause it synthesises is not re-checked against the
+//! user-facing frame rules in [`super::agg_rewrite`].
 //!
 //! The `WITHIN GROUP` ordering is copied into the window's `ORDER BY`, so the
 //! rows reach the accumulator in Snowflake's order. That is what `LISTAGG` needs
@@ -257,8 +255,9 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
 /// each row's argument once, so a volatile expression is not evaluated twice.
 /// This pass owns the syntax: the page allows `ORDER BY` inside `OVER` only
 /// "for syntactic consistency" and says it "does not affect the calculation",
-/// so the ordering is dropped; the syntax lists no window frame, so an explicit
-/// frame is rejected the way the ordered-set window forms reject one.
+/// so the ordering is dropped. Live keeps the whole-partition frame (and the
+/// explicit `RANGE` form of that default frame) and refuses other frames after
+/// this pass has already run; `agg_rewrite` answers them with `002303`.
 fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
     let Some(window) = function.over.as_ref() else {
         return Err(EmulatorError::Sql(
@@ -270,7 +269,16 @@ fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
             "SQL compilation error: RATIO_TO_REPORT requires a window specification".to_string(),
         ));
     };
-    if spec.window_frame.is_some() {
+    let acceptable_frame = spec.window_frame.as_ref().is_none_or(|frame| {
+        is_whole_frame(frame)
+            || (frame.units == WindowFrameUnits::Range
+                && matches!(frame.start_bound, WindowFrameBound::Preceding(None))
+                && matches!(
+                    frame.end_bound.as_ref(),
+                    None | Some(WindowFrameBound::CurrentRow)
+                ))
+    });
+    if !acceptable_frame {
         return Err(EmulatorError::Sql(
             "SQL compilation error: RATIO_TO_REPORT does not support explicit window frames"
                 .to_string(),
@@ -295,6 +303,9 @@ fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
     let value = super::num_rewrite::arithmetic_operand(value.clone());
     let mut window = spec.clone();
     window.order_by.clear();
+    // The whole-partition frame and no frame are the same window for this
+    // evaluator; dropping it keeps the default no-ORDER-BY frame.
+    window.window_frame = None;
     let mut call = match super::ast_helpers::function_expr("sf_ratio_to_report", vec![value]) {
         Expr::Function(call) => call,
         other => return Ok(other),
@@ -333,6 +344,7 @@ fn whole_window_default(function: &Function) -> Option<Expr> {
 /// [`super::agg_rewrite`] install before this pass runs.
 fn ordered_set_name(upper: &str) -> Option<&'static str> {
     Some(match upper {
+        "ARRAY_AGG" => "ARRAY_AGG",
         "LISTAGG" | "SF_AGG_LISTAGG" => "LISTAGG",
         "PERCENTILE_CONT" => "PERCENTILE_CONT",
         "PERCENTILE_DISC" | "SF_AGG_PERCENTILE_DISC" => "PERCENTILE_DISC",
@@ -357,14 +369,20 @@ fn ordered_set_window(
     let WindowType::WindowSpec(spec) = window else {
         return Ok(None);
     };
-    // "When this function is called as a window function, it does not support an
-    // ORDER BY clause within the OVER clause" / "Explicit window frames".
-    if !spec.order_by.is_empty() {
+    // `agg_rewrite` already rejected a cumulative or sliding frame with live's
+    // `002303`; what reaches here is the whole-partition frame (with the
+    // `ORDER BY` live requires for an explicit frame).
+    let whole_frame = spec.window_frame.as_ref().is_some_and(is_whole_frame);
+    if !spec.order_by.is_empty() && !whole_frame {
         return Err(EmulatorError::Sql(format!(
             "SQL compilation error: {name} does not support an ORDER BY clause within the OVER clause"
         )));
     }
-    if spec.window_frame.is_some() {
+    if spec
+        .window_frame
+        .as_ref()
+        .is_some_and(|frame| !is_whole_frame(frame))
+    {
         return Err(EmulatorError::Sql(format!(
             "SQL compilation error: {name} does not support explicit window frames"
         )));
@@ -372,9 +390,9 @@ fn ordered_set_window(
     let mut rewritten = function.clone();
     let mut spec = spec.clone();
     spec.window_frame = Some(whole_window_frame());
-    if name == "LISTAGG" {
-        // `LISTAGG`'s values are concatenated in the frame's order, so the
-        // `WITHIN GROUP` ordering has to become the window's ordering.
+    if name == "LISTAGG" || name == "ARRAY_AGG" {
+        // `LISTAGG` concatenates and `ARRAY_AGG` collects in the frame's order,
+        // so the `WITHIN GROUP` ordering has to become the window's ordering.
         spec.order_by = function.within_group.clone();
     } else {
         // The percentiles read one ordering expression as their *value*
@@ -470,6 +488,11 @@ fn whole_window_frame() -> WindowFrame {
         start_bound: WindowFrameBound::Preceding(None),
         end_bound: Some(WindowFrameBound::Following(None)),
     }
+}
+
+fn is_whole_frame(frame: &WindowFrame) -> bool {
+    matches!(frame.start_bound, WindowFrameBound::Preceding(None))
+        && matches!(frame.end_bound, Some(WindowFrameBound::Following(None)))
 }
 
 #[cfg(test)]

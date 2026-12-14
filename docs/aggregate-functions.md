@@ -163,46 +163,74 @@ It now hashes every argument with a type tag, keeps NULL rows (the page says the
 hash never returns NULL), handles `DISTINCT` itself, and `HASH_AGG(*)` expands to
 the visible columns.
 
-### 4.7 Syntax the pages forbid is now rejected
+### 4.7 Syntax and window frames the pages forbid are now rejected
 
-Compile errors, matching the pages that say so:
+Compile errors, matching the pages and live:
 
 | Syntax | Pages |
 |---|---|
 | `DISTINCT` | `CORR` `COVAR_POP` `COVAR_SAMP` `MEDIAN` `MODE` `PERCENTILE_CONT` `PERCENTILE_DISC` `REGR_*` |
-| `ORDER BY` inside `OVER` | `ANY_VALUE` `APPROX_COUNT_DISTINCT` `APPROX_PERCENTILE` `APPROX_TOP_K` `BITAND_AGG` `BITOR_AGG` `BITXOR_AGG` `BOOLAND_AGG` `BOOLOR_AGG` `BOOLXOR_AGG` `CORR` `COVAR_*` `DATASKETCHES_HLL` `HASH_AGG` `HLL` `KURTOSIS` `LISTAGG` `MEDIAN` `MODE` `OBJECT_AGG` `PERCENTILE_*` `REGR_*` |
 | `OVER` at all | `MAX_BY` `MIN_BY` `SKEW` (no window form on their pages) |
 
 Messages are shaped like the emulator's other compile errors:
 `SQL compilation error: MEDIAN does not support DISTINCT`.
 
-The `ORDER BY` rule is keyed on the *documented* name rather than the one the
+Window frames are checked per function against live's answers rather than the
+page's "does not support an ORDER BY clause within the OVER clause" bullet,
+because live accepts an `ORDER BY` whenever the frame is the whole partition:
+
+| Frame rule | Code |
+|---|---|
+| Explicit frame with no `ORDER BY` | `002305 (42601) Window frame requires an ORDER BY clause.` |
+| Invalid bounds, including `UNBOUNDED FOLLOWING` as the start bound or an end before the start | `002309 (42601) Invalid window frame` |
+| `DISTINCT` with an order or a frame other than the whole-partition `ROWS` frame | `002336 (42601) distinct cannot be used with a window frame or an order.` |
+| Cumulative or sliding frame over a whole-frame-only aggregate | `002303 (0A000) Cumulative/Sliding window frame unsupported for function X` |
+| `WITHIN GROUP` alongside an `OVER (ORDER BY …)` on a frame-supporting aggregate, unless the frame is the whole-partition `ROWS` frame | `010059 (0A000) WITHIN GROUP clause is not supported when the OVER clause contains an ORDER BY clause.` |
+
+`ARRAY_AGG` and `COUNT_IF` are the emulator aggregates live lets use a moving
+frame; both implement `Accumulator::retract_batch`, the first as a multiset
+removal of the rows leaving the frame and the second as a SUM-like decrement.
+The whole-frame-only family is the old page list (`ANY_VALUE`,
+`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `BIT*_AGG`,
+`BOOL*_AGG`, `CORR`, `COVAR_*`, `DATASKETCHES_HLL`, `HASH_AGG`, `HLL`,
+`KURTOSIS`, `LISTAGG`, `MEDIAN`, `MODE`, `OBJECT_AGG`, `PERCENTILE_*`,
+`REGR_*`) plus `ARRAY_UNIQUE_AGG`, `ARRAY_UNION_AGG`, `ARRAY_SUM`, the sketch
+accumulators (`APPROXIMATE_SIMILARITY`, `MINHASH` and their combine/estimate
+forms) and the `BITMAP_*_AGG` aggregates. `RATIO_TO_REPORT` keeps its
+syntax-only `ORDER BY` and accepts the explicit `RANGE` form of the default
+frame, but refuses other explicit frames with the same `002303` message. A
+whole-partition frame stays on DataFusion's single-pass accumulator; only a
+bounded frame reaches the retracting accumulator.
+
+The frame rule is keyed on the *documented* name rather than the one the
 planner will see: `str_rewrite` runs first and installs `sf_agg_listagg` and
-`sf_codec_hash_agg`, and an unknown name there must be skipped rather than
-before reaching the check — so `LISTAGG(x) OVER (PARTITION BY g ORDER BY y)` was
-accepted although `functions/listagg` says the window form has no `ORDER BY` in
-its `OVER` clause. `agg_rewrite::documented_name` maps the two back.
+`sf_codec_hash_agg`, so `agg_rewrite::documented_name` maps the two back for
+both the check and its `002303` message.
 
 ### 4.8 The window forms of the ordered-set aggregates
 
-`LISTAGG`, `PERCENTILE_CONT` and `PERCENTILE_DISC` each document a window form
-whose ordering stays in `WITHIN GROUP` and whose `OVER` takes only `PARTITION BY`
-(`functions/listagg`, `functions/percentile_cont`, `functions/percentile_disc`).
-DataFusion rejects the combination outright — "OVER and WITHIN GROUP clause cannot
-be used together" — so `engine/window_rewrite.rs` lowers it:
+`ARRAY_AGG`, `LISTAGG`, `PERCENTILE_CONT` and `PERCENTILE_DISC` each document a
+window form whose ordering stays in `WITHIN GROUP` and whose `OVER` takes only
+`PARTITION BY` (`functions/array_agg`, `functions/listagg`,
+`functions/percentile_cont`, `functions/percentile_disc`). DataFusion rejects the
+combination outright — "OVER and WITHIN GROUP clause cannot be used together" —
+so `engine/window_rewrite.rs` lowers it:
 `WITHIN GROUP (ORDER BY o) OVER (PARTITION BY g)` becomes
 `OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED
 FOLLOWING)`. The whole-partition frame is what the pages describe, and it is also
 what makes the ordering visible to the accumulator, which sees rows in frame
-order.
+order. Live gives that `WITHIN GROUP` ordering precedence over an `OVER` order
+and accepts the combination when the explicit frame is the whole-partition `ROWS`
+frame; otherwise it answers `010059 (0A000)`.
 
 - The percentiles read their ordering expression as the *value* argument
   (`PERCENTILE_CONT(v, 0.5)`), which is the shape DataFusion's own `WITHIN GROUP`
   lowering produces for the aggregate form.
 - A descending `WITHIN GROUP` becomes `1 - p` for the percentiles — the same
   inversion both accumulators apply — so the window and aggregate forms agree.
-- `LISTAGG`'s window form is the only place several ordering keys are accepted;
-  the aggregate form still goes through DataFusion's single-expression rule.
+- `LISTAGG`'s and `ARRAY_AGG`'s window forms are the only place several ordering
+  keys are accepted; the aggregate form still goes through DataFusion's
+  single-expression rule.
 - The window form declares the aggregate form's type (`s + 3` for a fixed-point
   `PERCENTILE_CONT`, the argument's type for `PERCENTILE_DISC`), so the two forms
   describe their columns identically.
@@ -218,8 +246,10 @@ The same module lowers `RATIO_TO_REPORT(x) OVER (…)` to the internal
 `RatioToReport` window UDF (`functions/ratio_to_report`), so `x` is evaluated
 once per row even when it is volatile. The page says an `ORDER BY` inside `OVER`
 is allowed but "does not affect the calculation", so it is dropped from the
-window; the syntax lists no explicit frame, so one is rejected; and a partition
-summing to zero becomes NULL instead of raising a division-by-zero error.
+window; a whole-partition frame (and the explicit `RANGE` form of the default)
+is accepted and cleared the same way, another frame is refused with `002303`,
+and a partition summing to zero becomes NULL instead of raising a
+division-by-zero error.
 
 ### 4.9 `AGG` in a semantic view query
 

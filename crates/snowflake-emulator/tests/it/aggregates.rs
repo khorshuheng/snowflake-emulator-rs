@@ -48,6 +48,22 @@ async fn check_errors(harness: &mut Harness, cases: &[(&str, &str)]) {
     }
 }
 
+/// The first column of every row, in query order.
+async fn single_column(harness: &mut Harness, sql: &str) -> Vec<String> {
+    rows(&harness.exec(sql).await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// The emulator renders an ARRAY cell as indented JSON.
+fn pretty_array(values: &[&str]) -> String {
+    if values.is_empty() {
+        return "[]".to_string();
+    }
+    format!("[\n  {}\n]", values.join(",\n  "))
+}
+
 /// `t` has a NULL in `x` and a row whose `y` is the maximum but whose `x` is
 /// NULL, so `MAX_BY`'s NULL-preserving rule is observable.
 async fn harness() -> Harness {
@@ -405,6 +421,274 @@ async fn listagg_is_a_window_function() {
 }
 
 #[tokio::test]
+async fn moving_window_frames_match_live() {
+    // `ARRAY_AGG` and `COUNT_IF` are the emulator aggregates live lets use a
+    // moving frame. The expected rows were measured on `sf-live` over this
+    // fixture; NULL values are omitted from `ARRAY_AGG` and an empty frame
+    // answers `[]`.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE frames (x INTEGER, y INTEGER, g VARCHAR, s VARCHAR)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO frames VALUES \
+             (1,1,'A','表'),(1,2,'A',''),(2,3,'A','é'), \
+             (NULL,4,'A','表'),(3,5,'B',NULL),(2,6,'B','x')",
+        )
+        .await;
+    let array_cases: &[(&str, &[&[&str]])] = &[
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM frames ORDER BY y",
+            &[
+                &["1"],
+                &["1", "1"],
+                &["1", "2"],
+                &["2"],
+                &["3"],
+                &["3", "2"],
+            ],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) \
+             FROM frames ORDER BY y",
+            &[
+                &["1", "1"],
+                &["1", "2"],
+                &["2"],
+                &["3"],
+                &["3", "2"],
+                &["2"],
+            ],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) \
+             FROM frames ORDER BY y",
+            &[
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+                &["1", "2", "3", "2"],
+                &["2", "3", "2"],
+                &["3", "2"],
+                &["3", "2"],
+            ],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING \
+             AND UNBOUNDED FOLLOWING) FROM frames ORDER BY y",
+            &[
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+                &["1", "1", "2", "3", "2"],
+            ],
+        ),
+        (
+            "SELECT ARRAY_AGG(s) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM frames ORDER BY y",
+            &[
+                &["\"表\""],
+                &["\"表\"", "\"\""],
+                &["\"\"", "\"é\""],
+                &["\"é\"", "\"表\""],
+                &["\"表\""],
+                &["\"x\""],
+            ],
+        ),
+        (
+            "SELECT ARRAY_AGG(s) OVER (ORDER BY y ROWS BETWEEN 0 PRECEDING AND CURRENT ROW) \
+             FROM frames ORDER BY y",
+            &[
+                &["\"表\""],
+                &["\"\""],
+                &["\"é\""],
+                &["\"表\""],
+                &[],
+                &["\"x\""],
+            ],
+        ),
+    ];
+    for (sql, expected) in array_cases {
+        let got = single_column(&mut harness, sql).await;
+        let expected: Vec<String> = expected.iter().map(|values| pretty_array(values)).collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+
+    let numeric_cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT COUNT_IF(x > 1) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM frames ORDER BY y",
+            &["0", "0", "1", "1", "1", "2"],
+        ),
+        (
+            "SELECT COUNT_IF(x > 1) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) \
+             FROM frames ORDER BY y",
+            &["0", "1", "1", "1", "2", "1"],
+        ),
+        (
+            "SELECT LISTAGG(x, ',') OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING \
+             AND UNBOUNDED FOLLOWING) FROM frames ORDER BY y",
+            &["1,1,2,3,2"; 6],
+        ),
+        (
+            "SELECT MODE(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING \
+             AND UNBOUNDED FOLLOWING) FROM frames ORDER BY y",
+            &["1"; 6],
+        ),
+    ];
+    for (sql, expected) in numeric_cases {
+        let got = single_column(&mut harness, sql).await;
+        let expected: Vec<String> = expected.iter().map(|value| value.to_string()).collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_window_frames_match_live() {
+    // Live allows moving frames only over the aggregates that can retract or
+    // distribute over a frame; the rest refuse cumulative/sliding frames with
+    // `002303 (0A000)`, an explicit frame without `ORDER BY` with
+    // `002305 (42601)`, a bad frame with `002309 (42601)`, and `DISTINCT` with
+    // an order or frame with `002336 (42601)`.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE frames (x INTEGER, y INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO frames VALUES (1,1),(2,2),(3,3),(4,4)")
+        .await;
+    let cases: &[(&str, &str)] = &[
+        (
+            "SELECT LISTAGG(x, ',') OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function LISTAGG",
+        ),
+        (
+            "SELECT LISTAGG(x, ',') OVER (ORDER BY y) FROM frames",
+            "Cumulative window frame unsupported for function LISTAGG",
+        ),
+        (
+            "SELECT MODE(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function MODE",
+        ),
+        (
+            "SELECT MODE(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM frames",
+            "Cumulative window frame unsupported for function MODE",
+        ),
+        (
+            "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) \
+             OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function PERCENTILE_CONT",
+        ),
+        (
+            "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) \
+             OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM frames",
+            "Cumulative window frame unsupported for function PERCENTILE_DISC",
+        ),
+        (
+            "SELECT BITAND_AGG(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function BITAND_AGG",
+        ),
+        (
+            "SELECT BOOLOR_AGG(x > 2) OVER (ORDER BY y) FROM frames",
+            "Cumulative window frame unsupported for function BOOLOR_AGG",
+        ),
+        (
+            "SELECT KURTOSIS(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function KURTOSIS",
+        ),
+        (
+            "SELECT ARRAY_UNIQUE_AGG(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function ARRAY_UNIQUE_AGG",
+        ),
+        (
+            "SELECT ARRAY_SUM(ARRAY_CONSTRUCT(x)) \
+             OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "Sliding window frame unsupported for function ARRAY_SUM",
+        ),
+        (
+            "SELECT MODE(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM frames",
+            "Window frame requires an ORDER BY clause.",
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM frames",
+            "Invalid window frame",
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 2 PRECEDING AND 4 PRECEDING) FROM frames",
+            "Invalid window frame",
+        ),
+        (
+            "SELECT ARRAY_AGG(DISTINCT x) OVER (ORDER BY y) FROM frames",
+            "distinct cannot be used with a window frame or an order.",
+        ),
+        (
+            "SELECT ARRAY_AGG(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
+            "distinct cannot be used with a window frame or an order.",
+        ),
+    ];
+    check_errors(&mut harness, cases).await;
+
+    // A whole-partition frame is the shape `ARRAY_AGG(DISTINCT …)` keeps, and
+    // the only frame the whole-frame accumulators accept.
+    let distinct_whole = single_column(
+        &mut harness,
+        "SELECT ARRAY_AGG(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING \
+         AND UNBOUNDED FOLLOWING) FROM frames",
+    )
+    .await;
+    let expected = pretty_array(&["1", "2", "3", "4"]);
+    assert_eq!(distinct_whole, vec![expected; 4]);
+}
+
+#[tokio::test]
+async fn array_agg_within_group_window_orders_the_array() {
+    // Live gives `WITHIN GROUP` ordering precedence over the window order and
+    // refuses `WITHIN GROUP … OVER (ORDER BY …)` unless the frame is the
+    // whole-partition `ROWS` frame.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE wg (x INTEGER, y INTEGER, g VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO wg VALUES (30,1,'A'),(10,2,'A'),(20,3,'A'),(8,1,'B')")
+        .await;
+    for (sql, values) in [
+        (
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY y) OVER (PARTITION BY g) \
+             FROM wg WHERE g = 'A'",
+            &["30", "10", "20"],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY g) \
+             FROM wg WHERE g = 'A'",
+            &["10", "20", "30"],
+        ),
+    ] {
+        let got = single_column(&mut harness, sql).await;
+        let expected = vec![pretty_array(values); 3];
+        assert_eq!(got, expected, "{sql}");
+    }
+    let got = single_column(
+        &mut harness,
+        "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x) OVER (ORDER BY y \
+         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM wg",
+    )
+    .await;
+    assert_eq!(got, vec![pretty_array(&["8", "10", "20", "30"]); 4]);
+    check_errors(
+        &mut harness,
+        &[(
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY y) OVER (ORDER BY y) FROM wg",
+            "WITHIN GROUP clause is not supported when the OVER clause contains an ORDER BY clause.",
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn median_and_percentile_cont_declare_the_documented_scale() {
     // `functions/median` prints `20.00000` for a `DECIMAL(10,2)` argument, and
     // `functions/percentile_cont` prints `10.00000` for the same type: scale
@@ -475,15 +759,15 @@ async fn aggregates_reject_the_syntax_their_pages_forbid() {
         ),
         (
             "SELECT MEDIAN(x) OVER (ORDER BY y) FROM t",
-            "MEDIAN does not support an ORDER BY clause within the OVER clause",
+            "Cumulative window frame unsupported for function MEDIAN",
         ),
         (
             "SELECT ANY_VALUE(x) OVER (ORDER BY y) FROM t",
-            "ANY_VALUE does not support an ORDER BY clause within the OVER clause",
+            "Cumulative window frame unsupported for function ANY_VALUE",
         ),
         (
             "SELECT MODE(x) OVER (PARTITION BY y ORDER BY x) FROM t",
-            "MODE does not support an ORDER BY clause within the OVER clause",
+            "Cumulative window frame unsupported for function MODE",
         ),
         (
             "SELECT SKEW(x) OVER () FROM t",
@@ -728,7 +1012,7 @@ async fn ratio_to_report_rejects_the_shapes_the_page_forbids() {
             ),
             (
                 "SELECT RATIO_TO_REPORT(v) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ratio",
-                "RATIO_TO_REPORT does not support explicit window frames",
+                "Window frame requires an ORDER BY clause.",
             ),
             (
                 "SELECT RATIO_TO_REPORT(v, 2) OVER () FROM ratio",
