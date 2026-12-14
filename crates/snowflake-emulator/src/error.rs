@@ -85,6 +85,14 @@ pub enum EmulatorError {
     /// `Time '25:00:00' is not recognized`.
     #[error("{target} '{text}' is not recognized")]
     TemporalNotRecognized { target: &'static str, text: String },
+    /// A text that reaches an explicit format model and does not match it:
+    /// `100097` for a date, `100136` for a time, `100096` for a timestamp.
+    #[error("Can't parse '{text}' as {target} with format '{format}'")]
+    TemporalFormatParse {
+        target: &'static str,
+        text: String,
+        format: String,
+    },
     #[error("SQL compilation error: Invalid argument types for function '{function}': {types}")]
     InvalidArgumentTypes { function: String, types: String },
     /// `functions/object_construct`: a key argument that is not a VARIANT.
@@ -399,7 +407,7 @@ impl EmulatorError {
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
-            Self::TemporalNotRecognized { .. } => "22007",
+            Self::TemporalNotRecognized { .. } | Self::TemporalFormatParse { .. } => "22007",
             Self::VariantCast { .. } => "22000",
             Self::InvalidArgumentTypes { .. } => "42P13",
             Self::InvalidKeyType { .. }
@@ -472,6 +480,12 @@ impl EmulatorError {
                 "Time" => "100108",
                 "Date" => "100040",
                 _ => "100035",
+            },
+            // "Can't parse '…' as date/time/timestamp with format '…'".
+            Self::TemporalFormatParse { target, .. } => match *target {
+                "time" => "100136",
+                "timestamp" => "100096",
+                _ => "100097",
             },
             // Snowflake's "Invalid argument types for function …".
             Self::InvalidArgumentTypes { .. } => "001044",
@@ -555,6 +569,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::InvalidNumber(_)
                     | Self::InvalidBoolean(_)
                     | Self::TemporalNotRecognized { .. }
+                    | Self::TemporalFormatParse { .. }
                     | Self::InvalidArgumentTypes { .. }
                     | Self::InvalidKeyType { .. }
                     | Self::DuplicateFieldKey(_)

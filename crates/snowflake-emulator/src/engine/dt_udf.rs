@@ -1959,14 +1959,13 @@ fn convert_to_date(
                 return Ok(None);
             };
             if let Some(format) = formats.resolve(row, settings, family)? {
-                let parsed = format
-                    .parse_text(&text, settings.century())
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!(
-                            "cannot parse '{text}' as DATE with format '{}': {error}",
-                            format_source(formats.array.as_ref(), settings, family)
-                        ))
-                    })?;
+                let parsed = format.parse_text(&text, settings.century()).map_err(|_| {
+                    format_parse_error(
+                        &text,
+                        "date",
+                        format_source(formats.array.as_ref(), settings, family),
+                    )
+                })?;
                 return Ok(Some(parsed.wallclock.date()));
             }
             auto_date(&text)
@@ -2041,14 +2040,13 @@ fn convert_to_time(
                 return Ok(None);
             };
             if let Some(format) = formats.resolve(row, settings, InputFamily::Time)? {
-                let parsed = format
-                    .parse_text(&text, settings.century())
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!(
-                            "cannot parse '{text}' as TIME with format '{}': {error}",
-                            format_source(formats.array.as_ref(), settings, InputFamily::Time)
-                        ))
-                    })?;
+                let parsed = format.parse_text(&text, settings.century()).map_err(|_| {
+                    format_parse_error(
+                        &text,
+                        "time",
+                        format_source(formats.array.as_ref(), settings, InputFamily::Time),
+                    )
+                })?;
                 return Ok(Some(parsed.wallclock.time()));
             }
             if let Ok(integer) = text.trim().parse::<i64>() {
@@ -2274,18 +2272,17 @@ fn convert_to_timestamp(
                 .transpose()?
                 .flatten();
             if let Some(format) = format {
-                let parsed = format
-                    .parse_text(&text, settings.century())
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!(
-                            "cannot parse '{text}' as TIMESTAMP with format '{}': {error}",
-                            format_source(
-                                formats.and_then(|formats| formats.array.as_ref()),
-                                settings,
-                                InputFamily::Timestamp,
-                            )
-                        ))
-                    })?;
+                let parsed = format.parse_text(&text, settings.century()).map_err(|_| {
+                    format_parse_error(
+                        &text,
+                        "timestamp",
+                        format_source(
+                            formats.and_then(|formats| formats.array.as_ref()),
+                            settings,
+                            InputFamily::Timestamp,
+                        ),
+                    )
+                })?;
                 return Ok(Some(Converted::Wall {
                     wallclock: parsed.wallclock,
                     offset: parsed.offset_minutes,
@@ -2441,6 +2438,18 @@ fn conversion_error(text: &str, target: &str) -> DataFusionError {
     EmulatorError::TemporalNotRecognized {
         target,
         text: text.to_string(),
+    }
+    .into()
+}
+
+/// A value that does not match its explicit format model: live answers
+/// `Can't parse '…' as date/time/timestamp with format '…'` under a code per
+/// target type.
+fn format_parse_error(text: &str, target: &'static str, format: String) -> DataFusionError {
+    EmulatorError::TemporalFormatParse {
+        target,
+        text: text.to_string(),
+        format,
     }
     .into()
 }

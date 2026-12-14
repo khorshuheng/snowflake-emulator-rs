@@ -258,16 +258,34 @@ argument wins over the integer-string epoch rule (a digit string parsed with
   format keeps its date part — "The TO_DATE function accepts TIMESTAMP values
   and strings in TIMESTAMP format, but discards the time information" [docs];
 - timestamp: date portion;
-- `VARIANT`: the string inside it, by the string rules above — "If the VARIANT
-  contains a string, a string conversion is performed" [docs] — with a JSON
-  null → NULL and any other document a conversion error. The conversion itself
-  is the JSON layer's `::DATE` cast, which these calls are rewritten into
-  (`docs/semi-structured-types.md`);
 - string that *contains an integer*: interpreted by **magnitude** as
   seconds `< 31536000000`, milliseconds `≥ 31536000000`, microseconds
   `≥ 31536000000000`, nanoseconds `≥ 31536000000000000`, each measured from the
   Unix epoch, and **per row** when a column is involved [docs];
 - NULL → NULL; anything else is a conversion error.
+
+A variant source follows a different rule for each spelling (read off a live
+account):
+
+- `TO_DATE(variant)` and `CAST(variant AS DATE)` are the variant cast. A VARIANT
+  holding a string "is a string conversion" [docs] and follows the VARCHAR rules
+  above; one holding a DATE preserves it; a JSON null → NULL; a JSON number,
+  boolean or container raises `100071 (22000)` `Failed to cast variant value … to
+  DATE`, as does a VARIANT holding a TIME or TIMESTAMP — "Although TO_DATE
+  accepts a TIMESTAMP value, it does not accept a TIMESTAMP value inside a
+  VARIANT" [docs]. Only the one-argument spelling exists: `TO_DATE(variant,
+  format)` is `000939 (22023)` `too many arguments for function … expected 1,
+  got 2`.
+- `DATE(variant[, format])` converts the variant's *text* as a VARCHAR: a JSON
+  string loses its quotes, a JSON number is its digits (so `1` is the epoch
+  string and answers `1970-01-01`), a JSON null → NULL, and a typed variant
+  renders with its default type format. Unreadable text raises `100040 (22007)`
+  `Date '…' is not recognized`; an explicit format that does not match raises
+  `100097 (22007)` `Can't parse '…' as date with format '…'`.
+- `TRY_TO_DATE(variant)` and `TRY_TO_DATE(variant, format)` are refused at
+  compile time with `001065 (22023)` `Function TRY_CAST cannot be used with
+  arguments of types VARIANT and DATE`, the same rule as `TRY_CAST`; cast the
+  variant to `VARCHAR` first for the lenient string conversion.
 
 **`TO_TIME(x[, format])` / `TIME(x)`** → TIME(9) [docs]. Same magnitude rule,
 but the resulting instant is reduced `% 86400` seconds to a time of day
@@ -287,7 +305,10 @@ but the resulting instant is reduced `% 86400` seconds to a time of day
 read and the text as written: `100108 (22007) Time '25:00:00' is not
 recognized`, `100040` for a DATE and `100035` for a TIMESTAMP — whether the text
 arrives as a typed literal, a cast, a `TO_*` call or the implicit cast a date
-function applies. The TIME grammar is `H:M[:S[.f]]`, trimmed, with `AM`/`PM`
+function applies. A value that does not match an explicit format answers a
+similar per-type error — `100097` for a date, `100136` for a time, `100096` for a
+timestamp — `Can't parse '…' as date/time/timestamp with format '…'`. The TIME
+grammar is `H:M[:S[.f]]`, trimmed, with `AM`/`PM`
 honoured, a fraction truncated past the ninth digit, and a component outside
 `00..=23`/`00..=59`/`00..=59` refused rather than renormalised; an all-digit text
 is the epoch rule above. A typed `TIME '…'` is read by this conversion and not by
@@ -501,9 +522,10 @@ TZ [code].
 - A text-to-`DATE` cast reads `DATE_INPUT_FORMAT`'s AUTO grammar: `json_rewrite`
   emits `TO_DATE` for a text literal or a text-typed column, which this pass
   turns into `sf_dt_to_date`. That accepts a one-digit component where Arrow's
-  string-to-date cast does not. A variant operand keeps the JSON cast, and a
-  timestamp operand keeps its own path — `CAST(TIMESTAMP_TZ AS DATE)` still takes
-  the date of the value's own offset.
+  string-to-date cast does not. A variant operand of `DATE(…)` is rewritten to
+  its text (`sf_json_text`) first, while the `TO_DATE(variant)` variant cast
+  keeps the JSON cast, and a timestamp operand keeps its own path —
+  `CAST(TIMESTAMP_TZ AS DATE)` still takes the date of the value's own offset.
 - Anything that returns `TIMESTAMP_TZ` — 2-argument `CONVERT_TIMEZONE` and
   `TO_TIMESTAMP_TZ` — cannot be a plain UDF, because a TZ value is an instant
   *plus* an offset. The projection becomes two columns: the instant through
@@ -588,9 +610,9 @@ Consequences worth knowing:
   cannot hold one), so `INTERVAL '…'` is only ever the right-hand operand of
   date/time arithmetic. See §2.3 for what that arithmetic answers — it is
   implemented, but the literal itself is refused.
-- `VARIANT` inputs to `TO_DATE`/`TO_TIME`/`TO_TIMESTAMP` (the JSON layer owns
-  VARIANT representation; a VARIANT-to-timestamp conversion is a separate
-  boundary).
+- `VARIANT` inputs to `TO_TIME`/`TO_TIMESTAMP` (the JSON layer owns VARIANT
+  representation; a VARIANT-to-timestamp conversion is a separate boundary).
+  The DATE conversions are covered in §2.5.
 - Output formats (§5).
 - `LAST_SUCCESSFUL_SCHEDULED_TIME` / `SCHEDULED_TIME` (task-scheduling context
   functions; there are no tasks in the emulator).

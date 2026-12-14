@@ -1817,6 +1817,10 @@ enum VariantValue {
 struct VariantArgument {
     value: VariantValue,
     raw: String,
+    /// The typed-VARIANT tag, when the stored scalar carried one. The scalar
+    /// casts other than DATE accept the payload as its text; DATE distinguishes
+    /// a VARIANT holding a DATE from one holding a TIME or TIMESTAMP.
+    tag: Option<json::VariantTag>,
 }
 
 impl VariantArgument {
@@ -1858,15 +1862,21 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
         return Ok(Some(VariantArgument {
             value: VariantValue::Text(raw.clone()),
             raw,
+            tag: None,
         }));
     };
+    let mut tag = None;
     let value = match document {
         Value::Null => VariantValue::Null,
         Value::String(text) => match json::split_tagged(&text) {
-            Some((_, payload)) => {
-                let payload = payload.to_string();
-                raw = payload.clone();
-                VariantValue::Text(payload)
+            Some((found, payload)) => {
+                tag = Some(found);
+                // A typed scalar displays with its default format and quotes
+                // the way the JSON string does, which is what live repeats in
+                // `Failed to cast variant value "…" to DATE`.
+                let rendered = json::text_value(&Value::String(text.clone()));
+                raw = serde_json::to_string(&rendered).unwrap_or(rendered);
+                VariantValue::Text(payload.to_string())
             }
             None => VariantValue::Text(json::unescape_user_string(&text)),
         },
@@ -1874,7 +1884,7 @@ fn variant_argument(array: &ArrayRef, row: usize) -> Result<Option<VariantArgume
         Value::Bool(value) => VariantValue::Bool(value),
         Value::Object(_) | Value::Array(_) => VariantValue::Container,
     };
-    Ok(Some(VariantArgument { value, raw }))
+    Ok(Some(VariantArgument { value, raw, tag }))
 }
 
 fn has_variant_tag(value: &Value, wanted: json::VariantTag) -> bool {
@@ -1888,6 +1898,7 @@ fn tagged_scalar_value(payload: &str) -> Option<VariantArgument> {
     Some(VariantArgument {
         value: VariantValue::Text(payload.to_string()),
         raw: payload.to_string(),
+        tag: None,
     })
 }
 
@@ -1975,8 +1986,17 @@ fn boolean_value(argument: &VariantArgument) -> Result<Option<bool>> {
 /// `CAST(variant AS DATE)` — a variant date comes out of a *string*: live
 /// refuses a JSON number (`Failed to cast variant value 1 to DATE`), and the
 /// string is converted by the rules `functions/to_date` states for a VARCHAR,
-/// because a VARIANT containing a string *is* a string conversion.
+/// because a VARIANT containing a string *is* a string conversion. A VARIANT
+/// holding a DATE preserves it; one holding a TIME or TIMESTAMP is refused,
+/// because "TO_DATE accepts a TIMESTAMP value, it does not accept a TIMESTAMP
+/// value inside a VARIANT" [docs: `functions/to_date`].
 fn date_value(argument: &VariantArgument) -> Result<Option<i32>> {
+    if matches!(argument.tag, Some(tag) if tag != json::VariantTag::Date) {
+        return Err(EmulatorError::variant_cast_datafusion(
+            &argument.raw,
+            "DATE",
+        ));
+    }
     if argument.is_number() {
         return Err(EmulatorError::variant_cast_datafusion(
             &argument.raw,
