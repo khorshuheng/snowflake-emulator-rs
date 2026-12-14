@@ -424,14 +424,20 @@ pub(crate) struct OutputMask {
 }
 
 fn output_unsupported(mask: &str, element: &str) -> EmulatorError {
-    EmulatorError::Unsupported(format!(
-        "TO_CHAR format model '{mask}': element '{element}' is not supported \
-         (supported: 9, 0, ., ,, D, G, $, S, MI, FM, TM, TM9, TME)"
-    ))
+    EmulatorError::OutputFormatModel {
+        mask: mask.to_string(),
+        reason: format!(
+            "element '{element}' is not supported \
+             (supported: 9, 0, ., ,, D, G, $, S, MI, FM, TM, TM9, TME)"
+        ),
+    }
 }
 
 fn output_invalid(mask: &str, reason: &str) -> EmulatorError {
-    EmulatorError::Unsupported(format!("TO_CHAR format model '{mask}': {reason}"))
+    EmulatorError::OutputFormatModel {
+        mask: mask.to_string(),
+        reason: reason.to_string(),
+    }
 }
 
 /// Parse a fixed-position numeric output model, or reject it by element.
@@ -581,6 +587,12 @@ pub(crate) fn parse_output_mask(mask: &str) -> Result<OutputMask, EmulatorError>
         return Err(output_unsupported(mask, ","));
     }
     let total_digits = parsed.integer.len() + parsed.fraction.len();
+    if total_digits > 38 {
+        return Err(output_invalid(
+            mask,
+            &format!("too many digits in numeric format: '{mask}'"),
+        ));
+    }
     if let Some((kind, before, sign_fill)) = sign_before_digits {
         let leading = before == 0;
         let trailing = before == total_digits;
@@ -1390,6 +1402,26 @@ mod output_mask_tests {
         ] {
             assert_eq!(render(format, value), expected, "{format} / {value}");
         }
+    }
+
+    #[test]
+    fn models_are_capped_at_thirty_eight_digit_positions() {
+        assert!(parse_output_mask(&"9".repeat(38)).is_ok());
+        let error = parse_output_mask(&"9".repeat(39)).expect_err("39 digits");
+        assert!(
+            error
+                .to_string()
+                .contains("too many digits in numeric format"),
+            "{error}"
+        );
+        let mixed = format!("{}.{}", "9".repeat(20), "9".repeat(19));
+        let error = parse_output_mask(&mixed).expect_err("39 mixed digits");
+        assert!(
+            error
+                .to_string()
+                .contains("too many digits in numeric format"),
+            "{error}"
+        );
     }
 
     #[test]

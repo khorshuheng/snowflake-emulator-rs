@@ -53,6 +53,11 @@ pub enum EmulatorError {
     TextTooLong { value: String },
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
+    /// `100138 (22007)`: a numeric output format model that is malformed, too
+    /// long, or uses an element the fixed-position `TO_CHAR` subset does not
+    /// support. Live names the model and the `FIXED` category.
+    #[error("Bad output format model '{mask}' for FIXED: {reason}")]
+    OutputFormatModel { mask: String, reason: String },
     #[error("NULL result in a non-nullable column")]
     NullInNonNullableColumn,
     #[error("CHECK constraint '{0}' is violated.")]
@@ -407,7 +412,9 @@ impl EmulatorError {
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
             Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
-            Self::TemporalNotRecognized { .. } | Self::TemporalFormatParse { .. } => "22007",
+            Self::TemporalNotRecognized { .. }
+            | Self::TemporalFormatParse { .. }
+            | Self::OutputFormatModel { .. } => "22007",
             Self::VariantCast { .. } => "22000",
             Self::InvalidArgumentTypes { .. } => "42P13",
             Self::InvalidKeyType { .. }
@@ -461,6 +468,7 @@ impl EmulatorError {
             Self::DataFusion(error) if is_too_long(error) => "100078",
             Self::ObjectExistsAs { .. } => "001998",
             Self::Unsupported(_) => "001001",
+            Self::OutputFormatModel { .. } => "100138",
             Self::StatementCount { .. } => "000008",
             Self::NumberOutOfRange(_) => "100046",
             Self::IntegerLiteralOutOfRange(_) => "001067",
@@ -582,6 +590,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::TextTooLong { .. }
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)
+                    | Self::OutputFormatModel { .. }
                     | Self::Unsupported(_) => inner,
                     // Otherwise keep the data-error code but show the cause.
                     other => {

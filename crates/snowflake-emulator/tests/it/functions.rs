@@ -577,7 +577,36 @@ async fn to_char_rejects_an_unsupported_numeric_format_model() {
             Err(error) => error,
         };
         assert!(error.to_string().contains(fragment), "{sql}: {error}");
+        assert_eq!(
+            (error.code(), error.sql_state()),
+            ("100138", "22007"),
+            "{sql}: {error}"
+        );
     }
+    let thirty_eight = format!(
+        "SELECT TO_CHAR(CAST(1 AS NUMBER(38,0)), '{}')",
+        "9".repeat(38)
+    );
+    let result = harness
+        .try_exec(&thirty_eight)
+        .await
+        .unwrap_or_else(|error| panic!("{thirty_eight}: {error}"));
+    assert_eq!(rows(&result)[0][0], format!("{}1", " ".repeat(38)));
+    let thirty_nine = format!(
+        "SELECT TO_CHAR(CAST(1 AS NUMBER(38,0)), '{}')",
+        "9".repeat(39)
+    );
+    let error = match harness.try_exec(&thirty_nine).await {
+        Ok(result) => panic!("39 digits accepted: {:?}", rows(&result)),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("too many digits in numeric format"),
+        "{error}"
+    );
+    assert_eq!((error.code(), error.sql_state()), ("100138", "22007"));
 }
 
 /// A binary value has no picture, only the two encodings; `UTF-8` converts the

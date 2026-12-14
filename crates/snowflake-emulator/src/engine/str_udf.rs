@@ -630,54 +630,84 @@ impl ScalarUDFImpl for StrUdf {
                     // models (`TM`, `TM9`, `TME`) or the fixed-position picture
                     // parsed by `num_format::parse_output_mask`.
                     other if is_numeric(other) => {
-                        let values = numeric_text_column(value)?;
-                        let decimal_scale = match other {
-                            DataType::Decimal128(_, scale) => Some((*scale).max(0) as u32),
-                            _ => None,
-                        };
-                        let decimals = decimal_scale
-                            .and_then(|_| value.as_any().downcast_ref::<Decimal128Array>());
-                        for row in 0..length {
-                            let format = optional_value(&formats, row).unwrap_or(None);
-                            let Some(text_value) =
-                                values.get(row).and_then(|value| value.as_deref())
-                            else {
-                                output.push(None);
-                                continue;
-                            };
-                            let Some(format) = format.filter(|format| !format.is_empty()) else {
-                                output.push(Some(text_value.to_string()));
-                                continue;
-                            };
-                            if let Some(minimal) = super::num_format::TextMinimal::parse(format) {
-                                output.push(match (decimals, decimal_scale) {
-                                    (Some(decimals), Some(scale)) => (!decimals.is_null(row))
-                                        .then(|| minimal.decimal(decimals.value(row), scale)),
-                                    _ => double_value(value, row)
-                                        .map(|number| minimal.double(number)),
-                                });
-                                continue;
+                        let mut cached_mask: Option<(String, super::num_format::OutputMask)> = None;
+                        if matches!(other, DataType::Float32 | DataType::Float64) {
+                            for row in 0..length {
+                                let format = optional_value(&formats, row).unwrap_or(None);
+                                let Some(number) = double_value(value, row) else {
+                                    output.push(None);
+                                    continue;
+                                };
+                                let Some(format) = format.filter(|format| !format.is_empty())
+                                else {
+                                    output.push(Some(double_text(number)));
+                                    continue;
+                                };
+                                if let Some(minimal) = super::num_format::TextMinimal::parse(format)
+                                {
+                                    output.push(Some(minimal.double(number)));
+                                    continue;
+                                }
+                                if !cached_mask
+                                    .as_ref()
+                                    .is_some_and(|(cached, _)| cached == format)
+                                {
+                                    cached_mask = Some((
+                                        format.to_string(),
+                                        super::num_format::parse_output_mask(format)?,
+                                    ));
+                                }
+                                let text = if matches!(other, DataType::Float32) {
+                                    format!("{}", number as f32)
+                                } else {
+                                    format!("{number}")
+                                };
+                                let mask = &cached_mask.as_ref().expect("mask just cached").1;
+                                output.push(Some(mask.render_text(&text)));
                             }
-                            let mask = super::num_format::parse_output_mask(format)
-                                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-                            let text = match other {
-                                DataType::Float64 => {
-                                    let numbers = value
-                                        .as_any()
-                                        .downcast_ref::<Float64Array>()
-                                        .ok_or_else(|| type_error(value))?;
-                                    format!("{}", numbers.value(row))
-                                }
-                                DataType::Float32 => {
-                                    let numbers = value
-                                        .as_any()
-                                        .downcast_ref::<Float32Array>()
-                                        .ok_or_else(|| type_error(value))?;
-                                    format!("{}", numbers.value(row))
-                                }
-                                _ => text_value.to_string(),
+                        } else {
+                            let values = numeric_text_column(value)?;
+                            let decimal_scale = match other {
+                                DataType::Decimal128(_, scale) => Some((*scale).max(0) as u32),
+                                _ => None,
                             };
-                            output.push(Some(mask.render_text(&text)));
+                            let decimals = decimal_scale
+                                .and_then(|_| value.as_any().downcast_ref::<Decimal128Array>());
+                            for row in 0..length {
+                                let format = optional_value(&formats, row).unwrap_or(None);
+                                let Some(text_value) =
+                                    values.get(row).and_then(|value| value.as_deref())
+                                else {
+                                    output.push(None);
+                                    continue;
+                                };
+                                let Some(format) = format.filter(|format| !format.is_empty())
+                                else {
+                                    output.push(Some(text_value.to_string()));
+                                    continue;
+                                };
+                                if let Some(minimal) = super::num_format::TextMinimal::parse(format)
+                                {
+                                    output.push(match (decimals, decimal_scale) {
+                                        (Some(decimals), Some(scale)) => (!decimals.is_null(row))
+                                            .then(|| minimal.decimal(decimals.value(row), scale)),
+                                        _ => double_value(value, row)
+                                            .map(|number| minimal.double(number)),
+                                    });
+                                    continue;
+                                }
+                                if !cached_mask
+                                    .as_ref()
+                                    .is_some_and(|(cached, _)| cached == format)
+                                {
+                                    cached_mask = Some((
+                                        format.to_string(),
+                                        super::num_format::parse_output_mask(format)?,
+                                    ));
+                                }
+                                let mask = &cached_mask.as_ref().expect("mask just cached").1;
+                                output.push(Some(mask.render_text(text_value)));
+                            }
                         }
                     }
                     other => {
