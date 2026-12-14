@@ -1112,7 +1112,13 @@ impl TableProvider for SnowflakeTable {
                 builder = builder.with_predicate(predicate);
             }
             for (column, expression) in assignments {
-                builder = builder.with_update(column, expression);
+                // Delta parses a string key as a possibly-qualified name, which
+                // splits a quoted column key containing a dot; pass the
+                // unqualified `Column` directly.
+                builder = builder.with_update(
+                    datafusion::common::Column::new_unqualified(column),
+                    expression,
+                );
             }
             let (committed, metrics) = builder.await.map_err(DataFusionError::from)?;
             table_provider.remember_after_write(committed);

@@ -33,7 +33,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{Expr as LogicalExpr, col, lit};
+use datafusion::logical_expr::{Expr as LogicalExpr, lit};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, TableFactor, TableWithJoins, Update, UpdateTableFromKind,
 };
@@ -316,10 +316,12 @@ pub async fn rows_to_update(
         let mut filter = lit(true);
         // A `NULL` current value needs `IS NULL`; equality covers the rest.
         for (column, value) in identity_columns.iter().zip(group.current.iter()) {
+            let column =
+                LogicalExpr::Column(datafusion::common::Column::new_unqualified(column.clone()));
             let matches = if value.is_null() {
-                col(column.as_str()).is_null()
+                column.is_null()
             } else {
-                col(column.as_str()).eq(LogicalExpr::Literal(value.clone(), None))
+                column.eq(LogicalExpr::Literal(value.clone(), None))
             };
             filter = filter.and(matches);
         }

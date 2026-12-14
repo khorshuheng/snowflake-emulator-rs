@@ -2482,3 +2482,39 @@ async fn timestamp_tz_collision_columns_keep_their_generated_keys_parseable() {
         vec!["a.b".to_string()]
     );
 }
+
+/// A quoted column name can contain a dot, and the engine's generated row
+/// identity and update expressions must name the unqualified column directly
+/// rather than letting `col()` parse the key as a qualified name.
+#[tokio::test]
+async fn update_and_delete_reach_a_quoted_column_whose_name_has_a_dot() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE dot_tgt (\"a.b\" INTEGER)").await;
+    exec(&mut h, "CREATE TABLE dot_src (x INTEGER, y INTEGER)").await;
+    exec(&mut h, "INSERT INTO dot_tgt VALUES (1)").await;
+    exec(&mut h, "INSERT INTO dot_src VALUES (1, 10), (2, 20)").await;
+
+    exec(
+        &mut h,
+        "UPDATE dot_tgt SET \"a.b\" = s.y FROM dot_src s WHERE \"a.b\" = s.x",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT \"a.b\" FROM dot_tgt").await,
+        vec![vec!["10".to_string()]]
+    );
+
+    exec(
+        &mut h,
+        "DELETE FROM dot_tgt WHERE \"a.b\" IN (SELECT y FROM dot_src)",
+    )
+    .await;
+    assert!(exec(&mut h, "SELECT \"a.b\" FROM dot_tgt").await.is_empty());
+
+    exec(&mut h, "INSERT INTO dot_tgt VALUES (7)").await;
+    exec(&mut h, "UPDATE dot_tgt SET \"a.b\" = 9").await;
+    assert_eq!(
+        exec(&mut h, "SELECT \"a.b\" FROM dot_tgt").await,
+        vec![vec!["9".to_string()]]
+    );
+}
