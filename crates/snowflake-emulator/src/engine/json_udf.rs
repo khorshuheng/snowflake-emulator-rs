@@ -239,9 +239,14 @@ impl JsonFunction {
 /// `ARRAY`; `TO_OBJECT` returns `OBJECT`.
 pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
     use crate::model::types::SnowflakeType;
+    let number = || SnowflakeType::Number {
+        precision: crate::model::types::MAX_PRECISION,
+        scale: 0,
+    };
     Some(match name.to_ascii_lowercase().as_str() {
         "parse_json" | "try_parse_json" | "to_variant" | "sf_json_get" | "sf_json_canon"
-        | "strip_null_value" | "get" | "get_path" | "get_ignore_case" => SnowflakeType::Variant,
+        | "strip_null_value" | "get" | "get_path" | "get_ignore_case" | "sf_flat_value"
+        | "sf_flat_this" => SnowflakeType::Variant,
         "object_construct"
         | "object_construct_keep_null"
         | "object_insert"
@@ -251,19 +256,35 @@ pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
         | "to_object"
         | "as_object"
         | "sf_json_object" => SnowflakeType::Object,
-        "object_keys" | "to_array" | "as_array" | "sf_json_array" => SnowflakeType::Array,
-        "sf_flat_value" | "sf_flat_this" => SnowflakeType::Variant,
-        "sf_flat_seq" | "sf_flat_index" => SnowflakeType::Integer,
-        "sf_flat_key" | "sf_flat_path" => SnowflakeType::Text { length: None },
-        "as_varchar" | "as_char" => SnowflakeType::Text { length: None },
-        "as_date" => SnowflakeType::Date,
-        "as_time" => SnowflakeType::Time { precision: 9 },
+        "object_keys" | "to_array" | "as_array" | "sf_json_array" | "flatten_list"
+        | "sf_flatten_list" => SnowflakeType::Array,
+        "sf_flat_seq"
+        | "sf_flat_index"
+        | "sf_cast_integer"
+        | "sf_try_cast_integer"
+        | "as_integer" => SnowflakeType::Integer,
+        "sf_cast_number" | "sf_cast_decimal" | "sf_try_cast_number" | "sf_try_cast_decimal" => {
+            number()
+        }
+        "sf_cast_double" | "sf_try_cast_double" | "as_double" | "as_real" => SnowflakeType::Float,
+        "sf_flat_key" | "sf_flat_path" | "as_varchar" | "as_char" | "to_json" | "typeof"
+        | "sf_json_text" | "sf_json_sort_key" | "check_json" => {
+            SnowflakeType::Text { length: None }
+        }
+        "as_date" | "sf_cast_date" | "sf_try_cast_date" => SnowflakeType::Date,
+        "as_time" | "sf_cast_time" | "sf_try_cast_time" => SnowflakeType::Time { precision: 9 },
         "as_timestamp_ntz" => SnowflakeType::TimestampNtz { precision: 9 },
+        "sf_cast_timestamp" | "sf_try_cast_timestamp" => {
+            SnowflakeType::TimestampNtz { precision: 6 }
+        }
         "as_timestamp_ltz" => SnowflakeType::TimestampLtz { precision: 9 },
         "as_timestamp_tz" => SnowflakeType::TimestampTz { precision: 9 },
         "as_binary" => SnowflakeType::Binary { length: None },
-        "is_date" | "is_date_value" | "is_time" | "is_timestamp_ntz" | "is_timestamp_ltz"
-        | "is_timestamp_tz" | "is_binary" | "is_char" => SnowflakeType::Boolean,
+        "sf_cast_boolean" | "sf_try_cast_boolean" | "as_boolean" => SnowflakeType::Boolean,
+        "is_object" | "is_array" | "is_null_value" | "is_varchar" | "is_char" | "is_number"
+        | "is_integer" | "is_decimal" | "is_double" | "is_boolean" | "is_date"
+        | "is_date_value" | "is_time" | "is_timestamp_ntz" | "is_timestamp_ltz"
+        | "is_timestamp_tz" | "is_binary" | "sf_json_eq" => SnowflakeType::Boolean,
         _ => return None,
     })
 }

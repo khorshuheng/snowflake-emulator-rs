@@ -283,7 +283,14 @@ impl SnowflakeType {
             }
             "real" => Self::Float,
             "text" => Self::Text {
-                length: column.length,
+                // An unknown expression length is `VARCHAR(134217728)` on the
+                // wire, but a stored CTAS/view column keeps the 16 MB default.
+                length: match column.length {
+                    Some(MAX_VARCHAR_LENGTH) if column.computed_text_length => {
+                        Some(DEFAULT_VARCHAR_LENGTH)
+                    }
+                    other => other,
+                },
             },
             "binary" => Self::Binary {
                 length: column.length,
@@ -714,6 +721,9 @@ pub struct DeclaredColumn {
     /// Set for the placeholder type of a `CREATE TABLE t (a, b) AS SELECT ...`
     /// column list, which takes its type from the query.
     pub inferred_type: bool,
+    /// True when the text length was synthesized for a computed expression
+    /// (`VARCHAR(134217728)`) rather than declared by a column or cast.
+    pub computed_text_length: bool,
 }
 
 impl Default for DeclaredColumn {
@@ -733,6 +743,7 @@ impl Default for DeclaredColumn {
             check_sql: None,
             references: None,
             inferred_type: false,
+            computed_text_length: false,
         }
     }
 }
@@ -744,6 +755,15 @@ impl DeclaredColumn {
             snowflake_type,
             ..Default::default()
         }
+    }
+
+    /// A computed expression's declared type. Its text length is the wire
+    /// maximum when unknown, but a `CREATE TABLE AS SELECT` column keeps the
+    /// 16 MB DDL default.
+    pub fn expression(name: impl Into<String>, snowflake_type: SnowflakeType) -> Self {
+        let mut column = Self::new(name, snowflake_type);
+        column.computed_text_length = true;
+        column
     }
 
     /// Snowflake-visible column name.
@@ -811,6 +831,9 @@ pub struct ResultColumn {
     pub precision: Option<u8>,
     pub scale: u8,
     pub length: Option<u64>,
+    /// True when `length` is the wire maximum synthesized for a computed text
+    /// expression, rather than a declared `VARCHAR(n)`.
+    pub computed_text_length: bool,
     pub nullable: bool,
     pub arrow_type: DataType,
 }
@@ -829,6 +852,7 @@ impl ResultColumn {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         ) {
             column.length = Some(MAX_VARCHAR_LENGTH);
+            column.computed_text_length = true;
         }
         column
     }
@@ -886,6 +910,7 @@ impl ResultColumn {
             precision,
             scale,
             length,
+            computed_text_length: false,
             nullable,
             arrow_type: data_type.clone(),
         }
@@ -898,6 +923,7 @@ impl ResultColumn {
             precision: Some(MAX_PRECISION),
             scale: 0,
             length: None,
+            computed_text_length: false,
             nullable: false,
             arrow_type: DataType::UInt64,
         }
@@ -929,6 +955,7 @@ impl ResultColumn {
                 SnowflakeType::Text { length: None } => Some(DEFAULT_VARCHAR_LENGTH),
                 other => other.length(),
             },
+            computed_text_length: column.computed_text_length,
             nullable: column.nullable,
             arrow_type: column.snowflake_type.arrow_type(),
         }

@@ -356,7 +356,10 @@ reports the 128 MB maximum (`VARCHAR(134217728)`), and a bounded `VARCHAR(n)` /
 
 `SnowflakeType::Text { length }` is preserved through DDL, `DESCRIBE` and
 `INFORMATION_SCHEMA`, and writes enforce a declared length with `100078` rather
-than truncating.
+than truncating. A computed expression's wire maximum does not become a stored
+column width: `CREATE TABLE … AS SELECT` and view column declarations keep the
+16 MB default unless the query names an explicit `VARCHAR(n)` or the source is
+a declared column that carries its own length.
 
 ## 6. Deviations from Snowflake
 

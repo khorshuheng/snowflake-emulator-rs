@@ -444,6 +444,19 @@ pub(crate) fn truth_values(
 }
 
 /// The BOOLEAN values of an array, for the conversions that only ever see a
+/// The Snowflake result type of a boolean function, for AST-level expression
+/// typing. Both the SQL spelling and the internal `sf_bool_*` name are covered.
+pub(crate) fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
+    use crate::model::types::SnowflakeType;
+    Some(match name.to_ascii_lowercase().as_str() {
+        "sf_bool_and" | "sf_bool_or" | "sf_bool_xor" | "sf_bool_not" | "sf_bool_coerce"
+        | "booland" | "boolor" | "boolxor" | "boolnot" => SnowflakeType::Boolean,
+        "sf_bool_text" => SnowflakeType::Text { length: None },
+        "sf_bool_to_integer" => SnowflakeType::Integer,
+        _ => return None,
+    })
+}
+
 /// BOOLEAN (`sf_bool_text`, `sf_bool_to_integer`).
 fn boolean_values(array: &ArrayRef) -> Result<Vec<Option<bool>>> {
     if matches!(array.data_type(), DataType::Null) {

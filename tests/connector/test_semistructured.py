@@ -729,3 +729,25 @@ def test_result_rendering_indents_documents_but_not_scalars(connection):
             "[\n  1,\n  2\n]",
         )
     ]
+
+
+def test_variant_case_resolves_json_cast_and_scalar_function_branches(connection):
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE TABLE case_branches (b BOOLEAN, v VARIANT, n NUMBER)")
+    cursor.execute(
+        "INSERT INTO case_branches SELECT TRUE, "
+        "PARSE_JSON('{\"name\":\"a\",\"other\":\"b\",\"num\":3,\"flag\":true}'), 4"
+    )
+    cursor.execute(
+        "SELECT CASE WHEN b THEN v:name ELSE v:num::NUMBER END, "
+        "CASE WHEN b THEN v:other ELSE v:name::VARCHAR END, "
+        "CASE WHEN b THEN v:name ELSE SQRT(n) END, "
+        "CASE WHEN b THEN v:flag ELSE BOOLAND(1, 1) END FROM case_branches"
+    )
+    assert [column.type_code for column in cursor.description] == [
+        VARIANT,
+        2,  # TEXT: VARIANT + VARCHAR resolves to VARCHAR
+        VARIANT,
+        VARIANT,
+    ]
+    assert cursor.fetchall() == [('"a"', "b", '"a"', "true")]

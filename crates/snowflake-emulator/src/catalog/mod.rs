@@ -271,6 +271,7 @@ impl SidecarColumn {
             check_sql: self.check_sql,
             references: self.references,
             inferred_type: self.inferred_type,
+            computed_text_length: false,
         })
     }
 }
