@@ -310,6 +310,11 @@ impl Engine {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
         };
+        // A string cast the AST could not see — a VARCHAR column's type is only
+        // known after planning — takes Snowflake's number grammar through the
+        // same UDF a literal cast is rewritten to.
+        let plan = num_rewrite::rewrite_plan(frame.logical_plan().clone())?;
+        let frame = DataFrame::new(session.context.state(), plan);
         let columns = if kind.is_dml() {
             Vec::new()
         } else {

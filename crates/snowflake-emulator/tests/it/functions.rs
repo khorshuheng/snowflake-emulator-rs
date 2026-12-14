@@ -2489,6 +2489,79 @@ async fn numeric_conversion_errors_split_recognized_from_out_of_range() {
     }
 }
 
+/// A `VARCHAR` column cast to a fixed-point type takes the same grammar as a
+/// string literal: the column's type is only known after planning, so the
+/// rewrite happens on the plan rather than the AST.
+#[tokio::test]
+async fn varchar_column_casts_use_the_number_grammar() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT c::NUMBER(10,2) FROM (VALUES ('1e3')) t(c)",
+                "1000.00",
+            ),
+            (
+                "SELECT c::NUMBER FROM (VALUES (' 1e10 ')) t(c)",
+                "10000000000",
+            ),
+            ("SELECT c::INT FROM (VALUES ('1.6')) t(c)", "2"),
+            ("SELECT c::NUMBER(2,0) FROM (VALUES ('2.5')) t(c)", "3"),
+            (
+                "SELECT c::NUMBER FROM (VALUES ('1e3')) t(c) WHERE c::NUMBER = 1000",
+                "1000",
+            ),
+            (
+                "SELECT x FROM (SELECT c::NUMBER(10,2) AS x FROM (VALUES ('1e3')) t(c)) s",
+                "1000.00",
+            ),
+        ],
+    )
+    .await;
+    // The rewritten expression keeps the projection's declared type and name.
+    for (sql, name, precision, scale) in [
+        (
+            "SELECT c::NUMBER(10,2) AS n FROM (VALUES ('1e3')) t(c)",
+            "N",
+            10,
+            2,
+        ),
+        ("SELECT c::INT AS n FROM (VALUES ('1.6')) t(c)", "N", 38, 0),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec![name.to_string()], "{sql}");
+        let column = &result.columns[0];
+        assert_eq!(column.wire_type, "fixed", "{sql}");
+        assert_eq!(column.precision, Some(precision), "{sql}");
+        assert_eq!(column.scale, scale, "{sql}");
+    }
+    for (sql, code, message) in [
+        (
+            "SELECT c::NUMBER(38,0) FROM (VALUES ('1e38')) t(c)",
+            "100039",
+            "Numeric value '1e38' is out of range",
+        ),
+        (
+            "SELECT c::NUMBER FROM (VALUES ('1e39')) t(c)",
+            "100038",
+            "Numeric value '1e39' is not recognized",
+        ),
+        (
+            "SELECT c::NUMBER(38,5) FROM (VALUES ('1e38')) t(c)",
+            "100038",
+            "Numeric value '1e38' is not recognized",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+}
+
 /// `ZEROIFNULL`/`NULLIFZERO`: `0` for a NULL and the value itself otherwise,
 /// keeping the argument's own type.
 ///
