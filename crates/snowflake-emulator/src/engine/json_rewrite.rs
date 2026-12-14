@@ -275,6 +275,10 @@ impl VisitorMut for JsonVisitor<'_> {
                 self.error = Some(error);
                 return ControlFlow::Break(());
             }
+            if let Err(error) = check_date_variant_arguments(&name, function, self.context) {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
         }
         // A window's or `WITHIN GROUP`'s ordering is the same VARIANT order as a
         // top-level `ORDER BY`, so it takes the same key.
@@ -436,14 +440,24 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 .last()
                 .and_then(|part| part.as_ident())
                 .map(|ident| ident.value.clone())?;
-            // `TO_VARCHAR(variant)` / `TO_CHAR(variant)` is the value's *text*
-            // form, which is what `variant::VARCHAR` gives: a JSON string loses
-            // its quotes and a JSON null is SQL NULL. Without this the string
-            // layer sees the stored document text and answers `"a"` / `null`.
-            if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "TO_VARCHAR" | "TO_CHAR" | "TO_TEXT"
-            ) && let Some(rewritten) = text_of_variant_argument(function, context)
+            // `TO_VARCHAR(variant[, format])` / `TO_CHAR(variant)` is the
+            // value's *text* form, which is what `variant::VARCHAR` gives: a
+            // JSON string loses its quotes and a JSON null is SQL NULL. Without
+            // this the string layer sees the stored document text and answers
+            // `"a"` / `null`.
+            let uppercase = name.to_ascii_uppercase();
+            if matches!(uppercase.as_str(), "TO_VARCHAR" | "TO_CHAR" | "TO_TEXT")
+                && let Some(rewritten) = text_of_variant_argument(function, context)
+            {
+                return Some(rewritten);
+            }
+            // `DATE(variant[, format])` converts the variant's *text*, unlike
+            // `TO_DATE(variant)`: live answers `1970-01-01` for the JSON number
+            // `1` and `100040 Date '…' is not recognized` for unreadable text,
+            // which are the VARCHAR rules. Wrapping only the value argument
+            // leaves an explicit format in place for the date/time layer.
+            if uppercase == "DATE"
+                && let Some(rewritten) = text_of_variant_argument(function, context)
             {
                 return Some(rewritten);
             }
@@ -993,9 +1007,9 @@ fn is_text_cast(data_type: &SqlDataType) -> bool {
     )
 }
 
-/// `true` when the expression is known to produce a semi-structured value:
-/// a declared column of one of the three types, or a JSON function.
-/// `TO_VARCHAR(variant[, format])` → the same call over `sf_json_text(variant)`.
+/// The variant argument as its text: `TO_VARCHAR(variant[, format])`,
+/// `TO_CHAR(variant)` and `DATE(variant[, format])` all become the same call
+/// over `sf_json_text(variant)`.
 ///
 /// A format model is kept in place: only the value argument becomes text.
 fn text_of_variant_argument(
@@ -1022,23 +1036,22 @@ fn text_of_variant_argument(
     Some(Expr::Function(rewritten))
 }
 
-/// `TO_DATE(variant)` / `DATE(variant)` / `TRY_TO_DATE(variant)` → the variant
-/// cast to `DATE`, which is the same conversion.
+/// `TO_DATE(variant)` → the variant cast to `DATE`, which is the same
+/// conversion as `variant::DATE`.
 ///
-/// `functions/to_date` states a format only for a string expression, and what a
-/// format would mean for a variant is unstated, so only the one-argument form is
-/// rewritten. `TRY_TO_DATE` keeps its tolerance: a value that cannot be
-/// converted is NULL rather than an error.
+/// `functions/to_date` lists the format only on the string spelling, and live
+/// agrees at compile time: `TO_DATE(variant, format)` is `000939 too many
+/// arguments … expected 1, got 2`. `DATE(variant[, format])` is the other
+/// spelling and converts the variant's text instead (handled above);
+/// `TRY_TO_DATE(variant)` is refused by [`check_date_variant_arguments`].
 fn date_of_variant_argument(
     function: &datafusion::sql::sqlparser::ast::Function,
     context: &JsonContext,
 ) -> Option<Expr> {
     let name = function.name.0.last()?.as_ident()?;
-    let conversion = match name.value.to_ascii_uppercase().as_str() {
-        "TO_DATE" | "DATE" => "sf_cast_date",
-        "TRY_TO_DATE" => "sf_try_cast_date",
-        _ => return None,
-    };
+    if !name.value.eq_ignore_ascii_case("TO_DATE") {
+        return None;
+    }
     let FunctionArguments::List(list) = &function.args else {
         return None;
     };
@@ -1048,7 +1061,72 @@ fn date_of_variant_argument(
     if !is_variant_expression(value, context) {
         return None;
     }
-    Some(json_udf_expr(conversion, vec![value.clone()]))
+    Some(json_udf_expr("sf_cast_date", vec![value.clone()]))
+}
+
+/// The compile-time rules for a VARIANT argument to the date spellings.
+///
+/// Live (10.44.101) separates the three names:
+///
+/// * `TO_DATE(variant)` takes one argument; a format is `000939 (22023) too
+///   many arguments for function […] expected 1, got 2` (a third argument is
+///   reported against the two-argument maximum).
+/// * `TRY_TO_DATE` is backed by `TRY_CAST`, which rejects every VARIANT source
+///   with `001065 Function TRY_CAST cannot be used with arguments of types
+///   VARIANT and DATE`; casting the variant to `VARCHAR` first is accepted.
+/// * `DATE(variant[, format])` is the text spelling and is left to the rewrite.
+fn check_date_variant_arguments(
+    name: &str,
+    function: &datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) -> Result<(), EmulatorError> {
+    let uppercase = name.to_ascii_uppercase();
+    if !matches!(uppercase.as_str(), "TO_DATE" | "DATE" | "TRY_TO_DATE") {
+        return Ok(());
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return Ok(());
+    };
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) = list.args.first() else {
+        return Ok(());
+    };
+    if !is_variant_expression(value, context) {
+        return Ok(());
+    }
+    let count = list.args.len();
+    let too_many = |expected: usize| EmulatorError::Compile {
+        code: "000939",
+        sql_state: "22023",
+        message: format!(
+            "too many arguments for function [{}] expected {expected}, got {count}",
+            function
+        ),
+    };
+    match uppercase.as_str() {
+        "TO_DATE" => match count {
+            1 => Ok(()),
+            2 => Err(too_many(1)),
+            _ => Err(too_many(2)),
+        },
+        "DATE" => {
+            if count > 2 {
+                Err(too_many(2))
+            } else {
+                Ok(())
+            }
+        }
+        "TRY_TO_DATE" => {
+            if count > 2 {
+                Err(too_many(2))
+            } else {
+                Err(EmulatorError::UnsupportedTryCast {
+                    from: "VARIANT".to_string(),
+                    to: "DATE".to_string(),
+                })
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `OBJECT_CONSTRUCT`'s key arguments must be `VARCHAR`.

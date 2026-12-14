@@ -531,13 +531,14 @@ async fn to_char_rejects_an_unsupported_binary_format() {
     }
 }
 
-/// A VARIANT converts to DATE through the string inside it: "For a VARIANT
-/// expression: If the VARIANT contains a string, a string conversion is
-/// performed" [docs: `functions/to_date`], and a string conversion accepts a
-/// timestamp and keeps its date part. `TRY_CAST` is not a variant conversion:
-/// `functions/try_cast` limits it to string expressions, and live refuses a
-/// VARIANT source with 001065; `TRY_TO_DATE` is the tonic spelling that answers
-/// NULL instead of raising.
+/// A VARIANT converts to DATE by two different rules, measured live:
+/// `TO_DATE(<variant>)` and `CAST(<variant> AS DATE)` are the variant cast —
+/// a string inside it "is a string conversion" [docs: `functions/to_date`], a
+/// DATE is preserved, a JSON null is NULL and everything else raises `100071` —
+/// while `DATE(<variant>[, format])` converts the variant's *text* as a VARCHAR
+/// (a JSON number `1` is the epoch string, unreadable text is `100040`).
+/// `TO_DATE(<variant>, format)` is `000939`, and `TRY_TO_DATE` is backed by
+/// `TRY_CAST`, which refuses every VARIANT source with `001065`.
 const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
     ("SELECT '2030-01-01 00:00:00'::DATE", "2030-01-01"),
     (
@@ -554,30 +555,122 @@ const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
     ),
     ("SELECT DATE(PARSE_JSON('\"2030-01-01\"'))", "2030-01-01"),
     (
-        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
+        "SELECT DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
         "2030-01-01",
     ),
+    (
+        "SELECT DATE(PARSE_JSON('\"20300102\"'), 'YYYYMMDD')",
+        "2030-01-02",
+    ),
+    (
+        "SELECT DATE(PARSE_JSON('\"2030/01/02\"'), 'YYYY/MM/DD')",
+        "2030-01-02",
+    ),
+    (
+        "SELECT DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'), 'YYYY-MM-DD HH24:MI:SS')",
+        "2030-01-01",
+    ),
+    // The text of a JSON number is a digit string, so it reads as an epoch.
+    ("SELECT DATE(PARSE_JSON('1'))", "1970-01-01"),
+    ("SELECT DATE(PARSE_JSON('31536000'))", "1971-01-01"),
     // A string holding an integer is an epoch reading, as it is for a VARCHAR.
     (
         "SELECT CAST(PARSE_JSON('\"31536000\"') AS DATE)",
         "1971-01-01",
     ),
-    // A value that cannot be converted is NULL for the `TRY_` spelling and an
-    // error for the strict one; a JSON null is SQL NULL either way.
-    ("SELECT TRY_TO_DATE(PARSE_JSON('\"not a date\"'))", ""),
     ("SELECT CAST(PARSE_JSON('null') AS DATE)", ""),
-    // A JSON number is not a date: only a string is a documented reading
-    // inside a VARIANT.
+    // A typed VARIANT: DATE is preserved; a TIMESTAMP or TIME inside a VARIANT is
+    // not accepted by the variant cast, but `DATE(...)` reads its text.
+    (
+        "SELECT TO_DATE(TO_VARIANT(TO_DATE('2030-01-02')))",
+        "2030-01-02",
+    ),
+    (
+        "SELECT CAST(TO_VARIANT(TO_DATE('2030-01-02')) AS DATE)",
+        "2030-01-02",
+    ),
+    (
+        "SELECT DATE(TO_VARIANT(TO_DATE('2030-01-02')), 'YYYY-MM-DD')",
+        "2030-01-02",
+    ),
+    (
+        "SELECT DATE(TO_VARIANT(TO_TIMESTAMP('2030-01-02 03:04:05')))",
+        "2030-01-02",
+    ),
+    (
+        "SELECT DATE(TO_VARIANT(TO_TIMESTAMP('2030-01-02 03:04:05')), 'YYYY-MM-DD HH24:MI:SS.FF3')",
+        "2030-01-02",
+    ),
+    // A string that is not a source VARIANT is still a string conversion, so
+    // the `TRY_` spelling works once the variant is cast to VARCHAR.
+    (
+        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01\"')::VARCHAR, 'YYYY-MM-DD')",
+        "2030-01-01",
+    ),
 ];
 
 #[tokio::test]
 async fn variant_to_date() {
     let mut harness = harness().await;
     check(&mut harness, VARIANT_TO_DATE_CASES).await;
-    // Live refuses every variant-source TRY_CAST at compile time; `TRY_TO_DATE`
-    // is the conversion that answers NULL.
+    // `TO_DATE(variant, format)` has no matching overload: the variant spelling
+    // takes one argument, so live reports `000939 expected 1, got 2`.
     for sql in [
+        "SELECT TO_DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY-MM-DD')",
+        "SELECT TO_DATE(TO_VARIANT(TO_DATE('2030-01-02')), 'YYYY-MM-DD')",
+        "SELECT TO_DATE(x, 'YYYY-MM-DD') FROM (SELECT PARSE_JSON('\"2030-01-01\"') AS x)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "000939", "{sql}: {error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("too many arguments for function"),
+            "{sql}: {message}"
+        );
+        assert!(message.contains("expected 1, got 2"), "{sql}: {message}");
+    }
+    // A third argument exceeds every overload: live reports the two-argument
+    // maximum instead.
+    for sql in [
+        "SELECT TO_DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY-MM-DD', 'x')",
+        "SELECT DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY-MM-DD', 'x')",
+        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY-MM-DD', 'x')",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "000939", "{sql}: {error}");
+        assert!(
+            error.to_string().contains("expected 2, got 3"),
+            "{sql}: {error}"
+        );
+    }
+    // `TRY_TO_DATE` is `TRY_CAST` in Snowflake: every VARIANT source is refused
+    // at compile time, with or without a format.
+    for sql in [
+        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
+        "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY-MM-DD')",
+        "SELECT TRY_TO_DATE(TO_VARIANT(TO_DATE('2030-01-02')), 'YYYY-MM-DD')",
+        "SELECT TRY_TO_DATE(NULL::VARIANT, 'YYYY-MM-DD')",
         "SELECT TRY_CAST(PARSE_JSON('\"2030-01-01\"') AS DATE)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "001065", "{sql}: {error}");
+        assert!(
+            error.to_string().contains(
+                "Function TRY_CAST cannot be used with arguments of types VARIANT and DATE"
+            ),
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
         "SELECT TRY_CAST(PARSE_JSON('\"1\"') AS NUMBER)",
         "SELECT TRY_CAST(PARSE_JSON('1') AS BOOLEAN)",
         "SELECT TRY_CAST(PARSE_JSON('[1]') AS ARRAY)",
@@ -588,6 +681,61 @@ async fn variant_to_date() {
             .expect_err(&format!("{sql} should fail"));
         assert_eq!(error.code(), "001065", "{sql}: {error}");
         assert!(error.to_string().contains("VARIANT"), "{sql}: {error}");
+    }
+    // The text spelling reports its string-conversion failures, not `100071`.
+    for (sql, code, message) in [
+        (
+            "SELECT DATE(PARSE_JSON('\"not a date\"'))",
+            "100040",
+            "Date 'not a date' is not recognized",
+        ),
+        (
+            "SELECT DATE(PARSE_JSON('1.5'))",
+            "100040",
+            "Date '1.5' is not recognized",
+        ),
+        (
+            "SELECT DATE(PARSE_JSON('{\"a\":1}'))",
+            "100040",
+            "Date '{\"a\":1}' is not recognized",
+        ),
+        (
+            "SELECT DATE(TO_VARIANT(TO_TIME('03:04:05')))",
+            "100040",
+            "Date '03:04:05' is not recognized",
+        ),
+        (
+            "SELECT DATE(PARSE_JSON('\"2030-01-01\"'), 'YYYY/MM/DD')",
+            "100097",
+            "Can't parse '2030-01-01' as date with format 'YYYY/MM/DD'",
+        ),
+        (
+            "SELECT TO_DATE(PARSE_JSON('\"not a date\"'))",
+            "100071",
+            "Failed to cast variant value \"not a date\" to DATE",
+        ),
+        (
+            "SELECT CAST(PARSE_JSON('\"not a date\"') AS DATE)",
+            "100071",
+            "Failed to cast variant value \"not a date\" to DATE",
+        ),
+        (
+            "SELECT TO_DATE(TO_VARIANT(TO_TIMESTAMP('2030-01-02 03:04:05')))",
+            "100071",
+            "Failed to cast variant value \"2030-01-02 03:04:05.000\" to DATE",
+        ),
+        (
+            "SELECT CAST(TO_VARIANT(TO_TIME('03:04:05')) AS DATE)",
+            "100071",
+            "Failed to cast variant value \"03:04:05\" to DATE",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
     }
 }
 
@@ -1579,7 +1727,7 @@ async fn a_varchar_argument_follows_the_session_timestamp_format() {
         .await
         .expect_err("a date-only string is not a TIMESTAMP under this format");
     assert!(
-        error.to_string().contains("as TIMESTAMP with format"),
+        error.to_string().contains("as timestamp with format"),
         "{error}"
     );
     // The date format is a different family and does not describe this read.
@@ -1791,7 +1939,7 @@ async fn convert_timezone_varchar_follows_the_session_timestamp_format() {
             .await
             .expect_err(&format!("{sql} should fail under the session format"));
         assert!(
-            error.to_string().contains("as TIMESTAMP with format"),
+            error.to_string().contains("as timestamp with format"),
             "{sql}: {error}"
         );
     }
