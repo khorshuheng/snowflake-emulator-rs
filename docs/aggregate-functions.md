@@ -182,7 +182,7 @@ because live accepts an `ORDER BY` whenever the frame is the whole partition:
 | Frame rule | Code |
 |---|---|
 | Explicit frame with no `ORDER BY` | `002305 (42601) Window frame requires an ORDER BY clause.` |
-| Invalid bounds, including `UNBOUNDED FOLLOWING` as the start bound or an end before the start | `002309 (42601) Invalid window frame` |
+| Invalid bounds, including `UNBOUNDED FOLLOWING` as the start bound, an end before the start, or a non-integer `ROWS` offset | `002309 (42601) Invalid window frame` |
 | `DISTINCT` with an order or a frame other than the whole-partition `ROWS` frame | `002336 (42601) distinct cannot be used with a window frame or an order.` |
 | Cumulative or sliding frame over a whole-frame-only aggregate | `002303 (0A000) Cumulative/Sliding window frame unsupported for function X` |
 | `WITHIN GROUP` alongside an `OVER (ORDER BY …)` on a frame-supporting aggregate, unless the frame is the whole-partition `ROWS` frame | `010059 (0A000) WITHIN GROUP clause is not supported when the OVER clause contains an ORDER BY clause.` |
@@ -190,6 +190,8 @@ because live accepts an `ORDER BY` whenever the frame is the whole partition:
 `ARRAY_AGG` and `COUNT_IF` are the emulator aggregates live lets use a moving
 frame; both implement `Accumulator::retract_batch`, the first as a multiset
 removal of the rows leaving the frame and the second as a SUM-like decrement.
+An empty frame keeps the aggregate's empty value, so `ARRAY_AGG` answers `[]`
+rather than `NULL` (the default-value hook), while `COUNT_IF` matches live.
 The whole-frame-only family is the old page list (`ANY_VALUE`,
 `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `BIT*_AGG`,
 `BOOL*_AGG`, `CORR`, `COVAR_*`, `DATASKETCHES_HLL`, `HASH_AGG`, `HLL`,
@@ -206,6 +208,11 @@ The frame rule is keyed on the *documented* name rather than the one the
 planner will see: `str_rewrite` runs first and installs `sf_agg_listagg` and
 `sf_codec_hash_agg`, so `agg_rewrite::documented_name` maps the two back for
 both the check and its `002303` message.
+
+Snowflake has no named-window syntax (`WINDOW w AS (...)` or `OVER w`), so those
+forms are refused with `001003 (42000)` as syntax errors instead of reaching the
+planner (where a named sliding window would otherwise leak DataFusion's
+`retract_batch` error).
 
 ### 4.8 The window forms of the ordered-set aggregates
 

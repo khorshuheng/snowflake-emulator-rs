@@ -31,7 +31,8 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query,
-    Statement, VisitMut, VisitorMut, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
+    Select, Statement, VisitMut, VisitorMut, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowType,
 };
 
 use crate::error::EmulatorError;
@@ -63,6 +64,16 @@ impl VisitorMut for AggVisitor {
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         self.names.leave(query.body.as_mut());
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        if self.error.is_none() && !select.named_window.is_empty() {
+            self.error = Some(EmulatorError::Sql(
+                "SQL compilation error:\nsyntax error unexpected 'WINDOW'.".to_string(),
+            ));
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 
@@ -456,6 +467,22 @@ fn window_frame_kind(frame: Option<&WindowFrame>, has_order_by: bool) -> FrameKi
     }
 }
 
+/// Whether an offset bound is a valid frame offset. `ROWS` and `GROUPS` need a
+/// non-negative integer literal; `RANGE` accepts numeric/interval expressions
+/// that the planner casts to the ordering column's type.
+fn offset_bound_is_valid(bound: &WindowFrameBound, units: WindowFrameUnits) -> bool {
+    use WindowFrameBound::{CurrentRow, Following, Preceding};
+    if units == WindowFrameUnits::Range {
+        return true;
+    }
+    match bound {
+        CurrentRow | Preceding(None) | Following(None) => true,
+        Preceding(Some(expr)) | Following(Some(expr)) => {
+            literal_offset(expr).is_some_and(|offset| offset >= 0)
+        }
+    }
+}
+
 /// Whether the planner will accept these frame bounds. An invalid frame keeps
 /// its existing planning error (`Invalid window frame`) rather than a
 /// frame-kind error: live reports `002309` before any function support check.
@@ -465,6 +492,11 @@ fn window_frame_is_valid(frame: &WindowFrame) -> bool {
         Some(bound) => bound,
         None => &CurrentRow,
     };
+    if !offset_bound_is_valid(&frame.start_bound, frame.units)
+        || !offset_bound_is_valid(end, frame.units)
+    {
+        return false;
+    }
     match (&frame.start_bound, end) {
         (Following(None), _) => false,
         (_, Preceding(None)) => false,
@@ -523,8 +555,15 @@ fn check_window_frame(
     documented: &str,
     distinct: bool,
 ) -> Result<(), EmulatorError> {
-    let Some(WindowType::WindowSpec(spec)) = function.over.as_ref() else {
-        return Ok(());
+    let spec = match function.over.as_ref() {
+        Some(WindowType::WindowSpec(spec)) => spec,
+        Some(WindowType::NamedWindow(name)) => {
+            return Err(EmulatorError::Sql(format!(
+                "SQL compilation error:\nsyntax error unexpected '{}'.",
+                name.value
+            )));
+        }
+        None => return Ok(()),
     };
     if let Some(frame) = spec.window_frame.as_ref()
         && !window_frame_is_valid(frame)

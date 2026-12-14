@@ -510,6 +510,21 @@ async fn moving_window_frames_match_live() {
                 &["\"x\""],
             ],
         ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) \
+             FROM frames ORDER BY y",
+            &[&[], &[], &["1"], &["1", "1"], &["1", "2"], &["2"]],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) \
+             FROM frames ORDER BY y",
+            &[&["2"], &["3"], &["3", "2"], &["2"], &[], &[]],
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) \
+             FROM (VALUES (1,1),(2,10),(3,20),(4,30)) AS t(x,y) ORDER BY y",
+            &[&[], &[], &[], &[]],
+        ),
     ];
     for (sql, expected) in array_cases {
         let got = single_column(&mut harness, sql).await;
@@ -627,6 +642,23 @@ async fn unsupported_window_frames_match_live() {
         (
             "SELECT ARRAY_AGG(DISTINCT x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM frames",
             "distinct cannot be used with a window frame or an order.",
+        ),
+        (
+            "SELECT MODE(x) OVER (ORDER BY y ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM frames",
+            "Invalid window frame",
+        ),
+        (
+            "SELECT ARRAY_AGG(x) OVER (ORDER BY y ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM frames",
+            "Invalid window frame",
+        ),
+        (
+            "SELECT MODE(x) OVER w FROM (VALUES (1,1),(2,2)) AS t(x,y) \
+             WINDOW w AS (ORDER BY y ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "syntax error unexpected 'WINDOW'",
+        ),
+        (
+            "SELECT SUM(x) OVER w FROM (VALUES (1,1),(2,2)) AS t(x,y)",
+            "syntax error unexpected 'w'",
         ),
     ];
     check_errors(&mut harness, cases).await;
