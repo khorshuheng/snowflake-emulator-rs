@@ -406,13 +406,17 @@ fn predicate_expr(
         .as_ref()
         .map(|escape| Expr::Value(escape.clone()));
     // `LIKE ALL (…)` parses as `pattern = ALL(…)`, `LIKE ANY (…)` as
-    // `pattern = Tuple(…)` with `any = true`; both expand to a boolean chain.
+    // `pattern = Tuple(…)` with `any = true` (or `Nested(…)` for a one-element
+    // list); all expand to a boolean chain.
     let all = like_all_patterns(pattern);
     if any || all.is_some() {
         let is_all = all.is_some();
         let patterns = match (all, pattern) {
             (Some(patterns), _) => patterns,
             (None, Expr::Tuple(patterns)) => patterns.clone(),
+            // sqlparser represents a one-element parenthesised list as
+            // `Expr::Nested`, not a one-element `Expr::Tuple`.
+            (None, Expr::Nested(inner)) => vec![(**inner).clone()],
             // The subquery form cannot be expanded here; let the planner reject
             // it rather than silently dropping the predicate.
             (None, _) => return None,
@@ -450,7 +454,8 @@ fn predicate_expr(
 
 /// The patterns of a `LIKE ALL (…)` / `ILIKE ALL (…)` call, which sqlparser
 /// parses as an ordinary function named `ALL` whose arguments are the patterns.
-/// `LIKE ANY (…)`, by contrast, arrives as a `Tuple` with `any = true`.
+/// `LIKE ANY (…)`, by contrast, arrives as a `Tuple` (two or more patterns) or
+/// `Nested` (one pattern) with `any = true`.
 fn like_all_patterns(pattern: &Expr) -> Option<Vec<Expr>> {
     let Expr::Function(function) = pattern else {
         return None;
@@ -801,6 +806,34 @@ mod tests {
         assert_eq!(
             rewrite("SELECT a NOT LIKE ANY ('x%','y%') FROM t"),
             "SELECT NOT (sf_str_like(a, 'x%') OR sf_str_like(a, 'y%')) AS \"a NOT LIKE ANY ('x%', 'y%')\" FROM t"
+        );
+    }
+
+    #[test]
+    fn like_any_and_like_all_expand_a_single_pattern() {
+        assert_eq!(
+            rewrite("SELECT a LIKE ANY ('x') FROM t"),
+            "SELECT (sf_str_like(a, 'x')) AS \"a LIKE ANY ('x')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a ILIKE ANY ('x%') FROM t"),
+            "SELECT (sf_str_ilike(a, 'x%')) AS \"a ILIKE ANY ('x%')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a NOT ILIKE ANY ('x%') FROM t"),
+            "SELECT NOT (sf_str_ilike(a, 'x%')) AS \"a NOT ILIKE ANY ('x%')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a LIKE ANY ('x!%') ESCAPE '!' FROM t"),
+            "SELECT (sf_str_like(a, 'x!%', '!')) AS \"a LIKE ANY ('x!%') ESCAPE '!'\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a LIKE ALL ('x%') FROM t"),
+            "SELECT (sf_str_like(a, 'x%')) AS \"a LIKE ALL('x%')\" FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a LIKE ANY ('x') FROM t WHERE a LIKE ANY ('x%') AND b = 1"),
+            "SELECT (sf_str_like(a, 'x')) AS \"a LIKE ANY ('x')\" FROM t WHERE (sf_str_like(a, 'x%')) AND b = 1"
         );
     }
 
