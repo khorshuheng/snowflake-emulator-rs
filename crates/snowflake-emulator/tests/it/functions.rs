@@ -534,8 +534,10 @@ async fn to_char_rejects_an_unsupported_binary_format() {
 /// A VARIANT converts to DATE through the string inside it: "For a VARIANT
 /// expression: If the VARIANT contains a string, a string conversion is
 /// performed" [docs: `functions/to_date`], and a string conversion accepts a
-/// timestamp and keeps its date part. `TRY_CAST`/`TRY_TO_DATE` differ only in
-/// what an unconvertible value answers.
+/// timestamp and keeps its date part. `TRY_CAST` is not a variant conversion:
+/// `functions/try_cast` limits it to string expressions, and live refuses a
+/// VARIANT source with 001065; `TRY_TO_DATE` is the tonic spelling that answers
+/// NULL instead of raising.
 const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
     ("SELECT '2030-01-01 00:00:00'::DATE", "2030-01-01"),
     (
@@ -555,10 +557,6 @@ const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
         "SELECT TRY_TO_DATE(PARSE_JSON('\"2030-01-01 00:00:00\"'))",
         "2030-01-01",
     ),
-    (
-        "SELECT TRY_CAST(PARSE_JSON('\"2030-01-01 00:00:00\"') AS DATE)",
-        "2030-01-01",
-    ),
     // A string holding an integer is an epoch reading, as it is for a VARCHAR.
     (
         "SELECT CAST(PARSE_JSON('\"31536000\"') AS DATE)",
@@ -566,28 +564,31 @@ const VARIANT_TO_DATE_CASES: &[(&str, &str)] = &[
     ),
     // A value that cannot be converted is NULL for the `TRY_` spelling and an
     // error for the strict one; a JSON null is SQL NULL either way.
-    ("SELECT TRY_CAST(PARSE_JSON('\"not a date\"') AS DATE)", ""),
     ("SELECT TRY_TO_DATE(PARSE_JSON('\"not a date\"'))", ""),
     ("SELECT CAST(PARSE_JSON('null') AS DATE)", ""),
-    // A JSON *number* is not a date: only a string is a documented reading
+    // A JSON number is not a date: only a string is a documented reading
     // inside a VARIANT.
-    ("SELECT TRY_CAST(PARSE_JSON('1') AS DATE)", ""),
-    // The other `TRY_CAST` targets take the same path.
-    (
-        "SELECT TRY_CAST(PARSE_JSON('\"1.5\"') AS NUMBER(5,2))",
-        "1.50",
-    ),
-    ("SELECT TRY_CAST(PARSE_JSON('\"abc\"') AS INTEGER)", ""),
-    (
-        "SELECT TO_CHAR(TRY_CAST(PARSE_JSON('\"2030-01-01\"') AS TIMESTAMP), 'YYYY-MM-DD')",
-        "2030-01-01",
-    ),
 ];
 
 #[tokio::test]
 async fn variant_to_date() {
     let mut harness = harness().await;
     check(&mut harness, VARIANT_TO_DATE_CASES).await;
+    // Live refuses every variant-source TRY_CAST at compile time; `TRY_TO_DATE`
+    // is the conversion that answers NULL.
+    for sql in [
+        "SELECT TRY_CAST(PARSE_JSON('\"2030-01-01\"') AS DATE)",
+        "SELECT TRY_CAST(PARSE_JSON('\"1\"') AS NUMBER)",
+        "SELECT TRY_CAST(PARSE_JSON('1') AS BOOLEAN)",
+        "SELECT TRY_CAST(PARSE_JSON('[1]') AS ARRAY)",
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), "001065", "{sql}: {error}");
+        assert!(error.to_string().contains("VARIANT"), "{sql}: {error}");
+    }
 }
 
 /// A text-to-`DATE` cast reads the same AUTO grammar as `TO_DATE`: the
@@ -607,6 +608,98 @@ const TEXT_TO_DATE_CAST_CASES: &[(&str, &str)] = &[
 async fn text_to_date_cast_uses_the_auto_grammar() {
     let mut harness = harness().await;
     check(&mut harness, TEXT_TO_DATE_CAST_CASES).await;
+}
+
+/// Measured on a live account: a string `TRY_CAST` to any temporal target uses
+/// the Snowflake date/time reader and answers NULL when the text cannot be
+/// read. The strict spellings keep their error.
+const TRY_CAST_TEMPORAL_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT TRY_CAST('2020-01-01' AS TIMESTAMP_NTZ)",
+        "2020-01-01T00:00:00",
+    ),
+    (
+        "SELECT TRY_CAST('2020-01-01' AS TIMESTAMP)",
+        "2020-01-01T00:00:00",
+    ),
+    (
+        "SELECT TRY_CAST('05-Mar-2016' AS TIMESTAMP)",
+        "2016-03-05T00:00:00",
+    ),
+    (
+        "SELECT TRY_CAST('05-Mar-2016' AS TIMESTAMP_NTZ)",
+        "2016-03-05T00:00:00",
+    ),
+    ("SELECT TRY_CAST('1' AS TIMESTAMP)", "1970-01-01T00:00:01"),
+    (
+        "SELECT TRY_CAST('86400' AS TIMESTAMP)",
+        "1970-01-02T00:00:00",
+    ),
+    ("SELECT TRY_CAST('-1' AS TIMESTAMP)", "1969-12-31T23:59:59"),
+    (
+        "SELECT TRY_CAST('2020-01-01T12:00:00+02:00' AS TIMESTAMP)",
+        "2020-01-01T12:00:00",
+    ),
+    (
+        "SELECT TRY_CAST('2020-01-01' AS TIMESTAMP_LTZ) = TO_TIMESTAMP_LTZ('2020-01-01')",
+        "true",
+    ),
+    (
+        "SELECT TRY_CAST('2020-01-01 12:34:56 +02:00' AS TIMESTAMP_TZ) = TO_TIMESTAMP_TZ('2020-01-01 12:34:56 +02:00')",
+        "true",
+    ),
+    (
+        "SELECT TRY_CAST('1' AS TIMESTAMP_TZ) = TO_TIMESTAMP_TZ('1')",
+        "true",
+    ),
+    ("SELECT TRY_CAST('bad' AS TIMESTAMP_TZ) IS NULL", "true"),
+    ("SELECT TRY_CAST('2020-01-01' AS DATE)", "2020-01-01"),
+    ("SELECT TRY_CAST('1/2/2020' AS DATE)", "2020-01-02"),
+    ("SELECT TRY_CAST('1-01-01' AS DATE)", "0001-01-01"),
+    ("SELECT TRY_CAST('bad' AS DATE)", ""),
+    ("SELECT TRY_CAST('12:34:56.999' AS TIME(0))", "12:34:56"),
+    ("SELECT TRY_CAST('12:34:56.999' AS TIME(1))", "12:34:56.900"),
+    ("SELECT TRY_CAST('12:00:60' AS TIME)", ""),
+    ("SELECT TRY_CAST('23:59:60' AS TIME)", ""),
+    ("SELECT TRY_CAST('120000' AS TIME)", "09:20:00"),
+    ("SELECT TRY_CAST(' 12:00:00 ' AS TIME)", "12:00:00"),
+    ("SELECT TRY_CAST('0:0:0' AS TIME)", "00:00:00"),
+    ("SELECT TRY_CAST('12:00:00 PM' AS TIME)", "12:00:00"),
+    ("SELECT TRY_CAST('12:00:00 +02:00' AS TIME)", "12:00:00"),
+    ("SELECT TRY_CAST('12:00:00Z' AS TIME)", "12:00:00"),
+    ("SELECT TRY_CAST('2' AS TIME)", "00:00:02"),
+    ("SELECT TRY_CAST('-1' AS TIME)", "23:59:59"),
+    ("SELECT TRY_CAST('86401' AS TIME)", "00:00:01"),
+    ("SELECT TRY_CAST('bad' AS TIME)", ""),
+    ("SELECT TRY_CAST(NULL AS TIMESTAMP_NTZ)", ""),
+    ("SELECT TRY_CAST(NULL AS TIME(0))", ""),
+];
+
+#[tokio::test]
+async fn try_cast_temporal_targets_use_the_snowflake_readers() {
+    let mut harness = harness().await;
+    check(&mut harness, TRY_CAST_TEMPORAL_CASES).await;
+    // The precision narrows the value, and nanosecond TIME keeps all nine digits.
+    check(
+        &mut harness,
+        &[(
+            "SELECT TRY_CAST('12:34:56.123456789' AS TIME(9)) = TIME '12:34:56.123456789'",
+            "true",
+        )],
+    )
+    .await;
+    // Strict casts still raise the temporal errors.
+    for (sql, code) in [
+        ("SELECT CAST('garbage' AS TIME)", "100108"),
+        ("SELECT CAST('garbage' AS DATE)", "100040"),
+        ("SELECT CAST('garbage' AS TIMESTAMP)", "100035"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+    }
 }
 
 /// The strict cast answers a JSON number with the error live raises.
@@ -2611,6 +2704,235 @@ async fn varchar_column_casts_use_the_number_grammar() {
             .expect_err(&format!("{sql} should fail"));
         assert_eq!(error.code(), code, "{sql}: {error}");
         assert_eq!(error.to_string(), message, "{sql}");
+    }
+}
+
+/// Measured on a live account: a `TRY_CAST` to a fixed-point or integer target
+/// answers NULL for any conversion failure instead of leaking the strict
+/// `100038`/`100039` error, while the literal and column paths keep Snowflake's
+/// string grammar and half-away-from-zero rounding.
+const TRY_CAST_STRING_TO_NUMBER_CASES: &[(&str, &str)] = &[
+    ("SELECT TRY_CAST('abc' AS NUMBER)", ""),
+    ("SELECT TRY_CAST('' AS NUMBER)", ""),
+    ("SELECT TRY_CAST(' ' AS NUMBER)", ""),
+    ("SELECT TRY_CAST('0x10' AS NUMBER)", ""),
+    ("SELECT TRY_CAST('1.2.3' AS NUMBER)", ""),
+    ("SELECT TRY_CAST('1,000' AS NUMBER)", ""),
+    ("SELECT TRY_CAST('abc' AS INT)", ""),
+    ("SELECT TRY_CAST('123.456' AS NUMBER(3,1))", ""),
+    ("SELECT TRY_CAST('999' AS NUMBER(2,0))", ""),
+    ("SELECT TRY_CAST('99.99' AS NUMBER(2,1))", ""),
+    (
+        "SELECT TRY_CAST('9999999999999999999999999999999999999999' AS NUMBER(38,0))",
+        "",
+    ),
+    ("SELECT TRY_CAST('1e3' AS NUMBER)", "1000"),
+    ("SELECT TRY_CAST('1e-3' AS NUMBER(10,4))", "0.0010"),
+    ("SELECT TRY_CAST(' 1 ' AS NUMBER)", "1"),
+    ("SELECT TRY_CAST('1.5' AS INTEGER)", "2"),
+    ("SELECT TRY_CAST('1.4' AS INTEGER)", "1"),
+    ("SELECT TRY_CAST('-1.5' AS INTEGER)", "-2"),
+    ("SELECT TRY_CAST(NULL AS NUMBER)", ""),
+    (
+        "SELECT TRY_CAST(c AS NUMBER) FROM (VALUES ('abc')) t(c)",
+        "",
+    ),
+    ("SELECT TRY_CAST(c AS INT) FROM (VALUES ('1.6')) t(c)", "2"),
+    (
+        "SELECT TRY_CAST(c AS NUMBER(2,0)) FROM (VALUES ('999')) t(c)",
+        "",
+    ),
+];
+
+#[tokio::test]
+async fn try_cast_string_to_number_is_lenient() {
+    let mut harness = harness().await;
+    check(&mut harness, TRY_CAST_STRING_TO_NUMBER_CASES).await;
+    // A failing row answers NULL without disturbing the next row.
+    let result = harness
+        .exec("SELECT TRY_CAST(c AS INT) FROM (VALUES ('1.6'), ('abc'), ('-1.5')) t(c)")
+        .await;
+    let values = rows(&result);
+    assert_eq!(values, vec![vec!["2"], vec![""], vec!["-2"]]);
+    // The strict cast still raises the numeric error.
+    for (sql, code) in [
+        ("SELECT CAST('abc' AS NUMBER)", "100038"),
+        ("SELECT CAST('999' AS NUMBER(2,0))", "100039"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+    }
+}
+
+/// Measured on a live account: a `TRY_CAST` to a length-limited text type
+/// answers NULL for a value that would be truncated, and bare `CHAR` is
+/// `CHAR(1)` (`sql-reference/data-types-text`).
+const TRY_CAST_TEXT_LENGTH_CASES: &[(&str, &str)] = &[
+    ("SELECT TRY_CAST('abcd' AS VARCHAR(2))", ""),
+    ("SELECT TRY_CAST('abcd' AS CHAR(2))", ""),
+    ("SELECT TRY_CAST('A ' AS VARCHAR(1))", ""),
+    ("SELECT TRY_CAST('A ' AS VARCHAR(2))", "A "),
+    ("SELECT TRY_CAST('abcd' AS CHAR)", ""),
+    ("SELECT TRY_CAST('A' AS CHAR)", "A"),
+    ("SELECT TRY_CAST('A' AS CHAR(1))", "A"),
+    ("SELECT TRY_CAST('éé' AS VARCHAR(2))", "éé"),
+    ("SELECT TRY_CAST(NULL AS VARCHAR(2))", ""),
+    (
+        "SELECT TRY_CAST(c AS VARCHAR(2)) FROM (VALUES ('ab')) t(c)",
+        "ab",
+    ),
+];
+
+#[tokio::test]
+async fn try_cast_text_length_is_lenient_and_char_defaults_to_one() {
+    let mut harness = harness().await;
+    check(&mut harness, TRY_CAST_TEXT_LENGTH_CASES).await;
+    let result = harness
+        .exec("SELECT TRY_CAST(c AS VARCHAR(2)) FROM (VALUES ('abcd'), ('ab')) t(c)")
+        .await;
+    assert_eq!(rows(&result), vec![vec![""], vec!["ab"]]);
+    // The strict cast still raises 100078.
+    let error = harness
+        .try_exec("SELECT CAST('abcd' AS VARCHAR(2))")
+        .await
+        .expect_err("strict cast should raise");
+    assert_eq!(error.code(), "100078");
+}
+
+/// Measured on a live account: `TRY_CAST` only accepts string expressions for a
+/// cross-type conversion (`sql-reference/functions/try_cast`), and the live
+/// error names the source and target types (001065), or the conversion function
+/// that refused the source (001007). Same-type identities and NULL stay
+/// accepted.
+const TRY_CAST_SOURCE_ACCEPT_CASES: &[(&str, &str)] = &[
+    ("SELECT TRY_CAST('x' AS VARCHAR)", "x"),
+    ("SELECT TRY_CAST('x' AS CHAR)", "x"),
+    ("SELECT TRY_CAST('123' AS NUMBER)", "123"),
+    ("SELECT TRY_CAST(TRUE AS BOOLEAN)", "true"),
+    ("SELECT TRY_CAST(DATE '2020-01-01' AS DATE)", "2020-01-01"),
+    ("SELECT TRY_CAST(PARSE_JSON('1') AS VARIANT)", "1"),
+    ("SELECT TRY_CAST(TO_VARCHAR(123) AS NUMBER)", "123"),
+    ("SELECT TRY_CAST('a' || 'b' AS NUMBER)", ""),
+    ("SELECT TRY_CAST(NULL AS NUMBER)", ""),
+    ("SELECT TRY_CAST(NULL AS VARIANT)", ""),
+    ("SELECT TRY_CAST(NULL AS DATE)", ""),
+];
+
+#[tokio::test]
+async fn try_cast_accepts_string_expressions_and_identities() {
+    let mut harness = harness().await;
+    check(&mut harness, TRY_CAST_SOURCE_ACCEPT_CASES).await;
+    for (sql, expected) in [
+        ("SELECT TRY_CAST(ARRAY_CONSTRUCT(1) AS ARRAY)", "[1]"),
+        ("SELECT TRY_CAST(ARRAY_CONSTRUCT(1) AS VARIANT)", "[1]"),
+        (
+            "SELECT TRY_CAST(OBJECT_CONSTRUCT('a', 1) AS OBJECT)",
+            "{\"a\":1}",
+        ),
+        (
+            "SELECT TRY_CAST(OBJECT_CONSTRUCT('a', 1) AS VARIANT)",
+            "{\"a\":1}",
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        let values = rows(&result);
+        let compact: String = values[0][0]
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        assert_eq!(compact, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn try_cast_rejects_non_string_sources() {
+    let mut harness = harness().await;
+    for (sql, code, message) in [
+        (
+            "SELECT TRY_CAST(123 AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(3,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(1.5 AS NUMBER(5,2))",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(2,1) and NUMBER(5,2)",
+        ),
+        (
+            "SELECT TRY_CAST(TRUE AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types BOOLEAN and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(1 AS TIMESTAMP)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and TIMESTAMP_NTZ(0)",
+        ),
+        (
+            "SELECT TRY_CAST(1 AS BOOLEAN)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and BOOLEAN",
+        ),
+        (
+            "SELECT TRY_CAST(1 AS DATE)",
+            "001007",
+            "invalid type [TRY_CAST(1)] for parameter 'TO_DATE'",
+        ),
+        (
+            "SELECT TRY_CAST(1 AS TIME)",
+            "001007",
+            "invalid type [TRY_CAST(1)] for parameter 'TO_TIME'",
+        ),
+        (
+            "SELECT TRY_CAST(TRUE AS TIMESTAMP_NTZ)",
+            "001007",
+            "invalid type [TRY_CAST(TRUE)] for parameter 'TO_TIMESTAMP_NTZ'",
+        ),
+        (
+            "SELECT TRY_CAST(PARSE_JSON('\"2030-01-01\"') AS DATE)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARIANT and DATE",
+        ),
+        (
+            "SELECT TRY_CAST(PARSE_JSON('1') AS NUMBER)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARIANT and NUMBER(38,0)",
+        ),
+        (
+            "SELECT TRY_CAST(PARSE_JSON('1') AS BOOLEAN)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARIANT and BOOLEAN",
+        ),
+        (
+            "SELECT TRY_CAST(PARSE_JSON('[1]') AS ARRAY)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARIANT and ARRAY",
+        ),
+        (
+            "SELECT TRY_CAST('abc' AS ARRAY)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARCHAR(3) and ARRAY",
+        ),
+        (
+            "SELECT TRY_CAST('abc' AS OBJECT)",
+            "001007",
+            "invalid type [TRY_CAST('abc')] for parameter 'TO_OBJECT'",
+        ),
+        (
+            "SELECT TRY_CAST(x AS VARCHAR) FROM (SELECT 1 AS x)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and VARCHAR(134217728)",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert!(error.to_string().contains(message), "{sql}: {error}");
     }
 }
 

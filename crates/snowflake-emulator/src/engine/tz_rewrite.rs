@@ -337,10 +337,18 @@ fn rewrite_expr(expr: &Expr, context: &TzContext) -> Option<Expr> {
             ))
         }
         Expr::Cast {
+            kind,
             expr: inner,
             data_type,
             ..
         } => {
+            // A tolerant `TRY_CAST(... AS TIMESTAMP_TZ)` needs the offset-aware
+            // instant/offset pair produced by the date/time layer (which has the
+            // tolerant twin), so leave it for that pass rather than turning it
+            // into a strict cast_to_ntz here.
+            if is_tz(data_type) && matches!(kind, CastKind::TryCast | CastKind::SafeCast) {
+                return None;
+            }
             if is_tz(data_type) {
                 if let Some(parts) = tz_parts(context, inner) {
                     return Some(parts.instant);
@@ -586,10 +594,11 @@ fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
         }
         Expr::Nested(inner) => tz_parts(context, inner),
         Expr::Cast {
+            kind,
             expr: inner,
             data_type,
             ..
-        } if is_tz(data_type) => {
+        } if is_tz(data_type) && !matches!(kind, CastKind::TryCast | CastKind::SafeCast) => {
             if let Some(parts) = tz_parts(context, inner) {
                 return Some(parts);
             }

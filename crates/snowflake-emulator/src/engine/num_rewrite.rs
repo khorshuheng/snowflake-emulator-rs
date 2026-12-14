@@ -145,13 +145,15 @@ fn rewrite_expression(
 }
 
 fn rewrite_string_cast(expression: LogicalExpr, scope: &DFSchema) -> Transformed<LogicalExpr> {
-    let LogicalExpr::Cast(cast) = &expression else {
+    let (inner, target_type, fallible) = match &expression {
+        LogicalExpr::Cast(cast) => (&cast.expr, cast.field.data_type(), false),
+        LogicalExpr::TryCast(cast) => (&cast.expr, cast.field.data_type(), true),
+        _ => return Transformed::no(expression),
+    };
+    let Some((precision, scale)) = arrow_string_cast_spec(target_type) else {
         return Transformed::no(expression);
     };
-    let Some((precision, scale)) = arrow_string_cast_spec(cast.field.data_type()) else {
-        return Transformed::no(expression);
-    };
-    let source_type = match cast.expr.get_type(scope) {
+    let source_type = match inner.get_type(scope) {
         Ok(data_type) => data_type,
         Err(_) => return Transformed::no(expression),
     };
@@ -161,10 +163,10 @@ fn rewrite_string_cast(expression: LogicalExpr, scope: &DFSchema) -> Transformed
     let name = expression.schema_name().to_string();
     let call = LogicalExpr::ScalarFunction(ScalarFunction::new_udf(
         Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
-            num_udf::NumToNumberUdf { fallible: false },
+            num_udf::NumToNumberUdf { fallible },
         )),
         vec![
-            (*cast.expr).clone(),
+            (**inner).clone(),
             LogicalExpr::Literal(ScalarValue::Int64(Some(i64::from(precision))), None),
             LogicalExpr::Literal(ScalarValue::Int64(Some(scale)), None),
         ],
@@ -259,6 +261,7 @@ impl VisitorMut for NumVisitor {
         }
         match expr {
             Expr::Cast {
+                kind,
                 expr: inner,
                 data_type,
                 ..
@@ -273,7 +276,8 @@ impl VisitorMut for NumVisitor {
                 // scale — and neither Arrow's decimal cast nor its integer cast
                 // does. `TO_NUMBER` is that grammar (`parse_decimal_outcome`),
                 // including the `100038`/`100039` split, so route the whole cast
-                // through it.
+                // through it. `TRY_CAST` keeps the same grammar but answers NULL
+                // where the strict spelling raises, so it uses the fallible twin.
                 let spec = match string_cast_spec(data_type) {
                     Ok(spec) => spec,
                     Err(error) => return ControlFlow::Break(error),
@@ -282,9 +286,10 @@ impl VisitorMut for NumVisitor {
                     && let Value::SingleQuotedString(text) = &value.value
                     && let Some((precision, scale)) = spec
                 {
+                    let fallible = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
                     let text = Expr::Value(Value::SingleQuotedString(text.clone()).into());
                     *expr = num_udf::call_expr(
-                        num_udf::NumToNumberUdf::udf_name(false),
+                        num_udf::NumToNumberUdf::udf_name(fallible),
                         vec![
                             text,
                             integer_literal(i64::try_from(precision).unwrap_or(38)),

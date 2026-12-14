@@ -52,19 +52,31 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
         // full value, and the guard keeps the declared length so `DESCRIBE`/CTAS
         // still see `VARCHAR(n)`.
         Expr::Cast {
+            kind,
             expr: inner,
             data_type,
             ..
         } if text_cast_length(data_type).is_some() => {
             let text = ast_helpers::function_expr("sf_str_cast_text", vec![(**inner).clone()]);
             match text_cast_length(data_type) {
-                Some(Some(length)) => Some(ast_helpers::function_expr(
-                    "sf_str_check_length",
-                    vec![
-                        text,
-                        Expr::Value(SqlValue::Number(length.to_string(), false).into()),
-                    ],
-                )),
+                Some(Some(length)) => {
+                    let guard = if matches!(
+                        kind,
+                        datafusion::sql::sqlparser::ast::CastKind::TryCast
+                            | datafusion::sql::sqlparser::ast::CastKind::SafeCast
+                    ) {
+                        "sf_str_try_check_length"
+                    } else {
+                        "sf_str_check_length"
+                    };
+                    Some(ast_helpers::function_expr(
+                        guard,
+                        vec![
+                            text,
+                            Expr::Value(SqlValue::Number(length.to_string(), false).into()),
+                        ],
+                    ))
+                }
                 _ => Some(text),
             }
         }
@@ -166,15 +178,22 @@ fn text_cast_length(data_type: &DataType) -> Option<Option<u64>> {
         | DataType::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => {
             Some(Some(*length))
         }
+        // `CHAR` is synonymous with `VARCHAR` except that a missing length is
+        // `CHAR(1)` (`sql-reference/data-types-text`).
+        DataType::Char(None) | DataType::Character(None) => Some(Some(1)),
         DataType::Varchar(None)
-        | DataType::Char(None)
-        | DataType::Character(None)
         | DataType::CharVarying(None)
         | DataType::CharacterVarying(None)
         | DataType::Nvarchar(None)
         | DataType::String(None)
         | DataType::Text
         | DataType::Clob(None) => Some(None),
+        DataType::Custom(name, arguments) if is_char_name(name) => Some(Some(
+            arguments
+                .first()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1),
+        )),
         _ => None,
     }
 }
@@ -198,8 +217,10 @@ fn planable_type(data_type: &DataType) -> Option<DataType> {
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
             DataType::Double(ExactNumberInfo::None)
         }
-        "STRING" | "TEXT" | "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "CHARACTER"
-        | "CHAR" => string_type(arguments),
+        "STRING" | "TEXT" | "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" => {
+            string_type(arguments)
+        }
+        "CHAR" | "CHARACTER" => char_type(arguments),
         "BOOLEAN" | "BOOL" => DataType::Boolean,
         "DATE" => DataType::Date,
         "TIME" => DataType::Time(None, datafusion::sql::sqlparser::ast::TimezoneInfo::None),
@@ -220,6 +241,29 @@ fn string_type(arguments: &[String]) -> DataType {
         )),
         None => DataType::Text,
     }
+}
+
+/// `CHAR`/`CHARACTER` without a length is `CHAR(1)` (`sql-reference/data-types-text`).
+fn char_type(arguments: &[String]) -> DataType {
+    let length = arguments
+        .first()
+        .and_then(|argument| argument.parse().ok())
+        .unwrap_or(1);
+    DataType::Varchar(Some(
+        datafusion::sql::sqlparser::ast::CharacterLength::IntegerLength { length, unit: None },
+    ))
+}
+
+fn is_char_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
+    name.0
+        .last()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|ident| {
+            matches!(
+                ident.value.to_ascii_uppercase().as_str(),
+                "CHAR" | "CHARACTER"
+            )
+        })
 }
 
 /// `(precision, scale)` for `NUMBER`, with Snowflake's defaults.

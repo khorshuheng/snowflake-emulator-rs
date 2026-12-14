@@ -59,6 +59,10 @@ impl Engine {
         // the catalog pass, and a reference to one has no type of its own.
         self.resolve_statement_relations(session, statement, &mut json)
             .await;
+        // The TRY_CAST source-type rule runs before the JSON and date/time
+        // rewrites: both would otherwise accept a variant or temporal source
+        // that live refuses at compile time.
+        try_cast_rules::rewrite_statement(statement, &json, session.timestamp_type_mapping)?;
         // First, so the JSON pass below sees the branches a `COALESCE` duplicates,
         // and the branch-type pass sees the `CASE` it produced.
         conditional_rewrite::rewrite_statement(statement);
