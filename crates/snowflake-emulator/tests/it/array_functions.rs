@@ -1258,6 +1258,144 @@ async fn object_keys_that_look_like_json_stay_keys() {
     }
 }
 
+/// `OBJECT_CONSTRUCT(*)` takes the row source's own columns as key/value pairs:
+/// the key is the column's Snowflake-visible spelling, the value is the column,
+/// and `ILIKE` / `EXCLUDE` filter the keys the way `SELECT *` filters columns.
+#[tokio::test(flavor = "multi_thread")]
+async fn object_construct_wildcard_uses_the_source_columns() {
+    let mut h = ArrayHarness::new().await;
+    h.rows("CREATE TABLE oc_base (a INT, b INT)").await;
+    h.rows("INSERT INTO oc_base VALUES (1, 2)").await;
+    h.rows("CREATE TABLE oc_quoted (\"MixedCase\" INT, b INT)")
+        .await;
+    h.rows("INSERT INTO oc_quoted VALUES (1, 2)").await;
+    h.rows("CREATE VIEW oc_mixed AS SELECT 1 AS \"MixedCase\", 2 AS b")
+        .await;
+    h.rows("CREATE VIEW oc_star AS SELECT OBJECT_CONSTRUCT(*) AS o FROM oc_base")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS a, 2 AS b)",
+            "{\n  \"A\": 1,\n  \"B\": 2\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS \"MixedCase\")",
+            "{\n  \"MixedCase\": 1\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM oc_base",
+            "{\n  \"A\": 1,\n  \"B\": 2\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(* EXCLUDE (b)) FROM (SELECT 1 AS a, 2 AS b)",
+            "{\n  \"A\": 1\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(* EXCLUDE b) FROM (SELECT 1 AS a, 2 AS b)",
+            "{\n  \"A\": 1\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(* ILIKE 'a%') FROM (SELECT 1 AS a, 2 AS b)",
+            "{\n  \"A\": 1\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(t.*) FROM (SELECT 1 AS a, 2 AS b) t",
+            "{\n  \"A\": 1,\n  \"B\": 2\n}",
+        ),
+        // The derived table's own projection, not every column of its base table.
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT a FROM oc_base) q",
+            "{\n  \"A\": 1\n}",
+        ),
+        // SQL NULL drops the pair; KEEP_NULL keeps it as JSON null. A JSON null
+        // from a variant is a value, not SQL NULL.
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT NULL AS a, 2 AS b)",
+            "{\n  \"B\": 2\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM (SELECT NULL AS a, 2 AS b)",
+            "{\n  \"A\": null,\n  \"B\": 2\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT PARSE_JSON('null') AS a)",
+            "{\n  \"A\": null\n}",
+        ),
+        // A quoted column keeps its spelling in the key, in a table and a view.
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM oc_quoted",
+            "{\n  \"B\": 2,\n  \"MixedCase\": 1\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM oc_mixed",
+            "{\n  \"B\": 2,\n  \"MixedCase\": 1\n}",
+        ),
+        // A CTE's declared column list renames the keys.
+        (
+            "WITH c AS (SELECT 1 AS a, 2 AS b) SELECT OBJECT_CONSTRUCT(*) FROM c",
+            "{\n  \"A\": 1,\n  \"B\": 2\n}",
+        ),
+        (
+            "WITH c (x, y) AS (SELECT 1, 2) SELECT OBJECT_CONSTRUCT(*) FROM c",
+            "{\n  \"X\": 1,\n  \"Y\": 2\n}",
+        ),
+        // Multiple sources, and a qualified wildcard over one of them.
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS a) x, (SELECT 2 AS b) y",
+            "{\n  \"A\": 1,\n  \"B\": 2\n}",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(x.*) FROM (SELECT 1 AS a) x, (SELECT 2 AS b) y",
+            "{\n  \"A\": 1\n}",
+        ),
+        // The wildcard is expanded when the view itself is written or read.
+        ("SELECT o FROM oc_star", "{\n  \"A\": 1,\n  \"B\": 2\n}"),
+        // Unicode column name and ILIKE pattern.
+        (
+            "SELECT OBJECT_CONSTRUCT(* ILIKE '表%') FROM (SELECT 1 AS \"表\")",
+            "{\n  \"表\": 1\n}",
+        ),
+    ] {
+        assert_eq!(h.value(sql).await, expected, "{sql}");
+    }
+    assert_eq!(
+        h.wire_type("SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS a)")
+            .await,
+        "object"
+    );
+
+    for (sql, needle) in [
+        (
+            "SELECT OBJECT_CONSTRUCT(* EXCLUDE (nosuchcol)) FROM (SELECT 1 AS a)",
+            "nosuchcol",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(* ILIKE 'zz%') FROM (SELECT 1 AS a)",
+            "SELECT with no columns",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*) FROM TABLE(GENERATOR(ROWCOUNT => 3))",
+            "cannot enumerate",
+        ),
+        ("SELECT OBJECT_CONSTRUCT(*)", "cannot enumerate"),
+        (
+            "SELECT OBJECT_CONSTRUCT(nope.*) FROM (SELECT 1 AS a) t",
+            "nope",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(*, 'a', 1) FROM (SELECT 1 AS a)",
+            "takes no other arguments",
+        ),
+        (
+            "SELECT OBJECT_CONSTRUCT(* REPLACE (9 AS a)) FROM (SELECT 1 AS a)",
+            "supports only ILIKE and EXCLUDE",
+        ),
+    ] {
+        let error = h.error(sql).await;
+        assert!(error.contains(needle), "{sql}: unexpected error {error}");
+    }
+}
+
 /// `ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY t.x)` names the aggregated
 /// argument, so it must not be rejected just because one side is qualified.
 #[tokio::test(flavor = "multi_thread")]

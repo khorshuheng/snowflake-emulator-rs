@@ -827,6 +827,11 @@ strings and must be recreated (`docs/semi-structured-types.md` §10).
 quoted key that contains one stays literal (`v:"a:b"`). `ARRAY_CONSTRUCT()` and
 `OBJECT_CONSTRUCT()` take no arguments and return `[]` / `{}`.
 
+`OBJECT_CONSTRUCT(*)` (with `* ILIKE '<pattern>'` and `* EXCLUDE …`) expands
+the row source's own columns into key/value pairs, the same walk `SELECT *`
+uses; keys keep the column's Snowflake-visible spelling and a source whose
+columns cannot be enumerated is an error rather than `{}`.
+
 `OBJECT_INSERT`/`OBJECT_DELETE`/`OBJECT_PICK`/`OBJECT_AGG` split the documented
 work: `OBJECT_PICK` also accepts one `ARRAY` of keys, `OBJECT_DELETE` takes the
 keys as arguments only, and `OBJECT_AGG` ignores a NULL key or value, raises
@@ -926,8 +931,7 @@ Known limitations:
   fails as a duplicate projection name.
 - Not implemented over array **columns**: `FILTER`/`TRANSFORM`/`REDUCE` work over
   array literals (see below); a `VARIANT`/`ARRAY` column and a NULL array are recorded
-  defects, `engine/lambda.rs`, not silently degraded, and
-  `OBJECT_CONSTRUCT(*)`/`(* ILIKE …)`/`(* EXCLUDE …)`.
+  defects, `engine/lambda.rs`, not silently degraded.
 - `CHECK_JSON` reports the JSON parser's message rather than Snowflake's wording;
   `PARSE_JSON` rejects the `undefined`/trailing-comma arrays that appear in some
   doc examples (`[1, ,77]`), because a sparse array has no JSON form.
