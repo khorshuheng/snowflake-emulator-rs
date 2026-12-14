@@ -818,12 +818,14 @@ fn qualified_expr(qualifier: Option<&str>, column: &str) -> Expr {
     // (`a~…` for a second spelling of one key, a dot or space from a quoted
     // column); quoting keeps the generated SQL parseable and matches the plan's
     // field name exactly. The lowercase pass after this rewrite folds any
-    // quoted qualifier to the same storage form.
+    // quoted qualifier to the same storage form; the `UPDATE … FROM` path
+    // builds SQL after that pass, so fold the qualifier here as well.
     let column = crate::model::ident::quote(column);
     match qualifier {
-        Some(qualifier) => {
-            Expr::CompoundIdentifier(vec![crate::model::ident::quote(qualifier), column])
-        }
+        Some(qualifier) => Expr::CompoundIdentifier(vec![
+            crate::model::ident::quote(&qualifier.to_lowercase()),
+            column,
+        ]),
         None => Expr::Identifier(column),
     }
 }

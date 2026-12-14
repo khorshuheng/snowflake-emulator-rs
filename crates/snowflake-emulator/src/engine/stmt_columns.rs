@@ -134,6 +134,44 @@ impl Engine {
         columns
     }
 
+    /// The declared column behind a set-operation branch's output, looking
+    /// through the coercion projection's `CAST` and its alias, without letting
+    /// that cast change the type the caller resolves.
+    async fn declared_column_through_casts(
+        &self,
+        session: &Session,
+        plan: &LogicalPlan,
+        index: usize,
+    ) -> Option<DeclaredColumn> {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let mut expression = projection.expr.get(index)?;
+                loop {
+                    match expression {
+                        LogicalExpr::Alias(alias) => expression = &alias.expr,
+                        LogicalExpr::Cast(cast) => expression = &cast.expr,
+                        _ => break,
+                    }
+                }
+                let LogicalExpr::Column(column) = expression else {
+                    return None;
+                };
+                let schema = projection.input.schema();
+                let position = schema.index_of_column(column).ok().or_else(|| {
+                    schema
+                        .fields()
+                        .iter()
+                        .position(|field| field.name() == &column.name)
+                })?;
+                Box::pin(self.declared_from_plan(session, &projection.input, position)).await
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                Box::pin(self.declared_column_through_casts(session, &alias.input, index)).await
+            }
+            _ => Box::pin(self.declared_from_plan(session, plan, index)).await,
+        }
+    }
+
     /// Recover the declared type of an output field that lost its qualifier by
     /// walking down through projections and set operations.
     async fn declared_from_plan(
@@ -248,7 +286,8 @@ impl Engine {
                     );
                     if let Some(input) = union.inputs.first()
                         && let Some(first) =
-                            Box::pin(self.declared_from_plan(session, input, index)).await
+                            Box::pin(self.declared_column_through_casts(session, input, index))
+                                .await
                         && first.name.eq_ignore_ascii_case(field.name())
                     {
                         declared.display = first.display;

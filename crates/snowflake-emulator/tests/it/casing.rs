@@ -1059,7 +1059,13 @@ async fn a_set_operation_keeps_the_stored_column_spelling() {
     for sql in [
         "SELECT * FROM union_src UNION ALL SELECT * FROM union_src",
         "SELECT * FROM union_src UNION SELECT * FROM union_src",
+        "SELECT \"MiXeD\" FROM union_src UNION ALL SELECT 1.5",
     ] {
-        assert_eq!(column_names(&harness.exec(sql).await), expected, "{sql}");
+        let names = column_names(&harness.exec(sql).await);
+        if sql.ends_with("1.5") {
+            assert_eq!(names, vec!["MiXeD".to_string()], "{sql}");
+        } else {
+            assert_eq!(names, expected, "{sql}");
+        }
     }
 }

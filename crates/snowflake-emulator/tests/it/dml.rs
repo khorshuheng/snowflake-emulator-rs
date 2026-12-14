@@ -2481,6 +2481,21 @@ async fn timestamp_tz_collision_columns_keep_their_generated_keys_parseable() {
         column_names(&h.exec("SELECT * FROM tzdot").await),
         vec!["a.b".to_string()]
     );
+    exec(&mut h, "CREATE TABLE tz_alias_src (\"a.b\" TIMESTAMP_TZ)").await;
+    exec(
+        &mut h,
+        "INSERT INTO tz_alias_src VALUES ('2024-01-05 10:00:00 +0100')",
+    )
+    .await;
+    exec(
+        &mut h,
+        "UPDATE tzdot SET \"a.b\" = S.\"a.b\" FROM tz_alias_src S",
+    )
+    .await;
+    assert_eq!(
+        exec(&mut h, "SELECT \"a.b\" FROM tzdot").await,
+        exec(&mut h, "SELECT \"a.b\" FROM tz_alias_src").await
+    );
 }
 
 /// A quoted column name can contain a dot, and the engine's generated row

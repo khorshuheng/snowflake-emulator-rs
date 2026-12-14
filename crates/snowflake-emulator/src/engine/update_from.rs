@@ -476,10 +476,13 @@ fn offset_for_joined_instant(
     source_tz: &HashMap<String, HashSet<String>>,
 ) -> Result<String, EmulatorError> {
     let hidden = |qualifier: &str, name: &str| {
+        // This path builds SQL after the engine's lowercase pass, so an
+        // unquoted alias or a quoted column spelling arrives with its written
+        // case; the schema's qualifier and hidden key are their storage form.
         format!(
             "{}.{}",
-            crate::model::ident::quote(qualifier),
-            crate::model::ident::quote(&format!("{HIDDEN_OFFSET_PREFIX}{name}"))
+            crate::model::ident::quote(&qualifier.to_lowercase()),
+            crate::model::ident::quote(&format!("{HIDDEN_OFFSET_PREFIX}{}", name.to_lowercase()))
         )
     };
     match instant {
