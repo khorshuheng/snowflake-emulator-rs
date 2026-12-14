@@ -25,9 +25,10 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use datafusion::arrow::array::{
-    Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
-    StringArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, new_null_array,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
+    Int64Array, StringArray, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, new_null_array,
 };
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -319,12 +320,13 @@ impl DtFunction {
     /// Whether live reads a VARCHAR argument as `TIMESTAMP_NTZ`.
     ///
     /// Measured on a live account, and the split is by function rather than by
-    /// argument shape: these accept a string literal and a string column alike,
-    /// and the result follows the cast — `ADD_MONTHS('2024-01-31', 1)` is
-    /// `2024-02-29 00:00:00`, a `TIMESTAMP_NTZ`, while
-    /// `ADD_MONTHS('2024-01-31'::DATE, 1)` keeps its DATE. A `TIME` is never
-    /// reached this way: `DATEADD(hour, 1, '12:00:00')` fails on the timestamp
-    /// read.
+    /// argument shape: these accept a string literal and a string column alike.
+    /// The input-derived functions let their result follow the cast —
+    /// `ADD_MONTHS('2024-01-31', 1)` is `2024-02-29 00:00:00`, a
+    /// `TIMESTAMP_NTZ`, while `ADD_MONTHS('2024-01-31'::DATE, 1)` keeps its
+    /// DATE — and `CONVERT_TIMEZONE` keeps its fixed NTZ/TZ result type. A
+    /// `TIME` is never reached this way: `DATEADD(hour, 1, '12:00:00')` fails
+    /// on the timestamp read.
     fn reads_text(self) -> bool {
         matches!(
             self,
@@ -336,6 +338,8 @@ impl DtFunction {
                 | Self::PreviousDay
                 | Self::DayName
                 | Self::MonthName
+                | Self::ConvertTimezoneNtz
+                | Self::TzConvertInstant
         )
     }
 
@@ -656,9 +660,13 @@ impl ScalarUDFImpl for DtUdf {
             | DtFunction::TryToTimestampTz => {
                 to_timestamp(self.function, &arrays, rows, session_tz, &settings)?
             }
-            DtFunction::ConvertTimezoneNtz => convert_timezone_ntz(&arrays, rows, session_tz)?,
-            DtFunction::TzConvertInstant => tz_convert_instant(&arrays, rows, session_tz)?,
-            DtFunction::TzOffset => tz_offset(&arrays, rows, session_tz)?,
+            DtFunction::ConvertTimezoneNtz => {
+                convert_timezone_ntz(&arrays, rows, session_tz, &settings, &text_formats)?
+            }
+            DtFunction::TzConvertInstant => {
+                tz_convert_instant(&arrays, rows, session_tz, &settings, &text_formats)?
+            }
+            DtFunction::TzOffset => tz_offset(&arrays, rows, session_tz, &settings, &text_formats)?,
             DtFunction::NowNtz => now_ntz(rows),
             DtFunction::NowLtz => now_ltz(rows),
         };
@@ -754,6 +762,22 @@ fn is_numeric_type(data_type: &DataType) -> bool {
             | DataType::Decimal128(_, _)
             | DataType::Decimal256(_, _)
     )
+}
+
+fn bool_at(array: Option<&ArrayRef>, row: usize) -> bool {
+    let Some(array) = array else {
+        return false;
+    };
+    if row >= array.len() {
+        return false;
+    }
+    match array.data_type() {
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .is_some_and(|array| !array.is_null(row) && array.value(row)),
+        _ => false,
+    }
 }
 
 fn text_at(array: &ArrayRef, row: usize) -> Option<String> {
@@ -2609,12 +2633,20 @@ fn parse_naive_base(text: &str) -> Option<NaiveDateTime> {
         .and_then(|date| date.and_hms_opt(0, 0, 0))
 }
 
-fn convert_timezone_ntz(args: &[ArrayRef], rows: usize, _session_tz: Tz) -> Result<ArrayRef> {
+fn convert_timezone_ntz(
+    args: &[ArrayRef],
+    rows: usize,
+    _session_tz: Tz,
+    settings: &DateTimeSettings,
+    formats: &FormatArgument,
+) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         let source = zone_argument(args.first(), row)?;
         let target = zone_argument(args.get(1), row)?;
-        let value = temporal_at(&args[2], row, Tz::UTC)?;
+        // The value side reads a VARCHAR through the TIMESTAMP_NTZ reader; a
+        // typed value keeps the UTC wallclock this form has always used.
+        let value = temporal_arg(&args[2], row, Tz::UTC, settings, formats)?;
         match (source, target, value) {
             (Some(source), Some(target), Some(value)) => {
                 out.push(Some(shift_into_session(value.wallclock, source, target)));
@@ -2628,11 +2660,18 @@ fn convert_timezone_ntz(args: &[ArrayRef], rows: usize, _session_tz: Tz) -> Resu
 /// The UTC instant a 2-argument `CONVERT_TIMEZONE` returns.
 ///
 /// The source zone comes from the value: TZ keeps its own instant, LTZ is a UTC
-/// instant already, and NTZ/DATE are read as wallclock in the session zone.
-fn tz_convert_instant(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+/// instant already, and NTZ/DATE are read as wallclock in the session zone. A
+/// VARCHAR is read as TIMESTAMP_NTZ first, as in the three-argument form.
+fn tz_convert_instant(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+    formats: &FormatArgument,
+) -> Result<ArrayRef> {
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
-        let Some(value) = temporal_at(&args[0], row, session_tz)? else {
+        let Some(value) = temporal_arg(&args[0], row, session_tz, settings, formats)? else {
             out.push(None);
             continue;
         };
@@ -2643,10 +2682,23 @@ fn tz_convert_instant(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<
 
 /// The offset a TZ value displays, in minutes east of UTC.
 ///
-/// An offset written in the value wins (Snowflake stores the offset, not the
-/// zone); otherwise the requested zone's offset applies, and with no zone
-/// argument the session zone does.
-fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef> {
+/// For `TO_TIMESTAMP_TZ` an offset written in the value wins (Snowflake stores
+/// the offset, not the zone); otherwise the requested zone's offset applies, and
+/// with no zone argument the session zone does. For `CONVERT_TIMEZONE` the
+/// source is first read as NTZ, so the requested zone's offset at that instant
+/// is what the hidden column carries.
+fn tz_offset(
+    args: &[ArrayRef],
+    rows: usize,
+    session_tz: Tz,
+    settings: &DateTimeSettings,
+    formats: &FormatArgument,
+) -> Result<ArrayRef> {
+    // `CONVERT_TIMEZONE(target_tz, value)` reads a string value as
+    // TIMESTAMP_NTZ, so its offset is the target zone's offset at the instant
+    // that reader produced — not the offset written in the string. The other
+    // callers keep the written offset of a `TO_TIMESTAMP_TZ` string.
+    let read_text_as_ntz = bool_at(args.get(3), 0);
     // The format (when one was passed) is nearly always a literal.
     let constant_format = args
         .get(2)
@@ -2660,6 +2712,13 @@ fn tz_offset(args: &[ArrayRef], rows: usize, session_tz: Tz) -> Result<ArrayRef>
         let display_zone = zone.unwrap_or(session_tz);
         if is_null_value(&args[0], row) {
             out.push(None);
+            continue;
+        }
+        if read_text_as_ntz {
+            let value = temporal_arg(&args[0], row, session_tz, settings, formats)?;
+            out.push(
+                value.map(|value| instant_offset(utc_instant(value, session_tz), display_zone)),
+            );
             continue;
         }
         if let Some(text) = text_at(&args[0], row) {
