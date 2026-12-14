@@ -290,6 +290,22 @@ const LIKE_FAMILY_CASES: &[(&str, &str)] = &[
     ("SELECT 'abc' LIKE ALL ('a%', '%c')", "true"),
     ("SELECT 'abc' LIKE ALL ('a%', 'x%')", "false"),
     ("SELECT 1 WHERE 'abc' LIKE ANY ('a%', 'x%') AND 1 = 1", "1"),
+    ("SELECT 'a' ILIKE ANY ('A')", "true"),
+    ("SELECT 'a' ILIKE ANY ('b')", "false"),
+    ("SELECT NOT 'a' LIKE ANY ('a')", "false"),
+    ("SELECT 'a' NOT LIKE ANY ('a')", "false"),
+    ("SELECT 'a%' LIKE ANY ('a!%') ESCAPE '!'", "true"),
+    ("SELECT 'ab' LIKE ANY ('a!%') ESCAPE '!'", "false"),
+    ("SELECT 'a' LIKE ALL ('a')", "true"),
+    ("SELECT 'a' LIKE ALL ('b')", "false"),
+    (
+        "SELECT a ILIKE ANY ('A') FROM (VALUES ('a')) AS t(a)",
+        "true",
+    ),
+    ("SELECT 1 WHERE 'a' ILIKE ANY ('A')", "1"),
+    ("SELECT '表' ILIKE ANY ('表')", "true"),
+    ("SELECT '' LIKE ANY ('')", "true"),
+    ("SELECT NULL LIKE ANY ('a')", ""),
 ];
 
 #[tokio::test]
