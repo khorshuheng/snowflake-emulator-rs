@@ -16,9 +16,22 @@
 //! Anything else numeric (operator result types, `CEIL`/`FLOOR` scale, ROUND's
 //! third argument) needs the catalog or reaches the function registry, so it
 //! belongs to `num_udf`/`num_semantics` instead. See `docs/number-functions.md`.
+//!
+//! A string *literal* cast reaches [`rewrite_statement`]; a VARCHAR *column*'s
+//! type is known only after planning, so [`rewrite_plan`] applies the same
+//! string-to-`NUMBER` grammar behind a planned cast.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::{
+    Cast as LogicalCast, Expr as LogicalExpr, ExprSchemable, LogicalPlan,
+};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
     SelectItem, Statement, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
@@ -38,6 +51,137 @@ pub(crate) fn rewrite_statement(statement: &mut Statement) -> Result<(), Emulato
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
+}
+
+/// Route a planned `CAST(<text> AS <fixed-point>)` through `TO_NUMBER`.
+///
+/// A string *literal* is rewritten in the AST (`NumVisitor`), but a column's
+/// type is known only after planning; without this pass it reaches Arrow's
+/// string-to-decimal cast, which rejects exponent notation (`'1e3'`) and
+/// truncates where Snowflake rounds. The UDF returns the cast's declared
+/// `NUMBER(p, s)` type; an integer target keeps its Arrow type through a cast
+/// back, and the original field name is restored with an alias so rebuilding
+/// the plan does not rename a column another node refers to.
+pub(crate) fn rewrite_plan(plan: LogicalPlan) -> Result<LogicalPlan, EmulatorError> {
+    let rewritten = rewrite_plan_node(plan).map_err(EmulatorError::from)?;
+    Ok(rewritten.data)
+}
+
+fn rewrite_plan_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, DataFusionError> {
+    // A cast can also sit inside an expression subquery, which is not one of
+    // the plan's inputs.
+    let mapped = plan.map_subqueries(rewrite_plan_node)?;
+    let mut changed = mapped.transformed;
+    let plan = mapped.data;
+    let children = plan
+        .inputs()
+        .iter()
+        .map(|input| (*input).clone())
+        .collect::<Vec<_>>();
+    let mut inputs = Vec::with_capacity(children.len());
+    for child in children {
+        let rewritten = rewrite_plan_node(child)?;
+        changed |= rewritten.transformed;
+        inputs.push(rewritten.data);
+    }
+    // Expression columns come from the node's inputs; a join's predicate can
+    // name a column on either side, so merge both schemas when they disjoint.
+    let scope = expression_scope(&inputs, &plan);
+    let mut expressions = Vec::new();
+    for expression in plan.expressions() {
+        let rewritten = rewrite_expression(expression, &scope)?;
+        changed |= rewritten.transformed;
+        expressions.push(rewritten.data);
+    }
+    if !changed {
+        return Ok(Transformed::new(plan, false, TreeNodeRecursion::Continue));
+    }
+    let plan = plan.with_new_exprs(expressions, inputs)?;
+    Ok(Transformed::new(plan, true, TreeNodeRecursion::Continue))
+}
+
+fn expression_scope(inputs: &[LogicalPlan], plan: &LogicalPlan) -> Arc<DFSchema> {
+    match inputs {
+        [] => Arc::clone(plan.schema()),
+        [input] => Arc::clone(input.schema()),
+        _ => {
+            let mut merged = inputs[0].schema().as_ref().clone();
+            for input in &inputs[1..] {
+                let Ok(joined) = merged.join(input.schema()) else {
+                    return Arc::clone(plan.schema());
+                };
+                merged = joined;
+            }
+            Arc::new(merged)
+        }
+    }
+}
+
+fn rewrite_expression(
+    expression: LogicalExpr,
+    scope: &DFSchema,
+) -> Result<Transformed<LogicalExpr>, DataFusionError> {
+    expression.transform_up(|expression| Ok(rewrite_string_cast(expression, scope)))
+}
+
+fn rewrite_string_cast(expression: LogicalExpr, scope: &DFSchema) -> Transformed<LogicalExpr> {
+    let LogicalExpr::Cast(cast) = &expression else {
+        return Transformed::no(expression);
+    };
+    let Some((precision, scale)) = arrow_string_cast_spec(cast.field.data_type()) else {
+        return Transformed::no(expression);
+    };
+    let source_type = match cast.expr.get_type(scope) {
+        Ok(data_type) => data_type,
+        Err(_) => return Transformed::no(expression),
+    };
+    if !crate::engine::scalars::is_text(&source_type) {
+        return Transformed::no(expression);
+    }
+    let name = expression.schema_name().to_string();
+    let call = LogicalExpr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            num_udf::NumToNumberUdf { fallible: false },
+        )),
+        vec![
+            (*cast.expr).clone(),
+            LogicalExpr::Literal(ScalarValue::Int64(Some(i64::from(precision))), None),
+            LogicalExpr::Literal(ScalarValue::Int64(Some(scale)), None),
+        ],
+    ));
+    let target = cast.field.data_type().clone();
+    let udf_type = ArrowDataType::Decimal128(precision, i8::try_from(scale).unwrap_or(0));
+    let value = if udf_type == target {
+        call
+    } else {
+        LogicalExpr::Cast(LogicalCast::new(Box::new(call), target))
+    };
+    Transformed::yes(value.alias(name))
+}
+
+/// The `(precision, scale)` an Arrow cast target reads as under Snowflake's
+/// string-to-number grammar. Integer targets are `NUMBER(38, 0)`, matching
+/// [`string_cast_spec`].
+fn arrow_string_cast_spec(data_type: &ArrowDataType) -> Option<(u8, i64)> {
+    if let ArrowDataType::Decimal128(precision, scale) = data_type
+        && *scale >= 0
+    {
+        return Some((*precision, i64::from(*scale)));
+    }
+    if matches!(
+        data_type,
+        ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::UInt8
+            | ArrowDataType::UInt16
+            | ArrowDataType::UInt32
+            | ArrowDataType::UInt64
+    ) {
+        return Some((crate::model::types::MAX_PRECISION, 0));
+    }
+    None
 }
 
 #[derive(Default)]

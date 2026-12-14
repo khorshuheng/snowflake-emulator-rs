@@ -931,13 +931,6 @@ D1–D2 follow from the repo's pre-release stance (same reasoning as
 - `WIDTH_BUCKET` computes in `f64`, so values beyond 2^53 are not rejected even
   though the docs bound them; the bucket arithmetic itself is exact within that
   range.
-- A **VARCHAR column** cast to `NUMBER` still goes through Arrow's string
-  cast, which rejects exponent notation: `s::NUMBER(10,2)` on a column holding
-  `'1e3'` fails where the same *string literal* converts. A literal is rewritten
-  to `TO_NUMBER`; a column would need the same UDF behind the cast, which is a
-  plan-level rewrite (the column's type is only known after planning). Writing
-  that column to a fixed-point column converts it (§4.4a), because the write path
-  has both types in hand.
 - **`TYPEOF` of a `NUMBER` cast** follows the folded value, not the declared
   scale: `TYPEOF(1.0::NUMBER(10,1))` answers `INTEGER` where a live account
   answers `DECIMAL`. A literal answers by value on a live account too
