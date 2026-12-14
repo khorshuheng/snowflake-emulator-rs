@@ -25,11 +25,85 @@ use datafusion::sql::sqlparser::ast::{
 use super::json_rewrite::{JsonContext, semi_structured_type};
 use super::session::Session;
 use super::{Engine, resolve_table_name};
-use crate::model::types::{SnowflakeType, is_semi_structured};
+use crate::model::types::SnowflakeType;
 
-/// The semi-structured columns one relation exposes, keyed by the name a
+/// The columns one relation exposes, in projection order, keyed by the name a
 /// reference spells (lower-cased, as identifiers are compared).
-pub(crate) type ColumnTypes = HashMap<String, SnowflakeType>;
+///
+/// An entry can be untyped: a projection whose expression type this pass cannot
+/// infer still occupies its position, so a declared alias column list renames
+/// the right column and does not depend on hash iteration order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnTypes {
+    entries: Vec<(String, Option<SnowflakeType>)>,
+}
+
+impl ColumnTypes {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push(&mut self, name: String, snowflake_type: Option<SnowflakeType>) {
+        self.entries.push((name, snowflake_type));
+    }
+
+    fn insert_if_absent(&mut self, name: String, snowflake_type: Option<SnowflakeType>) {
+        if !self.entries.iter().any(|(existing, _)| existing == &name) {
+            self.entries.push((name, snowflake_type));
+        }
+    }
+
+    fn merge_missing_from(&mut self, right: ColumnTypes) {
+        for (name, snowflake_type) in right.entries {
+            if let Some((_, existing)) = self
+                .entries
+                .iter_mut()
+                .find(|(existing, _)| existing == &name)
+            {
+                if existing.is_none() {
+                    *existing = snowflake_type;
+                }
+            } else {
+                self.entries.push((name, snowflake_type));
+            }
+        }
+    }
+
+    fn typed_map(&self) -> HashMap<String, SnowflakeType> {
+        self.entries
+            .iter()
+            .filter_map(|(name, snowflake_type)| {
+                snowflake_type
+                    .clone()
+                    .map(|snowflake_type| (name.clone(), snowflake_type))
+            })
+            .collect()
+    }
+
+    fn into_typed(self) -> HashMap<String, SnowflakeType> {
+        self.entries
+            .into_iter()
+            .filter_map(|(name, snowflake_type)| {
+                snowflake_type.map(|snowflake_type| (name, snowflake_type))
+            })
+            .collect()
+    }
+}
+
+impl FromIterator<(String, SnowflakeType)> for ColumnTypes {
+    fn from_iter<T: IntoIterator<Item = (String, SnowflakeType)>>(iter: T) -> Self {
+        Self {
+            entries: iter
+                .into_iter()
+                .map(|(name, snowflake_type)| (name, Some(snowflake_type)))
+                .collect(),
+        }
+    }
+}
 
 impl Engine {
     /// Register every relation `statement` reads, and the columns each exposes.
@@ -52,7 +126,10 @@ impl Engine {
                 // reads the table it writes.
                 if let TableObject::TableName(name) = &insert.table {
                     let columns = Box::pin(self.relation_columns(session, name, &ctes)).await;
-                    context.insert_relation(&super::ast_helpers::last_ident_key(name), columns);
+                    context.insert_relation(
+                        &super::ast_helpers::last_ident_key(name),
+                        columns.into_typed(),
+                    );
                 }
             }
             Statement::Update(update) => {
@@ -139,11 +216,10 @@ impl Engine {
             SetExpr::SetOperation { left, right, .. } => {
                 let mut columns = Box::pin(self.resolve_body(session, left, context, ctes)).await;
                 let right = Box::pin(self.resolve_body(session, right, context, ctes)).await;
-                for (name, snowflake_type) in right {
-                    columns.entry(name).or_insert(snowflake_type);
-                }
+                columns.merge_missing_from(right);
                 columns
             }
+            SetExpr::Values(values) => resolve_values(session, values, context),
             _ => ColumnTypes::new(),
         }
     }
@@ -172,10 +248,8 @@ impl Engine {
                 // the only transparent projection.
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
                     for (_, exposed) in &relations {
-                        for (name, snowflake_type) in exposed {
-                            columns
-                                .entry(name.clone())
-                                .or_insert_with(|| snowflake_type.clone());
+                        for (name, snowflake_type) in &exposed.entries {
+                            columns.insert_if_absent(name.clone(), snowflake_type.clone());
                         }
                     }
                     continue;
@@ -185,8 +259,9 @@ impl Engine {
             // A projection of a column re-exposes its declared type, which the
             // date/time layer needs to recognise a timestamp operand; the JSON
             // layer filters this map when it records a relation, so a temporal
-            // entry never reaches it.
-            if let Some(snowflake_type) = semi_structured_type(expr, context)
+            // entry never reaches it. An expression whose type is unknown keeps
+            // its position in the list.
+            let snowflake_type = semi_structured_type(expr, context)
                 .or_else(|| context.column_type(expr))
                 .or_else(|| {
                     super::try_cast_rules::expression_type(
@@ -194,10 +269,8 @@ impl Engine {
                         context,
                         session.timestamp_type_mapping,
                     )
-                })
-            {
-                columns.insert(name, snowflake_type);
-            }
+                });
+            columns.push(name, snowflake_type);
         }
         columns
     }
@@ -247,7 +320,7 @@ impl Engine {
                         .map(|alias| alias.name.value.clone())
                         .unwrap_or_else(|| super::ast_helpers::last_ident_key(name));
                     if !columns.is_empty() {
-                        context.insert_relation(&qualifier, columns.clone());
+                        context.insert_relation(&qualifier, columns.typed_map());
                     }
                     return Some((qualifier, columns));
                 }
@@ -256,7 +329,7 @@ impl Engine {
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
                     .unwrap_or_else(|| super::ast_helpers::last_ident_key(name));
-                context.insert_relation(&qualifier, columns.clone());
+                context.insert_relation(&qualifier, columns.typed_map());
                 Some((qualifier, columns))
             }
             TableFactor::Derived {
@@ -266,12 +339,12 @@ impl Engine {
                 match alias {
                     Some(alias) => {
                         let columns = rename(columns, alias);
-                        context.insert_relation(&alias.name.value, columns.clone());
+                        context.insert_relation(&alias.name.value, columns.typed_map());
                         Some((alias.name.value.clone(), columns))
                     }
                     // `FROM (SELECT …)`: the columns are reachable unqualified.
                     None => {
-                        context.insert_flat_columns(columns);
+                        context.insert_flat_columns(columns.into_typed());
                         None
                     }
                 }
@@ -287,7 +360,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
-                context.insert_relation(&alias.name.value, columns.clone());
+                context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }
             // `TABLE(FLATTEN(…))` before the row-source rewrite, and
@@ -308,7 +381,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
-                context.insert_relation(&alias.name.value, columns.clone());
+                context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }
             // The rewrite of `TABLE(FLATTEN(…))` is an `UNNEST` of
@@ -331,7 +404,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
-                context.insert_relation(&alias.name.value, columns.clone());
+                context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }
             TableFactor::NestedJoin {
@@ -397,15 +470,19 @@ impl Engine {
         else {
             return ColumnTypes::new();
         };
-        view.columns
-            .iter()
-            .zip(view.column_types.iter())
-            .filter_map(|(name, text)| {
-                let snowflake_type = crate::catalog::parse_type_text_public(text)?;
-                is_semi_structured(&snowflake_type)
-                    .then(|| (name.to_ascii_lowercase(), snowflake_type))
-            })
-            .collect()
+        ColumnTypes {
+            entries: view
+                .columns
+                .iter()
+                .zip(view.column_types.iter())
+                .map(|(name, text)| {
+                    (
+                        name.to_ascii_lowercase(),
+                        crate::catalog::parse_type_text_public(text),
+                    )
+                })
+                .collect(),
+        }
     }
 }
 
@@ -441,13 +518,40 @@ fn rename(columns: ColumnTypes, alias: &TableAlias) -> ColumnTypes {
     let names = alias
         .columns
         .iter()
-        .map(|column| column.name.value.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    names
-        .into_iter()
-        .zip(columns)
-        .map(|(name, (_, snowflake_type))| (name, snowflake_type))
-        .collect()
+        .map(|column| column.name.value.to_ascii_lowercase());
+    ColumnTypes {
+        entries: names
+            .zip(columns.entries)
+            .map(|(name, (_, ty))| (name, ty))
+            .collect(),
+    }
+}
+
+/// The columns a `VALUES` body exposes: one per expression in the first row,
+/// typed from the expressions (an unknown stays a positional placeholder).
+fn resolve_values(
+    session: &Session,
+    values: &datafusion::sql::sqlparser::ast::Values,
+    context: &JsonContext,
+) -> ColumnTypes {
+    let Some(first) = values.rows.first() else {
+        return ColumnTypes::new();
+    };
+    let mut columns = ColumnTypes::new();
+    for (index, expr) in first.iter().enumerate() {
+        let name = format!("column{}", index + 1);
+        let snowflake_type = semi_structured_type(expr, context)
+            .or_else(|| context.column_type(expr))
+            .or_else(|| {
+                super::try_cast_rules::expression_type(
+                    expr,
+                    context,
+                    session.timestamp_type_mapping,
+                )
+            });
+        columns.push(name, snowflake_type);
+    }
+    columns
 }
 
 /// The name a projection item's column is referenced by: `SELECT q.v` and

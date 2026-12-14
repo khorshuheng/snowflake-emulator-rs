@@ -310,6 +310,10 @@ impl Engine {
             Some(params) => frame.with_param_values(params)?,
             None => frame,
         };
+        // A TRY_CAST whose AST source type was unknown is validated against the
+        // planned Arrow type here; the pass also strips its marker.
+        let plan = try_cast_rules::validate_plan(frame.logical_plan().clone())?;
+        let frame = DataFrame::new(session.context.state(), plan);
         // A string cast the AST could not see — a VARCHAR column's type is only
         // known after planning — takes Snowflake's number grammar through the
         // same UDF a literal cast is rewritten to.

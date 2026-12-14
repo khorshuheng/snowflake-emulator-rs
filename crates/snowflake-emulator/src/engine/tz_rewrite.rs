@@ -25,6 +25,9 @@ pub struct TzContext {
     pub tz_columns: Vec<String>,
     pub visible_columns: Vec<String>,
     pub session_timezone: Tz,
+    /// Session date/time settings the tolerant `TIMESTAMP_TZ` conversion needs
+    /// when it is built here (before `dt_rewrite` runs).
+    pub dt: super::dt_rewrite::DtContext,
 }
 
 impl TzContext {
@@ -35,6 +38,13 @@ impl TzContext {
             tz_columns: Vec::new(),
             visible_columns: Vec::new(),
             session_timezone,
+            dt: super::dt_rewrite::DtContext {
+                session_timezone,
+                timestamp_type_mapping: Default::default(),
+                week_start: 0,
+                week_of_year_policy: 0,
+                date_time: Default::default(),
+            },
         }
     }
 }
@@ -342,23 +352,19 @@ fn rewrite_expr(expr: &Expr, context: &TzContext) -> Option<Expr> {
             data_type,
             ..
         } => {
-            // A tolerant `TRY_CAST(... AS TIMESTAMP_TZ)` needs the offset-aware
-            // instant/offset pair produced by the date/time layer (which has the
-            // tolerant twin), so leave it for that pass rather than turning it
-            // into a strict cast_to_ntz here.
-            if is_tz(data_type) && matches!(kind, CastKind::TryCast | CastKind::SafeCast) {
-                return None;
-            }
             if is_tz(data_type) {
+                // Keep an already-TZ expression's offset as it is; any other
+                // source goes through the date/time conversion so the written
+                // offset and session/format rules stay in one place. The call is
+                // the instant; `dt_rewrite::tz_parts` reads its offset back.
                 if let Some(parts) = tz_parts(context, inner) {
                     return Some(parts.instant);
                 }
-                if let Some((instant, offset)) = literal_parts(inner, context) {
-                    return Some(tz_from_parts(instant, offset));
-                }
-                let value = cast_to_ntz((**inner).clone());
-                let offset = ntz_offset(value.clone(), context);
-                return Some(tz_from_parts(value, offset));
+                return Some(super::dt_rewrite::timestamp_tz_call(
+                    (**inner).clone(),
+                    &context.dt,
+                    matches!(kind, CastKind::TryCast | CastKind::SafeCast),
+                ));
             }
             if is_ntz(data_type) {
                 let parts = tz_parts(context, inner)?;
@@ -594,11 +600,10 @@ fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
         }
         Expr::Nested(inner) => tz_parts(context, inner),
         Expr::Cast {
-            kind,
             expr: inner,
             data_type,
             ..
-        } if is_tz(data_type) && !matches!(kind, CastKind::TryCast | CastKind::SafeCast) => {
+        } if is_tz(data_type) => {
             if let Some(parts) = tz_parts(context, inner) {
                 return Some(parts);
             }
@@ -991,16 +996,6 @@ fn cast_to_ntz(expr: Expr) -> Expr {
         array: false,
         format: None,
     }
-}
-
-fn ntz_offset(value: Expr, context: &TzContext) -> Expr {
-    function_expr(
-        "sf_tz_ntz_offset",
-        vec![
-            value,
-            Expr::Value(Value::SingleQuotedString(context.session_timezone.to_string()).into()),
-        ],
-    )
 }
 
 fn function_args(function: &Function) -> Vec<&Expr> {
