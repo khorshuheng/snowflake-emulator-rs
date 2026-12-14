@@ -38,7 +38,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
-use super::dt_format::{self, Century, DateTimeSettings, Format, InputFamily};
+use super::dt_format::{self, DateTimeSettings, Format, InputFamily};
 use super::dt_semantics::{
     self, EpochUnit, Part, WeekPolicy, day_of_year, last_day_of_month, months_between, quarter,
 };
@@ -708,19 +708,6 @@ fn session_value(value: &ColumnarValue) -> Option<String> {
         },
         ColumnarValue::Array(_) => None,
     }
-}
-
-/// Read an optional format argument, when it applies to this row.
-fn format_at(array: Option<&ArrayRef>, row: usize) -> Result<Option<Format>> {
-    let Some(text) = array.and_then(|array| text_at(array, row)) else {
-        return Ok(None);
-    };
-    if text.trim().eq_ignore_ascii_case("auto") || text.trim().is_empty() {
-        return Ok(None);
-    }
-    Format::parse(&text)
-        .map(Some)
-        .map_err(|error| DataFusionError::Execution(format!("invalid format '{text}': {error}")))
 }
 
 /// Read an optional time-zone argument.
@@ -2505,11 +2492,6 @@ fn strip_time_offset(text: &str) -> Option<&str> {
         {
             continue;
         }
-        let hours: u32 = digits[..2].parse().ok()?;
-        let minutes: u32 = digits[2..].parse().ok()?;
-        if hours > 18 || minutes > 59 {
-            continue;
-        }
         return Some(trimmed[..index].trim_end());
     }
     None
@@ -2742,13 +2724,10 @@ fn tz_offset(
     // that reader produced — not the offset written in the string. The other
     // callers keep the written offset of a `TO_TIMESTAMP_TZ` string.
     let read_text_as_ntz = bool_at(args.get(3), 0);
-    // The format (when one was passed) is nearly always a literal.
-    let constant_format = args
-        .get(2)
-        .filter(|array| array.len() <= 1 || matches!(array.data_type(), DataType::Null))
-        .map(|array| format_at(Some(array), 0))
-        .transpose()?
-        .flatten();
+    // The format argument (or the session's TIMESTAMP_INPUT_FORMAT when the
+    // argument is NULL) takes precedence over the AUTO digit-string epoch rule,
+    // matching `convert_to_timestamp`.
+    let offset_formats = FormatArgument::new(args.get(2), settings, InputFamily::Timestamp);
     let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         let zone = zone_argument(args.get(1), row)?;
@@ -2765,33 +2744,37 @@ fn tz_offset(
             continue;
         }
         if let Some(text) = text_at(&args[0], row) {
-            // A digit string is an epoch instant (the same reading the timestamp
-            // conversion uses), so its display offset is the session zone's at
-            // that instant rather than a parse failure.
+            let format = offset_formats.resolve(row, settings, InputFamily::Timestamp)?;
+            if let Some(format) = format {
+                let parsed = format
+                    .parse_text(&text, settings.century())
+                    .ok()
+                    .map(|parsed| (parsed.wallclock, parsed.offset_minutes));
+                let Some((wallclock, offset)) = parsed else {
+                    out.push(None);
+                    continue;
+                };
+                out.push(Some(match offset {
+                    Some(minutes) => i64::from(minutes),
+                    None => instant_offset(localize(wallclock, session_tz), display_zone),
+                }));
+                continue;
+            }
+            // With no format, a digit string is an epoch instant (the same
+            // reading the timestamp conversion uses). Live displays a numeric
+            // TIMESTAMP_TZ input in UTC, so its display offset is 0 rather than
+            // the session zone's.
             if let Ok(integer) = text.trim().parse::<i64>() {
                 let unit = EpochUnit::from_magnitude(integer);
                 let (seconds, nanos) = unit.split(integer);
-                if let Some(instant) = DateTime::from_timestamp(seconds, nanos as u32) {
-                    out.push(Some(instant_offset(instant, display_zone)));
+                if DateTime::from_timestamp(seconds, nanos as u32).is_some() {
+                    out.push(Some(0));
                 } else {
                     out.push(None);
                 }
                 continue;
             }
-            // A conversion that was given a format reads the offset with it; the
-            // AUTO parser cannot know where the offset sits in a custom layout.
-            let format = match &constant_format {
-                Some(format) => Some(format.clone()),
-                None => format_at(args.get(2), row)?,
-            };
-            let parsed = format.and_then(|format| {
-                format
-                    .parse_text(&text, Century::default())
-                    .ok()
-                    .map(|parsed| (parsed.wallclock, parsed.offset_minutes))
-            });
-            let parsed = parsed.or_else(|| parse_timestamp(&text));
-            let Some((wallclock, offset)) = parsed else {
+            let Some((wallclock, offset)) = parse_timestamp(&text) else {
                 out.push(None);
                 continue;
             };

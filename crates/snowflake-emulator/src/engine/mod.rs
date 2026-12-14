@@ -1023,7 +1023,9 @@ fn tz_context(session: &Session) -> tz_rewrite::TzContext {
         .timezone
         .parse::<chrono_tz::Tz>()
         .unwrap_or(chrono_tz::UTC);
-    tz_rewrite::TzContext::empty(timezone)
+    let mut context = tz_rewrite::TzContext::empty(timezone);
+    context.dt = dt_context(session);
+    context
 }
 
 fn declared_column(

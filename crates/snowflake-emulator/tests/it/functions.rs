@@ -666,6 +666,7 @@ const TRY_CAST_TEMPORAL_CASES: &[(&str, &str)] = &[
     ("SELECT TRY_CAST('0:0:0' AS TIME)", "00:00:00"),
     ("SELECT TRY_CAST('12:00:00 PM' AS TIME)", "12:00:00"),
     ("SELECT TRY_CAST('12:00:00 +02:00' AS TIME)", "12:00:00"),
+    ("SELECT TRY_CAST('12:00:00 +99:99' AS TIME)", "12:00:00"),
     ("SELECT TRY_CAST('12:00:00Z' AS TIME)", "12:00:00"),
     ("SELECT TRY_CAST('2' AS TIME)", "00:00:02"),
     ("SELECT TRY_CAST('-1' AS TIME)", "23:59:59"),
@@ -682,10 +683,28 @@ async fn try_cast_temporal_targets_use_the_snowflake_readers() {
     // The precision narrows the value, and nanosecond TIME keeps all nine digits.
     check(
         &mut harness,
-        &[(
-            "SELECT TRY_CAST('12:34:56.123456789' AS TIME(9)) = TIME '12:34:56.123456789'",
-            "true",
-        )],
+        &[
+            (
+                "SELECT TRY_CAST('12:34:56.123456789' AS TIME(9)) = TIME '12:34:56.123456789'",
+                "true",
+            ),
+            (
+                "SELECT TO_VARCHAR(TRY_CAST('2020-01-01 12:00:00 +02:00' AS TIMESTAMP_TZ))",
+                "2020-01-01 12:00:00.000 +0200",
+            ),
+            (
+                "SELECT TRY_CAST('2020-01-01 12:00:00 +02:00' AS TIMESTAMP_TZ)::VARCHAR",
+                "2020-01-01 12:00:00.000 +0200",
+            ),
+            (
+                "SELECT DATE_PART('hour', TRY_CAST('2020-01-01 12:00:00 +02:00' AS TIMESTAMP_TZ))",
+                "12",
+            ),
+            (
+                "SELECT TO_VARCHAR(TRY_CAST('2020-01-01 12:00:00 +02:00' AS TIMESTAMP_TZ) + INTERVAL '1 day', 'YYYY-MM-DD HH24:MI:SS')",
+                "2020-01-02 12:00:00",
+            ),
+        ],
     )
     .await;
     // Strict casts still raise the temporal errors.
@@ -699,6 +718,50 @@ async fn try_cast_temporal_targets_use_the_snowflake_readers() {
             .await
             .expect_err(&format!("{sql} should fail"));
         assert_eq!(error.code(), code, "{sql}: {error}");
+    }
+}
+
+/// Measured on a live account: a numeric TIMESTAMP_TZ input is displayed in UTC,
+/// and an explicit/session input format takes precedence over the epoch reading.
+#[tokio::test]
+async fn try_cast_timestamp_tz_honours_input_format() {
+    let mut harness = harness().await;
+    harness
+        .exec("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
+        .await;
+    for (sql, instant, offset) in [
+        (
+            "SELECT TO_TIMESTAMP_TZ('01022020120000', 'DDMMYYYYHH24MISS')",
+            "2020-02-01T20:00:00Z",
+            -480,
+        ),
+        (
+            "SELECT TO_TIMESTAMP_TZ('1700000000')",
+            "2023-11-14T22:13:20Z",
+            0,
+        ),
+        (
+            "SELECT TRY_CAST('1700000000' AS TIMESTAMP_TZ)",
+            "2023-11-14T22:13:20Z",
+            0,
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        let (value, actual_offset) = timestamp_tz_cell(&result);
+        assert_eq!(value, instant, "{sql}");
+        assert_eq!(actual_offset, offset, "{sql}");
+    }
+    harness
+        .exec("ALTER SESSION SET TIMESTAMP_INPUT_FORMAT = 'DDMMYYYYHH24MISS'")
+        .await;
+    for sql in [
+        "SELECT TRY_CAST('01022020120000' AS TIMESTAMP_TZ)",
+        "SELECT CAST('01022020120000' AS TIMESTAMP_TZ)",
+    ] {
+        let result = harness.exec(sql).await;
+        let (value, offset) = timestamp_tz_cell(&result);
+        assert_eq!(value, "2020-02-01T20:00:00Z", "{sql}");
+        assert_eq!(offset, -480, "{sql}");
     }
 }
 
@@ -2819,6 +2882,14 @@ const TRY_CAST_SOURCE_ACCEPT_CASES: &[(&str, &str)] = &[
     ("SELECT TRY_CAST(NULL AS NUMBER)", ""),
     ("SELECT TRY_CAST(NULL AS VARIANT)", ""),
     ("SELECT TRY_CAST(NULL AS DATE)", ""),
+    ("SELECT TRY_CAST(NULL AS ARRAY)", ""),
+    ("SELECT TRY_CAST(NULL AS OBJECT)", ""),
+    ("SELECT TRY_CAST(NULL AS GEOGRAPHY)", ""),
+    ("SELECT TRY_CAST(NULL AS BINARY)", ""),
+    (
+        "SELECT TRY_CAST(b AS NUMBER) FROM (SELECT 'x', PARSE_JSON('1'), '0102') AS t(a, v, b)",
+        "102",
+    ),
 ];
 
 #[tokio::test]
@@ -2925,6 +2996,76 @@ async fn try_cast_rejects_non_string_sources() {
             "SELECT TRY_CAST(x AS VARCHAR) FROM (SELECT 1 AS x)",
             "001065",
             "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(ABS(-1) AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(2,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(ABS(-1) AS DATE)",
+            "001007",
+            "invalid type [TRY_CAST(ABS(-1))] for parameter 'TO_DATE'",
+        ),
+        (
+            "SELECT TRY_CAST(LENGTH('abc') AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(18,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(COUNT(*) AS VARCHAR) FROM (VALUES (1)) t(x)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(18,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(DATEADD(day, 1, DATE '2020-01-01') AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST((SELECT 1) AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(CASE WHEN TRUE THEN 1 END AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(x AS VARCHAR) FROM (VALUES (1)) t(x)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(1,0) and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(DATE '2020-01-01' + INTERVAL '1 day' AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(ABS(-1) AS ARRAY)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types NUMBER(2,0) and ARRAY",
+        ),
+        (
+            "SELECT TRY_CAST(SIN(0) AS VARCHAR)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types FLOAT and VARCHAR(134217728)",
+        ),
+        (
+            "SELECT TRY_CAST(DATE '2020-01-01' AS NUMBER)",
+            "001007",
+            "invalid type [TRY_CAST(TO_DATE('2020-01-01'))] for parameter 'TO_NUMBER'",
+        ),
+        (
+            "SELECT TRY_CAST(TIME '12:00:00' AS DATE)",
+            "001007",
+            "invalid type [TRY_CAST(TO_TIME('12:00:00'))] for parameter 'TO_DATE'",
+        ),
+        (
+            "SELECT TRY_CAST(v AS NUMBER) FROM (SELECT 'x', PARSE_JSON('1'), '0102') AS t(a, v, b)",
+            "001065",
+            "Function TRY_CAST cannot be used with arguments of types VARIANT and NUMBER(38,0)",
         ),
     ] {
         let error = harness

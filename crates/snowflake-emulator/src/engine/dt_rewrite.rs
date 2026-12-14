@@ -64,7 +64,7 @@ impl DtContext {
     }
 
     /// The three trailing arguments every `sf_dt_*` call carries.
-    fn session_args(&self) -> Vec<Expr> {
+    pub(crate) fn session_args(&self) -> Vec<Expr> {
         vec![
             string_literal(self.session_timezone.name()),
             Expr::Value(Value::Number(self.week_start.to_string(), false).into()),
@@ -369,6 +369,19 @@ fn cast_call(
     }
     args.extend(context.session_args());
     Some(function_expr(function, args))
+}
+
+/// The `TIMESTAMP_TZ` conversion a `CAST`/`TRY_CAST(... AS TIMESTAMP_TZ)`
+/// becomes while the timezone layer still needs its instant/offset parts.
+pub(crate) fn timestamp_tz_call(inner: Expr, context: &DtContext, try_cast: bool) -> Expr {
+    let function = if try_cast {
+        DtFunction::TryToTimestampTz
+    } else {
+        DtFunction::ToTimestampTz
+    };
+    let mut args = vec![inner, Expr::Value(Value::Null.into())];
+    args.extend(context.session_args());
+    function_expr(function, args)
 }
 
 fn rewrite_function(

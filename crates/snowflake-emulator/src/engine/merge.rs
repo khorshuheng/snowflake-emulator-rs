@@ -1034,7 +1034,7 @@ fn offset_expression(
 }
 
 fn target_context(source: &Source, target: &Target) -> TzContext {
-    let mut context = TzContext::empty(source.tz.session_timezone);
+    let mut context = source.tz.clone();
     context.table_key = target.reference.clone();
     context.table_name = target.table.clone();
     context.tz_columns = target
@@ -1042,6 +1042,7 @@ fn target_context(source: &Source, target: &Target) -> TzContext {
         .iter()
         .map(|(_, column)| column.clone())
         .collect();
+    context.visible_columns = Vec::new();
     context
 }
 

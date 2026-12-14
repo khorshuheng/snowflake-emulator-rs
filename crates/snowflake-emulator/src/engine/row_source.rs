@@ -223,6 +223,8 @@ impl Engine {
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, statement, bindings)?;
+        let plan = try_cast_rules::validate_plan(frame.logical_plan().clone())?;
+        let frame = DataFrame::new(session.context.state(), plan);
         // main resolves `SYSTEM$TYPEOF` before the columns are named; the alias
         // spelling is restored on top of that plan.
         let plan = self
