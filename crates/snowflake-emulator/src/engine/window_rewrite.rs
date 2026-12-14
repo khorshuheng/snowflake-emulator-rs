@@ -253,12 +253,12 @@ fn rewrite_expr(expr: &Expr) -> Result<Option<Expr>, EmulatorError> {
 /// `RATIO_TO_REPORT(x) OVER (...)` is the row's value over its partition's
 /// sum ([docs: `functions/ratio_to_report`]).
 ///
-/// The page allows `ORDER BY` inside `OVER` only "for syntactic consistency"
-/// and says it "does not affect the calculation", so the ordering is dropped
-/// from the synthesised `SUM(x) OVER (...)` (leaving it would turn the sum
-/// into a running total). The syntax lists no window frame, so an explicit
-/// frame is rejected the way the ordered-set window forms reject one. A
-/// partition whose sum is zero yields NULL through `NULLIF`.
+/// The arithmetic is [`super::num_udf::RatioToReport`], a window UDF that sees
+/// each row's argument once, so a volatile expression is not evaluated twice.
+/// This pass owns the syntax: the page allows `ORDER BY` inside `OVER` only
+/// "for syntactic consistency" and says it "does not affect the calculation",
+/// so the ordering is dropped; the syntax lists no window frame, so an explicit
+/// frame is rejected the way the ordered-set window forms reject one.
 fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
     let Some(window) = function.over.as_ref() else {
         return Err(EmulatorError::Sql(
@@ -293,22 +293,14 @@ fn ratio_to_report(function: &Function) -> Result<Expr, EmulatorError> {
         return Err(ratio_argument_error());
     };
     let value = super::num_rewrite::arithmetic_operand(value.clone());
-    let mut sum_spec = spec.clone();
-    sum_spec.order_by.clear();
-    let sum = match super::ast_helpers::function_expr("SUM", vec![value.clone()]) {
-        Expr::Function(mut sum) => {
-            sum.over = Some(WindowType::WindowSpec(sum_spec));
-            Expr::Function(sum)
-        }
-        other => other,
+    let mut window = spec.clone();
+    window.order_by.clear();
+    let mut call = match super::ast_helpers::function_expr("sf_ratio_to_report", vec![value]) {
+        Expr::Function(call) => call,
+        other => return Ok(other),
     };
-    let zero = Expr::Value(Value::Number("0".to_string(), false).into());
-    let guarded = super::ast_helpers::function_expr("NULLIF", vec![sum, zero]);
-    Ok(super::num_udf::binary_expr(
-        super::num_udf::NumFunction::Div,
-        value,
-        guarded,
-    ))
+    call.over = Some(WindowType::WindowSpec(window));
+    Ok(Expr::Function(call))
 }
 
 fn ratio_argument_error() -> EmulatorError {
