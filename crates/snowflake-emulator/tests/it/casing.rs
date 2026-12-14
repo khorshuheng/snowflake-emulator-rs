@@ -1069,3 +1069,338 @@ async fn a_set_operation_keeps_the_stored_column_spelling() {
         }
     }
 }
+
+/// References inside a derived table or CTE resolve against the output spelling
+/// of that level, and a wrong spelling is refused instead of reaching the
+/// planner.
+#[tokio::test]
+async fn column_references_resolve_through_derived_tables_and_ctes() {
+    let mut harness = Harness::new().await;
+    for sql in [
+        "WITH mixed AS (SELECT 1 AS \"i\") SELECT \"i\" FROM mixed",
+        "SELECT \"i\" FROM (SELECT 1 AS \"i\") mixed",
+        "WITH mixed(\"i\") AS (SELECT 1) SELECT \"i\" FROM mixed",
+        "WITH mixed(i) AS (SELECT 1) SELECT i FROM mixed",
+        "SELECT i FROM (SELECT 1 AS \"x\") q(i)",
+    ] {
+        harness.exec(sql).await;
+    }
+    for (sql, echo) in [
+        ("WITH mixed AS (SELECT 1 AS \"i\") SELECT i FROM mixed", "I"),
+        ("SELECT i FROM (SELECT 1 AS \"i\") mixed", "I"),
+        ("SELECT \"i\" FROM (SELECT 1 AS i) mixed", "\"i\""),
+        ("WITH mixed(\"i\") AS (SELECT 1) SELECT i FROM mixed", "I"),
+        ("SELECT i FROM (SELECT 1 AS \"x\") q(\"i\")", "I"),
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message,
+            format!("SQL compilation error: invalid identifier '{echo}'"),
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+}
+
+/// A view's own body resolves at creation and its output columns resolve in the
+/// query that reads it.
+#[tokio::test]
+async fn column_references_resolve_through_views() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE vt (\"MiXeD\" INTEGER)").await;
+    harness.exec("INSERT INTO vt VALUES (5)").await;
+    harness
+        .exec("CREATE VIEW v_mix AS SELECT \"MiXeD\" FROM vt")
+        .await;
+    harness.exec("CREATE VIEW v_i AS SELECT 1 AS \"i\"").await;
+    harness
+        .exec("CREATE VIEW v_list (\"MiXeD\") AS SELECT 1")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT \"MiXeD\" FROM v_mix").await),
+        vec![vec!["5".to_string()]]
+    );
+    for (sql, echo) in [
+        ("SELECT MiXeD FROM v_mix", "MIXED"),
+        ("SELECT mixed FROM v_mix", "MIXED"),
+        ("SELECT i FROM v_i", "I"),
+        ("SELECT mixed FROM v_list", "MIXED"),
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message,
+            format!("SQL compilation error: invalid identifier '{echo}'"),
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+}
+
+/// `FLATTEN` and a `VALUES` derived table expose Snowflake's output names; a
+/// wrong spelling of one is an invalid identifier.
+#[tokio::test]
+async fn column_references_resolve_table_functions_and_values() {
+    let mut harness = Harness::new().await;
+    for sql in [
+        "SELECT seq FROM TABLE(FLATTEN(input => [1, 2]))",
+        "SELECT SeQ FROM TABLE(FLATTEN(input => [1, 2]))",
+        "SELECT \"SEQ\" FROM TABLE(FLATTEN(input => [1, 2]))",
+        "SELECT column1 FROM (VALUES (1)) v",
+        "SELECT \"COLUMN1\" FROM (VALUES (1)) v",
+    ] {
+        harness.exec(sql).await;
+    }
+    for (sql, echo) in [
+        (
+            "SELECT \"seq\" FROM TABLE(FLATTEN(input => [1, 2]))",
+            "\"seq\"",
+        ),
+        ("SELECT \"column1\" FROM (VALUES (1)) v", "\"column1\""),
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message,
+            format!("SQL compilation error: invalid identifier '{echo}'"),
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+}
+
+/// A `MERGE`'s `ON` and `WHEN` clauses name the target and the source together,
+/// so each reference resolves by the spelling its column was created under.
+#[tokio::test]
+async fn merge_clauses_resolve_by_column_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE mt (id INTEGER, \"MiXeD\" INTEGER)")
+        .await;
+    harness
+        .exec("CREATE TABLE ms (id INTEGER, \"MiXeD\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO ms VALUES (1, 10)").await;
+
+    for sql in [
+        "MERGE INTO mt USING ms ON mt.id = ms.id \
+         WHEN MATCHED THEN UPDATE SET \"MiXeD\" = ms.\"MiXeD\"",
+        "MERGE INTO mt USING (SELECT 1 AS id, 2 AS \"MiXeD\") ms \
+         ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET \"MiXeD\" = ms.\"MiXeD\"",
+    ] {
+        harness.exec(sql).await;
+    }
+    assert_eq!(
+        refusal(
+            &mut harness,
+            "MERGE INTO mt USING ms ON mt.id = ms.id \
+             WHEN MATCHED THEN UPDATE SET \"MiXeD\" = ms.mixed",
+        )
+        .await
+        .0,
+        "SQL compilation error: invalid identifier 'MS.MIXED'"
+    );
+    assert_eq!(
+        refusal(
+            &mut harness,
+            "MERGE INTO mt USING (SELECT 1 AS id, 2 AS \"i\") ms \
+             ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET \"MiXeD\" = ms.i",
+        )
+        .await
+        .0,
+        "SQL compilation error: invalid identifier 'MS.I'"
+    );
+}
+
+/// `ALTER TABLE`'s column operations compare the spelling the statement wrote
+/// with the stored display name, never the folded key.
+#[tokio::test]
+async fn alter_column_operations_match_the_stored_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE alt (id INTEGER, \"b\" INTEGER)")
+        .await;
+    let (message, code, state) =
+        refusal(&mut harness, "ALTER TABLE alt RENAME COLUMN b TO c").await;
+    assert_eq!(
+        message,
+        "SQL compilation error:\nObject 'B' does not exist or not authorized."
+    );
+    assert_eq!((code, state), ("002001", "02000"));
+    harness
+        .exec("ALTER TABLE alt RENAME COLUMN \"b\" TO \"c\"")
+        .await;
+    let described = rows(&harness.exec("DESCRIBE TABLE alt").await);
+    assert_eq!(
+        described
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        vec!["ID", "c"]
+    );
+
+    harness
+        .exec("CREATE TABLE alt2 (id INTEGER, \"b\" INTEGER)")
+        .await;
+    let (message, code, state) = refusal(&mut harness, "ALTER TABLE alt2 DROP COLUMN b").await;
+    assert_eq!(message, "SQL compilation error:\ncolumn 'B' does not exist");
+    assert_eq!((code, state), ("001431", "42601"));
+    harness.exec("ALTER TABLE alt2 DROP COLUMN \"b\"").await;
+
+    harness
+        .exec("CREATE TABLE alt3 (id INTEGER, \"b\" INTEGER)")
+        .await;
+    for sql in [
+        "ALTER TABLE alt3 ALTER COLUMN b SET DATA TYPE VARCHAR(10)",
+        "ALTER TABLE alt3 ALTER COLUMN b DROP NOT NULL",
+        "ALTER TABLE alt3 ALTER COLUMN b SET DEFAULT 1",
+        "ALTER TABLE alt3 ALTER COLUMN b COMMENT 'x'",
+        "ALTER TABLE alt3 ALTER COLUMN b UNSET COMMENT",
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message, "SQL compilation error: invalid identifier 'B'",
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+    harness
+        .exec("ALTER TABLE alt3 ALTER COLUMN \"b\" COMMENT 'x'")
+        .await;
+
+    harness.exec("CREATE TABLE alt4 (a INTEGER)").await;
+    let (message, code, state) =
+        refusal(&mut harness, "ALTER TABLE alt4 ADD COLUMN A INTEGER").await;
+    assert_eq!(message, "SQL compilation error:\ncolumn 'A' already exists");
+    assert_eq!((code, state), ("001430", "42601"));
+    harness
+        .exec("ALTER TABLE alt4 ADD COLUMN \"a\" INTEGER")
+        .await;
+    // `"b"` exists; `ADD COLUMN IF NOT EXISTS b` asks for `B`, a new spelling.
+    harness.exec("CREATE TABLE alt5 (\"b\" INTEGER)").await;
+    harness
+        .exec("ALTER TABLE alt5 ADD COLUMN IF NOT EXISTS b INTEGER")
+        .await;
+    let described = rows(&harness.exec("DESCRIBE TABLE alt5").await);
+    assert_eq!(
+        described
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "B"]
+    );
+}
+
+/// A reference whose spelling reaches nothing in a fully readable level is
+/// `000904 invalid identifier` with the same echo a near miss uses, while a
+/// correlated reference still binds to its enclosing query.
+#[tokio::test]
+async fn an_unknown_column_reference_is_an_invalid_identifier() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE st (a INTEGER, \"MiXeD\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO st VALUES (1, 2)").await;
+    for (sql, echo) in [
+        ("SELECT no_such FROM st", "NO_SUCH"),
+        ("SELECT st.no_such FROM st", "ST.NO_SUCH"),
+        ("SELECT \"no_such\" FROM st", "\"no_such\""),
+        ("SELECT 1 AS a ORDER BY b", "B"),
+        ("SELECT a FROM st WHERE nope = 1", "NOPE"),
+        ("SELECT missing", "MISSING"),
+    ] {
+        let (message, code, state) = refusal(&mut harness, sql).await;
+        assert_eq!(
+            message,
+            format!("SQL compilation error: invalid identifier '{echo}'"),
+            "{sql}"
+        );
+        assert_eq!((code, state), ("000904", "42000"), "{sql}");
+    }
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT a FROM st WHERE EXISTS (SELECT 1 FROM st s WHERE s.a = st.a)")
+                .await
+        ),
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT 1 AS z FROM st WHERE z = 1").await),
+        vec![vec!["1".to_string()]]
+    );
+}
+
+/// A repeated bare column reports its declared display spelling, not the
+/// rendered AST text of the reference (which carries quotes and folds case).
+#[tokio::test]
+async fn a_repeated_quoted_column_reports_the_stored_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE repq (\"a\" INTEGER, \"MiXeD\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO repq VALUES (7, 9)").await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT \"a\", \"a\" FROM repq").await),
+        vec!["a".to_string(), "a".to_string()]
+    );
+    assert_eq!(
+        column_names(&harness.exec("SELECT \"MiXeD\", \"MiXeD\" FROM repq").await),
+        vec!["MiXeD".to_string(), "MiXeD".to_string()]
+    );
+    assert_eq!(
+        column_names(
+            &harness
+                .exec("SELECT repq.\"MiXeD\", \"MiXeD\" FROM repq")
+                .await
+        ),
+        vec!["MiXeD".to_string(), "MiXeD".to_string()]
+    );
+}
+
+/// `CREATE TABLE AS` and a view body keep the stored spelling through the
+/// rewrite chain, and an expression over a quoted column reports Snowflake's
+/// folded text (`MAX("MIXED")`), as a live account does.
+#[tokio::test]
+async fn ctas_and_view_bodies_keep_the_stored_spelling() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE cv (a INTEGER, \"MiXeD\" INTEGER)")
+        .await;
+    harness.exec("INSERT INTO cv VALUES (1, 5)").await;
+    harness
+        .exec("CREATE TABLE ctas1 AS SELECT \"MiXeD\", a FROM cv")
+        .await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM ctas1").await),
+        vec!["MiXeD".to_string(), "A".to_string()]
+    );
+    harness
+        .exec("CREATE TABLE ctas2 AS SELECT \"MiXeD\" AS \"Out Col\" FROM cv")
+        .await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM ctas2").await),
+        vec!["Out Col".to_string()]
+    );
+    harness
+        .exec("CREATE TABLE ctas3 AS SELECT * FROM (SELECT 1 AS \"MiXeD\") q")
+        .await;
+    assert_eq!(
+        column_names(&harness.exec("SELECT * FROM ctas3").await),
+        vec!["MiXeD".to_string()]
+    );
+    harness.exec("CREATE TABLE dt (d VARCHAR(20))").await;
+    harness.exec("INSERT INTO dt VALUES ('2020-01-02')").await;
+    harness
+        .exec(
+            "CREATE VIEW vrew AS SELECT DATE_TRUNC('month', TO_DATE(d)) AS m, \
+             IFF(1 = 1, 'a', 'b') AS f FROM dt",
+        )
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT * FROM vrew").await),
+        vec![vec!["2020-01-01".to_string(), "a".to_string()]]
+    );
+    assert_eq!(
+        column_names(&harness.exec("SELECT MAX(\"MiXeD\") FROM cv").await),
+        vec!["MAX(\"MIXED\")".to_string()]
+    );
+}

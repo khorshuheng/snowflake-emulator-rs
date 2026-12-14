@@ -173,6 +173,12 @@ pub fn apply_projection_names_when<F>(
 /// with that prefix is stripped from a result as a storage column.
 const INTERNAL_PREFIX: &str = "__sfproj_";
 
+/// Prefix of a client name that belongs to a repeated *bare* column: the result
+/// layer recovers the declared display spelling from the plan, which keeps a
+/// quoted column's case (`"MiXeD"`, `"a"`), while a view's duplicate check still
+/// sees the fallback spelling after the marker is stripped.
+pub(crate) const COLUMN_DISPLAY_MARKER: char = '\u{1}';
+
 /// Give every top-level projection a name that is unique in its select list.
 ///
 /// `alias_display` is the map [`crate::model::ident::alias_display`] captured
@@ -360,8 +366,7 @@ pub(crate) fn unique_projection(
                 names.insert(unique.to_lowercase(), display_of(&name, aliases));
             }
             SelectItem::UnnamedExpr(expr) => {
-                if let Some(text) = bare_column(expr) {
-                    let column = last_part(&text);
+                if let Some(column) = bare_column(expr) {
                     note_name(&column, aliases, &mut seen_names, &mut repeated);
                     // Keyed by the column's own name: `a` and `t.a` are one column,
                     // and DataFusion names both of them `t.a`, so live reports the
@@ -372,9 +377,15 @@ pub(crate) fn unique_projection(
                     }
                     // A repeated column keeps its qualifier nowhere, so it takes an
                     // internal name: an alias made of its own name would collide
-                    // again once the storage spelling is lower-cased.
+                    // again once the storage spelling is lower-cased. The client
+                    // name is not recorded here: the result layer recovers the
+                    // declared column's display spelling through the plan, which
+                    // keeps a quoted column's case (`"MiXeD"`, not `"MIXED"`).
                     let internal = next_internal(counter, &mut taken);
-                    names.insert(internal.to_lowercase(), display_of(&column, aliases));
+                    names.insert(
+                        internal.to_lowercase(),
+                        format!("{COLUMN_DISPLAY_MARKER}{}", display_of(&column, aliases)),
+                    );
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),
                         alias: quote(&internal),
@@ -500,18 +511,15 @@ fn free_name(taken: &mut HashSet<String>, candidate: impl Fn(usize) -> String) -
     }
 }
 
-/// The text of a bare column reference, which is the one projection shape this
-/// pass leaves alone.
+/// The column key of a bare column reference, which is the one projection shape
+/// this pass leaves alone. The rendered AST would carry quotes and upper-case
+/// the spelling (`"A"` for `"a"`); the plan knows the declared display name.
 fn bare_column(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Some(expression_text(expr)),
+        Expr::Identifier(ident) => Some(ident.value.to_lowercase()),
+        Expr::CompoundIdentifier(parts) => parts.last().map(|ident| ident.value.to_lowercase()),
         _ => None,
     }
-}
-
-/// The name a bare column reports, without its qualifier: `t.a` is `a`.
-fn last_part(text: &str) -> String {
-    text.rsplit('.').next().unwrap_or(text).to_string()
 }
 
 /// A name the engine invented for the plan rather than for the client: a hidden

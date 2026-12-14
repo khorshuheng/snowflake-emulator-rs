@@ -604,10 +604,17 @@ fn alias_source_projections(query: &mut Query) {
         let SelectItem::UnnamedExpr(expr) = item else {
             continue;
         };
-        let alias = Expr::to_string(expr);
+        let alias = match expr {
+            Expr::Identifier(ident) => ident.clone(),
+            Expr::CompoundIdentifier(idents) => idents
+                .last()
+                .cloned()
+                .unwrap_or_else(|| Ident::with_quote('"', Expr::to_string(expr))),
+            _ => Ident::with_quote('"', Expr::to_string(expr)),
+        };
         *item = SelectItem::ExprWithAlias {
             expr: expr.clone(),
-            alias: Ident::with_quote('"', alias),
+            alias,
         };
     }
 }
@@ -623,9 +630,7 @@ fn source_projection_names(query: &Query) -> Option<Vec<String>> {
         .projection
         .iter()
         .map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } => {
-                Some(Ident::with_quote(alias.quote_style.unwrap_or('"'), &alias.value).to_string())
-            }
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.to_string()),
             SelectItem::UnnamedExpr(expr) => {
                 Some(Ident::with_quote('"', expr.to_string()).to_string())
             }
@@ -652,7 +657,7 @@ fn positional_alias(expr: &Expr, source: &Query) -> String {
     else {
         return expr.to_string();
     };
-    Ident::with_quote(alias.quote_style.unwrap_or('"'), &alias.value).to_string()
+    alias.to_string()
 }
 
 fn select_of(query: &Query) -> Option<&Select> {

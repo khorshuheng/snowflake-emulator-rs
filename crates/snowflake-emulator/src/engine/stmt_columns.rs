@@ -105,8 +105,9 @@ impl Engine {
                 // from the plan instead of falling back to Arrow.
                 declared = self.declared_from_plan(session, plan, index).await;
             }
-            let mut column = match declared {
-                Some(column) => ResultColumn::from_declared_named(&column, field.name()),
+            let declared_display = declared.as_ref().map(DeclaredColumn::display_name);
+            let mut column = match &declared {
+                Some(column) => ResultColumn::from_declared_named(column, field.name()),
                 None => {
                     ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
@@ -118,7 +119,16 @@ impl Engine {
                 .get(field.name())
                 .or_else(|| alias_display.get(&field.name().to_lowercase()))
             {
-                column.name = display.clone();
+                if let Some(fallback) =
+                    display.strip_prefix(crate::engine::query_names::COLUMN_DISPLAY_MARKER)
+                {
+                    // A repeated bare column: the plan carries the declared
+                    // display spelling (`"MiXeD"`, `"a"`), not the folded key
+                    // the fallback records.
+                    column.name = declared_display.unwrap_or_else(|| fallback.to_string());
+                } else {
+                    column.name = display.clone();
+                }
             } else if let Some(display) = self
                 .view_output_display(session, qualifier, field.name())
                 .await

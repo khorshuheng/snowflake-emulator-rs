@@ -132,6 +132,22 @@ pub enum EmulatorError {
         sql_state: &'static str,
         message: String,
     },
+    /// `ALTER TABLE ... RENAME COLUMN` naming a column no spelling reaches; live
+    /// answers `002001 (02000)` with Snowflake's object-not-found sentence.
+    #[error("SQL compilation error:\nObject '{0}' does not exist or not authorized.")]
+    AlterColumnObjectNotFound(String),
+    /// `ALTER TABLE ... DROP COLUMN` naming a column no spelling reaches:
+    /// `001431 (42601) SQL compilation error:\ncolumn 'B' does not exist`.
+    #[error("SQL compilation error:\ncolumn '{0}' does not exist")]
+    AlterColumnNotFound(String),
+    /// `ALTER TABLE ... ADD COLUMN` of a spelling the table already holds:
+    /// `001430 (42601) SQL compilation error:\ncolumn 'A' already exists`.
+    #[error("SQL compilation error:\ncolumn '{0}' already exists")]
+    AlterColumnExists(String),
+    /// `ALTER TABLE ... RENAME COLUMN` onto a spelling already present on a
+    /// different column: `002002 (42710)` naming the qualified column.
+    #[error("SQL compilation error:\nObject '{0}' already exists.")]
+    AlterColumnRenameExists(String),
     #[error("Invalid identifier: {0}")]
     InvalidIdentifier(String),
     /// `000008 (0A000)`: the client's `MULTI_STATEMENT_COUNT` does not match the
@@ -360,6 +376,9 @@ impl EmulatorError {
             return "22000";
         }
         match self {
+            Self::AlterColumnObjectNotFound(_) => "02000",
+            Self::AlterColumnNotFound(_) | Self::AlterColumnExists(_) => "42601",
+            Self::AlterColumnRenameExists(_) => "42710",
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "42S02",
             // A namespace Snowflake cannot find reports `02000`, not the
             // `42S02` of an object.
@@ -417,6 +436,10 @@ impl EmulatorError {
             return "100071";
         }
         match self {
+            Self::AlterColumnObjectNotFound(_) => "002001",
+            Self::AlterColumnNotFound(_) => "001431",
+            Self::AlterColumnExists(_) => "001430",
+            Self::AlterColumnRenameExists(_) => "002002",
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "002003",
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
             Self::ObjectMissing => "002043",

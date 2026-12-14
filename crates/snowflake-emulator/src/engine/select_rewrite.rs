@@ -3006,7 +3006,7 @@ async fn is_view_reference(session: &Session, factor: &TableFactor) -> bool {
 ///   SELECT t.id …` would return NULL for every row instead of failing.
 pub fn recursive_view_body(
     view: &str,
-    columns: &[String],
+    columns: &[Ident],
     query: Query,
 ) -> Result<(Query, Vec<String>), EmulatorError> {
     // `AS ( … )` arrives as a nested query; the CTE that replaces it is that
@@ -3061,16 +3061,26 @@ pub fn recursive_view_body(
     };
     // Without a column list the names, and the spelling Snowflake reports for
     // them, come from the anchor branch.
-    let (columns, display): (Vec<String>, Vec<String>) = if columns.is_empty() {
+    let (columns, display): (Vec<(String, Ident)>, Vec<String>) = if columns.is_empty() {
         let named = anchor_column_names(anchor).ok_or_else(|| {
             EmulatorError::Unsupported(format!(
                 "a recursive view's anchor branch has no name for every column (a wildcard or an \
                  expression without an alias): list them, CREATE RECURSIVE VIEW {view} (a, b) AS …"
             ))
         })?;
-        named.into_iter().unzip()
+        let display = named
+            .iter()
+            .map(|(_, spelling)| ident::display_ident(spelling))
+            .collect();
+        (named, display)
     } else {
-        (columns.to_vec(), Vec::new())
+        (
+            columns
+                .iter()
+                .map(|ident| (ident::key_ident(ident), ident.clone()))
+                .collect(),
+            Vec::new(),
+        )
     };
     let columns = columns.as_slice();
     let cte_name = ident::quote(view);
@@ -3078,10 +3088,10 @@ pub fn recursive_view_body(
     // the checks below are per `SELECT`: look through the nesting.
     if let Some(select) = branch_select(recursive.as_mut()) {
         for (index, item) in select.projection.iter_mut().enumerate() {
-            let Some(column) = columns.get(index) else {
+            let Some((_, column)) = columns.get(index) else {
                 break;
             };
-            let column = ident::quote(column);
+            let column = column.clone();
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     *item = SelectItem::ExprWithAlias {
@@ -3124,8 +3134,8 @@ pub fn recursive_view_body(
             name: cte_name,
             columns: columns
                 .iter()
-                .map(|name| TableAliasColumnDef {
-                    name: ident::quote(name),
+                .map(|(_, spelling)| TableAliasColumnDef {
+                    name: spelling.clone(),
                     data_type: None,
                 })
                 .collect(),
@@ -3163,7 +3173,7 @@ pub fn recursive_view_body(
 /// `None` when a column has no name of its own: a wildcard, whose shape belongs to
 /// the row source, or an expression, which [`name_output_columns`] would have to
 /// alias from its own text.
-fn anchor_column_names(branch: &SetExpr) -> Option<Vec<(String, String)>> {
+fn anchor_column_names(branch: &SetExpr) -> Option<Vec<(String, Ident)>> {
     let select = match branch {
         SetExpr::Select(select) => select,
         SetExpr::Query(query) => return anchor_column_names(&query.body),
@@ -3173,26 +3183,25 @@ fn anchor_column_names(branch: &SetExpr) -> Option<Vec<(String, String)>> {
         .projection
         .iter()
         .map(|item| {
-            let (storage, display) = match item {
-                SelectItem::ExprWithAlias { alias, .. } => {
-                    (ident::key_ident(alias), ident::display_ident(alias))
-                }
+            let (storage, spelling) = match item {
+                SelectItem::ExprWithAlias { alias, .. } => (ident::key_ident(alias), alias.clone()),
                 SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
-                    (ident::key_ident(ident), ident::display_ident(ident))
+                    (ident::key_ident(ident), ident.clone())
                 }
                 SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => {
                     let ident = idents.last()?;
-                    (ident::key_ident(ident), ident::display_ident(ident))
+                    (ident::key_ident(ident), ident.clone())
                 }
                 // `MIN(id)` and `1` name their own column the way
-                // [`name_output_columns`] would alias it.
+                // [`name_output_columns`] would alias it; the spelling is quoted
+                // so the display keeps the text rather than folding it.
                 SelectItem::UnnamedExpr(expr) => {
                     let text = expr_output_name(expr).unwrap_or_else(|| expr.to_string());
-                    (text.to_lowercase(), text)
+                    (text.to_lowercase(), ident::quote(&text))
                 }
                 _ => return None,
             };
-            Some((storage, display))
+            Some((storage, spelling))
         })
         .collect()
 }
