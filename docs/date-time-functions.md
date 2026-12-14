@@ -295,7 +295,11 @@ the planner's cast, which disagrees on `'12:00:60'`, `'120000'`, `' 12:00:00 '`
 and `'0:0:0'`.
 
 **`TRY_TO_DATE` / `TRY_TO_TIME` / `TRY_TO_TIMESTAMP*`** — identical arguments,
-NULL on any conversion failure [docs].
+NULL on any conversion failure [docs]. `TRY_CAST(<string> AS DATE/TIME/TIMESTAMP*)`
+uses the same readers and the same NULL-on-failure rule [docs:
+`functions/try_cast`]: `'05-Mar-2016'`, `'1/2/2020'`, digit-string epoch values
+and offset-bearing text read the same way, while invalid components such as
+`'23:59:60'` and unreadable text answer NULL.
 
 ### 2.6 Current date/time
 

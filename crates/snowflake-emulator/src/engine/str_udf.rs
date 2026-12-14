@@ -83,6 +83,9 @@ pub enum StrFunction {
     ArrayToString,
     /// Internal: validates a `VARCHAR(n)` write and passes the value through.
     CheckLength,
+    /// Internal: the `TRY_CAST` spelling of [`StrFunction::CheckLength`], which
+    /// answers NULL instead of raising when the value is too long.
+    TryCheckLength,
     /// Internal: `CAST(x AS VARCHAR)`, which renders a FLOAT the way Snowflake
     /// prints doubles rather than the way Arrow does.
     CastText,
@@ -122,6 +125,7 @@ impl StrFunction {
             Self::StrtokToArray => "sf_str_strtok_to_array",
             Self::ArrayToString => "sf_str_array_to_string",
             Self::CheckLength => "sf_str_check_length",
+            Self::TryCheckLength => "sf_str_try_check_length",
             Self::CastText => "sf_str_cast_text",
             Self::ToChar => "sf_str_to_char",
             Self::ToBinary => "sf_str_to_binary",
@@ -158,6 +162,7 @@ impl StrFunction {
             "sf_str_strtok_to_array" => Self::StrtokToArray,
             "sf_str_array_to_string" => Self::ArrayToString,
             "sf_str_check_length" => Self::CheckLength,
+            "sf_str_try_check_length" => Self::TryCheckLength,
             "sf_str_cast_text" => Self::CastText,
             "sf_str_to_char" => Self::ToChar,
             "sf_str_to_binary" => Self::ToBinary,
@@ -197,7 +202,7 @@ impl StrFunction {
             // array, separator
             Self::ArrayToString => (2, Some(2)),
             // value, declared length
-            Self::CheckLength => (2, Some(2)),
+            Self::CheckLength | Self::TryCheckLength => (2, Some(2)),
             Self::CastText => (1, Some(1)),
             // value[, format]
             Self::ToChar => (1, Some(2)),
@@ -784,12 +789,14 @@ impl ScalarUDFImpl for StrUdf {
                     "Collation specification '{spec}' is not supported by this emulator"
                 )))
             }
-            StrFunction::CheckLength => {
+            StrFunction::CheckLength | StrFunction::TryCheckLength => {
                 // `INSERT` reaches the Delta provider without passing through
                 // `catalog::write_batches`, so the declared `VARCHAR(n)` limit is
-                // enforced here, on the value itself.
+                // enforced here, on the value itself. The `TRY_CAST` guard keeps
+                // the same length rule but answers NULL for the failing row.
                 let values = text_column(&arrays[0])?;
                 let limits = int_column(&arrays[1])?;
+                let tolerant = self.function == StrFunction::TryCheckLength;
                 let mut output = Vec::with_capacity(length);
                 for row in 0..length {
                     let Some(value) = values.value(row) else {
@@ -799,6 +806,10 @@ impl ScalarUDFImpl for StrUdf {
                     if let Some(limit) = limits.value(row) {
                         let limit = limit.max(0) as usize;
                         if value.chars().count() > limit {
+                            if tolerant {
+                                output.push(None);
+                                continue;
+                            }
                             return Err(crate::error::EmulatorError::too_long_datafusion(
                                 &truncate_for_message(value),
                             ));
@@ -1429,6 +1440,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::StrtokToArray,
         StrFunction::ArrayToString,
         StrFunction::CheckLength,
+        StrFunction::TryCheckLength,
         StrFunction::CastText,
         StrFunction::ToChar,
         StrFunction::ToBinary,

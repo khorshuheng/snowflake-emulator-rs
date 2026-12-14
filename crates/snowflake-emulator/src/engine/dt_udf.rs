@@ -2475,6 +2475,46 @@ pub(super) fn auto_date(text: &str) -> Option<NaiveDate> {
     parse_date(text).or_else(|| parse_timestamp(text).map(|(value, _)| value.date()))
 }
 
+/// Remove a trailing `Z` or `±HH:MM` / `±HHMM` zone from a time string.
+fn strip_time_offset(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end();
+    if let Some(base) = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+    {
+        return Some(base.trim_end());
+    }
+    let bytes = trimmed.as_bytes();
+    for (index, character) in trimmed.char_indices().rev() {
+        if !matches!(character, '+' | '-') {
+            continue;
+        }
+        let body = &trimmed[index + character.len_utf8()..];
+        let digits: String = match body.char_indices().count() {
+            4 => body.chars().collect(),
+            5 if body.as_bytes().get(2) == Some(&b':') => body.replace(':', ""),
+            _ => continue,
+        };
+        if digits.len() != 4 || !digits.chars().all(|value| value.is_ascii_digit()) {
+            continue;
+        }
+        // An offset sign follows the time, either directly or after a space;
+        // a leading sign (the numeric epoch string `'-1'`) is not an offset.
+        if index == 0
+            || !(bytes[index - 1].is_ascii_digit() || bytes[index - 1].is_ascii_whitespace())
+        {
+            continue;
+        }
+        let hours: u32 = digits[..2].parse().ok()?;
+        let minutes: u32 = digits[2..].parse().ok()?;
+        if hours > 18 || minutes > 59 {
+            continue;
+        }
+        return Some(trimmed[..index].trim_end());
+    }
+    None
+}
+
 /// The `H:M[:S[.f]]` a TIME accepts, with each component inside the documented
 /// range.
 ///
@@ -2483,6 +2523,9 @@ pub(super) fn auto_date(text: &str) -> Option<NaiveDate> {
 /// `AM`/`PM` is honoured the way live reads it (`'12:00:00 PM'` is noon).
 fn parse_time_text(text: &str) -> Option<NaiveTime> {
     let text = text.trim();
+    // ISO time formats allow a trailing zone offset (`12:00:00 +02:00`, `…Z`);
+    // a TIME keeps the wallclock and drops the zone.
+    let text = strip_time_offset(text).unwrap_or(text);
     let (text, hour_meridiem) = match text.rsplit_once(' ') {
         Some((rest, meridiem)) if meridiem.eq_ignore_ascii_case("am") => {
             (rest.trim_end(), Some(false))
@@ -2541,7 +2584,7 @@ fn fraction_nanos(fraction: &str) -> Option<u32> {
 
 fn parse_date(text: &str) -> Option<NaiveDate> {
     let text = text.trim();
-    for format in ["%Y-%m-%d", "%Y-%m-%d %H:%M:%S%.f"] {
+    for format in ["%Y-%m-%d", "%Y-%m-%d %H:%M:%S%.f", "%m/%d/%Y"] {
         if let Ok(value) = NaiveDate::parse_from_str(text, format) {
             return Some(value);
         }
@@ -2722,6 +2765,19 @@ fn tz_offset(
             continue;
         }
         if let Some(text) = text_at(&args[0], row) {
+            // A digit string is an epoch instant (the same reading the timestamp
+            // conversion uses), so its display offset is the session zone's at
+            // that instant rather than a parse failure.
+            if let Ok(integer) = text.trim().parse::<i64>() {
+                let unit = EpochUnit::from_magnitude(integer);
+                let (seconds, nanos) = unit.split(integer);
+                if let Some(instant) = DateTime::from_timestamp(seconds, nanos as u32) {
+                    out.push(Some(instant_offset(instant, display_zone)));
+                } else {
+                    out.push(None);
+                }
+                continue;
+            }
             // A conversion that was given a format reads the offset with it; the
             // AUTO parser cannot know where the offset sits in a custom layout.
             let format = match &constant_format {

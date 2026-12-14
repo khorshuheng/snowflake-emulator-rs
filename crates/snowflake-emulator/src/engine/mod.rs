@@ -119,6 +119,7 @@ mod str_udf;
 mod text_scan;
 mod time_travel;
 mod transient_rewrite;
+mod try_cast_rules;
 mod txn_rewrite;
 mod txn_udf;
 pub(crate) mod type_rewrite;

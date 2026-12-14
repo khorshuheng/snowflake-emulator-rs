@@ -235,11 +235,12 @@ fn rewrite_expr(expr: &Expr, context: &DtContext) -> Result<Option<Expr>, Emulat
             field, expr: inner, ..
         } => extract_call(&field.to_string(), inner, context),
         Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
+            kind:
+                kind @ (CastKind::Cast | CastKind::DoubleColon | CastKind::TryCast | CastKind::SafeCast),
             expr: inner,
             data_type,
             ..
-        } => Ok(cast_call(inner, data_type, context)),
+        } => Ok(cast_call(inner, data_type, kind, context)),
         Expr::TypedString(typed) => Ok(time_literal(typed, context)),
         Expr::Function(function) => rewrite_function(function, context),
         _ => Ok(None),
@@ -285,22 +286,75 @@ fn time_literal(typed: &TypedString, context: &DtContext) -> Option<Expr> {
     Some(function_expr(DtFunction::ToTime, args))
 }
 
-/// `CAST(x AS TIMESTAMP_NTZ)` and friends.
+/// `CAST(x AS DATE/TIME/TIMESTAMP_NTZ/…)` and their `TRY_CAST` spellings.
 ///
-/// Only NTZ and LTZ are rewritten: `CAST(x AS TIMESTAMP_TZ)` already works, and
-/// rewriting it would hide the offset that `tz_rewrite` extracts from the
-/// literal.
-fn cast_call(inner: &Expr, data_type: &SqlDataType, context: &DtContext) -> Option<Expr> {
+/// `TIMESTAMP_TZ` is deliberately reached here only for `TRY_CAST`: the strict
+/// cast is already decomposed by `tz_rewrite` from the written literal, while a
+/// tolerant cast needs the `sf_dt_try_to_timestamp_tz` call whose instant and
+/// offset `tz_parts` can read back.
+fn cast_call(
+    inner: &Expr,
+    data_type: &SqlDataType,
+    kind: &CastKind,
+    context: &DtContext,
+) -> Option<Expr> {
+    let try_cast = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
+    let timestamp = |strict: DtFunction, lenient: DtFunction| {
+        if try_cast { lenient } else { strict }
+    };
     let (function, precision) = match data_type {
-        SqlDataType::TimestampNtz(precision) => (DtFunction::ToTimestampNtz, *precision),
+        // A strict DATE cast is left to the existing text/variant/offset
+        // paths; a tolerant cast still needs the date reader.
+        SqlDataType::Date if try_cast => (DtFunction::TryToDate, None),
+        SqlDataType::TimestampNtz(precision) => (
+            timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz),
+            *precision,
+        ),
         // `DATETIME` is documented as a synonym of TIMESTAMP_NTZ.
-        SqlDataType::Datetime(precision) => (DtFunction::ToTimestampNtz, *precision),
-        // `TIME`/`TIME(p)` has no DataFusion equivalent either.
-        SqlDataType::Time(precision, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => {
-            (DtFunction::ToTime, *precision)
+        SqlDataType::Datetime(precision) => (
+            timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz),
+            *precision,
+        ),
+        // `TIMESTAMP` follows `TIMESTAMP_TYPE_MAPPING`; the typed spellings pick
+        // their own family.
+        SqlDataType::Timestamp(precision, timezone) => {
+            let mapped = match (timezone, context.timestamp_type_mapping) {
+                (
+                    datafusion::sql::sqlparser::ast::TimezoneInfo::WithTimeZone
+                    | datafusion::sql::sqlparser::ast::TimezoneInfo::Tz,
+                    _,
+                ) => (DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz),
+                (_, crate::model::types::TimestampTypeMapping::Ntz) => {
+                    (DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz)
+                }
+                (_, crate::model::types::TimestampTypeMapping::Ltz) => {
+                    (DtFunction::ToTimestampLtz, DtFunction::TryToTimestampLtz)
+                }
+                (_, crate::model::types::TimestampTypeMapping::Tz) => {
+                    (DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz)
+                }
+            };
+            (timestamp(mapped.0, mapped.1), *precision)
         }
-        SqlDataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("TIMESTAMP_LTZ") => {
-            (DtFunction::ToTimestampLtz, None)
+        // `TIME`/`TIME(p)` has no DataFusion equivalent either.
+        SqlDataType::Time(precision, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => (
+            timestamp(DtFunction::ToTime, DtFunction::TryToTime),
+            *precision,
+        ),
+        SqlDataType::Custom(name, _) => {
+            let function = match name.to_string().to_uppercase().as_str() {
+                "TIMESTAMP_LTZ" => {
+                    timestamp(DtFunction::ToTimestampLtz, DtFunction::TryToTimestampLtz)
+                }
+                "TIMESTAMP_NTZ" => {
+                    timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz)
+                }
+                "TIMESTAMP_TZ" if try_cast => {
+                    timestamp(DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz)
+                }
+                _ => return None,
+            };
+            (function, None)
         }
         _ => return None,
     };

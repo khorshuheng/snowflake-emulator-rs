@@ -186,8 +186,15 @@ impl Engine {
             // date/time layer needs to recognise a timestamp operand; the JSON
             // layer filters this map when it records a relation, so a temporal
             // entry never reaches it.
-            if let Some(snowflake_type) =
-                semi_structured_type(expr, context).or_else(|| context.column_type(expr))
+            if let Some(snowflake_type) = semi_structured_type(expr, context)
+                .or_else(|| context.column_type(expr))
+                .or_else(|| {
+                    super::try_cast_rules::expression_type(
+                        expr,
+                        context,
+                        session.timestamp_type_mapping,
+                    )
+                })
             {
                 columns.insert(name, snowflake_type);
             }

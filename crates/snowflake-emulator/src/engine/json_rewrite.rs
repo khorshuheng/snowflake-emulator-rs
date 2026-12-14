@@ -508,6 +508,14 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             // document of the wrong shape.
             if let Some(function) = container_cast_function(data_type) {
                 if try_cast {
+                    // A same-type ARRAY/OBJECT TRY_CAST is an identity; live
+                    // refuses every other source, which `try_cast_rules` has
+                    // already rejected before this pass.
+                    if let Some(target) = cast_to_semi_structured_type(data_type)
+                        && semi_structured_type(inner, context) == Some(target)
+                    {
+                        return Some((**inner).clone());
+                    }
                     return None;
                 }
                 return Some(json_udf_expr(function, vec![(**inner).clone()]));

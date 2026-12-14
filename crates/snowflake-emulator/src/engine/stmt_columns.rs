@@ -491,7 +491,7 @@ impl Engine {
                 // The `VARCHAR(n)` guard keeps the declared length: it is the
                 // last expression that knows the limit, so a CTAS or a
                 // projection reports `VARCHAR(n)` rather than the default size.
-                if name == "sf_str_check_length"
+                if matches!(name, "sf_str_check_length" | "sf_str_try_check_length")
                     && let Some(LogicalExpr::Literal(ScalarValue::Int64(Some(limit)), _)) =
                         function.args.get(1)
                 {

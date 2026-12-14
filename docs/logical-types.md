@@ -89,11 +89,17 @@ SELECT CAST(1.5::FLOAT AS BOOLEAN);  -- same
 ```
 
 `TRY_` is narrower still: every numeric input is a compile error [live],
-even where `CAST` works.
+even where `CAST` works; more generally the page says `TRY_CAST` "only works for
+string expressions" [docs: `functions/try_cast`], and live refuses a cross-type
+non-string source at compile time [live].
 
 ```sql
 SELECT TRY_TO_BOOLEAN(1);          -- 001065 Function TRY_CAST cannot be used with …
 SELECT TRY_CAST(2.5 AS BOOLEAN);   -- 001065
+SELECT TRY_CAST(123 AS VARCHAR);   -- 001065 NUMBER(3,0) and VARCHAR(134217728)
+SELECT TRY_CAST(1 AS DATE);        -- 001007 invalid type [TRY_CAST(1)] for parameter 'TO_DATE'
+SELECT TRY_CAST(TRUE AS BOOLEAN);  -- TRUE (same-type identity)
+SELECT TRY_CAST(NULL AS NUMBER);   -- NULL
 SELECT TRY_TO_BOOLEAN('maybe');    -- NULL
 ```
 

@@ -226,8 +226,12 @@ accepted).
 
 `TO_DATE(<variant>)`, `DATE(<variant>)` and `TRY_TO_DATE(<variant>)` are that
 same conversion rather than a parse of the document text; they are rewritten into
-it. `TRY_CAST` and the `TRY_TO_*` functions answer an unconvertible value with
-NULL where the strict spelling raises, on every target, not just DATE.
+it. `TRY_TO_*` answers an unconvertible value with NULL where the strict spelling
+raises, on every target, not just DATE. `TRY_CAST` is not a variant conversion:
+`functions/try_cast` limits it to string expressions, and live refuses every
+VARIANT source with `001065 Function TRY_CAST cannot be used with arguments of
+types VARIANT and …` (including ARRAY/OBJECT/VARIANT targets), before any
+conversion runs.
 
 Casts *to* a semi-structured type are shape checks, not conversions:
 
@@ -638,7 +642,7 @@ key, rather than coercing), and a semi-structured value is not a predicate
 | Rust (`array_functions.rs`) | The same conversion through `UPDATE`, `UPDATE … FROM` and both `MERGE` arms |
 | Rust (`array_functions.rs`) | The conversion through a derived table, a CTE (with a renamed column list), a view's output column, a wildcard and a `FLATTEN` row (both spellings), and a qualifier deciding a same-named column of two relations |
 | Rust (`array_functions.rs`) | `100071 (22000)` for every target type a variant cannot be read as, the JSON-null and boolean/epoch cases, and the offset a `TIMESTAMP_TZ`/`TIMESTAMP_LTZ` write keeps |
-| Rust (`functions.rs`) | A variant string to DATE through `::DATE`, `TO_DATE`/`DATE`, `TRY_TO_DATE` and `TRY_CAST`, including a timestamp string, an integer string, a JSON number, a JSON null and the NULL a `TRY_CAST` answers, plus the same NULL/raise split for the other `TRY_CAST` targets |
+| Rust (`functions.rs`) | A variant string to DATE through `::DATE`, `TO_DATE`/`DATE` and `TRY_TO_DATE`, including a timestamp string, an integer string, a JSON number and a JSON null, and the `001065` refusal of a variant-source `TRY_CAST` |
 | Rust unit (`json_rewrite`) | `coerce_write_value` builds the cast the `::` form would have produced, and the offset-bearing targets the `TO_TIMESTAMP_*` call |
 | CLI | `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `make test-python PYTHON=…` |
 
