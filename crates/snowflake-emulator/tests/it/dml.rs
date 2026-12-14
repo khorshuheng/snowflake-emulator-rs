@@ -1871,6 +1871,26 @@ async fn an_omitted_default_keeps_the_shapes_of_the_columns_before_it() {
     );
 }
 
+/// A derived table's alias column list renames the body's output columns by
+/// position: `d(c0, c1)` names the first and second projection columns, not
+/// whichever column a hash map visits first. The second column is the only one
+/// whose type is known here, so pairing the alias list off the map would hand
+/// `c0` `VARIANT` and reject `NULL` for a `BINARY` target.
+#[tokio::test]
+async fn a_derived_alias_list_names_the_columns_by_position() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TABLE shpalias (b BINARY)").await;
+    exec(
+        &mut h,
+        "INSERT INTO shpalias SELECT c0 FROM (SELECT NULL, PARSE_JSON('1')) AS d(c0, c1)",
+    )
+    .await;
+    assert_eq!(
+        select_all(&mut h, "shpalias").await,
+        vec![vec!["".to_string()]]
+    );
+}
+
 /// A `SELECT *` source leaves the column shapes to the projection's width, so the
 /// wildcard is widened before the writes are rewritten: JSON text stored into a
 /// `VARIANT` column is canonicalised rather than copied verbatim.
