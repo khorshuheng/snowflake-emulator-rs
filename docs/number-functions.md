@@ -486,12 +486,15 @@ toggling fill and compact modes [probe]:
   that overflows the model's positions replaces every digit position with `#`
   (`TO_CHAR(1234.5, '999.99')` → ` ###.##`, `TO_CHAR(-12345, '$9,999')` →
   `-$#,###`), and non-finite floats overflow the same way.
+- A model has at most 38 digit positions (integer plus fraction); a longer one is
+  rejected with `too many digits in numeric format`.
 
 Still rejected by name: hexadecimal `X`, exponent `EE…`, roman `RN`, `%`, `B`,
 `FX`, quoted/literal characters (`_`, `|` alternatives, `AUTO`), the `TM9(n,g)`
 parameters and text-minimal models combined with `$`/`S`/`MI`, and fixed models
-with no integer digit position. A format element outside the supported set is an
-explicit error rather than a silently ignored picture.
+with no integer digit position. Malformed or unsupported output models raise
+`100138 (22007)` (`Bad output format model … for FIXED`) rather than a silently
+different picture.
 
 ### 4.5 Precision/scale metadata
 
@@ -1014,7 +1017,7 @@ deviation — there are no silent gaps:
 | Item | State | Why it is not done |
 |---|---|---|
 | `TO_NUMBER` format models outside the numeric subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, `TM9`, with group positions, currency position and the `0`-digit rule enforced; everything else (`X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals) rejected explicitly | the remaining elements are output-oriented or hexadecimal forms; a wrong guess would silently misparse |
-| `TO_CHAR` format models outside the fixed-position subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, with fill/compact mode, per-element layout, half-away-from-zero rounding, `#` overflow and the leftmost-`0`/fractional-`0` rules; remaining: `X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals, `TM9(n,g)` parameters, text-minimal models combined with sign/currency, and models with no integer digit position | the remaining elements are exponent, hexadecimal or literal forms, and a fixed picture with no integer digit position has no natural reading |
+| `TO_CHAR` format models outside the fixed-position subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, with fill/compact mode, per-element layout, half-away-from-zero rounding, `#` overflow, the leftmost-`0`/fractional-`0` rules and a 38-digit cap; remaining: `X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals, `TM9(n,g)` parameters, text-minimal models combined with sign/currency, and models with no integer digit position | the remaining elements are exponent, hexadecimal or literal forms, and a fixed picture with no integer digit position has no natural reading |
 | `MEDIAN` type and value precision | DataFusion's (the argument's own type), so an even-count median is rounded to the input scale | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`. The deviation is not metadata-only: `MEDIAN` over `(1.25, 2.50)` at `NUMBER(10,2)` returns `1.87`, where Snowflake keeps five decimals (`1.87500`). Fixing it means declaring `NUMBER(38,?)` *and* rescaling the batch, and the `?` needs one `SYSTEM$TYPEOF(MEDIAN(x))` probe. |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
 | `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |
