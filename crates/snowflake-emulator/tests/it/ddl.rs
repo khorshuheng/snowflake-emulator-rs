@@ -566,6 +566,211 @@ async fn alter_table_constraints_can_be_added_renamed_and_dropped() {
     );
 }
 
+/// `SHOW PRIMARY KEYS` reports the documented eight-column shape, one row per
+/// key column, with the declaration order as `key_sequence` and the declared or
+/// generated constraint name.
+#[tokio::test]
+async fn show_primary_keys_reports_key_columns() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE pk_simple (id INT PRIMARY KEY, v VARCHAR)")
+        .await;
+    let result = harness.exec("SHOW PRIMARY KEYS").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "database_name",
+            "schema_name",
+            "table_name",
+            "column_name",
+            "key_sequence",
+            "comment",
+            "constraint_name",
+        ]
+    );
+    let shown = rows(&result);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(!shown[0][0].is_empty(), "created_on: {shown:?}");
+    assert_eq!(shown[0][1], "EMULATOR_DB");
+    assert_eq!(shown[0][2], "PUBLIC");
+    assert_eq!(shown[0][3], "PK_SIMPLE");
+    assert_eq!(shown[0][4], "ID");
+    assert_eq!(shown[0][5], "1");
+    assert_eq!(shown[0][6], "");
+    assert_eq!(shown[0][7], "SYS_CONSTRAINT_PK_SIMPLE_PRIMARY_KEY_1");
+
+    // A composite key emits one row per column in declaration order, and a
+    // quoted table/column keeps its stored spelling.
+    harness
+        .exec(
+            "CREATE TABLE \"MiXeD\" (\"ColA\" INT, b INT, \
+             CONSTRAINT pk_mixed PRIMARY KEY (b, \"ColA\"))",
+        )
+        .await;
+    let shown = rows(&harness.exec("SHOW PRIMARY KEYS IN \"MiXeD\"").await);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[0][3], "MiXeD");
+    assert_eq!(shown[0][4], "B");
+    assert_eq!(shown[0][5], "1");
+    assert_eq!(shown[0][7], "PK_MIXED");
+    assert_eq!(shown[1][4], "ColA");
+    assert_eq!(shown[1][5], "2");
+    assert_eq!(shown[1][7], "PK_MIXED");
+
+    // `TERSE` is accepted and has no effect on the output.
+    let terse = harness
+        .exec("SHOW TERSE PRIMARY KEYS IN TABLE pk_simple")
+        .await;
+    assert_eq!(column_names(&terse), column_names(&result));
+    assert_eq!(rows(&terse).len(), 1);
+}
+
+/// `SHOW PRIMARY KEYS` resolves every documented `IN` form, defaults to the
+/// current database, and rejects a missing namespace or an undocumented clause.
+#[tokio::test]
+async fn show_primary_keys_scope_follows_the_documented_in_clauses() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE pk_pub (id INT PRIMARY KEY)")
+        .await;
+    harness
+        .exec("CREATE TABLE no_pk (a INT UNIQUE CHECK (a > 0))")
+        .await;
+    harness.exec("CREATE SCHEMA other").await;
+    harness
+        .exec("CREATE TABLE other.pk_other (a INT, b INT, PRIMARY KEY (a, b))")
+        .await;
+    harness.exec("CREATE DATABASE other_db").await;
+    harness
+        .exec("CREATE TABLE other_db.public.pk_db (id INT PRIMARY KEY)")
+        .await;
+
+    let tables = |result: &snowflake_emulator::model::result::QueryResult| -> Vec<String> {
+        rows(result)
+            .into_iter()
+            .map(|row| format!("{}.{}:{}", row[2], row[3], row[4]))
+            .collect()
+    };
+
+    // No `IN`: every schema of the current database, including `other`.
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS").await),
+        vec!["OTHER.PK_OTHER:A", "OTHER.PK_OTHER:B", "PUBLIC.PK_PUB:ID"]
+    );
+    // A leading comment does not hide the statement.
+    assert_eq!(
+        tables(
+            &harness
+                .exec("/* app */ SHOW PRIMARY KEYS IN TABLE pk_pub")
+                .await
+        ),
+        vec!["PUBLIC.PK_PUB:ID"]
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN SCHEMA").await),
+        vec!["PUBLIC.PK_PUB:ID"]
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN SCHEMA other").await),
+        vec!["OTHER.PK_OTHER:A", "OTHER.PK_OTHER:B"]
+    );
+    assert_eq!(
+        tables(
+            &harness
+                .exec("SHOW PRIMARY KEYS IN SCHEMA emulator_db.other")
+                .await
+        ),
+        vec!["OTHER.PK_OTHER:A", "OTHER.PK_OTHER:B"]
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN DATABASE").await).len(),
+        3
+    );
+    assert_eq!(
+        tables(
+            &harness
+                .exec("SHOW PRIMARY KEYS IN DATABASE emulator_db")
+                .await
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN DATABASE other_db").await),
+        vec!["PUBLIC.PK_DB:ID"]
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN ACCOUNT").await).len(),
+        4
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN TABLE").await),
+        vec!["PUBLIC.PK_PUB:ID"]
+    );
+    assert_eq!(
+        tables(
+            &harness
+                .exec("SHOW PRIMARY KEYS IN TABLE other.pk_other")
+                .await
+        ),
+        vec!["OTHER.PK_OTHER:A", "OTHER.PK_OTHER:B"]
+    );
+    assert_eq!(
+        tables(&harness.exec("SHOW PRIMARY KEYS IN pk_pub").await),
+        vec!["PUBLIC.PK_PUB:ID"]
+    );
+    assert_eq!(
+        tables(
+            &harness
+                .exec("SHOW PRIMARY KEYS IN other_db.public.pk_db")
+                .await
+        ),
+        vec!["PUBLIC.PK_DB:ID"]
+    );
+
+    let message = error_of(&mut harness, "SHOW PRIMARY KEYS IN SCHEMA nosuch").await;
+    assert!(message.contains("does not exist"), "{message}");
+    let message = error_of(&mut harness, "SHOW PRIMARY KEYS IN DATABASE nosuch").await;
+    assert!(message.contains("does not exist"), "{message}");
+    let message = error_of(&mut harness, "SHOW PRIMARY KEYS IN TABLE nosuch").await;
+    assert!(message.contains("does not exist"), "{message}");
+    let message = error_of(&mut harness, "SHOW PRIMARY KEYS IN TABLE pk_pub LIKE 'I%'").await;
+    assert!(message.contains("not documented"), "{message}");
+    let message = error_of(&mut harness, "SHOW PRIMARY KEYS IN VIEW pk_pub").await;
+    assert!(message.contains("not documented"), "{message}");
+}
+
+/// `ALTER TABLE` constraint changes are visible to `SHOW PRIMARY KEYS`, and
+/// only primary-key constraints contribute rows.
+#[tokio::test]
+async fn show_primary_keys_tracks_alter_table_constraints() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE pk_alter (a INT, b INT)").await;
+    let empty = harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await;
+    assert_eq!(column_names(&empty).len(), 8);
+    assert!(rows(&empty).is_empty());
+
+    harness
+        .exec("ALTER TABLE pk_alter ADD CONSTRAINT pk_a PRIMARY KEY (a)")
+        .await;
+    let shown = rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0][4], "A");
+    assert_eq!(shown[0][7], "PK_A");
+
+    harness
+        .exec("ALTER TABLE pk_alter RENAME CONSTRAINT pk_a TO pk_b")
+        .await;
+    let shown = rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await);
+    assert_eq!(shown[0][7], "PK_B");
+
+    harness
+        .exec("ALTER TABLE pk_alter DROP CONSTRAINT pk_b")
+        .await;
+    assert!(rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await).is_empty());
+}
+
 #[tokio::test]
 async fn alter_table_rename_and_swap_move_the_objects() {
     let mut harness = Harness::new().await;
