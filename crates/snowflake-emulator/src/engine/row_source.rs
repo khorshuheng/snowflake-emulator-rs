@@ -200,7 +200,7 @@ impl Engine {
         bindings: Option<&Value>,
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
         let bind_count = count_placeholders(statement);
-        normalize_placeholders(statement);
+        let named_positions = normalize_placeholders(statement);
         inline_typed_placeholders(statement, bindings)?;
         let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
@@ -231,7 +231,7 @@ impl Engine {
         let (sql, _) = rewrite_parameters(&str_lex::render(statement));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
-        let frame = apply_params(frame, statement, bindings)?;
+        let frame = apply_params(frame, statement, bindings, &named_positions)?;
         let plan = try_cast_rules::validate_plan(frame.logical_plan().clone())?;
         let frame = DataFrame::new(session.context.state(), plan);
         // main resolves `SYSTEM$TYPEOF` before the columns are named; the alias

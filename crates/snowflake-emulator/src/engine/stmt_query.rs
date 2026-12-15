@@ -14,7 +14,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
         let bind_count = count_placeholders(&statement);
-        normalize_placeholders(&mut statement);
+        let named_positions = normalize_placeholders(&mut statement);
         inline_typed_placeholders(&mut statement, request.bindings)?;
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
@@ -117,7 +117,7 @@ impl Engine {
                 ))
             }
             DecodedBindings::Named(entries) => {
-                let params = named_params(&entries)?;
+                let params = named_params_with_positions(&entries, &named_positions)?;
                 let output = self
                     .run_sql(
                         session,
@@ -158,7 +158,7 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let (sql, bind_count) = self
+        let (sql, bind_count, named_positions) = self
             .rewrite_statement_sql(session, sql, request.bindings)
             .await?;
         let (sql, _) = rewrite_parameters(&sql);
@@ -167,7 +167,9 @@ impl Engine {
         let params = match decoded {
             DecodedBindings::None => None,
             DecodedBindings::Positional(entries) => Some(positional_params(&entries)?),
-            DecodedBindings::Named(entries) => Some(named_params(&entries)?),
+            DecodedBindings::Named(entries) => {
+                Some(named_params_with_positions(&entries, &named_positions)?)
+            }
             DecodedBindings::Batch(_) => return Err(array_bind_unsupported_error()),
         };
         let handle = Uuid::new_v4().to_string();
@@ -201,17 +203,18 @@ impl Engine {
         session: &Session,
         sql: &str,
         bindings: Option<&Value>,
-    ) -> Result<(String, usize), EmulatorError> {
+    ) -> Result<(String, usize, std::collections::HashMap<String, usize>), EmulatorError> {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_statement_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             tracing::debug!("statement rewrite skipped; SQL does not parse: {sql}");
-            return Ok((sql.to_string(), 0));
+            return Ok((sql.to_string(), 0, std::collections::HashMap::new()));
         };
         let mut bind_count = 0;
+        let mut named_positions = std::collections::HashMap::new();
         for statement in &mut statements {
             bind_count += count_placeholders(statement);
-            normalize_placeholders(statement);
+            named_positions.extend(normalize_placeholders(statement));
             inline_typed_placeholders(statement, bindings)?;
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
@@ -232,7 +235,7 @@ impl Engine {
         for statement in &mut statements {
             rendered.push(str_lex::render(statement));
         }
-        Ok((rendered.join("; "), bind_count))
+        Ok((rendered.join("; "), bind_count, named_positions))
     }
 
     async fn run_sql(

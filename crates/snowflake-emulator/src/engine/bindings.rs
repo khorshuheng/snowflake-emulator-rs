@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use chrono::{DateTime, Duration};
@@ -31,10 +31,11 @@ fn positional_placeholder_name(position: usize) -> String {
 /// `$<name>` references are left alone. Running this before the query rewrites
 /// means a rewrite that duplicates an expression duplicates the same placeholder
 /// identity, so one client binding still supplies every copy.
-pub fn normalize_placeholders(statement: &mut Statement) {
+pub fn normalize_placeholders(statement: &mut Statement) -> HashMap<String, usize> {
     struct Normalizer<'a> {
         next_positional: &'a mut usize,
         numeric: bool,
+        named_positions: &'a mut HashMap<String, usize>,
     }
 
     impl VisitorMut for Normalizer<'_> {
@@ -47,12 +48,22 @@ pub fn normalize_placeholders(statement: &mut Statement) {
             let SqlValue::Placeholder(placeholder) = &mut value.value else {
                 return ControlFlow::Continue(());
             };
-            normalize_placeholder(placeholder, self.next_positional, self.numeric);
+            normalize_placeholder(
+                placeholder,
+                self.next_positional,
+                self.numeric,
+                self.named_positions,
+            );
             ControlFlow::Continue(())
         }
     }
 
-    fn normalize_placeholder(placeholder: &mut String, next: &mut usize, numeric: bool) {
+    fn normalize_placeholder(
+        placeholder: &mut String,
+        next: &mut usize,
+        numeric: bool,
+        named_positions: &mut HashMap<String, usize>,
+    ) {
         let Some(rest) = placeholder.strip_prefix('?') else {
             if let Some(rest) = placeholder.strip_prefix(':') {
                 if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
@@ -64,6 +75,15 @@ pub fn normalize_placeholders(statement: &mut Statement) {
                         }
                         Err(_) => *placeholder = format!("${rest}"),
                     }
+                } else if numeric {
+                    let position = if let Some(position) = named_positions.get(rest) {
+                        *position
+                    } else {
+                        *next += 1;
+                        named_positions.insert(rest.to_string(), *next);
+                        *next
+                    };
+                    *placeholder = format!("${position}");
                 } else {
                     *placeholder = format!("${rest}");
                 }
@@ -103,11 +123,89 @@ pub fn normalize_placeholders(statement: &mut Statement) {
                 .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
     );
     let mut next = 0;
+    let mut named_positions = HashMap::new();
     let mut normalizer = Normalizer {
         next_positional: &mut next,
         numeric,
+        named_positions: &mut named_positions,
     };
     let _ = statement.visit(&mut normalizer);
+    named_positions
+}
+
+/// Rename the positional placeholders in an AST before the TZ rewrites consume
+/// them selectively.
+///
+/// The rewrite must know each placeholder's position in the original statement
+/// even when the placeholder sits inside a nested expression and is left for the
+/// query planner; otherwise a later direct placeholder consumes the wrong
+/// positional entry. `:name` is normalized to `$name` at the same time so the
+/// named lookup is not confused by the colon.
+pub fn name_bind_placeholders<T: VisitMut>(node: &mut T) {
+    struct Namer {
+        next: usize,
+    }
+
+    impl VisitorMut for Namer {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let SqlValue::Placeholder(placeholder) = &mut value.value else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(rest) = placeholder.strip_prefix('?') {
+                if rest.is_empty() {
+                    self.next += 1;
+                    *placeholder = format!("${}", positional_placeholder_name(self.next));
+                } else if let Ok(position) = rest.parse::<usize>() {
+                    if position > 0 {
+                        *placeholder = format!("${}", positional_placeholder_name(position));
+                    }
+                }
+            } else if let Some(rest) = placeholder.strip_prefix(':') {
+                if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                    if let Ok(position) = rest.parse::<usize>()
+                        && position > 0
+                    {
+                        *placeholder = format!("${}", positional_placeholder_name(position));
+                    }
+                } else {
+                    *placeholder = format!("${rest}");
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut namer = Namer { next: 0 };
+    let _ = node.visit(&mut namer);
+}
+
+/// Re-encode the unconsumed positional bind entries under their internal
+/// placeholder names, so placeholders left in the AST still name their own
+/// binding after a selective rewrite.
+pub fn encode_remaining_positional_bindings(
+    entries: &[BindEntry],
+    consumed: &[bool],
+) -> Option<Value> {
+    let mut bindings = serde_json::Map::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if consumed.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        bindings.insert(
+            positional_placeholder_name(index + 1),
+            serde_json::json!({ "type": entry.type_name, "value": entry.value }),
+        );
+    }
+    if bindings.is_empty() {
+        None
+    } else {
+        Some(Value::Object(bindings))
+    }
 }
 
 /// Error for an array/batch bind outside the one statement shape Snowflake
@@ -277,7 +375,23 @@ pub fn inline_typed_placeholders<T: VisitMut>(
     }
 }
 
+/// Parse a typed `TIMESTAMP_TZ` payload (`<epoch nanos> <encoded offset>`) and
+/// validate the encoded offset against the real timezone range.
+pub fn timestamp_tz_parts(text: &str) -> Option<(i64, i32)> {
+    let (nanos, encoded) = text.split_once(' ')?;
+    let nanos = nanos.parse::<i64>().ok()?;
+    let encoded = encoded.parse::<i64>().ok()?;
+    let offset = i32::try_from(encoded.checked_sub(1440)?).ok()?;
+    if !(-14 * 60..=14 * 60).contains(&offset) {
+        return None;
+    }
+    Some((nanos, offset))
+}
+
 fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
+    if entry.type_name == "TIMESTAMP_LTZ" {
+        return timestamp_ltz_expression(entry);
+    }
     if entry.type_name != "TIMESTAMP_TZ" {
         return Ok(None);
     }
@@ -295,20 +409,9 @@ fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorEr
         }));
     }
     let text = value_as_string(&entry.value);
-    let (nanos, encoded) = text
-        .split_once(' ')
-        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-    let nanos = nanos
-        .parse::<i64>()
-        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-    let encoded = encoded
-        .parse::<i64>()
-        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+    let (nanos, offset_minutes) =
+        timestamp_tz_parts(&text).ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let micros = nanos.div_euclid(1_000);
-    let offset_minutes = encoded
-        .checked_sub(1440)
-        .and_then(|offset| i32::try_from(offset).ok())
-        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let instant = DateTime::from_timestamp_micros(micros).unwrap_or_default();
     let local = instant + Duration::minutes(i64::from(offset_minutes));
     let sign = if offset_minutes < 0 { '-' } else { '+' };
@@ -320,6 +423,37 @@ fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorEr
         absolute / 60,
         absolute % 60
     );
+    Ok(Some(Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(Expr::Value(SqlValue::SingleQuotedString(rendered).into())),
+        data_type,
+        format: None,
+        array: false,
+    }))
+}
+
+fn timestamp_ltz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
+    let data_type = SqlDataType::Custom(
+        ObjectName::from(vec![Ident::new("TIMESTAMP_LTZ")]),
+        Vec::new(),
+    );
+    if entry.value.is_null() {
+        return Ok(Some(Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(Expr::Value(SqlValue::Null.into())),
+            data_type,
+            format: None,
+            array: false,
+        }));
+    }
+    let text = value_as_string(&entry.value);
+    let nanos = text
+        .parse::<i64>()
+        .map_err(|_| bind_value_error("TIMESTAMP_LTZ", &entry.value))?;
+    let micros = nanos.div_euclid(1_000);
+    let instant = DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| bind_value_error("TIMESTAMP_LTZ", &entry.value))?;
+    let rendered = format!("{} +00:00", instant.format("%Y-%m-%d %H:%M:%S%.6f"));
     Ok(Some(Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(Expr::Value(SqlValue::SingleQuotedString(rendered).into())),
@@ -453,6 +587,24 @@ pub fn named_params(entries: &[(String, BindEntry)]) -> Result<ParamValues, Emul
     Ok(ParamValues::from(values))
 }
 
+/// Named bind values, plus numeric aliases for the positions
+/// [`normalize_placeholders`] assigned to named placeholders in an
+/// `INSERT … VALUES` statement.
+pub fn named_params_with_positions(
+    entries: &[(String, BindEntry)],
+    named_positions: &HashMap<String, usize>,
+) -> Result<ParamValues, EmulatorError> {
+    let mut values = Vec::with_capacity(entries.len() * 2);
+    for (name, entry) in entries {
+        let scalar = to_scalar(entry)?;
+        values.push((name.clone(), scalar.clone()));
+        if let Some(position) = named_positions.get(name) {
+            values.push((position.to_string(), scalar));
+        }
+    }
+    Ok(ParamValues::from(values))
+}
+
 /// Re-encode positional bind entries in the wire shape the request used, so a
 /// rewrite that consumed some entries can hand the rest to the next planner.
 pub fn encode_positional_bindings(entries: &[BindEntry]) -> Value {
@@ -531,17 +683,22 @@ fn decimal_parts(text: &str) -> Option<(i128, u8, i8)> {
     let mut digits = format!("{integer}{fraction}");
     let mut scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
     if scale < 0 {
-        digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).ok()?));
+        let zeros = usize::try_from(-scale).ok()?;
+        let significant = digits.trim_start_matches('0').len();
+        if zeros > 38 || significant.saturating_add(zeros) > 38 {
+            return None;
+        }
+        digits.extend(std::iter::repeat_n('0', zeros));
         scale = 0;
+    }
+    if scale > 37 {
+        return None;
     }
     let digits = digits.trim_start_matches('0');
     if digits.len() > 38 {
         return None;
     }
     let scale = u8::try_from(scale).ok()?;
-    if scale > 37 {
-        return None;
-    }
     let unscaled = if digits.is_empty() {
         0
     } else {
@@ -629,19 +786,9 @@ fn timestamp_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, Emula
         None
     };
     let nanos = if type_name == "TIMESTAMP_TZ" {
-        let (nanos, encoded) = text
-            .split_once(' ')
-            .ok_or_else(|| bind_value_error(type_name, value))?;
-        let nanos = nanos
-            .parse::<i64>()
-            .map_err(|_| bind_value_error(type_name, value))?;
-        let encoded = encoded
-            .parse::<i64>()
-            .map_err(|_| bind_value_error(type_name, value))?;
-        if i32::try_from(encoded.checked_sub(1440).unwrap_or(i64::MAX)).is_err() {
-            return Err(bind_value_error(type_name, value));
-        }
-        nanos
+        timestamp_tz_parts(&text)
+            .map(|(nanos, _)| nanos)
+            .ok_or_else(|| bind_value_error(type_name, value))?
     } else {
         text.parse::<i64>()
             .map_err(|_| bind_value_error(type_name, value))?

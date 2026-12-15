@@ -94,6 +94,7 @@ pub async fn rewrite_insert_tz(
             remaining_bindings: bindings.cloned(),
         });
     }
+    crate::engine::bindings::name_bind_placeholders(insert);
     let Some(source) = insert.source.as_mut() else {
         return Ok(TzRewrite {
             rewritten: false,
@@ -1245,6 +1246,7 @@ pub async fn rewrite_update_tz(
             remaining_bindings: bindings.cloned(),
         });
     }
+    crate::engine::bindings::name_bind_placeholders(update);
     let decoded = decode_bindings(bindings)?;
     let mut cursor = BindCursor::new(decoded);
     let mut additions = Vec::new();
@@ -1384,6 +1386,20 @@ impl BindCursor {
         match &self.bindings {
             DecodedBindings::None | DecodedBindings::Batch(_) => None,
             DecodedBindings::Positional(entries) => {
+                if let Some(position) = name
+                    .and_then(|name| name.strip_prefix('$'))
+                    .and_then(|name| {
+                        name.strip_prefix(crate::engine::bindings::POSITIONAL_PLACEHOLDER_PREFIX)
+                    })
+                    .and_then(|position| position.parse::<usize>().ok())
+                {
+                    let index = position.checked_sub(1)?;
+                    let entry = entries.get(index)?;
+                    if let Some(consumed) = self.consumed.get_mut(index) {
+                        *consumed = true;
+                    }
+                    return Some(entry);
+                }
                 let entry = entries.get(self.index);
                 if entry.is_some() {
                     if let Some(consumed) = self.consumed.get_mut(self.index) {
@@ -1394,6 +1410,11 @@ impl BindCursor {
                 entry
             }
             DecodedBindings::Named(entries) => {
+                let name = name.map(|name| {
+                    name.strip_prefix(':')
+                        .or_else(|| name.strip_prefix('$'))
+                        .unwrap_or(name)
+                });
                 if let Some(name) = name
                     && !name.is_empty()
                     && !name.chars().all(|character| character.is_ascii_digit())
@@ -1419,18 +1440,10 @@ impl BindCursor {
     fn remaining_bindings(&self, original: Option<&JsonValue>) -> Option<JsonValue> {
         match &self.bindings {
             DecodedBindings::Positional(entries) => {
-                let remaining = entries
-                    .iter()
-                    .zip(self.consumed.iter())
-                    .filter_map(|(entry, consumed)| (!consumed).then_some(entry.clone()))
-                    .collect::<Vec<_>>();
-                if remaining.is_empty() {
-                    None
-                } else {
-                    Some(crate::engine::bindings::encode_positional_bindings(
-                        &remaining,
-                    ))
-                }
+                crate::engine::bindings::encode_remaining_positional_bindings(
+                    entries,
+                    &self.consumed,
+                )
             }
             DecodedBindings::None | DecodedBindings::Named(_) | DecodedBindings::Batch(_) => {
                 original.cloned()
@@ -1462,9 +1475,8 @@ fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
         .map(str::to_string)
         .unwrap_or_else(|| entry.value.to_string());
     Ok(match entry.type_name.as_str() {
-        "FIXED" | "NUMBER" | "DECIMAL" | "REAL" | "FLOAT" | "DOUBLE" => {
-            Expr::Value(Value::Number(text, false).into())
-        }
+        "FIXED" | "NUMBER" | "DECIMAL" => Expr::Value(Value::Number(text, false).into()),
+        "REAL" | "FLOAT" | "DOUBLE" => float_bind_expr(&text),
         "DECFLOAT" => {
             return Err(EmulatorError::Unsupported(
                 crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
@@ -1489,6 +1501,31 @@ fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
         ),
         _ => Expr::Value(Value::SingleQuotedString(text).into()),
     })
+}
+
+fn float_bind_expr(text: &str) -> Expr {
+    let number = text.parse::<f64>();
+    if let Ok(value) = number
+        && !value.is_finite()
+    {
+        let canonical = if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        };
+        return Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(Expr::Value(
+                Value::SingleQuotedString(canonical.to_string()).into(),
+            )),
+            data_type: SqlDataType::Custom(ObjectName::from(vec![Ident::new("FLOAT")]), Vec::new()),
+            format: None,
+            array: false,
+        };
+    }
+    Expr::Value(Value::Number(text.to_string(), false).into())
 }
 
 fn date_bind_text(text: &str) -> String {
@@ -1526,10 +1563,7 @@ fn timestamp_bind_text(text: &str) -> Option<String> {
 }
 
 fn timestamp_tz_bind_text(text: &str) -> Option<String> {
-    let (nanos, encoded) = text.split_once(' ')?;
-    let nanos = nanos.parse::<i64>().ok()?;
-    let encoded = encoded.parse::<i64>().ok()?;
-    let offset_minutes = i32::try_from(encoded.checked_sub(1440)?).ok()?;
+    let (nanos, offset_minutes) = crate::engine::bindings::timestamp_tz_parts(text)?;
     let micros = nanos.div_euclid(1_000);
     let instant = DateTime::from_timestamp_micros(micros)?;
     let local = instant + chrono::Duration::minutes(i64::from(offset_minutes));
@@ -1576,6 +1610,12 @@ fn tz_parts(
 }
 
 fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Expr), EmulatorError> {
+    if entry.value.is_null() {
+        return Ok((
+            Expr::Value(Value::Null.into()),
+            offset_literal(current_session_offset(session)),
+        ));
+    }
     let text = entry
         .value
         .as_str()
@@ -1583,18 +1623,7 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
         .unwrap_or_else(|| entry.value.to_string());
     match entry.type_name.as_str() {
         "TIMESTAMP_TZ" => {
-            let (nanos, encoded) = text
-                .split_once(' ')
-                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let nanos = nanos
-                .parse::<i64>()
-                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let encoded = encoded
-                .parse::<i64>()
-                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let offset = encoded
-                .checked_sub(1440)
-                .and_then(|offset| i32::try_from(offset).ok())
+            let (nanos, offset) = crate::engine::bindings::timestamp_tz_parts(&text)
                 .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
             Ok((
                 instant_literal(nanos.div_euclid(1_000)),

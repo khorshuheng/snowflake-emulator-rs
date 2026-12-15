@@ -797,3 +797,308 @@ async fn system_typeof_resolves_applied_bind_values() {
         "timestamp bind type: {text}"
     );
 }
+
+/// Positional bindings are consumed in textual order even when a nested
+/// placeholder is left for the query planner before a direct TZ placeholder.
+#[tokio::test]
+async fn tz_insert_and_update_keep_textual_bind_order() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_order (id INTEGER, n INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "10"},
+        "2": {"type": "FIXED", "value": "5"},
+        "3": {"type": "TEXT", "value": "2024-01-01 10:00:00 +0100"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO tz_order VALUES (? + 1, ? + 0, ?)", &bindings)
+        .await
+        .expect("nested bind before the TZ bind");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT id, n, TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') FROM tz_order")
+                .await
+        ),
+        vec![vec![
+            "11".to_string(),
+            "5".to_string(),
+            "2024-01-01 10:00:00 +0100".to_string()
+        ]]
+    );
+
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "20"},
+        "2": {"type": "TEXT", "value": "2024-01-02 10:00:00 +0200"},
+        "3": {"type": "FIXED", "value": "11"}
+    });
+    harness
+        .try_exec_bound(
+            "UPDATE tz_order SET n = ? + 1, ts = ? WHERE id = ?",
+            &bindings,
+        )
+        .await
+        .expect("nested bind before TZ assignment");
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT n, TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') \
+                     FROM tz_order WHERE id = 11"
+                )
+                .await
+        ),
+        vec![vec![
+            "21".to_string(),
+            "2024-01-02 10:00:00 +0200".to_string()
+        ]]
+    );
+
+    let bindings = serde_json::json!({
+        "ts": {"type": "TEXT", "value": "2024-01-03 10:00:00 +0300"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO tz_order VALUES (12, 0, :ts)", &bindings)
+        .await
+        .expect("named TZ bind in a TZ insert");
+}
+
+/// A NULL bind payload is SQL NULL for a TIMESTAMP_TZ target, just like a NULL
+/// literal.
+#[tokio::test]
+async fn null_binds_into_tz_columns_are_sql_null() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_null (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    for (id, type_name) in [(1, "TEXT"), (2, "TIMESTAMP_TZ"), (3, "TIMESTAMP_NTZ")] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": id.to_string()},
+            "2": {"type": type_name, "value": null}
+        });
+        harness
+            .try_exec_bound("INSERT INTO tz_null VALUES (?, ?)", &bindings)
+            .await
+            .unwrap_or_else(|error| panic!("{type_name} null bind: {error}"));
+    }
+    harness
+        .exec("INSERT INTO tz_null VALUES (4, '2024-01-01 10:00:00 +0100')")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_TZ", "value": null}
+    });
+    harness
+        .try_exec_bound("UPDATE tz_null SET ts = ? WHERE id = 4", &bindings)
+        .await
+        .expect("null TZ bind in UPDATE");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT COUNT(*) FROM tz_null WHERE ts IS NULL")
+                .await
+        ),
+        vec![vec!["4".to_string()]]
+    );
+}
+
+/// Named `:name` placeholders directly in an INSERT VALUES row are mapped to the
+/// numeric insert parameters DataFusion expects, including reuse of one name.
+#[tokio::test]
+async fn named_binds_work_in_insert_values() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE named_insert (a INTEGER, b VARCHAR, c INTEGER)")
+        .await;
+    let bindings = serde_json::json!({
+        "a": {"type": "FIXED", "value": "1"},
+        "b": {"type": "TEXT", "value": "x"},
+        "c": {"type": "FIXED", "value": "7"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO named_insert VALUES (:a, :b, :c)", &bindings)
+        .await
+        .expect("named INSERT VALUES bind");
+    assert_eq!(
+        rows(&harness.exec("SELECT a, b, c FROM named_insert").await),
+        vec![vec!["1".to_string(), "x".to_string(), "7".to_string()]]
+    );
+
+    let bindings = serde_json::json!({
+        "x": {"type": "FIXED", "value": "5"}
+    });
+    harness
+        .exec("CREATE OR REPLACE TABLE named_reuse (a INTEGER, b INTEGER)")
+        .await;
+    harness
+        .try_exec_bound("INSERT INTO named_reuse VALUES (:x, :x)", &bindings)
+        .await
+        .expect("reused named bind");
+    assert_eq!(
+        rows(&harness.exec("SELECT a, b FROM named_reuse").await),
+        vec![vec!["5".to_string(), "5".to_string()]]
+    );
+}
+
+/// An empty array binding still validates the INSERT target and reports the
+/// statement's bind count instead of silently answering success.
+#[tokio::test]
+async fn empty_batch_insert_validates_its_target() {
+    let mut harness = Harness::new().await;
+    let empty = serde_json::json!({
+        "1": {"type": "FIXED", "value": []},
+        "2": {"type": "TEXT", "value": []}
+    });
+    let error = harness
+        .try_exec_bound("INSERT INTO no_such_batch_table VALUES (?, ?)", &empty)
+        .await
+        .expect_err("an empty batch must still resolve its target");
+    let message = error.to_string().to_ascii_uppercase();
+    assert!(
+        message.contains("NO_SUCH_BATCH_TABLE")
+            || message.contains("NOT EXIST")
+            || message.contains("NOT FOUND"),
+        "unexpected error: {error}"
+    );
+
+    harness
+        .exec("CREATE OR REPLACE TABLE empty_batch_target (a INTEGER, b VARCHAR)")
+        .await;
+    let result = harness
+        .try_exec_bound("INSERT INTO empty_batch_target VALUES (?, ?)", &empty)
+        .await
+        .expect("empty batch into a valid target");
+    assert_eq!(rows(&result), vec![vec!["0".to_string()]]);
+    assert_eq!(result.number_of_binds, 2);
+    assert!(result.array_bind_supported);
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT COUNT(*) FROM empty_batch_target")
+                .await
+        ),
+        vec![vec!["0".to_string()]]
+    );
+}
+
+/// A typed TIMESTAMP_LTZ bind is a UTC instant rendered in the session zone and
+/// must keep the timestamp_ltz wire type, matching a cast literal.
+#[tokio::test]
+async fn timestamp_ltz_binds_keep_their_wire_type_and_zone_rendering() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_LTZ", "value": "1704067200000000000"}
+    });
+    let bound = harness
+        .try_exec_bound("SELECT ?", &bindings)
+        .await
+        .expect("TIMESTAMP_LTZ bind");
+    let literal = harness
+        .exec("SELECT CAST('2024-01-01 00:00:00.000000 +00:00' AS TIMESTAMP_LTZ)")
+        .await;
+    assert_eq!(bound.columns[0].wire_type, "timestamp_ltz");
+    assert_eq!(rows(&bound), rows(&literal));
+
+    let bound_text = harness
+        .try_exec_bound(
+            "SELECT TO_VARCHAR(?, 'YYYY-MM-DD HH24:MI:SS TZHTZM')",
+            &bindings,
+        )
+        .await
+        .expect("LTZ bind formatting");
+    let literal_text = harness
+        .exec(
+            "SELECT TO_VARCHAR(CAST('2024-01-01 00:00:00.000000 +00:00' AS TIMESTAMP_LTZ), \
+             'YYYY-MM-DD HH24:MI:SS TZHTZM')",
+        )
+        .await;
+    assert_eq!(rows(&bound_text), rows(&literal_text));
+}
+
+/// A FIXED bind with an extreme exponent is rejected from its bounds before any
+/// exponent zeros are materialised.
+#[tokio::test]
+async fn extreme_decimal_exponents_are_rejected_without_allocation() {
+    let mut harness = Harness::new().await;
+    for value in ["1e1000000000", "0e999999999", "1e-1000000000"] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": value}
+        });
+        let error = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{value} must be rejected"));
+        assert_eq!(error.code(), "100037", "{value}: {error}");
+    }
+}
+
+/// Non-finite REAL binds in a TZ-table inline path become typed float casts,
+/// matching the equivalent float literal.
+#[tokio::test]
+async fn non_finite_real_binds_work_in_tz_table_inserts() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_special (id INTEGER, ts TIMESTAMP_TZ, f DOUBLE)")
+        .await;
+    for (id, value) in [(1, "NaN"), (2, "Infinity"), (3, "-Infinity")] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": id.to_string()},
+            "2": {"type": "REAL", "value": value}
+        });
+        harness
+            .try_exec_bound(
+                "INSERT INTO tz_special VALUES (?, '2024-01-01 10:00:00 +0100', ?)",
+                &bindings,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{value} bind: {error}"));
+    }
+    harness
+        .exec(
+            "INSERT INTO tz_special VALUES \
+             (4, '2024-01-01 10:00:00 +0100', 'NaN'::DOUBLE), \
+             (5, '2024-01-01 10:00:00 +0100', 'Infinity'::DOUBLE), \
+             (6, '2024-01-01 10:00:00 +0100', '-Infinity'::DOUBLE)",
+        )
+        .await;
+    let values = rows(
+        &harness
+            .exec("SELECT TO_VARCHAR(f) FROM tz_special ORDER BY id")
+            .await,
+    );
+    assert_eq!(values[0], values[3]);
+    assert_eq!(values[1], values[4]);
+    assert_eq!(values[2], values[5]);
+}
+
+/// A typed TIMESTAMP_TZ bind whose encoded offset is not a real timezone offset
+/// is a bind-value error, not a later temporal parse failure.
+#[tokio::test]
+async fn out_of_range_timestamp_tz_offsets_are_bind_errors() {
+    let mut harness = Harness::new().await;
+    for value in ["1704067200000000000 999999", "1704067200000000000 -999999"] {
+        let bindings = serde_json::json!({
+            "1": {"type": "TIMESTAMP_TZ", "value": value}
+        });
+        let error = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{value} must be rejected"));
+        assert_eq!(error.code(), "100037", "{value}: {error}");
+        assert_eq!(error.sql_state(), "22018", "{value}: {error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("TIMESTAMP_TZ value '{value}'")),
+            "{value}: {error}"
+        );
+    }
+}

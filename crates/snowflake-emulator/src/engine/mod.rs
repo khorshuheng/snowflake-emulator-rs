@@ -171,8 +171,8 @@ use crate::model::types::{
 
 use self::bindings::{
     DecodedBindings, array_bind_unsupported_error, count_placeholders, decode_bindings,
-    inline_typed_placeholders, named_params, normalize_placeholders, positional_params,
-    rewrite_parameters,
+    inline_typed_placeholders, named_params_with_positions, normalize_placeholders,
+    positional_params, rewrite_parameters,
 };
 use self::session::Session;
 use self::txn::{opens_transaction, with_undo_failure};
@@ -1627,13 +1627,16 @@ fn apply_params(
     frame: DataFrame,
     _statement: &Statement,
     bindings: Option<&Value>,
+    named_positions: &std::collections::HashMap<String, usize>,
 ) -> Result<DataFrame, EmulatorError> {
     match decode_bindings(bindings)? {
         DecodedBindings::None => Ok(frame),
         DecodedBindings::Positional(entries) => {
             Ok(frame.with_param_values(positional_params(&entries)?)?)
         }
-        DecodedBindings::Named(entries) => Ok(frame.with_param_values(named_params(&entries)?)?),
+        DecodedBindings::Named(entries) => {
+            Ok(frame.with_param_values(named_params_with_positions(&entries, named_positions)?)?)
+        }
         DecodedBindings::Batch(_) => Err(array_bind_unsupported_error()),
     }
 }
