@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EmulatorError;
 
-use super::{CatalogStore, normalize, validate_path_identifier};
+use super::{CatalogStore, collision_key, normalize, validate_path_identifier};
 
 /// Directory inside a schema holding one directory per sequence.
 pub const SEQUENCE_DIR: &str = ".sfemu_sequences";
@@ -58,10 +58,11 @@ impl SequenceDefinition {
 
     pub fn write(&self, path: &Path) -> Result<(), EmulatorError> {
         std::fs::create_dir_all(path)?;
-        std::fs::write(
-            path.join(SEQUENCE_SIDECAR),
-            serde_json::to_vec_pretty(self)?,
-        )?;
+        // Write beside the sidecar and rename, so a crash mid-write leaves the
+        // previous definition rather than a truncated JSON file.
+        let temporary = path.join(format!("{SEQUENCE_SIDECAR}.tmp"));
+        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&temporary, path.join(SEQUENCE_SIDECAR))?;
         Ok(())
     }
 }
@@ -81,16 +82,23 @@ impl CatalogStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Directory holding a sequence's sidecar.
-    pub fn sequence_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
+    /// Directory holding a sequence's sidecar, named by its storage key.
+    pub fn sequence_dir(&self, database: &str, schema: &str, key: &str) -> PathBuf {
         self.root()
             .join(normalize(database))
             .join(normalize(schema))
             .join(SEQUENCE_DIR)
-            .join(normalize(name))
+            .join(normalize(key))
     }
 
     /// Store (or replace) a named sequence.
+    ///
+    /// The map holds sequences under a storage key like tables and views: a
+    /// quoted spelling keeps its own key when it collides with another spelling
+    /// of the folded name, and the definition's `name` is the exact display
+    /// spelling resolution compares against. The sidecar write happens while the
+    /// map lock is held, so a concurrent `NEXTVAL` cannot write a newer counter
+    /// and then be overwritten by this create.
     pub async fn define_sequence(
         &self,
         database: &str,
@@ -107,40 +115,63 @@ impl CatalogStore {
                 "INFORMATION_SCHEMA is read-only".to_string(),
             ));
         }
-        self.ensure_schema(database, schema).await?;
-        let key = normalize(&definition.name);
-        let schema_key = Self::view_key(database, schema);
-        let directory = self.sequence_dir(database, schema, &definition.name);
+        if !self
+            .schema_names(database)
+            .await
+            .iter()
+            .any(|name| name == &normalize(schema))
         {
-            let mut all = self.named_sequences();
-            let sequences = all.entry(schema_key).or_default();
-            match sequences.get(&key) {
-                Some(existing) if if_not_exists => return Ok(existing.clone()),
-                Some(_) if !or_replace => {
+            return Err(EmulatorError::ObjectNotFound(format!(
+                "{database}.{schema}"
+            )));
+        }
+        let schema_key = Self::view_key(database, schema);
+        let folded = normalize(&definition.name);
+        let mut all = self.named_sequences();
+        let sequences = all.entry(schema_key).or_default();
+        let key = match resolve_sequence_key(sequences, &definition.name) {
+            Some(key) => {
+                let existing = sequences
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| definition.clone());
+                if if_not_exists {
+                    return Ok(existing);
+                }
+                if !or_replace {
                     return Err(EmulatorError::ObjectExists(definition.name.clone()));
                 }
-                Some(_) | None => {}
+                key
             }
-            sequences.insert(key, definition.clone());
-        }
-        if let Err(error) = definition.write(&directory) {
-            self.drop_sequence(database, schema, &definition.name);
-            return Err(error);
-        }
+            None => {
+                let key = if sequences.contains_key(&folded) {
+                    collision_key(&folded, &definition.name)
+                } else {
+                    folded
+                };
+                if sequences.contains_key(&key) {
+                    return Err(EmulatorError::ObjectExists(definition.name.clone()));
+                }
+                key
+            }
+        };
+        let directory = self.sequence_dir(database, schema, &key);
+        definition.write(&directory)?;
+        sequences.insert(key, definition.clone());
         Ok(definition)
     }
 
-    /// A named sequence, if the schema holds one with this name.
+    /// A named sequence, if the schema holds one with this exact spelling.
     pub fn sequence_definition(
         &self,
         database: &str,
         schema: &str,
         name: &str,
     ) -> Option<SequenceDefinition> {
-        self.named_sequences()
-            .get(&Self::view_key(database, schema))
-            .and_then(|sequences| sequences.get(&normalize(name)))
-            .cloned()
+        let all = self.named_sequences();
+        let sequences = all.get(&Self::view_key(database, schema))?;
+        let key = resolve_sequence_key(sequences, name)?;
+        sequences.get(&key).cloned()
     }
 
     /// Every named sequence of a schema, ordered by name.
@@ -156,16 +187,16 @@ impl CatalogStore {
 
     /// Remove a named sequence. `true` when it existed.
     pub fn drop_sequence(&self, database: &str, schema: &str, name: &str) -> bool {
-        let removed = self
-            .named_sequences()
-            .entry(Self::view_key(database, schema))
-            .or_default()
-            .remove(&normalize(name))
-            .is_some();
-        if removed {
-            let _ = std::fs::remove_dir_all(self.sequence_dir(database, schema, name));
-        }
-        removed
+        let mut all = self.named_sequences();
+        let Some(sequences) = all.get_mut(&Self::view_key(database, schema)) else {
+            return false;
+        };
+        let Some(key) = resolve_sequence_key(sequences, name) else {
+            return false;
+        };
+        sequences.remove(&key);
+        let _ = std::fs::remove_dir_all(self.sequence_dir(database, schema, &key));
+        true
     }
 
     /// Reserve `count` consecutive values of a named sequence.
@@ -186,7 +217,10 @@ impl CatalogStore {
         let Some(sequences) = all.get_mut(&Self::view_key(database, schema)) else {
             return Err(EmulatorError::SequenceNotFound(name.to_string()));
         };
-        let Some(current) = sequences.get_mut(&normalize(name)) else {
+        let Some(key) = resolve_sequence_key(sequences, name) else {
+            return Err(EmulatorError::SequenceNotFound(name.to_string()));
+        };
+        let Some(current) = sequences.get_mut(&key) else {
             return Err(EmulatorError::SequenceNotFound(name.to_string()));
         };
         if count == 0 {
@@ -208,7 +242,7 @@ impl CatalogStore {
             last_altered: Some(chrono::Utc::now().timestamp_millis()),
             ..current.clone()
         };
-        updated.write(&self.sequence_dir(database, schema, &updated.name))?;
+        updated.write(&self.sequence_dir(database, schema, &key))?;
         *current = updated;
         Ok(values)
     }
@@ -261,15 +295,38 @@ impl CatalogStore {
                     };
                     self.ensure_database(&database).await?;
                     self.ensure_schema(&database, &schema).await?;
+                    let key = sequence_entry.file_name().to_string_lossy().to_string();
                     self.named_sequences()
                         .entry(Self::view_key(&database, &schema))
                         .or_default()
-                        .insert(normalize(&definition.name), definition);
+                        .insert(normalize(&key), definition);
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The storage key whose stored spelling is exactly `display`, if one exists.
+fn resolve_sequence_key(
+    sequences: &std::collections::HashMap<String, SequenceDefinition>,
+    display: &str,
+) -> Option<String> {
+    let folded = normalize(display);
+    if sequences
+        .get(&folded)
+        .is_some_and(|definition| definition.name == display)
+    {
+        return Some(folded);
+    }
+    let key = collision_key(&folded, display);
+    if sequences
+        .get(&key)
+        .is_some_and(|definition| definition.name == display)
+    {
+        return Some(key);
+    }
+    None
 }
 
 fn sequence_exhausted(name: &str) -> EmulatorError {

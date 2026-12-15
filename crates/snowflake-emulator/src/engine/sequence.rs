@@ -26,8 +26,8 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, Select, SelectItem, Statement, TableFactor, Visit, VisitMut, Visitor,
-    VisitorMut,
+    Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, VisitMut, VisitorMut,
 };
 
 use crate::catalog::{CatalogStore, SequenceDefinition, validate_path_identifier};
@@ -70,6 +70,24 @@ pub(crate) enum SequenceCommand {
     /// message.
     Describe,
     Alter,
+}
+
+/// A sequence statement carried through the per-piece execution loop.
+#[derive(Debug, Clone)]
+pub(crate) struct SequencePiece {
+    pub(crate) command: SequenceCommand,
+    pub(crate) sql: String,
+}
+
+/// The `StatementKind` a sequence command reports on the wire.
+pub(crate) fn statement_kind(command: SequenceCommand) -> StatementKind {
+    match command {
+        SequenceCommand::Create => StatementKind::CreateSequence,
+        SequenceCommand::Drop => StatementKind::DropSequence,
+        SequenceCommand::Show => StatementKind::Show,
+        SequenceCommand::Describe => StatementKind::Describe,
+        SequenceCommand::Alter => StatementKind::Unknown,
+    }
 }
 
 /// Recognise the sequence statement family from the statement text.
@@ -156,7 +174,7 @@ struct ParsedShowSequences {
 impl Engine {
     pub(crate) async fn execute_sequence_command(
         &self,
-        session: &Session,
+        session: &mut Session,
         command: SequenceCommand,
         sql: &str,
     ) -> Result<QueryResult, EmulatorError> {
@@ -175,12 +193,19 @@ impl Engine {
 
     async fn create_sequence(
         &self,
-        session: &Session,
+        session: &mut Session,
         sql: &str,
     ) -> Result<QueryResult, EmulatorError> {
         let parsed = parse_create_sequence(sql)?;
         let (database, schema, name) = split_sequence_name(&parsed.name, session)?;
+        self.require_namespace(&database, &schema).await?;
         let existing = self.catalog.sequence_definition(&database, &schema, &name);
+        let no_op = parsed.if_not_exists && existing.is_some();
+        // DDL commits an open transaction, except a `CREATE … IF NOT EXISTS`
+        // that found the object already present.
+        if !no_op && session.in_transaction() {
+            session.commit_transaction().await?;
+        }
         if !parsed.or_replace
             && let Some(existing) = existing
         {
@@ -229,27 +254,41 @@ impl Engine {
 
     async fn drop_sequence(
         &self,
-        session: &Session,
+        session: &mut Session,
         sql: &str,
     ) -> Result<QueryResult, EmulatorError> {
         let parsed = parse_drop_sequence(sql)?;
-        let mut dropped = Vec::new();
+        let mut targets = Vec::new();
         for name in &parsed.names {
             let (database, schema, sequence_name) = split_sequence_name(name, session)?;
+            self.require_namespace(&database, &schema).await?;
             let display = self
                 .catalog
                 .sequence_definition(&database, &schema, &sequence_name)
                 .map(|definition| definition.name)
                 .unwrap_or_else(|| ident::display_object_last(name));
+            targets.push((
+                database,
+                schema,
+                sequence_name,
+                display,
+                ident::resolved_object_name(name),
+            ));
+        }
+        // Drop is DDL and commits an open transaction, including a no-op
+        // `DROP … IF EXISTS` that finds nothing.
+        if session.in_transaction() {
+            session.commit_transaction().await?;
+        }
+        let mut dropped = Vec::new();
+        for (database, schema, sequence_name, display, resolved) in targets {
             let removed = self
                 .catalog
                 .drop_sequence(&database, &schema, &sequence_name);
             if removed {
                 dropped.push(display);
             } else if !parsed.if_exists {
-                return Err(EmulatorError::ObjectNotFound(ident::resolved_object_name(
-                    name,
-                )));
+                return Err(EmulatorError::ObjectNotFound(resolved));
             }
         }
         let message = match dropped.as_slice() {
@@ -642,57 +681,29 @@ fn parse_show_sequence_scope(
 
 /// Rewrite every `<sequence>.NEXTVAL` reference in `statement` into a call to
 /// [`NEXTVAL_UDF`], validating the sequence names against the catalog first.
+///
+/// Relation aliases are tracked per query scope: an inner subquery's alias
+/// shadows a sequence only inside that subquery, not in the outer query.
 pub(crate) fn rewrite_statement(
     session: &Session,
     statement: &mut Statement,
 ) -> Result<(), EmulatorError> {
-    let mut relations = Relations::default();
-    let _ = Visit::visit(&*statement, &mut relations);
-    let mut candidates = Candidates::default();
-    let _ = Visit::visit(&*statement, &mut candidates);
-
-    let mut resolved: HashMap<String, ResolvedSequence> = HashMap::new();
-    for idents in candidates.0 {
-        let key = candidate_key(&idents);
-        if resolved.contains_key(&key) {
-            continue;
-        }
-        let qualifier = &idents[idents.len() - 2];
-        if relations.0.contains(&qualifier.value.to_lowercase()) {
-            continue;
-        }
-        let sequence_parts = &idents[..idents.len() - 1];
-        let (database, schema, name) = resolve_sequence_parts(sequence_parts, session)?;
-        let Some(definition) = session
-            .catalog()
-            .sequence_definition(&database, &schema, &name)
-        else {
-            return Err(EmulatorError::SequenceNotFound(
-                sequence_parts
-                    .iter()
-                    .map(ident::display_ident)
-                    .collect::<Vec<_>>()
-                    .join("."),
-            ));
-        };
-        resolved.insert(
-            key,
-            ResolvedSequence {
-                database,
-                schema,
-                name: definition.name,
-            },
-        );
-    }
-    if resolved.is_empty() {
-        return Ok(());
-    }
-    let mut rewrite = Rewrite { resolved };
+    let mut rewrite = Rewrite {
+        session,
+        database: session.database.clone(),
+        schema: session.schema.clone(),
+        scopes: Vec::new(),
+        resolved: HashMap::new(),
+        error: None,
+    };
     let _ = statement.visit(&mut rewrite);
+    if let Some(error) = rewrite.error {
+        return Err(error);
+    }
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ResolvedSequence {
     database: String,
     schema: String,
@@ -707,18 +718,26 @@ fn candidate_key(idents: &[Ident]) -> String {
         .join(".")
 }
 
+fn is_nextval_candidate(idents: &[Ident]) -> bool {
+    (2..=4).contains(&idents.len())
+        && idents.last().is_some_and(|last| {
+            last.quote_style.is_none() && last.value.eq_ignore_ascii_case("NEXTVAL")
+        })
+}
+
 fn resolve_sequence_parts(
     parts: &[Ident],
-    session: &Session,
+    base_database: &str,
+    base_schema: &str,
 ) -> Result<(String, String, String), EmulatorError> {
     let (database, schema, name) = match parts {
         [sequence] => (
-            session.database.clone(),
-            session.schema.clone(),
+            base_database.to_string(),
+            base_schema.to_string(),
             ident::display_ident(sequence),
         ),
         [schema, sequence] => (
-            session.database.clone(),
+            base_database.to_string(),
             ident::display_ident(schema),
             ident::display_ident(sequence),
         ),
@@ -740,60 +759,79 @@ fn resolve_sequence_parts(
     Ok((database, schema, name))
 }
 
-#[derive(Default)]
-struct Relations(HashSet<String>);
+/// Collect the relation names and aliases declared by one query level, without
+/// descending into subqueries (which have scopes of their own).
+fn collect_query_relations(query: &Query, names: &mut HashSet<String>) {
+    collect_set_expr_relations(&query.body, names);
+}
 
-impl Visitor for Relations {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        match factor {
-            TableFactor::Table { name, alias, .. } => {
-                self.0
-                    .insert(crate::engine::ast_helpers::last_ident_key(name));
-                if let Some(alias) = alias {
-                    self.0.insert(alias.name.value.to_lowercase());
-                }
+fn collect_set_expr_relations(body: &SetExpr, names: &mut HashSet<String>) {
+    match body {
+        SetExpr::Select(select) => {
+            for table in &select.from {
+                collect_table_with_joins(table, names);
             }
-            TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
-                if let Some(alias) = alias {
-                    self.0.insert(alias.name.value.to_lowercase());
-                }
-            }
-            _ => {}
         }
-        ControlFlow::Continue(())
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_set_expr_relations(left, names);
+            collect_set_expr_relations(right, names);
+        }
+        SetExpr::Query(query) => collect_query_relations(query, names),
+        _ => {}
     }
 }
 
-#[derive(Default)]
-struct Candidates(Vec<Vec<Ident>>);
-
-impl Visitor for Candidates {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::CompoundIdentifier(idents) = expr
-            && (2..=4).contains(&idents.len())
-            && idents.last().is_some_and(|last| {
-                last.quote_style.is_none() && last.value.eq_ignore_ascii_case("NEXTVAL")
-            })
-        {
-            self.0.push(idents.clone());
-        }
-        ControlFlow::Continue(())
+fn collect_table_with_joins(table: &TableWithJoins, names: &mut HashSet<String>) {
+    collect_table_factor(&table.relation, names);
+    for join in &table.joins {
+        collect_table_factor(&join.relation, names);
     }
 }
 
-struct Rewrite {
+fn collect_table_factor(factor: &TableFactor, names: &mut HashSet<String>) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            names.insert(crate::engine::ast_helpers::last_ident_key(name));
+            if let Some(alias) = alias {
+                names.insert(alias.name.value.to_lowercase());
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            collect_table_with_joins(table_with_joins, names);
+            if let Some(alias) = alias {
+                names.insert(alias.name.value.to_lowercase());
+            }
+        }
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. } => {
+            if let Some(alias) = alias {
+                names.insert(alias.name.value.to_lowercase());
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Rewrite<'a> {
+    session: &'a Session,
+    database: String,
+    schema: String,
+    scopes: Vec<HashSet<String>>,
     resolved: HashMap<String, ResolvedSequence>,
+    error: Option<EmulatorError>,
 }
 
-impl Rewrite {
-    fn lookup(&self, idents: &[Ident]) -> Option<&ResolvedSequence> {
-        self.resolved.get(&candidate_key(idents))
-    }
-
+impl Rewrite<'_> {
     fn call(sequence: &ResolvedSequence) -> Expr {
         function_expr(
             NEXTVAL_UDF,
@@ -804,6 +842,59 @@ impl Rewrite {
             ],
         )
     }
+
+    fn qualifier_is_relation(&self, qualifier: &Ident) -> bool {
+        let key = qualifier.value.to_lowercase();
+        self.scopes.iter().any(|scope| scope.contains(&key))
+    }
+
+    /// The call for a compound identifier, `None` when it is a relation column
+    /// or not a sequence reference; sets `error` when a sequence reference names
+    /// no existing sequence.
+    fn rewrite_call(&mut self, idents: &[Ident]) -> Option<Expr> {
+        if !is_nextval_candidate(idents) {
+            return None;
+        }
+        let qualifier = &idents[idents.len() - 2];
+        if self.qualifier_is_relation(qualifier) {
+            return None;
+        }
+        let key = candidate_key(idents);
+        if let Some(sequence) = self.resolved.get(&key) {
+            return Some(Rewrite::call(sequence));
+        }
+        let sequence_parts = &idents[..idents.len() - 1];
+        let (database, schema, name) =
+            match resolve_sequence_parts(sequence_parts, &self.database, &self.schema) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    self.error = Some(error);
+                    return None;
+                }
+            };
+        let Some(definition) = self
+            .session
+            .catalog()
+            .sequence_definition(&database, &schema, &name)
+        else {
+            self.error = Some(EmulatorError::SequenceNotFound(
+                sequence_parts
+                    .iter()
+                    .map(ident::display_ident)
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ));
+            return None;
+        };
+        let sequence = ResolvedSequence {
+            database,
+            schema,
+            name: definition.name,
+        };
+        let call = Rewrite::call(&sequence);
+        self.resolved.insert(key, sequence);
+        Some(call)
+    }
 }
 
 fn string_literal(value: &str) -> Expr {
@@ -812,19 +903,33 @@ fn string_literal(value: &str) -> Expr {
     )
 }
 
-impl VisitorMut for Rewrite {
+impl VisitorMut for Rewrite<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let mut names = HashSet::new();
+        collect_query_relations(query, &mut names);
+        self.scopes.push(names);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
-        for item in &mut select.projection {
-            let call = match item {
-                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => {
-                    self.lookup(idents).map(Rewrite::call)
-                }
-                _ => None,
+        for index in 0..select.projection.len() {
+            let idents = match &select.projection[index] {
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => idents.clone(),
+                _ => continue,
             };
+            let call = self.rewrite_call(&idents);
+            if self.error.is_some() {
+                return ControlFlow::Break(());
+            }
             if let Some(call) = call {
-                *item = SelectItem::ExprWithAlias {
+                select.projection[index] = SelectItem::ExprWithAlias {
                     expr: call,
                     alias: Ident::new("NEXTVAL"),
                 };
@@ -834,10 +939,14 @@ impl VisitorMut for Rewrite {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::CompoundIdentifier(idents) = expr
-            && let Some(sequence) = self.lookup(idents)
-        {
-            *expr = Rewrite::call(sequence);
+        if let Expr::CompoundIdentifier(idents) = expr {
+            let idents = idents.clone();
+            if let Some(call) = self.rewrite_call(&idents) {
+                *expr = call;
+            }
+            if self.error.is_some() {
+                return ControlFlow::Break(());
+            }
         }
         ControlFlow::Continue(())
     }
