@@ -583,14 +583,9 @@ impl ScalarUDFImpl for DtUdf {
         // VARCHAR cast reads through it, and doing that per row re-parsed the
         // format for every value in a text scan.
         let text_formats = FormatArgument::new(None, &settings, InputFamily::Timestamp);
-        let rows = all
-            .iter()
-            .map(|value| match value {
-                ColumnarValue::Array(array) => array.len(),
-                ColumnarValue::Scalar(_) => 1,
-            })
-            .max()
-            .unwrap_or(1);
+        // The batch's row count, not the widest array: a scalar argument would
+        // otherwise read as one row and be indexed against a zero-row batch.
+        let rows = args.number_rows;
         let arrays = all
             .iter()
             .map(|value| materialize(value, rows))

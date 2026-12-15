@@ -1173,3 +1173,37 @@ async fn a_quoted_backslash_survives_the_built_dml_statements() {
     )
     .await;
 }
+
+/// A merge reading a JSON stage path can evaluate its generated temporal casts
+/// on a zero-row batch; a scalar argument must not turn that into a one-row
+/// read, and an omitted `TIMESTAMP_NTZ` or `TIME` column is written as NULL.
+#[tokio::test]
+async fn stage_source_omitted_temporal_columns() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE merge_stage_target (k INTEGER, ts TIMESTAMP_NTZ, tm TIME)")
+        .await;
+    harness
+        .exec("CREATE STAGE merge_stage_src FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness
+        .catalog()
+        .stage_dir("EMULATOR_DB", "PUBLIC", "merge_stage_src");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("file.json"), "{\"K\":1}\n").unwrap();
+    check_counts(
+        &mut harness,
+        "MERGE INTO merge_stage_target USING \
+           (SELECT $1:K AS K FROM @merge_stage_src/file.json) AS s \
+         ON merge_stage_target.k = s.k \
+         WHEN NOT MATCHED THEN INSERT (k) VALUES (s.k)",
+        &["1", "0", "0"],
+    )
+    .await;
+    check(
+        &mut harness,
+        "SELECT k, ts IS NULL AS ts_null, tm IS NULL AS tm_null FROM merge_stage_target",
+        &[&["1", "true", "true"]],
+    )
+    .await;
+}
