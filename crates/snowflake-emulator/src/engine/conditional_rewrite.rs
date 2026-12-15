@@ -180,7 +180,11 @@ fn zero_literal() -> Expr {
 /// The lower-cased last part of a call's name, with plain positional arguments
 /// and no window frame, `FILTER` or `WITHIN GROUP`.
 fn plain_call_name(function: &Function) -> Option<String> {
-    if function.over.is_some() || function.filter.is_some() || !function.within_group.is_empty() {
+    if function.over.is_some()
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || !function.within_group.is_empty()
+    {
         return None;
     }
     if !matches!(
@@ -450,7 +454,6 @@ fn function_kind(function: &Function) -> Option<Kind> {
         .map(|ident| ident.value.to_ascii_lowercase())?;
     let snowflake_type = json_udf::function_type(&name)
         .or_else(|| array_udf::function_type(&name))
-        .or_else(|| super::conditional_udf::function_type(&name))
         .or_else(|| str_udf::function_type(&name))?;
     Some(kind_of_type(&snowflake_type))
 }

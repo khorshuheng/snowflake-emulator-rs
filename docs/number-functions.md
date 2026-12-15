@@ -714,7 +714,9 @@ beside an integer is still `NUMBER(5,2)`.
 `GREATEST_IGNORE_NULLS` and `LEAST_IGNORE_NULLS` skip `NULL` arguments and
 return `NULL` only when every argument is `NULL`. They are Snowflake UDFs
 (`engine/conditional_udf.rs`), not DataFusion's built-ins, whose NULL sorts
-smallest and is therefore skipped.
+smallest and is therefore skipped. Call shapes the rewrite does not accept (a
+`DISTINCT`, `IGNORE NULLS`/`RESPECT NULLS`, window frame or filter) are rejected
+rather than falling back to the built-in.
 
 The first non-`NULL` argument determines the result type. A numeric first
 argument widens across every numeric argument: `FLOAT` wins over fixed point and
@@ -722,14 +724,22 @@ fixed-point precision/scale merge, so `GREATEST(1, 3.5)` is `NUMBER(2,1)`,
 `GREATEST(1, 3::INTEGER)` is `NUMBER(38,0)` and `GREATEST(1, 2.5::FLOAT)` is
 `FLOAT`. A non-numeric first argument keeps its own type and converts the
 others, so `GREATEST('b', 3)` is the text `b` and `LEAST('b', 3)` is the text
-`3`. `SYSTEM$TYPEOF` reports the declared result accordingly, and an
-incompatible pair such as `GREATEST(1, TRUE)` is rejected by a message naming the
-SQL function.
+`3`; a text result reports the widest argument length (`GREATEST('a', 'long')` is
+`VARCHAR(4)`). `SYSTEM$TYPEOF` reports the declared result accordingly, and an
+incompatible pair such as `GREATEST(1, TRUE)` or `GREATEST(DATE '2024-01-01',
+TRUE)` is rejected at plan time with `001044`, even over a zero-row input.
+Conversion of a value that cannot be read as the result type raises Snowflake's
+error (`100038` for `GREATEST(1, 'abc')`, `100037` for `GREATEST(TRUE, 'maybe')`,
+`100040` for a bad date) instead of becoming `NULL`.
 
-A semi-structured argument switches the call to the `VARIANT` path, which
-compares JSON values in Snowflake's VARIANT order (`docs/semi-structured-types.md`
-§6): numbers numerically, and types by the rank `BOOLEAN < NUMBER < VARCHAR <
-OBJECT < ARRAY < NULL_VALUE`.
+A semi-structured first non-`NULL` argument switches the call to the `VARIANT`
+path, which keeps that argument's semi-structured type (`VARIANT`, `OBJECT` or
+`ARRAY`), wraps SQL arguments as JSON, and compares JSON values in Snowflake's
+VARIANT order (`docs/semi-structured-types.md` §6): numbers numerically, and
+types by the rank `BOOLEAN < NUMBER < VARCHAR < OBJECT < ARRAY < NULL_VALUE`.
+When the first argument is SQL-typed, later semi-structured arguments are
+converted to its type instead, so `GREATEST(10, PARSE_JSON('2'))` is
+`NUMBER(2,0)` and `GREATEST('a', PARSE_JSON('"z"'))` is the text `z`.
 
 ---
 

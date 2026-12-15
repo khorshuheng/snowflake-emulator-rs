@@ -19,7 +19,7 @@
 //! without an element type.
 
 use super::query_names::ProjectionNamer;
-use crate::model::types::{SnowflakeType, is_semi_structured};
+use crate::model::types::{SnowflakeType, TimestampTypeMapping, is_semi_structured};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -440,26 +440,75 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 .last()
                 .and_then(|part| part.as_ident())
                 .map(|ident| ident.value.clone())?;
-            // A `GREATEST`/`LEAST` call with a semi-structured argument compares
-            // JSON documents in Snowflake's VARIANT order, so the SQL arguments
-            // are wrapped as JSON and the call moves to the VARIANT UDF.
+            // A `GREATEST`/`LEAST` call whose first non-NULL argument is
+            // semi-structured compares JSON documents in Snowflake's VARIANT
+            // order; SQL arguments are wrapped as JSON and the call moves to the
+            // VARIANT UDF. When the first argument is SQL typed, later
+            // semi-structured arguments are converted to that type instead, so
+            // the first argument still determines the result type.
             if let Some(target) = super::conditional_udf::GreatestFunction::variant_of_udf(&name)
                 && let Some(arguments) = super::ast_helpers::call_arguments(function)
                 && arguments
                     .iter()
                     .any(|argument| semi_structured_type(argument, context).is_some())
             {
-                let wrapped = arguments
-                    .into_iter()
-                    .map(|argument| {
-                        if semi_structured_type(&argument, context).is_some() {
-                            argument
-                        } else {
-                            json_udf_expr("to_variant", vec![argument])
+                let first_structured = arguments
+                    .iter()
+                    .find(|argument| !is_untyped_null(argument))
+                    .and_then(|argument| semi_structured_type(argument, context));
+                if first_structured.is_some() {
+                    let wrapped = arguments
+                        .into_iter()
+                        .map(|argument| {
+                            if semi_structured_type(&argument, context).is_some() {
+                                argument
+                            } else {
+                                json_udf_expr("to_variant", vec![argument])
+                            }
+                        })
+                        .collect();
+                    return Some(json_udf_expr(target, wrapped));
+                }
+                let first_type = arguments
+                    .iter()
+                    .find(|argument| !is_untyped_null(argument))
+                    .and_then(|argument| {
+                        super::try_cast_rules::expression_type(
+                            argument,
+                            context,
+                            TimestampTypeMapping::Ntz,
+                        )
+                    })?;
+                if is_semi_structured(&first_type) {
+                    let wrapped = arguments
+                        .into_iter()
+                        .map(|argument| {
+                            if semi_structured_type(&argument, context).is_some() {
+                                argument
+                            } else {
+                                json_udf_expr("to_variant", vec![argument])
+                            }
+                        })
+                        .collect();
+                    return Some(json_udf_expr(target, wrapped));
+                }
+                let mut converted = arguments;
+                let mut changed = false;
+                for argument in &mut converted {
+                    if semi_structured_type(argument, context).is_some() {
+                        match coerce_write_value_now(argument, &first_type, "GREATEST", context) {
+                            Ok(Some(expression)) => {
+                                *argument = expression;
+                                changed = true;
+                            }
+                            Ok(None) => {}
+                            Err(_) => return None,
                         }
-                    })
-                    .collect();
-                return Some(json_udf_expr(target, wrapped));
+                    }
+                }
+                if changed {
+                    return Some(json_udf_expr(&name, converted));
+                }
             }
             // `TO_VARCHAR(variant[, format])` / `TO_CHAR(variant)` is the
             // value's *text* form, which is what `variant::VARCHAR` gives: a
@@ -1596,6 +1645,14 @@ fn wrap_element(expr: &mut Expr, context: &JsonContext) -> bool {
 
 fn string_literal(text: &str) -> Expr {
     Expr::Value(Value::SingleQuotedString(text.to_string()).into())
+}
+
+fn is_untyped_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_untyped_null(inner),
+        Expr::Value(value) => matches!(value.value, Value::Null),
+        _ => false,
+    }
 }
 
 /// One step of a semi-structured path. `Dynamic` segments are resolved at

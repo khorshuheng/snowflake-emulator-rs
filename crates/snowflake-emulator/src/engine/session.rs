@@ -1220,6 +1220,11 @@ fn build_context(
     for udf in crate::engine::conditional_udf::udfs() {
         context.register_udf(udf);
     }
+    // The plain SQL names are rewritten onto those UDFs; DataFusion's built-ins
+    // sort NULL smallest, so a call shape the rewrite leaves alone must fail
+    // rather than fall back to the old null-skipping behaviour.
+    context.deregister_udf("greatest");
+    context.deregister_udf("least");
     for udaf in crate::engine::str_codec::udafs() {
         context.register_udaf(udaf);
     }

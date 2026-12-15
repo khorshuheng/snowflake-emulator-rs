@@ -282,7 +282,7 @@ SELECT src['salesperson']['name']  FROM car_sales;
 | `AS_DATE` / `AS_TIME` / `AS_TIMESTAMP_NTZ` / `AS_TIMESTAMP_LTZ` / `AS_TIMESTAMP_TZ` / `AS_BINARY` | strict cast | Only the matching tagged VARIANT scalar converts; a mismatch or SQL NULL yields NULL [docs: `functions/as_date`, `functions/as_time`, `functions/as_timestamp`, `functions/as_binary`]. `AS_TIMESTAMP_LTZ` and `AS_TIMESTAMP_TZ` share one tag. |
 | `IS_DATE` / `IS_DATE_VALUE` / `IS_TIME` / `IS_TIMESTAMP_NTZ` / `IS_TIMESTAMP_LTZ` / `IS_TIMESTAMP_TZ` / `IS_BINARY` / `IS_CHAR` | predicate | TRUE only for the matching stored tag (or the JSON type for the untyped predicates); SQL NULL yields NULL and a JSON null yields FALSE [docs: `functions/is_date-value`, `functions/is_time`, `functions/is_timestamp`, `functions/is_binary`]. |
 | `ARRAY_APPEND(arr, e)` | → `ARRAY` | NULL array → NULL; element may be a different type (semi-structured only). |
-| `GREATEST` / `LEAST` (+ `_IGNORE_NULLS`) | → `VARIANT` | With a semi-structured argument, SQL arguments are wrapped as JSON and the values are compared in Snowflake's VARIANT order (§6); the plain names return NULL when any argument is SQL NULL, the `_IGNORE_NULLS` names skip it and return NULL only when all are SQL NULL. JSON null is a value, not SQL NULL. Numeric/SQL-typed calls and their result-type rule are in `docs/number-functions.md` §4.11. |
+| `GREATEST` / `LEAST` (+ `_IGNORE_NULLS`) | → first semi-structured type | With a semi-structured first non-NULL argument, SQL arguments are wrapped as JSON and the values are compared in Snowflake's VARIANT order (§6), keeping the first argument's `VARIANT`/`OBJECT`/`ARRAY` type; a SQL-typed first argument converts later variant arguments to its type. The plain names return NULL when any argument is SQL NULL, the `_IGNORE_NULLS` names skip it and return NULL only when all are SQL NULL. JSON null is a value, not SQL NULL. Numeric/SQL-typed calls and their result-type rule are in `docs/number-functions.md` §4.11. |
 
 ### Array functions (`engine/array_udf.rs`)
 
@@ -425,8 +425,9 @@ keys via `OBJECT_CONSTRUCT` are undocumented [open].
   and `ORDER BY`/`<`/`>` go through `sf_json_sort_key`. `ARRAY_MAX`/`ARRAY_MIN`
   rank mixed element types the same way (live answers
   `ARRAY_MAX(ARRAY_CONSTRUCT(1,'a'))` with `"a"`), as do `GREATEST`/`LEAST` (and
-  their `_IGNORE_NULLS` spellings) when an argument is semi-structured: a SQL
-  argument is wrapped as JSON and the result is `VARIANT`.
+  their `_IGNORE_NULLS` spellings) when the first non-NULL argument is
+  semi-structured: SQL arguments are wrapped as JSON and the first argument's
+  semi-structured type is the result type.
 
 ### `TYPEOF` strings [docs: `functions/typeof#examples`]
 
