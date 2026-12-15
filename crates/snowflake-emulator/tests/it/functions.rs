@@ -1198,6 +1198,24 @@ async fn cast_text_synonym_targets_keep_their_length() {
     assert_eq!(result.columns[0].length, Some(3));
 }
 
+/// `NCHAR VARYING` is only a type spelling: a column named `nchar` aliased
+/// `varying` must not be rewritten into a reference to a `varchar` column.
+#[tokio::test]
+async fn nchar_varying_rewrite_leaves_identifier_alias_alone() {
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE t_nchar_alias (nchar INTEGER, varchar INTEGER)")
+        .await;
+    harness
+        .exec("INSERT INTO t_nchar_alias VALUES (7, 99)")
+        .await;
+    let result = harness
+        .exec("SELECT nchar varying FROM t_nchar_alias")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["7"]]);
+    assert_eq!(column_names(&result), vec!["VARYING"]);
+}
+
 /// `test_conditional_functions` from `test_string_functions.py`.
 const CONDITIONAL_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT EQUAL_NULL(NULL, NULL)", "true"),
