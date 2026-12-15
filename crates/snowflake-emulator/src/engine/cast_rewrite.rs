@@ -696,9 +696,8 @@ mod tests {
 
     #[test]
     fn types_the_parser_already_knows_are_not_touched() {
-        for sql in ["SELECT CAST(a AS NUMERIC(10,3)) FROM t"] {
-            assert_eq!(rewrite(sql), sql);
-        }
+        let sql = "SELECT CAST(a AS NUMERIC(10,3)) FROM t";
+        assert_eq!(rewrite(sql), sql);
         // Text is the one type that is rewritten: a FLOAT has to render with
         // Snowflake's double format, so the cast goes through the text UDF.
         assert_eq!(

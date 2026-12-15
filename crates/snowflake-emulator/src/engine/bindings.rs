@@ -160,10 +160,10 @@ pub fn name_bind_placeholders<T: VisitMut>(node: &mut T) {
                 if rest.is_empty() {
                     self.next += 1;
                     *placeholder = format!("${}", positional_placeholder_name(self.next));
-                } else if let Ok(position) = rest.parse::<usize>() {
-                    if position > 0 {
-                        *placeholder = format!("${}", positional_placeholder_name(position));
-                    }
+                } else if let Ok(position) = rest.parse::<usize>()
+                    && position > 0
+                {
+                    *placeholder = format!("${}", positional_placeholder_name(position));
                 }
             } else if let Some(rest) = placeholder.strip_prefix(':') {
                 if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
@@ -1026,8 +1026,7 @@ mod tests {
         // must not panic the request on a byte slice at index 9.
         for not_a_time in ["12:00:00.ééééé", "12:00:00.é", "é:00:00"] {
             let error = time_scalar("TIME", &Value::String(not_a_time.to_string()))
-                .err()
-                .expect("an invalid TIME bind is an error");
+                .expect_err("an invalid TIME bind is an error");
             assert!(
                 error.to_string().contains(not_a_time),
                 "{not_a_time}: {error}"
