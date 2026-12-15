@@ -374,6 +374,25 @@ pub fn rewrite_parameters(sql: &str) -> (String, usize) {
             index += 1;
             continue;
         }
+        if character == '$'
+            && let Some((content_start, delimiter)) = dollar_quote_start(&characters, index)
+        {
+            output.extend(&characters[index..content_start]);
+            let mut cursor = content_start;
+            while cursor < characters.len() {
+                if cursor + delimiter.len() <= characters.len()
+                    && characters[cursor..cursor + delimiter.len()] == delimiter[..]
+                {
+                    output.extend(&characters[cursor..cursor + delimiter.len()]);
+                    cursor += delimiter.len();
+                    break;
+                }
+                output.push(characters[cursor]);
+                cursor += 1;
+            }
+            index = cursor;
+            continue;
+        }
 
         match character {
             '\'' => {
@@ -441,6 +460,29 @@ pub fn rewrite_parameters(sql: &str) -> (String, usize) {
     }
 
     (output, count)
+}
+
+/// The delimiter and content start of a dollar-quoted literal at `index`
+/// (`$$…$$` or `$tag$…$tag$`), if the characters there start one.
+///
+/// The bind rewriter must copy the whole literal untouched: a `?` or `:name`
+/// inside string data is data, not a placeholder. The tag grammar matches
+/// `sqlparser`/Snowflake: an empty tag (`$$`) or `[A-Za-z0-9_]+`.
+fn dollar_quote_start(characters: &[char], index: usize) -> Option<(usize, Vec<char>)> {
+    if characters.get(index) != Some(&'$') {
+        return None;
+    }
+    let mut end = index + 1;
+    if characters.get(end) == Some(&'$') {
+        return Some((end + 1, characters[index..=end].to_vec()));
+    }
+    while end < characters.len() && (characters[end].is_alphanumeric() || characters[end] == '_') {
+        end += 1;
+    }
+    if end == index + 1 || characters.get(end) != Some(&'$') {
+        return None;
+    }
+    Some((end + 1, characters[index..=end].to_vec()))
 }
 
 /// `v:a` is semi-structured traversal, not a named bind: the colon directly

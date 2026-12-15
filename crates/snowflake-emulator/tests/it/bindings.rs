@@ -155,3 +155,43 @@ async fn a_bound_projection_keeps_its_source_name() {
     assert_eq!(crate::common::column_names(&result), vec!["?"]);
     assert_eq!(rows(&result), vec![vec!["42".to_string()]]);
 }
+
+/// Dollar-quoted string data is never a bind placeholder, whether the literal
+/// was written that way or re-encoded that way by `str_lex::render`.
+#[tokio::test]
+async fn dollar_quoted_literals_are_not_bind_placeholders() {
+    let mut harness = Harness::new().await;
+    let cases = [
+        ("SELECT $$a?b$$", "a?b"),
+        ("SELECT $$:x$$", ":x"),
+        ("SELECT 'a?''''b'", "a?''b"),
+        ("SELECT ':x''''y'", ":x''y"),
+        ("SELECT $tag$a?b$tag$", "a?b"),
+    ];
+    for (sql, expected) in cases {
+        let result = harness
+            .try_exec(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(
+            rows(&result),
+            vec![vec![expected.to_string()]],
+            "{sql} must keep its literal text"
+        );
+    }
+}
+
+/// A real placeholder beside a dollar-quoted literal still binds.
+#[tokio::test]
+async fn a_bind_beside_a_dollar_quoted_literal_still_works() {
+    let mut harness = Harness::new().await;
+    let bindings = serde_json::json!({ "1": fixed("42".into()) });
+    let result = harness
+        .try_exec_bound("SELECT $$a?b$$, ?", &bindings)
+        .await
+        .expect("literal plus bind");
+    assert_eq!(
+        rows(&result),
+        vec![vec!["a?b".to_string(), "42".to_string()]]
+    );
+}
