@@ -388,6 +388,43 @@ async fn a_qualified_order_by_reads_the_source_column_under_a_shadowing_alias() 
 }
 
 #[tokio::test]
+async fn a_set_operation_order_by_cannot_name_a_branch_source() {
+    let mut harness = Harness::new().await;
+    let prefix = "SELECT -a AS a FROM (VALUES (1), (2)) AS t(a) \
+                  UNION ALL SELECT -a AS a FROM (VALUES (3)) AS t(a) ORDER BY ";
+    // Live resolves a set operation's sort key against its output columns only,
+    // so a qualified reference is `000904 invalid identifier` even when a branch
+    // source carries that name.
+    for (suffix, echo) in [
+        ("t.a", "T.A"),
+        ("COALESCE(t.a, 0)", "T.A"),
+        ("z.a", "Z.A"),
+        ("db.public.t.a", "DB.PUBLIC.T.A"),
+        ("\"t\".\"a\"", "\"t\".\"a\""),
+    ] {
+        let sql = format!("{prefix}{suffix}");
+        let error = harness.try_exec(&sql).await.expect_err(&sql);
+        assert_eq!(error.code(), "000904", "{sql}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("invalid identifier '{echo}'")),
+            "{sql}: {error}"
+        );
+    }
+    let result = harness.exec(&format!("{prefix}a")).await;
+    assert_eq!(rows_of(&result, 0), vec!["-3", "-2", "-1"]);
+    // A subquery in the sort expression still resolves its own row source.
+    let result = harness
+        .exec(&format!(
+            "{prefix}(SELECT MAX(u.x) FROM (VALUES (1), (2)) AS u(x))"
+        ))
+        .await;
+    assert_eq!(column_names(&result), vec!["A"]);
+    assert_eq!(rows(&result).len(), 3);
+}
+
+#[tokio::test]
 async fn column_position_reads_the_from_columns() {
     let mut harness = Harness::new().await;
     harness.setup_employee().await;

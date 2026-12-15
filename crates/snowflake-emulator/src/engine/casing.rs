@@ -972,7 +972,7 @@ fn echoed(part: &Ident) -> String {
     }
 }
 
-fn invalid_identifier(parts: &[Ident]) -> EmulatorError {
+pub(crate) fn invalid_identifier(parts: &[Ident]) -> EmulatorError {
     EmulatorError::Compile {
         code: "000904",
         sql_state: "42000",

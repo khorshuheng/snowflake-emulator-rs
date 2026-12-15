@@ -452,6 +452,11 @@ fn rewrite_query<'a>(
         let mut body =
             std::mem::replace(&mut *query.body, SetExpr::Select(Box::new(plain_select())));
         rewrite_set_expr(session, &mut body, &scope).await?;
+        // A set operation's `ORDER BY` sees only its output columns, so a
+        // qualified reference cannot name any of its branches' sources.
+        if matches!(body, SetExpr::SetOperation { .. } | SetExpr::Query(_)) {
+            reject_set_operation_order_by(query.order_by.as_ref())?;
+        }
         // The query-level ordering names the select list, and `ORDER BY ALL` is
         // still a bare identifier here — it is expanded to positions below.
         if let SetExpr::Select(select) = &body
@@ -5488,6 +5493,58 @@ fn name_output_columns(
     );
     drop(counter);
     outcome
+}
+
+/// A set operation's `ORDER BY` names only its output columns, so a qualified
+/// reference is `000904 invalid identifier` as live answers.
+fn reject_set_operation_order_by(order_by: Option<&OrderBy>) -> Result<(), EmulatorError> {
+    let Some(OrderBy {
+        kind: OrderByKind::Expressions(expressions),
+        ..
+    }) = order_by
+    else {
+        return Ok(());
+    };
+    struct QualifiedFinder {
+        nesting: usize,
+        error: Option<EmulatorError>,
+    }
+    impl VisitorMut for QualifiedFinder {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nesting += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.nesting -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.nesting > 0 {
+                return ControlFlow::Continue(());
+            }
+            if let Expr::CompoundIdentifier(parts) = expr {
+                self.error = Some(super::casing::invalid_identifier(parts));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    for expression in expressions {
+        let mut expr = expression.expr.clone();
+        let mut finder = QualifiedFinder {
+            nesting: 0,
+            error: None,
+        };
+        let _ = expr.visit(&mut finder);
+        if let Some(error) = finder.error {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// The qualifiers a select's row sources can be referenced by, lower-cased; a
