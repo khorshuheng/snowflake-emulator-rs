@@ -446,12 +446,13 @@ impl SnowflakeType {
                 format!("NUMBER({precision},{scale})[{class}]")
             }
             Self::Float => "FLOAT[DOUBLE]".to_string(),
+            Self::Variant => "VARIANT[LOB]".to_string(),
+            Self::Object => "OBJECT[LOB]".to_string(),
+            Self::Array => "ARRAY[LOB]".to_string(),
             // Live reports a geospatial value as `VARIANT[LOB]`, whatever its
             // declared type (both `TO_GEOGRAPHY(...)` and a `GEOGRAPHY` column
             // holding a point answer that).
-            Self::Variant | Self::Object | Self::Array | Self::Geography | Self::Geometry => {
-                "VARIANT[LOB]".to_string()
-            }
+            Self::Geography | Self::Geometry => "VARIANT[LOB]".to_string(),
             other => {
                 let unit = match other {
                     Self::Text { .. } | Self::Binary { .. } => "[LOB]",

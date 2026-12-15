@@ -363,7 +363,8 @@ The temporal class follows the *fractional precision*, also measured live:
 | `BINARY(n)` / `VARCHAR(n)` | `[LOB]` |
 | `FLOAT` | `[DOUBLE]` |
 | `BOOLEAN` | `[SB1]` |
-| `VARIANT` / `OBJECT` / `ARRAY` / `GEOGRAPHY` / `GEOMETRY` | `[LOB]` — live reports a geospatial *value* as `VARIANT[LOB]` |
+| `OBJECT` / `ARRAY` | `[LOB]` — `OBJECT[LOB]` / `ARRAY[LOB]` [docs: `sql-reference/data-types-structured`] |
+| `VARIANT` / `GEOGRAPHY` / `GEOMETRY` | `[LOB]` — live reports a geospatial *value* as `VARIANT[LOB]` |
 | a bare `NULL` literal | `NULL[LOB]` |
 
 An aggregate's output is a derived column, so `SYSTEM$TYPEOF(COUNT(*))`,

@@ -919,6 +919,27 @@ async fn system_typeof_reports_the_documented_spellings() {
     )
     .await;
 
+    // Structured types report their own name, not VARIANT (docs:
+    // `sql-reference/data-types-structured` examples); only geospatial values
+    // collapse to `VARIANT[LOB]`.
+    check(
+        &mut harness,
+        &[(
+            "SELECT SYSTEM$TYPEOF(CAST(NULL AS OBJECT)), SYSTEM$TYPEOF(CAST(NULL AS ARRAY)), \
+                    SYSTEM$TYPEOF(CAST('{}' AS OBJECT)), SYSTEM$TYPEOF(ARRAY_CONSTRUCT(1)), \
+                    SYSTEM$TYPEOF(OBJECT_CONSTRUCT('a', 1)), SYSTEM$TYPEOF(TO_VARIANT(1))",
+            &[
+                "OBJECT[LOB]",
+                "ARRAY[LOB]",
+                "OBJECT[LOB]",
+                "ARRAY[LOB]",
+                "OBJECT[LOB]",
+                "VARIANT[LOB]",
+            ],
+        )],
+    )
+    .await;
+
     // An aggregate's output is a derived column, so `SYSTEM$TYPEOF` resolves it
     // through the aggregate's own rule (live answers: `NUMBER(18,0)`,
     // `NUMBER(13,0)`, `NUMBER(22,2)`).
