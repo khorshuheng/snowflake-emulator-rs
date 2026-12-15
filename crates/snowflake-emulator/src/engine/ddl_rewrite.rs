@@ -895,7 +895,8 @@ fn rewrite_alter_set_statement(statement: &str) -> Option<String> {
                 }
                 cursor += 1;
                 let new = match tokens.get(cursor)? {
-                    AlterToken::Word(name) | AlterToken::Quoted(name) => name.clone(),
+                    AlterToken::Word(name) => name.to_uppercase(),
+                    AlterToken::Quoted(name) => name.clone(),
                     _ => return None,
                 };
                 cursor += 1;
@@ -1036,7 +1037,7 @@ mod tests {
 
         let sql = rewrite_alter_set("ALTER TABLE t RENAME CONSTRAINT old TO new").unwrap();
         assert!(
-            sql.contains("'__sf_rename_constraint_old' = 'new'"),
+            sql.contains("'__sf_rename_constraint_old' = 'NEW'"),
             "{sql}"
         );
 

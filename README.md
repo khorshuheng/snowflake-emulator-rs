@@ -197,6 +197,14 @@ Implemented:
 - `SHOW COLUMNS` (whole session schema, `IN TABLE`/`IN SCHEMA`/`IN DATABASE`/
   `IN ACCOUNT`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`) with the Snowflake
   `data_type` JSON payload and a BOOLEAN `null?` column
+- `SHOW [TERSE] PRIMARY KEYS [ IN { ACCOUNT | DATABASE [<db>] | SCHEMA
+  [<schema>] | TABLE [<name>] } ]` in the documented eight columns
+  (`created_on`, `database_name`, `schema_name`, `table_name`, `column_name`,
+  `key_sequence`, `comment`, `constraint_name`): one row per key column in
+  declaration order, the declared or generated constraint name, a bare `IN` name
+  read as a table, and the database scope as the default. `TERSE` has no effect,
+  and a constraint's `comment` is empty because the emulator records no
+  constraint comments.
 - Optional basic authentication: `login-request` credentials, session-token
   validation on the wire endpoints, and a static SQL API bearer token. Identifiers
   that would escape their storage path component, and identifiers starting with
@@ -204,9 +212,8 @@ Implemented:
 
 Not implemented yet:
 
-- `SHOW` metadata beyond tables/databases/schemas/columns/stages/variables,
-  including `SHOW PARAMETERS`, `SHOW PRIMARY KEYS`/`UNIQUE KEYS`/`IMPORTED KEYS`
-  and the `INFORMATION_SCHEMA` constraint views
+- Other `SHOW` key metadata (`SHOW UNIQUE KEYS`, `SHOW IMPORTED KEYS`,
+  `SHOW EXPORTED KEYS`) and the `INFORMATION_SCHEMA` constraint views
 - `CREATE SCHEMA`/`DATABASE ... CLONE ... AT|BEFORE`, `UNDROP`, and
   `CREATE TABLE ... USING TEMPLATE`
 - `ALTER TABLE` actions with no emulator model: data metric functions, search

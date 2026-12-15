@@ -102,6 +102,7 @@ mod semantic_view;
 mod sequence;
 pub mod session;
 mod set_operations;
+mod show_keys;
 mod show_parameters;
 mod show_scope;
 mod source_text;
@@ -277,6 +278,17 @@ pub(crate) struct StatementText {
     /// The placeholder statement in the parallel `statements` slot is skipped by
     /// the statement pipeline; `run_piece` executes this piece directly.
     sequence: Option<sequence::SequencePiece>,
+    /// `SHOW PRIMARY KEYS` parsed from the text, with the placeholder
+    /// statement handled the same way as [`Self::sequence`].
+    show_primary_keys: Option<show_keys::ParsedShowPrimaryKeys>,
+}
+
+impl StatementText {
+    /// Whether this slot is executed from its carried state rather than its
+    /// placeholder statement.
+    fn is_text_command(&self) -> bool {
+        self.sequence.is_some() || self.show_primary_keys.is_some()
+    }
 }
 
 pub struct ExecuteRequest<'a> {
@@ -608,6 +620,20 @@ impl Engine {
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
+            // `SHOW PRIMARY KEYS` has no AST node and its `IN` scope names a
+            // table or namespace, which a `ShowVariable` placeholder cannot carry,
+            // so the whole clause is read from the text.
+            if let Some(parsed) = show_keys::parse_show_primary_keys(piece)? {
+                statements.push(Statement::ShowVariable {
+                    variable: vec![Ident::new("PRIMARY"), Ident::new("KEYS")],
+                });
+                texts.push(StatementText {
+                    show_primary_keys: Some(parsed),
+                    ..Default::default()
+                });
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
             // `SHOW STAGES … LIKE` has no AST node: the dialect parses it as
             // `SHOW VARIABLE STAGES` and drops the pattern, so it is read from the
             // text too.
@@ -728,6 +754,7 @@ impl Engine {
                         None
                     },
                     sequence: None,
+                    show_primary_keys: None,
                 });
                 statements.push(statement);
             }
@@ -931,7 +958,7 @@ impl Engine {
         // copies into `"db"."schema"."key"`).
         if !internal_execution() {
             for (index, statement) in statements.iter().enumerate() {
-                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                if texts.get(index).is_some_and(StatementText::is_text_command) {
                     continue;
                 }
                 casing::validate(session, statement).await?;
@@ -941,7 +968,7 @@ impl Engine {
             // reaches a collision key is pointed at that key here, before any
             // rewrite mints SQL from it.
             for (index, statement) in statements.iter_mut().enumerate() {
-                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                if texts.get(index).is_some_and(StatementText::is_text_command) {
                     continue;
                 }
                 casing::rewrite_colliding_relations(session, statement);
@@ -951,7 +978,7 @@ impl Engine {
             // points a reference at that key and refuses a spelling that reaches
             // none (`casing::resolve_column_spellings`).
             for (index, statement) in statements.iter_mut().enumerate() {
-                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                if texts.get(index).is_some_and(StatementText::is_text_command) {
                     continue;
                 }
                 casing::resolve_column_spellings(session, statement).await?;
@@ -964,7 +991,7 @@ impl Engine {
         // quoted spelling the text pass produced never reaches them. DDL is left
         // alone: a quoted object name is reported as written.
         for (index, statement) in statements.iter_mut().enumerate() {
-            if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+            if texts.get(index).is_some_and(StatementText::is_text_command) {
                 continue;
             }
             if matches!(
@@ -1010,6 +1037,15 @@ impl Engine {
                 } else {
                     self.execute_sequence_command(session, piece.command, &piece.sql)
                         .await?
+                };
+                results.push(result);
+                continue;
+            }
+            if let Some(parsed) = &text.show_primary_keys {
+                let result = if request.describe_only {
+                    QueryResult::empty(Uuid::new_v4().to_string(), StatementKind::Show)
+                } else {
+                    self.show_primary_keys(session, parsed).await?
                 };
                 results.push(result);
                 continue;
