@@ -797,3 +797,109 @@ async fn system_typeof_resolves_applied_bind_values() {
         "timestamp bind type: {text}"
     );
 }
+
+/// Positional bindings are consumed in textual order even when a nested
+/// placeholder is left for the query planner before a direct TZ placeholder.
+#[tokio::test]
+async fn tz_insert_and_update_keep_textual_bind_order() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_order (id INTEGER, n INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "10"},
+        "2": {"type": "FIXED", "value": "5"},
+        "3": {"type": "TEXT", "value": "2024-01-01 10:00:00 +0100"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO tz_order VALUES (? + 1, ? + 0, ?)", &bindings)
+        .await
+        .expect("nested bind before the TZ bind");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT id, n, TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') FROM tz_order")
+                .await
+        ),
+        vec![vec![
+            "11".to_string(),
+            "5".to_string(),
+            "2024-01-01 10:00:00 +0100".to_string()
+        ]]
+    );
+
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "20"},
+        "2": {"type": "TEXT", "value": "2024-01-02 10:00:00 +0200"},
+        "3": {"type": "FIXED", "value": "11"}
+    });
+    harness
+        .try_exec_bound(
+            "UPDATE tz_order SET n = ? + 1, ts = ? WHERE id = ?",
+            &bindings,
+        )
+        .await
+        .expect("nested bind before TZ assignment");
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT n, TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') \
+                     FROM tz_order WHERE id = 11"
+                )
+                .await
+        ),
+        vec![vec![
+            "21".to_string(),
+            "2024-01-02 10:00:00 +0200".to_string()
+        ]]
+    );
+
+    let bindings = serde_json::json!({
+        "ts": {"type": "TEXT", "value": "2024-01-03 10:00:00 +0300"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO tz_order VALUES (12, 0, :ts)", &bindings)
+        .await
+        .expect("named TZ bind in a TZ insert");
+}
+
+/// A NULL bind payload is SQL NULL for a TIMESTAMP_TZ target, just like a NULL
+/// literal.
+#[tokio::test]
+async fn null_binds_into_tz_columns_are_sql_null() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_null (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    for (id, type_name) in [(1, "TEXT"), (2, "TIMESTAMP_TZ"), (3, "TIMESTAMP_NTZ")] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": id.to_string()},
+            "2": {"type": type_name, "value": null}
+        });
+        harness
+            .try_exec_bound("INSERT INTO tz_null VALUES (?, ?)", &bindings)
+            .await
+            .unwrap_or_else(|error| panic!("{type_name} null bind: {error}"));
+    }
+    harness
+        .exec("INSERT INTO tz_null VALUES (4, '2024-01-01 10:00:00 +0100')")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_TZ", "value": null}
+    });
+    harness
+        .try_exec_bound("UPDATE tz_null SET ts = ? WHERE id = 4", &bindings)
+        .await
+        .expect("null TZ bind in UPDATE");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT COUNT(*) FROM tz_null WHERE ts IS NULL")
+                .await
+        ),
+        vec![vec!["4".to_string()]]
+    );
+}

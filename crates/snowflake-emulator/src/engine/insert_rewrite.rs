@@ -94,6 +94,7 @@ pub async fn rewrite_insert_tz(
             remaining_bindings: bindings.cloned(),
         });
     }
+    crate::engine::bindings::name_bind_placeholders(insert);
     let Some(source) = insert.source.as_mut() else {
         return Ok(TzRewrite {
             rewritten: false,
@@ -1215,6 +1216,7 @@ pub async fn rewrite_update_tz(
             remaining_bindings: bindings.cloned(),
         });
     }
+    crate::engine::bindings::name_bind_placeholders(update);
     let decoded = decode_bindings(bindings)?;
     let mut cursor = BindCursor::new(decoded);
     let mut additions = Vec::new();
@@ -1354,6 +1356,20 @@ impl BindCursor {
         match &self.bindings {
             DecodedBindings::None | DecodedBindings::Batch(_) => None,
             DecodedBindings::Positional(entries) => {
+                if let Some(position) = name
+                    .and_then(|name| name.strip_prefix('$'))
+                    .and_then(|name| {
+                        name.strip_prefix(crate::engine::bindings::POSITIONAL_PLACEHOLDER_PREFIX)
+                    })
+                    .and_then(|position| position.parse::<usize>().ok())
+                {
+                    let index = position.checked_sub(1)?;
+                    let entry = entries.get(index)?;
+                    if let Some(consumed) = self.consumed.get_mut(index) {
+                        *consumed = true;
+                    }
+                    return Some(entry);
+                }
                 let entry = entries.get(self.index);
                 if entry.is_some() {
                     if let Some(consumed) = self.consumed.get_mut(self.index) {
@@ -1364,6 +1380,11 @@ impl BindCursor {
                 entry
             }
             DecodedBindings::Named(entries) => {
+                let name = name.map(|name| {
+                    name.strip_prefix(':')
+                        .or_else(|| name.strip_prefix('$'))
+                        .unwrap_or(name)
+                });
                 if let Some(name) = name
                     && !name.is_empty()
                     && !name.chars().all(|character| character.is_ascii_digit())
@@ -1389,18 +1410,10 @@ impl BindCursor {
     fn remaining_bindings(&self, original: Option<&JsonValue>) -> Option<JsonValue> {
         match &self.bindings {
             DecodedBindings::Positional(entries) => {
-                let remaining = entries
-                    .iter()
-                    .zip(self.consumed.iter())
-                    .filter_map(|(entry, consumed)| (!consumed).then_some(entry.clone()))
-                    .collect::<Vec<_>>();
-                if remaining.is_empty() {
-                    None
-                } else {
-                    Some(crate::engine::bindings::encode_positional_bindings(
-                        &remaining,
-                    ))
-                }
+                crate::engine::bindings::encode_remaining_positional_bindings(
+                    entries,
+                    &self.consumed,
+                )
             }
             DecodedBindings::None | DecodedBindings::Named(_) | DecodedBindings::Batch(_) => {
                 original.cloned()
@@ -1546,6 +1559,12 @@ fn tz_parts(
 }
 
 fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Expr), EmulatorError> {
+    if entry.value.is_null() {
+        return Ok((
+            Expr::Value(Value::Null.into()),
+            offset_literal(current_session_offset(session)),
+        ));
+    }
     let text = entry
         .value
         .as_str()

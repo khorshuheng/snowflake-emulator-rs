@@ -110,6 +110,81 @@ pub fn normalize_placeholders(statement: &mut Statement) {
     let _ = statement.visit(&mut normalizer);
 }
 
+/// Rename the positional placeholders in an AST before the TZ rewrites consume
+/// them selectively.
+///
+/// The rewrite must know each placeholder's position in the original statement
+/// even when the placeholder sits inside a nested expression and is left for the
+/// query planner; otherwise a later direct placeholder consumes the wrong
+/// positional entry. `:name` is normalized to `$name` at the same time so the
+/// named lookup is not confused by the colon.
+pub fn name_bind_placeholders<T: VisitMut>(node: &mut T) {
+    struct Namer {
+        next: usize,
+    }
+
+    impl VisitorMut for Namer {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let SqlValue::Placeholder(placeholder) = &mut value.value else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(rest) = placeholder.strip_prefix('?') {
+                if rest.is_empty() {
+                    self.next += 1;
+                    *placeholder = format!("${}", positional_placeholder_name(self.next));
+                } else if let Ok(position) = rest.parse::<usize>() {
+                    if position > 0 {
+                        *placeholder = format!("${}", positional_placeholder_name(position));
+                    }
+                }
+            } else if let Some(rest) = placeholder.strip_prefix(':') {
+                if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                    if let Ok(position) = rest.parse::<usize>()
+                        && position > 0
+                    {
+                        *placeholder = format!("${}", positional_placeholder_name(position));
+                    }
+                } else {
+                    *placeholder = format!("${rest}");
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut namer = Namer { next: 0 };
+    let _ = node.visit(&mut namer);
+}
+
+/// Re-encode the unconsumed positional bind entries under their internal
+/// placeholder names, so placeholders left in the AST still name their own
+/// binding after a selective rewrite.
+pub fn encode_remaining_positional_bindings(
+    entries: &[BindEntry],
+    consumed: &[bool],
+) -> Option<Value> {
+    let mut bindings = serde_json::Map::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if consumed.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        bindings.insert(
+            positional_placeholder_name(index + 1),
+            serde_json::json!({ "type": entry.type_name, "value": entry.value }),
+        );
+    }
+    if bindings.is_empty() {
+        None
+    } else {
+        Some(Value::Object(bindings))
+    }
+}
+
 /// Error for an array/batch bind outside the one statement shape Snowflake
 /// supports.
 pub fn array_bind_unsupported_error() -> EmulatorError {
