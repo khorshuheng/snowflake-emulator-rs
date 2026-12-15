@@ -1414,23 +1414,28 @@ fn inline_value(expr: &Expr, cursor: &mut BindCursor) -> Result<Expr, EmulatorEr
         let entry = cursor.next(Some(name)).ok_or_else(|| {
             EmulatorError::Sql(format!("missing binding for placeholder '{name}'"))
         })?;
-        return Ok(bind_entry_expr(entry));
+        return bind_entry_expr(entry);
     }
     Ok(expr.clone())
 }
 
-fn bind_entry_expr(entry: &BindEntry) -> Expr {
+fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
     if entry.value.is_null() {
-        return Expr::Value(Value::Null.into());
+        return Ok(Expr::Value(Value::Null.into()));
     }
     let text = entry
         .value
         .as_str()
         .map(str::to_string)
         .unwrap_or_else(|| entry.value.to_string());
-    match entry.type_name.as_str() {
-        "FIXED" | "NUMBER" | "DECIMAL" | "REAL" | "FLOAT" | "DOUBLE" | "DECFLOAT" => {
+    Ok(match entry.type_name.as_str() {
+        "FIXED" | "NUMBER" | "DECIMAL" | "REAL" | "FLOAT" | "DOUBLE" => {
             Expr::Value(Value::Number(text, false).into())
+        }
+        "DECFLOAT" => {
+            return Err(EmulatorError::Unsupported(
+                crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
+            ));
         }
         "BOOLEAN" => Expr::Value(
             Value::Boolean(
@@ -1450,7 +1455,7 @@ fn bind_entry_expr(entry: &BindEntry) -> Expr {
             Value::SingleQuotedString(timestamp_tz_bind_text(&text).unwrap_or(text)).into(),
         ),
         _ => Expr::Value(Value::SingleQuotedString(text).into()),
-    }
+    })
 }
 
 fn date_bind_text(text: &str) -> String {
@@ -1686,7 +1691,13 @@ pub(super) fn inline_merge_bindings(
                 )));
                 return ControlFlow::Break(());
             };
-            let replacement = bind_entry_expr(entry);
+            let replacement = match bind_entry_expr(entry) {
+                Ok(replacement) => replacement,
+                Err(error) => {
+                    self.error = Some(error);
+                    return ControlFlow::Break(());
+                }
+            };
             self.count += 1;
             *expr = replacement;
             ControlFlow::Continue(())

@@ -3,8 +3,8 @@ use std::ops::ControlFlow;
 use chrono::{DateTime, Duration};
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::sql::sqlparser::ast::{
-    CastKind, DataType as SqlDataType, Expr, Ident, ObjectName, Value as SqlValue, VisitMut,
-    VisitorMut,
+    CastKind, DataType as SqlDataType, Expr, Ident, ObjectName, SetExpr, Statement,
+    Value as SqlValue, VisitMut, VisitorMut,
 };
 use serde_json::Value;
 
@@ -30,12 +30,13 @@ fn positional_placeholder_name(position: usize) -> String {
 /// `$<name>` references are left alone. Running this before the query rewrites
 /// means a rewrite that duplicates an expression duplicates the same placeholder
 /// identity, so one client binding still supplies every copy.
-pub fn normalize_placeholders<T: VisitMut>(node: &mut T) {
-    struct Normalizer {
-        next_positional: usize,
+pub fn normalize_placeholders(statement: &mut Statement) {
+    struct Normalizer<'a> {
+        next_positional: &'a mut usize,
+        numeric: bool,
     }
 
-    impl VisitorMut for Normalizer {
+    impl VisitorMut for Normalizer<'_> {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
@@ -45,42 +46,67 @@ pub fn normalize_placeholders<T: VisitMut>(node: &mut T) {
             let SqlValue::Placeholder(placeholder) = &mut value.value else {
                 return ControlFlow::Continue(());
             };
-            let Some(rest) = placeholder.strip_prefix('?') else {
-                if let Some(rest) = placeholder.strip_prefix(':') {
-                    if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
-                    {
-                        match rest.parse::<usize>() {
-                            Ok(0) => *placeholder = "$0".to_string(),
-                            Ok(position) => {
-                                *placeholder =
-                                    format!("${}", positional_placeholder_name(position));
-                            }
-                            Err(_) => *placeholder = format!("${rest}"),
-                        }
-                    } else {
-                        *placeholder = format!("${rest}");
-                    }
-                }
-                return ControlFlow::Continue(());
-            };
-            if rest.is_empty() {
-                self.next_positional += 1;
-                *placeholder = format!("${}", positional_placeholder_name(self.next_positional));
-            } else if rest.chars().all(|character| character.is_ascii_digit()) {
-                match rest.parse::<usize>() {
-                    Ok(0) => *placeholder = "$0".to_string(),
-                    Ok(position) => {
-                        *placeholder = format!("${}", positional_placeholder_name(position))
-                    }
-                    Err(_) => *placeholder = format!("$?{rest}"),
-                }
-            }
+            normalize_placeholder(placeholder, self.next_positional, self.numeric);
             ControlFlow::Continue(())
         }
     }
 
-    let mut normalizer = Normalizer { next_positional: 0 };
-    let _ = node.visit(&mut normalizer);
+    fn normalize_placeholder(placeholder: &mut String, next: &mut usize, numeric: bool) {
+        let Some(rest) = placeholder.strip_prefix('?') else {
+            if let Some(rest) = placeholder.strip_prefix(':') {
+                if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                    match rest.parse::<usize>() {
+                        Ok(0) => *placeholder = "$0".to_string(),
+                        Ok(position) if numeric => *placeholder = format!("${position}"),
+                        Ok(position) => {
+                            *placeholder = format!("${}", positional_placeholder_name(position));
+                        }
+                        Err(_) => *placeholder = format!("${rest}"),
+                    }
+                } else {
+                    *placeholder = format!("${rest}");
+                }
+            }
+            return;
+        };
+        if rest.is_empty() {
+            *next += 1;
+            *placeholder = if numeric {
+                format!("${next}")
+            } else {
+                format!("${}", positional_placeholder_name(*next))
+            };
+        } else if rest.chars().all(|character| character.is_ascii_digit()) {
+            match rest.parse::<usize>() {
+                Ok(0) => *placeholder = "$0".to_string(),
+                Ok(position) if numeric => *placeholder = format!("${position}"),
+                Ok(position) => {
+                    *placeholder = format!("${}", positional_placeholder_name(position));
+                }
+                Err(_) => *placeholder = format!("$?{rest}"),
+            }
+        }
+    }
+
+    // DataFusion reads a placeholder inside INSERT ... VALUES as a positional
+    // `$N` during insert type inference, including one inside a rewrite wrapper
+    // such as the BINARY decoder, so that shape keeps numeric names. Every other
+    // statement uses the internal named placeholder so it cannot collide with a
+    // Snowflake `$N` column position.
+    let numeric = matches!(
+        statement,
+        Statement::Insert(insert)
+            if insert
+                .source
+                .as_deref()
+                .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
+    );
+    let mut next = 0;
+    let mut normalizer = Normalizer {
+        next_positional: &mut next,
+        numeric,
+    };
+    let _ = statement.visit(&mut normalizer);
 }
 
 /// Replace a typed `TIMESTAMP_TZ` bind with the cast expression the planner
@@ -323,11 +349,13 @@ fn is_array_column(entry: &BindEntry) -> bool {
 }
 
 pub fn positional_params(entries: &[BindEntry]) -> Result<ParamValues, EmulatorError> {
-    let values = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| Ok((positional_placeholder_name(index + 1), to_scalar(entry)?)))
-        .collect::<Result<Vec<_>, EmulatorError>>()?;
+    let mut values = Vec::with_capacity(entries.len() * 2);
+    for (index, entry) in entries.iter().enumerate() {
+        let scalar = to_scalar(entry)?;
+        let position = index + 1;
+        values.push((position.to_string(), scalar.clone()));
+        values.push((positional_placeholder_name(position), scalar));
+    }
     Ok(ParamValues::from(values))
 }
 
@@ -358,6 +386,9 @@ fn to_scalar(entry: &BindEntry) -> Result<ScalarValue, EmulatorError> {
     }
     match entry.type_name.as_str() {
         "FIXED" | "NUMBER" | "DECIMAL" => fixed_scalar(&entry.value),
+        "DECFLOAT" => Err(EmulatorError::Unsupported(
+            crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
+        )),
         "REAL" | "FLOAT" | "DOUBLE" => real_scalar(&entry.value),
         "BOOLEAN" => Ok(ScalarValue::Boolean(Some(
             entry.value.as_bool().unwrap_or_else(|| {
@@ -377,6 +408,54 @@ fn to_scalar(entry: &BindEntry) -> Result<ScalarValue, EmulatorError> {
     }
 }
 
+/// Break a decimal string into its unscaled value, precision and scale.
+///
+/// Handles the plain and exponent spellings a SQL API FIXED bind can carry,
+/// keeping trailing fractional zeros in the scale the way a written numeric
+/// literal does (`123.450` keeps scale 3). Snowflake's NUMBER precision and
+/// scale cap at 38 and 37; a value outside that falls back to text until the
+/// typed-value error pass rejects it.
+fn decimal_parts(text: &str) -> Option<(i128, u8, i8)> {
+    let text = text.trim();
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => (&text[..index], text[index + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (integer.is_empty() && fraction.is_empty())
+        || !integer.chars().all(|character| character.is_ascii_digit())
+        || !fraction.chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = format!("{integer}{fraction}");
+    let mut scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    if scale < 0 {
+        digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).ok()?));
+        scale = 0;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.len() > 38 {
+        return None;
+    }
+    let scale = u8::try_from(scale).ok()?;
+    if scale > 37 {
+        return None;
+    }
+    let unscaled = if digits.is_empty() {
+        0
+    } else {
+        let value = digits.parse::<i128>().ok()?;
+        if negative { -value } else { value }
+    };
+    let precision = u8::try_from(digits.len().max(usize::from(scale)).max(1)).ok()?;
+    Some((unscaled, precision, scale as i8))
+}
+
 fn fixed_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     if let Ok(number) = text.parse::<i64>() {
@@ -384,6 +463,9 @@ fn fixed_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     }
     if let Ok(number) = text.parse::<i128>() {
         return Ok(ScalarValue::Decimal128(Some(number), 38, 0));
+    }
+    if let Some((number, precision, scale)) = decimal_parts(&text) {
+        return Ok(ScalarValue::Decimal128(Some(number), precision, scale));
     }
     Ok(ScalarValue::Utf8(Some(text)))
 }

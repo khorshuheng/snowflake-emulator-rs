@@ -391,3 +391,143 @@ async fn a_tz_batch_insert_executes_each_row() {
         ]
     );
 }
+
+/// A FIXED bind with a fractional value is a numeric scalar, not text: it must
+/// carry fixed-point metadata and participate in arithmetic.
+#[tokio::test]
+async fn decimal_fixed_binds_keep_their_numeric_type() {
+    let mut harness = Harness::new().await;
+    let cases = [
+        ("123.45", "123.45", 2),
+        ("1.2300", "1.23", 2),
+        ("-0.005", "-0.005", 3),
+        ("1.23e2", "123", 0),
+    ];
+    for (input, expected, scale) in cases {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": input}
+        });
+        let result = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .unwrap_or_else(|error| panic!("{input}: {error}"));
+        assert_eq!(
+            result.columns[0].wire_type, "fixed",
+            "{input} must report fixed metadata"
+        );
+        assert_eq!(result.columns[0].scale, scale, "{input} scale");
+        assert_eq!(rows(&result), vec![vec![expected.to_string()]], "{input}");
+    }
+
+    let bindings = serde_json::json!({ "1": {"type": "FIXED", "value": "123.45"} });
+    let result = harness
+        .try_exec_bound("SELECT ? + 1", &bindings)
+        .await
+        .expect("decimal arithmetic");
+    assert_eq!(rows(&result), vec![vec!["124.45".to_string()]]);
+}
+
+/// DECFLOAT is a deliberate exclusion in this emulator; a DECFLOAT bind must
+/// say so instead of silently becoming text or a float approximation.
+#[tokio::test]
+async fn decfloat_binds_are_rejected_explicitly() {
+    let mut harness = Harness::new().await;
+    let bindings = serde_json::json!({
+        "1": {"type": "DECFLOAT", "value": "1.23"}
+    });
+    let error = harness
+        .try_exec_bound("SELECT ?", &bindings)
+        .await
+        .expect_err("DECFLOAT binds are unsupported");
+    assert!(
+        error.to_string().contains("DECFLOAT is not supported"),
+        "unexpected error: {error}"
+    );
+}
+
+/// Decimal binds keep their scale through INSERT, UPDATE and MERGE's inlined
+/// expressions as well as through a direct SELECT.
+#[tokio::test]
+async fn decimal_binds_work_in_dml() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE dec_t (id INTEGER, n NUMBER(10,2))")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "1"},
+        "2": {"type": "FIXED", "value": "12.34"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO dec_t VALUES (?, ?)", &bindings)
+        .await
+        .expect("decimal insert");
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "56.78"},
+        "2": {"type": "FIXED", "value": "1"}
+    });
+    harness
+        .try_exec_bound("UPDATE dec_t SET n = ? WHERE id = ?", &bindings)
+        .await
+        .expect("decimal update");
+    assert_eq!(
+        rows(&harness.exec("SELECT n FROM dec_t WHERE id = 1").await),
+        vec![vec!["56.78".to_string()]]
+    );
+
+    harness
+        .exec("CREATE OR REPLACE TABLE dec_src (id INTEGER)")
+        .await;
+    harness.exec("INSERT INTO dec_src VALUES (1), (2)").await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "9.99"},
+        "2": {"type": "FIXED", "value": "8.88"}
+    });
+    harness
+        .try_exec_bound(
+            "MERGE INTO dec_t USING dec_src ON dec_t.id = dec_src.id \
+             WHEN MATCHED THEN UPDATE SET dec_t.n = ? \
+             WHEN NOT MATCHED THEN INSERT (id, n) VALUES (dec_src.id, ?)",
+            &bindings,
+        )
+        .await
+        .expect("decimal merge");
+    assert_eq!(
+        rows(&harness.exec("SELECT id, n FROM dec_t ORDER BY id").await),
+        vec![
+            vec!["1".to_string(), "9.99".to_string()],
+            vec!["2".to_string(), "8.88".to_string()]
+        ]
+    );
+}
+
+/// An INSERT whose placeholder is wrapped by a rewrite (binary decoding, time
+/// conversion) still needs numeric placeholders for DataFusion's INSERT type
+/// inference.
+#[tokio::test]
+async fn wrapped_insert_value_placeholders_still_plan() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE bind_types (id INTEGER, t TIME(6), b BINARY(8))")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "1"},
+        "2": {"type": "TEXT", "value": "11:22:33.654321"},
+        "3": {"type": "TEXT", "value": "0A0B"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO bind_types VALUES (?, ?, ?)", &bindings)
+        .await
+        .expect("wrapped insert placeholders");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT id, t, TO_VARCHAR(b) FROM bind_types")
+                .await
+        ),
+        vec![vec![
+            "1".to_string(),
+            "11:22:33.654321".to_string(),
+            "0A0B".to_string()
+        ]]
+    );
+}
