@@ -492,6 +492,11 @@ fn rewrite_query<'a>(
             if let SetExpr::Select(select) = &body {
                 rewrite_order_by_positions(session, select, query, &scope).await;
             }
+            if let SetExpr::Select(select) = &mut body {
+                // After the row-limit wrappers: a `TOP ... PERCENT|WITH TIES`
+                // wrapper has already copied the sort keys under hidden aliases.
+                hoist_shadowed_order_by(session, select, query.order_by.as_mut(), &scope).await?;
+            }
             *query.body = body;
         }
         // A subquery in an *expression* (a scalar subquery in the select list, a
@@ -6448,6 +6453,534 @@ fn expand_hash_wildcard(
     }
     list.args = expanded;
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Shadowed qualified ORDER BY columns
+// ---------------------------------------------------------------------------
+
+/// Prefix of the row-source copy a shadowed `ORDER BY` column adds.
+const HIDDEN_ORDER_PREFIX: &str = "__sf_hidden_order_";
+
+/// One `FROM` slot whose source carries a hidden sort column.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum OrderSlot {
+    From(usize),
+    Join(usize, usize),
+}
+
+struct OrderSource {
+    slot: OrderSlot,
+    qualifier: String,
+    alias: Ident,
+}
+
+struct HiddenOrderColumn {
+    slot: OrderSlot,
+    qualifier: String,
+    column: String,
+    hidden_name: String,
+    source_expr: Expr,
+    hidden_expr: Expr,
+}
+
+/// Keep a qualified `ORDER BY` source column distinct from a select-list alias of
+/// the same name by carrying the value as a hidden column of the row source.
+///
+/// Snowflake resolves `SELECT -a AS a FROM t ORDER BY t.a` by source column, so
+/// the rows sort by `t.a`, while an unqualified `ORDER BY a` or `-a` reads the
+/// alias. DataFusion resolves `t.a` to the source column and adds it to the
+/// select projection for the sort; the projection already has an unqualified `a`,
+/// and its schema check refuses a qualified `t.a` beside an unqualified `a` as
+/// ambiguous. Putting the copy on the row source instead leaves the select list
+/// — and therefore subquery width, `GROUP BY ALL` and write targets — untouched.
+async fn hoist_shadowed_order_by(
+    session: &Session,
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let Some(OrderBy {
+        kind: OrderByKind::Expressions(expressions),
+        ..
+    }) = order_by
+    else {
+        return Ok(());
+    };
+    if expressions.is_empty() {
+        return Ok(());
+    }
+    let output_names: HashSet<String> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if output_names.is_empty() {
+        return Ok(());
+    }
+    let sources = order_sources(select);
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let Some(first_match) = shadowed_sort_expr(expressions, &output_names, &sources) else {
+        return Ok(());
+    };
+    if select.distinct.is_some() {
+        return Err(super::correlated_rewrite::invalid_order_by(
+            &expressions[first_match].expr,
+        ));
+    }
+    if select.projection.iter().any(is_plain_wildcard_item)
+        && !expand_plain_wildcards(session, select, scope).await
+    {
+        return Ok(());
+    }
+    let originals: Vec<Expr> = expressions
+        .iter()
+        .map(|expression| expression.expr.clone())
+        .collect();
+    let mut hidden: Vec<HiddenOrderColumn> = Vec::new();
+    let mut replacements: HashMap<(usize, String), usize> = HashMap::new();
+    let mut taken = output_names.clone();
+    let mut counter = 0usize;
+    for expression in expressions.iter_mut() {
+        let mut visitor = ShadowedOrderColumns {
+            output_names: &output_names,
+            sources: &sources,
+            nesting: 0,
+            hidden: &mut hidden,
+            replacements: &mut replacements,
+            taken: &mut taken,
+            counter: &mut counter,
+        };
+        let _ = expression.expr.visit(&mut visitor);
+    }
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    let explicit_grouping = match &select.group_by {
+        GroupByExpr::Expressions(group_by, _) => !group_by.is_empty(),
+        GroupByExpr::All(_) => true,
+    };
+    // A grouped query has to see the hidden copy as a grouping key as well, so
+    // DataFusion accepts it in `ORDER BY`; adding an equal value beside the
+    // original key does not change the groups.
+    let mut grouped_hidden: HashSet<String> = HashSet::new();
+    if let GroupByExpr::Expressions(group_by, _) = &mut select.group_by {
+        let single_source = sources.len() == 1;
+        let additions: Vec<(String, Expr)> = hidden
+            .iter()
+            .filter(|column| group_by_references(group_by, column, single_source))
+            .map(|column| {
+                (
+                    column.hidden_name.to_lowercase(),
+                    column.hidden_expr.clone(),
+                )
+            })
+            .collect();
+        for (name, expression) in additions {
+            grouped_hidden.insert(name);
+            group_by.push(expression);
+        }
+    }
+    // An aggregate with no grouping key returns one row, so live accepts a
+    // qualified source sort key there; a constant sort key leaves that shape
+    // valid for DataFusion without changing the single row.
+    let single_row_aggregate = match &select.group_by {
+        GroupByExpr::Expressions(expressions, _) => expressions.is_empty(),
+        GroupByExpr::All(_) => select.projection.iter().all(projection_has_aggregate),
+    } && (select.having.is_some()
+        || select.projection.iter().any(projection_has_aggregate));
+    if single_row_aggregate {
+        for expression in expressions.iter_mut() {
+            let _ = expression.expr.visit(&mut HiddenOrderToNull { nesting: 0 });
+        }
+    } else if explicit_grouping {
+        for (index, expression) in expressions.iter_mut().enumerate() {
+            let mut checker = UngroupedHiddenRef {
+                nesting: 0,
+                aggregates: Vec::new(),
+                grouped: &grouped_hidden,
+                found: false,
+            };
+            let _ = expression.expr.visit(&mut checker);
+            if checker.found {
+                return Err(super::correlated_rewrite::invalid_order_by(
+                    originals.get(index).unwrap_or(&expression.expr),
+                ));
+            }
+        }
+    }
+    let mut slots: Vec<OrderSlot> = Vec::new();
+    for column in &hidden {
+        if !slots.contains(&column.slot) {
+            slots.push(column.slot);
+        }
+    }
+    let mut wrapped = Vec::new();
+    for slot in slots {
+        let Some(factor) = order_factor(select, slot).cloned() else {
+            return Err(EmulatorError::Unsupported(
+                "ORDER BY source column lost its row source".to_string(),
+            ));
+        };
+        let columns: Vec<&HiddenOrderColumn> =
+            hidden.iter().filter(|column| column.slot == slot).collect();
+        let Some(wrapper) = wrap_order_factor(factor, &columns) else {
+            return Err(EmulatorError::Unsupported(
+                "ORDER BY source column could not be wrapped".to_string(),
+            ));
+        };
+        wrapped.push((slot, wrapper));
+    }
+    for (slot, factor) in wrapped {
+        if let Some(target) = order_factor_mut(select, slot) {
+            *target = factor;
+        }
+    }
+    Ok(())
+}
+
+fn order_sources(select: &Select) -> Vec<OrderSource> {
+    let mut sources = Vec::new();
+    let push = |slot: OrderSlot, factor: &TableFactor, sources: &mut Vec<OrderSource>| {
+        let Some(alias) = order_wrapper_alias(factor) else {
+            return;
+        };
+        let qualifier = alias.name.value.to_lowercase();
+        sources.push(OrderSource {
+            slot,
+            qualifier,
+            alias: alias.name,
+        });
+    };
+    for (index, item) in select.from.iter().enumerate() {
+        push(OrderSlot::From(index), &item.relation, &mut sources);
+        for (join, entry) in item.joins.iter().enumerate() {
+            push(OrderSlot::Join(index, join), &entry.relation, &mut sources);
+        }
+    }
+    sources
+}
+
+fn order_wrapper_alias(factor: &TableFactor) -> Option<TableAlias> {
+    let alias = match factor {
+        TableFactor::Table { name, alias, .. } => match alias {
+            Some(alias) => alias,
+            None => {
+                let name = ident::idents(name).last().copied()?.clone();
+                return Some(TableAlias {
+                    explicit: false,
+                    name,
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+        },
+        TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
+            alias.as_ref()?
+        }
+        _ => return None,
+    };
+    Some(TableAlias {
+        explicit: alias.explicit,
+        name: alias.name.clone(),
+        columns: Vec::new(),
+        at: alias.at.clone(),
+    })
+}
+
+fn order_factor(select: &Select, slot: OrderSlot) -> Option<&TableFactor> {
+    match slot {
+        OrderSlot::From(index) => select.from.get(index).map(|item| &item.relation),
+        OrderSlot::Join(index, join) => select
+            .from
+            .get(index)
+            .and_then(|item| item.joins.get(join))
+            .map(|join| &join.relation),
+    }
+}
+
+fn order_factor_mut(select: &mut Select, slot: OrderSlot) -> Option<&mut TableFactor> {
+    match slot {
+        OrderSlot::From(index) => select.from.get_mut(index).map(|item| &mut item.relation),
+        OrderSlot::Join(index, join) => select
+            .from
+            .get_mut(index)
+            .and_then(|item| item.joins.get_mut(join))
+            .map(|join| &mut join.relation),
+    }
+}
+
+fn shadowed_source_index(
+    expr: &Expr,
+    output_names: &HashSet<String>,
+    sources: &[OrderSource],
+) -> Option<usize> {
+    let Expr::CompoundIdentifier(parts) = expr else {
+        return None;
+    };
+    let [qualifier, column] = parts.as_slice() else {
+        return None;
+    };
+    if !output_names.contains(&column.value.to_lowercase()) {
+        return None;
+    }
+    let qualifier = qualifier.value.to_lowercase();
+    sources
+        .iter()
+        .position(|source| source.qualifier == qualifier)
+}
+
+fn shadowed_sort_expr(
+    expressions: &[OrderByExpr],
+    output_names: &HashSet<String>,
+    sources: &[OrderSource],
+) -> Option<usize> {
+    let mut probe = expressions.to_vec();
+    for (index, expression) in probe.iter_mut().enumerate() {
+        let mut finder = ShadowedOrderFinder {
+            output_names,
+            sources,
+            nesting: 0,
+            found: false,
+        };
+        let _ = expression.expr.visit(&mut finder);
+        if finder.found {
+            return Some(index);
+        }
+    }
+    None
+}
+
+struct ShadowedOrderFinder<'a> {
+    output_names: &'a HashSet<String>,
+    sources: &'a [OrderSource],
+    nesting: usize,
+    found: bool,
+}
+
+impl VisitorMut for ShadowedOrderFinder<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.nesting > 0 {
+            return ControlFlow::Continue(());
+        }
+        if shadowed_source_index(expr, self.output_names, self.sources).is_some() {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct ShadowedOrderColumns<'a> {
+    output_names: &'a HashSet<String>,
+    sources: &'a [OrderSource],
+    /// Depth inside a subquery in the sort expression, whose columns belong to
+    /// that subquery.
+    nesting: usize,
+    hidden: &'a mut Vec<HiddenOrderColumn>,
+    replacements: &'a mut HashMap<(usize, String), usize>,
+    taken: &'a mut HashSet<String>,
+    counter: &'a mut usize,
+}
+
+impl VisitorMut for ShadowedOrderColumns<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.nesting > 0 {
+            return ControlFlow::Continue(());
+        }
+        let Some(source_index) = shadowed_source_index(expr, self.output_names, self.sources)
+        else {
+            return ControlFlow::Continue(());
+        };
+        let Expr::CompoundIdentifier(parts) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let column = parts[1].value.to_lowercase();
+        let key = (source_index, column.clone());
+        let hidden_index = match self.replacements.get(&key) {
+            Some(index) => *index,
+            None => {
+                let name = loop {
+                    let candidate = format!("{HIDDEN_ORDER_PREFIX}{}", *self.counter);
+                    *self.counter += 1;
+                    if self.taken.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                };
+                let source = &self.sources[source_index];
+                let hidden_expr =
+                    Expr::CompoundIdentifier(vec![source.alias.clone(), Ident::new(&name)]);
+                self.hidden.push(HiddenOrderColumn {
+                    slot: source.slot,
+                    qualifier: source.qualifier.clone(),
+                    column,
+                    hidden_name: name,
+                    source_expr: expr.clone(),
+                    hidden_expr,
+                });
+                let index = self.hidden.len() - 1;
+                self.replacements.insert(key, index);
+                index
+            }
+        };
+        *expr = self.hidden[hidden_index].hidden_expr.clone();
+        ControlFlow::Continue(())
+    }
+}
+
+fn group_by_references(group_by: &[Expr], column: &HiddenOrderColumn, single_source: bool) -> bool {
+    group_by.iter().any(|expr| match expr {
+        Expr::Identifier(ident) => {
+            single_source && ident.value.eq_ignore_ascii_case(&column.column)
+        }
+        Expr::CompoundIdentifier(parts) => matches!(
+            parts.as_slice(),
+            [qualifier, name]
+                if qualifier.value.eq_ignore_ascii_case(&column.qualifier)
+                    && name.value.eq_ignore_ascii_case(&column.column)
+        ),
+        _ => false,
+    })
+}
+
+struct HiddenOrderToNull {
+    nesting: usize,
+}
+
+impl VisitorMut for HiddenOrderToNull {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.nesting > 0 {
+            return ControlFlow::Continue(());
+        }
+        if let Expr::CompoundIdentifier(parts) = expr
+            && parts
+                .last()
+                .is_some_and(|ident| ident.value.starts_with(HIDDEN_ORDER_PREFIX))
+        {
+            *expr = Expr::Value(Value::Null.into());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct UngroupedHiddenRef<'a> {
+    nesting: usize,
+    aggregates: Vec<bool>,
+    grouped: &'a HashSet<String>,
+    found: bool,
+}
+
+impl VisitorMut for UngroupedHiddenRef<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let parent = self.aggregates.last().copied().unwrap_or(false);
+        let aggregate = matches!(expr, Expr::Function(function)
+            if function.over.is_none()
+                && is_aggregate_name(&last_ident_key(&function.name)));
+        self.aggregates.push(parent || aggregate);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let inside_aggregate = self.aggregates.pop().unwrap_or(false);
+        if inside_aggregate || self.nesting > 0 {
+            return ControlFlow::Continue(());
+        }
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let Some(ident) = parts.last()
+            && ident.value.starts_with(HIDDEN_ORDER_PREFIX)
+            && !self.grouped.contains(&ident.value.to_lowercase())
+        {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn wrap_order_factor(factor: TableFactor, columns: &[&HiddenOrderColumn]) -> Option<TableFactor> {
+    let alias = order_wrapper_alias(&factor)?;
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT *").ok()?;
+    let Some(Statement::Query(skeleton)) = statements.pop() else {
+        return None;
+    };
+    let skeleton = *skeleton;
+    let SetExpr::Select(inner) = *skeleton.body.clone() else {
+        return None;
+    };
+    let mut inner = *inner;
+    inner.projection = vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())];
+    for column in columns {
+        inner.projection.push(SelectItem::ExprWithAlias {
+            expr: column.source_expr.clone(),
+            alias: Ident::new(&column.hidden_name),
+        });
+    }
+    inner.from = vec![TableWithJoins {
+        relation: factor,
+        joins: Vec::new(),
+    }];
+    Some(TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(Query {
+            body: Box::new(SetExpr::Select(Box::new(inner))),
+            ..skeleton
+        }),
+        alias: Some(alias),
+        sample: None,
+    })
 }
 
 // ---------------------------------------------------------------------------

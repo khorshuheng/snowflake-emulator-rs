@@ -214,6 +214,180 @@ async fn order_by_all_expands_to_the_select_list() {
 }
 
 #[tokio::test]
+async fn a_qualified_order_by_reads_the_source_column_under_a_shadowing_alias() {
+    let mut harness = Harness::new().await;
+
+    // Snowflake binds a qualified sort key to the source column, while the
+    // unqualified name stays the select-list alias.
+    let result = harness
+        .exec("SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) ORDER BY t.a")
+        .await;
+    assert_eq!(column_names(&result), vec!["A"]);
+    assert_eq!(rows_of(&result, 0), vec!["-1", "-2", "-3"]);
+    for (sql, expected) in [
+        (
+            "SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) ORDER BY t.a DESC",
+            vec!["-3", "-2", "-1"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) ORDER BY a",
+            vec!["-3", "-2", "-1"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (10), (20), (30)) AS t(a) ORDER BY t.a + 0",
+            vec!["-10", "-20", "-30"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (10), (20), (30)) AS t(a) ORDER BY t.a * -1",
+            vec!["-30", "-20", "-10"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (10), (20), (30)) AS t(a) \
+             ORDER BY t.a + a * 10 DESC",
+            vec!["-10", "-20", "-30"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             GROUP BY t.a ORDER BY t.a",
+            vec!["-1", "-2", "-3"],
+        ),
+        (
+            "SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             ORDER BY t.a FETCH FIRST 2 ROWS ONLY",
+            vec!["-1", "-2"],
+        ),
+        (
+            "SELECT TOP 1 -a AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             ORDER BY t.a DESC",
+            vec!["-3"],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec!["A"], "{sql}");
+        assert_eq!(rows_of(&result, 0), expected, "{sql}");
+    }
+
+    // A bare column aliased to its own name keeps working.
+    let result = harness
+        .exec("SELECT a AS a FROM (VALUES (1), (2), (3)) AS t(a) ORDER BY t.a")
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["1", "2", "3"]);
+
+    // The row-limit wrappers copy the sort key themselves.
+    harness.exec("CREATE TABLE shadow_order (a INTEGER)").await;
+    harness
+        .exec("INSERT INTO shadow_order VALUES (1), (1), (2)")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT TOP 1 WITH TIES -a AS a FROM shadow_order ORDER BY shadow_order.a DESC",
+            vec!["-2"],
+        ),
+        (
+            "SELECT TOP 50 PERCENT -a AS a FROM shadow_order ORDER BY shadow_order.a",
+            vec!["-1", "-1"],
+        ),
+        (
+            "SELECT -a AS a FROM shadow_order ORDER BY shadow_order.a \
+             FETCH FIRST 2 ROWS WITH TIES",
+            vec!["-1", "-1"],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(column_names(&result), vec!["A"], "{sql}");
+        assert_eq!(rows_of(&result, 0), expected, "{sql}");
+    }
+
+    // The hidden sort copy is not a column of a derived table or a CTE.
+    let result = harness
+        .exec(
+            "SELECT * FROM (SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             ORDER BY t.a) q",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["A"]);
+    assert_eq!(rows_of(&result, 0), vec!["-1", "-2", "-3"]);
+    let result = harness
+        .exec(
+            "WITH c AS (SELECT -a AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             ORDER BY t.a) SELECT * FROM c",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["A"]);
+    assert_eq!(rows_of(&result, 0), vec!["-1", "-2", "-3"]);
+
+    // The sort copy stays out of subquery and set-operation output widths and
+    // out of an INSERT's target width.
+    let result = harness
+        .exec(
+            "SELECT (SELECT -a AS a FROM (VALUES (1), (2)) AS t(a) \
+             ORDER BY t.a LIMIT 1) AS v",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["V"]);
+    assert_eq!(rows_of(&result, 0), vec!["-1"]);
+    let result = harness
+        .exec(
+            "SELECT a FROM (VALUES (-1), (0)) AS t(a) WHERE a IN \
+             (SELECT 1 - a AS a FROM (VALUES (1), (2)) AS u(a) ORDER BY u.a) \
+             ORDER BY a",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["-1", "0"]);
+    let result = harness
+        .exec(
+            "(SELECT -a AS a FROM (VALUES (1), (2)) AS t(a) ORDER BY t.a LIMIT 1) \
+             UNION ALL SELECT -a AS a FROM (VALUES (1), (2)) AS t(a)",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["A"]);
+    assert_eq!(rows_of(&result, 0), vec!["-1", "-1", "-2"]);
+
+    harness.exec("CREATE TABLE shadow_write (a INTEGER)").await;
+    harness
+        .exec(
+            "INSERT INTO shadow_write SELECT -a AS a \
+             FROM (VALUES (1), (1), (2)) AS t(a) ORDER BY t.a",
+        )
+        .await;
+    let result = harness.exec("SELECT a FROM shadow_write ORDER BY a").await;
+    assert_eq!(rows_of(&result, 0), vec!["-2", "-1", "-1"]);
+
+    // Grouping keeps Snowflake's rule: the sort key must be grouped, while an
+    // aggregate with no grouping key still answers its single row.
+    for sql in [
+        "SELECT -a AS a FROM (VALUES (1), (1), (2)) AS t(a) \
+         GROUP BY ALL ORDER BY t.a",
+        "SELECT DISTINCT -a AS a FROM (VALUES (1), (1), (2)) AS t(a) ORDER BY t.a",
+        "SELECT -MAX(a) AS a FROM (VALUES (1, 10), (2, 20)) AS t(a, b) \
+         GROUP BY b ORDER BY t.a",
+    ] {
+        let error = harness.try_exec(sql).await.expect_err(sql);
+        assert_eq!(error.code(), "002024", "{sql}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("is not a valid order by expression"),
+            "{sql}: {error}"
+        );
+    }
+    let result = harness
+        .exec(
+            "SELECT COUNT(*) AS a FROM (VALUES (1), (1), (2)) AS t(a) \
+             GROUP BY ALL ORDER BY t.a",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["3"]);
+    let result = harness
+        .exec(
+            "SELECT -MAX(a) AS a FROM (VALUES (1), (2), (3)) AS t(a) \
+             ORDER BY t.a",
+        )
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["-3"]);
+}
+
+#[tokio::test]
 async fn column_position_reads_the_from_columns() {
     let mut harness = Harness::new().await;
     harness.setup_employee().await;

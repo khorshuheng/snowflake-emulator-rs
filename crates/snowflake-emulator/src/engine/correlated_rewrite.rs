@@ -93,7 +93,7 @@ fn unsupported_subquery() -> EmulatorError {
 /// `002024 (42601)`: `DISTINCT` and an aggregate both restrict `ORDER BY` to the
 /// select list, and live names the offending expression rather than evaluating
 /// it.
-fn invalid_order_by(expr: &Expr) -> EmulatorError {
+pub(crate) fn invalid_order_by(expr: &Expr) -> EmulatorError {
     EmulatorError::Compile {
         code: "002024",
         sql_state: "42601",
