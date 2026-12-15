@@ -348,9 +348,11 @@ malformed text answers `100115 (22000)`, and a `BINARY(n)` target adds
 `sf_str_check_binary_length`, which keeps the declared length for metadata and
 raises `100145 (22000)` when the bytes are longer than `n`.
 
-`VARCHAR(n)` is retained as metadata but not enforced on a cast —
-`validate_text_length` only rejects `n > 134_217_728`. Snowflake raises error
-100078 on overflow, never truncates, and `CHAR(n)` is *not* space-padded
+`VARCHAR(n)` and its synonyms keep their declared length on a cast: `STRING(n)`,
+`TEXT(n)`, `VARCHAR2(n)` and `NVARCHAR2(n)` map through the same
+`sf_str_check_length` guard, `NCHAR` is `CHAR` (length 1 by default) and
+`NCHAR VARYING` is normalized to `VARCHAR` before parsing. A strict cast raises
+100078 on overflow and never truncates; `CHAR(n)` is *not* space-padded
 [`sql-reference_data-types-text`].
 
 ## 5. Result metadata and `VARCHAR(n)`
@@ -417,31 +419,28 @@ is a decision, and one that is not is a bug waiting to be reported.
 16. `HASH_AGG` is self-consistent (item 11) and reports `0` for an empty group.
 17. `CAST` to a `NUMBER`/`VARCHAR2`-style name maps to the nearest Arrow type;
     Snowflake's precision/scale *limits* are not enforced beyond `DECIMAL`'s.
-18. `CAST(x AS VARCHAR(n))` does not truncate: the length is carried as metadata
-    and enforced on `INSERT`, but a cast returns the full value. The docs are
-    ambiguous about `CAST`, so changing this needs a live probe.
-19. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
+18. `deltalake` renders its write-path errors as `DeltaTableError::Generic(String)`,
     so a typed error cannot survive `INSERT … SELECT`; the 100078 mapping there
     falls back to Snowflake's own message, pinned by a wire test. Fixing it means
     owning the write execution instead of delegating to the Delta provider.
-20. The typed `IS_*`/`AS_*` family over `VARIANT` reads the cast-derived type
+19. The typed `IS_*`/`AS_*` family over `VARIANT` reads the cast-derived type
     tag and does not convert between tags; `TIMESTAMP_LTZ` and `TIMESTAMP_TZ`
     share one tag (and one Arrow type), so both predicates answer alike and
     `TYPEOF` reports `TIMESTAMP_TZ`. An untagged JSON string is never typed.
     See `docs/semi-structured-types.md`.
-21. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
+20. `FORMAT_STRING_TEMPLATE` supports positional placeholders and escaped braces;
     format specifications (`{:…}`) are rejected rather than ignored.
-22. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
+21. A format model supports `YYYY YY MM DD HH24 HH12 HH MI SS FF3/6/9 MON MONTH
     AM/PM` tokens plus literal separators; an unsupported alphabetic token errors
     by name.
-23. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
+22. Collation is *accepted* only for the binary/case-sensitive specs. Case- or
     accent-insensitive collations raise rather than silently comparing bytes, so a
     query that needs them fails instead of returning wrong results.
-24. Numeric format models cover the fixed-position `TO_CHAR` subset and the
+23. Numeric format models cover the fixed-position `TO_CHAR` subset and the
     `TO_NUMBER` subset described in `docs/number-functions.md` §4.4b and the
     known-limits table; elements outside those subsets are rejected with a clear
     error.
-25. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
+24. `\xhh` and `\ooo` are read as code points, not bytes: the docs call them
     ASCII byte values, and an escape above 127 here produces U+0080–U+00FF rather
     than a raw byte that would leave the value invalid UTF-8.
 
@@ -458,8 +457,6 @@ is a decision to take (ideally against a live account) rather than a fact to rea
 3. **Empty needle** to `CONTAINS`/`STARTSWITH`/`ENDSWITH` — undocumented.
 4. **`STARTSWITH`/`ENDSWITH` empty-needle** and the missing underscore in the
    builtin's registration are the same open question.
-5. **`CAST(x AS VARCHAR(n))` overflow** — whether the cast or only the write
-   raises 100078 (item 18 above).
 
 ## 8. Test coverage
 
