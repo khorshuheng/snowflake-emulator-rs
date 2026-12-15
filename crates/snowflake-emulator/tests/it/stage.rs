@@ -2630,9 +2630,13 @@ async fn copy_into_rejects_an_omitted_identity_column() {
     )
     .unwrap();
 
+    harness
+        .exec("CREATE STAGE empty_people_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
     for sql in [
         "COPY INTO assigned (name) FROM (SELECT $1:name AS name FROM @people_stage/people.json)",
         "COPY INTO assigned (name) FROM @people_stage",
+        "COPY INTO assigned (name) FROM @empty_people_stage",
     ] {
         let error = harness.try_exec(sql).await.unwrap_err();
         assert!(
@@ -2656,6 +2660,43 @@ async fn copy_into_rejects_an_omitted_identity_column() {
         rows(&inserted),
         vec![vec!["1".to_string(), "c".to_string()]]
     );
+}
+
+/// `sql-reference/sql/copy-into-table`: excluded columns cannot have a
+/// sequence as their default value — an explicit `DEFAULT seq.NEXTVAL` is
+/// refused rather than consuming values.
+#[tokio::test]
+async fn copy_into_rejects_an_omitted_sequence_default() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE assigned_seq").await;
+    harness
+        .exec("CREATE TABLE seq_assigned (id NUMBER DEFAULT assigned_seq.NEXTVAL, name VARCHAR)")
+        .await;
+    harness
+        .exec("CREATE STAGE seq_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness.stage_dir("seq_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("seq.json"), "{\"name\":\"a\"}\n").unwrap();
+
+    for sql in [
+        "COPY INTO seq_assigned (name) FROM (SELECT $1:name AS name FROM @seq_stage/seq.json)",
+        "COPY INTO seq_assigned (name) FROM @seq_stage",
+    ] {
+        let error = harness.try_exec(sql).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot have a sequence as its default value"),
+            "{sql}: {error}"
+        );
+    }
+    let empty = harness.exec("SELECT COUNT(*) AS c FROM seq_assigned").await;
+    assert_eq!(rows(&empty), vec![vec!["0".to_string()]]);
+    let first = harness
+        .exec("SELECT assigned_seq.NEXTVAL FROM (SELECT 1)")
+        .await;
+    assert_eq!(rows(&first), vec![vec!["1".to_string()]]);
 }
 
 /// Columns excluded from a COPY INTO column list take their declared `DEFAULT`;
@@ -2748,5 +2789,18 @@ async fn copy_into_fills_declared_defaults_for_omitted_columns() {
                 "1".to_string(),
             ],
         ]
+    );
+
+    // Without a column list the query's width has to match the table: only an
+    // explicit column list excludes target columns.
+    let error = harness
+        .try_exec("COPY INTO filled FROM (SELECT $1 AS name FROM @filled_stage/filled.csv)")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the query produced 1 column(s) but the table has 5"),
+        "{error}"
     );
 }

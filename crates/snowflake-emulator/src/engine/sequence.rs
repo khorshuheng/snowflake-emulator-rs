@@ -718,7 +718,7 @@ fn candidate_key(idents: &[Ident]) -> String {
         .join(".")
 }
 
-fn is_nextval_candidate(idents: &[Ident]) -> bool {
+pub(crate) fn is_nextval_candidate(idents: &[Ident]) -> bool {
     (2..=4).contains(&idents.len())
         && idents.last().is_some_and(|last| {
             last.quote_style.is_none() && last.value.eq_ignore_ascii_case("NEXTVAL")

@@ -433,6 +433,17 @@ impl Engine {
             .catalog
             .table_provider(&database, &schema, &table)
             .await?;
+        let Some(snowflake_table) =
+            (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Err(EmulatorError::Unsupported(
+                "COPY INTO a non-Delta table".to_string(),
+            ));
+        };
+        let declared = snowflake_table.columns().to_vec();
+        let planner_schema = provider.schema();
+        let excluded = copy_excluded_columns(&declared, into_columns)?;
+        let default_columns = default_columns_of(&excluded);
         let targets = copy_source_files(&stage, &format, files, pattern)?;
         stage_file_format::check_named_format_files(&stage, &read, &candidates, &targets)?;
         if targets.is_empty() {
@@ -446,17 +457,6 @@ impl Engine {
             }
             return Ok(copy_report(Vec::new()));
         }
-        let Some(snowflake_table) =
-            (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
-        else {
-            return Err(EmulatorError::Unsupported(
-                "COPY INTO a non-Delta table".to_string(),
-            ));
-        };
-        let declared = snowflake_table.columns().to_vec();
-        let planner_schema = provider.schema();
-        let excluded = copy_excluded_columns(&declared, into_columns)?;
-        let default_columns = default_columns_of(&excluded);
         let on_error = OnError::parse(copy_options)?;
         let size_limit = option_value(copy_options, "SIZE_LIMIT")
             .map(|value| {
@@ -640,7 +640,7 @@ impl Engine {
         let declared = snowflake_table.columns().to_vec();
         let planner_schema = provider.schema();
         let timezone = session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
-        let mut excluded = copy_excluded_columns(&declared, into_columns)?;
+        let excluded = copy_excluded_columns(&declared, into_columns)?;
         // A variant projection is canonical JSON text at this point, so the
         // per-column conversion below cannot tell a JSON null from the word
         // `null`. Convert the query's projection to the target types first.
@@ -666,13 +666,6 @@ impl Engine {
         let result = self
             .execute_query(session, &query, StatementKind::Select, request)
             .await?;
-        if into_columns.is_none() {
-            // Without a column list the query's own width decides which trailing
-            // columns are left out.
-            let width = result.columns.len().min(declared.len());
-            let trailing = copy_excluded_columns(&declared[width..], Some(&[]))?;
-            excluded.extend(trailing);
-        }
         let default_columns = default_columns_of(&excluded);
         let mut parsed = 0usize;
         let mut batches = Vec::new();
@@ -949,11 +942,11 @@ impl Engine {
                     declared,
                     default_columns,
                 )
-                .await?;
+                .await;
             let _ = session.context.deregister_table(tmp.as_str());
             let memory = datafusion::datasource::MemTable::try_new(
                 Arc::clone(planner_schema),
-                vec![filled],
+                vec![filled?],
             )?;
             session
                 .context
@@ -1133,7 +1126,12 @@ fn copy_excluded_columns(
         .cloned()
         .collect::<Vec<_>>();
     for column in &excluded {
-        if column.default_sql.is_none() && column.identity.is_some() {
+        let sequence = column.identity.is_some()
+            || column
+                .default_sql
+                .as_deref()
+                .is_some_and(default_references_sequence);
+        if sequence {
             return Err(EmulatorError::Sql(format!(
                 "column '{}' cannot have a sequence as its default value",
                 column.display_name()
@@ -1149,6 +1147,42 @@ fn default_columns_of(excluded: &[DeclaredColumn]) -> Vec<DeclaredColumn> {
         .filter(|column| column.default_sql.is_some())
         .cloned()
         .collect()
+}
+
+/// Does a stored `DEFAULT` expression reference a sequence?
+///
+/// Snowflake spells that as `<sequence>.NEXTVAL`; the catalog renderer stores
+/// the default as SQL text, so the expression is parsed and visited for the
+/// same shape the sequence rewrite recognises.
+fn default_references_sequence(default_sql: &str) -> bool {
+    let Ok(expr) = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(default_sql)
+        .and_then(|mut parser| parser.parse_expr())
+    else {
+        return false;
+    };
+    struct Finder {
+        found: bool,
+    }
+    impl datafusion::sql::sqlparser::ast::Visitor for Finder {
+        type Break = ();
+        fn pre_visit_expr(
+            &mut self,
+            expr: &datafusion::sql::sqlparser::ast::Expr,
+        ) -> std::ops::ControlFlow<()> {
+            if let datafusion::sql::sqlparser::ast::Expr::CompoundIdentifier(parts) = expr
+                && super::sequence::is_nextval_candidate(parts)
+            {
+                self.found = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    use datafusion::sql::sqlparser::ast::Visit as _;
+    let mut finder = Finder { found: false };
+    let _ = expr.visit(&mut finder);
+    finder.found
 }
 
 #[derive(Default)]
@@ -1582,16 +1616,14 @@ fn project_query_to_target(
             sources
         }
         None => {
-            if batch.num_columns() > declared.len() {
+            if batch.num_columns() != declared.len() {
                 return Err(EmulatorError::Sql(format!(
                     "the query produced {} column(s) but the table has {}",
                     batch.num_columns(),
                     declared.len()
                 )));
             }
-            (0..declared.len())
-                .map(|index| (index < batch.num_columns()).then_some(index))
-                .collect()
+            (0..declared.len()).map(Some).collect()
         }
     };
     let format = StageFileFormat::default();
