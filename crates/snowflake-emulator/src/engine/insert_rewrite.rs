@@ -12,32 +12,51 @@ use datafusion::sql::sqlparser::ast::{
 use serde_json::Value as JsonValue;
 
 use crate::catalog::SnowflakeTable;
-use crate::engine::bindings::{BindEntry, DecodedBindings, decode_bindings};
+use crate::engine::bindings::{
+    BindEntry, DecodedBindings, bind_value_error, decode_bindings, validate_bind_entry,
+};
 use crate::engine::session::Session;
 use crate::engine::{Engine, resolve_table_name};
 use crate::error::EmulatorError;
 use crate::model::types::{DeclaredColumn, HIDDEN_OFFSET_PREFIX, SnowflakeType};
+
+/// What the `TIMESTAMP_TZ` insert rewrite changed, and the bindings still
+/// needed after the placeholders it inlined.
+#[derive(Debug, Clone)]
+pub struct TzRewrite {
+    pub rewritten: bool,
+    pub remaining_bindings: Option<JsonValue>,
+}
 
 pub async fn rewrite_insert_tz(
     engine: &Engine,
     session: &Session,
     insert: &mut Insert,
     bindings: Option<&JsonValue>,
-) -> Result<bool, EmulatorError> {
+) -> Result<TzRewrite, EmulatorError> {
     let TableObject::TableName(table_name) = &insert.table else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let (database, schema, table) = resolve_table_name(table_name, session)?;
     let Some(provider) = engine
         .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let Some(provider_table) =
         (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
     else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let declared = provider_table.columns();
     let had_columns = !insert.columns.is_empty();
@@ -70,10 +89,16 @@ pub async fn rewrite_insert_tz(
         .filter(|column| matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }))
         .collect::<Vec<_>>();
     if tz_targets.is_empty() {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     }
     let Some(source) = insert.source.as_mut() else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     // The source's own `WITH` bindings decide whether a row source is a CTE or
     // the catalog table of the same name, which is what the wildcard expansion
@@ -123,7 +148,11 @@ pub async fn rewrite_insert_tz(
                     .collect();
             }
             values.rows = new_rows;
-            Ok(true)
+            let remaining_bindings = cursor.remaining_bindings(bindings);
+            Ok(TzRewrite {
+                rewritten: true,
+                remaining_bindings,
+            })
         }
         body => {
             let positions = targets
@@ -143,7 +172,10 @@ pub async fn rewrite_insert_tz(
                         ObjectName::from(vec![crate::model::ident::quote(hidden)])
                     }))
                     .collect();
-            Ok(true)
+            Ok(TzRewrite {
+                rewritten: true,
+                remaining_bindings: bindings.cloned(),
+            })
         }
     }
 }
@@ -1145,22 +1177,31 @@ pub async fn rewrite_update_tz(
     session: &Session,
     update: &mut Update,
     bindings: Option<&JsonValue>,
-) -> Result<bool, EmulatorError> {
+) -> Result<TzRewrite, EmulatorError> {
     let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &update.table.relation
     else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let (database, schema, table) = resolve_table_name(name, session)?;
     let Some(provider) = engine
         .lookup_table_provider(session, &database, &schema, &table)
         .await
     else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let Some(provider_table) =
         (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
     else {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     };
     let tz_columns = provider_table
         .columns()
@@ -1169,10 +1210,12 @@ pub async fn rewrite_update_tz(
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
     if tz_columns.is_empty() {
-        return Ok(false);
+        return Ok(TzRewrite {
+            rewritten: false,
+            remaining_bindings: bindings.cloned(),
+        });
     }
     let decoded = decode_bindings(bindings)?;
-    let has_bindings = !matches!(decoded, DecodedBindings::None);
     let mut cursor = BindCursor::new(decoded);
     let mut additions = Vec::new();
     for assignment in &mut update.assignments {
@@ -1215,7 +1258,11 @@ pub async fn rewrite_update_tz(
         }
     }
     update.assignments.extend(additions);
-    Ok(has_bindings)
+    let remaining_bindings = cursor.remaining_bindings(bindings);
+    Ok(TzRewrite {
+        rewritten: true,
+        remaining_bindings,
+    })
 }
 
 /// [`rewrite_insert_ntz`] over an `UPDATE`'s assignments.
@@ -1285,11 +1332,22 @@ fn is_offset_bearing(expr: &Expr) -> bool {
 struct BindCursor {
     bindings: DecodedBindings,
     index: usize,
+    consumed: Vec<bool>,
 }
 
 impl BindCursor {
     fn new(bindings: DecodedBindings) -> Self {
-        Self { bindings, index: 0 }
+        let consumed = match &bindings {
+            DecodedBindings::Positional(entries) => vec![false; entries.len()],
+            DecodedBindings::None | DecodedBindings::Named(_) | DecodedBindings::Batch(_) => {
+                Vec::new()
+            }
+        };
+        Self {
+            bindings,
+            index: 0,
+            consumed,
+        }
     }
 
     fn next(&mut self, name: Option<&str>) -> Option<&BindEntry> {
@@ -1298,6 +1356,9 @@ impl BindCursor {
             DecodedBindings::Positional(entries) => {
                 let entry = entries.get(self.index);
                 if entry.is_some() {
+                    if let Some(consumed) = self.consumed.get_mut(self.index) {
+                        *consumed = true;
+                    }
                     self.index += 1;
                 }
                 entry
@@ -1320,6 +1381,32 @@ impl BindCursor {
             }
         }
     }
+
+    /// What is left for the query planner after the placeholders this cursor
+    /// consumed. Positional indices are renumbered from 1 so the remaining
+    /// placeholders line up with them; a named bind keeps its name and is
+    /// harmless if its expression was already inlined.
+    fn remaining_bindings(&self, original: Option<&JsonValue>) -> Option<JsonValue> {
+        match &self.bindings {
+            DecodedBindings::Positional(entries) => {
+                let remaining = entries
+                    .iter()
+                    .zip(self.consumed.iter())
+                    .filter_map(|(entry, consumed)| (!consumed).then_some(entry.clone()))
+                    .collect::<Vec<_>>();
+                if remaining.is_empty() {
+                    None
+                } else {
+                    Some(crate::engine::bindings::encode_positional_bindings(
+                        &remaining,
+                    ))
+                }
+            }
+            DecodedBindings::None | DecodedBindings::Named(_) | DecodedBindings::Batch(_) => {
+                original.cloned()
+            }
+        }
+    }
 }
 
 fn inline_value(expr: &Expr, cursor: &mut BindCursor) -> Result<Expr, EmulatorError> {
@@ -1329,19 +1416,30 @@ fn inline_value(expr: &Expr, cursor: &mut BindCursor) -> Result<Expr, EmulatorEr
         let entry = cursor.next(Some(name)).ok_or_else(|| {
             EmulatorError::Sql(format!("missing binding for placeholder '{name}'"))
         })?;
-        return Ok(bind_entry_expr(entry));
+        return bind_entry_expr(entry);
     }
     Ok(expr.clone())
 }
 
-fn bind_entry_expr(entry: &BindEntry) -> Expr {
+fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
+    if entry.value.is_null() {
+        return Ok(Expr::Value(Value::Null.into()));
+    }
+    validate_bind_entry(entry)?;
     let text = entry
         .value
         .as_str()
         .map(str::to_string)
         .unwrap_or_else(|| entry.value.to_string());
-    match entry.type_name.as_str() {
-        "FIXED" | "REAL" => Expr::Value(Value::Number(text, false).into()),
+    Ok(match entry.type_name.as_str() {
+        "FIXED" | "NUMBER" | "DECIMAL" | "REAL" | "FLOAT" | "DOUBLE" => {
+            Expr::Value(Value::Number(text, false).into())
+        }
+        "DECFLOAT" => {
+            return Err(EmulatorError::Unsupported(
+                crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
+            ));
+        }
         "BOOLEAN" => Expr::Value(
             Value::Boolean(
                 entry
@@ -1351,8 +1449,69 @@ fn bind_entry_expr(entry: &BindEntry) -> Expr {
             )
             .into(),
         ),
+        "DATE" => Expr::Value(Value::SingleQuotedString(date_bind_text(&text)).into()),
+        "TIME" => Expr::Value(Value::SingleQuotedString(time_bind_text(&text)).into()),
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => Expr::Value(
+            Value::SingleQuotedString(timestamp_bind_text(&text).unwrap_or(text)).into(),
+        ),
+        "TIMESTAMP_TZ" => Expr::Value(
+            Value::SingleQuotedString(timestamp_tz_bind_text(&text).unwrap_or(text)).into(),
+        ),
         _ => Expr::Value(Value::SingleQuotedString(text).into()),
+    })
+}
+
+fn date_bind_text(text: &str) -> String {
+    text.parse::<i64>()
+        .ok()
+        .and_then(|milliseconds| {
+            let days = milliseconds.div_euclid(86_400_000);
+            DateTime::from_timestamp(days * 86_400, 0)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+        })
+        .unwrap_or_else(|| text.to_string())
+}
+
+fn time_bind_text(text: &str) -> String {
+    let Some(nanos) = text.parse::<i64>().ok() else {
+        return text.to_string();
+    };
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if fraction == 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{seconds:02}.{fraction:09}")
     }
+}
+
+fn timestamp_bind_text(text: &str) -> Option<String> {
+    let nanos = text.parse::<i64>().ok()?;
+    let micros = nanos.div_euclid(1_000);
+    DateTime::from_timestamp_micros(micros)
+        .map(|value| value.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+}
+
+fn timestamp_tz_bind_text(text: &str) -> Option<String> {
+    let (nanos, encoded) = text.split_once(' ')?;
+    let nanos = nanos.parse::<i64>().ok()?;
+    let encoded = encoded.parse::<i64>().ok()?;
+    let offset_minutes = i32::try_from(encoded.checked_sub(1440)?).ok()?;
+    let micros = nanos.div_euclid(1_000);
+    let instant = DateTime::from_timestamp_micros(micros)?;
+    let local = instant + chrono::Duration::minutes(i64::from(offset_minutes));
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let absolute = offset_minutes.unsigned_abs();
+    Some(format!(
+        "{} {}{:02}:{:02}",
+        local.format("%Y-%m-%d %H:%M:%S%.6f"),
+        sign,
+        absolute / 60,
+        absolute % 60
+    ))
 }
 
 fn tz_parts(
@@ -1394,18 +1553,22 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
         .unwrap_or_else(|| entry.value.to_string());
     match entry.type_name.as_str() {
         "TIMESTAMP_TZ" => {
-            let (nanos, encoded) = text.split_once(' ').ok_or_else(|| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
-            let nanos = nanos.parse::<i64>().map_err(|_| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
-            let encoded = encoded.parse::<i64>().map_err(|_| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
+            let (nanos, encoded) = text
+                .split_once(' ')
+                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let nanos = nanos
+                .parse::<i64>()
+                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let encoded = encoded
+                .parse::<i64>()
+                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let offset = encoded
+                .checked_sub(1440)
+                .and_then(|offset| i32::try_from(offset).ok())
+                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
             Ok((
-                instant_literal(nanos),
-                offset_literal((encoded - 1440) as i32),
+                instant_literal(nanos.div_euclid(1_000)),
+                offset_literal(offset),
             ))
         }
         "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
@@ -1413,7 +1576,7 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
             // microseconds, which is what the value is stored as.
             let nanos = text
                 .parse::<i64>()
-                .map_err(|_| EmulatorError::Sql(format!("invalid timestamp binding '{text}'")))?;
+                .map_err(|_| bind_value_error(&entry.type_name, &entry.value))?;
             let micros = nanos.div_euclid(1_000);
             Ok((
                 instant_literal(micros),
@@ -1535,7 +1698,13 @@ pub(super) fn inline_merge_bindings(
                 )));
                 return ControlFlow::Break(());
             };
-            let replacement = bind_entry_expr(entry);
+            let replacement = match bind_entry_expr(entry) {
+                Ok(replacement) => replacement,
+                Err(error) => {
+                    self.error = Some(error);
+                    return ControlFlow::Break(());
+                }
+            };
             self.count += 1;
             *expr = replacement;
             ControlFlow::Continue(())

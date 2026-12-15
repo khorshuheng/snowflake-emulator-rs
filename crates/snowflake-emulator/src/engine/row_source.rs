@@ -166,8 +166,12 @@ impl Engine {
                 .collect();
             let mut result =
                 QueryResult::new(Uuid::new_v4().to_string(), kind, described, Vec::new());
-            let (_, bind_count) = rewrite_parameters(&statement.to_string());
-            result.number_of_binds = bind_count;
+            result.number_of_binds = count_placeholders(statement);
+            result.array_bind_supported = matches!(
+                (kind, statement),
+                (StatementKind::Insert, Statement::Insert(insert))
+                    if crate::engine::bindings::insert_supports_array_bind(insert)
+            );
             return Ok(result);
         }
         if !matches!(
@@ -195,6 +199,9 @@ impl Engine {
         statement: &mut Statement,
         bindings: Option<&Value>,
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
+        let bind_count = count_placeholders(statement);
+        normalize_placeholders(statement);
+        inline_typed_placeholders(statement, bindings)?;
         let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
         super::sequence::rewrite_statement(session, statement)?;
@@ -221,7 +228,7 @@ impl Engine {
             statement,
             &alias_display,
         )?);
-        let (sql, bind_count) = rewrite_parameters(&str_lex::render(statement));
+        let (sql, _) = rewrite_parameters(&str_lex::render(statement));
         let sql = rewrite_session_functions(&sql, session);
         let frame = session.context.sql(&sql).await?;
         let frame = apply_params(frame, statement, bindings)?;

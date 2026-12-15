@@ -95,6 +95,9 @@ def test_bind_shapes_roundtrip(emulator_port):
         )
         cursor.execute("SELECT ts FROM ts_bind")
         assert cursor.fetchall() == [(datetime.datetime(2024, 1, 1, 10, 20, 30),)]
+
+        cursor.execute("SELECT ? + 1", (decimal.Decimal("123.45"),))
+        assert cursor.fetchall() == [(decimal.Decimal("124.45"),)]
     finally:
         con.close()
 

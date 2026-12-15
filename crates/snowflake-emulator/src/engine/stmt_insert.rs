@@ -1,5 +1,9 @@
 //! Statement handlers for INSERT: the value checks, defaults, identity reservations, and the statement shapes that copy rows.
 
+use super::bindings::{
+    DecodedBindings, array_bind_unsupported_error, decode_bindings, encode_positional_bindings,
+    insert_supports_array_bind,
+};
 use super::str_lex;
 use super::*;
 
@@ -10,31 +14,67 @@ impl Engine {
         insert: &datafusion::sql::sqlparser::ast::Insert,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        let array_bind_supported = insert_supports_array_bind(insert);
+        if let DecodedBindings::Batch(rows) = decode_bindings(request.bindings)? {
+            if !array_bind_supported {
+                return Err(array_bind_unsupported_error());
+            }
+            let mut total = 0u64;
+            let mut number_of_binds = 0;
+            let mut first = true;
+            for row in rows {
+                let bindings = encode_positional_bindings(&row);
+                let row_request = ExecuteRequest {
+                    sql: request.sql,
+                    bindings: Some(&bindings),
+                    describe_only: request.describe_only,
+                    multi_statement_count: request.multi_statement_count,
+                    timezone: request.timezone.clone(),
+                };
+                let result = Box::pin(self.execute_insert(session, insert, &row_request)).await?;
+                total += result.dml_first_count();
+                if first {
+                    number_of_binds = result.number_of_binds;
+                    first = false;
+                }
+            }
+            let mut result = QueryResult::dml(
+                Uuid::new_v4().to_string(),
+                StatementKind::Insert,
+                vec![total],
+            );
+            result.number_of_binds = number_of_binds;
+            result.array_bind_supported = true;
+            return Ok(result);
+        }
+
         let mut insert = insert.clone();
         let prepared = self
             .prepare_insert(session, &mut insert, request, true)
             .await?;
         let rewritten = prepared.rewritten;
-        let bindings_inlined = prepared.bindings_inlined;
+        let prepared_bindings = prepared.bindings;
         let statement = Statement::Insert(insert);
         tracing::debug!("rewritten insert: {statement}");
         if rewritten {
             let request = ExecuteRequest {
                 sql: "",
-                bindings: if bindings_inlined {
-                    None
-                } else {
-                    request.bindings
-                },
+                bindings: prepared_bindings.as_ref(),
                 describe_only: request.describe_only,
                 multi_statement_count: request.multi_statement_count,
                 timezone: request.timezone.clone(),
             };
-            self.execute_query(session, &statement, StatementKind::Insert, &request)
-                .await
+            let mut result = self
+                .execute_query(session, &statement, StatementKind::Insert, &request)
+                .await?;
+            result.array_bind_supported = array_bind_supported;
+            Ok(result)
         } else {
-            self.execute_query(session, &statement, StatementKind::Insert, request)
-                .await
+            let mut result = self
+                .execute_query(session, &statement, StatementKind::Insert, request)
+                .await?;
+            result.array_bind_supported = array_bind_supported;
+            Ok(result)
         }
     }
 
@@ -59,10 +99,6 @@ impl Engine {
         // reads a position.
         let wildcards_expanded =
             insert_rewrite::expand_insert_source_wildcards(session, insert).await?;
-        let source_is_values = matches!(
-            insert.source.as_ref().map(|source| source.body.as_ref()),
-            Some(SetExpr::Values(_))
-        );
         // Before the insert rewrites, which wrap values in internal
         // `sf_json_*` calls of their own.
         self.reject_values_semi_structured(session, insert).await?;
@@ -72,13 +108,19 @@ impl Engine {
         // offset, and a `VARIANT` headed for `BINARY` is Snowflake's `002023`
         // rather than text the hex decoder rejects.
         let converted = insert_rewrite::coerce_insert_values(self, session, insert).await?;
-        let tz_rewritten =
-            insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        let tz = insert_rewrite::rewrite_insert_tz(self, session, insert, request.bindings).await?;
+        let tz_rewritten = tz.rewritten;
+        let bindings = if tz_rewritten {
+            tz.remaining_bindings
+        } else {
+            request.bindings.cloned()
+        };
         let ntz_rewritten = insert_rewrite::rewrite_insert_ntz(self, session, insert).await?;
         let binary_rewritten =
-            insert_rewrite::rewrite_insert_binary(self, session, insert, request.bindings).await?;
+            insert_rewrite::rewrite_insert_binary(self, session, insert, bindings.as_ref()).await?;
         let variant_rewritten =
-            insert_rewrite::rewrite_insert_variant(self, session, insert, request.bindings).await?;
+            insert_rewrite::rewrite_insert_variant(self, session, insert, bindings.as_ref())
+                .await?;
         let length_guarded = self.guard_insert_text_lengths(session, insert).await?;
         // After the rewrites that widen a row: the timezone pass appends a hidden
         // offset value beside each `TIMESTAMP_TZ` one, so the width it checks has
@@ -99,7 +141,7 @@ impl Engine {
                 || converted
                 || length_guarded
                 || values_lowered,
-            bindings_inlined: tz_rewritten && source_is_values,
+            bindings,
         })
     }
 
@@ -1004,7 +1046,7 @@ fn has_values_forbidden_call(expr: &SqlExpr, unsupported_anywhere: bool) -> bool
 /// inlined into it.
 struct PreparedInsert {
     rewritten: bool,
-    bindings_inlined: bool,
+    bindings: Option<Value>,
 }
 
 fn sequence_literal(value: i64) -> SqlExpr {

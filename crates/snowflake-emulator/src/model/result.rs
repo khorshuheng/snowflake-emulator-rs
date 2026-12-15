@@ -180,6 +180,8 @@ pub struct QueryResult {
     pub batches: Vec<RecordBatch>,
     pub message: String,
     pub number_of_binds: usize,
+    /// Whether the statement supports array (`executemany`) bindings.
+    pub array_bind_supported: bool,
     pub tz_offsets: HashMap<usize, ArrayRef>,
     pub timezone: Option<String>,
     /// The session's date/time format parameters, applied when formatting.
@@ -204,6 +206,7 @@ impl QueryResult {
             batches,
             message: "Statement executed successfully.".to_string(),
             number_of_binds: 0,
+            array_bind_supported: false,
             tz_offsets: HashMap::new(),
             timezone: None,
             date_time: None,

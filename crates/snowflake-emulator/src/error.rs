@@ -95,6 +95,11 @@ pub enum EmulatorError {
     VariantCast { value: String, target: &'static str },
     #[error("Boolean value '{0}' is not recognized")]
     InvalidBoolean(String),
+    /// `100037 (22018)`: a typed bind payload whose value cannot be read as that
+    /// bind type (`sql-reference/bind-variables`, SQL API: `<bind type> value
+    /// '<value>' is not recognized`).
+    #[error("{bind_type} value '{value}' is not recognized")]
+    BindValueNotRecognized { bind_type: String, value: String },
     /// `100035`/`100040`/`100108 (22007)`: a temporal text that does not parse.
     /// Snowflake names the type it read and the text as written, which is
     /// `Time '25:00:00' is not recognized`.
@@ -423,7 +428,9 @@ impl EmulatorError {
             Self::NullInNonNullableColumn | Self::CheckViolation(_) => "22000",
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange(_) | Self::NumericArgumentOutOfRange(_) => "22003",
-            Self::InvalidNumber(_) | Self::InvalidBoolean(_) => "22018",
+            Self::InvalidNumber(_)
+            | Self::InvalidBoolean(_)
+            | Self::BindValueNotRecognized { .. } => "22018",
             Self::TemporalNotRecognized { .. }
             | Self::TemporalFormatParse { .. }
             | Self::OutputFormatModel { .. } => "22007",
@@ -497,8 +504,9 @@ impl EmulatorError {
             Self::NumericArgumentOutOfRange(_) => "100045",
             Self::InvalidNumber(_) => "100038",
             Self::VariantCast { .. } => "100071",
-            // Snowflake's "Boolean value … is not recognized".
-            Self::InvalidBoolean(_) => "100037",
+            // Snowflake's "Boolean value … is not recognized", and the SQL API's
+            // typed bind-value error.
+            Self::InvalidBoolean(_) | Self::BindValueNotRecognized { .. } => "100037",
             // "Time/Date/Timestamp '…' is not recognized", one code per type.
             Self::TemporalNotRecognized { target, .. } => match *target {
                 "Time" => "100108",

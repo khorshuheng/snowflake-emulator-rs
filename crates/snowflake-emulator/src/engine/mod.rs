@@ -170,7 +170,9 @@ use crate::model::types::{
 };
 
 use self::bindings::{
-    DecodedBindings, decode_bindings, named_params, positional_params, rewrite_parameters,
+    DecodedBindings, array_bind_unsupported_error, count_placeholders, decode_bindings,
+    inline_typed_placeholders, named_params, normalize_placeholders, positional_params,
+    rewrite_parameters,
 };
 use self::session::Session;
 use self::txn::{opens_transaction, with_undo_failure};
@@ -1632,12 +1634,7 @@ fn apply_params(
             Ok(frame.with_param_values(positional_params(&entries)?)?)
         }
         DecodedBindings::Named(entries) => Ok(frame.with_param_values(named_params(&entries)?)?),
-        DecodedBindings::Batch(rows) => {
-            let Some(row) = rows.first() else {
-                return Ok(frame);
-            };
-            Ok(frame.with_param_values(positional_params(row)?)?)
-        }
+        DecodedBindings::Batch(_) => Err(array_bind_unsupported_error()),
     }
 }
 
