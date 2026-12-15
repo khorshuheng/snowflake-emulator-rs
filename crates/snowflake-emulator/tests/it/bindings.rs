@@ -572,3 +572,81 @@ async fn typed_timestamp_binds_match_the_microsecond_storage_unit() {
         vec![vec!["1969-12-31 23:59:59.999999".to_string()]]
     );
 }
+
+/// A typed bind payload whose value cannot be read as that type is Snowflake's
+/// `100037 (22018)` error, not a silent fallback to text or false.
+#[tokio::test]
+async fn invalid_typed_bind_values_are_rejected() {
+    let mut harness = Harness::new().await;
+    let cases = [
+        ("FIXED", "abc"),
+        ("FIXED", ""),
+        ("REAL", "abc"),
+        ("BOOLEAN", "maybe"),
+        ("DATE", "2024-01-01"),
+        ("TIME", "25:00:00"),
+        ("TIME", "-1"),
+        ("TIMESTAMP_NTZ", "abc"),
+        ("TIMESTAMP_LTZ", "1704067200000000000 1500"),
+        ("TIMESTAMP_TZ", "1704067200000000000"),
+        ("TIMESTAMP_TZ", "1704067200000000000 nope"),
+        ("BINARY", "0A0"),
+    ];
+    for (type_name, value) in cases {
+        let bindings = serde_json::json!({
+            "1": {"type": type_name, "value": value}
+        });
+        let error = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{type_name} {value} must be rejected"));
+        assert_eq!(error.code(), "100037", "{type_name} {value}: {error}");
+        assert_eq!(error.sql_state(), "22018", "{type_name} {value}: {error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{type_name} value '{value}'")),
+            "{type_name} {value}: {error}"
+        );
+    }
+}
+
+/// The inline rewrite paths validate typed payloads by the same rules as the
+/// scalar path.
+#[tokio::test]
+async fn invalid_typed_binds_are_rejected_in_the_tz_inline_path() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_invalid (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "1"},
+        "2": {"type": "TIMESTAMP_TZ", "value": "not a timestamp"}
+    });
+    let error = harness
+        .try_exec_bound("INSERT INTO tz_invalid VALUES (?, ?)", &bindings)
+        .await
+        .expect_err("an invalid TIMESTAMP_TZ bind is rejected before planning");
+    assert_eq!(error.code(), "100037", "{error}");
+    assert_eq!(error.sql_state(), "22018", "{error}");
+}
+
+/// TEXT is the documented way to send a date/time string; it goes through the
+/// target conversion instead of the typed-payload rejection.
+#[tokio::test]
+async fn a_text_bind_to_a_date_still_converts() {
+    let mut harness = Harness::new().await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TEXT", "value": "2024-01-02"}
+    });
+    let result = harness
+        .try_exec_bound(
+            "SELECT TO_VARCHAR(CAST(? AS DATE), 'YYYY-MM-DD')",
+            &bindings,
+        )
+        .await
+        .expect("TEXT bind to DATE");
+    assert_eq!(rows(&result), vec![vec!["2024-01-02".to_string()]]);
+}

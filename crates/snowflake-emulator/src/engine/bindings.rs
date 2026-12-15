@@ -211,18 +211,18 @@ fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorEr
     let text = value_as_string(&entry.value);
     let (nanos, encoded) = text
         .split_once(' ')
-        .ok_or_else(|| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let nanos = nanos
         .parse::<i64>()
-        .map_err(|_| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let encoded = encoded
         .parse::<i64>()
-        .map_err(|_| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let micros = nanos.div_euclid(1_000);
     let offset_minutes = encoded
         .checked_sub(1440)
         .and_then(|offset| i32::try_from(offset).ok())
-        .ok_or_else(|| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let instant = DateTime::from_timestamp_micros(micros).unwrap_or_default();
     let local = instant + Duration::minutes(i64::from(offset_minutes));
     let sign = if offset_minutes < 0 { '-' } else { '+' };
@@ -380,43 +380,53 @@ pub fn encode_positional_bindings(entries: &[BindEntry]) -> Value {
     Value::Object(bindings)
 }
 
+pub fn bind_value_error(bind_type: &str, value: &Value) -> EmulatorError {
+    EmulatorError::BindValueNotRecognized {
+        bind_type: bind_type.to_string(),
+        value: value_as_string(value),
+    }
+}
+
+/// Validate a bind payload in the inline/merge rewrite paths with the same
+/// rules the scalar path uses.
+pub fn validate_bind_entry(entry: &BindEntry) -> Result<(), EmulatorError> {
+    to_scalar(entry).map(|_| ())
+}
+
 fn to_scalar(entry: &BindEntry) -> Result<ScalarValue, EmulatorError> {
     if entry.value.is_null() {
         return Ok(ScalarValue::Null);
     }
-    match entry.type_name.as_str() {
-        "FIXED" | "NUMBER" | "DECIMAL" => fixed_scalar(&entry.value),
+    let type_name = entry.type_name.as_str();
+    match type_name {
+        "FIXED" | "NUMBER" | "DECIMAL" => fixed_scalar(type_name, &entry.value),
         "DECFLOAT" => Err(EmulatorError::Unsupported(
             crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
         )),
-        "REAL" | "FLOAT" | "DOUBLE" => real_scalar(&entry.value),
-        "BOOLEAN" => Ok(ScalarValue::Boolean(Some(
-            entry.value.as_bool().unwrap_or_else(|| {
-                entry
-                    .value
-                    .as_str()
-                    .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-                    .unwrap_or(false)
-            }),
-        ))),
-        "DATE" => date_scalar(&entry.value),
-        "TIME" => time_scalar(&entry.value),
-        "TIMESTAMP_NTZ" => timestamp_scalar(&entry.value, false),
-        "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => timestamp_scalar(&entry.value, true),
-        "BINARY" => binary_scalar(&entry.value),
+        "REAL" | "FLOAT" | "DOUBLE" => real_scalar(type_name, &entry.value),
+        "BOOLEAN" => {
+            boolean_scalar(type_name, &entry.value).map(|value| ScalarValue::Boolean(Some(value)))
+        }
+        "DATE" => date_scalar(type_name, &entry.value),
+        "TIME" => time_scalar(type_name, &entry.value),
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => {
+            timestamp_scalar(type_name, &entry.value)
+        }
+        "BINARY" => binary_scalar(type_name, &entry.value),
         _ => Ok(ScalarValue::Utf8(Some(value_as_string(&entry.value)))),
     }
 }
 
 /// Break a decimal string into its unscaled value, precision and scale.
 ///
-/// Handles the plain and exponent spellings a SQL API FIXED bind can carry,
-/// keeping trailing fractional zeros in the scale the way a written numeric
-/// literal does (`123.450` keeps scale 3). Snowflake's NUMBER precision and
-/// scale cap at 38 and 37; a value outside that falls back to text until the
-/// typed-value error pass rejects it.
+/// Handles the plain and exponent spellings a SQL API FIXED bind can carry. A
+/// trailing zero in the fraction is padding, like a numeric literal (`1.0` is
+/// `NUMBER(1,0)`). Snowflake's NUMBER precision and scale cap at 38 and 37.
 fn decimal_parts(text: &str) -> Option<(i128, u8, i8)> {
     let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(index) => (&text[..index], text[index + 1..].parse::<i32>().ok()?),
         None => (text, 0),
@@ -456,7 +466,7 @@ fn decimal_parts(text: &str) -> Option<(i128, u8, i8)> {
     Some((unscaled, precision, scale as i8))
 }
 
-fn fixed_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
+fn fixed_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     if let Ok(number) = text.parse::<i64>() {
         return Ok(ScalarValue::Int64(Some(number)));
@@ -467,78 +477,102 @@ fn fixed_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
     if let Some((number, precision, scale)) = decimal_parts(&text) {
         return Ok(ScalarValue::Decimal128(Some(number), precision, scale));
     }
-    Ok(ScalarValue::Utf8(Some(text)))
+    Err(bind_value_error(type_name, value))
 }
 
-fn real_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
+fn real_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     match text.parse::<f64>() {
         Ok(number) => Ok(ScalarValue::Float64(Some(number))),
-        Err(_) => Ok(ScalarValue::Utf8(Some(text))),
+        Err(_) => Err(bind_value_error(type_name, value)),
     }
 }
 
-fn date_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
+fn boolean_scalar(type_name: &str, value: &Value) -> Result<bool, EmulatorError> {
+    let parsed = match value {
+        Value::Bool(value) => Some(*value),
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_i64().and_then(|number| match number {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }),
+        _ => None,
+    };
+    parsed.ok_or_else(|| bind_value_error(type_name, value))
+}
+
+fn date_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
-    if let Ok(milliseconds) = text.parse::<i64>() {
-        let days = (milliseconds / 86_400_000) as i32;
-        return Ok(ScalarValue::Date32(Some(days)));
-    }
-    if let Ok(days) = text.parse::<i32>() {
-        return Ok(ScalarValue::Date32(Some(days)));
-    }
-    Ok(ScalarValue::Utf8(Some(text)))
+    let milliseconds = text
+        .parse::<i64>()
+        .map_err(|_| bind_value_error(type_name, value))?;
+    let days = i32::try_from(milliseconds.div_euclid(86_400_000))
+        .map_err(|_| bind_value_error(type_name, value))?;
+    Ok(ScalarValue::Date32(Some(days)))
 }
 
 /// A typed time bind value: an integer of nanoseconds, or `HH:MM:SS[.fff]` text.
 /// The text half is [`parse_time_nanos`], which is also what a statement literal
 /// and a stored text value go through - one parser, so a fix lands once.
-fn time_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
+fn time_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     if let Ok(nanoseconds) = text.parse::<i64>() {
+        const NANOSECONDS_PER_DAY: i64 = 86_400_000_000_000;
+        if !(0..NANOSECONDS_PER_DAY).contains(&nanoseconds) {
+            return Err(bind_value_error(type_name, value));
+        }
         return Ok(ScalarValue::Time64Nanosecond(Some(nanoseconds)));
     }
     if let Some(nanoseconds) = parse_time_nanos(&text) {
         return Ok(ScalarValue::Time64Nanosecond(Some(nanoseconds)));
     }
-    Ok(ScalarValue::Utf8(Some(text)))
+    Err(bind_value_error(type_name, value))
 }
 
-fn timestamp_scalar(value: &Value, with_timezone: bool) -> Result<ScalarValue, EmulatorError> {
+fn timestamp_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
-    if let Ok(nanoseconds) = text.parse::<i64>() {
-        let micros = nanoseconds.div_euclid(1_000);
-        let timezone = if with_timezone {
-            Some("UTC".into())
-        } else {
-            None
-        };
-        return Ok(ScalarValue::TimestampMicrosecond(Some(micros), timezone));
-    }
-    if let Some((nanoseconds, _)) = text.split_once(' ')
-        && let Ok(nanoseconds) = nanoseconds.parse::<i64>()
-    {
-        let timezone = if with_timezone {
-            Some("UTC".into())
-        } else {
-            None
-        };
-        return Ok(ScalarValue::TimestampMicrosecond(
-            Some(nanoseconds.div_euclid(1_000)),
-            timezone,
-        ));
-    }
-    Ok(ScalarValue::Utf8(Some(text)))
+    let with_timezone = matches!(type_name, "TIMESTAMP_LTZ" | "TIMESTAMP_TZ");
+    let timezone = if with_timezone {
+        Some("UTC".into())
+    } else {
+        None
+    };
+    let nanos = if type_name == "TIMESTAMP_TZ" {
+        let (nanos, encoded) = text
+            .split_once(' ')
+            .ok_or_else(|| bind_value_error(type_name, value))?;
+        let nanos = nanos
+            .parse::<i64>()
+            .map_err(|_| bind_value_error(type_name, value))?;
+        let encoded = encoded
+            .parse::<i64>()
+            .map_err(|_| bind_value_error(type_name, value))?;
+        if i32::try_from(encoded.checked_sub(1440).unwrap_or(i64::MAX)).is_err() {
+            return Err(bind_value_error(type_name, value));
+        }
+        nanos
+    } else {
+        text.parse::<i64>()
+            .map_err(|_| bind_value_error(type_name, value))?
+    };
+    Ok(ScalarValue::TimestampMicrosecond(
+        Some(nanos.div_euclid(1_000)),
+        timezone,
+    ))
 }
 
-fn binary_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
+fn binary_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     match hex::decode(&text) {
         Ok(bytes) => Ok(ScalarValue::Binary(Some(bytes))),
-        Err(_) => Ok(ScalarValue::Utf8(Some(text))),
+        Err(_) => Err(bind_value_error(type_name, value)),
     }
 }
-
 fn value_as_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -741,7 +775,7 @@ mod tests {
     use super::{ScalarValue, Value, time_scalar};
 
     fn time_of(value: Value) -> ScalarValue {
-        time_scalar(&value).expect("a bind value always converts")
+        time_scalar("TIME", &value).expect("a valid TIME bind converts")
     }
 
     #[test]
@@ -758,10 +792,12 @@ mod tests {
         // A bind value is arbitrary text: a multibyte fraction is not a time, and
         // must not panic the request on a byte slice at index 9.
         for not_a_time in ["12:00:00.ééééé", "12:00:00.é", "é:00:00"] {
-            assert_eq!(
-                time_of(not_a_time.into()),
-                ScalarValue::Utf8(Some(not_a_time.to_string())),
-                "{not_a_time}"
+            let error = time_scalar("TIME", &Value::String(not_a_time.to_string()))
+                .err()
+                .expect("an invalid TIME bind is an error");
+            assert!(
+                error.to_string().contains(not_a_time),
+                "{not_a_time}: {error}"
             );
         }
     }

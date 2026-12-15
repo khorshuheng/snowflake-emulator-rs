@@ -12,7 +12,9 @@ use datafusion::sql::sqlparser::ast::{
 use serde_json::Value as JsonValue;
 
 use crate::catalog::SnowflakeTable;
-use crate::engine::bindings::{BindEntry, DecodedBindings, decode_bindings};
+use crate::engine::bindings::{
+    BindEntry, DecodedBindings, bind_value_error, decode_bindings, validate_bind_entry,
+};
 use crate::engine::session::Session;
 use crate::engine::{Engine, resolve_table_name};
 use crate::error::EmulatorError;
@@ -1423,6 +1425,7 @@ fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
     if entry.value.is_null() {
         return Ok(Expr::Value(Value::Null.into()));
     }
+    validate_bind_entry(entry)?;
     let text = entry
         .value
         .as_str()
@@ -1550,18 +1553,22 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
         .unwrap_or_else(|| entry.value.to_string());
     match entry.type_name.as_str() {
         "TIMESTAMP_TZ" => {
-            let (nanos, encoded) = text.split_once(' ').ok_or_else(|| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
-            let nanos = nanos.parse::<i64>().map_err(|_| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
-            let encoded = encoded.parse::<i64>().map_err(|_| {
-                EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
-            })?;
+            let (nanos, encoded) = text
+                .split_once(' ')
+                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let nanos = nanos
+                .parse::<i64>()
+                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let encoded = encoded
+                .parse::<i64>()
+                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+            let offset = encoded
+                .checked_sub(1440)
+                .and_then(|offset| i32::try_from(offset).ok())
+                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
             Ok((
                 instant_literal(nanos.div_euclid(1_000)),
-                offset_literal((encoded - 1440) as i32),
+                offset_literal(offset),
             ))
         }
         "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {
@@ -1569,7 +1576,7 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
             // microseconds, which is what the value is stored as.
             let nanos = text
                 .parse::<i64>()
-                .map_err(|_| EmulatorError::Sql(format!("invalid timestamp binding '{text}'")))?;
+                .map_err(|_| bind_value_error(&entry.type_name, &entry.value))?;
             let micros = nanos.div_euclid(1_000);
             Ok((
                 instant_literal(micros),
