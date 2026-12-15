@@ -708,6 +708,29 @@ is what makes the resolved precision Snowflake's: `THEN 1 … ELSE 2.5` is
 branch that is a *column* contributes its declared type, so a `NUMBER(5,2)`
 beside an integer is still `NUMBER(5,2)`.
 
+### 4.11 `GREATEST`/`LEAST` and the `_IGNORE_NULLS` forms
+
+`GREATEST` and `LEAST` return `NULL` when any argument is `NULL`, while
+`GREATEST_IGNORE_NULLS` and `LEAST_IGNORE_NULLS` skip `NULL` arguments and
+return `NULL` only when every argument is `NULL`. They are Snowflake UDFs
+(`engine/conditional_udf.rs`), not DataFusion's built-ins, whose NULL sorts
+smallest and is therefore skipped.
+
+The first non-`NULL` argument determines the result type. A numeric first
+argument widens across every numeric argument: `FLOAT` wins over fixed point and
+fixed-point precision/scale merge, so `GREATEST(1, 3.5)` is `NUMBER(2,1)`,
+`GREATEST(1, 3::INTEGER)` is `NUMBER(38,0)` and `GREATEST(1, 2.5::FLOAT)` is
+`FLOAT`. A non-numeric first argument keeps its own type and converts the
+others, so `GREATEST('b', 3)` is the text `b` and `LEAST('b', 3)` is the text
+`3`. `SYSTEM$TYPEOF` reports the declared result accordingly, and an
+incompatible pair such as `GREATEST(1, TRUE)` is rejected by a message naming the
+SQL function.
+
+A semi-structured argument switches the call to the `VARIANT` path, which
+compares JSON values in Snowflake's VARIANT order (`docs/semi-structured-types.md`
+§6): numbers numerically, and types by the rank `BOOLEAN < NUMBER < VARCHAR <
+OBJECT < ARRAY < NULL_VALUE`.
+
 ---
 
 

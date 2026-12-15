@@ -675,6 +675,7 @@ impl BoolVisitor<'_> {
                 .and_then(|ident| {
                     super::json_udf::function_type(&ident.value)
                         .or_else(|| super::array_udf::function_type(&ident.value))
+                        .or_else(|| super::conditional_udf::function_type(&ident.value))
                 })
                 .filter(|snowflake_type| {
                     matches!(

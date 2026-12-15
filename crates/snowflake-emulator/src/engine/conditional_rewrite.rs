@@ -1,6 +1,6 @@
 //! The conditional expressions whose result type Snowflake resolves and
-//! DataFusion does not: `COALESCE`, `ZEROIFNULL`/`NULLIFZERO`, and a `CASE` over
-//! a semi-structured value.
+//! DataFusion does not: `COALESCE`, `ZEROIFNULL`/`NULLIFZERO`, the
+//! `GREATEST`/`LEAST` families, and a `CASE` over a semi-structured value.
 //!
 //! Two conversions, at two points of the pipeline, because each reads the
 //! statement in a different form.
@@ -52,6 +52,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::array_udf;
 use super::ast_helpers::{call_arguments, function_expr};
+use super::conditional_udf::GreatestFunction;
 use super::json_rewrite::{self, JsonContext};
 use super::json_udf;
 use super::str_udf;
@@ -113,6 +114,15 @@ impl VisitorMut for Conditional {
                         Expr::Value(Value::Null.into()),
                         value.clone(),
                     );
+                }
+            }
+            // `GREATEST`/`LEAST` reach DataFusion's built-ins, whose NULL sorts
+            // smallest instead of poisoning the result. Rename both plain and
+            // `_IGNORE_NULLS` names onto the Snowflake UDFs; the JSON pass turns
+            // a semi-structured call into the VARIANT form.
+            "greatest" | "greatest_ignore_nulls" | "least" | "least_ignore_nulls" => {
+                if let Some(function) = GreatestFunction::from_sql_name(&name) {
+                    *expr = function_expr(function.name(), arguments);
                 }
             }
             _ => {}
@@ -440,6 +450,7 @@ fn function_kind(function: &Function) -> Option<Kind> {
         .map(|ident| ident.value.to_ascii_lowercase())?;
     let snowflake_type = json_udf::function_type(&name)
         .or_else(|| array_udf::function_type(&name))
+        .or_else(|| super::conditional_udf::function_type(&name))
         .or_else(|| str_udf::function_type(&name))?;
     Some(kind_of_type(&snowflake_type))
 }

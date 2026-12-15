@@ -801,3 +801,220 @@ async fn ctas_keeps_the_ddl_default_for_computed_text_expressions() {
         ]
     );
 }
+
+#[tokio::test]
+async fn greatest_and_least_poison_on_null_and_ignore_them_only_in_the_named_forms() {
+    let mut harness = Harness::new().await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT GREATEST(1, NULL, 3), LEAST(1, NULL, 3)", &["", ""]),
+            ("SELECT GREATEST(NULL, 3), LEAST(NULL, 3)", &["", ""]),
+            (
+                "SELECT GREATEST_IGNORE_NULLS(1, NULL, 3), LEAST_IGNORE_NULLS(1, NULL, 3)",
+                &["3", "1"],
+            ),
+            (
+                "SELECT GREATEST_IGNORE_NULLS(NULL, 3), LEAST_IGNORE_NULLS(NULL, 3)",
+                &["3", "3"],
+            ),
+            (
+                "SELECT GREATEST_IGNORE_NULLS(1, 3, 2), LEAST_IGNORE_NULLS(1, 3, 2)",
+                &["3", "1"],
+            ),
+            (
+                "SELECT GREATEST(NULL, NULL), GREATEST_IGNORE_NULLS(NULL, NULL), \
+                 LEAST(NULL, NULL), LEAST_IGNORE_NULLS(NULL, NULL)",
+                &["", "", "", ""],
+            ),
+            // One argument is the value itself, and so is its NULL.
+            ("SELECT GREATEST(7), LEAST(7)", &["7", "7"]),
+            ("SELECT GREATEST(NULL), LEAST(NULL)", &["", ""]),
+            ("SELECT GREATEST(-1, -2), LEAST(-3, 2)", &["-1", "-3"]),
+            // Unicode follows code point order, not ASCII-ish locale order.
+            (
+                "SELECT GREATEST('é', 'e', 'z'), LEAST('é', 'e', 'z')",
+                &["é", "e"],
+            ),
+        ],
+    )
+    .await;
+
+    harness
+        .exec("CREATE OR REPLACE TABLE greatest_nums (id INTEGER, a INTEGER, b INTEGER, c INTEGER)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO greatest_nums VALUES \
+             (1, 1, 2, 3), (2, 1, NULL, 3), (3, NULL, NULL, NULL)",
+        )
+        .await;
+    check_rows(
+        &mut harness,
+        &[
+            (
+                "SELECT id, GREATEST(a, b, c), LEAST(a, b, c), \
+                        GREATEST_IGNORE_NULLS(a, b, c), LEAST_IGNORE_NULLS(a, b, c) \
+                 FROM greatest_nums ORDER BY id",
+                &[
+                    &["1", "3", "1", "3", "1"],
+                    &["2", "", "", "3", "1"],
+                    &["3", "", "", "", ""],
+                ],
+            ),
+            (
+                "SELECT id, GREATEST(1, 3), GREATEST(a, 5) FROM greatest_nums ORDER BY id",
+                &[&["1", "3", "5"], &["2", "3", "5"], &["3", "3", ""]],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn greatest_and_least_widen_numeric_arguments_and_keep_the_first_type() {
+    let mut harness = Harness::new().await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT GREATEST(1, 3), LEAST(1, 3)", &["3", "1"]),
+            ("SELECT GREATEST(1, 3.5), LEAST(1, 3.5)", &["3.5", "1.0"]),
+            (
+                "SELECT GREATEST(1, 3::INTEGER), LEAST(1, 3::INTEGER)",
+                &["3", "1"],
+            ),
+            // A FLOAT anywhere widens the result to FLOAT.
+            (
+                "SELECT GREATEST(1, 2.5::FLOAT), LEAST(1, 2.5::FLOAT)",
+                &["2.5", "1.0"],
+            ),
+            // The first argument decides a non-numeric result, so the number
+            // is converted to text instead of the text failing as a number.
+            ("SELECT GREATEST('b', 3), LEAST('b', 3)", &["b", "3"]),
+            // A NULL first argument contributes no type, so the first real
+            // argument still decides it.
+            (
+                "SELECT GREATEST_IGNORE_NULLS(NULL, 3), LEAST_IGNORE_NULLS(NULL, 3)",
+                &["3", "3"],
+            ),
+            ("SELECT GREATEST(1, 3.5), LEAST(1, 3.5)", &["3.5", "1.0"]),
+        ],
+    )
+    .await;
+
+    let widened = harness.exec("SELECT GREATEST(1, 3.5)").await;
+    let column = &widened.columns[0];
+    assert_eq!(
+        (column.wire_type.as_str(), column.precision, column.scale),
+        ("fixed", Some(2), 1)
+    );
+
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(1, 3))",
+                &["NUMBER(1,0)[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(1, 3.5))",
+                &["NUMBER(2,1)[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(1, 3::INTEGER))",
+                &["NUMBER(38,0)[SB1]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(1, 2.5::FLOAT))",
+                &["FLOAT[DOUBLE]"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST_IGNORE_NULLS(NULL, 3))",
+                &["NUMBER(1,0)[SB1]"],
+            ),
+        ],
+    )
+    .await;
+
+    let error = harness
+        .try_exec("SELECT GREATEST(1, TRUE)")
+        .await
+        .expect_err("a numeric first argument rejects a boolean");
+    assert!(
+        error.to_string().contains("GREATEST"),
+        "error should name the SQL function: {error}"
+    );
+}
+
+#[tokio::test]
+async fn greatest_and_least_order_variant_arguments_by_variant_rank() {
+    let mut harness = Harness::new().await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT GREATEST(PARSE_JSON('2'), PARSE_JSON('10')), \
+                        LEAST(PARSE_JSON('2'), PARSE_JSON('10'))",
+                &["10", "2"],
+            ),
+            // VARCHAR outranks NUMBER, and JSON null sorts last.
+            (
+                "SELECT GREATEST(PARSE_JSON('\"z\"'), PARSE_JSON('2')), \
+                        LEAST(PARSE_JSON('\"z\"'), PARSE_JSON('2'))",
+                &["\"z\"", "2"],
+            ),
+            (
+                "SELECT GREATEST(PARSE_JSON('null'), PARSE_JSON('1')), \
+                        LEAST(PARSE_JSON('null'), PARSE_JSON('1'))",
+                &["null", "1"],
+            ),
+            // Arrays compare element by element; a shorter prefix is smaller.
+            (
+                "SELECT GREATEST(PARSE_JSON('[1]'), PARSE_JSON('[1,2]')), \
+                        LEAST(PARSE_JSON('[1]'), PARSE_JSON('[1,2]'))",
+                &["[\n  1,\n  2\n]", "[\n  1\n]"],
+            ),
+            // A SQL argument is wrapped as JSON and compared in the same order.
+            (
+                "SELECT GREATEST(PARSE_JSON('2'), 10), GREATEST(10, PARSE_JSON('2'))",
+                &["10", "10"],
+            ),
+            (
+                "SELECT GREATEST(PARSE_JSON('2'), NULL), \
+                        GREATEST_IGNORE_NULLS(PARSE_JSON('2'), NULL)",
+                &["", "2"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(PARSE_JSON('2'), PARSE_JSON('10')))",
+                &["VARIANT[LOB]"],
+            ),
+        ],
+    )
+    .await;
+
+    harness
+        .exec("CREATE OR REPLACE TABLE variant_greatest (id INTEGER, a VARIANT, b VARIANT)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO variant_greatest \
+             SELECT 1, PARSE_JSON('2'), PARSE_JSON('10') \
+             UNION ALL SELECT 2, PARSE_JSON('\"z\"'), PARSE_JSON('2') \
+             UNION ALL SELECT 3, NULL, PARSE_JSON('5')",
+        )
+        .await;
+    check_rows(
+        &mut harness,
+        &[(
+            "SELECT id, GREATEST(a, b), LEAST(a, b), \
+                    GREATEST_IGNORE_NULLS(a, b), LEAST_IGNORE_NULLS(a, b) \
+             FROM variant_greatest ORDER BY id",
+            &[
+                &["1", "10", "2", "10", "2"],
+                &["2", "\"z\"", "2", "\"z\"", "2"],
+                &["3", "", "", "5", "5"],
+            ],
+        )],
+    )
+    .await;
+}
