@@ -12,8 +12,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    CharacterLength, DataType, ExactNumberInfo, Expr, Statement, Value as SqlValue, VisitMut,
-    VisitorMut,
+    BinaryLength, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Statement,
+    Value as SqlValue, VisitMut, VisitorMut,
 };
 
 use super::ast_helpers;
@@ -80,6 +80,31 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 _ => Some(text),
             }
         }
+        // `CAST(x AS BINARY[ (n) ])` / `x::BINARY` is the documented binary
+        // input conversion (default format HEX), which lives behind
+        // `TO_BINARY`; DataFusion cannot plan the SQL type `BINARY` at all.
+        // A length target is guarded like a `BINARY(n)` column write, and the
+        // guard keeps the declared length so metadata still says `BINARY(n)`.
+        // `TRY_CAST` to BINARY is tracked separately and left untouched here.
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type,
+            ..
+        } if binary_cast_length(data_type).is_some() => {
+            let conversion =
+                ast_helpers::function_expr("sf_str_to_binary", vec![(**inner).clone()]);
+            match binary_cast_length(data_type) {
+                Some(Some(length)) => Some(ast_helpers::function_expr(
+                    "sf_str_check_binary_length",
+                    vec![
+                        conversion,
+                        Expr::Value(SqlValue::Number(length.to_string(), false).into()),
+                    ],
+                )),
+                _ => Some(conversion),
+            }
+        }
         // Snowflake's FLOAT is IEEE 754 double precision, whatever the spelling
         // (`FLOAT`, `FLOAT4`, `FLOAT8`, `REAL`, `DOUBLE PRECISION`); DataFusion
         // plans a bare `FLOAT` keyword as `Float32`, which loses digits
@@ -135,6 +160,21 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 format: None,
                 array: false,
             })
+        }
+        _ => None,
+    }
+}
+
+/// The declared length of a `BINARY`/`VARBINARY` cast target, or `None` when the
+/// type is not a binary target.
+fn binary_cast_length(data_type: &DataType) -> Option<Option<u64>> {
+    match data_type {
+        DataType::Binary(length) => Some(*length),
+        DataType::Varbinary(None) => Some(None),
+        DataType::Varbinary(Some(BinaryLength::Max)) => Some(None),
+        DataType::Varbinary(Some(BinaryLength::IntegerLength { length })) => Some(Some(*length)),
+        DataType::Custom(name, arguments) if is_binary_name(name) => {
+            Some(arguments.first().and_then(|argument| argument.parse().ok()))
         }
         _ => None,
     }
@@ -266,6 +306,18 @@ fn is_char_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
         })
 }
 
+fn is_binary_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
+    name.0
+        .last()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|ident| {
+            matches!(
+                ident.value.to_ascii_uppercase().as_str(),
+                "BINARY" | "VARBINARY"
+            )
+        })
+}
+
 /// `(precision, scale)` for `NUMBER`, with Snowflake's defaults.
 fn number_arguments(arguments: &[String]) -> Option<(u64, i64)> {
     match arguments {
@@ -381,6 +433,31 @@ mod tests {
         assert_eq!(
             rewrite("SELECT CAST(a AS VARCHAR(5)) FROM t"),
             "SELECT sf_str_check_length(sf_str_cast_text(a), 5) FROM t"
+        );
+    }
+
+    #[test]
+    fn binary_casts_route_through_the_binary_function() {
+        assert_eq!(
+            rewrite("SELECT CAST(a AS BINARY) FROM t"),
+            "SELECT sf_str_to_binary(a) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT a::VARBINARY FROM t"),
+            "SELECT sf_str_to_binary(a) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS BINARY(4)) FROM t"),
+            "SELECT sf_str_check_binary_length(sf_str_to_binary(a), 4) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(NULL AS BINARY(2)) FROM t"),
+            "SELECT sf_str_check_binary_length(sf_str_to_binary(NULL), 2) FROM t"
+        );
+        // TRY_CAST is the other task's path; do not silently claim it here.
+        assert_eq!(
+            rewrite("SELECT TRY_CAST(a AS BINARY) FROM t"),
+            "SELECT TRY_CAST(a AS BINARY) FROM t"
         );
     }
 

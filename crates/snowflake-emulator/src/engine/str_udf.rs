@@ -86,6 +86,9 @@ pub enum StrFunction {
     /// Internal: the `TRY_CAST` spelling of [`StrFunction::CheckLength`], which
     /// answers NULL instead of raising when the value is too long.
     TryCheckLength,
+    /// Internal: validates a `BINARY(n)` cast target and passes the value
+    /// through, raising Snowflake's overlong-binary error.
+    CheckBinaryLength,
     /// Internal: `CAST(x AS VARCHAR)`, which renders a FLOAT the way Snowflake
     /// prints doubles rather than the way Arrow does.
     CastText,
@@ -126,6 +129,7 @@ impl StrFunction {
             Self::ArrayToString => "sf_str_array_to_string",
             Self::CheckLength => "sf_str_check_length",
             Self::TryCheckLength => "sf_str_try_check_length",
+            Self::CheckBinaryLength => "sf_str_check_binary_length",
             Self::CastText => "sf_str_cast_text",
             Self::ToChar => "sf_str_to_char",
             Self::ToBinary => "sf_str_to_binary",
@@ -163,6 +167,7 @@ impl StrFunction {
             "sf_str_array_to_string" => Self::ArrayToString,
             "sf_str_check_length" => Self::CheckLength,
             "sf_str_try_check_length" => Self::TryCheckLength,
+            "sf_str_check_binary_length" => Self::CheckBinaryLength,
             "sf_str_cast_text" => Self::CastText,
             "sf_str_to_char" => Self::ToChar,
             "sf_str_to_binary" => Self::ToBinary,
@@ -203,6 +208,7 @@ impl StrFunction {
             Self::ArrayToString => (2, Some(2)),
             // value, declared length
             Self::CheckLength | Self::TryCheckLength => (2, Some(2)),
+            Self::CheckBinaryLength => (2, Some(2)),
             Self::CastText => (1, Some(1)),
             // value[, format]
             Self::ToChar => (1, Some(2)),
@@ -239,7 +245,9 @@ impl ScalarUDFImpl for StrUdf {
             StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
                 DataType::Utf8
             }
-            StrFunction::ToBinary | StrFunction::TryToBinary => DataType::Binary,
+            StrFunction::ToBinary | StrFunction::TryToBinary | StrFunction::CheckBinaryLength => {
+                DataType::Binary
+            }
             // `CAST(x AS VARCHAR)`: text for every input, but a FLOAT renders with
             // Snowflake's double format rather than Arrow's.
             StrFunction::CastText => DataType::Utf8,
@@ -719,6 +727,16 @@ impl ScalarUDFImpl for StrUdf {
                 Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
             }
             StrFunction::ToBinary | StrFunction::TryToBinary => {
+                // `CAST(b AS BINARY)` over an already-binary value is the
+                // identity; the SQL type name itself has no Arrow planner
+                // mapping, so it reaches this UDF through `cast_rewrite`.
+                if matches!(
+                    arrays[0].data_type(),
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                ) {
+                    let values = datafusion::arrow::compute::cast(&arrays[0], &DataType::Binary)?;
+                    return Ok(ColumnarValue::Array(values));
+                }
                 let values = text_column(&arrays[0])?;
                 let formats = opt_text_column(&arrays, 1)?;
                 let tolerated = self.function == StrFunction::TryToBinary;
@@ -733,27 +751,38 @@ impl ScalarUDFImpl for StrUdf {
                         output.push(None);
                         continue;
                     };
-                    let decoded = match format.to_ascii_uppercase().as_str() {
-                        // `HEX` is Snowflake's default binary input format.
-                        "HEX" => hex::decode(value)
-                            .map_err(|error| format!("invalid hexadecimal input: {error}")),
-                        "BASE64" => {
-                            use base64::Engine as _;
-                            base64::engine::general_purpose::STANDARD.decode(value.as_bytes())
-                        }
-                        .map_err(|error| format!("invalid base64 input: {error}")),
-                        "UTF-8" | "UTF8" => Ok(value.as_bytes().to_vec()),
-                        other => Err(format!(
-                            "'{other}' is not a supported binary format; expected HEX, BASE64 or UTF-8"
-                        )),
-                    };
+                    let decoded: std::result::Result<Vec<u8>, crate::error::EmulatorError> =
+                        match format.to_ascii_uppercase().as_str() {
+                            // `HEX` is Snowflake's default binary input format;
+                            // whitespace is ignored and every decode failure
+                            // reports Snowflake's illegal-hex message.
+                            "HEX" => decode_hex(value),
+                            "BASE64" => {
+                                use base64::Engine as _;
+                                let compact: String = value
+                                    .chars()
+                                    .filter(|character| !character.is_ascii_whitespace())
+                                    .collect();
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(compact.as_bytes())
+                                    .map_err(|error| {
+                                        crate::error::EmulatorError::Sql(format!(
+                                            "invalid base64 input: {error}"
+                                        ))
+                                    })
+                            }
+                            "UTF-8" | "UTF8" => Ok(value.as_bytes().to_vec()),
+                            other => Err(crate::error::EmulatorError::Sql(format!(
+                                "'{other}' is not a supported binary format; expected HEX, BASE64 or UTF-8"
+                            ))),
+                        };
                     match decoded {
                         Ok(bytes) => output.push(Some(bytes)),
                         Err(error) if tolerated => {
                             let _ = error;
                             output.push(None);
                         }
-                        Err(error) => return Err(DataFusionError::Execution(error)),
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 let borrowed: Vec<Option<&[u8]>> =
@@ -867,6 +896,49 @@ impl ScalarUDFImpl for StrUdf {
                 }
                 text_output(output, &arrays[0])
             }
+            StrFunction::CheckBinaryLength => {
+                let limits = int_column(&arrays[1])?;
+                let cast = if matches!(arrays[0].data_type(), DataType::Null) {
+                    None
+                } else {
+                    Some(datafusion::arrow::compute::cast(
+                        &arrays[0],
+                        &DataType::Binary,
+                    )?)
+                };
+                let values = match &cast {
+                    Some(values) => Some(
+                        values
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+                            .ok_or_else(|| type_error(&arrays[0]))?,
+                    ),
+                    None => None,
+                };
+                let mut output: Vec<Option<Vec<u8>>> = Vec::with_capacity(length);
+                for row in 0..length {
+                    let Some(bytes) =
+                        values.and_then(|values| (!values.is_null(row)).then(|| values.value(row)))
+                    else {
+                        output.push(None);
+                        continue;
+                    };
+                    if let Some(limit) = limits.value(row) {
+                        let limit = limit.max(0) as usize;
+                        if bytes.len() > limit {
+                            return Err(
+                                crate::error::EmulatorError::BinaryTooLong(limit as u64).into()
+                            );
+                        }
+                    }
+                    output.push(Some(bytes.to_vec()));
+                }
+                let borrowed: Vec<Option<&[u8]>> =
+                    output.iter().map(|value| value.as_deref()).collect();
+                Ok(ColumnarValue::Array(Arc::new(
+                    datafusion::arrow::array::BinaryArray::from(borrowed),
+                )))
+            }
             StrFunction::ArrayToString => super::str_split::array_to_string(&arrays, length),
             StrFunction::Space => {
                 let counts = int_column(&arrays[0])?;
@@ -893,6 +965,17 @@ impl ScalarUDFImpl for StrUdf {
             }
         }
     }
+}
+
+/// Decode Snowflake's HEX format: whitespace between pairs is ignored and a
+/// malformed/odd-length string is `100115`.
+fn decode_hex(value: &str) -> std::result::Result<Vec<u8>, crate::error::EmulatorError> {
+    let compact: String = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    hex::decode(compact)
+        .map_err(|_| crate::error::EmulatorError::IllegalHexValue(value.to_string()))
 }
 
 /// Keep the offending value in the message bounded.
@@ -1489,6 +1572,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::ArrayToString,
         StrFunction::CheckLength,
         StrFunction::TryCheckLength,
+        StrFunction::CheckBinaryLength,
         StrFunction::CastText,
         StrFunction::ToChar,
         StrFunction::ToBinary,
@@ -1614,7 +1698,7 @@ pub fn function_type(name: &str) -> Option<SnowflakeType> {
         // them TEXT made the wire metadata lie twice over - a `binary` column was
         // reported as `text`, and the text branch of the rowset encoder then
         // rendered the array's `Debug` output (`BinaryArray[…]`) as the cell.
-        StrFunction::ToBinary | StrFunction::TryToBinary => {
+        StrFunction::ToBinary | StrFunction::TryToBinary | StrFunction::CheckBinaryLength => {
             Some(SnowflakeType::Binary { length: None })
         }
         _ => Some(SnowflakeType::Text { length: None }),

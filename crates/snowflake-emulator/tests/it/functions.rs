@@ -1036,6 +1036,7 @@ async fn variant_number_has_no_date_reading() {
 /// `test_to_binary` from `test_string_functions.py`.
 const TO_BINARY_CASES: &[(&str, &str)] = &[
     ("SELECT HEX_ENCODE(TO_BINARY('414243'))", "414243"),
+    ("SELECT HEX_ENCODE(TO_BINARY('41 42'))", "4142"),
     ("SELECT HEX_ENCODE(TO_BINARY('QUJD', 'BASE64'))", "414243"),
     ("SELECT HEX_ENCODE(TO_BINARY('abc', 'UTF-8'))", "616263"),
     ("SELECT TRY_TO_BINARY('zz', 'HEX')", ""),
@@ -1045,6 +1046,62 @@ const TO_BINARY_CASES: &[(&str, &str)] = &[
 async fn to_binary() {
     let mut harness = harness().await;
     check(&mut harness, TO_BINARY_CASES).await;
+}
+
+/// A cast to BINARY is the `TO_BINARY` conversion, and a `BINARY(n)` target
+/// keeps its declared length and rejects an overlong value.
+const CAST_BINARY_CASES: &[(&str, &str)] = &[
+    ("SELECT TO_VARCHAR(CAST('AB' AS BINARY))", "AB"),
+    ("SELECT TO_VARCHAR(CAST('41 42' AS BINARY))", "4142"),
+    ("SELECT TO_VARCHAR(CAST('41 42' AS VARBINARY))", "4142"),
+    ("SELECT TO_VARCHAR(CAST(TO_BINARY('AB') AS BINARY))", "AB"),
+    ("SELECT CAST(NULL AS BINARY) IS NULL", "true"),
+    ("SELECT CAST(NULL AS BINARY(2)) IS NULL", "true"),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS BINARY))",
+        "BINARY(8388608)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS BINARY(2)))",
+        "BINARY(2)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST('AB' AS BINARY))",
+        "BINARY(8388608)[LOB]",
+    ),
+];
+
+#[tokio::test]
+async fn cast_to_binary_uses_the_binary_input_format() {
+    let mut harness = harness().await;
+    check(&mut harness, CAST_BINARY_CASES).await;
+    for (sql, code, message) in [
+        (
+            "SELECT CAST('abc' AS BINARY)",
+            "100115",
+            "The following string is not a legal hex-encoded value: 'abc'",
+        ),
+        (
+            "SELECT TO_BINARY('HELP')",
+            "100115",
+            "The following string is not a legal hex-encoded value: 'HELP'",
+        ),
+        (
+            "SELECT CAST('414243' AS BINARY(1))",
+            "100145",
+            "Binary value is too long. Maximum size is 1 bytes.",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+    let result = harness.exec("SELECT CAST(NULL AS BINARY(2)) AS b").await;
+    assert_eq!(result.columns[0].wire_type, "binary");
+    assert_eq!(result.columns[0].length, Some(2));
 }
 
 /// `test_conditional_functions` from `test_string_functions.py`.

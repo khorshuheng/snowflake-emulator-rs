@@ -341,6 +341,13 @@ the session's `BINARY_OUTPUT_FORMAT`, for the reason
 `docs/date-time-functions.md` §"Format parameters" gives for the date/time
 defaults.
 
+`CAST(x AS BINARY)` and `x::VARBINARY` route through the same conversion:
+`cast_rewrite` lowers the cast to `sf_str_to_binary` (so `CAST(NULL AS BINARY)`
+and an already-binary operand pass through), `HEX` input ignores whitespace and
+malformed text answers `100115 (22000)`, and a `BINARY(n)` target adds
+`sf_str_check_binary_length`, which keeps the declared length for metadata and
+raises `100145 (22000)` when the bytes are longer than `n`.
+
 `VARCHAR(n)` is retained as metadata but not enforced on a cast —
 `validate_text_length` only rejects `n > 134_217_728`. Snowflake raises error
 100078 on overflow, never truncates, and `CHAR(n)` is *not* space-padded

@@ -51,6 +51,12 @@ pub enum EmulatorError {
     FunctionReturnType { declared: String, actual: String },
     #[error("String '{value}' is too long and would be truncated")]
     TextTooLong { value: String },
+    /// `100115 (22000)`: a text value that is not a legal hex-encoded binary.
+    #[error("The following string is not a legal hex-encoded value: '{0}'")]
+    IllegalHexValue(String),
+    /// `100145 (22000)`: a BINARY value longer than the target `BINARY(n)`.
+    #[error("Binary value is too long. Maximum size is {0} bytes.")]
+    BinaryTooLong(u64),
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
     /// `100138 (22007)`: a numeric output format model that is malformed, too
@@ -404,6 +410,7 @@ impl EmulatorError {
             Self::FunctionReturnType { .. } => "42601",
             // Live Snowflake reports the length error as `100078 (22000)`.
             Self::TextTooLong { .. } => "22000",
+            Self::IllegalHexValue(_) | Self::BinaryTooLong(_) => "22000",
             Self::DataFusion(error) if is_too_long(error) => "22000",
             Self::Unsupported(_) | Self::StatementCount { .. } => "0A000",
             Self::NumberOutOfRange(_) => "22003",
@@ -463,6 +470,9 @@ impl EmulatorError {
             Self::FunctionReturnType { .. } => "090207",
             // Snowflake's "String is too long and would be truncated" code.
             Self::TextTooLong { .. } => "100078",
+            // Snowflake's illegal-hex and overlong-BINARY codes.
+            Self::IllegalHexValue(_) => "100115",
+            Self::BinaryTooLong(_) => "100145",
             // The limit is enforced inside a UDF, so the error arrives wrapped in
             // a DataFusion/Delta error; recognise it rather than losing the code.
             Self::DataFusion(error) if is_too_long(error) => "100078",
@@ -588,6 +598,8 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::UnsupportedTryCast { .. }
                     | Self::VariantCast { .. }
                     | Self::TextTooLong { .. }
+                    | Self::IllegalHexValue(_)
+                    | Self::BinaryTooLong(_)
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)
                     | Self::OutputFormatModel { .. }

@@ -508,6 +508,20 @@ impl Engine {
                         },
                     ));
                 }
+                // The `BINARY(n)` guard is the binary twin of the text guard:
+                // it keeps the declared length for the result metadata while
+                // the UDF raises on an overlong value.
+                if name == "sf_str_check_binary_length"
+                    && let Some(LogicalExpr::Literal(ScalarValue::Int64(Some(limit)), _)) =
+                        function.args.get(1)
+                {
+                    return Some(DeclaredColumn::new(
+                        name,
+                        SnowflakeType::Binary {
+                            length: Some(u64::try_from(*limit).unwrap_or_default().max(1)),
+                        },
+                    ));
+                }
                 // A variant `NUMBER(p,s)` cast carries its precision and scale
                 // in the two literal arguments the JSON rewriter appended.
                 if matches!(name, "sf_cast_decimal" | "sf_try_cast_decimal")
