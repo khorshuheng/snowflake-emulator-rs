@@ -48,6 +48,7 @@ mod casing;
 mod cast_rewrite;
 mod common_types;
 mod conditional_rewrite;
+mod conditional_udf;
 mod context_rewrite;
 mod copy_into;
 mod correlated_rewrite;

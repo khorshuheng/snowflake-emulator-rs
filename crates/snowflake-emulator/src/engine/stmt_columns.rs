@@ -604,9 +604,32 @@ impl Engine {
                 {
                     return Some(DeclaredColumn::new(name.to_string(), snowflake_type));
                 }
+                // `GREATEST`/`LEAST` declare their result from the argument
+                // types (the first non-NULL type, with numeric widening), which
+                // the Arrow types alone cannot spell after literal typing.
+                if let Some(rule) = conditional_udf::GreatestFunction::from_udf_name(name) {
+                    let mut arguments = Vec::with_capacity(function.args.len());
+                    for argument in &function.args {
+                        if matches!(argument, LogicalExpr::Literal(ScalarValue::Null, _)) {
+                            arguments.push(conditional_udf::DeclaredArg::Null);
+                        } else if let Some(declared) =
+                            Box::pin(self.declared_expression(session, argument)).await
+                        {
+                            arguments
+                                .push(conditional_udf::DeclaredArg::Known(declared.snowflake_type));
+                        } else {
+                            arguments.push(conditional_udf::DeclaredArg::Unknown);
+                        }
+                    }
+                    if let Some(snowflake_type) = conditional_udf::declared_type(rule, &arguments) {
+                        return Some(DeclaredColumn::new(name.to_string(), snowflake_type));
+                    }
+                    return None;
+                }
                 agg_sketch::aggregate_type(name)
                     .or_else(|| json_udf::function_type(name))
                     .or_else(|| array_udf::function_type(name))
+                    .or_else(|| conditional_udf::function_type(name))
                     .or_else(|| str_udf::function_type(name))
                     .or_else(|| dt_function_type(name, &function.args))
                     .or_else(|| str_codec::function_type(name))

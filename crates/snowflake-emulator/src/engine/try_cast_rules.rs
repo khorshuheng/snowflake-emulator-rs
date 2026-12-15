@@ -655,6 +655,7 @@ fn function_type(
     };
     if let Some(data_type) = json_udf::function_type(&name)
         .or_else(|| array_udf::function_type(&name))
+        .or_else(|| super::conditional_udf::function_type(&name))
         .or_else(|| dt_udf::function_type(&name))
         .or_else(|| str_udf::function_type(&name))
         .or_else(|| str_codec::function_type(&name))
@@ -664,6 +665,27 @@ fn function_type(
         return Source::Known(data_type);
     }
     let args = function_arguments(function);
+    if let Some(rule) = super::conditional_udf::GreatestFunction::from_sql_name(&name)
+        .or_else(|| super::conditional_udf::GreatestFunction::from_udf_name(&name))
+    {
+        let declared: Option<Vec<_>> = args.as_ref().map(|args| {
+            args.iter()
+                .map(|argument| match source_type(argument, context, mapping) {
+                    Source::Known(data_type) => {
+                        super::conditional_udf::DeclaredArg::Known(data_type)
+                    }
+                    Source::Null => super::conditional_udf::DeclaredArg::Null,
+                    Source::Unknown => super::conditional_udf::DeclaredArg::Unknown,
+                })
+                .collect()
+        });
+        if let Some(declared) = declared
+            && let Some(data_type) = super::conditional_udf::declared_type(rule, &declared)
+        {
+            return Source::Known(data_type);
+        }
+        return Source::Unknown;
+    }
     let argument_type = |index: usize| -> Option<Source> {
         args.as_ref()?
             .get(index)

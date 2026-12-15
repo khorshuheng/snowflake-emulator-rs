@@ -440,6 +440,27 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
                 .last()
                 .and_then(|part| part.as_ident())
                 .map(|ident| ident.value.clone())?;
+            // A `GREATEST`/`LEAST` call with a semi-structured argument compares
+            // JSON documents in Snowflake's VARIANT order, so the SQL arguments
+            // are wrapped as JSON and the call moves to the VARIANT UDF.
+            if let Some(target) = super::conditional_udf::GreatestFunction::variant_of_udf(&name)
+                && let Some(arguments) = super::ast_helpers::call_arguments(function)
+                && arguments
+                    .iter()
+                    .any(|argument| semi_structured_type(argument, context).is_some())
+            {
+                let wrapped = arguments
+                    .into_iter()
+                    .map(|argument| {
+                        if semi_structured_type(&argument, context).is_some() {
+                            argument
+                        } else {
+                            json_udf_expr("to_variant", vec![argument])
+                        }
+                    })
+                    .collect();
+                return Some(json_udf_expr(target, wrapped));
+            }
             // `TO_VARCHAR(variant[, format])` / `TO_CHAR(variant)` is the
             // value's *text* form, which is what `variant::VARCHAR` gives: a
             // JSON string loses its quotes and a JSON null is SQL NULL. Without
@@ -1284,6 +1305,7 @@ pub(crate) fn semi_structured_type(expr: &Expr, context: &JsonContext) -> Option
             .and_then(|ident| {
                 json_udf::function_type(&ident.value)
                     .or_else(|| array_udf::function_type(&ident.value))
+                    .or_else(|| super::conditional_udf::function_type(&ident.value))
             })
             .filter(is_semi_structured),
         _ => context.declared_type(expr),
