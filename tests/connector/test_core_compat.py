@@ -425,6 +425,23 @@ def test_numeric_literal_typing(connection):
     assert cursor.fetchall() == [(1e40,)]
 
 
+def test_random_is_a_fixed_19_0_integer_on_the_wire(connection):
+    """Live's `RANDOM()` is `fixed`, precision 19, scale 0, decoded as an int.
+
+    A seeded call repeats within one row; an unseeded call is still an int in
+    the signed 64-bit range rather than DataFusion's `[0,1)` FLOAT.
+    """
+    cursor = connection.cursor()
+    cursor.execute("SELECT RANDOM(), RANDOM(42), RANDOM(42)")
+    assert [(d.type_code, d.precision, d.scale) for d in cursor.description] == [
+        (0, 19, 0)
+    ] * 3
+    value, seeded, repeated = cursor.fetchall()[0]
+    assert all(isinstance(item, int) for item in (value, seeded, repeated))
+    assert -(2**63) <= value < 2**63
+    assert seeded == repeated
+
+
 def test_invalid_numeric_precision_rejected(connection):
     cursor = connection.cursor()
     for sql in (

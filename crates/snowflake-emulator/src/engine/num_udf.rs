@@ -11,11 +11,14 @@
 //! Arithmetic is done in `i256` so a 38-digit intermediate cannot overflow
 //! `i128`, then range-checked against the computed precision.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, Decimal128Array, Float64Array, StringArray,
+};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, i256};
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
@@ -29,6 +32,23 @@ use crate::error::EmulatorError;
 
 static VARIADIC: LazyLock<Signature> =
     LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
+
+/// `RANDOM` takes zero or one argument and is volatile: unseeded calls must
+/// differ per row, and a seeded call still differs per row (`functions/random`).
+static RANDOM_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+    Signature::one_of(
+        vec![
+            datafusion::logical_expr::TypeSignature::Nullary,
+            datafusion::logical_expr::TypeSignature::Any(1),
+            datafusion::logical_expr::TypeSignature::Any(2),
+        ],
+        Volatility::Volatile,
+    )
+});
+
+/// A 64-bit signed integer is `NUMBER(19,0)` on the wire, matching live's
+/// `cursor.description` precision of 19 for `RANDOM()`.
+const RANDOM_PRECISION: u8 = 19;
 
 /// The five Snowflake arithmetic operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1120,6 +1140,10 @@ pub(crate) fn function_type(name: &str) -> Option<crate::model::types::Snowflake
         | "try_to_decimal"
         | "try_to_numeric"
         | "as_number" => number(),
+        "sf_num_random" | "random" => SnowflakeType::Number {
+            precision: RANDOM_PRECISION,
+            scale: 0,
+        },
         "sf_num_square" | "sf_num_ln" | "sf_num_log" | "sf_num_normal" | "sf_num_uniform"
         | "square" | "ln" | "log" | "sqrt" | "cbrt" | "power" | "pow" | "exp" | "log10"
         | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh"
@@ -2100,11 +2124,14 @@ fn classify_variant_number(text: &str) -> Option<VariantNumber> {
     })
 }
 
-/// `NORMAL` and `UNIFORM`, seeded so a `gen` argument reproduces its sequence.
+/// `NORMAL`, `UNIFORM` and `RANDOM`, seeded so a `gen` argument reproduces its
+/// sequence. `RANDOM` returns a signed 64-bit integer; the other two generate
+/// FLOATs (and `UNIFORM` an integer when both bounds are integers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NumDataGen {
     Normal,
     Uniform,
+    Random,
 }
 
 impl NumDataGen {
@@ -2112,6 +2139,7 @@ impl NumDataGen {
         match self {
             Self::Normal => "sf_num_normal",
             Self::Uniform => "sf_num_uniform",
+            Self::Random => "sf_num_random",
         }
     }
 
@@ -2119,6 +2147,7 @@ impl NumDataGen {
         Some(match name {
             "NORMAL" => Self::Normal,
             "UNIFORM" => Self::Uniform,
+            "RANDOM" => Self::Random,
             _ => return Option::None,
         })
     }
@@ -2135,10 +2164,17 @@ impl ScalarUDFImpl for NumDataGenUdf {
     }
 
     fn signature(&self) -> &Signature {
-        &VARIADIC
+        if matches!(self.function, NumDataGen::Random) {
+            &RANDOM_SIGNATURE
+        } else {
+            &VARIADIC
+        }
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if matches!(self.function, NumDataGen::Random) {
+            return Ok(DataType::Decimal128(RANDOM_PRECISION, 0));
+        }
         // UNIFORM returns an integer when both bounds are integers.
         if matches!(self.function, NumDataGen::Uniform)
             && arg_types.len() >= 2
@@ -2150,6 +2186,9 @@ impl ScalarUDFImpl for NumDataGenUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if matches!(self.function, NumDataGen::Random) {
+            return invoke_random(args);
+        }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let length = args.number_rows;
         let first = float_values(&arrays[0])?;
@@ -2185,6 +2224,7 @@ impl ScalarUDFImpl for NumDataGenUdf {
                     first + unit * (second - first)
                 }
                 NumDataGen::Normal => first + second * generator.next_normal(),
+                NumDataGen::Random => unreachable!("RANDOM returns from invoke_random"),
             };
             values.push(None);
             floats.push(Some(value));
@@ -2197,6 +2237,184 @@ impl ScalarUDFImpl for NumDataGenUdf {
         }
         Ok(ColumnarValue::Array(Arc::new(Float64Array::from(floats))))
     }
+}
+
+/// Evaluate `RANDOM([seed])` as a signed 64-bit integer from splitmix64.
+///
+/// An unseeded call draws a fresh seed for every row; a seeded call derives the
+/// value from `(seed, row)`, so two calls with the same seed in one row agree
+/// while rows and repeated statement executions keep the same sequence.
+fn invoke_random(args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    let length = args.number_rows;
+    let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+    let seeds = arrays.first().map(random_seeds).transpose()?;
+    let row_numbers = arrays.get(1).map(random_seeds).transpose()?;
+    let mut values = Vec::with_capacity(length);
+    for index in 0..length {
+        let value = match &seeds {
+            Some(seeds) => {
+                let seed = seeds
+                    .get(index)
+                    .or_else(|| seeds.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("RANDOM seed column is empty".to_string())
+                    })?;
+                let row = row_numbers
+                    .as_ref()
+                    .and_then(|rows| rows.get(index).or_else(|| rows.first()).copied())
+                    .map(|row| row as u64)
+                    .unwrap_or(index as u64);
+                seeded_random(seed, row)
+            }
+            None => SplitMix64::new(fresh_random_seed()).next_u64() as i64,
+        };
+        values.push(Some(i128::from(value)));
+    }
+    let array = Decimal128Array::from(values)
+        .with_precision_and_scale(RANDOM_PRECISION, 0)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(ColumnarValue::Array(Arc::new(array)))
+}
+
+fn seeded_random(seed: i64, row: u64) -> i64 {
+    let mixed = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(row);
+    SplitMix64::new(mixed).next_u64() as i64
+}
+
+/// A counter seeded from the clock so a process never draws the same sequence
+/// twice, while distinct calls and rows inside one process cannot repeat.
+fn fresh_random_seed() -> u64 {
+    static FRESH_SEED: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        AtomicU64::new(nanos)
+    });
+    FRESH_SEED.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Convert the optional `RANDOM` seed argument to signed 64-bit integers.
+///
+/// A live account accepts any numeric seed or numeric text, rounds a fraction
+/// half away from zero, refuses NULL, and names a non-numeric argument's type;
+/// `functions/random` only states "integer" in prose.
+fn random_seeds(array: &ArrayRef) -> Result<Vec<i64>> {
+    let length = array.len();
+    let mut seeds = Vec::with_capacity(length);
+    match array.data_type() {
+        DataType::Null => Err(EmulatorError::RandomSeedNull.into()),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let values = cast(array, &DataType::Utf8)?;
+            let values = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| invalid_random_seed_type(array.data_type()))?;
+            for index in 0..length {
+                if values.is_null(index) {
+                    return Err(EmulatorError::RandomSeedNull.into());
+                }
+                seeds.push(parse_random_seed_text(values.value(index))?);
+            }
+            Ok(seeds)
+        }
+        DataType::Float32 | DataType::Float64 => {
+            let values = cast(array, &DataType::Float64)?;
+            let values = values.as_primitive::<Float64Type>();
+            for index in 0..length {
+                if values.is_null(index) {
+                    return Err(EmulatorError::RandomSeedNull.into());
+                }
+                seeds.push(float_seed(values.value(index))?);
+            }
+            Ok(seeds)
+        }
+        DataType::Decimal128(_, scale) => {
+            let values = array.as_primitive::<Decimal128Type>();
+            for index in 0..length {
+                if values.is_null(index) {
+                    return Err(EmulatorError::RandomSeedNull.into());
+                }
+                seeds.push(decimal_seed(values.value(index), i32::from(*scale))?);
+            }
+            Ok(seeds)
+        }
+        other if is_integer_type(other) => {
+            let (values, _) = decimal_values(array)?;
+            for value in values {
+                let value = value.ok_or(EmulatorError::RandomSeedNull)?;
+                seeds.push(
+                    i64::try_from(value)
+                        .map_err(|_| EmulatorError::InvalidNumber(value.to_string()))?,
+                );
+            }
+            Ok(seeds)
+        }
+        other => Err(invalid_random_seed_type(other).into()),
+    }
+}
+
+fn invalid_random_seed_type(data_type: &DataType) -> EmulatorError {
+    EmulatorError::InvalidArgumentTypes {
+        function: "RANDOM".to_string(),
+        types: format!(
+            "({})",
+            crate::model::types::snowflake_type_for_arrow(data_type).sql_type()
+        ),
+    }
+}
+
+fn parse_random_seed_text(text: &str) -> Result<i64> {
+    let text = text.trim();
+    match crate::engine::json_udf::parse_decimal_outcome(
+        text,
+        0,
+        crate::model::types::MAX_PRECISION,
+    ) {
+        crate::engine::json_udf::DecimalOutcome::Value(value) => {
+            i64::try_from(value).map_err(|_| EmulatorError::InvalidNumber(value.to_string()).into())
+        }
+        crate::engine::json_udf::DecimalOutcome::OutOfRange
+        | crate::engine::json_udf::DecimalOutcome::Unrecognized => {
+            Err(EmulatorError::InvalidNumber(text.to_string()).into())
+        }
+    }
+}
+
+fn decimal_seed(value: i128, scale: i32) -> Result<i64> {
+    let rounded = rescale_seed(value, scale)
+        .ok_or_else(|| EmulatorError::InvalidNumber(value.to_string()))?;
+    i64::try_from(rounded).map_err(|_| EmulatorError::InvalidNumber(rounded.to_string()).into())
+}
+
+fn rescale_seed(value: i128, scale: i32) -> Option<i128> {
+    if scale == 0 {
+        return Some(value);
+    }
+    if scale > 0 {
+        let divisor = 10i128.checked_pow(u32::try_from(scale).ok()?)?;
+        let half = divisor / 2;
+        let rounded = if value >= 0 {
+            value.checked_add(half)?
+        } else {
+            value.checked_sub(half)?
+        };
+        Some(rounded / divisor)
+    } else {
+        let factor = 10i128.checked_pow(u32::try_from(-scale).ok()?)?;
+        value.checked_mul(factor)
+    }
+}
+
+fn float_seed(value: f64) -> Result<i64> {
+    let rounded = value.round();
+    if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded >= 9223372036854775808.0 {
+        return Err(EmulatorError::InvalidNumber(value.to_string()).into());
+    }
+    Ok(rounded as i64)
 }
 
 /// A deterministic seed: the `gen` argument's bits, or an arbitrary value when
@@ -2265,7 +2483,7 @@ pub(crate) fn extra_udfs() -> Vec<ScalarUDF> {
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(NumVariantTypeUdf { function }));
-    let generators = [NumDataGen::Normal, NumDataGen::Uniform]
+    let generators = [NumDataGen::Normal, NumDataGen::Uniform, NumDataGen::Random]
         .into_iter()
         .map(|function| ScalarUDF::new_from_impl(NumDataGenUdf { function }));
     bits.chain(types).chain(generators).collect()

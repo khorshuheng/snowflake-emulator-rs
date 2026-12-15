@@ -31,8 +31,9 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Ident, Select,
-    SelectItem, Statement, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
+    BinaryOperator, CastKind, CeilFloorKind, DataType, ExactNumberInfo, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query, Select, SelectItem, Statement,
+    UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::engine::num_semantics::{self, PositionalNumber};
@@ -47,9 +48,131 @@ use crate::error::EmulatorError;
 pub(crate) fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     let mut visitor = NumVisitor::default();
     match statement.visit(&mut visitor) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => {}
+        ControlFlow::Break(error) => return Err(error),
     }
+    // A seeded `RANDOM(seed)` needs a row position that survives the executor's
+    // one-row batches (`TABLE(GENERATOR(...))` is a recursive CTE). Only the
+    // SELECT list and ORDER BY may carry a window function, so those positions
+    // get a hidden `ROW_NUMBER() OVER ()` argument; other clauses keep the UDF's
+    // batch row index. `ROW_NUMBER()` over nothing is a constant 1 for a query
+    // with no row source, which keeps `SELECT RANDOM(42)` one value.
+    let _ = statement.visit(&mut RandomRowNumbers);
+    Ok(())
+}
+
+struct RandomRowNumbers;
+
+impl VisitorMut for RandomRowNumbers {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        for item in &mut select.projection {
+            match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    inject_random_row_number(expr, true);
+                }
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        if let Some(order_by) = &mut query.order_by
+            && let datafusion::sql::sqlparser::ast::OrderByKind::Expressions(expressions) =
+                &mut order_by.kind
+        {
+            for expression in expressions {
+                inject_random_row_number(&mut expression.expr, true);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Visit one expression and add the hidden row-number argument to each seeded
+/// `sf_num_random(seed)` outside an aggregate or window call. Nested queries are
+/// skipped: the statement visitor reaches their own SELECT lists and ORDER BYs.
+fn inject_random_row_number(expr: &mut Expr, allow_window: bool) {
+    let mut visitor = InjectRandomRowNumbers {
+        allow_window: vec![allow_window],
+        query_depth: 0,
+    };
+    let _ = expr.visit(&mut visitor);
+}
+
+struct InjectRandomRowNumbers {
+    allow_window: Vec<bool>,
+    query_depth: usize,
+}
+
+impl VisitorMut for InjectRandomRowNumbers {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.query_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        let current = *self.allow_window.last().unwrap_or(&false);
+        let mut child = current;
+        if self.query_depth == 0
+            && let Expr::Function(function) = expr
+        {
+            let name = function.name.to_string().to_uppercase();
+            let is_window = function.over.is_some();
+            let is_aggregate = !is_window && super::select_rewrite::is_aggregate_name(&name);
+            if name == "SF_NUM_RANDOM"
+                && current
+                && !is_window
+                && !is_aggregate
+                && has_one_argument(function)
+                && let FunctionArguments::List(list) = &mut function.args
+            {
+                list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                    row_number_over_nothing(),
+                )));
+            }
+            if is_window || is_aggregate {
+                child = false;
+            }
+        }
+        self.allow_window.push(child);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, _expr: &mut Expr) -> ControlFlow<Self::Break> {
+        self.allow_window.pop();
+        ControlFlow::Continue(())
+    }
+}
+
+fn has_one_argument(function: &Function) -> bool {
+    match &function.args {
+        FunctionArguments::List(list) => list.args.len() == 1,
+        _ => false,
+    }
+}
+
+fn row_number_over_nothing() -> Expr {
+    let mut function = match super::ast_helpers::function_expr("ROW_NUMBER", Vec::new()) {
+        Expr::Function(function) => function,
+        other => return other,
+    };
+    function.over = Some(WindowType::WindowSpec(WindowSpec {
+        window_name: None,
+        partition_by: Vec::new(),
+        order_by: Vec::new(),
+        window_frame: None,
+    }));
+    Expr::Function(function)
 }
 
 /// Route a planned `CAST(<text> AS <fixed-point>)` through `TO_NUMBER`.
@@ -444,7 +567,12 @@ fn rewrite_function(function: &Expr) -> Result<Option<Expr>, EmulatorError> {
         let Some(args) = function_arguments(function) else {
             return Ok(None);
         };
-        if args.len() < 2 || args.len() > 3 {
+        let valid_arity = if matches!(generator, num_udf::NumDataGen::Random) {
+            args.len() <= 1
+        } else {
+            (2..=3).contains(&args.len())
+        };
+        if !valid_arity {
             return Ok(None);
         }
         return Ok(Some(num_udf::call_expr(generator.name(), args)));

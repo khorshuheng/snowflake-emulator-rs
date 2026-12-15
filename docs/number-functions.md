@@ -29,7 +29,7 @@ literal typing (`data-types-numeric` §Numeric constants), FLOAT special values
 (`'NaN'`/`'inf'`) and the `DECFLOAT` type. Neighbouring surfaces that a numeric
 layer must own are listed in §2.3 but planned separately (§9 phases 6–7):
 `TO_NUMBER`/`TO_DECIMAL`/`TO_DECFLOAT`, `IS_INTEGER`/`IS_DECIMAL`/`IS_NUMERIC`,
-aggregate result typing, `NORMAL`/`UNIFORM`, and the bitwise expression
+aggregate result typing, `NORMAL`/`UNIFORM`/`RANDOM`, and the bitwise expression
 functions.
 
 The headline finding, and the reason this document leads with the literal and
@@ -179,9 +179,10 @@ without them:
 `IS_NUMERIC`, numeric `TO_CHAR` format models, `NORMAL`/`UNIFORM`/`RANDOM`,
 `BITAND`/`BITOR`/`BITXOR`/`BITNOT`/`BITSHIFTLEFT`/`BITSHIFTRIGHT`/`BIN`,
 numeric aggregate result typing (`SUM`, `AVG`, `MEDIAN`, `STDDEV`, …), and the
-`& | ^ ~ << >>` operators. Today `TO_NUMBER`, `IS_INTEGER`, `NORMAL`, `UNIFORM`,
-`BIN`, `~`, `<<` and `>>` are all absent (`Invalid function` / `Unsupported SQL
-unary operator BitwiseNot` / parser error) [probe].
+`& | ^ ~ << >>` operators. All of these are implemented except
+`TO_DECFLOAT`/`TRY_TO_DECFLOAT` (an explicit rejection, §4.9), the format-model
+subsets noted under Known limits, and `IS_NUMERIC`, which does not exist in
+Snowflake's reference.
 
 ---
 
@@ -916,14 +917,17 @@ SELECT SYSTEM$TYPEOF(ROUND(1.2345, 2)),       -- Q2
    the `DECFLOAT '…'` literal form cannot be intercepted (parser limitation) and
    fails as an unknown column. Revisit only if a user needs it: it is a
    storage/ordering/arithmetic subsystem, not a rewrite.
-8. **`NORMAL`/`UNIFORM` determinism — RESOLVED.** The docs state that the
-   optional third argument is a seed that "allows random sequences to be
-   repeated", and that `NORMAL(0,1,1234)` / `UNIFORM(1,10,1234)` reproduce their
-   sequences [docs: `functions/normal`, `functions/uniform`]. So determinism is
-   required; the generator *algorithm* is not documented, so reproduce
-   determinism per seed, not Snowflake's exact values. Also documented:
-   `UNIFORM` returns an integer when `min` and `max` are both integers, and
-   `RANDOM([seed])` is a 64-bit integer [docs: `functions/random`].
+8. **`NORMAL`/`UNIFORM`/`RANDOM` determinism — RESOLVED.** The docs state that
+the optional third argument is a seed that "allows random sequences to be
+repeated", and that `NORMAL(0,1,1234)` / `UNIFORM(1,10,1234)` reproduce their
+sequences [docs: `functions/normal`, `functions/uniform`]. So determinism is
+required; the generator *algorithm* is not documented, so reproduce
+determinism per seed, not Snowflake's exact values. Also documented:
+`UNIFORM` returns an integer when `min` and `max` are both integers, and
+`RANDOM([seed])` is a 64-bit integer [docs: `functions/random`]. A live account
+accepts a numeric seed or numeric text, rounds a fractional seed half away from
+zero, repeats a seeded value within one row, varies it across rows, and refuses
+`RANDOM(NULL)` with `100050 (22023)`.
 
 ---
 
@@ -1039,6 +1043,10 @@ Bitwise and predicate forms [probe]:
 | `IS_INTEGER(NULL)` | NULL |
 | `UNIFORM(1,10,42)` twice / `UNIFORM(1.5,2.5,7)` | `3`, `3` (integer) / a FLOAT, repeatable |
 | `NORMAL(0,1,1234)` twice | identical FLOAT, repeatable |
+| `RANDOM(42), RANDOM(42)` / `RANDOM(42)` over 3 rows | same 64-bit integer per row / three different integers |
+| `RANDOM()`, `RANDOM()` over 3 rows | different per row and per call |
+| `RANDOM('42') = RANDOM(42)`, `RANDOM(1.5) = RANDOM(2)` | TRUE (numeric seed coercion; half away from zero) |
+| `RANDSTR(3, RANDOM())` / `NORMAL(0,1,RANDOM())` / `UNIFORM(0,1,RANDOM())` | length-3 text / FLOAT / integer 0 or 1 |
 
 ### Known limits
 
@@ -1053,7 +1061,7 @@ deviation — there are no silent gaps:
 | `TO_CHAR` format models outside the fixed-position subset | supported: `9`, `0`, `.`, `,`, `D`, `G`, `$`, `S`, `MI`, `FM`, with fill/compact mode, per-element layout, half-away-from-zero rounding, `#` overflow, the leftmost-`0`/fractional-`0` rules and a 38-digit cap; remaining: `X`, `EE…`, `RN`, `%`, `B`, `FX`, quoted literals, `TM9(n,g)` parameters, text-minimal models combined with sign/currency, and models with no integer digit position | the remaining elements are exponent, hexadecimal or literal forms, and a fixed picture with no integer digit position has no natural reading |
 | `MEDIAN` type and value precision | DataFusion's (the argument's own type), so an even-count median is rounded to the input scale | the docs only say "FLOAT or DECIMAL depending upon the input", and their example prints `MEDIAN(NUMBER(10,2))` as `20.00000` (five decimals), which follows no rule that also fits `SUM`/`AVG`. The deviation is not metadata-only: `MEDIAN` over `(1.25, 2.50)` at `NUMBER(10,2)` returns `1.87`, where Snowflake keeps five decimals (`1.87500`). Fixing it means declaring `NUMBER(38,?)` *and* rescaling the batch, and the `?` needs one `SYSTEM$TYPEOF(MEDIAN(x))` probe. |
 | `+`/`-` on non-statically-numeric operands | correct values, DataFusion's precision | a context-free rewrite cannot tell `date_col + 1` from `n + 1` |
-| `NORMAL`/`UNIFORM` values | deterministic per seed, not Snowflake's sequence | the PRNG is undocumented |
+| `NORMAL`/`UNIFORM`/`RANDOM` values | deterministic per seed and row, not Snowflake's sequence | the PRNG algorithm is undocumented |
 | full `DECFLOAT` | excluded (D7), one explicit message | storage/ordering/arithmetic subsystem (§9 sketches the shape) |
 | `CAST(x AS TIMESTAMP_LTZ)` | explicit `001001` message naming the reason | `TIMESTAMP_LTZ` is displayed in the session timezone, which this engine only tracks for a column (via `tz_rewrite`), not for a scalar cast. `TIMESTAMP_TZ` casts *are* supported by that layer, hidden offset column included; assigning into a `TIMESTAMP_LTZ` column also works |
 | `CAST('not a timestamp' AS TIMESTAMP_NTZ)` | errors with the cause surfaced (`100132`, "Error parsing timestamp from 'not a timestamp'"), still under DataFusion's "Optimizer rule … failed" prefix | the pre-existing constant-fold path for an unparseable string cast; the message is actionable now, though neither Snowflake's exact text nor its code |
