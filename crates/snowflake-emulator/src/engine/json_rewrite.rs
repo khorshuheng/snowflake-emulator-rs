@@ -655,6 +655,23 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             if let Some(expression) = decimal_cast_expr(data_type, inner, try_cast) {
                 return Some(expression);
             }
+            // Snowflake's integer family is `NUMBER(38,0)`, so a variant cast
+            // keeps the full 38-digit range and half-away-from-zero rounding
+            // through the same decimal conversion as `::NUMBER(38,0)`.
+            if is_integer_cast_target(data_type) {
+                return Some(json_udf_expr(
+                    if try_cast {
+                        "sf_try_cast_decimal"
+                    } else {
+                        "sf_cast_decimal"
+                    },
+                    vec![
+                        (**inner).clone(),
+                        int_literal(crate::model::types::MAX_PRECISION as i64),
+                        int_literal(0),
+                    ],
+                ));
+            }
             if let Some(function) = variant_cast_function(data_type, try_cast) {
                 return Some(json_udf_expr(function, vec![(**inner).clone()]));
             }
@@ -928,6 +945,23 @@ fn offset_timestamp_function(data_type: &SqlDataType) -> Option<&'static str> {
         "TIMESTAMP_TZ" => Some("to_timestamp_tz"),
         "TIMESTAMP_LTZ" => Some("to_timestamp_ltz"),
         _ => None,
+    }
+}
+
+/// True for a cast target in Snowflake's integer family (`NUMBER(38,0)`).
+fn is_integer_cast_target(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::Custom(name, _) => matches!(
+            name.to_string().to_uppercase().as_str(),
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
+        ),
+        SqlDataType::TinyInt(_)
+        | SqlDataType::SmallInt(_)
+        | SqlDataType::Int(_)
+        | SqlDataType::Integer(_)
+        | SqlDataType::BigInt(_)
+        | SqlDataType::MediumInt(_) => true,
+        _ => false,
     }
 }
 

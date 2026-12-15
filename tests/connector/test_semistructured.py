@@ -375,8 +375,8 @@ def test_wide_variant_numbers_keep_precision(connection):
     cursor.execute("CREATE OR REPLACE TABLE wide_variant (v VARIANT)")
     digits = "123456789012345678901234567890"
     cursor.execute(f"INSERT INTO wide_variant VALUES ('{{\"n\": {digits}}}')")
-    cursor.execute("SELECT v:n, v:n::NUMBER FROM wide_variant")
-    assert cursor.fetchall() == [(digits, int(digits))]
+    cursor.execute("SELECT v:n, v:n::NUMBER, v:n::INT FROM wide_variant")
+    assert cursor.fetchall() == [(digits, int(digits), int(digits))]
 
 
 def test_show_columns_reports_semi_structured_types(connection):
@@ -489,10 +489,10 @@ def test_flatten_rejects_invalid_mode_and_null_path(connection):
 def test_number_cast_rejects_out_of_range(connection):
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE TABLE range_t (v VARIANT)")
-    cursor.execute("""INSERT INTO range_t VALUES ('{"a": 1e30}')""")
+    cursor.execute("""INSERT INTO range_t VALUES ('{"a": 1e40}')""")
     with pytest.raises(snowflake.connector.ProgrammingError) as error:
         cursor.execute("SELECT v:a::INTEGER FROM range_t")
-    assert "out of range" in str(error.value)
+    assert "Failed to cast variant value" in str(error.value)
 
     # A huge exponent must be rejected, not padded out to gigabytes: the
     # conversion reads the document and answers `100071`, as live does for a

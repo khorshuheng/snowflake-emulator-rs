@@ -195,6 +195,22 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
         }
         Expr::Function(function) => {
             let name = function.name.to_string().to_ascii_uppercase();
+            // DataFusion's LPAD/RPAD signatures take a native Int64 width;
+            // Snowflake's integer family is NUMBER(38,0), which reaches the
+            // planner as Decimal128. Coerce the width so casts and decimal
+            // lengths work without changing the builtin's padding semantics.
+            if matches!(name.as_str(), "LPAD" | "RPAD") {
+                let mut rewritten = function.clone();
+                let FunctionArguments::List(list) = &mut rewritten.args else {
+                    return None;
+                };
+                let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(width))) = list.args.get_mut(1)
+                else {
+                    return None;
+                };
+                *width = function_expr(StrFunction::IntArg.name(), vec![width.clone()]);
+                return Some(Expr::Function(rewritten));
+            }
             let target = match name.as_str() {
                 // `LEN` is documented as an alias of `LENGTH`, which DataFusion's
                 // own builtin answers: characters for a string, bytes for a
