@@ -1009,6 +1009,10 @@ impl Engine {
             // after the substitution, so a value the substitution inserts (a
             // `TIMESTAMP_NTZ` cast, for example) is normalised like a written one.
             num_rewrite::rewrite_statement(statement)?;
+            // Cast-target parameter bounds are compile errors even for an
+            // untyped NULL, before `tz_rewrite`/`dt_rewrite` turn the cast into
+            // a function call.
+            cast_rewrite::validate_statement(statement)?;
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {

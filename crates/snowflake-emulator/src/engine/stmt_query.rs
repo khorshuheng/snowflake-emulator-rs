@@ -44,7 +44,7 @@ impl Engine {
         window_rewrite::rewrite_statement(&mut statement)?;
         context_rewrite::rewrite_statement(&mut statement);
         dt_rewrite::rewrite_statement(&mut statement, &dt_context(session))?;
-        cast_rewrite::rewrite_statement(&mut statement);
+        cast_rewrite::rewrite_statement(&mut statement)?;
         type_rewrite::rewrite_statement(&mut statement);
         // Last, so the expression it moves already carries every rewrite, and
         // before the projection names: the column it adds is hidden, and a name
@@ -266,7 +266,7 @@ impl Engine {
             window_rewrite::rewrite_statement(statement)?;
             context_rewrite::rewrite_statement(statement);
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
-            cast_rewrite::rewrite_statement(statement);
+            cast_rewrite::rewrite_statement(statement)?;
             type_rewrite::rewrite_statement(statement);
             correlated_rewrite::rewrite_statement(statement)?;
         }

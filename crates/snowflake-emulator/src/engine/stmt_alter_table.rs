@@ -1297,7 +1297,7 @@ fn normalize_check_sql(session: &Session, expression: &str) -> Result<String, Em
     crate::model::ident::lowercase_quoted_identifiers(statement);
     str_rewrite::rewrite_statement(statement);
     dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
-    cast_rewrite::rewrite_statement(statement);
+    cast_rewrite::rewrite_statement(statement)?;
     let Statement::Query(query) = &*statement else {
         return Ok(expression.to_string());
     };

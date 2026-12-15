@@ -569,12 +569,12 @@ impl SnowflakeType {
     }
 }
 
-fn validate_text_length(length: Option<u64>) -> Result<Option<u64>, EmulatorError> {
+pub(crate) fn validate_text_length(length: Option<u64>) -> Result<Option<u64>, EmulatorError> {
     if let Some(length) = length
-        && length > MAX_VARCHAR_LENGTH
+        && !(1..=MAX_VARCHAR_LENGTH).contains(&length)
     {
         return Err(EmulatorError::Unsupported(format!(
-            "VARCHAR length must not exceed {MAX_VARCHAR_LENGTH}, got {length}"
+            "VARCHAR length must be between 1 and {MAX_VARCHAR_LENGTH}, got {length}"
         )));
     }
     Ok(length)
@@ -616,7 +616,10 @@ pub(crate) fn parse_number_type(
     })
 }
 
-fn parse_temporal_precision(precision: Option<u64>, type_name: &str) -> Result<u8, EmulatorError> {
+pub(crate) fn parse_temporal_precision(
+    precision: Option<u64>,
+    type_name: &str,
+) -> Result<u8, EmulatorError> {
     let precision = precision.unwrap_or(DEFAULT_TEMPORAL_PRECISION as u64);
     if precision > DEFAULT_TEMPORAL_PRECISION as u64 {
         return Err(EmulatorError::Unsupported(format!(

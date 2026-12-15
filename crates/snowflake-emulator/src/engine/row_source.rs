@@ -212,7 +212,7 @@ impl Engine {
         window_rewrite::rewrite_statement(statement)?;
         context_rewrite::rewrite_statement(statement);
         dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
-        cast_rewrite::rewrite_statement(statement);
+        cast_rewrite::rewrite_statement(statement)?;
         type_rewrite::rewrite_statement(statement);
         // After the rewrites, so the recursive branch's projection is in the form
         // the planner sees when its type is read (`recursive_typing`).

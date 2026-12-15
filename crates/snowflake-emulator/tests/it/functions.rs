@@ -1216,6 +1216,97 @@ async fn nchar_varying_rewrite_leaves_identifier_alias_alone() {
     assert_eq!(column_names(&result), vec!["VARYING"]);
 }
 
+/// Invalid cast-target parameters are compile errors even for an untyped NULL,
+/// matching the DDL bounds for text length and temporal precision.
+#[tokio::test]
+async fn cast_null_target_parameters_are_validated() {
+    let mut harness = harness().await;
+    for (sql, code, message) in [
+        (
+            "SELECT CAST(NULL AS VARCHAR(0))",
+            "001001",
+            "VARCHAR length must be between 1 and 134217728, got 0",
+        ),
+        (
+            "SELECT CAST(NULL AS VARCHAR(134217729))",
+            "001001",
+            "VARCHAR length must be between 1 and 134217728, got 134217729",
+        ),
+        (
+            "SELECT CAST(NULL AS VARCHAR2(0))",
+            "001001",
+            "VARCHAR length must be between 1 and 134217728, got 0",
+        ),
+        (
+            "SELECT TRY_CAST(NULL AS VARCHAR(0))",
+            "001001",
+            "VARCHAR length must be between 1 and 134217728, got 0",
+        ),
+        (
+            "SELECT CAST(NULL AS TIME(10))",
+            "001001",
+            "TIME precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT CAST(NULL AS TIMESTAMP(10))",
+            "001001",
+            "TIMESTAMP precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT CAST(NULL AS DATETIME(10))",
+            "001001",
+            "DATETIME precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT CAST(NULL AS TIMESTAMP_NTZ(10))",
+            "001001",
+            "TIMESTAMP_NTZ precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT CAST(NULL AS TIMESTAMP_LTZ(10))",
+            "001001",
+            "TIMESTAMP_LTZ precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT CAST(NULL AS TIMESTAMP_TZ(10))",
+            "001001",
+            "TIMESTAMP_TZ precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT TRY_CAST(NULL AS TIME(10))",
+            "001001",
+            "TIME precision must be between 0 and 9, got 10",
+        ),
+        (
+            "SELECT TRY_CAST(NULL AS TIMESTAMP_NTZ(10))",
+            "001001",
+            "TIMESTAMP_NTZ precision must be between 0 and 9, got 10",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert!(
+            error.to_string().contains(message),
+            "{sql}: expected a message containing {message}, got {error}"
+        );
+    }
+    check(
+        &mut harness,
+        &[
+            ("SELECT CAST(NULL AS VARCHAR(1)) IS NULL", "true"),
+            ("SELECT CAST(NULL AS VARCHAR(134217728)) IS NULL", "true"),
+            ("SELECT CAST(NULL AS TIME(0)) IS NULL", "true"),
+            ("SELECT CAST(NULL AS TIME(9)) IS NULL", "true"),
+            ("SELECT CAST(NULL AS TIMESTAMP_NTZ(9)) IS NULL", "true"),
+            ("SELECT TRY_CAST(NULL AS VARCHAR(1)) IS NULL", "true"),
+        ],
+    )
+    .await;
+}
+
 /// `test_conditional_functions` from `test_string_functions.py`.
 const CONDITIONAL_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT EQUAL_NULL(NULL, NULL)", "true"),
