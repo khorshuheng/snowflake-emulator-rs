@@ -614,6 +614,11 @@ pub fn rewrite_statement(
     qualify_outer_references(statement, columns);
     // Then the set subqueries become scalar ones, so the lift below sees them.
     convert_set_subqueries(statement);
+    // An expression on the inner side of a correlation equality is not a
+    // predicate DataFusion's decorrelator recognises. Put it behind a hidden
+    // column of the inner row source so the correlation is a bare column
+    // equality, which live answers and the decorrelator can plan.
+    expose_correlation_expression_keys(statement);
     validate_correlated_scalars(statement)?;
     let mut lifter = Lifter { error: None };
     let _ = statement.visit(&mut lifter);
@@ -1037,6 +1042,296 @@ fn collect_scope_factor(factor: &TableFactor, scope: &mut Scope) {
             }
         }
         _ => {}
+    }
+}
+
+/// Rewrite an equality correlation whose inner side is an expression into a
+/// bare-column equality against a hidden column of the inner row source.
+///
+/// DataFusion's scalar-subquery decorrelator recognises an inner column
+/// compared with an outer expression (`o.tag = LOWER(c.tag)`), but not an
+/// expression wrapping the inner column (`LOWER(o.tag) = LOWER(c.tag)`), and
+/// live evaluates the latter. Wrapping the inner factor with the computed
+/// expression keeps the predicate an ordinary correlated equality, so the
+/// existing lift and the planner handle it uniformly.
+fn expose_correlation_expression_keys(statement: &mut Statement) {
+    struct Exposer {
+        counter: usize,
+    }
+    impl VisitorMut for Exposer {
+        type Break = ();
+        fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            expose_query_correlation_keys(query, &mut self.counter);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut exposer = Exposer { counter: 0 };
+    let _ = statement.visit(&mut exposer);
+}
+
+struct InnerKeyColumn {
+    slot: Slot,
+    key: String,
+    name: String,
+    expr: Expr,
+}
+
+struct InnerSource {
+    slot: Slot,
+    qualifier: String,
+    alias: Ident,
+    wrappable: bool,
+}
+
+fn inner_sources(select: &Select) -> Vec<InnerSource> {
+    let mut sources = Vec::new();
+    for (index, item) in select.from.iter().enumerate() {
+        push_inner_source(Slot::From(index), &item.relation, &mut sources);
+        for (join, entry) in item.joins.iter().enumerate() {
+            push_inner_source(Slot::Join(index, join), &entry.relation, &mut sources);
+        }
+    }
+    sources
+}
+
+fn push_inner_source(slot: Slot, factor: &TableFactor, sources: &mut Vec<InnerSource>) {
+    let Some(alias) = wrapper_alias(factor) else {
+        return;
+    };
+    sources.push(InnerSource {
+        slot,
+        qualifier: alias.name.value.to_ascii_lowercase(),
+        wrappable: alias.columns.is_empty(),
+        alias: alias.name,
+    });
+}
+
+struct ExprRefs {
+    compound: Vec<String>,
+    bare: Vec<String>,
+    has_subquery: bool,
+}
+
+fn expression_refs(expr: &Expr) -> ExprRefs {
+    struct Refs {
+        compound: Vec<String>,
+        bare: Vec<String>,
+        has_subquery: bool,
+    }
+    impl VisitorMut for Refs {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    self.has_subquery = true;
+                    return ControlFlow::Break(());
+                }
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(qualifier) = parts
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|index| parts.get(index))
+                    {
+                        self.compound.push(qualifier.value.to_ascii_lowercase());
+                    }
+                }
+                Expr::Identifier(ident) => self.bare.push(ident.value.to_ascii_lowercase()),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut refs = Refs {
+        compound: Vec::new(),
+        bare: Vec::new(),
+        has_subquery: false,
+    };
+    let _ = expr.visit(&mut refs);
+    ExprRefs {
+        compound: refs.compound,
+        bare: refs.bare,
+        has_subquery: refs.has_subquery,
+    }
+}
+
+fn outer_only_expression(expr: &Expr, outer: &HashSet<String>) -> bool {
+    let refs = expression_refs(expr);
+    !refs.has_subquery
+        && !refs.compound.is_empty()
+        && refs.bare.is_empty()
+        && refs
+            .compound
+            .iter()
+            .all(|qualifier| outer.contains(qualifier))
+}
+
+fn inner_key_source(
+    expr: &Expr,
+    outer: &HashSet<String>,
+    sources: &[InnerSource],
+) -> Option<usize> {
+    if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return None;
+    }
+    let refs = expression_refs(expr);
+    if refs.has_subquery
+        || refs
+            .compound
+            .iter()
+            .any(|qualifier| outer.contains(qualifier))
+        || (refs.compound.is_empty() && refs.bare.is_empty())
+    {
+        return None;
+    }
+    let index = if refs.compound.is_empty() {
+        if sources.len() != 1 {
+            return None;
+        }
+        0
+    } else {
+        let mut found = None;
+        for qualifier in &refs.compound {
+            let position = sources
+                .iter()
+                .position(|source| source.qualifier == *qualifier)?;
+            match found {
+                None => found = Some(position),
+                Some(known) if known == position => {}
+                Some(_) => return None,
+            }
+        }
+        found?
+    };
+    sources[index].wrappable.then_some(index)
+}
+
+struct CorrelationKeyReplacer<'a> {
+    outer: &'a HashSet<String>,
+    sources: &'a [InnerSource],
+    hidden: Vec<InnerKeyColumn>,
+    counter: &'a mut usize,
+}
+
+impl VisitorMut for CorrelationKeyReplacer<'_> {
+    type Break = ();
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let Expr::BinaryOp {
+            left,
+            right,
+            op: BinaryOperator::Eq,
+        } = expr
+        else {
+            return ControlFlow::Continue(());
+        };
+        let (source_index, replace_left) = if outer_only_expression(right, self.outer) {
+            match inner_key_source(left, self.outer, self.sources) {
+                Some(index) => (index, true),
+                None => return ControlFlow::Continue(()),
+            }
+        } else if outer_only_expression(left, self.outer) {
+            match inner_key_source(right, self.outer, self.sources) {
+                Some(index) => (index, false),
+                None => return ControlFlow::Continue(()),
+            }
+        } else {
+            return ControlFlow::Continue(());
+        };
+        let inner = if replace_left {
+            (**left).clone()
+        } else {
+            (**right).clone()
+        };
+        let key = inner.to_string();
+        let slot = self.sources[source_index].slot;
+        let alias = self.sources[source_index].alias.clone();
+        let name = match self
+            .hidden
+            .iter()
+            .find(|column| column.slot == slot && column.key == key)
+        {
+            Some(column) => column.name.clone(),
+            None => {
+                let name = loop {
+                    let candidate = format!("{LIFT_PREFIX}key_{}", *self.counter);
+                    *self.counter += 1;
+                    if !self.hidden.iter().any(|column| column.name == candidate) {
+                        break candidate;
+                    }
+                };
+                self.hidden.push(InnerKeyColumn {
+                    slot,
+                    key,
+                    name: name.clone(),
+                    expr: inner,
+                });
+                name
+            }
+        };
+        let replacement = Expr::CompoundIdentifier(vec![alias, Ident::new(&name)]);
+        if replace_left {
+            **left = replacement;
+        } else {
+            **right = replacement;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn expose_query_correlation_keys(query: &mut Query, counter: &mut usize) {
+    let outer = outer_qualifiers(query);
+    if outer.is_empty() {
+        return;
+    }
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let Some(selection) = select.selection.as_ref() else {
+        return;
+    };
+    let sources = inner_sources(select);
+    if sources.is_empty() {
+        return;
+    }
+    let mut candidate = selection.clone();
+    let mut replacer = CorrelationKeyReplacer {
+        outer: &outer,
+        sources: &sources,
+        hidden: Vec::new(),
+        counter,
+    };
+    let _ = candidate.visit(&mut replacer);
+    let hidden = replacer.hidden;
+    if hidden.is_empty() {
+        return;
+    }
+    let mut wrapped = Vec::new();
+    for slot in hidden.iter().map(|column| column.slot) {
+        if wrapped
+            .iter()
+            .any(|(done, _): &(Slot, TableFactor)| *done == slot)
+        {
+            continue;
+        }
+        let columns = hidden
+            .iter()
+            .filter(|column| column.slot == slot)
+            .map(|column| (column.expr.clone(), column.name.clone()))
+            .collect::<Vec<_>>();
+        let Some(factor) = factor_at(select, slot).cloned() else {
+            return;
+        };
+        let Some(factor) = wrap_factor_expressions(factor, columns) else {
+            return;
+        };
+        wrapped.push((slot, factor));
+    }
+    select.selection = Some(candidate);
+    for (slot, factor) in wrapped {
+        match slot {
+            Slot::From(index) => select.from[index].relation = factor,
+            Slot::Join(index, join) => select.from[index].joins[join].relation = factor,
+        }
     }
 }
 
@@ -1725,6 +2020,17 @@ impl VisitorMut for Substituter<'_> {
 /// text → AST round trip is a rule this engine keeps in one place
 /// ([`super::source_text`]), not something a rewrite should re-test.
 fn wrap_factor(factor: TableFactor, lifts: &[Lift]) -> Option<TableFactor> {
+    let columns = lifts
+        .iter()
+        .map(|lift| (Expr::Subquery(lift.query.clone()), lift.column.clone()))
+        .collect();
+    wrap_factor_expressions(factor, columns)
+}
+
+fn wrap_factor_expressions(
+    factor: TableFactor,
+    columns: Vec<(Expr, String)>,
+) -> Option<TableFactor> {
     let alias = wrapper_alias(&factor)?;
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT *").ok()?;
     let Some(Statement::Query(skeleton)) = statements.pop() else {
@@ -1735,10 +2041,10 @@ fn wrap_factor(factor: TableFactor, lifts: &[Lift]) -> Option<TableFactor> {
         return None;
     };
     let mut inner = *inner;
-    for lift in lifts {
+    for (expr, name) in columns {
         inner.projection.push(SelectItem::ExprWithAlias {
-            expr: Expr::Subquery(lift.query.clone()),
-            alias: Ident::new(&lift.column),
+            expr,
+            alias: Ident::new(&name),
         });
     }
     inner.from = vec![TableWithJoins {
