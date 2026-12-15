@@ -1037,3 +1037,43 @@ async fn extreme_decimal_exponents_are_rejected_without_allocation() {
         assert_eq!(error.code(), "100037", "{value}: {error}");
     }
 }
+
+/// Non-finite REAL binds in a TZ-table inline path become typed float casts,
+/// matching the equivalent float literal.
+#[tokio::test]
+async fn non_finite_real_binds_work_in_tz_table_inserts() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_special (id INTEGER, ts TIMESTAMP_TZ, f DOUBLE)")
+        .await;
+    for (id, value) in [(1, "NaN"), (2, "Infinity"), (3, "-Infinity")] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": id.to_string()},
+            "2": {"type": "REAL", "value": value}
+        });
+        harness
+            .try_exec_bound(
+                "INSERT INTO tz_special VALUES (?, '2024-01-01 10:00:00 +0100', ?)",
+                &bindings,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{value} bind: {error}"));
+    }
+    harness
+        .exec(
+            "INSERT INTO tz_special VALUES \
+             (4, '2024-01-01 10:00:00 +0100', 'NaN'::DOUBLE), \
+             (5, '2024-01-01 10:00:00 +0100', 'Infinity'::DOUBLE), \
+             (6, '2024-01-01 10:00:00 +0100', '-Infinity'::DOUBLE)",
+        )
+        .await;
+    let values = rows(
+        &harness
+            .exec("SELECT TO_VARCHAR(f) FROM tz_special ORDER BY id")
+            .await,
+    );
+    assert_eq!(values[0], values[3]);
+    assert_eq!(values[1], values[4]);
+    assert_eq!(values[2], values[5]);
+}

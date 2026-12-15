@@ -1445,9 +1445,8 @@ fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
         .map(str::to_string)
         .unwrap_or_else(|| entry.value.to_string());
     Ok(match entry.type_name.as_str() {
-        "FIXED" | "NUMBER" | "DECIMAL" | "REAL" | "FLOAT" | "DOUBLE" => {
-            Expr::Value(Value::Number(text, false).into())
-        }
+        "FIXED" | "NUMBER" | "DECIMAL" => Expr::Value(Value::Number(text, false).into()),
+        "REAL" | "FLOAT" | "DOUBLE" => float_bind_expr(&text),
         "DECFLOAT" => {
             return Err(EmulatorError::Unsupported(
                 crate::model::types::DECFLOAT_UNSUPPORTED.to_string(),
@@ -1472,6 +1471,31 @@ fn bind_entry_expr(entry: &BindEntry) -> Result<Expr, EmulatorError> {
         ),
         _ => Expr::Value(Value::SingleQuotedString(text).into()),
     })
+}
+
+fn float_bind_expr(text: &str) -> Expr {
+    let number = text.parse::<f64>();
+    if let Ok(value) = number
+        && !value.is_finite()
+    {
+        let canonical = if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        };
+        return Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(Expr::Value(
+                Value::SingleQuotedString(canonical.to_string()).into(),
+            )),
+            data_type: SqlDataType::Custom(ObjectName::from(vec![Ident::new("FLOAT")]), Vec::new()),
+            format: None,
+            array: false,
+        };
+    }
+    Expr::Value(Value::Number(text.to_string(), false).into())
 }
 
 fn date_bind_text(text: &str) -> String {
