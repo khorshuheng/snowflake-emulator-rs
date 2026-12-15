@@ -507,7 +507,7 @@ fn time_scalar(value: &Value) -> Result<ScalarValue, EmulatorError> {
 fn timestamp_scalar(value: &Value, with_timezone: bool) -> Result<ScalarValue, EmulatorError> {
     let text = value_as_string(value);
     if let Ok(nanoseconds) = text.parse::<i64>() {
-        let micros = nanoseconds / 1_000;
+        let micros = nanoseconds.div_euclid(1_000);
         let timezone = if with_timezone {
             Some("UTC".into())
         } else {
@@ -524,7 +524,7 @@ fn timestamp_scalar(value: &Value, with_timezone: bool) -> Result<ScalarValue, E
             None
         };
         return Ok(ScalarValue::TimestampMicrosecond(
-            Some(nanoseconds / 1_000),
+            Some(nanoseconds.div_euclid(1_000)),
             timezone,
         ));
     }

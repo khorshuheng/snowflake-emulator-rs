@@ -531,3 +531,44 @@ async fn wrapped_insert_value_placeholders_still_plan() {
         ]]
     );
 }
+
+/// Timestamp columns store microseconds at every declared precision
+/// (`model::types::STORAGE_TIME_UNIT`); a typed bind must narrow the way a
+/// literal does, including pre-epoch values rounding toward the floor.
+#[tokio::test]
+async fn typed_timestamp_binds_match_the_microsecond_storage_unit() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE ntz_bind (ts TIMESTAMP_NTZ(9))")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_NTZ", "value": "1704067200000000123"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO ntz_bind VALUES (?)", &bindings)
+        .await
+        .expect("typed timestamp insert");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS.FF9') FROM ntz_bind")
+                .await
+        ),
+        vec![vec!["2024-01-01 00:00:00.000000000".to_string()]]
+    );
+
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_NTZ", "value": "-1"}
+    });
+    let result = harness
+        .try_exec_bound(
+            "SELECT TO_VARCHAR(?, 'YYYY-MM-DD HH24:MI:SS.FF6')",
+            &bindings,
+        )
+        .await
+        .expect("pre-epoch typed timestamp");
+    assert_eq!(
+        rows(&result),
+        vec![vec!["1969-12-31 23:59:59.999999".to_string()]]
+    );
+}
