@@ -171,8 +171,12 @@ pub async fn login(
     if let Some(warehouse) = &query.warehouse {
         session.warehouse = warehouse.clone();
     }
-    if let Some(role) = &query.role_name {
-        session.role = role.clone();
+    if let Some(role) = query
+        .role_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        session.role = role.to_string();
     }
     // The connector sends the parameters it was configured with in the login
     // body (`data.SESSION_PARAMETERS`), not as `ALTER SESSION` afterwards. The

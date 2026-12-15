@@ -264,35 +264,38 @@ def test_information_schema_is_self_describing(connection):
 
 
 def test_show_sequences_cursor_description(connection):
-    """`SHOW SEQUENCES` reaches the driver with Snowflake's nine columns."""
+    """`SHOW SEQUENCES` reaches the driver with Snowflake's ten columns."""
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE SEQUENCE SHOW_SEQ START = 10 INCREMENT = 5")
     cursor.execute("SELECT SHOW_SEQ.NEXTVAL")
     assert cursor.fetchall() == [(10,)]
     cursor.execute("SHOW SEQUENCES LIKE 'SHOW_SEQ'")
     assert [column.name for column in cursor.description] == [
-        "created_on",
         "name",
         "database_name",
         "schema_name",
         "next_value",
         "interval",
+        "created_on",
         "owner",
         "comment",
+        "owner_role_type",
         "ordered",
     ]
-    assert [column.type_code for column in cursor.description] == [2] * 9
+    assert [column.type_code for column in cursor.description] == [2] * 10
     row = cursor.fetchone()
     assert row is not None
-    assert row[1:6] == ("SHOW_SEQ", "EMULATOR_DB", "PUBLIC", "15", "5")
-    assert row[6:] == ("EMULATOR_USER", "", "NO")
+    assert row[0] == "SHOW_SEQ"
+    assert row[1:5] == ("EMULATOR_DB", "PUBLIC", "15", "5")
+    assert row[5]
+    assert row[6:] == ("ACCOUNTADMIN", "", "ROLE", "N")
 
 
 def test_sequences_work_in_a_multi_statement_request(connection):
     cursor = connection.cursor()
     cursor.execute("SELECT 1; CREATE OR REPLACE SEQUENCE WIRE_MULTI_SEQ", num_statements=2)
     cursor.execute("SELECT 2; SHOW SEQUENCES LIKE 'WIRE_MULTI_SEQ'", num_statements=2)
-    assert [row[1] for row in cursor.fetchall()] == ["WIRE_MULTI_SEQ"]
+    assert [row[0] for row in cursor.fetchall()] == ["WIRE_MULTI_SEQ"]
     cursor.execute("SELECT WIRE_MULTI_SEQ.NEXTVAL; DROP SEQUENCE WIRE_MULTI_SEQ", num_statements=2)
 
 

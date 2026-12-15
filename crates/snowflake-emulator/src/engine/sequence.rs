@@ -26,8 +26,9 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
-    TableWithJoins, VisitMut, VisitorMut,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableWithJoins,
+    VisitMut, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::catalog::{CatalogStore, SequenceDefinition, validate_path_identifier};
@@ -45,15 +46,16 @@ use super::{Engine, nullable_string_result};
 /// The columns `SHOW SEQUENCES` answers with, in Snowflake's order. The page
 /// documents the statement's syntax but prints no column table; these are the
 /// columns a live account reports.
-const SHOW_SEQUENCES_COLUMNS: [&str; 9] = [
-    "created_on",
+const SHOW_SEQUENCES_COLUMNS: [&str; 10] = [
     "name",
     "database_name",
     "schema_name",
     "next_value",
     "interval",
+    "created_on",
     "owner",
     "comment",
+    "owner_role_type",
     "ordered",
 ];
 
@@ -152,6 +154,17 @@ struct ParsedDropSequence {
 }
 
 #[derive(Debug, Clone)]
+struct ParsedAlterSequence {
+    if_exists: bool,
+    name: ObjectName,
+    increment: Option<i64>,
+    ordered: Option<bool>,
+    /// `None` leaves the comment alone, `Some(None)` unsets it, `Some(Some(c))`
+    /// sets it.
+    comment: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
 enum ShowSequenceScope {
     /// No `IN`: the session schema, as `SHOW STAGES` and the Python sibling do.
     Default,
@@ -182,12 +195,8 @@ impl Engine {
             SequenceCommand::Create => self.create_sequence(session, sql).await,
             SequenceCommand::Drop => self.drop_sequence(session, sql).await,
             SequenceCommand::Show => self.show_sequences(session, sql).await,
-            SequenceCommand::Describe => Err(EmulatorError::Unsupported(
-                "DESCRIBE SEQUENCE is not implemented".to_string(),
-            )),
-            SequenceCommand::Alter => Err(EmulatorError::Unsupported(
-                "ALTER SEQUENCE is not implemented".to_string(),
-            )),
+            SequenceCommand::Describe => self.describe_sequence(session, sql).await,
+            SequenceCommand::Alter => self.alter_sequence(session, sql).await,
         }
     }
 
@@ -226,6 +235,7 @@ impl Engine {
             increment: parsed.increment,
             ordered: parsed.ordered,
             comment: parsed.comment,
+            owner: Some(session.role.clone()),
             created_on: Some(now),
             last_altered: Some(now),
             next_value: Some(parsed.start),
@@ -326,34 +336,86 @@ impl Engine {
                     {
                         continue;
                     }
-                    let created_on = definition
-                        .created_on
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .map(|time| super::show_timestamp(time, &session.timezone));
-                    rows.push(vec![
-                        created_on,
-                        Some(definition.name.clone()),
-                        Some(database.to_uppercase()),
-                        Some(schema.to_uppercase()),
-                        definition.next_value.map(|value| value.to_string()),
-                        Some(definition.increment.to_string()),
-                        Some("EMULATOR_USER".to_string()),
-                        Some(definition.comment.clone().unwrap_or_default()),
-                        Some(if definition.ordered { "YES" } else { "NO" }.to_string()),
-                    ]);
+                    rows.push(sequence_row(session, &database, &schema, &definition));
                 }
             }
         }
         // Lexicographic by (database, schema, name), which is what LIMIT … FROM
         // paginates over.
         rows.sort_by(|left, right| {
-            (&left[2], &left[3], &left[1]).cmp(&(&right[2], &right[3], &right[1]))
+            (&left[1], &left[2], &left[0]).cmp(&(&right[1], &right[2], &right[0]))
         });
         show_scope::apply_limit(&mut rows, 1, parsed.from.as_deref(), parsed.limit);
         Ok(nullable_string_result(
             StatementKind::Show,
             &SHOW_SEQUENCES_COLUMNS,
             rows,
+        ))
+    }
+
+    async fn describe_sequence(
+        &self,
+        session: &Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let name = parse_describe_sequence(sql)?;
+        let (database, schema, sequence_name) = split_sequence_name(&name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let Some(definition) = self
+            .catalog
+            .sequence_definition(&database, &schema, &sequence_name)
+        else {
+            return Err(EmulatorError::SequenceNotFound(
+                ident::resolved_object_name(&name),
+            ));
+        };
+        Ok(nullable_string_result(
+            StatementKind::Describe,
+            &SHOW_SEQUENCES_COLUMNS,
+            vec![sequence_row(session, &database, &schema, &definition)],
+        ))
+    }
+
+    async fn alter_sequence(
+        &self,
+        session: &mut Session,
+        sql: &str,
+    ) -> Result<QueryResult, EmulatorError> {
+        let parsed = parse_alter_sequence(sql)?;
+        let (database, schema, sequence_name) = split_sequence_name(&parsed.name, session)?;
+        self.require_namespace(&database, &schema).await?;
+        let existing = self
+            .catalog
+            .sequence_definition(&database, &schema, &sequence_name);
+        let Some(existing) = existing else {
+            if parsed.if_exists {
+                return Ok(status_result(
+                    StatementKind::Unknown,
+                    "Statement executed successfully.",
+                ));
+            }
+            return Err(EmulatorError::SequenceNotFound(
+                ident::resolved_object_name(&parsed.name),
+            ));
+        };
+        if session.in_transaction() {
+            session.commit_transaction().await?;
+        }
+        self.catalog
+            .update_sequence(&database, &schema, &existing.name, |definition| {
+                if let Some(increment) = parsed.increment {
+                    definition.increment = increment;
+                }
+                if let Some(ordered) = parsed.ordered {
+                    definition.ordered = ordered;
+                }
+                if let Some(comment) = parsed.comment {
+                    definition.comment = comment;
+                }
+            })?;
+        Ok(status_result(
+            StatementKind::Unknown,
+            "Statement executed successfully.",
         ))
     }
 
@@ -404,6 +466,35 @@ impl Engine {
 
 fn status_result(kind: StatementKind, message: &str) -> QueryResult {
     QueryResult::status(uuid::Uuid::new_v4().to_string(), kind, message)
+}
+
+fn sequence_row(
+    session: &Session,
+    database: &str,
+    schema: &str,
+    definition: &SequenceDefinition,
+) -> Vec<Option<String>> {
+    let created_on = definition
+        .created_on
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|time| super::show_timestamp(time, &session.timezone));
+    vec![
+        Some(definition.name.clone()),
+        Some(database.to_uppercase()),
+        Some(schema.to_uppercase()),
+        definition.next_value.map(|value| value.to_string()),
+        Some(definition.increment.to_string()),
+        created_on,
+        Some(
+            definition
+                .owner
+                .clone()
+                .unwrap_or_else(|| "EMULATOR_USER".to_string()),
+        ),
+        Some(definition.comment.clone().unwrap_or_default()),
+        Some("ROLE".to_string()),
+        Some(if definition.ordered { "Y" } else { "N" }.to_string()),
+    ]
 }
 
 /// Split `db.schema.name`, `schema.name` or `name` into the parts catalog methods
@@ -458,7 +549,11 @@ fn parse_create_sequence(sql: &str) -> Result<ParsedCreateSequence, EmulatorErro
     scanner.expect_keyword("SEQUENCE")?;
     let if_not_exists = scanner.take_keywords(&["IF", "NOT", "EXISTS"]);
     if or_replace && if_not_exists {
-        return Err(EmulatorError::IncompatibleCreateOptions);
+        return Err(EmulatorError::Compile {
+            code: "001003",
+            sql_state: "42000",
+            message: "syntax error: unexpected 'NOT'".to_string(),
+        });
     }
     let name = scanner.take_object_name()?;
     let _ = scanner.take_keyword("WITH");
@@ -474,33 +569,51 @@ fn parse_create_sequence(sql: &str) -> Result<ParsedCreateSequence, EmulatorErro
         }
         if scanner.take_keyword("START") {
             if start.is_some() {
-                return Err(EmulatorError::Sql(
-                    "START is specified more than once".to_string(),
-                ));
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_START';".to_string(),
+                });
             }
             let _ = scanner.take_keyword("WITH");
             let _ = scanner.take_char('=');
             let value = scanner.take_property_value()?;
-            start = Some(parse_sequence_integer(&value, "START")?);
+            start = Some(parse_sequence_number(&value, "START")?);
             continue;
         }
         if scanner.take_keyword("INCREMENT") {
             if increment.is_some() {
-                return Err(EmulatorError::Sql(
-                    "INCREMENT is specified more than once".to_string(),
-                ));
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_INCREMENT';".to_string(),
+                });
             }
             let _ = scanner.take_keyword("BY");
             let _ = scanner.take_char('=');
             let value = scanner.take_property_value()?;
-            increment = Some(parse_sequence_integer(&value, "INCREMENT")?);
+            increment = Some(parse_sequence_number(&value, "INCREMENT")?);
             continue;
         }
         if scanner.take_keyword("ORDER") {
+            if ordered.is_some() {
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_ORDER';".to_string(),
+                });
+            }
             ordered = Some(true);
             continue;
         }
         if scanner.take_keyword("NOORDER") {
+            if ordered.is_some() {
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_ORDER';".to_string(),
+                });
+            }
             ordered = Some(false);
             continue;
         }
@@ -520,9 +633,9 @@ fn parse_create_sequence(sql: &str) -> Result<ParsedCreateSequence, EmulatorErro
     let increment = increment.unwrap_or(1);
     if increment == 0 {
         return Err(EmulatorError::Compile {
-            code: "001003",
-            sql_state: "42000",
-            message: "Sequence increment must be non-zero.".to_string(),
+            code: "001422",
+            sql_state: "22023",
+            message: "invalid value '0' for property 'SEQUENCE_INCREMENT'".to_string(),
         });
     }
     Ok(ParsedCreateSequence {
@@ -536,13 +649,19 @@ fn parse_create_sequence(sql: &str) -> Result<ParsedCreateSequence, EmulatorErro
     })
 }
 
-fn parse_sequence_integer(value: &str, clause: &str) -> Result<i64, EmulatorError> {
+fn parse_sequence_number(value: &str, clause: &str) -> Result<i64, EmulatorError> {
     let trimmed = value.trim();
     let parsed = trimmed
         .parse::<i128>()
-        .map_err(|_| EmulatorError::InvalidNumber(trimmed.to_string()))?;
-    i64::try_from(parsed).map_err(|_| {
-        EmulatorError::NumberOutOfRange(format!("{clause} {trimmed} is outside the 64-bit range"))
+        .map_err(|_| EmulatorError::Compile {
+            code: "001003",
+            sql_state: "42000",
+            message: format!("syntax error: unexpected '{trimmed}'"),
+        })?;
+    i64::try_from(parsed).map_err(|_| EmulatorError::Compile {
+        code: "001008",
+        sql_state: "22023",
+        message: format!("invalid value [{trimmed}] for parameter 'SEQUENCE_{clause}'"),
     })
 }
 
@@ -552,16 +671,125 @@ fn parse_drop_sequence(sql: &str) -> Result<ParsedDropSequence, EmulatorError> {
     scanner.expect_keyword("DROP")?;
     scanner.expect_keyword("SEQUENCE")?;
     let if_exists = scanner.take_keywords(&["IF", "EXISTS"]);
-    let mut names = Vec::new();
+    let name = scanner.take_object_name()?;
+    let _ = scanner.take_keyword("CASCADE") || scanner.take_keyword("RESTRICT");
+    scanner.expect_end("DROP SEQUENCE")?;
+    Ok(ParsedDropSequence {
+        if_exists,
+        names: vec![name],
+    })
+}
+
+fn parse_describe_sequence(sql: &str) -> Result<ObjectName, EmulatorError> {
+    let text = strip_comments(sql);
+    let mut scanner = Scanner::new(text.trim());
+    if !scanner.take_keyword("DESCRIBE") && !scanner.take_keyword("DESC") {
+        return Err(scanner.unexpected("expected DESCRIBE"));
+    }
+    scanner.expect_keyword("SEQUENCE")?;
+    let name = scanner.take_object_name()?;
+    scanner.expect_end("DESCRIBE SEQUENCE")?;
+    Ok(name)
+}
+
+fn parse_alter_sequence(sql: &str) -> Result<ParsedAlterSequence, EmulatorError> {
+    let text = strip_comments(sql);
+    let mut scanner = Scanner::new(text.trim());
+    scanner.expect_keyword("ALTER")?;
+    scanner.expect_keyword("SEQUENCE")?;
+    let if_exists = scanner.take_keywords(&["IF", "EXISTS"]);
+    let name = scanner.take_object_name()?;
+    let mut increment = None;
+    let mut ordered = None;
+    let mut comment = None;
     loop {
-        names.push(scanner.take_object_name()?);
-        let _ = scanner.take_keyword("CASCADE") || scanner.take_keyword("RESTRICT");
-        if !scanner.take_char(',') {
+        while scanner.take_char(',') {}
+        let rest = scanner.rest().trim();
+        if rest.is_empty() || rest.starts_with(';') {
             break;
         }
+        if scanner.take_keyword("SET") {
+            continue;
+        }
+        if scanner.take_keyword("UNSET") {
+            scanner.expect_keyword("COMMENT")?;
+            comment = Some(None);
+            continue;
+        }
+        if scanner.take_keyword("INCREMENT") {
+            if increment.is_some() {
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_INCREMENT';".to_string(),
+                });
+            }
+            let _ = scanner.take_keyword("BY");
+            let _ = scanner.take_char('=');
+            let value = scanner.take_property_value()?;
+            let parsed = parse_sequence_number(&value, "INCREMENT")?;
+            if parsed == 0 {
+                return Err(EmulatorError::Compile {
+                    code: "001422",
+                    sql_state: "22023",
+                    message: "invalid value '0' for property 'SEQUENCE_INCREMENT'".to_string(),
+                });
+            }
+            increment = Some(parsed);
+            continue;
+        }
+        if scanner.take_keyword("ORDER") {
+            if ordered.is_some() {
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_ORDER';".to_string(),
+                });
+            }
+            ordered = Some(true);
+            continue;
+        }
+        if scanner.take_keyword("NOORDER") {
+            if ordered.is_some() {
+                return Err(EmulatorError::Compile {
+                    code: "001424",
+                    sql_state: "22023",
+                    message: "duplicate property 'SEQUENCE_ORDER';".to_string(),
+                });
+            }
+            ordered = Some(false);
+            continue;
+        }
+        if scanner.take_keyword("COMMENT") {
+            scanner.expect_char('=')?;
+            if !scanner.rest().trim_start().starts_with('\'') {
+                return Err(EmulatorError::Sql(
+                    "COMMENT expects a string literal in single quotes".to_string(),
+                ));
+            }
+            comment = Some(Some(scanner.take_property_value()?));
+            continue;
+        }
+        if scanner.at_keywords(&["RENAME", "TO"]) {
+            return Err(EmulatorError::Unsupported(
+                "ALTER SEQUENCE RENAME TO is not implemented".to_string(),
+            ));
+        }
+        break;
     }
-    scanner.expect_end("DROP SEQUENCE")?;
-    Ok(ParsedDropSequence { if_exists, names })
+    scanner.expect_end("ALTER SEQUENCE")?;
+    if increment.is_none() && ordered.is_none() && comment.is_none() {
+        return Err(EmulatorError::Sql(
+            "ALTER SEQUENCE requires a property to change".to_string(),
+        ));
+    }
+    Ok(ParsedAlterSequence {
+        if_exists,
+        name,
+        increment,
+        ordered,
+        comment,
+    })
 }
 
 fn parse_show_sequences(sql: &str) -> Result<ParsedShowSequences, EmulatorError> {
@@ -693,6 +921,8 @@ pub(crate) fn rewrite_statement(
         database: session.database.clone(),
         schema: session.schema.clone(),
         scopes: Vec::new(),
+        getnextval_scopes: Vec::new(),
+        getnextval_counter: 0,
         resolved: HashMap::new(),
         error: None,
     };
@@ -722,6 +952,13 @@ pub(crate) fn is_nextval_candidate(idents: &[Ident]) -> bool {
     (2..=4).contains(&idents.len())
         && idents.last().is_some_and(|last| {
             last.quote_style.is_none() && last.value.eq_ignore_ascii_case("NEXTVAL")
+        })
+}
+
+fn is_currval_candidate(idents: &[Ident]) -> bool {
+    (2..=4).contains(&idents.len())
+        && idents.last().is_some_and(|last| {
+            last.quote_style.is_none() && last.value.eq_ignore_ascii_case("CURRVAL")
         })
 }
 
@@ -827,6 +1064,8 @@ struct Rewrite<'a> {
     database: String,
     schema: String,
     scopes: Vec<HashSet<String>>,
+    getnextval_scopes: Vec<HashMap<String, ResolvedSequence>>,
+    getnextval_counter: u64,
     resolved: HashMap<String, ResolvedSequence>,
     error: Option<EmulatorError>,
 }
@@ -848,10 +1087,78 @@ impl Rewrite<'_> {
         self.scopes.iter().any(|scope| scope.contains(&key))
     }
 
+    fn getnextval_sequence(&self, qualifier: &Ident) -> Option<&ResolvedSequence> {
+        let key = qualifier.value.to_lowercase();
+        self.getnextval_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&key))
+    }
+
+    fn resolve_sequence_idents(&mut self, parts: &[Ident]) -> Option<ResolvedSequence> {
+        let (database, schema, name) =
+            match resolve_sequence_parts(parts, &self.database, &self.schema) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    self.error = Some(error);
+                    return None;
+                }
+            };
+        let Some(definition) = self
+            .session
+            .catalog()
+            .sequence_definition(&database, &schema, &name)
+        else {
+            let display = parts
+                .iter()
+                .map(ident::display_ident)
+                .collect::<Vec<_>>()
+                .join(".");
+            self.error = Some(EmulatorError::Compile {
+                code: "000904",
+                sql_state: "42000",
+                message: format!("invalid identifier '{display}'"),
+            });
+            return None;
+        };
+        Some(ResolvedSequence {
+            database,
+            schema,
+            name: definition.name,
+        })
+    }
+
     /// The call for a compound identifier, `None` when it is a relation column
     /// or not a sequence reference; sets `error` when a sequence reference names
     /// no existing sequence.
     fn rewrite_call(&mut self, idents: &[Ident]) -> Option<Expr> {
+        if idents.len() == 2
+            && let Some(sequence) = self.getnextval_sequence(&idents[0]).cloned()
+        {
+            if idents[1].quote_style.is_none() && idents[1].value.eq_ignore_ascii_case("NEXTVAL") {
+                return Some(Rewrite::call(&sequence));
+            }
+            if idents[1].quote_style.is_none() && idents[1].value.eq_ignore_ascii_case("COLUMN1") {
+                return Some(null_literal());
+            }
+        }
+        if is_currval_candidate(idents) {
+            let qualifier = &idents[idents.len() - 2];
+            if self.qualifier_is_relation(qualifier) {
+                return None;
+            }
+            let display = idents
+                .iter()
+                .map(ident::display_ident)
+                .collect::<Vec<_>>()
+                .join(".");
+            self.error = Some(EmulatorError::Compile {
+                code: "000904",
+                sql_state: "42000",
+                message: format!("invalid identifier '{display}'"),
+            });
+            return None;
+        }
         if !is_nextval_candidate(idents) {
             return None;
         }
@@ -877,13 +1184,16 @@ impl Rewrite<'_> {
             .catalog()
             .sequence_definition(&database, &schema, &name)
         else {
-            self.error = Some(EmulatorError::SequenceNotFound(
-                sequence_parts
-                    .iter()
-                    .map(ident::display_ident)
-                    .collect::<Vec<_>>()
-                    .join("."),
-            ));
+            let display = idents
+                .iter()
+                .map(ident::display_ident)
+                .collect::<Vec<_>>()
+                .join(".");
+            self.error = Some(EmulatorError::Compile {
+                code: "000904",
+                sql_state: "42000",
+                message: format!("invalid identifier '{display}'"),
+            });
             return None;
         };
         let sequence = ResolvedSequence {
@@ -903,6 +1213,49 @@ fn string_literal(value: &str) -> Expr {
     )
 }
 
+fn null_literal() -> Expr {
+    Expr::Value(datafusion::sql::sqlparser::ast::Value::Null.into())
+}
+
+fn getnextval_arguments(
+    function: &datafusion::sql::sqlparser::ast::Function,
+) -> Option<Vec<Ident>> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.args.len() != 1 {
+        return None;
+    }
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = &list.args[0] else {
+        return None;
+    };
+    match expr {
+        Expr::Identifier(ident) => Some(vec![ident.clone()]),
+        Expr::CompoundIdentifier(idents) => Some(idents.clone()),
+        _ => None,
+    }
+}
+
+fn is_plain_wildcard(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_ilike.is_none()
+        && options.opt_exclude.is_none()
+        && options.opt_except.is_none()
+        && options.opt_replace.is_none()
+        && options.opt_rename.is_none()
+        && options.opt_alias.is_none()
+}
+
+fn push_getnextval_columns(projection: &mut Vec<SelectItem>, sequence: &ResolvedSequence) {
+    projection.push(SelectItem::ExprWithAlias {
+        expr: null_literal(),
+        alias: Ident::new("COLUMN1"),
+    });
+    projection.push(SelectItem::ExprWithAlias {
+        expr: Rewrite::call(sequence),
+        alias: Ident::new("NEXTVAL"),
+    });
+}
+
 impl VisitorMut for Rewrite<'_> {
     type Break = ();
 
@@ -910,20 +1263,104 @@ impl VisitorMut for Rewrite<'_> {
         let mut names = HashSet::new();
         collect_query_relations(query, &mut names);
         self.scopes.push(names);
+        self.getnextval_scopes.push(HashMap::new());
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
         self.scopes.pop();
+        self.getnextval_scopes.pop();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        let mut found = Vec::new();
+        let mut index = 0;
+        while index < select.from.len() {
+            let factor = &select.from[index];
+            let parts = match &factor.relation {
+                TableFactor::TableFunction {
+                    expr: Expr::Function(function),
+                    alias,
+                } if factor.joins.is_empty()
+                    && function
+                        .name
+                        .0
+                        .last()
+                        .and_then(|part| part.as_ident())
+                        .is_some_and(|ident| ident.value.eq_ignore_ascii_case("GETNEXTVAL")) =>
+                {
+                    getnextval_arguments(function).map(|parts| (parts, alias.clone()))
+                }
+                _ => None,
+            };
+            let Some((parts, alias)) = parts else {
+                index += 1;
+                continue;
+            };
+            let Some(sequence) = self.resolve_sequence_idents(&parts) else {
+                return ControlFlow::Break(());
+            };
+            let alias_name = alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_else(|| {
+                    self.getnextval_counter += 1;
+                    format!("__sf_getnextval_{}", self.getnextval_counter)
+                });
+            found.push((alias_name, sequence));
+            select.from.remove(index);
+        }
+        if !found.is_empty() {
+            if let Some(scope) = self.getnextval_scopes.last_mut() {
+                for (alias, sequence) in &found {
+                    scope.insert(alias.to_lowercase(), sequence.clone());
+                }
+            }
+            let mut projection = Vec::with_capacity(select.projection.len() + found.len() * 2);
+            for item in std::mem::take(&mut select.projection) {
+                match item {
+                    SelectItem::Wildcard(options) if is_plain_wildcard(&options) => {
+                        if !select.from.is_empty() {
+                            projection.push(SelectItem::Wildcard(options));
+                        }
+                        for (_, sequence) in &found {
+                            push_getnextval_columns(&mut projection, sequence);
+                        }
+                    }
+                    SelectItem::QualifiedWildcard(kind, options) => {
+                        let qualifier = match &kind {
+                            SelectItemQualifiedWildcardKind::ObjectName(name) => name
+                                .0
+                                .last()
+                                .and_then(|part| part.as_ident())
+                                .map(|ident| ident.value.to_lowercase()),
+                            _ => None,
+                        };
+                        let matched = qualifier.as_ref().and_then(|qualifier| {
+                            found
+                                .iter()
+                                .find(|(alias, _)| alias.eq_ignore_ascii_case(qualifier))
+                        });
+                        if let Some((_, sequence)) = matched {
+                            push_getnextval_columns(&mut projection, sequence);
+                        } else {
+                            projection.push(SelectItem::QualifiedWildcard(kind, options));
+                        }
+                    }
+                    other => projection.push(other),
+                }
+            }
+            select.projection = projection;
+        }
         for index in 0..select.projection.len() {
             let idents = match &select.projection[index] {
                 SelectItem::UnnamedExpr(Expr::CompoundIdentifier(idents)) => idents.clone(),
                 _ => continue,
             };
+            let column1 = idents.len() == 2
+                && idents[1].quote_style.is_none()
+                && idents[1].value.eq_ignore_ascii_case("COLUMN1");
             let call = self.rewrite_call(&idents);
             if self.error.is_some() {
                 return ControlFlow::Break(());
@@ -931,7 +1368,7 @@ impl VisitorMut for Rewrite<'_> {
             if let Some(call) = call {
                 select.projection[index] = SelectItem::ExprWithAlias {
                     expr: call,
-                    alias: Ident::new("NEXTVAL"),
+                    alias: Ident::new(if column1 { "COLUMN1" } else { "NEXTVAL" }),
                 };
             }
         }

@@ -65,6 +65,10 @@ pub struct DeltaStats {
 /// Statistics as stored next to a table (`.sfemu_stats.json`).
 const STATS_SIDECAR: &str = ".sfemu_stats.json";
 
+/// Last values handed out to a table's `AUTOINCREMENT`/`IDENTITY` columns,
+/// keyed by the column's storage key, stored next to the table.
+const IDENTITY_SIDECAR: &str = ".sfemu_identities.json";
+
 /// How many commits may sit after the last checkpoint.
 const CHECKPOINT_INTERVAL_PROPERTY: &str = "delta.checkpointInterval";
 const CHECKPOINT_INTERVAL: u64 = 10;
@@ -595,7 +599,8 @@ pub struct CatalogStore {
     self_ref: OnceLock<Weak<CatalogStore>>,
     /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
-    /// generate the same value twice.
+    /// generate the same value twice; each table also persists its columns in
+    /// [`IDENTITY_SIDECAR`] so a restart continues the sequence.
     sequences: Arc<Mutex<HashMap<String, i64>>>,
     /// `"<db>.<schema>"` -> normalized view name -> definition.
     views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
@@ -673,11 +678,6 @@ impl CatalogStore {
         store.load_functions().await?;
         store.load_semantic_views().await?;
         Ok(store)
-    }
-
-    /// `true` once the sequence for a column has been seeded from the table.
-    pub fn has_sequence(&self, key: &str) -> bool {
-        self.sequences().contains_key(key)
     }
 
     /// The sequence map, recovered from a poisoned lock.
@@ -771,14 +771,14 @@ impl CatalogStore {
         lock
     }
 
-    /// Reserve `count` values of a column's sequence and return the first one,
-    /// seeding the sequence on first use.
+    /// Reserve `count` values of a column's sequence and return the first one.
     ///
-    /// `start` is the clause's `START`; `observed` is the stored value the column
-    /// continues from (its maximum for a positive step, its minimum for a negative
-    /// one), when the caller had to read it. Seeding and reserving share one lock,
-    /// so two sessions inserting at the same time can neither both start from the
-    /// seed nor draw the same value.
+    /// `start` is the clause's `START`; the first reservation starts there,
+    /// regardless of values the column already holds. The sequence is kept in
+    /// memory and mirrored in the table's [`IDENTITY_SIDECAR`], so a restart
+    /// continues from the last value handed out. Seeding and reserving share one
+    /// lock, so two sessions inserting at the same time can neither both start
+    /// from `START` nor draw the same value.
     ///
     /// `None` means the block would leave the 64-bit range, which
     /// `querying-sequences` defines as an error ("an error results and the query
@@ -791,29 +791,55 @@ impl CatalogStore {
     pub fn reserve_sequence(
         &self,
         key: &str,
+        table_dir: &Path,
+        column: &str,
         start: i64,
-        observed: Option<i64>,
         step: i64,
         count: i64,
-    ) -> Option<i64> {
+    ) -> Result<Option<i64>, EmulatorError> {
         let mut sequences = self.sequences();
+        let mut persisted = None;
         let first = match sequences.get(key) {
             // One step on from the last value this sequence handed out.
-            Some(last) => last.checked_add(step)?,
-            None => match observed {
-                // A column that already holds values continues past the value it
-                // was seeded from.
-                Some(observed) => observed.checked_add(step)?,
-                None => start,
+            Some(last) => match last.checked_add(step) {
+                Some(value) => value,
+                None => return Ok(None),
             },
+            None => {
+                let sidecar = read_identity_sidecar(table_dir);
+                persisted = Some(sidecar);
+                match persisted
+                    .as_ref()
+                    .and_then(|values| values.get(column))
+                    .copied()
+                {
+                    Some(last) => match last.checked_add(step) {
+                        Some(value) => value,
+                        None => return Ok(None),
+                    },
+                    None => start,
+                }
+            }
         };
-        let advance = step.checked_mul((count - 1).max(0))?;
-        let last = first.checked_add(advance)?;
+        let Some(advance) = step.checked_mul((count - 1).max(0)) else {
+            return Ok(None);
+        };
+        let Some(last) = first.checked_add(advance) else {
+            return Ok(None);
+        };
+        let mut values = match persisted {
+            Some(values) => values,
+            None => read_identity_sidecar(table_dir),
+        };
+        values.insert(column.to_string(), last);
+        write_identity_sidecar(table_dir, &values)?;
         sequences.insert(key.to_string(), last);
-        Some(first)
+        Ok(Some(first))
     }
 
-    /// Forget the sequences of a table that was dropped or replaced.
+    /// Forget the in-memory sequences of a table that was dropped, replaced,
+    /// renamed or swapped. The sidecar lives in the table directory, so moving
+    /// the directory carries the state and the next reservation reloads it.
     pub fn clear_sequences(&self, database: &str, schema: &str, table: &str) {
         let prefix = format!(
             "{}.{}.{}.",
@@ -3417,6 +3443,34 @@ pub fn sequence_key(database: &str, schema: &str, table: &str, column: &str) -> 
         normalize(table),
         normalize(column)
     )
+}
+
+fn read_identity_sidecar(table_dir: &Path) -> HashMap<String, i64> {
+    std::fs::read_to_string(table_dir.join(IDENTITY_SIDECAR))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_identity_sidecar(
+    table_dir: &Path,
+    values: &HashMap<String, i64>,
+) -> Result<(), EmulatorError> {
+    std::fs::create_dir_all(table_dir)?;
+    let temporary = table_dir.join(format!("{IDENTITY_SIDECAR}.tmp"));
+    std::fs::write(&temporary, serde_json::to_vec_pretty(values)?)?;
+    std::fs::rename(&temporary, table_dir.join(IDENTITY_SIDECAR))?;
+    Ok(())
+}
+
+/// Carry a table's identity counters into a rebuilt copy of the same table.
+pub(crate) fn copy_identity_sidecar(from: &Path, to: &Path) -> Result<(), EmulatorError> {
+    let source = from.join(IDENTITY_SIDECAR);
+    if source.exists() {
+        std::fs::create_dir_all(to)?;
+        std::fs::copy(source, to.join(IDENTITY_SIDECAR))?;
+    }
+    Ok(())
 }
 
 /// Build the `INFORMATION_SCHEMA` schema of `database`.

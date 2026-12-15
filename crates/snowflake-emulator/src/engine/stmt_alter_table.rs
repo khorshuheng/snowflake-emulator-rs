@@ -103,6 +103,26 @@ impl Engine {
                         .map(DeclaredColumn::display_name)
                         .collect::<std::collections::HashSet<_>>();
                     column.name = crate::catalog::column_key(&spelling, &taken, &spellings);
+                    let non_constant_default = column.identity.is_some()
+                        || column
+                            .default_sql
+                            .as_deref()
+                            .is_some_and(|default| !is_literal_default(default));
+                    if non_constant_default
+                        && self
+                            .table_has_rows(session, &database, &schema, &table)
+                            .await?
+                    {
+                        return Err(EmulatorError::Compile {
+                            code: "002201",
+                            sql_state: "22023",
+                            message: format!(
+                                "Cannot add column '{}' with non-constant default to non-empty table '{}'.",
+                                column.display_name(),
+                                properties.display(&table)
+                            ),
+                        });
+                    }
                     let needs_rewrite = added_column_needs_rewrite(&column);
                     let projection_sql = added_column_projection(&column)?;
                     if column.default_sql.is_some() {
@@ -726,6 +746,13 @@ impl Engine {
             return Err(error);
         }
         if temporary {
+            let source_path = session.temp().path(database, schema, table);
+            let target_path = session.temp().path(database, schema, &target);
+            if let Err(error) = crate::catalog::copy_identity_sidecar(&source_path, &target_path) {
+                self.drop_alter_target(session, temporary, database, schema, &target)
+                    .await;
+                return Err(error);
+            }
             session.temp().drop_table(database, schema, table).await?;
             if let Err(error) = session
                 .temp()
@@ -747,6 +774,20 @@ impl Engine {
                     return Err(error);
                 }
             };
+            if let Some(snapshot) = &archived
+                && let Err(error) = crate::catalog::copy_identity_sidecar(
+                    snapshot,
+                    &self.catalog.table_path(database, schema, &target),
+                )
+            {
+                let _ = self
+                    .catalog
+                    .restore_archived(database, schema, table, snapshot)
+                    .await;
+                self.drop_alter_target(session, temporary, database, schema, &target)
+                    .await;
+                return Err(error);
+            }
             let retention = properties.retention_days();
             if let Err(error) = self
                 .catalog
@@ -835,6 +876,28 @@ impl Engine {
         } else {
             let _ = self.catalog.drop_table(database, schema, target).await;
         }
+    }
+
+    async fn table_has_rows(
+        &self,
+        session: &mut Session,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<bool, EmulatorError> {
+        let reference = format!(
+            "{}.{}.{}",
+            sql_quoted(&database.to_lowercase()),
+            sql_quoted(&schema.to_lowercase()),
+            sql_quoted(&table.to_lowercase())
+        );
+        let frame = session
+            .context
+            .sql(&format!("SELECT 1 AS x FROM {reference} LIMIT 1"))
+            .await
+            .map_err(EmulatorError::from)?;
+        let batches = frame.collect().await.map_err(EmulatorError::from)?;
+        Ok(batches.iter().any(|batch| batch.num_rows() > 0))
     }
 
     /// Add columns to an existing table, widening the Delta schema.
@@ -1009,27 +1072,28 @@ fn identity_from_kind(kind: &IdentityPropertyKind) -> Result<ColumnIdentity, Emu
             IdentityPropertyFormatKind::FunctionCall(parameters)
             | IdentityPropertyFormatKind::StartAndIncrement(parameters) => parameters,
         };
-        // `create-sequence` defines both values as "any value that can be
-        // represented by a 64-bit two's complement integer", so anything else is
-        // refused rather than silently replaced by the default.
-        identity.start = integer_literal(&parameters.seed).ok_or_else(|| {
-            EmulatorError::Sql(format!(
-                "AUTOINCREMENT/IDENTITY START must be a 64-bit integer, got '{}'",
-                parameters.seed
-            ))
-        })?;
-        identity.step = integer_literal(&parameters.increment).ok_or_else(|| {
-            EmulatorError::Sql(format!(
-                "AUTOINCREMENT/IDENTITY INCREMENT must be a 64-bit integer, got '{}'",
-                parameters.increment
-            ))
-        })?;
+        let parse = |expr: &SqlExpr, clause: &str| -> Result<i64, EmulatorError> {
+            let value = signed_integer_literal(expr).ok_or_else(|| EmulatorError::Compile {
+                code: "001003",
+                sql_state: "42000",
+                message: format!("syntax error: unexpected '{expr}'"),
+            })?;
+            i64::try_from(value).map_err(|_| EmulatorError::Compile {
+                code: "001008",
+                sql_state: "22023",
+                message: format!("invalid value [{value}] for parameter 'SEQUENCE_{clause}'"),
+            })
+        };
+        identity.start = parse(&parameters.seed, "START")?;
+        identity.step = parse(&parameters.increment, "INCREMENT")?;
         // `create-sequence`: "any **non-zero** value"; a zero step would hand the
         // same value to every row.
         if identity.step == 0 {
-            return Err(EmulatorError::Sql(
-                "AUTOINCREMENT/IDENTITY INCREMENT must be non-zero".to_string(),
-            ));
+            return Err(EmulatorError::Compile {
+                code: "001422",
+                sql_state: "22023",
+                message: "invalid value '0' for property 'SEQUENCE_INCREMENT'".to_string(),
+            });
         }
     }
     // Snowflake's default is NOORDER; only an explicit `ORDER` turns it on.
@@ -1140,23 +1204,16 @@ pub(crate) fn column_constraint_definitions(
     Ok(constraints)
 }
 
-/// Snowflake only accepts a literal default when a column is *added* to an
-/// existing table (`alter-table`, ADD COLUMN).
-fn ensure_added_column_default(default: &str) -> Result<(), EmulatorError> {
+/// Snowflake only accepts a literal default on a non-empty table when a column
+/// is *added* (`alter-table`, ADD COLUMN).
+fn is_literal_default(default: &str) -> bool {
     let expression = Parser::new(&SnowflakeDialect {})
         .try_with_sql(default)
         .and_then(|mut parser| parser.parse_expr());
-    let literal = match expression {
+    match expression {
         Ok(SqlExpr::Value(_)) => true,
         Ok(SqlExpr::UnaryOp { expr, .. }) => matches!(expr.as_ref(), SqlExpr::Value(_)),
         _ => false,
-    };
-    if literal {
-        Ok(())
-    } else {
-        Err(EmulatorError::Sql(format!(
-            "Invalid column default expression [{default}]"
-        )))
     }
 }
 
@@ -1172,7 +1229,6 @@ pub(crate) fn added_column_projection(column: &DeclaredColumn) -> Result<String,
         ));
     }
     if let Some(default) = &column.default_sql {
-        ensure_added_column_default(default)?;
         return Ok(default.clone());
     }
     Ok(format!(

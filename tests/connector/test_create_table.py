@@ -339,7 +339,11 @@ def test_autoincrement_requires_a_number_column(connection):
     cursor = connection.cursor()
     with pytest.raises(snowflake.connector.errors.Error) as error:
         cursor.execute("CREATE OR REPLACE TABLE seq_bad (id VARCHAR AUTOINCREMENT)")
-    assert "requires a NUMBER column" in str(error.value)
+    assert "Autoincrement/Identity is not supported on non-numeric column" in str(
+        error.value
+    )
+    assert error.value.errno == 2261
+    assert error.value.sqlstate == "0A000"
 
 
 def test_autoincrement_is_unique_across_sessions(emulator_port, connection):

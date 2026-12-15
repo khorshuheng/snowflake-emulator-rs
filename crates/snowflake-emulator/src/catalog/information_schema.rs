@@ -261,8 +261,7 @@ impl InfoSchemaView {
             ],
             // `sql-reference/info-schema/sequences`: 18 columns. START/NEXT/
             // INCREMENT are VARCHAR in the view, while the precision fields are
-            // NUMBER; MINIMUM_VALUE, MAXIMUM_VALUE and CYCLE_OPTION are "Not
-            // applicable for Snowflake" and stay NULL.
+            // NUMBER.
             Self::Sequences => vec![
                 text("SEQUENCE_CATALOG"),
                 text("SEQUENCE_SCHEMA"),
@@ -392,20 +391,23 @@ impl InformationSchemaTable {
                             database.display.clone(),
                             schema.display.clone(),
                             definition.name.clone(),
-                            "EMULATOR_USER",
+                            definition
+                                .owner
+                                .clone()
+                                .unwrap_or_else(|| "EMULATOR_USER".to_string()),
                             "NUMBER",
                             38,
                             10,
                             0,
                             definition.start.to_string(),
-                            Value::Null,
-                            Value::Null,
+                            i64::MIN.to_string(),
+                            i64::MAX.to_string(),
                             definition
                                 .next_value
                                 .map(|value| Value::from(value.to_string()))
                                 .unwrap_or(Value::Null),
                             definition.increment.to_string(),
-                            Value::Null,
+                            "NO",
                             created.clone().unwrap_or(Value::Null),
                             definition
                                 .last_altered
@@ -413,7 +415,7 @@ impl InformationSchemaTable {
                                 .map(|millis| Value::from(millis.saturating_mul(1000)))
                                 .unwrap_or(Value::Null),
                             if definition.ordered { "YES" } else { "NO" },
-                            definition.comment.clone().unwrap_or_default(),
+                            definition.comment.clone().map_or(Value::Null, Value::from),
                         ])
                         .as_array()
                         .cloned()

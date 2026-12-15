@@ -42,6 +42,9 @@ pub struct SequenceDefinition {
     pub ordered: bool,
     #[serde(default)]
     pub comment: Option<String>,
+    /// Role that created the sequence.
+    #[serde(default)]
+    pub owner: Option<String>,
     #[serde(default)]
     pub created_on: Option<i64>,
     #[serde(default)]
@@ -199,6 +202,37 @@ impl CatalogStore {
         true
     }
 
+    /// Apply an `ALTER SEQUENCE` change, preserving the counter and writing the
+    /// sidecar while the map lock is held so a concurrent `NEXTVAL` cannot slip
+    /// between the read and the write.
+    pub fn update_sequence(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        apply: impl FnOnce(&mut SequenceDefinition),
+    ) -> Result<SequenceDefinition, EmulatorError> {
+        validate_path_identifier("database", database)?;
+        validate_path_identifier("schema", schema)?;
+        validate_path_identifier("sequence", name)?;
+        let mut all = self.named_sequences();
+        let Some(sequences) = all.get_mut(&Self::view_key(database, schema)) else {
+            return Err(EmulatorError::SequenceNotFound(name.to_string()));
+        };
+        let Some(key) = resolve_sequence_key(sequences, name) else {
+            return Err(EmulatorError::SequenceNotFound(name.to_string()));
+        };
+        let Some(current) = sequences.get_mut(&key) else {
+            return Err(EmulatorError::SequenceNotFound(name.to_string()));
+        };
+        let mut updated = current.clone();
+        apply(&mut updated);
+        updated.last_altered = Some(chrono::Utc::now().timestamp_millis());
+        updated.write(&self.sequence_dir(database, schema, &key))?;
+        *current = updated.clone();
+        Ok(updated)
+    }
+
     /// Reserve `count` consecutive values of a named sequence.
     ///
     /// One lock covers the read, the arithmetic and the sidecar write, so two
@@ -348,6 +382,7 @@ mod tests {
             increment: 5,
             ordered: false,
             comment: Some("kept".to_string()),
+            owner: Some("PUBLIC".to_string()),
             created_on: Some(1_600_000_000_000),
             last_altered: Some(1_600_000_000_000),
             next_value: Some(15),

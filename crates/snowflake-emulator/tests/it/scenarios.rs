@@ -4,7 +4,7 @@
 //! trip per statement. The wire-level halves of those tests (cursor.description
 //! types, driver error mapping, rowcount) stay in Python.
 
-use crate::common::{Harness, rows};
+use crate::common::{Harness, column_names, rows};
 
 /// Compare one result cell, numerically for numbers.
 fn same_cell(actual: &str, expected: &str) -> bool {
@@ -714,5 +714,53 @@ async fn sequence_nextval_shapes() {
     assert_eq!(
         rows(&harness.exec("SELECT n FROM seq_view").await),
         [["27"]]
+    );
+
+    // `TABLE(GETNEXTVAL(seq))` exposes `COLUMN1`/`NEXTVAL`, and joined with a
+    // relation it generates one distinct value per joined row.
+    harness
+        .exec("CREATE SEQUENCE get_next ORDER START 1 INCREMENT 1")
+        .await;
+    let single = harness
+        .exec("SELECT * FROM TABLE(GETNEXTVAL(get_next))")
+        .await;
+    assert_eq!(
+        column_names(&single)
+            .into_iter()
+            .map(|name| name.to_uppercase())
+            .collect::<Vec<_>>(),
+        ["COLUMN1", "NEXTVAL"]
+    );
+    assert_eq!(rows(&single), [["", "1"]]);
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT s.NEXTVAL FROM TABLE(GETNEXTVAL(get_next)) s")
+                .await
+        ),
+        [["2"]]
+    );
+    harness.exec("CREATE TABLE get_rows (x INT)").await;
+    harness
+        .exec("INSERT INTO get_rows VALUES (1), (2), (3)")
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT x, s.NEXTVAL AS n FROM get_rows, \
+                     TABLE(GETNEXTVAL(get_next)) s ORDER BY x"
+                )
+                .await
+        ),
+        [["1", "3"], ["2", "4"], ["3", "5"]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT * FROM get_rows, TABLE(GETNEXTVAL(get_next)) s ORDER BY x")
+                .await
+        ),
+        [["1", "", "6"], ["2", "", "7"], ["3", "", "8"]]
     );
 }

@@ -735,16 +735,16 @@ impl Engine {
     /// Reserve `count` values of an `AUTOINCREMENT`/`IDENTITY` column and return
     /// the first one.
     ///
-    /// The sequence is seeded from the column's own extreme — its maximum for a
-    /// positive step, its minimum for a negative one — the first time it is used,
-    /// then advanced in memory, so two sessions inserting at the same time cannot
-    /// draw the same value and a column that already holds explicit values keeps
-    /// producing distinct ones. A range with no value left is an error, not a
-    /// wrapped or repeated one (`querying-sequences`).
+    /// The sequence is independent of the values in the column: the first
+    /// reservation starts at the clause's `START`, and explicit inserts neither
+    /// seed nor advance it. The counter is shared across sessions and persisted
+    /// in the table directory, so a restart continues from the last value handed
+    /// out. A range with no value left is an error, not a wrapped or repeated
+    /// one (`querying-sequences`).
     pub(crate) async fn reserve_identity_block(
         &self,
         session: &mut Session,
-        request: &ExecuteRequest<'_>,
+        _request: &ExecuteRequest<'_>,
         database: &str,
         schema: &str,
         table: &str,
@@ -753,22 +753,25 @@ impl Engine {
         count: i64,
     ) -> Result<i64, EmulatorError> {
         let key = crate::catalog::sequence_key(database, schema, table, &column.name);
-        let mut observed = None;
-        if !self.catalog.has_sequence(&key) {
-            // Internal lookups address storage keys (always lower case) and skip
-            // the quoted-identifier lowering pass, so quote the key.
-            let qualified = format!(
-                "{}.{}.{}",
-                crate::model::ident::quote(&crate::catalog::normalize(database)),
-                crate::model::ident::quote(&crate::catalog::normalize(schema)),
-                crate::model::ident::quote(&crate::catalog::normalize(table))
-            );
-            observed = self
-                .identity_bound(session, request, &qualified, column, identity.step)
-                .await?;
-        }
+        let table_dir = if session
+            .temp()
+            .table_provider(database, schema, table)
+            .await
+            .is_some()
+        {
+            session.temp().path(database, schema, table)
+        } else {
+            self.catalog.table_path(database, schema, table)
+        };
         self.catalog
-            .reserve_sequence(&key, identity.start, observed, identity.step, count.max(1))
+            .reserve_sequence(
+                &key,
+                &table_dir,
+                &column.name,
+                identity.start,
+                identity.step,
+                count.max(1),
+            )?
             .ok_or_else(|| {
                 EmulatorError::NumberOutOfRange(format!(
                     "the AUTOINCREMENT/IDENTITY sequence of column '{}' in {}.{} has no \
@@ -778,84 +781,6 @@ impl Engine {
                     table
                 ))
             })
-    }
-
-    /// The stored value an `AUTOINCREMENT`/`IDENTITY` column continues from,
-    /// truncated to whole numbers: the highest one for a positive `step`, the
-    /// lowest for a negative one.
-    ///
-    /// The value is read in the column's own storage type, so a `NUMBER`/`INT`
-    /// column seeds exactly (a `DOUBLE` round trip loses the low bits above 2^53
-    /// and could re-issue an existing key), while a `FLOAT` column — which cannot
-    /// hold every integer past 2^53 anyway — truncates. A value past the 64-bit
-    /// range clamps to the boundary, so the reservation reports the exhausted
-    /// range instead of restarting from `START`.
-    async fn identity_bound(
-        &self,
-        session: &mut Session,
-        request: &ExecuteRequest<'_>,
-        qualified_table: &str,
-        column: &DeclaredColumn,
-        step: i64,
-    ) -> Result<Option<i64>, EmulatorError> {
-        // A negative step runs downward, so the column's *minimum* is the value it
-        // continues from; seeding from the maximum would re-issue the value just
-        // below it.
-        let aggregate = if step < 0 { "MIN" } else { "MAX" };
-        let sql = format!(
-            "SELECT {aggregate}({column}) FROM {qualified_table}",
-            column = crate::model::ident::quote(&column.name),
-        );
-        let (_, batches, _) = self
-            .execute_query_data(session, &sql, request, &Default::default())
-            .await?;
-        let Some(values) = batches
-            .first()
-            .filter(|batch| batch.num_columns() > 0 && batch.num_rows() > 0)
-            .map(|batch| batch.column(0))
-        else {
-            return Ok(None);
-        };
-        use datafusion::arrow::array::Array;
-        use datafusion::arrow::datatypes::DataType;
-        // An aggregate over an empty table is one NULL row, so every branch skips
-        // NULLs: reading the slot directly would turn "no rows yet" into `0` and
-        // seed the sequence from zero instead of `START`.
-        let bound = match values.data_type() {
-            // `INT`/`NUMBER` are `Decimal128`; an `Int64` column is storage written
-            // before the numeric types were widened.
-            DataType::Int64 => values
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Int64Array>()
-                .map(|values| values.iter().flatten().next()),
-            DataType::Decimal128(_, scale) => values
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
-                .map(|values| {
-                    let divisor = 10_i128.checked_pow(*scale as u32).unwrap_or(i128::MAX);
-                    values.iter().flatten().next().map(|value| {
-                        (value / divisor).clamp(i64::MIN as i128, i64::MAX as i128) as i64
-                    })
-                }),
-            // A `FLOAT` cannot hold every integer past 2^53 anyway, so truncating is
-            // the closest it can get to the stored maximum.
-            DataType::Float64 => values
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Float64Array>()
-                .map(|values| {
-                    values
-                        .iter()
-                        .flatten()
-                        .next()
-                        .map(|value| value.trunc() as i64)
-                }),
-            other => {
-                return Err(EmulatorError::Unsupported(format!(
-                    "AUTOINCREMENT/IDENTITY cannot read the stored bound of a '{other}' column"
-                )));
-            }
-        };
-        Ok(bound.flatten())
     }
 
     /// Wrap insert values that target a `VARCHAR(n)` column in a length guard.

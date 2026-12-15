@@ -1113,11 +1113,15 @@ fn declared_column(
             SnowflakeType::Integer | SnowflakeType::Number { .. } | SnowflakeType::Float
         )
     {
-        return Err(EmulatorError::Unsupported(format!(
-            "AUTOINCREMENT/IDENTITY requires a NUMBER column, '{}' is {}",
-            declared.display_name(),
-            declared.snowflake_type.sql_type()
-        )));
+        return Err(EmulatorError::Compile {
+            code: "002261",
+            sql_state: "0A000",
+            message: format!(
+                "Autoincrement/Identity is not supported on non-numeric column '{} {}'.",
+                declared.display_name(),
+                declared.snowflake_type.sql_type()
+            ),
+        });
     }
     Ok(declared)
 }
@@ -1173,16 +1177,6 @@ fn statement_targets(statement: &Statement) -> Vec<ObjectName> {
         }
         _ => Vec::new(),
     }
-}
-
-/// The value of an integer literal, if `expr` is one.
-///
-/// A negation is parsed as a sign applied to a positive magnitude, so the
-/// documented lower bound arrives as `-(9223372036854775808)`; the intermediate
-/// is read as `i128` so `START -9223372036854775808` is a valid 64-bit value
-/// rather than an out-of-range magnitude.
-fn integer_literal(expr: &SqlExpr) -> Option<i64> {
-    i64::try_from(signed_integer_literal(expr)?).ok()
 }
 
 /// Table-level DDL metadata, including the clauses the emulator cannot honour.

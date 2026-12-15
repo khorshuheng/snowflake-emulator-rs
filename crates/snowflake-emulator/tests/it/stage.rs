@@ -2610,11 +2610,11 @@ async fn copy_into_location_unloads_typed_variant_without_the_tag() {
     assert_eq!(values[0][0], "\"2024-10-10\"");
 }
 
-/// `sql-reference/sql/copy-into-table`: columns excluded from a COPY INTO
-/// column list cannot have a sequence as their default value, so an omitted
-/// AUTOINCREMENT column is refused instead of loading NULL.
+/// Live generates identity values for a column an explicit COPY INTO column
+/// list omits, both for a query source and for a file projected straight onto
+/// the listed columns; an empty stage consumes none.
 #[tokio::test]
-async fn copy_into_rejects_an_omitted_identity_column() {
+async fn copy_into_fills_an_omitted_identity_column() {
     let mut harness = Harness::new().await;
     harness
         .exec("CREATE TABLE assigned (id NUMBER AUTOINCREMENT, name VARCHAR)")
@@ -2629,44 +2629,54 @@ async fn copy_into_rejects_an_omitted_identity_column() {
         "{\"name\":\"a\"}\n{\"name\":\"b\"}\n",
     )
     .unwrap();
-
+    harness
+        .exec("CREATE STAGE csv_stage FILE_FORMAT=(TYPE=CSV)")
+        .await;
+    let csv_dir = harness.stage_dir("csv_stage");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+    std::fs::write(csv_dir.join("people.csv"), "d\ne\n").unwrap();
     harness
         .exec("CREATE STAGE empty_people_stage FILE_FORMAT=(TYPE=JSON)")
         .await;
-    for sql in [
-        "COPY INTO assigned (name) FROM (SELECT $1:name AS name FROM @people_stage/people.json)",
-        "COPY INTO assigned (name) FROM @people_stage",
-        "COPY INTO assigned (name) FROM @empty_people_stage",
-    ] {
-        let error = harness.try_exec(sql).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot have a sequence as its default value"),
-            "{sql}: {error}"
-        );
-    }
-    let empty = harness.exec("SELECT COUNT(*) AS c FROM assigned").await;
-    assert_eq!(rows(&empty), vec![vec!["0".to_string()]]);
 
-    // The plain INSERT still fills the sequence for the same omitted column.
+    harness
+        .exec(
+            "COPY INTO assigned (name) \
+             FROM (SELECT $1:name AS name FROM @people_stage/people.json)",
+        )
+        .await;
+    harness
+        .exec("COPY INTO assigned (name) FROM @csv_stage FILES=('people.csv')")
+        .await;
+    let report = harness
+        .exec("COPY INTO assigned (name) FROM @empty_people_stage")
+        .await;
+    assert_eq!(rows(&report).len(), 0);
+
+    // The plain INSERT continues the same sequence; the empty stage consumed
+    // nothing.
     harness
         .exec("INSERT INTO assigned (name) VALUES ('c')")
         .await;
-    let inserted = harness
+    let loaded = harness
         .exec("SELECT id, name FROM assigned ORDER BY name")
         .await;
     assert_eq!(
-        rows(&inserted),
-        vec![vec!["1".to_string(), "c".to_string()]]
+        rows(&loaded),
+        vec![
+            vec!["1".to_string(), "a".to_string()],
+            vec!["2".to_string(), "b".to_string()],
+            vec!["5".to_string(), "c".to_string()],
+            vec!["3".to_string(), "d".to_string()],
+            vec!["4".to_string(), "e".to_string()],
+        ]
     );
 }
 
-/// `sql-reference/sql/copy-into-table`: excluded columns cannot have a
-/// sequence as their default value — an explicit `DEFAULT seq.NEXTVAL` is
-/// refused rather than consuming values.
+/// Live evaluates an omitted `DEFAULT seq.NEXTVAL` column once per loaded row,
+/// from both a query source and a file projected onto the listed columns.
 #[tokio::test]
-async fn copy_into_rejects_an_omitted_sequence_default() {
+async fn copy_into_fills_an_omitted_sequence_default() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE SEQUENCE assigned_seq").await;
     harness
@@ -2677,26 +2687,43 @@ async fn copy_into_rejects_an_omitted_sequence_default() {
         .await;
     let stage_dir = harness.stage_dir("seq_stage");
     std::fs::create_dir_all(&stage_dir).unwrap();
-    std::fs::write(stage_dir.join("seq.json"), "{\"name\":\"a\"}\n").unwrap();
+    std::fs::write(
+        stage_dir.join("seq.json"),
+        "{\"name\":\"a\"}\n{\"name\":\"b\"}\n",
+    )
+    .unwrap();
+    harness
+        .exec("CREATE STAGE seq_csv_stage FILE_FORMAT=(TYPE=CSV)")
+        .await;
+    let csv_dir = harness.stage_dir("seq_csv_stage");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+    std::fs::write(csv_dir.join("seq.csv"), "c\nd\n").unwrap();
 
-    for sql in [
-        "COPY INTO seq_assigned (name) FROM (SELECT $1:name AS name FROM @seq_stage/seq.json)",
-        "COPY INTO seq_assigned (name) FROM @seq_stage",
-    ] {
-        let error = harness.try_exec(sql).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot have a sequence as its default value"),
-            "{sql}: {error}"
-        );
-    }
-    let empty = harness.exec("SELECT COUNT(*) AS c FROM seq_assigned").await;
-    assert_eq!(rows(&empty), vec![vec!["0".to_string()]]);
-    let first = harness
+    harness
+        .exec(
+            "COPY INTO seq_assigned (name) \
+             FROM (SELECT $1:name AS name FROM @seq_stage/seq.json)",
+        )
+        .await;
+    harness
+        .exec("COPY INTO seq_assigned (name) FROM @seq_csv_stage FILES=('seq.csv')")
+        .await;
+    let loaded = harness
+        .exec("SELECT id, name FROM seq_assigned ORDER BY name")
+        .await;
+    assert_eq!(
+        rows(&loaded),
+        vec![
+            vec!["1".to_string(), "a".to_string()],
+            vec!["2".to_string(), "b".to_string()],
+            vec!["3".to_string(), "c".to_string()],
+            vec!["4".to_string(), "d".to_string()],
+        ]
+    );
+    let next = harness
         .exec("SELECT assigned_seq.NEXTVAL FROM (SELECT 1)")
         .await;
-    assert_eq!(rows(&first), vec![vec!["1".to_string()]]);
+    assert_eq!(rows(&next), vec![vec!["5".to_string()]]);
 }
 
 /// Columns excluded from a COPY INTO column list take their declared `DEFAULT`;

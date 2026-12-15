@@ -59,8 +59,12 @@ pub async fn submit_statement(
     if let Some(warehouse) = &body.warehouse {
         session.warehouse = warehouse.clone();
     }
-    if let Some(role) = &body.role {
-        session.role = role.clone();
+    if let Some(role) = body
+        .role
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        session.role = role.to_string();
     }
     if let Err(error) = session.rebuild_context() {
         return error_status(error.to_string(), error.sql_state(), error.code());

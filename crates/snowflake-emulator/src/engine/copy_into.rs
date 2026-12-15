@@ -926,6 +926,27 @@ impl Engine {
         batches: Vec<RecordBatch>,
         request: &ExecuteRequest<'_>,
     ) -> Result<usize, EmulatorError> {
+        let row_count = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let mut identity_starts = std::collections::HashMap::new();
+        if row_count > 0 {
+            for column in default_columns {
+                if let Some(identity) = &column.identity {
+                    let first = self
+                        .reserve_identity_block(
+                            session,
+                            request,
+                            database,
+                            schema,
+                            table,
+                            column,
+                            identity,
+                            row_count as i64,
+                        )
+                        .await?;
+                    identity_starts.insert(column.name.clone(), first);
+                }
+            }
+        }
         let tmp = format!("__sfemu_copy_{}", uuid::Uuid::new_v4().simple());
         let memory =
             datafusion::datasource::MemTable::try_new(Arc::clone(planner_schema), vec![batches])?;
@@ -941,6 +962,7 @@ impl Engine {
                     planner_schema,
                     declared,
                     default_columns,
+                    &identity_starts,
                 )
                 .await;
             let _ = session.context.deregister_table(tmp.as_str());
@@ -997,15 +1019,22 @@ impl Engine {
         planner_schema: &SchemaRef,
         declared: &[DeclaredColumn],
         default_columns: &[DeclaredColumn],
+        identity_starts: &std::collections::HashMap<String, i64>,
     ) -> Result<Vec<RecordBatch>, EmulatorError> {
         let mut projections = Vec::with_capacity(declared.len() * 2);
         for column in declared {
-            let is_default = default_columns
+            let is_omitted = default_columns
                 .iter()
                 .any(|default| default.name == column.name);
             let name = crate::model::ident::quoted_sql(&column.name);
-            if is_default {
-                let expression = column.default_sql.as_deref().unwrap_or("NULL");
+            if is_omitted {
+                let expression = match (&column.identity, identity_starts.get(&column.name)) {
+                    (Some(identity), Some(first)) => {
+                        format!("{first} + {} * (ROW_NUMBER() OVER () - 1)", identity.step)
+                    }
+                    (Some(_), None) => "NULL".to_string(),
+                    (None, _) => column.default_sql.as_deref().unwrap_or("NULL").to_string(),
+                };
                 projections.push(format!(
                     "CAST(({expression}) AS {}) AS {name}",
                     column.snowflake_type.sql_type()
@@ -1103,12 +1132,11 @@ impl Engine {
     }
 }
 
-/// Columns an explicit COPY INTO column list leaves out, after refusing the
-/// ones Snowflake refuses.
+/// Columns an explicit COPY INTO column list leaves out.
 ///
-/// `sql-reference/sql/copy-into-table`: "Any columns excluded from this column
-/// list are populated by their default value (NULL, if not specified). However,
-/// excluded columns cannot have a sequence as their default value."
+/// `sql-reference/sql/copy-into-table` says excluded columns take their default
+/// value; live also evaluates an identity or `<sequence>.NEXTVAL` default per
+/// loaded row.
 fn copy_excluded_columns(
     declared: &[DeclaredColumn],
     into_columns: Option<&[Ident]>,
@@ -1116,7 +1144,7 @@ fn copy_excluded_columns(
     let Some(columns) = into_columns else {
         return Ok(Vec::new());
     };
-    let excluded = declared
+    Ok(declared
         .iter()
         .filter(|column| {
             !columns
@@ -1124,65 +1152,15 @@ fn copy_excluded_columns(
                 .any(|listed| listed.value.eq_ignore_ascii_case(&column.name))
         })
         .cloned()
-        .collect::<Vec<_>>();
-    for column in &excluded {
-        let sequence = column.identity.is_some()
-            || column
-                .default_sql
-                .as_deref()
-                .is_some_and(default_references_sequence);
-        if sequence {
-            return Err(EmulatorError::Sql(format!(
-                "column '{}' cannot have a sequence as its default value",
-                column.display_name()
-            )));
-        }
-    }
-    Ok(excluded)
+        .collect())
 }
 
 fn default_columns_of(excluded: &[DeclaredColumn]) -> Vec<DeclaredColumn> {
     excluded
         .iter()
-        .filter(|column| column.default_sql.is_some())
+        .filter(|column| column.default_sql.is_some() || column.identity.is_some())
         .cloned()
         .collect()
-}
-
-/// Does a stored `DEFAULT` expression reference a sequence?
-///
-/// Snowflake spells that as `<sequence>.NEXTVAL`; the catalog renderer stores
-/// the default as SQL text, so the expression is parsed and visited for the
-/// same shape the sequence rewrite recognises.
-fn default_references_sequence(default_sql: &str) -> bool {
-    let Ok(expr) = Parser::new(&SnowflakeDialect {})
-        .try_with_sql(default_sql)
-        .and_then(|mut parser| parser.parse_expr())
-    else {
-        return false;
-    };
-    struct Finder {
-        found: bool,
-    }
-    impl datafusion::sql::sqlparser::ast::Visitor for Finder {
-        type Break = ();
-        fn pre_visit_expr(
-            &mut self,
-            expr: &datafusion::sql::sqlparser::ast::Expr,
-        ) -> std::ops::ControlFlow<()> {
-            if let datafusion::sql::sqlparser::ast::Expr::CompoundIdentifier(parts) = expr
-                && super::sequence::is_nextval_candidate(parts)
-            {
-                self.found = true;
-                return std::ops::ControlFlow::Break(());
-            }
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    use datafusion::sql::sqlparser::ast::Visit as _;
-    let mut finder = Finder { found: false };
-    let _ = expr.visit(&mut finder);
-    finder.found
 }
 
 #[derive(Default)]

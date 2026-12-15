@@ -2172,28 +2172,11 @@ async fn an_exhausted_sequence_errors_without_disturbing_other_tables() {
     );
 }
 
-/// A descending column is seeded from its *minimum*, so a table that already
-/// holds explicit values is not handed one of them again, and the lower bound is
-/// an error in the same way (`START` accepts `-2^63`).
+/// The lower bound is an error in the same way as the upper one (`START` accepts
+/// `-2^63`).
 #[tokio::test]
-async fn a_descending_sequence_continues_below_the_minimum_and_errors_at_the_bound() {
+async fn a_descending_sequence_errors_at_the_bound() {
     let mut h = Harness::new().await;
-    exec(
-        &mut h,
-        "CREATE TABLE desc_seed (id INTEGER AUTOINCREMENT START 100 INCREMENT -1, v INTEGER)",
-    )
-    .await;
-    exec(&mut h, "INSERT INTO desc_seed VALUES (100, 1), (99, 2)").await;
-    exec(&mut h, "INSERT INTO desc_seed (v) VALUES (3)").await;
-    assert_eq!(
-        select_all(&mut h, "desc_seed").await,
-        vec![
-            vec!["98".to_string(), "3".to_string()],
-            vec!["99".to_string(), "2".to_string()],
-            vec!["100".to_string(), "1".to_string()],
-        ]
-    );
-
     exec(
         &mut h,
         "CREATE TABLE at_bottom (id INTEGER AUTOINCREMENT START -9223372036854775808 INCREMENT -1, v INTEGER)",

@@ -192,21 +192,56 @@ async fn adding_a_not_null_column_without_a_default_is_rejected() {
 }
 
 #[tokio::test]
-async fn adding_an_autoincrement_column_backfills_existing_rows() {
+async fn adding_an_autoincrement_column_requires_an_empty_table() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE t (a INT)").await;
     harness.exec("INSERT INTO t VALUES (1), (2)").await;
-    harness
-        .exec("ALTER TABLE t ADD COLUMN id INT AUTOINCREMENT")
-        .await;
+    let error = harness
+        .try_exec("ALTER TABLE t ADD COLUMN id INT AUTOINCREMENT")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002201", "{error}");
+    assert_eq!(error.sql_state(), "22023", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("Cannot add column 'ID' with non-constant default to non-empty table 'T'."),
+        "{error}"
+    );
     assert_eq!(
-        cells(&harness.exec("SELECT a, id FROM t ORDER BY a").await),
+        cells(&harness.exec("SELECT a FROM t ORDER BY a").await),
+        [["1"], ["2"]]
+    );
+
+    // An empty table can take the column, and the sequence starts at `START`.
+    harness.exec("CREATE TABLE e (a INT)").await;
+    harness
+        .exec("ALTER TABLE e ADD COLUMN id INT AUTOINCREMENT ORDER")
+        .await;
+    harness.exec("INSERT INTO e (a) VALUES (1), (2)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT a, id FROM e ORDER BY a").await),
         [["1", "1"], ["2", "2"]]
     );
-    harness.exec("INSERT INTO t (a) VALUES (3)").await;
+
+    // A non-constant `DEFAULT` follows the same rule.
+    harness
+        .exec("CREATE SEQUENCE sd ORDER START 10 INCREMENT 2")
+        .await;
+    let error = harness
+        .try_exec("ALTER TABLE t ADD COLUMN id2 INT DEFAULT sd.NEXTVAL")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002201", "{error}");
+    assert_eq!(error.sql_state(), "22023", "{error}");
+    harness.exec("CREATE TABLE es (a INT)").await;
+    harness
+        .exec("ALTER TABLE es ADD COLUMN id INT DEFAULT sd.NEXTVAL")
+        .await;
+    harness.exec("INSERT INTO es (a) VALUES (1)").await;
     assert_eq!(
-        cells(&harness.exec("SELECT id FROM t WHERE a = 3").await),
-        [["3"]]
+        cells(&harness.exec("SELECT a, id FROM es").await),
+        [["1", "10"]]
     );
 }
 
@@ -1633,29 +1668,42 @@ async fn information_schema_columns_reports_identity_metadata() {
 #[tokio::test]
 async fn autoincrement_declarations_are_validated() {
     let mut harness = Harness::new().await;
-    for (sql, expected) in [
+    for (sql, code, state, expected) in [
         (
             "CREATE TABLE v1 (id INT AUTOINCREMENT DEFAULT 1)",
+            "001003",
+            "42000",
             "mutually exclusive",
         ),
         (
             "CREATE TABLE v2 (id INT AUTOINCREMENT START 1 INCREMENT 0)",
-            "non-zero",
+            "001422",
+            "22023",
+            "invalid value '0' for property 'SEQUENCE_INCREMENT'",
         ),
         (
             "CREATE TABLE v3 (id INT AUTOINCREMENT START 1 INCREMENT 1.5)",
-            "64-bit integer",
+            "001003",
+            "42000",
+            "syntax error",
         ),
         (
             "CREATE TABLE v4 (id INT AUTOINCREMENT START 1.5 INCREMENT 1)",
-            "64-bit integer",
+            "001003",
+            "42000",
+            "syntax error",
         ),
         (
             "CREATE TABLE v5 (id VARCHAR AUTOINCREMENT)",
-            "requires a NUMBER column",
+            "002261",
+            "0A000",
+            "Autoincrement/Identity is not supported on non-numeric column 'ID VARCHAR(16777216)'.",
         ),
     ] {
-        let message = error_of(&mut harness, sql).await;
+        let error = harness.try_exec(sql).await.unwrap_err();
+        let message = error.to_string();
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.sql_state(), state, "{sql}: {error}");
         assert!(
             message.contains(expected),
             "unexpected error for `{sql}`: {message}"
@@ -1739,43 +1787,49 @@ async fn a_default_cannot_be_attached_to_an_identity_column() {
         .await;
 }
 
-/// The seed is read in the column's own storage type: a `NUMBER(p,s)` maximum is
-/// exact (truncated to whole numbers) and a `FLOAT` one is truncating, so neither
-/// fails with an Arrow cast error when the column holds a value it is allowed to
-/// have.
+/// An identity sequence starts at its `START` and ignores explicit values in
+/// the column; it is persisted with the table so a restart continues it even
+/// after every row was removed. A table rename carries the state with the table.
 #[tokio::test]
-async fn identity_columns_seed_from_a_fractional_or_float_maximum() {
+async fn identity_sequence_ignores_explicit_values_and_survives_restart() {
     let mut harness = Harness::new().await;
-    // A fractional explicit value truncates: the next value stays above it.
     harness
-        .exec("CREATE TABLE seeded (id NUMBER(10,2) AUTOINCREMENT, v INT)")
+        .exec("CREATE TABLE assigned_ids (id INT AUTOINCREMENT ORDER, v INT)")
         .await;
-    harness.exec("INSERT INTO seeded VALUES (5.75, 1)").await;
-    harness.exec("INSERT INTO seeded (v) VALUES (2)").await;
+    harness
+        .exec("INSERT INTO assigned_ids VALUES (100, 1)")
+        .await;
+    harness
+        .exec("INSERT INTO assigned_ids (v) VALUES (2)")
+        .await;
     assert_eq!(
-        cells(&harness.exec("SELECT id FROM seeded ORDER BY v").await),
-        [["5.75"], ["6.00"]]
+        cells(
+            &harness
+                .exec("SELECT id, v FROM assigned_ids ORDER BY v")
+                .await
+        ),
+        [["100", "1"], ["1", "2"]]
     );
 
-    // A `NUMBER(38,0)` maximum is read exactly: a `DOUBLE` round trip would lose
-    // the low bits above 2^53 and re-issue the value that is already there.
+    // A descending sequence also starts at `START`, even when the column already
+    // holds that value, and explicit inserts do not move it.
     harness
-        .exec("CREATE TABLE wide (id NUMBER(38,0) AUTOINCREMENT, v INT)")
+        .exec("CREATE TABLE desc_ids (id INT AUTOINCREMENT START 100 INCREMENT -1 ORDER, v INT)")
         .await;
     harness
-        .exec("INSERT INTO wide VALUES (9007199254740993, 1)")
+        .exec("INSERT INTO desc_ids VALUES (100, 1), (99, 2)")
         .await;
-    harness.exec("INSERT INTO wide (v) VALUES (2)").await;
+    harness.exec("INSERT INTO desc_ids (v) VALUES (3)").await;
     assert_eq!(
-        cells(&harness.exec("SELECT id FROM wide ORDER BY v").await),
-        [["9007199254740993"], ["9007199254740994"]]
+        cells(&harness.exec("SELECT id, v FROM desc_ids ORDER BY v").await),
+        [["100", "1"], ["99", "2"], ["100", "3"]]
     );
 
-    // An empty table has no stored bound: the seed must fall back to `START`, not
-    // to the null slot's zero (a `FLOAT` aggregate reads as 0.0 when skipped
-    // carelessly, which made `START 100` generate 5).
+    // `FLOAT` is a valid identity type and still starts at `START`.
     harness
-        .exec("CREATE TABLE float_start (id FLOAT AUTOINCREMENT START 100 INCREMENT 5, v INT)")
+        .exec(
+            "CREATE TABLE float_start (id FLOAT AUTOINCREMENT START 100 INCREMENT 5 ORDER, v INT)",
+        )
         .await;
     harness.exec("INSERT INTO float_start (v) VALUES (1)").await;
     assert_eq!(
@@ -1783,21 +1837,39 @@ async fn identity_columns_seed_from_a_fractional_or_float_maximum() {
         [["100.0"]]
     );
 
-    // A `FLOAT` value past the 64-bit range reports the exhausted sequence
-    // instead of an Arrow cast error, and nothing is written.
+    // An `ALTER TABLE` rebuild carries the counter to its replacement.
     harness
-        .exec("CREATE TABLE huge (id FLOAT AUTOINCREMENT, v INT)")
+        .exec("CREATE TABLE rebuild_ids (id INT AUTOINCREMENT ORDER, v INT)")
         .await;
-    harness.exec("INSERT INTO huge VALUES (1e30, 1)").await;
-    let message = error_of(&mut harness, "INSERT INTO huge (v) VALUES (2)").await;
-    assert!(
-        message.contains("no values left"),
-        "unexpected error: {message}"
-    );
+    harness.exec("INSERT INTO rebuild_ids (v) VALUES (1)").await;
+    harness
+        .exec("ALTER TABLE rebuild_ids RENAME COLUMN v TO label")
+        .await;
+    harness
+        .exec("INSERT INTO rebuild_ids (label) VALUES (2)")
+        .await;
     assert_eq!(
-        cells(&harness.exec("SELECT v FROM huge").await),
-        [["1"]],
-        "the refused insert must not be written"
+        cells(
+            &harness
+                .exec("SELECT id, label FROM rebuild_ids ORDER BY label")
+                .await
+        ),
+        [["1", "1"], ["2", "2"]]
+    );
+
+    // The counter is persisted, not reconstructed from the rows: clear them,
+    // rename the table, and restart before the next insert.
+    harness.exec("TRUNCATE TABLE assigned_ids").await;
+    harness
+        .exec("ALTER TABLE assigned_ids RENAME TO renamed_ids")
+        .await;
+    let mut restarted = harness.restart().await;
+    restarted
+        .exec("INSERT INTO renamed_ids (v) VALUES (4)")
+        .await;
+    assert_eq!(
+        cells(&restarted.exec("SELECT id, v FROM renamed_ids").await),
+        [["2", "4"]]
     );
 }
 
@@ -1845,36 +1917,38 @@ async fn sequences_create_show_information_schema_and_drop() {
     assert_eq!(
         column_names(&shown),
         [
-            "created_on",
             "name",
             "database_name",
             "schema_name",
             "next_value",
             "interval",
+            "created_on",
             "owner",
             "comment",
+            "owner_role_type",
             "ordered",
         ]
     );
     let rows = cells(&shown);
     let seq5 = rows
         .iter()
-        .find(|row| row[1] == "SEQ5")
+        .find(|row| row[0] == "SEQ5")
         .unwrap_or_else(|| panic!("SEQ5 missing from {rows:?}"));
-    assert_eq!(seq5[2], "EMULATOR_DB");
-    assert_eq!(seq5[3], "PUBLIC");
-    assert_eq!(seq5[4], "15");
-    assert_eq!(seq5[5], "5");
-    assert_eq!(seq5[6], "EMULATOR_USER");
+    assert_eq!(seq5[1], "EMULATOR_DB");
+    assert_eq!(seq5[2], "PUBLIC");
+    assert_eq!(seq5[3], "15");
+    assert_eq!(seq5[4], "5");
+    assert_eq!(seq5[6], "ACCOUNTADMIN");
     assert_eq!(seq5[7], "c's");
-    assert_eq!(seq5[8], "YES");
+    assert_eq!(seq5[8], "ROLE");
+    assert_eq!(seq5[9], "Y");
     let plain = rows
         .iter()
-        .find(|row| row[1] == "SQ")
+        .find(|row| row[0] == "SQ")
         .unwrap_or_else(|| panic!("SQ missing from {rows:?}"));
-    assert_eq!(plain[4], "3");
-    assert_eq!(plain[5], "1");
-    assert_eq!(plain[8], "NO");
+    assert_eq!(plain[3], "3");
+    assert_eq!(plain[4], "1");
+    assert_eq!(plain[9], "N");
 
     let info = harness
         .exec(
@@ -1893,17 +1967,17 @@ async fn sequences_create_show_information_schema_and_drop() {
             "EMULATOR_DB",
             "PUBLIC",
             "SEQ5",
-            "EMULATOR_USER",
+            "ACCOUNTADMIN",
             "NUMBER",
             "38",
             "10",
             "0",
             "10",
-            "",
-            "",
+            "-9223372036854775808",
+            "9223372036854775807",
             "15",
             "5",
-            "",
+            "NO",
         ]
     );
     assert_eq!(row[14], "YES");
@@ -1911,12 +1985,18 @@ async fn sequences_create_show_information_schema_and_drop() {
     assert_ne!(row[16], "");
     assert_ne!(row[17], "");
 
+    let error = harness.try_exec("SELECT seq5.CURRVAL").await.unwrap_err();
+    assert_eq!(error.code(), "000904", "{error}");
+    assert_eq!(error.sql_state(), "42000", "{error}");
+    assert!(error.to_string().contains("SEQ5.CURRVAL"), "{error}");
+
     harness.exec("DROP SEQUENCE seq5").await;
     let rows = cells(&harness.exec("SHOW SEQUENCES").await);
-    assert!(rows.iter().all(|row| row[1] != "SEQ5"), "{rows:?}");
+    assert!(rows.iter().all(|row| row[0] != "SEQ5"), "{rows:?}");
     let error = harness.try_exec("SELECT seq5.NEXTVAL").await.unwrap_err();
-    assert_eq!(error.code(), "002003", "{error}");
-    assert_eq!(error.sql_state(), "02000", "{error}");
+    assert_eq!(error.code(), "000904", "{error}");
+    assert_eq!(error.sql_state(), "42000", "{error}");
+    assert!(error.to_string().contains("SEQ5.NEXTVAL"), "{error}");
 
     // Recreating starts a new version at START, not where the old one stopped.
     harness
@@ -1936,7 +2016,7 @@ async fn sequences_handle_unicode_boundaries_and_refusals() {
         [["-3"]]
     );
     let rows = cells(&harness.exec("SHOW SEQUENCES").await);
-    assert!(rows.iter().any(|row| row[1] == "Ünïcode Séq"), "{rows:?}");
+    assert!(rows.iter().any(|row| row[0] == "Ünïcode Séq"), "{rows:?}");
     harness.exec("DROP SEQUENCE \"Ünïcode Séq\"").await;
 
     // The 64-bit edges: the boundary value itself is handed out, the next one is
@@ -1976,33 +2056,52 @@ async fn sequences_handle_unicode_boundaries_and_refusals() {
         .try_exec("CREATE OR REPLACE SEQUENCE IF NOT EXISTS dup")
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "001004", "{error}");
-    assert_eq!(error.sql_state(), "0A000", "{error}");
+    assert_eq!(error.code(), "001003", "{error}");
+    assert_eq!(error.sql_state(), "42000", "{error}");
     assert_eq!(cells(&harness.exec("SELECT dup.NEXTVAL").await), [["1"]]);
 
     for (sql, code, state) in [
-        ("CREATE SEQUENCE bad START = abc", "100038", "22018"),
-        ("CREATE SEQUENCE bad START = 1.5", "100038", "22018"),
+        ("CREATE SEQUENCE bad START = abc", "001003", "42000"),
+        ("CREATE SEQUENCE bad START = 1.5", "001003", "42000"),
         (
             "CREATE SEQUENCE bad START = 9223372036854775808",
-            "100046",
-            "22003",
+            "001008",
+            "22023",
         ),
-        ("CREATE SEQUENCE bad INCREMENT = 0", "001003", "42000"),
+        ("CREATE SEQUENCE bad INCREMENT = 0", "001422", "22023"),
+        ("CREATE SEQUENCE bad ORDER ORDER", "001424", "22023"),
     ] {
         let error = harness.try_exec(sql).await.unwrap_err();
         assert_eq!(error.code(), code, "{sql}: {error}");
         assert_eq!(error.sql_state(), state, "{sql}: {error}");
     }
 
+    let described = harness.exec("DESCRIBE SEQUENCE dup").await;
+    assert_eq!(column_names(&described).len(), 10);
+    assert_eq!(cells(&described)[0][0], "DUP");
+    harness.exec("ALTER SEQUENCE dup SET INCREMENT = 5").await;
+    assert_eq!(cells(&described)[0][4], "1");
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE SEQUENCE dup").await)[0][4],
+        "5"
+    );
+    harness
+        .exec("ALTER SEQUENCE dup SET COMMENT = 'altered'")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE SEQUENCE dup").await)[0][7],
+        "altered"
+    );
+    harness.exec("ALTER SEQUENCE dup UNSET COMMENT").await;
+    assert_eq!(
+        cells(&harness.exec("DESCRIBE SEQUENCE dup").await)[0][7],
+        ""
+    );
     let error = harness
-        .try_exec("ALTER SEQUENCE dup SET INCREMENT = 2")
+        .try_exec("DROP SEQUENCE dup, dup")
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "001001", "{error}");
-    let error = harness.try_exec("DESCRIBE SEQUENCE dup").await.unwrap_err();
-    assert_eq!(error.code(), "001001", "{error}");
-    assert_eq!(error.sql_state(), "0A000", "{error}");
+    assert_eq!(error.code(), "001003", "{error}");
 
     harness.exec("DROP SEQUENCE IF EXISTS absent").await;
     let error = harness.try_exec("DROP SEQUENCE absent").await.unwrap_err();
@@ -2081,7 +2180,7 @@ async fn show_sequences_honours_like_starts_with_limit_and_scope() {
     let names = |result: &snowflake_emulator::model::result::QueryResult| -> Vec<String> {
         cells(result)
             .into_iter()
-            .map(|row| row[1].clone())
+            .map(|row| row[0].clone())
             .collect()
     };
     assert_eq!(
@@ -2202,7 +2301,7 @@ async fn sequences_work_inside_multi_statement_requests() {
     let shown = harness
         .exec("SELECT 1 AS x; SHOW SEQUENCES LIKE 'MULTI_SEQ2'")
         .await;
-    assert_eq!(cells(&shown)[0][1], "MULTI_SEQ2");
+    assert_eq!(cells(&shown)[0][0], "MULTI_SEQ2");
 
     harness
         .exec("SELECT 1 AS x; DROP SEQUENCE multi_seq2")
@@ -2235,7 +2334,8 @@ async fn sequence_names_resolve_by_exact_spelling() {
         .try_exec("SELECT MIXED_SEQ.NEXTVAL")
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "002003", "{error}");
+    assert_eq!(error.code(), "000904", "{error}");
+    assert_eq!(error.sql_state(), "42000", "{error}");
 
     // An unquoted spelling is a distinct object, not a second name for the
     // quoted one.
@@ -2250,7 +2350,7 @@ async fn sequence_names_resolve_by_exact_spelling() {
     );
     let named: Vec<String> = cells(&harness.exec("SHOW SEQUENCES").await)
         .into_iter()
-        .map(|row| row[1].clone())
+        .map(|row| row[0].clone())
         .collect();
     assert!(named.contains(&"MiXeD_Seq".to_string()), "{named:?}");
     assert!(named.contains(&"MIXED_SEQ".to_string()), "{named:?}");
