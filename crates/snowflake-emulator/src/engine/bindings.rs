@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use chrono::{DateTime, Duration};
@@ -31,10 +31,11 @@ fn positional_placeholder_name(position: usize) -> String {
 /// `$<name>` references are left alone. Running this before the query rewrites
 /// means a rewrite that duplicates an expression duplicates the same placeholder
 /// identity, so one client binding still supplies every copy.
-pub fn normalize_placeholders(statement: &mut Statement) {
+pub fn normalize_placeholders(statement: &mut Statement) -> HashMap<String, usize> {
     struct Normalizer<'a> {
         next_positional: &'a mut usize,
         numeric: bool,
+        named_positions: &'a mut HashMap<String, usize>,
     }
 
     impl VisitorMut for Normalizer<'_> {
@@ -47,12 +48,22 @@ pub fn normalize_placeholders(statement: &mut Statement) {
             let SqlValue::Placeholder(placeholder) = &mut value.value else {
                 return ControlFlow::Continue(());
             };
-            normalize_placeholder(placeholder, self.next_positional, self.numeric);
+            normalize_placeholder(
+                placeholder,
+                self.next_positional,
+                self.numeric,
+                self.named_positions,
+            );
             ControlFlow::Continue(())
         }
     }
 
-    fn normalize_placeholder(placeholder: &mut String, next: &mut usize, numeric: bool) {
+    fn normalize_placeholder(
+        placeholder: &mut String,
+        next: &mut usize,
+        numeric: bool,
+        named_positions: &mut HashMap<String, usize>,
+    ) {
         let Some(rest) = placeholder.strip_prefix('?') else {
             if let Some(rest) = placeholder.strip_prefix(':') {
                 if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
@@ -64,6 +75,15 @@ pub fn normalize_placeholders(statement: &mut Statement) {
                         }
                         Err(_) => *placeholder = format!("${rest}"),
                     }
+                } else if numeric {
+                    let position = if let Some(position) = named_positions.get(rest) {
+                        *position
+                    } else {
+                        *next += 1;
+                        named_positions.insert(rest.to_string(), *next);
+                        *next
+                    };
+                    *placeholder = format!("${position}");
                 } else {
                     *placeholder = format!("${rest}");
                 }
@@ -103,11 +123,14 @@ pub fn normalize_placeholders(statement: &mut Statement) {
                 .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
     );
     let mut next = 0;
+    let mut named_positions = HashMap::new();
     let mut normalizer = Normalizer {
         next_positional: &mut next,
         numeric,
+        named_positions: &mut named_positions,
     };
     let _ = statement.visit(&mut normalizer);
+    named_positions
 }
 
 /// Rename the positional placeholders in an AST before the TZ rewrites consume
@@ -525,6 +548,24 @@ pub fn named_params(entries: &[(String, BindEntry)]) -> Result<ParamValues, Emul
         .iter()
         .map(|(name, entry)| Ok((name.clone(), to_scalar(entry)?)))
         .collect::<Result<Vec<_>, EmulatorError>>()?;
+    Ok(ParamValues::from(values))
+}
+
+/// Named bind values, plus numeric aliases for the positions
+/// [`normalize_placeholders`] assigned to named placeholders in an
+/// `INSERT … VALUES` statement.
+pub fn named_params_with_positions(
+    entries: &[(String, BindEntry)],
+    named_positions: &HashMap<String, usize>,
+) -> Result<ParamValues, EmulatorError> {
+    let mut values = Vec::with_capacity(entries.len() * 2);
+    for (name, entry) in entries {
+        let scalar = to_scalar(entry)?;
+        values.push((name.clone(), scalar.clone()));
+        if let Some(position) = named_positions.get(name) {
+            values.push((position.to_string(), scalar));
+        }
+    }
     Ok(ParamValues::from(values))
 }
 

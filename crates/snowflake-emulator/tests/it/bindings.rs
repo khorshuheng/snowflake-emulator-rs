@@ -903,3 +903,41 @@ async fn null_binds_into_tz_columns_are_sql_null() {
         vec![vec!["4".to_string()]]
     );
 }
+
+/// Named `:name` placeholders directly in an INSERT VALUES row are mapped to the
+/// numeric insert parameters DataFusion expects, including reuse of one name.
+#[tokio::test]
+async fn named_binds_work_in_insert_values() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE named_insert (a INTEGER, b VARCHAR, c INTEGER)")
+        .await;
+    let bindings = serde_json::json!({
+        "a": {"type": "FIXED", "value": "1"},
+        "b": {"type": "TEXT", "value": "x"},
+        "c": {"type": "FIXED", "value": "7"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO named_insert VALUES (:a, :b, :c)", &bindings)
+        .await
+        .expect("named INSERT VALUES bind");
+    assert_eq!(
+        rows(&harness.exec("SELECT a, b, c FROM named_insert").await),
+        vec![vec!["1".to_string(), "x".to_string(), "7".to_string()]]
+    );
+
+    let bindings = serde_json::json!({
+        "x": {"type": "FIXED", "value": "5"}
+    });
+    harness
+        .exec("CREATE OR REPLACE TABLE named_reuse (a INTEGER, b INTEGER)")
+        .await;
+    harness
+        .try_exec_bound("INSERT INTO named_reuse VALUES (:x, :x)", &bindings)
+        .await
+        .expect("reused named bind");
+    assert_eq!(
+        rows(&harness.exec("SELECT a, b FROM named_reuse").await),
+        vec![vec!["5".to_string(), "5".to_string()]]
+    );
+}
