@@ -1055,8 +1055,8 @@ fn invalid_argument() -> EmulatorError {
 /// Snowflake's integer family is `NUMBER(38,0)`, and a string cast to `INT`
 /// rounds and range-checks exactly like one (`'1.6'::INT` is 2, `'1e10'::INT`
 /// overflows a `NUMBER(5,0)` the same way `::NUMBER` does). `numeric_cast_spec`
-/// reports only the fixed-point spellings, because widening `INT` casts
-/// everywhere would change the planner's Arrow type for a column cast too.
+/// reports only the fixed-point spellings; `cast_rewrite` maps the integer alias
+/// targets onto that same fixed-point type before planning.
 fn string_cast_spec(data_type: &DataType) -> Result<Option<(u64, i64)>, EmulatorError> {
     if is_integer_type(data_type) {
         return Ok(Some((u64::from(crate::model::types::MAX_PRECISION), 0)));
