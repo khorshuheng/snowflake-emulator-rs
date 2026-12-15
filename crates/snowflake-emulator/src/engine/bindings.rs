@@ -1,7 +1,11 @@
 use std::ops::ControlFlow;
 
+use chrono::{DateTime, Duration};
 use datafusion::common::{ParamValues, ScalarValue};
-use datafusion::sql::sqlparser::ast::{Expr, Value as SqlValue, VisitMut, VisitorMut};
+use datafusion::sql::sqlparser::ast::{
+    CastKind, DataType as SqlDataType, Expr, Ident, ObjectName, Value as SqlValue, VisitMut,
+    VisitorMut,
+};
 use serde_json::Value;
 
 /// Prefix used for the internal placeholder names a positional bind is given.
@@ -77,6 +81,140 @@ pub fn normalize_placeholders<T: VisitMut>(node: &mut T) {
 
     let mut normalizer = Normalizer { next_positional: 0 };
     let _ = node.visit(&mut normalizer);
+}
+
+/// Replace a typed `TIMESTAMP_TZ` bind with the cast expression the planner
+/// already understands, preserving both the instant and the encoded offset.
+///
+/// An Arrow timestamp scalar carries only an instant and a zone name, while a
+/// Snowflake `TIMESTAMP_TZ` value carries a fixed minute offset per value. The
+/// engine's timestamp-with-zone rewrites already carry that offset when they see
+/// a `CAST('... +hh:mm' AS TIMESTAMP_TZ)` expression, so a typed bind is inlined
+/// as that expression instead of being handed to DataFusion as a UTC scalar.
+pub fn inline_typed_placeholders<T: VisitMut>(
+    node: &mut T,
+    bindings: Option<&Value>,
+) -> Result<(), EmulatorError> {
+    let decoded = decode_bindings(bindings)?;
+    let (positional, named) = match &decoded {
+        DecodedBindings::Positional(entries) => (Some(entries.as_slice()), None),
+        DecodedBindings::Named(entries) => (None, Some(entries.as_slice())),
+        DecodedBindings::None | DecodedBindings::Batch(_) => (None, None),
+    };
+    if positional.is_none() && named.is_none() {
+        return Ok(());
+    }
+
+    struct Inliner<'a> {
+        positional: Option<&'a [BindEntry]>,
+        named: Option<&'a [(String, BindEntry)]>,
+        error: Option<EmulatorError>,
+    }
+
+    impl VisitorMut for Inliner<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let SqlValue::Placeholder(placeholder) = &value.value else {
+                return ControlFlow::Continue(());
+            };
+            let Some(rest) = placeholder.strip_prefix('$') else {
+                return ControlFlow::Continue(());
+            };
+            let entry = if let Some(position) = rest
+                .strip_prefix(POSITIONAL_PLACEHOLDER_PREFIX)
+                .and_then(|position| position.parse::<usize>().ok())
+            {
+                self.positional
+                    .and_then(|entries| entries.get(position.wrapping_sub(1)))
+            } else {
+                self.named.and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|(name, _)| name == rest)
+                        .map(|(_, entry)| entry)
+                })
+            };
+            let Some(entry) = entry else {
+                return ControlFlow::Continue(());
+            };
+            match timestamp_tz_expression(entry) {
+                Ok(Some(replacement)) => *expr = replacement,
+                Ok(None) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut inliner = Inliner {
+        positional,
+        named,
+        error: None,
+    };
+    let _ = node.visit(&mut inliner);
+    match inliner.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
+    if entry.type_name != "TIMESTAMP_TZ" {
+        return Ok(None);
+    }
+    let data_type = SqlDataType::Custom(
+        ObjectName::from(vec![Ident::new("TIMESTAMP_TZ")]),
+        Vec::new(),
+    );
+    if entry.value.is_null() {
+        return Ok(Some(Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(Expr::Value(SqlValue::Null.into())),
+            data_type,
+            format: None,
+            array: false,
+        }));
+    }
+    let text = value_as_string(&entry.value);
+    let (nanos, encoded) = text
+        .split_once(' ')
+        .ok_or_else(|| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+    let nanos = nanos
+        .parse::<i64>()
+        .map_err(|_| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+    let encoded = encoded
+        .parse::<i64>()
+        .map_err(|_| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+    let micros = nanos.div_euclid(1_000);
+    let offset_minutes = encoded
+        .checked_sub(1440)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .ok_or_else(|| EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'")))?;
+    let instant = DateTime::from_timestamp_micros(micros).unwrap_or_default();
+    let local = instant + Duration::minutes(i64::from(offset_minutes));
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let absolute = offset_minutes.unsigned_abs();
+    let rendered = format!(
+        "{} {}{:02}:{:02}",
+        local.format("%Y-%m-%d %H:%M:%S%.6f"),
+        sign,
+        absolute / 60,
+        absolute % 60
+    );
+    Ok(Some(Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(Expr::Value(SqlValue::SingleQuotedString(rendered).into())),
+        data_type,
+        format: None,
+        array: false,
+    }))
 }
 
 use crate::catalog::parse_time_nanos;

@@ -108,7 +108,7 @@ impl Engine {
         // Snowflake would reject at creation fails here too. The stored text is
         // the one rendered above, so reading the view parses the same values it
         // was created with.
-        self.rewrite_statement_sql(session, &sql).await?;
+        self.rewrite_statement_sql(session, &sql, None).await?;
         // Kept for the type pass below, which records the same body's types.
         let validated_query = query.clone();
         let mut statement = Statement::Query(Box::new(query));

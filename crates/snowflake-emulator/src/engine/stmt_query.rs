@@ -14,6 +14,7 @@ impl Engine {
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
         normalize_placeholders(&mut statement);
+        inline_typed_placeholders(&mut statement, request.bindings)?;
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
         // (`SELECT *` has to keep the table's display names).
@@ -209,7 +210,9 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self.rewrite_statement_sql(session, sql).await?;
+        let sql = self
+            .rewrite_statement_sql(session, sql, request.bindings)
+            .await?;
         let (sql, bind_count) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
@@ -248,6 +251,7 @@ impl Engine {
         &self,
         session: &Session,
         sql: &str,
+        bindings: Option<&Value>,
     ) -> Result<String, EmulatorError> {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_statement_sql(&str_lex::decode_literals(sql));
@@ -257,6 +261,7 @@ impl Engine {
         };
         for statement in &mut statements {
             normalize_placeholders(statement);
+            inline_typed_placeholders(statement, bindings)?;
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;

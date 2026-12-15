@@ -1124,7 +1124,7 @@ async fn relation_columns(
     // A derived source: plan it (without running it) so its columns come from
     // the subquery's own projection.
     let sql = format!("SELECT * FROM {factor}");
-    let sql = engine.rewrite_statement_sql(session, &sql).await?;
+    let sql = engine.rewrite_statement_sql(session, &sql, None).await?;
     let frame = session
         .context
         .sql(&sql)

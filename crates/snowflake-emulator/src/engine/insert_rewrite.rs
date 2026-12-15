@@ -1404,7 +1404,7 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
                 EmulatorError::Sql(format!("invalid TIMESTAMP_TZ binding '{text}'"))
             })?;
             Ok((
-                instant_literal(nanos),
+                instant_literal(nanos.div_euclid(1_000)),
                 offset_literal((encoded - 1440) as i32),
             ))
         }

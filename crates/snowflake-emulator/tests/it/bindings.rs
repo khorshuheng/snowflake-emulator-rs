@@ -195,3 +195,53 @@ async fn a_bind_beside_a_dollar_quoted_literal_still_works() {
         vec![vec!["a?b".to_string(), "42".to_string()]]
     );
 }
+
+/// A typed TIMESTAMP_TZ bind carries epoch nanoseconds and an encoded offset;
+/// the insert path and a direct expression must both keep the instant and the
+/// offset.
+#[tokio::test]
+async fn a_typed_timestamp_tz_bind_keeps_its_instant_and_offset() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_typed (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    for (id, encoded, expected) in [
+        (1, "1500", "2024-01-01 01:00:00 +0100"),
+        (2, "960", "2023-12-31 16:00:00 -0800"),
+    ] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": id.to_string()},
+            "2": {"type": "TIMESTAMP_TZ", "value": format!("1704067200000000000 {encoded}")}
+        });
+        harness
+            .try_exec_bound("INSERT INTO tz_typed VALUES (?, ?)", &bindings)
+            .await
+            .expect("typed TIMESTAMP_TZ insert");
+        let result = harness
+            .exec(&format!(
+                "SELECT TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') FROM tz_typed WHERE id = {id}"
+            ))
+            .await;
+        assert_eq!(rows(&result), vec![vec![expected.to_string()]]);
+    }
+
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_TZ", "value": "1704067200000000000 1500"},
+        "2": {"type": "TIMESTAMP_TZ", "value": "1704067200000000000 1500"}
+    });
+    let result = harness
+        .try_exec_bound(
+            "SELECT TYPEOF(?), TO_VARCHAR(?, 'YYYY-MM-DD HH24:MI:SS TZHTZM')",
+            &bindings,
+        )
+        .await
+        .expect("typed TIMESTAMP_TZ expression");
+    assert_eq!(
+        rows(&result),
+        vec![vec![
+            "TIMESTAMP_TZ".to_string(),
+            "2024-01-01 01:00:00 +0100".to_string()
+        ]]
+    );
+}

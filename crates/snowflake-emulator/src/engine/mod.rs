@@ -169,8 +169,8 @@ use crate::model::types::{
 };
 
 use self::bindings::{
-    DecodedBindings, decode_bindings, named_params, normalize_placeholders, positional_params,
-    rewrite_parameters,
+    DecodedBindings, decode_bindings, inline_typed_placeholders, named_params,
+    normalize_placeholders, positional_params, rewrite_parameters,
 };
 use self::session::Session;
 use self::txn::{opens_transaction, with_undo_failure};
