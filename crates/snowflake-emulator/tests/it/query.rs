@@ -2635,6 +2635,14 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
         "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id) FROM corr_customers c",
         // A correlated scalar with a row limit.
         "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id ORDER BY o.amt LIMIT 1) FROM corr_customers c",
+        // A grouped correlated scalar can return one row per group, even when
+        // the group key is the correlated column.
+        "SELECT c.id, (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id GROUP BY o.cid) FROM corr_customers c",
+        "SELECT c.id, (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id GROUP BY o.amt) FROM corr_customers c",
+        "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id GROUP BY ALL) FROM corr_customers c",
+        "SELECT c.id, (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id GROUP BY o.cid HAVING SUM(o.amt) > 0) FROM corr_customers c",
+        // A bare HAVING predicate is not a global aggregate.
+        "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id HAVING 1=0) FROM corr_customers c",
         // The same scalar inside CASE and COALESCE.
         "SELECT c.id, CASE WHEN c.id=1 THEN (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id) ELSE 0 END AS x FROM corr_customers c",
         "SELECT c.id, COALESCE((SELECT o.amt FROM corr_orders o WHERE o.cid = c.id), -1) AS x FROM corr_customers c",
@@ -2716,6 +2724,37 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
         )
         .await;
     assert_eq!(rows_of(&result, 0), vec!["2"]);
+
+    // A global aggregate with HAVING, and `GROUP BY ALL` over only aggregate
+    // projections, both still answer one row per outer row.
+    let result = harness
+        .exec(
+            "SELECT c.id, (SELECT SUM(o.amt) FROM corr_orders o WHERE o.cid = c.id HAVING SUM(o.amt) > 0) AS x \
+             FROM corr_customers c ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "40".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+    let result = harness
+        .exec(
+            "SELECT c.id, (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id GROUP BY ALL) AS x \
+             FROM corr_customers c ORDER BY c.id",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
 }
 
 /// A correlated scalar subquery in a `JOIN … ON` condition, or in a projection

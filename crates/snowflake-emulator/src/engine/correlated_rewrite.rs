@@ -1336,7 +1336,9 @@ fn expose_query_correlation_keys(query: &mut Query, counter: &mut usize) {
 }
 
 /// A correlated scalar subquery must be statically shown to return at most one
-/// row; live refuses the rest with `002031`.
+/// row; live refuses the rest with `002031`. A grouped body can return one row
+/// per group, so an explicit `GROUP BY` is refused even when the group key is
+/// the correlated column.
 fn validate_correlated_scalars(statement: &mut Statement) -> Result<(), EmulatorError> {
     struct Validator {
         invalid: bool,
@@ -1375,15 +1377,60 @@ fn correlated_scalar_is_single_row(query: &Query) -> bool {
     }
     if matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if !expressions.is_empty())
     {
-        return true;
+        return false;
     }
-    if select.having.is_some() {
-        return true;
-    }
-    select
+    if select
         .projection
         .iter()
         .any(super::select_rewrite::projection_has_aggregate)
+    {
+        return true;
+    }
+    // HAVING without GROUP BY is a global aggregate only when it or the
+    // projection aggregates; a bare HAVING predicate can still fail the
+    // single-row check live applies.
+    select.having.as_ref().is_some_and(expression_has_aggregate)
+}
+
+fn expression_has_aggregate(expr: &Expr) -> bool {
+    struct Finder {
+        found: bool,
+        skipping: usize,
+    }
+    impl VisitorMut for Finder {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.skipping += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.skipping -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping > 0 {
+                return ControlFlow::Continue(());
+            }
+            if let Expr::Function(function) = expr
+                && function.over.is_none()
+                && (!function.within_group.is_empty()
+                    || super::select_rewrite::is_aggregate_name(
+                        &super::ast_helpers::function_name_last(function),
+                    ))
+            {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut finder = Finder {
+        found: false,
+        skipping: 0,
+    };
+    let _ = expr.visit(&mut finder);
+    finder.found
 }
 
 struct Lifter {

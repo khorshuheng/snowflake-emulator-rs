@@ -1215,8 +1215,8 @@ Two shapes are refused with live's own error rather than a plan message:
 
 * `002031 (42601)` `Unsupported subquery type cannot be evaluated` for a
   correlated scalar that cannot be shown to return one row (no aggregate over the
-  correlated rows), and for a correlated subquery of any kind carrying a
-  `LIMIT`/`FETCH`.
+  correlated rows, or an explicit `GROUP BY`), and for a correlated subquery of
+  any kind carrying a `LIMIT`/`FETCH`.
 * `002024 (42601)` `[…] is not a valid order by expression` for a correlated
   scalar in the `ORDER BY` of a `DISTINCT` or aggregating query, which live
   refuses because such a query may only sort by its select list. The bracketed
@@ -1230,10 +1230,9 @@ correlated `IN` whose operand is a bare column name — moved into the subquery'
 scope, that name would resolve to the subquery's own column.
 
 What is deliberately not refused, because live refusals make a query *fail* and
-this engine would rather answer: a correlated scalar whose own subquery has a
-`GROUP BY` is evaluated here and refused by live with `002031`, and a global
-aggregate ordered by a correlated scalar is refused here (the value would have to
-be evaluated after the grouping) while live answers one row.
+this engine would rather answer: a global aggregate ordered by a correlated
+scalar is refused here (the value would have to be evaluated after the grouping)
+while live answers one row.
 
 A subquery that names *both* sides of a join has no single row to be computed
 against and is refused with `002031`, as live refuses it. A correlation nested
