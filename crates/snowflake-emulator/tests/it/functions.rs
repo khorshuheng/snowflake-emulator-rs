@@ -109,6 +109,140 @@ const SUBSTR_SEMANTICS_CASES: &[(&str, &str)] = &[
 ];
 
 #[tokio::test]
+async fn hash_accepts_every_type_and_preserves_order() {
+    let mut harness = Harness::new().await;
+    let cases = [
+        ("SELECT HASH(10) = HASH(10::NUMBER(38,0))", "true"),
+        ("SELECT HASH(10) = HASH(10::NUMBER(5,3))", "true"),
+        ("SELECT HASH(10) = HASH(10::FLOAT)", "true"),
+        ("SELECT HASH(0.1::FLOAT) = HASH(0.1::NUMBER(38,10))", "true"),
+        ("SELECT HASH(TRUE) = HASH(1)", "true"),
+        ("SELECT HASH(FALSE) = HASH(0)", "true"),
+        ("SELECT HASH('a') = HASH(TO_BINARY('61', 'HEX'))", "true"),
+        ("SELECT HASH(10) = HASH('10')", "false"),
+        ("SELECT HASH(1, 2) = HASH(2, 1)", "false"),
+        ("SELECT HASH('a', NULL) = HASH(NULL, 'a')", "false"),
+        ("SELECT HASH(DATE '2024-01-01') IS NOT NULL", "true"),
+        (
+            "SELECT HASH('2024-01-01'::TIMESTAMP_NTZ) IS NOT NULL",
+            "true",
+        ),
+        (
+            "SELECT HASH('2024-01-01 00:00:00 +00:00'::TIMESTAMP_TZ) = \
+             HASH('2024-01-01 01:00:00 +01:00'::TIMESTAMP_TZ)",
+            "true",
+        ),
+        ("SELECT HASH(NULL) IS NOT NULL", "true"),
+        (
+            "SELECT HASH(*) = HASH(a, b) FROM (SELECT 1 AS a, 'x' AS b)",
+            "true",
+        ),
+        (
+            "SELECT HASH(* EXCLUDE b) = HASH(a) FROM (SELECT 1 AS a, 'x' AS b)",
+            "true",
+        ),
+        (
+            "SELECT HASH(* ILIKE 'a%') = HASH(a) FROM (SELECT 1 AS a, 'x' AS b)",
+            "true",
+        ),
+        (
+            "SELECT HASH(t.*) = HASH(t.a, t.b) FROM (SELECT 1 AS a, 'x' AS b) t",
+            "true",
+        ),
+        (
+            "SELECT HASH(*) = HASH(a, b) FROM (SELECT 1 AS a, 2 AS b) \
+             GROUP BY HASH(*), a, b",
+            "true",
+        ),
+        (
+            "SELECT HASH(t.* EXCLUDE b) = HASH(a) FROM (SELECT 1 AS a, 2 AS b) t",
+            "true",
+        ),
+        (
+            "SELECT HASH(t.* ILIKE 'a%') = HASH(a) FROM (SELECT 1 AS a, 2 AS b) t",
+            "true",
+        ),
+        (
+            "SELECT HASH(t1.* EXCLUDE b) = HASH(a) \
+             FROM (SELECT 1 AS a, 'x' AS b) t1 CROSS JOIN (SELECT 2 AS c) t2",
+            "true",
+        ),
+        ("SELECT HASH(PARSE_JSON('10')) = HASH(10)", "true"),
+        ("SELECT HASH(TO_VARIANT(10)) = HASH(10)", "true"),
+        ("SELECT HASH(PARSE_JSON('1.5')) = HASH(1.5::FLOAT)", "true"),
+        ("SELECT HASH(PARSE_JSON('-0.0')) = HASH(0)", "true"),
+        ("SELECT HASH(PARSE_JSON('\"a\"')) = HASH('a')", "true"),
+        (
+            "SELECT HASH(PARSE_JSON('{\"a\":1}')) = HASH('{\"a\":1}')",
+            "false",
+        ),
+        ("SELECT HASH(PARSE_JSON('true')) = HASH(TRUE)", "false"),
+        ("SELECT HASH(PARSE_JSON('null')) = HASH(NULL)", "false"),
+        (
+            "SELECT HASH(TO_VARIANT(TO_TIMESTAMP_TZ('2024-01-01 00:00:00 +00:00'))) = \
+             HASH(TO_VARIANT(TO_TIMESTAMP_TZ('2024-01-01 01:00:00 +01:00')))",
+            "true",
+        ),
+        (
+            "SELECT HASH(CASE WHEN TRUE THEN PARSE_JSON('10') ELSE PARSE_JSON('0') END) = \
+             HASH(10)",
+            "true",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let values = rows(&harness.exec(sql).await);
+        assert_eq!(values[0][0], expected, "{sql}");
+    }
+    harness.exec("CREATE TABLE variant_hash (x VARIANT)").await;
+    harness
+        .exec("INSERT INTO variant_hash SELECT PARSE_JSON('10')")
+        .await;
+    harness
+        .exec("INSERT INTO variant_hash SELECT PARSE_JSON('\"a\"')")
+        .await;
+    let values = rows(
+        &harness
+            .exec("SELECT HASH(x) = HASH(10), HASH(x) = HASH('a') FROM variant_hash ORDER BY x")
+            .await,
+    );
+    assert_eq!(values, vec![vec!["true", "false"], vec!["false", "true"]]);
+}
+
+#[tokio::test]
+async fn wildcard_expansion_skips_nested_subqueries() {
+    let mut harness = Harness::new().await;
+    let cases = [
+        (
+            "SELECT (SELECT HASH(*) FROM (SELECT 1 AS a, 2 AS b)) = HASH(1, 2)",
+            "true",
+        ),
+        (
+            "SELECT (SELECT HASH(*) FROM (SELECT 1 AS c, 2 AS d)) = HASH(1, 2) \
+             FROM (SELECT 'x' AS c)",
+            "true",
+        ),
+        (
+            "SELECT (SELECT HASH_AGG(*) FROM (SELECT 1 AS c, 2 AS d)) = \
+             (SELECT HASH_AGG(1, 2)) FROM (SELECT 'x' AS c)",
+            "true",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let values = rows(&harness.exec(sql).await);
+        assert_eq!(values[0][0], expected, "{sql}");
+    }
+    let object = rows(
+        &harness
+            .exec(
+                "SELECT (SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS c, 2 AS d)) \
+                 FROM (SELECT 'x' AS c)",
+            )
+            .await,
+    );
+    assert_eq!(object, vec![vec!["{\n  \"C\": 1,\n  \"D\": 2\n}"]]);
+}
+
+#[tokio::test]
 async fn substr_semantics() {
     let mut harness = harness().await;
     check(&mut harness, SUBSTR_SEMANTICS_CASES).await;

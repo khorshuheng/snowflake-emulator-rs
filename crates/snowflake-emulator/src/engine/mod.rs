@@ -673,17 +673,29 @@ impl Engine {
             let mut source = std::borrow::Cow::Borrowed(piece.as_str());
             let parsed = match Parser::parse_sql(&dialect, &piece) {
                 Ok(parsed) => parsed,
-                Err(original) => match ddl_rewrite::rewrite_names_only_ctas(&piece) {
-                    // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
-                    // rewrite adds a placeholder type so the statement can be parsed.
-                    Some(rewritten) => {
-                        let parsed = Parser::parse_sql(&dialect, &rewritten)
+                Err(original) => {
+                    if let Some(rewritten) = sql_text::rewrite_qualified_hash_wildcards(&piece) {
+                        let mut parsed = Parser::parse_sql(&dialect, &rewritten.sql)
                             .map_err(|_| EmulatorError::Parser(original))?;
-                        source = std::borrow::Cow::Owned(rewritten);
+                        sql_text::attach_qualified_hash_wildcards(
+                            &mut parsed,
+                            &rewritten.qualifiers,
+                        );
                         parsed
+                    } else {
+                        match ddl_rewrite::rewrite_names_only_ctas(&piece) {
+                            // `CREATE TABLE t (a, b) AS SELECT ...` has no column types; the
+                            // rewrite adds a placeholder type so the statement can be parsed.
+                            Some(rewritten) => {
+                                let parsed = Parser::parse_sql(&dialect, &rewritten)
+                                    .map_err(|_| EmulatorError::Parser(original))?;
+                                source = std::borrow::Cow::Owned(rewritten);
+                                parsed
+                            }
+                            None => return Err(EmulatorError::Parser(original)),
+                        }
                     }
-                    None => return Err(EmulatorError::Parser(original)),
-                },
+                }
             };
             // `sqlparser` drops `OR ALTER` and the optional `AT|BEFORE (...)` of
             // `CLONE`, so both are recovered from the statement text.

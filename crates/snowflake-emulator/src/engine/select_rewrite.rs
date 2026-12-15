@@ -34,7 +34,7 @@ use datafusion::sql::sqlparser::ast::{
     OrderBy, OrderByExpr, OrderByKind, OrderByOptions, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor,
     TableVersion, TableWithJoins, Top, TopQuantity, Value, Values, VisitMut, VisitorMut,
-    WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    WildcardAdditionalOptions, WindowSpec, WindowType, visit_expressions,
 };
 use datafusion::sql::sqlparser::ast::{
     CaseWhen, ConnectByKind, Cte, ExcludeSelectItem, ExprWithAlias, IlikeSelectItem, Join,
@@ -726,6 +726,7 @@ async fn rewrite_select(
     )
     .await?;
     expand_object_construct_wildcards(session, select, scope).await?;
+    expand_hash_wildcards(session, select, scope).await?;
     rewrite_column_positions(session, select, scope).await?;
     Ok(())
 }
@@ -5953,7 +5954,7 @@ async fn expand_object_construct_wildcards(
             SelectItem::ExprWithAlias { expr, .. } => expr,
             _ => continue,
         };
-        let _ = visit_expressions_mut(expression, |expression| {
+        visit_current_query_expressions_mut(expression, |expression| {
             if error.is_some() {
                 return ControlFlow::Break(());
             }
@@ -5986,7 +5987,7 @@ fn object_construct_columns_error(name: &str) -> EmulatorError {
 
 fn has_object_construct_wildcard(expression: &Expr) -> bool {
     let mut found = false;
-    let _ = visit_expressions(expression, |expression| {
+    visit_current_query_expressions(expression, |expression| {
         if let Expr::Function(function) = expression
             && object_construct_name(function).is_some()
             && let FunctionArguments::List(list) = &function.args
@@ -6049,7 +6050,7 @@ fn expand_object_construct_wildcard(
     let columns = match &list.args[position] {
         FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => visible_object_columns(relations),
         FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(options)) => {
-            reject_unsupported_object_options(options, &name)?;
+            reject_unsupported_wildcard_options(options, &name)?;
             let all = visible_object_columns(relations);
             filter_object_columns(all, options, &name)?
         }
@@ -6085,7 +6086,7 @@ fn expand_object_construct_wildcard(
     Ok(true)
 }
 
-fn reject_unsupported_object_options(
+fn reject_unsupported_wildcard_options(
     options: &WildcardAdditionalOptions,
     name: &str,
 ) -> Result<(), EmulatorError> {
@@ -6153,6 +6154,300 @@ fn filter_object_columns(
         }
     }
     Ok(selected)
+}
+
+/// Walk the expressions of the current SELECT without descending into nested
+/// subquery bodies: an inner `HASH(*)`/`HASH_AGG(*)`/`OBJECT_CONSTRUCT(*)` belongs
+/// to that subquery's own rewrite, which runs after the outer select (through
+/// `rewrite_expression_subqueries`).
+struct CurrentQueryExpressions<'a, F> {
+    nested: usize,
+    visit: &'a mut F,
+}
+
+impl<F> datafusion::sql::sqlparser::ast::Visitor for CurrentQueryExpressions<'_, F>
+where
+    F: FnMut(&Expr) -> ControlFlow<()>,
+{
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.nested += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.nested = self.nested.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<()> {
+        if self.nested == 0 {
+            (self.visit)(expression)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+struct CurrentQueryExpressionsMut<'a, F> {
+    nested: usize,
+    visit: &'a mut F,
+}
+
+impl<F> VisitorMut for CurrentQueryExpressionsMut<'_, F>
+where
+    F: FnMut(&mut Expr) -> ControlFlow<()>,
+{
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nested += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nested = self.nested.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+        if self.nested == 0 {
+            (self.visit)(expression)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+pub(crate) fn visit_current_query_expressions<V, F>(value: &V, mut visit: F)
+where
+    V: datafusion::sql::sqlparser::ast::Visit,
+    F: FnMut(&Expr) -> ControlFlow<()>,
+{
+    let mut visitor = CurrentQueryExpressions {
+        nested: 0,
+        visit: &mut visit,
+    };
+    let _ = datafusion::sql::sqlparser::ast::Visit::visit(value, &mut visitor);
+}
+
+pub(crate) fn visit_current_query_expressions_mut<V, F>(value: &mut V, mut visit: F)
+where
+    V: VisitMut,
+    F: FnMut(&mut Expr) -> ControlFlow<()>,
+{
+    let mut visitor = CurrentQueryExpressionsMut {
+        nested: 0,
+        visit: &mut visit,
+    };
+    let _ = datafusion::sql::sqlparser::ast::VisitMut::visit(value, &mut visitor);
+}
+
+// ---------------------------------------------------------------------------
+// HASH(*) wildcard
+// ---------------------------------------------------------------------------
+
+/// `HASH(*)` and its `ILIKE` / `EXCLUDE` / qualified forms, in the SELECT list
+/// or GROUP BY (<https://docs.snowflake.com/en/sql-reference/functions/hash>).
+/// sqlparser already parses the wildcard options as a function argument; this
+/// replaces them with the visible columns in order.
+async fn expand_hash_wildcards(
+    session: &Session,
+    select: &mut Select,
+    scope: &Scope,
+) -> Result<(), EmulatorError> {
+    let in_projection = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } => has_hash_wildcard(expression),
+        _ => false,
+    });
+    let in_group_by = match &select.group_by {
+        GroupByExpr::Expressions(expressions, _) => expressions.iter().any(has_hash_wildcard),
+        _ => false,
+    };
+    if !in_projection && !in_group_by {
+        return Ok(());
+    }
+    let relations = from_columns(session, &select.from, scope)
+        .await
+        .ok_or_else(|| hash_columns_error("HASH"))?;
+    let multiple = relations.len() > 1;
+    let mut error = None;
+    for item in select.projection.iter_mut() {
+        let expression = match item {
+            SelectItem::UnnamedExpr(expression) => expression,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => continue,
+        };
+        expand_hash_in_expression(expression, &relations, multiple, &mut error);
+    }
+    if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+        for expression in expressions.iter_mut() {
+            expand_hash_in_expression(expression, &relations, multiple, &mut error);
+        }
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn hash_columns_error(name: &str) -> EmulatorError {
+    EmulatorError::Unsupported(format!(
+        "{name}(*) cannot enumerate the row source's columns"
+    ))
+}
+
+fn has_hash_wildcard(expression: &Expr) -> bool {
+    let mut found = false;
+    visit_current_query_expressions(expression, |expression| {
+        if let Expr::Function(function) = expression
+            && hash_name(function).is_some()
+            && let FunctionArguments::List(list) = &function.args
+            && list.args.iter().any(is_wildcard_argument)
+        {
+            found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+fn hash_name(function: &Function) -> Option<String> {
+    let name = function
+        .name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())?
+        .value
+        .to_ascii_uppercase();
+    (name == "HASH").then_some(name)
+}
+
+fn expand_hash_in_expression(
+    expression: &mut Expr,
+    relations: &[Relation],
+    multiple: bool,
+    error: &mut Option<EmulatorError>,
+) {
+    visit_current_query_expressions_mut(expression, |expression| {
+        if error.is_some() {
+            return ControlFlow::Break(());
+        }
+        let Expr::Function(function) = expression else {
+            return ControlFlow::Continue(());
+        };
+        match expand_hash_wildcard(function, relations, multiple) {
+            Ok(_) => ControlFlow::Continue(()),
+            Err(found) => {
+                *error = Some(found);
+                ControlFlow::Break(())
+            }
+        }
+    });
+}
+
+fn hash_qualifier_marker(argument: &FunctionArg) -> Option<String> {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(function))) = argument else {
+        return None;
+    };
+    let name = function.name.0.last().and_then(|part| part.as_ident())?;
+    if !name
+        .value
+        .eq_ignore_ascii_case("sf_hash_qualified_wildcard")
+    {
+        return None;
+    }
+    let arguments = super::ast_helpers::call_arguments(function)?;
+    let [Expr::Value(value)] = arguments.as_slice() else {
+        return None;
+    };
+    match &value.value {
+        Value::SingleQuotedString(qualifier) => Some(qualifier.clone()),
+        _ => None,
+    }
+}
+
+fn hash_relation_columns(
+    relations: &[Relation],
+    wanted: &str,
+    name: &str,
+) -> Result<Vec<(Option<String>, String, String)>, EmulatorError> {
+    let wanted = wanted.to_ascii_lowercase();
+    let relation = relations
+        .iter()
+        .find(|relation| relation.qualifier.as_deref() == Some(wanted.as_str()))
+        .ok_or_else(|| {
+            EmulatorError::InvalidIdentifier(format!(
+                "invalid identifier '{wanted}' in {name}({wanted}.*)"
+            ))
+        })?;
+    Ok(relation_visible_object_columns(relation))
+}
+
+fn expand_hash_wildcard(
+    function: &mut Function,
+    relations: &[Relation],
+    multiple: bool,
+) -> Result<bool, EmulatorError> {
+    let Some(name) = hash_name(function) else {
+        return Ok(false);
+    };
+    let FunctionArguments::List(list) = &mut function.args else {
+        return Ok(false);
+    };
+    let (qualifier, position) = match list.args.as_slice() {
+        [argument] if is_wildcard_argument(argument) => (None, 0),
+        [first, argument] if is_wildcard_argument(argument) => {
+            let qualifier = hash_qualifier_marker(first)
+                .ok_or_else(|| EmulatorError::Sql(format!("{name}(*) takes no other arguments")))?;
+            (Some(qualifier), 1)
+        }
+        _ => {
+            if list.args.iter().any(is_wildcard_argument) {
+                return Err(EmulatorError::Sql(format!(
+                    "{name}(*) takes no other arguments"
+                )));
+            }
+            return Ok(false);
+        }
+    };
+    let columns = match &list.args[position] {
+        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => match qualifier.as_deref() {
+            Some(wanted) => hash_relation_columns(relations, wanted, &name)?,
+            None => visible_object_columns(relations),
+        },
+        FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(options)) => {
+            reject_unsupported_wildcard_options(options, &name)?;
+            let all = match qualifier.as_deref() {
+                Some(wanted) => hash_relation_columns(relations, wanted, &name)?,
+                None => visible_object_columns(relations),
+            };
+            filter_object_columns(all, options, &name)?
+        }
+        FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(qualifier)) => {
+            let wanted = last_ident_key(qualifier);
+            hash_relation_columns(relations, &wanted, &name)?
+        }
+        _ => return Ok(false),
+    };
+    if columns.is_empty() {
+        return Err(hash_columns_error(&name));
+    }
+    let mut expanded = Vec::with_capacity(columns.len());
+    for (qualifier, key, _) in columns {
+        expanded.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(column_ident(
+            qualifier.as_deref(),
+            &key,
+            multiple,
+        ))));
+    }
+    list.args = expanded;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

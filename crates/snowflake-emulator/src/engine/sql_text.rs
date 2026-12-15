@@ -37,6 +37,206 @@ pub(crate) fn normalize_statement_sql(sql: &str) -> String {
     normalize_reserved_word_names(&normalize_nchar_varying_sql(&normalize_date_time_sql(sql)))
 }
 
+/// A `HASH(qualifier.* ILIKE/EXCLUDE …)` call prepared for parsing.
+///
+/// sqlparser's function-wildcard argument has no place for both a qualifier and
+/// the wildcard options, so the qualifier and its dot are replaced by spaces of
+/// the same character count (keeping every token's line/column in place) and the
+/// qualifier is reattached to the HASH call after parsing.
+pub(crate) struct QualifiedHashWildcards {
+    pub sql: String,
+    pub qualifiers: std::collections::HashMap<(u64, u64), String>,
+}
+
+pub(crate) fn rewrite_qualified_hash_wildcards(sql: &str) -> Option<QualifiedHashWildcards> {
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let line_starts = crate::model::ident::line_starts(sql);
+    let mut qualifiers = std::collections::HashMap::new();
+    let mut replacements = Vec::new();
+    for index in 0..tokens.len() {
+        let Token::Word(word) = &tokens[index].token else {
+            continue;
+        };
+        if word.quote_style.is_some() || !word.value.eq_ignore_ascii_case("HASH") {
+            continue;
+        }
+        if previous_significant(&tokens, index)
+            .is_some_and(|previous| matches!(tokens[previous].token, Token::Period))
+        {
+            continue;
+        }
+        let Some(open) = next_significant(&tokens, index + 1) else {
+            continue;
+        };
+        if !matches!(tokens[open].token, Token::LParen) {
+            continue;
+        }
+        let Some(first) = next_significant(&tokens, open + 1) else {
+            continue;
+        };
+        let Some((qualifier, start, end, wildcard)) = qualified_wildcard_tokens(&tokens, first)
+        else {
+            continue;
+        };
+        let Some(option) = next_significant(&tokens, wildcard + 1) else {
+            continue;
+        };
+        let Token::Word(option_word) = &tokens[option].token else {
+            continue;
+        };
+        if option_word.quote_style.is_some()
+            || !(option_word.value.eq_ignore_ascii_case("ILIKE")
+                || option_word.value.eq_ignore_ascii_case("EXCLUDE"))
+        {
+            continue;
+        }
+        let start_byte = crate::model::ident::byte_offset(sql, &line_starts, start)?;
+        let end_byte = crate::model::ident::byte_offset(sql, &line_starts, end)?;
+        replacements.push((start_byte, end_byte));
+        qualifiers.insert(
+            (
+                tokens[index].span.start.line,
+                tokens[index].span.start.column,
+            ),
+            qualifier,
+        );
+    }
+    if qualifiers.is_empty() {
+        return None;
+    }
+    let mut characters: Vec<char> = sql.chars().collect();
+    for (start, end) in replacements {
+        let start_char = sql.get(..start)?.chars().count();
+        let end_char = sql.get(..end)?.chars().count();
+        for character in characters.get_mut(start_char..end_char)? {
+            if *character != '\n' && *character != '\r' {
+                *character = ' ';
+            }
+        }
+    }
+    Some(QualifiedHashWildcards {
+        sql: characters.into_iter().collect(),
+        qualifiers,
+    })
+}
+
+fn next_significant(
+    tokens: &[datafusion::sql::sqlparser::tokenizer::TokenWithSpan],
+    index: usize,
+) -> Option<usize> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    tokens
+        .get(index..)?
+        .iter()
+        .position(|token| !matches!(token.token, Token::Whitespace(_)))
+        .map(|offset| index + offset)
+}
+
+fn previous_significant(
+    tokens: &[datafusion::sql::sqlparser::tokenizer::TokenWithSpan],
+    index: usize,
+) -> Option<usize> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    tokens
+        .get(..index)?
+        .iter()
+        .rposition(|token| !matches!(token.token, Token::Whitespace(_)))
+}
+
+fn qualified_wildcard_tokens(
+    tokens: &[datafusion::sql::sqlparser::tokenizer::TokenWithSpan],
+    first: usize,
+) -> Option<(
+    String,
+    datafusion::sql::sqlparser::tokenizer::Location,
+    datafusion::sql::sqlparser::tokenizer::Location,
+    usize,
+)> {
+    use datafusion::sql::sqlparser::tokenizer::{Location, Token};
+    let Token::Word(word) = &tokens[first].token else {
+        return None;
+    };
+    let mut qualifier = word.value.clone();
+    let start: Location = tokens[first].span.start;
+    let mut cursor = first;
+    loop {
+        let dot = next_significant(tokens, cursor + 1)?;
+        if !matches!(tokens[dot].token, Token::Period) {
+            return None;
+        }
+        let next = next_significant(tokens, dot + 1)?;
+        if matches!(tokens[next].token, Token::Mul) {
+            return Some((qualifier, start, tokens[dot].span.end, next));
+        }
+        let Token::Word(word) = &tokens[next].token else {
+            return None;
+        };
+        qualifier = word.value.clone();
+        cursor = next;
+    }
+}
+
+/// Put the qualifier recorded by [`rewrite_qualified_hash_wildcards`] back on
+/// the matching HASH wildcard as a leading marker argument, which
+/// `select_rewrite` expands and removes.
+pub(crate) fn attach_qualified_hash_wildcards(
+    statements: &mut [Statement],
+    qualifiers: &std::collections::HashMap<(u64, u64), String>,
+) {
+    use datafusion::sql::sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, visit_expressions_mut,
+    };
+    for statement in statements {
+        let _ = visit_expressions_mut(statement, |expression| -> std::ops::ControlFlow<()> {
+            let Expr::Function(function) = expression else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            let Some(identifier) = function.name.0.last().and_then(|part| part.as_ident()) else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            if !identifier.value.eq_ignore_ascii_case("HASH") {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let Some(qualifier) =
+                qualifiers.get(&(identifier.span.start.line, identifier.span.start.column))
+            else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            let FunctionArguments::List(list) = &mut function.args else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            let position = list.args.iter().position(|argument| {
+                matches!(
+                    argument,
+                    FunctionArg::Unnamed(
+                        FunctionArgExpr::WildcardWithOptions(_) | FunctionArgExpr::Wildcard
+                    )
+                )
+            });
+            if let Some(position) = position {
+                let marker = super::ast_helpers::function_expr(
+                    "sf_hash_qualified_wildcard",
+                    vec![Expr::Value(
+                        datafusion::sql::sqlparser::ast::Value::SingleQuotedString(
+                            qualifier.clone(),
+                        )
+                        .into(),
+                    )],
+                );
+                list.args.insert(
+                    position,
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(marker)),
+                );
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+}
+
 /// `NCHAR VARYING` is a documented synonym of `VARCHAR`, but the bundled
 /// sqlparser reads `NCHAR` as a custom type name and refuses the `VARYING`
 /// token that follows. Rewrite the pair to `VARCHAR` before parsing, copying

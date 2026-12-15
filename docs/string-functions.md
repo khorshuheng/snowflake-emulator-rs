@@ -309,8 +309,10 @@ only:
 - `SHA2` takes `digest_size` ∈ {224, 256, 384, 512}, default 256.
 - `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret digest bytes as an **unsigned**
   64-bit integer; `MD5_NUMBER` is obsoleted.
-- `HASH` is Snowflake's own 64-bit algorithm (order-insensitive, type-aware),
-  never returns NULL, and is documented as unstable across type changes.
+- `HASH` is Snowflake's own 64-bit algorithm (type-aware and order-sensitive
+  across arguments; `HASH(*)` expands the visible columns in order and accepts
+  `ILIKE`/`EXCLUDE` in the SELECT list or GROUP BY), returns `NUMBER(19,0)`, never
+  returns NULL, and is documented as unstable across type changes.
 - `BASE64_ENCODE(input [, max_line_length [, alphabet]])` — three args with a
   custom alphabet; `to_base64` has one.
 - `HEX_ENCODE(input [, case])` where `case` accepts only `0`/`1` and errors
@@ -402,8 +404,11 @@ is a decision, and one that is not is a bug waiting to be reported.
     deviation).
 10. `MD5_NUMBER_LOWER64`/`UPPER64` reinterpret the digest as an unsigned 64-bit
     value; above 2^63-1 the emulator's `Int64` carries it negative.
-11. `HASH` is self-consistent and order-insensitive, but not bit-compatible with
-    Snowflake's unpublished algorithm.
+11. `HASH` is self-consistent and follows Snowflake's documented equality
+    families (equal NUMBER/FLOAT spellings including scalar values inside a
+    VARIANT, equal TIMESTAMP_TZ instants, plus the live BOOLEAN-as-NUMBER and
+    VARCHAR/BINARY raw-bytes equalities) and argument order, but is not
+    bit-compatible with Snowflake's unpublished algorithm.
 12. `RANDSTR` is deterministic per `gen` (xorshift) rather than reproducing
     Snowflake's MT19937-64 sequence.
 13. `PARSE_URL.port` is text, and `PARSE_IP` implements the documented key set

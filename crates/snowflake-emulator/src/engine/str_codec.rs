@@ -13,15 +13,21 @@ use std::sync::{Arc, LazyLock};
 
 use base64::Engine as _;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Int64Array, StringArray, UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
+    Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
+use crate::model::json::{self, VariantTag};
 use crate::model::types::SnowflakeType;
 
 use super::str_udf::{
@@ -69,6 +75,7 @@ pub enum CodecFunction {
     UuidString,
     RandStr,
     Hash,
+    HashVariant,
 }
 
 impl CodecFunction {
@@ -98,6 +105,7 @@ impl CodecFunction {
             Self::UuidString => "sf_codec_uuid_string",
             Self::RandStr => "sf_codec_randstr",
             Self::Hash => "sf_codec_hash",
+            Self::HashVariant => "sf_codec_hash_variant",
         }
     }
 
@@ -127,6 +135,7 @@ impl CodecFunction {
             "sf_codec_uuid_string" => Self::UuidString,
             "sf_codec_randstr" => Self::RandStr,
             "sf_codec_hash" => Self::Hash,
+            "sf_codec_hash_variant" => Self::HashVariant,
             _ => return None,
         })
     }
@@ -155,6 +164,7 @@ impl CodecFunction {
             Self::UuidString => (0, Some(2)),
             Self::RandStr => (1, Some(2)),
             Self::Hash => (1, None),
+            Self::HashVariant => (2, None),
         }
     }
 }
@@ -188,7 +198,7 @@ impl ScalarUDFImpl for CodecUdf {
             | CodecFunction::Compress
             | CodecFunction::DecompressBinary => DataType::Binary,
             CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 => DataType::UInt64,
-            CodecFunction::Hash => DataType::Int64,
+            CodecFunction::Hash | CodecFunction::HashVariant => DataType::Int64,
             _ => DataType::Utf8,
         })
     }
@@ -552,24 +562,25 @@ impl ScalarUDFImpl for CodecUdf {
             }
             CodecFunction::Hash => {
                 // Snowflake's algorithm is not published; this is a stable,
-                // order-insensitive hash of the argument list, never NULL.
-                let mut columns = Vec::with_capacity(arrays.len());
-                for array in &arrays {
-                    columns.push(text_column(array)?);
-                }
-                let mut output = Vec::with_capacity(length);
-                for row in 0..length {
-                    // Order-insensitive across arguments, like Snowflake's
-                    // HASH(*): combine with addition so column order cannot
-                    // change the result, then avalanche the sum.
-                    let mut combined = 0u64;
-                    for column in &columns {
-                        combined =
-                            combined.wrapping_add(fnv1a(FNV_OFFSET, &hash_tag(column.value(row))));
+                // type-aware, order-sensitive fold of the argument list, never NULL.
+                hash_columns(&arrays, None, length)
+            }
+            CodecFunction::HashVariant => {
+                let flags = match args.args.first() {
+                    Some(ColumnarValue::Scalar(datafusion::common::ScalarValue::Utf8(Some(
+                        text,
+                    )))) => text.clone(),
+                    Some(ColumnarValue::Scalar(datafusion::common::ScalarValue::LargeUtf8(
+                        Some(text),
+                    ))) => text.clone(),
+                    _ => {
+                        return Err(DataFusionError::Execution(
+                            "sf_codec_hash_variant expects a constant flags argument".to_string(),
+                        ));
                     }
-                    output.push(Some(avalanche(combined) as i64));
-                }
-                Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+                };
+                let variant_flags = parse_hash_flags(&flags, arrays.len() - 1)?;
+                hash_columns(&arrays[1..], Some(&variant_flags), length)
             }
         }
     }
@@ -879,7 +890,7 @@ fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-/// SplitMix64 finalizer: spreads the summed per-argument hashes.
+/// SplitMix64 finalizer: spreads the folded argument hash.
 fn avalanche(mut value: u64) -> u64 {
     value ^= value >> 30;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -888,18 +899,423 @@ fn avalanche(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Type-tagged bytes so `HASH(1)` and `HASH('1')` differ, and NULL gets a tag
-/// rather than being skipped (`HASH` never returns NULL).
-fn hash_tag(value: Option<&str>) -> Vec<u8> {
-    match value {
-        Some(text) => {
-            let mut bytes = Vec::with_capacity(text.len() + 1);
-            bytes.push(b's');
-            bytes.extend_from_slice(text.as_bytes());
-            bytes
+/// Render an unscaled decimal with its scale, preserving the sign.
+fn decimal_render(negative: bool, digits: &str, scale: i32) -> String {
+    let mut text = if scale > 0 {
+        let scale = scale as usize;
+        if digits.len() > scale {
+            format!(
+                "{}.{}",
+                &digits[..digits.len() - scale],
+                &digits[digits.len() - scale..]
+            )
+        } else {
+            format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
         }
-        None => vec![b'n'],
+    } else if scale < 0 {
+        format!("{digits}{}", "0".repeat((-scale) as usize))
+    } else {
+        digits.to_string()
+    };
+    if negative {
+        text.insert(0, '-');
     }
+    text
+}
+
+/// Append a numeric value as one canonical token: tag `#`, then its decimal
+/// digits with fractional trailing zeros dropped and negative zero folded to
+/// zero. Integer, decimal and float spellings of the same value match.
+fn push_number(bytes: &mut Vec<u8>, text: &str) {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let fraction = fraction.trim_end_matches('0');
+    bytes.push(b'#');
+    if whole == "0" && fraction.is_empty() {
+        bytes.push(b'0');
+        return;
+    }
+    if negative {
+        bytes.push(b'-');
+    }
+    bytes.extend_from_slice(whole.as_bytes());
+    if !fraction.is_empty() {
+        bytes.push(b'.');
+        bytes.extend_from_slice(fraction.as_bytes());
+    }
+}
+
+fn push_float64(bytes: &mut Vec<u8>, value: f64) {
+    if value.is_nan() {
+        bytes.extend_from_slice(b"fnan");
+    } else if value.is_infinite() {
+        if value > 0.0 {
+            bytes.extend_from_slice(b"finf");
+        } else {
+            bytes.extend_from_slice(b"f-inf");
+        }
+    } else {
+        push_number(bytes, &value.to_string());
+    }
+}
+
+fn push_float32(bytes: &mut Vec<u8>, value: f32) {
+    if value.is_nan() {
+        bytes.extend_from_slice(b"fnan");
+    } else if value.is_infinite() {
+        if value > 0.0 {
+            bytes.extend_from_slice(b"finf");
+        } else {
+            bytes.extend_from_slice(b"f-inf");
+        }
+    } else {
+        push_number(bytes, &value.to_string());
+    }
+}
+
+macro_rules! push_primitive_number {
+    ($bytes:expr, $array:expr, $row:expr, $ty:ty) => {{
+        let values = $array
+            .as_any()
+            .downcast_ref::<$ty>()
+            .ok_or_else(|| type_error($array))?;
+        push_number($bytes, &values.value($row).to_string());
+    }};
+}
+
+/// One `HASH` argument cell as its canonical type-tagged bytes. Strings and
+/// binary share the raw-bytes tag, matching live `HASH('a') =
+/// HASH(TO_BINARY('61','HEX'))`; booleans fold into the numeric token, matching
+/// live `HASH(TRUE) = HASH(1)`; dates, times and timestamps keep separate tags
+/// and normalize to a single epoch unit so equal instants compare equal.
+fn append_hash_value(bytes: &mut Vec<u8>, array: &ArrayRef, row: usize) -> Result<()> {
+    bytes.clear();
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        bytes.push(b'n');
+        return Ok(());
+    }
+    match array.data_type() {
+        DataType::Boolean => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| type_error(array))?;
+            push_number(bytes, if values.value(row) { "1" } else { "0" });
+        }
+        DataType::Int8 => push_primitive_number!(bytes, array, row, Int8Array),
+        DataType::Int16 => push_primitive_number!(bytes, array, row, Int16Array),
+        DataType::Int32 => push_primitive_number!(bytes, array, row, Int32Array),
+        DataType::Int64 => push_primitive_number!(bytes, array, row, Int64Array),
+        DataType::UInt8 => push_primitive_number!(bytes, array, row, UInt8Array),
+        DataType::UInt16 => push_primitive_number!(bytes, array, row, UInt16Array),
+        DataType::UInt32 => push_primitive_number!(bytes, array, row, UInt32Array),
+        DataType::UInt64 => push_primitive_number!(bytes, array, row, UInt64Array),
+        DataType::Float32 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| type_error(array))?;
+            push_float32(bytes, values.value(row));
+        }
+        DataType::Float64 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| type_error(array))?;
+            push_float64(bytes, values.value(row));
+        }
+        DataType::Decimal128(_, scale) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(|| type_error(array))?;
+            let value = values.value(row);
+            let text = decimal_render(
+                value < 0,
+                &value.unsigned_abs().to_string(),
+                i32::from(*scale),
+            );
+            push_number(bytes, &text);
+        }
+        DataType::Decimal256(_, scale) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .ok_or_else(|| type_error(array))?;
+            let raw = values.value(row).to_string();
+            let (negative, digits) = raw
+                .strip_prefix('-')
+                .map_or((false, raw.as_str()), |digits| (true, digits));
+            let text = decimal_render(negative, digits, i32::from(*scale));
+            push_number(bytes, &text);
+        }
+        DataType::Utf8 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row).as_bytes());
+        }
+        DataType::LargeUtf8 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row).as_bytes());
+        }
+        DataType::Utf8View => {
+            let values = array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row).as_bytes());
+        }
+        DataType::Binary => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row));
+        }
+        DataType::LargeBinary => {
+            let values = array
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row));
+        }
+        DataType::BinaryView => {
+            let values = array
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b's');
+            bytes.extend_from_slice(values.value(row));
+        }
+        DataType::Date32 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b'd');
+            bytes.extend_from_slice(&i64::from(values.value(row)).to_le_bytes());
+        }
+        DataType::Date64 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Date64Array>()
+                .ok_or_else(|| type_error(array))?;
+            bytes.push(b'd');
+            bytes.extend_from_slice(&values.value(row).div_euclid(86_400_000).to_le_bytes());
+        }
+        DataType::Time32(unit) => {
+            let nanos = match unit {
+                TimeUnit::Second => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Time32SecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i64::from(values.value(row)) * 1_000_000_000
+                }
+                TimeUnit::Millisecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Time32MillisecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i64::from(values.value(row)) * 1_000_000
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "HASH cannot encode TIME32({other:?})"
+                    )));
+                }
+            };
+            bytes.push(b'm');
+            bytes.extend_from_slice(&nanos.to_le_bytes());
+        }
+        DataType::Time64(unit) => {
+            let nanos = match unit {
+                TimeUnit::Microsecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Time64MicrosecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    values.value(row) * 1_000
+                }
+                TimeUnit::Nanosecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Time64NanosecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    values.value(row)
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "HASH cannot encode TIME64({other:?})"
+                    )));
+                }
+            };
+            bytes.push(b'm');
+            bytes.extend_from_slice(&nanos.to_le_bytes());
+        }
+        DataType::Timestamp(unit, _) => {
+            let nanos: i128 = match unit {
+                TimeUnit::Second => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i128::from(values.value(row)) * 1_000_000_000
+                }
+                TimeUnit::Millisecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i128::from(values.value(row)) * 1_000_000
+                }
+                TimeUnit::Microsecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i128::from(values.value(row)) * 1_000
+                }
+                TimeUnit::Nanosecond => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .ok_or_else(|| type_error(array))?;
+                    i128::from(values.value(row))
+                }
+            };
+            bytes.push(b't');
+            bytes.extend_from_slice(&nanos.to_le_bytes());
+        }
+        _ => {
+            let text = datafusion::arrow::util::display::array_value_to_string(array, row)
+                .map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "HASH cannot encode {}: {error}",
+                        array.data_type()
+                    ))
+                })?;
+            bytes.push(b'o');
+            bytes.extend_from_slice(text.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Parse the constant flags argument that `json_rewrite` prepends when a HASH
+/// argument is semi-structured: one `v`/`s` character per value argument.
+fn parse_hash_flags(flags: &str, count: usize) -> Result<Vec<bool>> {
+    let characters: Vec<char> = flags.chars().collect();
+    if characters.len() != count {
+        return Err(DataFusionError::Execution(format!(
+            "sf_codec_hash_variant flags length {} does not match {count} arguments",
+            characters.len()
+        )));
+    }
+    characters
+        .into_iter()
+        .map(|character| match character {
+            'v' => Ok(true),
+            's' => Ok(false),
+            other => Err(DataFusionError::Execution(format!(
+                "sf_codec_hash_variant has invalid flag '{other}'"
+            ))),
+        })
+        .collect()
+}
+
+/// Hash one row across the argument columns, optionally marking semi-structured
+/// arguments whose stored JSON text must be canonicalised by value family.
+fn hash_columns(
+    arrays: &[ArrayRef],
+    variant_flags: Option<&[bool]>,
+    length: usize,
+) -> Result<ColumnarValue> {
+    let mut output = Vec::with_capacity(length);
+    let mut cell = Vec::new();
+    for row in 0..length {
+        let mut state = FNV_OFFSET;
+        for (index, array) in arrays.iter().enumerate() {
+            if variant_flags.is_some_and(|flags| flags[index]) {
+                append_variant_hash_value(&mut cell, array, row)?;
+            } else {
+                append_hash_value(&mut cell, array, row)?;
+            }
+            // Frame each argument by its length so `HASH('ab','c')` and
+            // `HASH('a','bc')` cannot collide.
+            state = fnv1a(state, &(cell.len() as u64).to_le_bytes());
+            state = fnv1a(state, &cell);
+        }
+        output.push(Some(avalanche(state) as i64));
+    }
+    Ok(ColumnarValue::Array(Arc::new(Int64Array::from(output))))
+}
+
+/// One `HASH` argument holding a semi-structured value.
+///
+/// `functions/hash` guarantees that NUMBER, FLOAT and TIMESTAMP_TZ values within
+/// a VARIANT column hash by value: a JSON number matches the SQL number/float
+/// spelling, a JSON string loses its quotes, and two TIMESTAMP_TZ variants of the
+/// same instant match. OBJECT and ARRAY keep a distinct tag so they do not
+/// collide with a VARCHAR holding the same document text.
+fn append_variant_hash_value(bytes: &mut Vec<u8>, array: &ArrayRef, row: usize) -> Result<()> {
+    bytes.clear();
+    if matches!(array.data_type(), DataType::Null) || array.is_null(row) {
+        bytes.push(b'n');
+        return Ok(());
+    }
+    let Some(value) = super::json_udf::canonical_argument(array, row) else {
+        bytes.push(b'n');
+        return Ok(());
+    };
+    match value {
+        serde_json::Value::Null => bytes.extend_from_slice(b"vn"),
+        serde_json::Value::Bool(flag) => {
+            bytes.extend_from_slice(if flag { b"vb1" } else { b"vb0" });
+        }
+        serde_json::Value::Number(_) => {
+            let text = json::canonical(&value);
+            push_number(bytes, &text);
+        }
+        serde_json::Value::String(text) => match json::split_tagged(&text) {
+            Some((tag, payload)) => {
+                bytes.push(b'v');
+                let label: &[u8] = match tag {
+                    VariantTag::Date => b"date:",
+                    VariantTag::Time => b"time:",
+                    VariantTag::TimestampNtz => b"timestamp_ntz:",
+                    VariantTag::TimestampTz => b"timestamp_tz:",
+                    VariantTag::Binary => b"binary:",
+                };
+                bytes.extend_from_slice(label);
+                bytes.extend_from_slice(payload.as_bytes());
+            }
+            None => {
+                bytes.push(b's');
+                bytes.extend_from_slice(json::unescape_user_string(&text).as_bytes());
+            }
+        },
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            bytes.push(b'j');
+            bytes.extend_from_slice(json::canonical(&value).as_bytes());
+        }
+    }
+    Ok(())
 }
 
 /// One cell of a `HASH_AGG` argument as type-tagged bytes.
@@ -1102,6 +1518,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         CodecFunction::UuidString,
         CodecFunction::RandStr,
         CodecFunction::Hash,
+        CodecFunction::HashVariant,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(CodecUdf { function }))
@@ -1110,9 +1527,11 @@ pub fn udfs() -> Vec<ScalarUDF> {
 
 pub fn function_type(name: &str) -> Option<SnowflakeType> {
     Some(match CodecFunction::from_name(name)? {
-        CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 | CodecFunction::Hash => {
-            SnowflakeType::Integer
-        }
+        CodecFunction::Md5NumberLower64 | CodecFunction::Md5NumberUpper64 => SnowflakeType::Integer,
+        CodecFunction::Hash | CodecFunction::HashVariant => SnowflakeType::Number {
+            precision: 19,
+            scale: 0,
+        },
         CodecFunction::Base64DecodeBinary
         | CodecFunction::TryBase64DecodeBinary
         | CodecFunction::HexDecodeBinary
@@ -1514,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_never_returns_null_and_is_order_insensitive() {
+    fn hash_is_order_sensitive_and_never_returns_null() {
         let first = run(
             CodecFunction::Hash,
             vec![strings(vec![Some("a")]), strings(vec![None])],
@@ -1526,9 +1945,27 @@ mod tests {
             vec![strings(vec![None]), strings(vec![Some("a")])],
         )
         .unwrap();
-        assert_eq!(numbers(&first), numbers(&swapped));
+        assert_ne!(numbers(&first), numbers(&swapped));
         let different = run(CodecFunction::Hash, vec![strings(vec![Some("b")])]).unwrap();
         assert_ne!(numbers(&first), numbers(&different));
+    }
+
+    #[test]
+    fn hash_normalizes_compatible_types() {
+        let integer = run(CodecFunction::Hash, vec![ints(vec![Some(10)])]).unwrap();
+        let text = run(CodecFunction::Hash, vec![strings(vec![Some("10")])]).unwrap();
+        let text_again = run(CodecFunction::Hash, vec![strings(vec![Some("ab")])]).unwrap();
+        assert_ne!(numbers(&integer), numbers(&text));
+        assert_ne!(numbers(&text), numbers(&text_again));
+        let null = run(CodecFunction::Hash, vec![strings(vec![None])]).unwrap();
+        assert!(numbers(&null)[0].is_some());
+        let boolean = run(
+            CodecFunction::Hash,
+            vec![Arc::new(BooleanArray::from(vec![Some(true)])) as Arc<dyn Array>],
+        )
+        .unwrap();
+        let one = run(CodecFunction::Hash, vec![ints(vec![Some(1)])]).unwrap();
+        assert_eq!(numbers(&boolean), numbers(&one));
     }
 
     #[test]

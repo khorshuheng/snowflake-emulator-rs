@@ -248,10 +248,14 @@ def test_randstr_is_deterministic_per_generator(connection):
     assert len(first) == 10
 
 
-def test_hash_is_order_insensitive_and_never_null(connection):
+def test_hash_is_order_sensitive_and_never_null(connection):
     cursor = connection.cursor()
-    cursor.execute("SELECT HASH('a', NULL) = HASH(NULL, 'a') AS same, HASH('a') = HASH('b') AS diff")
-    assert cursor.fetchone() == (True, False)
+    cursor.execute(
+        "SELECT HASH('a', NULL) = HASH(NULL, 'a') AS same, "
+        "HASH('a') = HASH('b') AS diff, "
+        "HASH(10) = HASH(10::NUMBER(5,3)) AS number"
+    )
+    assert cursor.fetchone() == (False, False, True)
     cursor.execute("SELECT HASH(NULL) IS NOT NULL")
     assert cursor.fetchone()[0] is True
 

@@ -15,12 +15,14 @@
 
 use datafusion::sql::sqlparser::ast::{
     DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem,
-    TableWithJoins, visit_expressions_mut,
+    TableWithJoins,
 };
 
 use crate::error::EmulatorError;
 
-use super::select_rewrite::{Scope, from_columns};
+use super::select_rewrite::{
+    Scope, from_columns, visit_current_query_expressions, visit_current_query_expressions_mut,
+};
 
 /// The aggregates whose pages document a `*` argument.
 const WILDCARD_FUNCTIONS: &[&str] = &[
@@ -87,7 +89,7 @@ pub async fn expand_aggregate_wildcards(
 
 fn has_wildcard_argument(expression: &Expr) -> bool {
     let mut found = false;
-    let _ = datafusion::sql::sqlparser::ast::visit_expressions(expression, |expression| {
+    visit_current_query_expressions(expression, |expression| {
         if let Expr::Function(function) = expression
             && WILDCARD_FUNCTIONS.contains(&function_name(function).as_str())
             && let FunctionArguments::List(list) = &function.args
@@ -116,7 +118,7 @@ fn function_name(function: &datafusion::sql::sqlparser::ast::Function) -> String
 }
 
 fn expand(expression: &mut Expr, columns: &[String]) {
-    let _ = visit_expressions_mut(expression, |expression| -> std::ops::ControlFlow<()> {
+    visit_current_query_expressions_mut(expression, |expression| -> std::ops::ControlFlow<()> {
         let Expr::Function(function) = expression else {
             return std::ops::ControlFlow::Continue(());
         };

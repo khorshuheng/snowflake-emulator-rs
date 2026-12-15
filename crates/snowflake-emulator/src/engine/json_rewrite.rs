@@ -551,6 +551,9 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             if let Some(rewritten) = date_of_variant_argument(function, context) {
                 return Some(rewritten);
             }
+            if uppercase == "HASH" {
+                return hash_expr(function, context);
+            }
             let elements = array_udf::element_args(&name)?;
             let mut function = function.clone();
             let args = match &mut function.args {
@@ -1679,6 +1682,44 @@ fn write_cast_type(target: &SnowflakeType) -> Option<SqlDataType> {
 
 fn json_udf_expr(name: &str, args: Vec<Expr>) -> Expr {
     super::ast_helpers::function_expr(name, args)
+}
+
+/// Move a HASH call with a semi-structured argument to the variant-aware UDF.
+///
+/// The UDF cannot tell stored VARIANT text (an Arrow `Utf8` column) from a
+/// VARCHAR, so the declared column/function types are read here and passed as a
+/// compact `v`/`s` flag string ahead of the arguments. HASH calls whose
+/// arguments are all SQL-typed stay on the plain UDF.
+fn hash_expr(
+    function: &datafusion::sql::sqlparser::ast::Function,
+    context: &JsonContext,
+) -> Option<Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    let arguments = super::ast_helpers::call_arguments(function)?;
+    if arguments.is_empty() {
+        return None;
+    }
+    let mut flags = String::with_capacity(arguments.len());
+    let mut has_variant = false;
+    for argument in &arguments {
+        let variant =
+            super::try_cast_rules::expression_type(argument, context, TimestampTypeMapping::Ntz)
+                .is_some_and(|data_type| is_semi_structured(&data_type));
+        flags.push(if variant { 'v' } else { 's' });
+        has_variant |= variant;
+    }
+    if !has_variant {
+        return None;
+    }
+    let mut call_arguments = Vec::with_capacity(arguments.len() + 1);
+    call_arguments.push(string_literal(&flags));
+    call_arguments.extend(arguments);
+    Some(json_udf_expr("sf_codec_hash_variant", call_arguments))
 }
 
 /// Wrap a SQL-typed element argument in `to_variant` so the array function
