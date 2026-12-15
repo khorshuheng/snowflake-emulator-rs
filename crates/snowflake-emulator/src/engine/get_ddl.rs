@@ -497,8 +497,7 @@ fn printed_constraints(
     constraints
         .into_iter()
         .filter(|constraint| {
-            constraint.kind != ConstraintKind::Unique
-                || !keys.iter().any(|key| *key == constraint.columns)
+            constraint.kind != ConstraintKind::Unique || !keys.contains(&constraint.columns)
         })
         .collect()
 }

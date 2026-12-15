@@ -518,7 +518,6 @@ async fn rewrite_expression_subqueries(
     order_by: Option<&mut OrderBy>,
     scope: &Scope,
 ) -> Result<(), EmulatorError> {
-    let order_by = order_by;
     let mut found = Vec::new();
     collect_expression_subqueries(select, order_by.as_deref(), &mut found);
     if found.is_empty() {
@@ -635,9 +634,9 @@ fn overwrite_expression_subqueries(
                 return ControlFlow::Continue(());
             };
             match expr {
-                Expr::Subquery(query) => *query = Box::new(next),
-                Expr::InSubquery { subquery, .. } => *subquery = Box::new(next),
-                Expr::Exists { subquery, .. } => *subquery = Box::new(next),
+                Expr::Subquery(query) => **query = next,
+                Expr::InSubquery { subquery, .. } => **subquery = next,
+                Expr::Exists { subquery, .. } => **subquery = next,
                 _ => {}
             }
             ControlFlow::Continue(())
@@ -940,10 +939,10 @@ fn join_constraint(operator: &JoinOperator) -> &JoinConstraint {
 fn is_lateral_table_function(factor: &TableFactor) -> bool {
     let name = match factor {
         TableFactor::Function { name, .. } => last_ident_key(name),
-        TableFactor::TableFunction { expr, .. } => match expr {
-            Expr::Function(function) => last_ident_key(&function.name),
-            _ => return false,
-        },
+        TableFactor::TableFunction {
+            expr: Expr::Function(function),
+            ..
+        } => last_ident_key(&function.name),
         _ => return false,
     };
     super::flatten_rewrite::row_source_outputs(&name).is_some()
