@@ -982,3 +982,40 @@ async fn empty_batch_insert_validates_its_target() {
         vec![vec!["0".to_string()]]
     );
 }
+
+/// A typed TIMESTAMP_LTZ bind is a UTC instant rendered in the session zone and
+/// must keep the timestamp_ltz wire type, matching a cast literal.
+#[tokio::test]
+async fn timestamp_ltz_binds_keep_their_wire_type_and_zone_rendering() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_LTZ", "value": "1704067200000000000"}
+    });
+    let bound = harness
+        .try_exec_bound("SELECT ?", &bindings)
+        .await
+        .expect("TIMESTAMP_LTZ bind");
+    let literal = harness
+        .exec("SELECT CAST('2024-01-01 00:00:00.000000 +00:00' AS TIMESTAMP_LTZ)")
+        .await;
+    assert_eq!(bound.columns[0].wire_type, "timestamp_ltz");
+    assert_eq!(rows(&bound), rows(&literal));
+
+    let bound_text = harness
+        .try_exec_bound(
+            "SELECT TO_VARCHAR(?, 'YYYY-MM-DD HH24:MI:SS TZHTZM')",
+            &bindings,
+        )
+        .await
+        .expect("LTZ bind formatting");
+    let literal_text = harness
+        .exec(
+            "SELECT TO_VARCHAR(CAST('2024-01-01 00:00:00.000000 +00:00' AS TIMESTAMP_LTZ), \
+             'YYYY-MM-DD HH24:MI:SS TZHTZM')",
+        )
+        .await;
+    assert_eq!(rows(&bound_text), rows(&literal_text));
+}

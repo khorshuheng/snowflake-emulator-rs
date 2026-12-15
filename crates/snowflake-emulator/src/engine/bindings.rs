@@ -376,6 +376,9 @@ pub fn inline_typed_placeholders<T: VisitMut>(
 }
 
 fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
+    if entry.type_name == "TIMESTAMP_LTZ" {
+        return timestamp_ltz_expression(entry);
+    }
     if entry.type_name != "TIMESTAMP_TZ" {
         return Ok(None);
     }
@@ -418,6 +421,37 @@ fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorEr
         absolute / 60,
         absolute % 60
     );
+    Ok(Some(Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(Expr::Value(SqlValue::SingleQuotedString(rendered).into())),
+        data_type,
+        format: None,
+        array: false,
+    }))
+}
+
+fn timestamp_ltz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
+    let data_type = SqlDataType::Custom(
+        ObjectName::from(vec![Ident::new("TIMESTAMP_LTZ")]),
+        Vec::new(),
+    );
+    if entry.value.is_null() {
+        return Ok(Some(Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(Expr::Value(SqlValue::Null.into())),
+            data_type,
+            format: None,
+            array: false,
+        }));
+    }
+    let text = value_as_string(&entry.value);
+    let nanos = text
+        .parse::<i64>()
+        .map_err(|_| bind_value_error("TIMESTAMP_LTZ", &entry.value))?;
+    let micros = nanos.div_euclid(1_000);
+    let instant = DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| bind_value_error("TIMESTAMP_LTZ", &entry.value))?;
+    let rendered = format!("{} +00:00", instant.format("%Y-%m-%d %H:%M:%S%.6f"));
     Ok(Some(Expr::Cast {
         kind: CastKind::Cast,
         expr: Box::new(Expr::Value(SqlValue::SingleQuotedString(rendered).into())),
