@@ -125,6 +125,16 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 _ => Some(text),
             }
         }
+        // Geospatial types have no Arrow cast target and the docs do not allow
+        // a VARCHAR/VARIANT source through CAST; an untyped NULL still needs a
+        // typed NULL of that type, which the internal null constructors carry.
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } if is_null_literal(inner) && geo_null_function(data_type).is_some() => Some(
+            ast_helpers::function_expr(geo_null_function(data_type)?, vec![(**inner).clone()]),
+        ),
         // `CAST(x AS BINARY[ (n) ])` / `x::BINARY` is the documented binary
         // input conversion (default format HEX), which lives behind
         // `TO_BINARY`; DataFusion cannot plan the SQL type `BINARY` at all.
@@ -206,6 +216,28 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 array: false,
             })
         }
+        _ => None,
+    }
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => matches!(value.value, SqlValue::Null),
+        Expr::Nested(inner) => is_null_literal(inner),
+        _ => false,
+    }
+}
+
+fn geo_null_function(data_type: &DataType) -> Option<&'static str> {
+    let DataType::Custom(name, arguments) = data_type else {
+        return None;
+    };
+    if !arguments.is_empty() {
+        return None;
+    }
+    match name.to_string().to_ascii_uppercase().as_str() {
+        "GEOGRAPHY" => Some("sf_geography_null"),
+        "GEOMETRY" => Some("sf_geometry_null"),
         _ => None,
     }
 }
@@ -518,6 +550,22 @@ mod tests {
         assert_eq!(
             rewrite("SELECT CAST(a AS TEXT(3)) FROM t"),
             "SELECT sf_str_check_length(sf_str_cast_text(a), 3) FROM t"
+        );
+    }
+
+    #[test]
+    fn null_geospatial_casts_use_the_typed_null_constructors() {
+        assert_eq!(
+            rewrite("SELECT CAST(NULL AS GEOGRAPHY) FROM t"),
+            "SELECT sf_geography_null(NULL) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(NULL AS GEOMETRY) FROM t"),
+            "SELECT sf_geometry_null(NULL) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(NULL::VARCHAR AS GEOGRAPHY) FROM t"),
+            "SELECT CAST(sf_str_cast_text(NULL) AS GEOGRAPHY) FROM t"
         );
     }
 

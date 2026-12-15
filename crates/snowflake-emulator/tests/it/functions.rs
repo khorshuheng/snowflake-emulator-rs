@@ -1307,6 +1307,48 @@ async fn cast_null_target_parameters_are_validated() {
     .await;
 }
 
+/// Geospatial casts have no Arrow target, but an untyped NULL keeps the
+/// geospatial wire type and `SYSTEM$TYPEOF` spelling.
+#[tokio::test]
+async fn cast_null_geography_and_geometry_keep_their_type() {
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT CAST(NULL AS GEOGRAPHY) IS NULL", "true"),
+            ("SELECT CAST(NULL AS GEOMETRY) IS NULL", "true"),
+            ("SELECT TRY_CAST(NULL AS GEOGRAPHY) IS NULL", "true"),
+            ("SELECT TRY_CAST(NULL AS GEOMETRY) IS NULL", "true"),
+            (
+                "SELECT SYSTEM$TYPEOF(CAST(NULL AS GEOGRAPHY))",
+                "VARIANT[LOB]",
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(CAST(NULL AS GEOMETRY))",
+                "VARIANT[LOB]",
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(TRY_CAST(NULL AS GEOGRAPHY))",
+                "VARIANT[LOB]",
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(TRY_CAST(NULL AS GEOMETRY))",
+                "VARIANT[LOB]",
+            ),
+        ],
+    )
+    .await;
+    for (sql, wire) in [
+        ("SELECT CAST(NULL AS GEOGRAPHY) AS g", "geography"),
+        ("SELECT CAST(NULL AS GEOMETRY) AS g", "geometry"),
+        ("SELECT TRY_CAST(NULL AS GEOGRAPHY) AS g", "geography"),
+        ("SELECT TRY_CAST(NULL AS GEOMETRY) AS g", "geometry"),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(result.columns[0].wire_type, wire, "{sql}");
+    }
+}
+
 /// `test_conditional_functions` from `test_string_functions.py`.
 const CONDITIONAL_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT EQUAL_NULL(NULL, NULL)", "true"),

@@ -111,8 +111,12 @@ fn empty_batch(
 
 /// Wire-type metadata every field carries; the connector reads it back.
 fn field_metadata(column: &ResultColumn) -> HashMap<String, String> {
+    let logical_type = match column.wire_type.as_str() {
+        "geography" | "geometry" => "TEXT".to_string(),
+        _ => column.wire_type.to_uppercase(),
+    };
     HashMap::from([
-        ("logicalType".to_string(), column.wire_type.to_uppercase()),
+        ("logicalType".to_string(), logical_type),
         (
             "precision".to_string(),
             column.precision.unwrap_or(38).to_string(),
@@ -967,6 +971,45 @@ mod tests {
                 .map(String::as_str),
             Some("TEXT")
         );
+    }
+
+    #[test]
+    fn geospatial_arrow_columns_carry_the_text_logical_type() {
+        // The row type stays GEOGRAPHY/GEOMETRY, while the Arrow field uses the
+        // text logical type: the connector's nanoarrow reader decodes the
+        // geospatial cell through its text path and otherwise aborts on a row.
+        for (wire, name) in [("geography", "g"), ("geometry", "h")] {
+            let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Utf8, true)]));
+            let array: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>]));
+            let batch = RecordBatch::try_new(schema, vec![array]).expect("a valid batch");
+            let mut column = ResultColumn::from_arrow(name, &DataType::Utf8, true);
+            column.wire_type = wire.to_string();
+            let result = QueryResult::new(
+                "handle".to_string(),
+                crate::model::result::StatementKind::Select,
+                vec![column],
+                vec![batch],
+            );
+            let encoded = encode_arrow(&result).expect("a geospatial result encodes");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("base64");
+            let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+                std::io::Cursor::new(bytes),
+                None,
+            )
+            .expect("valid ipc stream");
+            assert_eq!(
+                reader
+                    .schema()
+                    .field(0)
+                    .metadata()
+                    .get("logicalType")
+                    .map(String::as_str),
+                Some("TEXT"),
+                "{wire}"
+            );
+        }
     }
 
     #[test]
