@@ -194,7 +194,7 @@ pub async fn rows_to_update(
                 storage_type: column.snowflake_type.storage_arrow_type(),
                 nullable: column.nullable,
             });
-            projections.push(str_lex::render(&mut assignment.value.clone()));
+            projections.push(str_lex::render(&assignment.value.clone()));
             offset_projection.push(false);
             continue;
         }
@@ -223,7 +223,7 @@ pub async fn rows_to_update(
                 &source_tz,
             )?
         } else {
-            str_lex::render(&mut assignment.value.clone())
+            str_lex::render(&assignment.value.clone())
         };
         targets.push(Target {
             name: column.hidden_offset_name(),
@@ -241,7 +241,7 @@ pub async fn rows_to_update(
     let condition = update
         .selection
         .clone()
-        .map(|mut selection| str_lex::render(&mut selection))
+        .map(|selection| str_lex::render(&selection))
         .unwrap_or_else(|| "TRUE".to_string());
     let mut identity_columns = columns.clone();
     identity_columns.extend(tz_columns.iter().map(|column| column.hidden_offset_name()));
@@ -280,8 +280,7 @@ pub async fn rows_to_update(
         .join(", ");
     let from_sql = from_tables
         .iter()
-        .cloned()
-        .map(|mut relation| str_lex::render(&mut relation))
+        .map(str_lex::render)
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("SELECT {projection} FROM {target_from}, {from_sql} WHERE ({condition})");

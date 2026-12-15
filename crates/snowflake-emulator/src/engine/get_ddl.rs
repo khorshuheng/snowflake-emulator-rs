@@ -425,7 +425,7 @@ fn sql_name(name: &str) -> String {
     if ident::is_bare_identifier(name) && name.to_uppercase() == name {
         name.to_string()
     } else {
-        ident::quote(name).to_string()
+        ident::quoted_sql(name)
     }
 }
 

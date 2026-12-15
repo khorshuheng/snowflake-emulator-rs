@@ -604,7 +604,7 @@ fn projection_query(
                 "MATCH_RECOGNIZE: a derived table needs an alias".to_string(),
             ));
         }
-        _ => super::str_lex::render(&mut factor.clone()),
+        _ => super::str_lex::render(&factor.clone()),
     };
     if projections.is_empty() {
         return Ok(format!("SELECT * FROM {relation}"));
@@ -614,7 +614,7 @@ fn projection_query(
         .map(|projection| {
             format!(
                 "{} AS \"{}\"",
-                super::str_lex::render(&mut projection.expr.clone()),
+                super::str_lex::render(&projection.expr.clone()),
                 projection.name
             )
         })

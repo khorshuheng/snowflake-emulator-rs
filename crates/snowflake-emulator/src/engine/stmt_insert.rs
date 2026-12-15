@@ -353,12 +353,12 @@ impl Engine {
         let mut prepared = insert.clone();
         self.prepare_insert(session, &mut prepared, request, false)
             .await?;
-        let Some(mut source) = prepared.source.clone() else {
+        let Some(source) = prepared.source.clone() else {
             return Ok(());
         };
         let sql = format!(
             "SELECT * FROM ({}) AS __sf_validate",
-            str_lex::render(&mut source)
+            str_lex::render(&source)
         );
         let (_, _, _) = self
             .execute_query_data(session, &sql, request, &Default::default())
@@ -550,12 +550,8 @@ impl Engine {
                 Some(count) => count,
                 None => match insert.source.as_deref() {
                     Some(source) => {
-                        self.count_query_rows(
-                            session,
-                            request,
-                            &str_lex::render(&mut source.clone()),
-                        )
-                        .await?
+                        self.count_query_rows(session, request, &str_lex::render(&source.clone()))
+                            .await?
                     }
                     None => return Ok(false),
                 },

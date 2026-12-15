@@ -72,7 +72,7 @@ use uuid::Uuid;
 
 use crate::catalog::SnowflakeTable;
 use crate::error::EmulatorError;
-use crate::model::ident::quote;
+use crate::model::ident::{quote, quoted_sql};
 use crate::model::result::{QueryResult, StatementKind};
 use crate::model::types::{DeclaredColumn, SnowflakeType};
 
@@ -424,14 +424,14 @@ pub async fn execute(
     let present = format!("__merge_{tag}_present");
     let rank = format!("__merge_{tag}_rank");
     let conflict = format!("__merge_{tag}_conflict_inner");
-    let pick = quote(&format!("__merge_{tag}_pick")).to_string();
-    let joined = quote(&format!("__merge_{tag}_joined")).to_string();
-    let union = quote(&format!("__merge_{tag}_union")).to_string();
+    let pick = crate::model::ident::quoted_sql(&format!("__merge_{tag}_pick"));
+    let joined = crate::model::ident::quoted_sql(&format!("__merge_{tag}_joined"));
+    let union = crate::model::ident::quoted_sql(&format!("__merge_{tag}_union"));
 
     let planner = target.planner();
     let target_name = target.name.to_string();
-    let target_key = quote(&target.reference).to_string();
-    let source_key = quote(&source.reference).to_string();
+    let target_key = crate::model::ident::quoted_sql(&target.reference);
+    let source_key = crate::model::ident::quoted_sql(&source.reference);
 
     // The `TIMESTAMP_TZ` session offset stands in for a value whose own offset
     // cannot be read from the SQL, which is what `INSERT … VALUES` does.
@@ -444,13 +444,13 @@ pub async fn execute(
     // row matched by several source rows can be told apart.
     let snapshot_columns = planner
         .iter()
-        .map(|column| quote(column).to_string())
+        .map(|column| crate::model::ident::quoted_sql(column))
         .collect::<Vec<_>>()
         .join(", ");
     let target_snapshot = format!(
         "(SELECT CAST(ROW_NUMBER() OVER () AS BIGINT) - 1 AS {}, {snapshot_columns} \
          FROM {target_name}) AS {target_key}",
-        quote(&rid)
+        quoted_sql(&rid)
     );
 
     // ---- source snapshot ---------------------------------------------------
@@ -460,11 +460,11 @@ pub async fn execute(
     // null-extended `ON` predicate alone cannot tell.
     let source_snapshot = format!(
         "(SELECT *, TRUE AS {} FROM {}) AS {source_key}",
-        quote(&present),
-        str_lex::render(&mut merge.source.clone())
+        quoted_sql(&present),
+        str_lex::render(&merge.source.clone())
     );
 
-    let on = str_lex::render(&mut merge.on.clone());
+    let on = str_lex::render(&merge.on.clone());
 
     // ---- which clause wins -------------------------------------------------
     //
@@ -481,7 +481,7 @@ pub async fn execute(
     }
     let action_expr = format!(
         "CASE WHEN {source_key}.{} IS NULL THEN 0{action_arms} ELSE 0 END",
-        quote(&present)
+        quoted_sql(&present)
     );
 
     // ---- the new value of every target column ------------------------------
@@ -504,7 +504,7 @@ pub async fn execute(
         // clause would apply to the null-extended row.
         let mut arms = format!(
             " WHEN {source_key}.{} IS NULL THEN ({current})",
-            quote(&present)
+            quoted_sql(&present)
         );
         for (clause_predicate, assignments) in &updates {
             let value = if index < target.visible.len() {
@@ -513,9 +513,7 @@ pub async fn execute(
                 let assigned = assignments
                     .iter()
                     .find(|(assigned, _)| assigned == column)
-                    .map(|(_, value)| {
-                        target.arm_value(index, &str_lex::render(&mut (*value).clone()))
-                    });
+                    .map(|(_, value)| target.arm_value(index, &str_lex::render(&(*value).clone())));
                 assigned.unwrap_or_else(|| current.clone())
             } else {
                 let owner = target
@@ -541,15 +539,15 @@ pub async fn execute(
         } else {
             value
         };
-        value_items.push(format!("{value} AS {}", quote(&format!("v{index}"))));
+        value_items.push(format!("{value} AS {}", quoted_sql(&format!("v{index}"))));
     }
 
     let joined_sql = format!(
         "SELECT {target_key}.{} AS {}, {action_expr} AS {}, {} \
          FROM {target_snapshot} LEFT JOIN {source_snapshot} ON {on}",
-        quote(&rid),
-        quote(&rid),
-        quote(&action),
+        quoted_sql(&rid),
+        quoted_sql(&rid),
+        quoted_sql(&action),
         value_items.join(", "),
     );
 
@@ -562,8 +560,8 @@ pub async fn execute(
         .map(|(index, _)| {
             format!(
                 "{} AS {}",
-                quote(&format!("v{index}")),
-                quote(&format!("c{index}"))
+                quoted_sql(&format!("v{index}")),
+                quoted_sql(&format!("c{index}"))
             )
         })
         .collect::<Vec<_>>()
@@ -581,11 +579,11 @@ pub async fn execute(
                            THEN TRUE ELSE FALSE END AS {conflict} \
                FROM ({joined_sql}) AS {joined}) AS {pick} \
          WHERE {rank} = 1",
-        action_key = quote(&action),
-        rid_key = quote(&rid),
-        order_key = quote(&order),
-        conflict_key = quote(&conflict),
-        conflict_out = quote(&conflict_column),
+        action_key = quoted_sql(&action),
+        rid_key = quoted_sql(&rid),
+        order_key = quoted_sql(&order),
+        conflict_key = quoted_sql(&conflict),
+        conflict_out = quoted_sql(&conflict_column),
     );
 
     let mut branches = vec![matched_branch];
@@ -618,7 +616,7 @@ pub async fn execute(
     let union_sql = format!(
         "SELECT * FROM ({}) AS {union} ORDER BY {}",
         branches.join(" UNION ALL "),
-        quote(&order)
+        quoted_sql(&order)
     );
     tracing::debug!("MERGE assembly query: {union_sql}");
     let mut statement = parse_statement(&union_sql)?;
@@ -660,7 +658,7 @@ pub async fn execute(
 
 fn predicate(predicate: Option<&Expr>) -> String {
     predicate
-        .map(|predicate| format!("({})", str_lex::render(&mut predicate.clone())))
+        .map(|predicate| format!("({})", str_lex::render(&predicate.clone())))
         .unwrap_or_else(|| "TRUE".to_string())
 }
 
@@ -782,7 +780,7 @@ async fn write_back(
     let statement = parse_statement(&format!(
         "INSERT OVERWRITE INTO {} SELECT * FROM {}",
         target.name,
-        quote(&temporary)
+        quoted_sql(&temporary)
     ));
     let outcome = match statement {
         Ok(statement) => {
@@ -827,7 +825,7 @@ async fn insert_branch(
             predicate(clause.predicate.as_ref())
         ));
     }
-    let target_key = quote(&target.reference).to_string();
+    let target_key = crate::model::ident::quoted_sql(&target.reference);
     let target_name = target.name.to_string();
     let mut values = Vec::with_capacity(planner.len());
     for (position, column) in planner.iter().enumerate() {
@@ -838,7 +836,7 @@ async fn insert_branch(
                 .find(|(assigned, _)| assigned == column)
                 .map(|(_, value)| value)
             {
-                Some(value) => str_lex::render(&mut (*value).clone()),
+                Some(value) => str_lex::render(&(*value).clone()),
                 None => {
                     omitted_value(
                         engine,
@@ -868,7 +866,10 @@ async fn insert_branch(
                 None => fallback_offset.to_string(),
             }
         };
-        values.push(format!("{value} AS {}", quote(&format!("v{position}"))));
+        values.push(format!(
+            "{value} AS {}",
+            quoted_sql(&format!("v{position}"))
+        ));
     }
     let body = format!(
         "SELECT {} FROM {source_snapshot} WHERE NOT EXISTS \
@@ -876,18 +877,18 @@ async fn insert_branch(
         values.join(", "),
         conditions_for_clause(clause, &conditions)
     );
-    let alias = quote(&format!("__merge_{tag}_body_{index}")).to_string();
+    let alias = crate::model::ident::quoted_sql(&format!("__merge_{tag}_body_{index}"));
     Ok(format!(
         "SELECT 3 AS {action_key}, CAST(ROW_NUMBER() OVER () AS BIGINT) + 1000000000 AS \
          {order_key}, FALSE AS {conflict_key}, {selected} FROM ({body}) AS {alias}",
-        action_key = quote(action),
-        order_key = quote(order),
-        conflict_key = quote(conflict),
+        action_key = quoted_sql(action),
+        order_key = quoted_sql(order),
+        conflict_key = quoted_sql(conflict),
         selected = (0..planner.len())
             .map(|position| format!(
                 "{} AS {}",
-                quote(&format!("v{position}")),
-                quote(&format!("c{position}"))
+                quoted_sql(&format!("v{position}")),
+                quoted_sql(&format!("c{position}"))
             ))
             .collect::<Vec<_>>()
             .join(", "),
@@ -931,7 +932,7 @@ async fn omitted_value(
     let Some(identity) = &declared.identity else {
         return Ok("NULL".to_string());
     };
-    let target_key = quote(&target.reference).to_string();
+    let target_key = crate::model::ident::quoted_sql(&target.reference);
     let count_sql = format!(
         "SELECT 1 FROM {source_snapshot} WHERE NOT EXISTS \
          (SELECT 1 FROM {} AS {target_key} WHERE {on})\n{conditions}",

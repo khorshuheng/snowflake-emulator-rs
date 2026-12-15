@@ -63,7 +63,7 @@ impl Engine {
             &alias_display,
         )?);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, _) = rewrite_parameters(&str_lex::render(&mut statement));
+        let (sql, _) = rewrite_parameters(&str_lex::render(&statement));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();

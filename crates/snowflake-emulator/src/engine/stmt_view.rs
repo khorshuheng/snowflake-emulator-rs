@@ -101,8 +101,8 @@ impl Engine {
         let query = *query;
         // The user's own aliases, before any rewrite invents one.
         let mut alias_display = crate::model::ident::alias_display_in_query(&query);
-        let mut stored = query.clone();
-        let sql = str_lex::render(&mut stored);
+        let stored = query.clone();
+        let sql = str_lex::render(&stored);
         // Validate the body through the same rewrite chain a top-level `SELECT`
         // runs (predicates, casts, the function families), so a definition
         // Snowflake would reject at creation fails here too. The stored text is

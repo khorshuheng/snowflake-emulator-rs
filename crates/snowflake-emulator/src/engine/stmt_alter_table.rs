@@ -1189,7 +1189,7 @@ pub(crate) fn added_column_needs_rewrite(column: &DeclaredColumn) -> bool {
 
 /// Quote a storage key for use in generated SQL.
 pub(crate) fn sql_quoted(name: &str) -> String {
-    crate::model::ident::quote(name).to_string()
+    crate::model::ident::quoted_sql(name)
 }
 
 /// Position of a constraint by its Snowflake name (explicit or generated).

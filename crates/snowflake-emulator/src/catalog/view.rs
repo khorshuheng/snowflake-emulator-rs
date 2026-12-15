@@ -31,7 +31,7 @@ impl ViewDefinition {
             let name = if is_bare_identifier(&self.name) {
                 self.name.clone()
             } else {
-                crate::model::ident::quote(&self.name).to_string()
+                crate::model::ident::quoted_sql(&self.name)
             };
             format!("create view {name} as {}", self.sql)
         })

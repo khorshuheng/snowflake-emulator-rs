@@ -907,7 +907,7 @@ fn expression_name(expr: &Expr) -> Option<String> {
 /// `FROM table AS alias JOIN table AS alias ON …`, following the relationships.
 fn join_clause(definition: &SemanticViewDefinition) -> Result<String, EmulatorError> {
     let mut sql = String::new();
-    let quote = |name: &str| ident::quote(name).to_string();
+    let quote = |name: &str| ident::quoted_sql(name);
     let mut joined: Vec<&LogicalTable> = vec![&definition.tables[0]];
     sql.push_str(&format!(
         "{} AS {}",
