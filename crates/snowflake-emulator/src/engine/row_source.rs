@@ -197,6 +197,7 @@ impl Engine {
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
         let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
+        super::sequence::rewrite_statement(session, statement)?;
         let rewrites = Box::pin(select_rewrite::rewrite_statement(session, statement)).await?;
         let _temporary =
             select_rewrite::TempTables::new(session.context.clone(), rewrites.registered);
@@ -204,6 +205,7 @@ impl Engine {
         crate::model::ident::lowercase_quoted_identifiers(statement);
         self.rewrite_row_sources(session, statement).await;
         Box::pin(udf_rewrite::expand(session, statement)).await?;
+        super::sequence::rewrite_statement(session, statement)?;
         self.apply_column_rewrites(session, statement).await?;
         str_rewrite::rewrite_statement(statement);
         agg_rewrite::rewrite_statement(statement)?;

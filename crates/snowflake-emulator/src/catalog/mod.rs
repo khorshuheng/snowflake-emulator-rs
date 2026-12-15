@@ -21,6 +21,7 @@ mod file_format;
 mod function;
 mod information_schema;
 mod semantic_view;
+mod sequence;
 pub mod snapshots;
 mod stage;
 mod table;
@@ -37,6 +38,7 @@ pub use information_schema::{InfoSchemaView, InformationSchemaTable};
 pub use semantic_view::{
     LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
 };
+pub use sequence::{SEQUENCE_DIR, SEQUENCE_SIDECAR, SequenceDefinition};
 pub use stage::{
     ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
     TABLE_STAGE_DIR, USER_STAGE_ROOT, file_url_path, parse_stage_reference,
@@ -588,6 +590,8 @@ pub struct CatalogStore {
     stages: Arc<RwLock<HashMap<String, HashMap<String, StageDefinition>>>>,
     /// `"<db>.<schema>"` -> normalized file format name -> definition.
     file_formats: Arc<RwLock<HashMap<String, HashMap<String, FileFormatDefinition>>>>,
+    /// `"<db>.<schema>"` -> normalized sequence name -> definition.
+    object_sequences: Arc<Mutex<HashMap<String, HashMap<String, SequenceDefinition>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
     /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
@@ -644,6 +648,7 @@ impl CatalogStore {
             databases: Arc::new(RwLock::new(HashMap::new())),
             stages: Arc::new(RwLock::new(HashMap::new())),
             file_formats: Arc::new(RwLock::new(HashMap::new())),
+            object_sequences: Arc::new(Mutex::new(HashMap::new())),
             self_ref: OnceLock::new(),
             sequences: Arc::new(Mutex::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
@@ -663,6 +668,7 @@ impl CatalogStore {
         store.load_existing().await?;
         store.load_stages().await?;
         store.load_file_formats().await?;
+        store.load_sequences().await?;
         store.load_views().await?;
         store.load_functions().await?;
         store.load_semantic_views().await?;
@@ -1196,6 +1202,7 @@ impl CatalogStore {
         self.semantic_views.write().await.remove(&key);
         self.functions.write().await.remove(&key);
         self.forget_schema_file_formats(database, schema).await;
+        self.forget_schema_sequences(database, schema);
     }
 
     async fn forget_database_objects(&self, database: &str) {
@@ -1213,6 +1220,7 @@ impl CatalogStore {
             .await
             .retain(|key, _| !key.starts_with(&prefix));
         self.forget_database_file_formats(database).await;
+        self.forget_database_sequences(database);
     }
 
     async fn load_functions(&self) -> Result<(), EmulatorError> {

@@ -253,10 +253,36 @@ def test_information_schema_is_self_describing(connection):
         "FILE_FORMATS",
         "FUNCTIONS",
         "SCHEMATA",
+        "SEQUENCES",
         "STAGES",
         "TABLES",
         "VIEWS",
     ]
+
+
+def test_show_sequences_cursor_description(connection):
+    """`SHOW SEQUENCES` reaches the driver with Snowflake's nine columns."""
+    cursor = connection.cursor()
+    cursor.execute("CREATE OR REPLACE SEQUENCE SHOW_SEQ START = 10 INCREMENT = 5")
+    cursor.execute("SELECT SHOW_SEQ.NEXTVAL")
+    assert cursor.fetchall() == [(10,)]
+    cursor.execute("SHOW SEQUENCES LIKE 'SHOW_SEQ'")
+    assert [column.name for column in cursor.description] == [
+        "created_on",
+        "name",
+        "database_name",
+        "schema_name",
+        "next_value",
+        "interval",
+        "owner",
+        "comment",
+        "ordered",
+    ]
+    assert [column.type_code for column in cursor.description] == [2] * 9
+    row = cursor.fetchone()
+    assert row is not None
+    assert row[1:6] == ("SHOW_SEQ", "EMULATOR_DB", "PUBLIC", "15", "5")
+    assert row[6:] == ("EMULATOR_USER", "", "NO")
 
 
 def test_information_schema_is_read_only(connection):

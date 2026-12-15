@@ -21,6 +21,7 @@ impl Engine {
         // before, so a body that reads a view is expanded by it, and once after,
         // so a call written inside a view is expanded too (§5.7).
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
+        sequence::rewrite_statement(session, &mut statement)?;
         let rewrites = select_rewrite::rewrite_statement(session, &mut statement).await?;
         // Time Travel and RESULT_SCAN reads register temporary tables; they live
         // exactly as long as this statement.
@@ -31,6 +32,9 @@ impl Engine {
         alias_display.extend(rewrites.names);
         self.rewrite_row_sources(session, &mut statement).await;
         Box::pin(udf_rewrite::expand(session, &mut statement)).await?;
+        // A second pass for a `<seq>.NEXTVAL` that the view pass or a function
+        // body brought in after the first one.
+        sequence::rewrite_statement(session, &mut statement)?;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
         self.apply_column_rewrites(session, &mut statement).await?;
@@ -254,6 +258,7 @@ impl Engine {
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
+            sequence::rewrite_statement(session, statement)?;
             self.apply_column_rewrites(session, statement).await?;
             self.rewrite_ddl_functions(session, statement).await?;
             str_rewrite::rewrite_statement(statement);

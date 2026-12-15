@@ -1138,6 +1138,9 @@ fn build_context(
         Arc::clone(catalog.txn_registry()),
         user,
     ));
+    // `<sequence>.NEXTVAL` is rewritten to this call; it reserves one value per
+    // row of the batch and persists the counter in the shared catalog.
+    context.register_udf(crate::engine::sequence::nextval_udf(Arc::clone(catalog)));
     for udf in crate::engine::agg_sketch::udfs() {
         context.register_udf(udf);
     }

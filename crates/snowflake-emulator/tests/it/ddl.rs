@@ -1826,3 +1826,318 @@ async fn information_schema_reports_its_own_columns_as_columns() {
         ]
     );
 }
+
+#[tokio::test]
+async fn sequences_create_show_information_schema_and_drop() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE sq").await;
+    let first = harness.exec("SELECT sq.NEXTVAL").await;
+    assert_eq!(column_names(&first)[0].to_uppercase(), "NEXTVAL");
+    assert_eq!(cells(&first), [["1"]]);
+    assert_eq!(cells(&harness.exec("SELECT sq.NEXTVAL").await), [["2"]]);
+
+    harness
+        .exec("CREATE SEQUENCE seq5 START = 10 INCREMENT = 5 ORDER COMMENT = 'c''s'")
+        .await;
+    assert_eq!(cells(&harness.exec("SELECT seq5.NEXTVAL").await), [["10"]]);
+
+    let shown = harness.exec("SHOW SEQUENCES").await;
+    assert_eq!(
+        column_names(&shown),
+        [
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "next_value",
+            "interval",
+            "owner",
+            "comment",
+            "ordered",
+        ]
+    );
+    let rows = cells(&shown);
+    let seq5 = rows
+        .iter()
+        .find(|row| row[1] == "SEQ5")
+        .unwrap_or_else(|| panic!("SEQ5 missing from {rows:?}"));
+    assert_eq!(seq5[2], "EMULATOR_DB");
+    assert_eq!(seq5[3], "PUBLIC");
+    assert_eq!(seq5[4], "15");
+    assert_eq!(seq5[5], "5");
+    assert_eq!(seq5[6], "EMULATOR_USER");
+    assert_eq!(seq5[7], "c's");
+    assert_eq!(seq5[8], "YES");
+    let plain = rows
+        .iter()
+        .find(|row| row[1] == "SQ")
+        .unwrap_or_else(|| panic!("SQ missing from {rows:?}"));
+    assert_eq!(plain[4], "3");
+    assert_eq!(plain[5], "1");
+    assert_eq!(plain[8], "NO");
+
+    let info = harness
+        .exec(
+            "SELECT SEQUENCE_CATALOG, SEQUENCE_SCHEMA, SEQUENCE_NAME, SEQUENCE_OWNER, \
+             DATA_TYPE, NUMERIC_PRECISION, NUMERIC_PRECISION_RADIX, NUMERIC_SCALE, \
+             START_VALUE, MINIMUM_VALUE, MAXIMUM_VALUE, NEXT_VALUE, INCREMENT, \
+             CYCLE_OPTION, ORDERED, COMMENT, CREATED, LAST_ALTERED \
+             FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_NAME = 'SEQ5'",
+        )
+        .await;
+    assert_eq!(column_names(&info).len(), 18);
+    let row = &cells(&info)[0];
+    assert_eq!(
+        &row[..14],
+        [
+            "EMULATOR_DB",
+            "PUBLIC",
+            "SEQ5",
+            "EMULATOR_USER",
+            "NUMBER",
+            "38",
+            "10",
+            "0",
+            "10",
+            "",
+            "",
+            "15",
+            "5",
+            "",
+        ]
+    );
+    assert_eq!(row[14], "YES");
+    assert_eq!(row[15], "c's");
+    assert_ne!(row[16], "");
+    assert_ne!(row[17], "");
+
+    harness.exec("DROP SEQUENCE seq5").await;
+    let rows = cells(&harness.exec("SHOW SEQUENCES").await);
+    assert!(rows.iter().all(|row| row[1] != "SEQ5"), "{rows:?}");
+    let error = harness.try_exec("SELECT seq5.NEXTVAL").await.unwrap_err();
+    assert_eq!(error.code(), "002003", "{error}");
+    assert_eq!(error.sql_state(), "02000", "{error}");
+
+    // Recreating starts a new version at START, not where the old one stopped.
+    harness
+        .exec("CREATE SEQUENCE seq5 START = 10 INCREMENT = 5")
+        .await;
+    assert_eq!(cells(&harness.exec("SELECT seq5.NEXTVAL").await), [["10"]]);
+}
+
+#[tokio::test]
+async fn sequences_handle_unicode_boundaries_and_refusals() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE SEQUENCE \"Ünïcode Séq\" START = -3 INCREMENT = -2")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT \"Ünïcode Séq\".NEXTVAL").await),
+        [["-3"]]
+    );
+    let rows = cells(&harness.exec("SHOW SEQUENCES").await);
+    assert!(rows.iter().any(|row| row[1] == "Ünïcode Séq"), "{rows:?}");
+    harness.exec("DROP SEQUENCE \"Ünïcode Séq\"").await;
+
+    // The 64-bit edges: the boundary value itself is handed out, the next one is
+    // the error rather than a wrapped duplicate.
+    harness
+        .exec("CREATE SEQUENCE at_max START = 9223372036854775807 INCREMENT = 1")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT at_max.NEXTVAL").await),
+        [["9223372036854775807"]]
+    );
+    let error = harness.try_exec("SELECT at_max.NEXTVAL").await.unwrap_err();
+    assert_eq!(error.code(), "100046", "{error}");
+    assert_eq!(error.sql_state(), "22003", "{error}");
+
+    harness
+        .exec("CREATE SEQUENCE at_min START = -9223372036854775808 INCREMENT = -1")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT at_min.NEXTVAL").await),
+        [["-9223372036854775808"]]
+    );
+    assert!(harness.try_exec("SELECT at_min.NEXTVAL").await.is_err());
+
+    // Duplicate, invalid options and missing objects carry Snowflake codes.
+    harness.exec("CREATE SEQUENCE dup").await;
+    let error = harness.try_exec("CREATE SEQUENCE dup").await.unwrap_err();
+    assert_eq!(error.code(), "002002", "{error}");
+    assert_eq!(error.sql_state(), "42710", "{error}");
+    assert_eq!(error.to_string(), "Object 'DUP' already exists.");
+    let kept = cells(&harness.exec("CREATE SEQUENCE IF NOT EXISTS dup").await);
+    assert!(
+        kept[0][0].contains("already exists"),
+        "unexpected status {kept:?}"
+    );
+    let error = harness
+        .try_exec("CREATE OR REPLACE SEQUENCE IF NOT EXISTS dup")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "001004", "{error}");
+    assert_eq!(error.sql_state(), "0A000", "{error}");
+    assert_eq!(cells(&harness.exec("SELECT dup.NEXTVAL").await), [["1"]]);
+
+    for (sql, code, state) in [
+        ("CREATE SEQUENCE bad START = abc", "100038", "22018"),
+        ("CREATE SEQUENCE bad START = 1.5", "100038", "22018"),
+        (
+            "CREATE SEQUENCE bad START = 9223372036854775808",
+            "100046",
+            "22003",
+        ),
+        ("CREATE SEQUENCE bad INCREMENT = 0", "001003", "42000"),
+    ] {
+        let error = harness.try_exec(sql).await.unwrap_err();
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.sql_state(), state, "{sql}: {error}");
+    }
+
+    let error = harness
+        .try_exec("ALTER SEQUENCE dup SET INCREMENT = 2")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "001001", "{error}");
+    let error = harness.try_exec("DESCRIBE SEQUENCE dup").await.unwrap_err();
+    assert_eq!(error.code(), "001001", "{error}");
+    assert_eq!(error.sql_state(), "0A000", "{error}");
+
+    harness.exec("DROP SEQUENCE IF EXISTS absent").await;
+    let error = harness.try_exec("DROP SEQUENCE absent").await.unwrap_err();
+    assert_eq!(error.code(), "002003", "{error}");
+    harness.exec("DROP SEQUENCE dup CASCADE").await;
+
+    // Cascade: a schema or database drop removes its sequences from the catalog.
+    harness.exec("CREATE SCHEMA cascade_s").await;
+    harness.exec("CREATE SEQUENCE cascade_s.c1").await;
+    harness.exec("DROP SCHEMA cascade_s").await;
+    assert!(
+        harness
+            .catalog()
+            .sequence_definition("EMULATOR_DB", "CASCADE_S", "C1")
+            .is_none()
+    );
+    harness.exec("CREATE DATABASE cascade_db").await;
+    harness.exec("CREATE SCHEMA cascade_db.s").await;
+    harness.exec("CREATE SEQUENCE cascade_db.s.c2").await;
+    harness.exec("DROP DATABASE cascade_db").await;
+    assert!(
+        harness
+            .catalog()
+            .sequence_definition("CASCADE_DB", "S", "C2")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn sequence_counter_is_shared_across_sessions_and_survives_restart() {
+    use crate::common::exec_on;
+
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE SEQUENCE shared START = 10 INCREMENT = 3")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT shared.NEXTVAL").await),
+        [["10"]]
+    );
+
+    let engine = harness.engine();
+    let mut second = harness.second_session();
+    exec_on(&engine, &mut second, "USE SCHEMA emulator_db.public").await;
+    assert_eq!(
+        cells(&exec_on(&engine, &mut second, "SELECT shared.NEXTVAL").await),
+        [["13"]]
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT shared.NEXTVAL").await),
+        [["16"]]
+    );
+
+    let mut restarted = harness.restart().await;
+    assert_eq!(
+        cells(&restarted.exec("SELECT shared.NEXTVAL").await),
+        [["19"]]
+    );
+    let engine = restarted.engine();
+    let mut second = restarted.second_session();
+    exec_on(&engine, &mut second, "USE SCHEMA emulator_db.public").await;
+    assert_eq!(
+        cells(&exec_on(&engine, &mut second, "SELECT shared.NEXTVAL").await),
+        [["22"]]
+    );
+}
+
+#[tokio::test]
+async fn show_sequences_honours_like_starts_with_limit_and_scope() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE alpha").await;
+    harness.exec("CREATE SEQUENCE beta").await;
+    harness.exec("CREATE SCHEMA other_s").await;
+    harness.exec("CREATE SEQUENCE other_s.gamma").await;
+
+    let names = |result: &snowflake_emulator::model::result::QueryResult| -> Vec<String> {
+        cells(result)
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect()
+    };
+    assert_eq!(
+        names(&harness.exec("SHOW SEQUENCES LIKE 'AL%'").await),
+        ["ALPHA"]
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW SEQUENCES STARTS WITH 'B'").await),
+        ["BETA"]
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW SEQUENCES LIMIT 1").await).len(),
+        1
+    );
+    assert_eq!(
+        names(&harness.exec("SHOW SEQUENCES IN SCHEMA other_s").await),
+        ["GAMMA"]
+    );
+    let mut database = names(&harness.exec("SHOW SEQUENCES IN DATABASE emulator_db").await);
+    database.sort();
+    assert_eq!(database, ["ALPHA", "BETA", "GAMMA"]);
+    assert!(
+        harness
+            .try_exec("SHOW SEQUENCES IN TABLE alpha")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not")
+    );
+}
+
+#[tokio::test]
+async fn sequence_if_not_exists_keeps_the_counter_and_or_replace_resets_it() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE SEQUENCE reseed START = 100 INCREMENT = 10")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT reseed.NEXTVAL").await),
+        [["100"]]
+    );
+    let kept = cells(
+        &harness
+            .exec("CREATE SEQUENCE IF NOT EXISTS reseed START = 1")
+            .await,
+    );
+    assert!(kept[0][0].contains("already exists"), "{kept:?}");
+    assert_eq!(
+        cells(&harness.exec("SELECT reseed.NEXTVAL").await),
+        [["110"]]
+    );
+    harness
+        .exec("CREATE OR REPLACE SEQUENCE reseed START = 100 INCREMENT = 10")
+        .await;
+    assert_eq!(
+        cells(&harness.exec("SELECT reseed.NEXTVAL").await),
+        [["100"]]
+    );
+}
