@@ -240,7 +240,7 @@ fn rewrite_expr(expr: &Expr, context: &DtContext) -> Result<Option<Expr>, Emulat
             expr: inner,
             data_type,
             ..
-        } => Ok(cast_call(inner, data_type, kind, context)),
+        } => cast_call(inner, data_type, kind, context),
         Expr::TypedString(typed) => Ok(time_literal(typed, context)),
         Expr::Function(function) => rewrite_function(function, context),
         _ => Ok(None),
@@ -297,23 +297,25 @@ fn cast_call(
     data_type: &SqlDataType,
     kind: &CastKind,
     context: &DtContext,
-) -> Option<Expr> {
+) -> Result<Option<Expr>, EmulatorError> {
     let try_cast = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
     let timestamp = |strict: DtFunction, lenient: DtFunction| {
         if try_cast { lenient } else { strict }
     };
-    let (function, precision) = match data_type {
+    let (function, precision, label) = match data_type {
         // A strict DATE cast is left to the existing text/variant/offset
         // paths; a tolerant cast still needs the date reader.
-        SqlDataType::Date if try_cast => (DtFunction::TryToDate, None),
+        SqlDataType::Date if try_cast => (DtFunction::ToDate, None, None),
         SqlDataType::TimestampNtz(precision) => (
             timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz),
             *precision,
+            Some("TIMESTAMP_NTZ"),
         ),
         // `DATETIME` is documented as a synonym of TIMESTAMP_NTZ.
         SqlDataType::Datetime(precision) => (
             timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz),
             *precision,
+            Some("DATETIME"),
         ),
         // `TIMESTAMP` follows `TIMESTAMP_TYPE_MAPPING`; the typed spellings pick
         // their own family.
@@ -334,30 +336,45 @@ fn cast_call(
                     (DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz)
                 }
             };
-            (timestamp(mapped.0, mapped.1), *precision)
+            (timestamp(mapped.0, mapped.1), *precision, Some("TIMESTAMP"))
         }
         // `TIME`/`TIME(p)` has no DataFusion equivalent either.
         SqlDataType::Time(precision, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => (
             timestamp(DtFunction::ToTime, DtFunction::TryToTime),
             *precision,
+            Some("TIME"),
         ),
-        SqlDataType::Custom(name, _) => {
-            let function = match name.to_string().to_uppercase().as_str() {
+        SqlDataType::Custom(name, arguments) => {
+            let canonical = name.to_string().to_uppercase();
+            let precision = arguments.first().and_then(|value| value.parse().ok());
+            let function = match canonical.as_str() {
                 "TIMESTAMP_LTZ" => {
+                    crate::model::types::parse_temporal_precision(precision, "TIMESTAMP_LTZ")?;
                     timestamp(DtFunction::ToTimestampLtz, DtFunction::TryToTimestampLtz)
                 }
                 "TIMESTAMP_NTZ" => {
+                    crate::model::types::parse_temporal_precision(precision, "TIMESTAMP_NTZ")?;
                     timestamp(DtFunction::ToTimestampNtz, DtFunction::TryToTimestampNtz)
                 }
-                "TIMESTAMP_TZ" if try_cast => {
-                    timestamp(DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz)
+                "TIMESTAMP_TZ" => {
+                    crate::model::types::parse_temporal_precision(precision, "TIMESTAMP_TZ")?;
+                    if try_cast {
+                        timestamp(DtFunction::ToTimestampTz, DtFunction::TryToTimestampTz)
+                    } else {
+                        return Ok(None);
+                    }
                 }
-                _ => return None,
+                _ => return Ok(None),
             };
-            (function, None)
+            // Keep the existing custom-type call shape (no precision argument
+            // passed through) while still rejecting an out-of-range parameter.
+            (function, None, None)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
+    if let Some(label) = label {
+        crate::model::types::parse_temporal_precision(precision, label)?;
+    }
     let mut args = vec![inner.clone()];
     // A cast to a precision also narrows the value, not just its rendering: the
     // precision rides along as a numeric second argument (the conversions take a
@@ -368,7 +385,7 @@ fn cast_call(
         ));
     }
     args.extend(context.session_args());
-    Some(function_expr(function, args))
+    Ok(Some(function_expr(function, args)))
 }
 
 /// The `TIMESTAMP_TZ` conversion a `CAST`/`TRY_CAST(... AS TIMESTAMP_TZ)`

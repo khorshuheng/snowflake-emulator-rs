@@ -17,9 +17,54 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 use super::ast_helpers;
+use crate::error::EmulatorError;
+use crate::model::types::{parse_temporal_precision, validate_text_length};
 
-pub fn rewrite_statement(statement: &mut Statement) {
+pub fn validate_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
+    let mut validator = CastTargetValidator { error: None };
+    let _ = statement.visit(&mut validator);
+    match validator.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
+    validate_statement(statement)?;
     let _ = statement.visit(&mut CastVisitor);
+    Ok(())
+}
+
+/// Validate the parameter bounds of cast targets before any layer rewrites the
+/// cast into a function call. `VARCHAR(0)` and lengths past the 128 MB maximum
+/// are compile-time errors even when the source is an untyped NULL.
+struct CastTargetValidator {
+    error: Option<EmulatorError>,
+}
+
+impl VisitorMut for CastTargetValidator {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        if let Expr::Cast { data_type, .. } = expr {
+            if let Some(Some(length)) = text_cast_length(data_type)
+                && let Err(error) = validate_text_length(Some(length))
+            {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+            if let Some((precision, label)) = temporal_cast_spec(data_type)
+                && let Err(error) = parse_temporal_precision(precision, label)
+            {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 struct CastVisitor;
@@ -160,6 +205,30 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 format: None,
                 array: false,
             })
+        }
+        _ => None,
+    }
+}
+
+/// The precision and label of a temporal cast target, for the same bounds check
+/// `SnowflakeType::from_sql` applies to a column declaration.
+fn temporal_cast_spec(data_type: &DataType) -> Option<(Option<u64>, &'static str)> {
+    match data_type {
+        DataType::TimestampNtz(precision) => Some((*precision, "TIMESTAMP_NTZ")),
+        DataType::Datetime(precision) => Some((*precision, "DATETIME")),
+        DataType::Timestamp(precision, _) => Some((*precision, "TIMESTAMP")),
+        DataType::Time(precision, datafusion::sql::sqlparser::ast::TimezoneInfo::None) => {
+            Some((*precision, "TIME"))
+        }
+        DataType::Custom(name, arguments) => {
+            let label = match name.to_string().to_ascii_uppercase().as_str() {
+                "TIMESTAMP_LTZ" => "TIMESTAMP_LTZ",
+                "TIMESTAMP_NTZ" => "TIMESTAMP_NTZ",
+                "TIMESTAMP_TZ" => "TIMESTAMP_TZ",
+                _ => return None,
+            };
+            let precision = arguments.first().and_then(|value| value.parse().ok());
+            Some((precision, label))
         }
         _ => None,
     }
@@ -375,7 +444,7 @@ mod tests {
     fn rewrite(sql: &str) -> String {
         let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("parses");
         for statement in &mut statements {
-            rewrite_statement(statement);
+            rewrite_statement(statement).expect("rewrites");
         }
         statements[0].to_string()
     }

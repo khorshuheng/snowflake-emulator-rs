@@ -1353,7 +1353,7 @@ async fn planned_types(
     crate::model::ident::lowercase_quoted_identifiers(statement);
     super::str_rewrite::rewrite_statement(statement);
     super::dt_rewrite::rewrite_statement(statement, &super::dt_context(session)).ok()?;
-    super::cast_rewrite::rewrite_statement(statement);
+    super::cast_rewrite::rewrite_statement(statement).ok()?;
     let frame = session
         .context
         .sql(&super::str_lex::render(statement))
