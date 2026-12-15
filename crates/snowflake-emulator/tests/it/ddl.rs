@@ -2111,7 +2111,7 @@ async fn sequences_create_show_information_schema_and_drop() {
     let first = harness.exec("SELECT sq.NEXTVAL").await;
     assert_eq!(column_names(&first)[0].to_uppercase(), "NEXTVAL");
     assert_eq!(cells(&first), [["1"]]);
-    assert_eq!(cells(&harness.exec("SELECT sq.NEXTVAL").await), [["2"]]);
+    assert_eq!(cells(&harness.exec("SELECT sq.NEXTVAL").await), [["101"]]);
 
     harness
         .exec("CREATE SEQUENCE seq5 START = 10 INCREMENT = 5 ORDER COMMENT = 'c''s'")
@@ -2151,7 +2151,7 @@ async fn sequences_create_show_information_schema_and_drop() {
         .iter()
         .find(|row| row[0] == "SQ")
         .unwrap_or_else(|| panic!("SQ missing from {rows:?}"));
-    assert_eq!(plain[3], "3");
+    assert_eq!(plain[3], "201");
     assert_eq!(plain[4], "1");
     assert_eq!(plain[9], "N");
 
@@ -2208,6 +2208,113 @@ async fn sequences_create_show_information_schema_and_drop() {
         .exec("CREATE SEQUENCE seq5 START = 10 INCREMENT = 5")
         .await;
     assert_eq!(cells(&harness.exec("SELECT seq5.NEXTVAL").await), [["10"]]);
+}
+
+/// A default `NOORDER` sequence hands values out from three rotating 100-value
+/// cache blocks, as a live account does, so consecutive statements are not
+/// contiguous while `ORDER` stays contiguous.
+#[tokio::test]
+async fn noorder_sequence_interleaves_cache_blocks() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE noisy").await;
+    let mut values = Vec::new();
+    for _ in 0..4 {
+        values
+            .push(cells(&harness.exec("SELECT noisy.NEXTVAL FROM (SELECT 1)").await)[0][0].clone());
+    }
+    assert_eq!(values, ["1", "101", "201", "2"]);
+    let shown = cells(
+        &harness
+            .exec(
+                "SELECT NEXT_VALUE FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_NAME = 'NOISY'",
+            )
+            .await,
+    );
+    assert_eq!(shown, [["301"]]);
+
+    harness
+        .exec("CREATE SEQUENCE stepped START = 1 INCREMENT = 2")
+        .await;
+    let mut stepped_values = Vec::new();
+    for _ in 0..4 {
+        stepped_values.push(
+            cells(&harness.exec("SELECT stepped.NEXTVAL FROM (SELECT 1)").await)[0][0].clone(),
+        );
+    }
+    assert_eq!(stepped_values, ["1", "201", "401", "3"]);
+
+    // One statement's values stay in one block; the next statement rotates.
+    harness
+        .exec("CREATE SEQUENCE batch START = 1 INCREMENT = 1")
+        .await;
+    let batch = cells(
+        &harness
+            .exec("SELECT batch.NEXTVAL FROM (VALUES (1),(2),(3))")
+            .await,
+    )
+    .into_iter()
+    .map(|row| row[0].clone())
+    .collect::<Vec<_>>();
+    assert_eq!(batch, ["1", "2", "3"]);
+    let next = cells(&harness.exec("SELECT batch.NEXTVAL FROM (SELECT 1)").await);
+    assert_eq!(next, [["101"]]);
+
+    // Every NEXTVAL call in one statement shares the statement's cache slot.
+    harness.exec("CREATE SEQUENCE pair").await;
+    let paired = rows(
+        &harness
+            .exec("SELECT pair.NEXTVAL a, pair.NEXTVAL b FROM (SELECT 1)")
+            .await,
+    );
+    assert_eq!(paired, [["1", "2"]]);
+
+    // A request larger than a 100-value block consumes consecutive blocks and
+    // leaves the next block base where live reports it.
+    harness.exec("CREATE SEQUENCE bulk").await;
+    let values_sql = (0..150)
+        .map(|index| format!("({index})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bulk = rows(
+        &harness
+            .exec(&format!("SELECT bulk.NEXTVAL FROM (VALUES {values_sql})"))
+            .await,
+    );
+    assert_eq!(bulk.len(), 150);
+    assert_eq!(bulk[0][0], "1");
+    assert_eq!(bulk[149][0], "150");
+    let shown = cells(
+        &harness
+            .exec(
+                "SELECT NEXT_VALUE FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_NAME = 'BULK'",
+            )
+            .await,
+    );
+    assert_eq!(shown, [["201"]]);
+    let next = cells(&harness.exec("SELECT bulk.NEXTVAL FROM (SELECT 1)").await);
+    assert_eq!(next, [["201"]]);
+}
+
+#[tokio::test]
+async fn noorder_identity_rotates_cache_blocks() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE noisy_ids (id INT AUTOINCREMENT, v INT)")
+        .await;
+    harness
+        .exec("INSERT INTO noisy_ids (v) VALUES (1), (2)")
+        .await;
+    harness.exec("INSERT INTO noisy_ids (v) VALUES (3)").await;
+    harness.exec("INSERT INTO noisy_ids (v) VALUES (4)").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT id, v FROM noisy_ids ORDER BY v").await),
+        [
+            ["1".to_string(), "1".to_string()],
+            ["2".to_string(), "2".to_string()],
+            ["101".to_string(), "3".to_string()],
+            ["201".to_string(), "4".to_string()],
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2341,7 +2448,7 @@ async fn sequence_counter_is_shared_across_sessions_and_survives_restart() {
 
     let mut harness = Harness::new().await;
     harness
-        .exec("CREATE SEQUENCE shared START = 10 INCREMENT = 3")
+        .exec("CREATE SEQUENCE shared START = 10 INCREMENT = 3 ORDER")
         .await;
     assert_eq!(
         cells(&harness.exec("SELECT shared.NEXTVAL").await),
@@ -2421,7 +2528,7 @@ async fn show_sequences_honours_like_starts_with_limit_and_scope() {
 async fn sequence_if_not_exists_keeps_the_counter_and_or_replace_resets_it() {
     let mut harness = Harness::new().await;
     harness
-        .exec("CREATE SEQUENCE reseed START = 100 INCREMENT = 10")
+        .exec("CREATE SEQUENCE reseed START = 100 INCREMENT = 10 ORDER")
         .await;
     assert_eq!(
         cells(&harness.exec("SELECT reseed.NEXTVAL").await),
@@ -2438,7 +2545,7 @@ async fn sequence_if_not_exists_keeps_the_counter_and_or_replace_resets_it() {
         [["110"]]
     );
     harness
-        .exec("CREATE OR REPLACE SEQUENCE reseed START = 100 INCREMENT = 10")
+        .exec("CREATE OR REPLACE SEQUENCE reseed START = 100 INCREMENT = 10 ORDER")
         .await;
     assert_eq!(
         cells(&harness.exec("SELECT reseed.NEXTVAL").await),
@@ -2491,13 +2598,13 @@ async fn sequence_creation_requires_existing_database_and_schema() {
 async fn sequences_work_inside_multi_statement_requests() {
     let mut harness = Harness::new().await;
     let result = harness
-        .exec("CREATE SEQUENCE multi_seq; SELECT multi_seq.NEXTVAL AS n")
+        .exec("CREATE SEQUENCE multi_seq ORDER; SELECT multi_seq.NEXTVAL AS n")
         .await;
     assert_eq!(cells(&result), [["1"]]);
 
     let result = harness
         .exec(
-            "SELECT 1 AS x; CREATE SEQUENCE multi_seq2; \
+            "SELECT 1 AS x; CREATE SEQUENCE multi_seq2 ORDER; \
              SELECT multi_seq2.NEXTVAL AS n, multi_seq.NEXTVAL AS m",
         )
         .await;
@@ -2530,7 +2637,7 @@ async fn sequences_work_inside_multi_statement_requests() {
 #[tokio::test]
 async fn sequence_names_resolve_by_exact_spelling() {
     let mut harness = Harness::new().await;
-    harness.exec("CREATE SEQUENCE \"MiXeD_Seq\"").await;
+    harness.exec("CREATE SEQUENCE \"MiXeD_Seq\" ORDER").await;
     assert_eq!(
         cells(&harness.exec("SELECT \"MiXeD_Seq\".NEXTVAL").await),
         [["1"]]
@@ -2544,7 +2651,7 @@ async fn sequence_names_resolve_by_exact_spelling() {
 
     // An unquoted spelling is a distinct object, not a second name for the
     // quoted one.
-    harness.exec("CREATE SEQUENCE MIXED_SEQ").await;
+    harness.exec("CREATE SEQUENCE MIXED_SEQ ORDER").await;
     assert_eq!(
         cells(&harness.exec("SELECT MIXED_SEQ.NEXTVAL").await),
         [["1"]]

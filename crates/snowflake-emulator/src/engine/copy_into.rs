@@ -5,8 +5,10 @@
 //! column fails the row (or the file, depending on `ON_ERROR`) instead of
 //! silently becoming `NULL`.
 
-use super::ast_helpers::object_name_text;
+use super::ast_helpers::{last_ident_key, object_name_text};
+use super::select_rewrite::is_aggregate_name;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,11 +23,14 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{CastOptions, cast_with_options, concat_batches};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use datafusion::sql::sqlparser::ast::Ident;
+use datafusion::error::DataFusionError;
 use datafusion::sql::sqlparser::ast::helpers::key_value_options::{
     KeyValueOptionKind, KeyValueOptions,
 };
-use datafusion::sql::sqlparser::ast::{CopyIntoSnowflakeKind, ObjectName, Statement};
+use datafusion::sql::sqlparser::ast::{
+    CopyIntoSnowflakeKind, Expr, GroupByExpr, Ident, ObjectName, Query, SetExpr, Statement,
+    TableFactor, VisitMut, VisitorMut,
+};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
@@ -33,6 +38,7 @@ use crate::catalog::{ResolvedStage, SnowflakeTable, StageFileFormat, StageFileTy
 use crate::engine::session::Session;
 use crate::engine::stage_file_format;
 use crate::engine::stage_reader::{self, Compression};
+use crate::engine::stage_scan;
 use crate::engine::{Engine, ExecuteRequest, resolve_table_name, sql_value_string, string_result};
 use crate::error::EmulatorError;
 use crate::model::result::{QueryResult, StatementKind};
@@ -346,6 +352,7 @@ impl Engine {
         &self,
         session: &mut Session,
         copy: CopyFromQuery,
+        stage_tables: &[String],
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let CopyFromQuery { statement, query } = copy;
@@ -376,6 +383,7 @@ impl Engine {
                     file_format,
                     copy_options,
                     &query,
+                    stage_tables,
                     request,
                 )
                 .await
@@ -618,6 +626,7 @@ impl Engine {
         file_format: &KeyValueOptions,
         copy_options: &KeyValueOptions,
         query: &Statement,
+        stage_tables: &[String],
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         if !file_format.options.is_empty() {
@@ -663,24 +672,88 @@ impl Engine {
         };
         let mut query = query.clone();
         super::insert_rewrite::coerce_query_projection(self, session, &mut query, &targets).await?;
-        let result = self
-            .execute_query(session, &query, StatementKind::Select, request)
-            .await?;
+        let on_error = OnError::parse(copy_options)?;
         let default_columns = default_columns_of(&excluded);
         let mut parsed = 0usize;
         let mut batches = Vec::new();
-        for batch in &result.batches {
-            parsed += batch.num_rows();
-            batches.push(project_query_to_target(
-                batch,
+        let mut errors = Vec::new();
+        match self
+            .execute_query(session, &query, StatementKind::Select, request)
+            .await
+        {
+            Ok(result) => project_query_batches(
+                &result.batches,
                 &planner_schema,
                 &declared,
                 into_columns,
                 timezone,
-            )?);
+                on_error,
+                &mut parsed,
+                &mut batches,
+                &mut errors,
+            )?,
+            Err(error) if on_error == OnError::AbortStatement => return Err(error),
+            Err(error)
+                if !row_level_query_error(&error)
+                    || !row_local_stage_transform(&query, stage_tables) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                // A row-level expression (a cast in the transform, a target
+                // conversion pushed into the projection) fails the whole batch
+                // in DataFusion. Retry one simple single-stage row at a time so
+                // the good rows still load without changing query semantics.
+                let stage_name = &stage_tables[0];
+                let provider = session.context.table_provider(stage_name.as_str()).await?;
+                let Some(rows) = stage_scan::stage_row_count(&provider) else {
+                    return Err(error);
+                };
+                if rows == 0 {
+                    return Err(error);
+                }
+                for row in 0..rows {
+                    let Some(single) = stage_scan::stage_single_row(&provider, row) else {
+                        return Err(error);
+                    };
+                    let _ = session.context.deregister_table(stage_name.as_str());
+                    session
+                        .context
+                        .register_table(stage_name.as_str(), single)?;
+                    match self
+                        .execute_query(session, &query, StatementKind::Select, request)
+                        .await
+                    {
+                        Ok(result) => project_query_batches(
+                            &result.batches,
+                            &planner_schema,
+                            &declared,
+                            into_columns,
+                            timezone,
+                            on_error,
+                            &mut parsed,
+                            &mut batches,
+                            &mut errors,
+                        )?,
+                        Err(row_error) if on_error == OnError::AbortStatement => {
+                            return Err(row_error);
+                        }
+                        Err(row_error) => {
+                            parsed += 1;
+                            errors.push(row_error.to_string());
+                        }
+                    }
+                }
+                let _ = session.context.deregister_table(stage_name.as_str());
+                session
+                    .context
+                    .register_table(stage_name.as_str(), provider)?;
+            }
         }
         let loaded = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-        if !batches.is_empty() {
+        let errors_seen = errors.len();
+        let skipped = errors_seen > 0 && on_error.skips_file(errors_seen, parsed);
+        if !skipped && !batches.is_empty() {
             self.insert_staged_batches(
                 session,
                 &database,
@@ -694,15 +767,20 @@ impl Engine {
             )
             .await?;
         }
-        let _ = copy_options;
         Ok(copy_report(vec![FileReport {
             file: String::new(),
-            status: "LOADED".to_string(),
+            status: if skipped {
+                "LOAD_FAILED".to_string()
+            } else if errors_seen == 0 {
+                "LOADED".to_string()
+            } else {
+                "PARTIALLY_LOADED".to_string()
+            },
             rows_parsed: parsed,
-            rows_loaded: loaded,
-            errors_seen: 0,
-            first_error: String::new(),
-            error_limit: OnError::AbortStatement.error_limit(),
+            rows_loaded: if skipped { 0 } else { loaded },
+            errors_seen,
+            first_error: errors.first().cloned().unwrap_or_default(),
+            error_limit: on_error.error_limit(),
         }]))
     }
 
@@ -1561,6 +1639,202 @@ fn project_to_target(
         format.error_on_column_count_mismatch,
     )?;
     project_with_sources(batch, planner_schema, declared, &sources, format, timezone)
+}
+
+/// Whether a query execution error can be a single rejected row rather than a
+/// statement-level planning or schema error.
+fn row_level_query_error(error: &EmulatorError) -> bool {
+    fn datafusion(error: &DataFusionError) -> bool {
+        match error {
+            DataFusionError::ArrowError(_, _) | DataFusionError::Execution(_) => true,
+            DataFusionError::Context(_, inner) => datafusion(inner),
+            DataFusionError::External(inner) => inner
+                .downcast_ref::<EmulatorError>()
+                .is_some_and(row_level_query_error),
+            _ => false,
+        }
+    }
+    match error {
+        EmulatorError::DataFusion(inner) => datafusion(inner),
+        EmulatorError::InvalidNumber(_)
+        | EmulatorError::InvalidBoolean(_)
+        | EmulatorError::VariantCast { .. }
+        | EmulatorError::TemporalNotRecognized { .. }
+        | EmulatorError::TemporalFormatParse { .. }
+        | EmulatorError::NumberOutOfRange(_)
+        | EmulatorError::NumericValueOutOfRange(_)
+        | EmulatorError::NumericArgumentOutOfRange(_)
+        | EmulatorError::DivisionByZero => true,
+        _ => false,
+    }
+}
+
+struct RowLocalCheck {
+    bad: bool,
+}
+
+impl VisitorMut for RowLocalCheck {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.bad = true;
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                self.bad = true;
+                ControlFlow::Break(())
+            }
+            Expr::Function(function)
+                if function.over.is_some()
+                    || is_aggregate_name(&last_ident_key(&function.name)) =>
+            {
+                self.bad = true;
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// Whether re-executing the query one stage row at a time preserves its
+/// meaning: one stage relation, row-local projection/predicate, and no
+/// row-combining clauses (`ORDER BY`, `LIMIT`, grouping, set operations).
+fn row_local_stage_transform(query: &Statement, stage_tables: &[String]) -> bool {
+    if stage_tables.len() != 1 {
+        return false;
+    }
+    let Statement::Query(query) = query else {
+        return false;
+    };
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+    {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    if select.distinct.is_some()
+        || select.top.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || select.into.is_some()
+        || !select.connect_by.is_empty()
+        || !select.named_window.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+    {
+        return false;
+    }
+    if !matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if expressions.is_empty())
+    {
+        return false;
+    }
+    if !matches!(&select.from[0].relation, TableFactor::Table { .. }) {
+        return false;
+    }
+    let mut check = RowLocalCheck { bad: false };
+    let mut probe = select.as_ref().clone();
+    let _ = probe.visit(&mut check);
+    !check.bad
+}
+
+/// A query whose width disagrees with the target or column list is a
+/// statement-level error, not a rejected row.
+fn check_query_width(
+    batch: &RecordBatch,
+    declared: &[DeclaredColumn],
+    into_columns: Option<&[Ident]>,
+) -> Result<(), EmulatorError> {
+    match into_columns {
+        Some(columns) => {
+            if columns.len() != batch.num_columns() {
+                return Err(EmulatorError::Sql(format!(
+                    "COPY INTO lists {} column(s) but the query produced {}",
+                    columns.len(),
+                    batch.num_columns()
+                )));
+            }
+            for column in columns {
+                if !declared
+                    .iter()
+                    .any(|declared| declared.name.eq_ignore_ascii_case(&column.value))
+                {
+                    return Err(EmulatorError::ObjectNotFound(format!(
+                        "column '{}'",
+                        column.value
+                    )));
+                }
+            }
+        }
+        None => {
+            if batch.num_columns() != declared.len() {
+                return Err(EmulatorError::Sql(format!(
+                    "the query produced {} column(s) but the table has {}",
+                    batch.num_columns(),
+                    declared.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Convert query result batches to the target table, retrying a rejected batch
+/// row by row so `ON_ERROR` can keep the good rows.
+#[allow(clippy::too_many_arguments)]
+fn project_query_batches(
+    source: &[RecordBatch],
+    planner_schema: &SchemaRef,
+    declared: &[DeclaredColumn],
+    into_columns: Option<&[Ident]>,
+    timezone: Tz,
+    on_error: OnError,
+    parsed: &mut usize,
+    accepted: &mut Vec<RecordBatch>,
+    errors: &mut Vec<String>,
+) -> Result<(), EmulatorError> {
+    for batch in source {
+        check_query_width(batch, declared, into_columns)?;
+        match project_query_to_target(batch, planner_schema, declared, into_columns, timezone) {
+            Ok(projected) => {
+                *parsed += batch.num_rows();
+                accepted.push(projected);
+            }
+            Err(error) if on_error == OnError::AbortStatement => return Err(error),
+            Err(_) => {
+                for row in 0..batch.num_rows() {
+                    let single = batch.slice(row, 1);
+                    match project_query_to_target(
+                        &single,
+                        planner_schema,
+                        declared,
+                        into_columns,
+                        timezone,
+                    ) {
+                        Ok(projected) => {
+                            *parsed += 1;
+                            accepted.push(projected);
+                        }
+                        Err(error) => {
+                            *parsed += 1;
+                            errors.push(error.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build a batch for a query source: values are already typed, so only the

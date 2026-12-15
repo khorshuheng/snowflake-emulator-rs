@@ -266,7 +266,7 @@ def test_information_schema_is_self_describing(connection):
 def test_show_sequences_cursor_description(connection):
     """`SHOW SEQUENCES` reaches the driver with Snowflake's ten columns."""
     cursor = connection.cursor()
-    cursor.execute("CREATE OR REPLACE SEQUENCE SHOW_SEQ START = 10 INCREMENT = 5")
+    cursor.execute("CREATE OR REPLACE SEQUENCE SHOW_SEQ START = 10 INCREMENT = 5 ORDER")
     cursor.execute("SELECT SHOW_SEQ.NEXTVAL")
     assert cursor.fetchall() == [(10,)]
     cursor.execute("SHOW SEQUENCES LIKE 'SHOW_SEQ'")
@@ -288,7 +288,7 @@ def test_show_sequences_cursor_description(connection):
     assert row[0] == "SHOW_SEQ"
     assert row[1:5] == ("EMULATOR_DB", "PUBLIC", "15", "5")
     assert row[5]
-    assert row[6:] == ("ACCOUNTADMIN", "", "ROLE", "N")
+    assert row[6:] == ("ACCOUNTADMIN", "", "ROLE", "Y")
 
 
 def test_sequences_work_in_a_multi_statement_request(connection):

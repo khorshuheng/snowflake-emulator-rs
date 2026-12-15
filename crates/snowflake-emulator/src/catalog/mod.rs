@@ -38,6 +38,8 @@ pub use information_schema::{InfoSchemaView, InformationSchemaTable};
 pub use semantic_view::{
     LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
 };
+pub(crate) use sequence::SequenceCache;
+use sequence::reserve_cache_values;
 pub use sequence::{SEQUENCE_DIR, SEQUENCE_SIDECAR, SequenceDefinition};
 pub use stage::{
     ResolvedStage, StageDefinition, StageFileFormat, StageFileType, StageReference,
@@ -597,11 +599,11 @@ pub struct CatalogStore {
     /// `"<db>.<schema>"` -> normalized sequence name -> definition.
     object_sequences: Arc<Mutex<HashMap<String, HashMap<String, SequenceDefinition>>>>,
     self_ref: OnceLock<Weak<CatalogStore>>,
-    /// Last value handed out per `AUTOINCREMENT`/`IDENTITY` column, keyed by
+    /// Sequence state per `AUTOINCREMENT`/`IDENTITY` column, keyed by
     /// [`sequence_key`]. Shared by every session so concurrent inserts cannot
     /// generate the same value twice; each table also persists its columns in
     /// [`IDENTITY_SIDECAR`] so a restart continues the sequence.
-    sequences: Arc<Mutex<HashMap<String, i64>>>,
+    sequences: Arc<Mutex<HashMap<String, IdentitySequenceState>>>,
     /// `"<db>.<schema>"` -> normalized view name -> definition.
     views: Arc<RwLock<HashMap<String, HashMap<String, ViewDefinition>>>>,
     /// `"<db>.<schema>"` -> name and argument types -> definition. A function is
@@ -687,7 +689,7 @@ impl CatalogStore {
     /// unrelated caller panicked. Recovering keeps `AUTOINCREMENT` values
     /// advancing; the alternative is to hand every column a value derived from
     /// nothing, which re-issues `START` to every table in the process.
-    fn sequences(&self) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
+    fn sequences(&self) -> std::sync::MutexGuard<'_, HashMap<String, IdentitySequenceState>> {
         self.sequences
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -774,11 +776,13 @@ impl CatalogStore {
     /// Reserve `count` values of a column's sequence and return the first one.
     ///
     /// `start` is the clause's `START`; the first reservation starts there,
-    /// regardless of values the column already holds. The sequence is kept in
-    /// memory and mirrored in the table's [`IDENTITY_SIDECAR`], so a restart
-    /// continues from the last value handed out. Seeding and reserving share one
-    /// lock, so two sessions inserting at the same time can neither both start
-    /// from `START` nor draw the same value.
+    /// regardless of values the column already holds. An `ORDER` sequence
+    /// advances contiguously; a `NOORDER` sequence hands out `100`-value cache
+    /// blocks through three rotating slots, so its values can interleave and
+    /// skip a partially used block the way a live account's caches do. The state
+    /// is shared by every session and mirrored in the table's
+    /// [`IDENTITY_SIDECAR`], so concurrent inserts draw distinct values and a
+    /// restart continues the sequence.
     ///
     /// `None` means the block would leave the 64-bit range, which
     /// `querying-sequences` defines as an error ("an error results and the query
@@ -795,46 +799,41 @@ impl CatalogStore {
         column: &str,
         start: i64,
         step: i64,
+        ordered: bool,
         count: i64,
     ) -> Result<Option<i64>, EmulatorError> {
         let mut sequences = self.sequences();
-        let mut persisted = None;
-        let first = match sequences.get(key) {
-            // One step on from the last value this sequence handed out.
-            Some(last) => match last.checked_add(step) {
-                Some(value) => value,
-                None => return Ok(None),
+        let mut sidecar = read_identity_sidecar(table_dir);
+        let mut state = match sequences.get(key) {
+            Some(state) => state.clone(),
+            None => match sidecar.get(column) {
+                Some(StoredIdentity::State(state)) => state.clone(),
+                Some(StoredIdentity::Last(last)) => IdentitySequenceState {
+                    next_value: last.checked_add(step),
+                    cache: SequenceCache::default(),
+                },
+                None => IdentitySequenceState {
+                    next_value: Some(start),
+                    cache: SequenceCache::default(),
+                },
             },
-            None => {
-                let sidecar = read_identity_sidecar(table_dir);
-                persisted = Some(sidecar);
-                match persisted
-                    .as_ref()
-                    .and_then(|values| values.get(column))
-                    .copied()
-                {
-                    Some(last) => match last.checked_add(step) {
-                        Some(value) => value,
-                        None => return Ok(None),
-                    },
-                    None => start,
-                }
-            }
         };
-        let Some(advance) = step.checked_mul((count - 1).max(0)) else {
+        let count = count.max(1) as usize;
+        let Some(values) = reserve_cache_values(
+            &mut state.next_value,
+            step,
+            ordered,
+            &mut state.cache,
+            None,
+            count,
+        ) else {
             return Ok(None);
         };
-        let Some(last) = first.checked_add(advance) else {
-            return Ok(None);
-        };
-        let mut values = match persisted {
-            Some(values) => values,
-            None => read_identity_sidecar(table_dir),
-        };
-        values.insert(column.to_string(), last);
-        write_identity_sidecar(table_dir, &values)?;
-        sequences.insert(key.to_string(), last);
-        Ok(Some(first))
+        let first = values.first().copied();
+        sidecar.insert(column.to_string(), StoredIdentity::State(state.clone()));
+        write_identity_sidecar(table_dir, &sidecar)?;
+        sequences.insert(key.to_string(), state);
+        Ok(first)
     }
 
     /// Forget the in-memory sequences of a table that was dropped, replaced,
@@ -3445,7 +3444,21 @@ pub fn sequence_key(database: &str, schema: &str, table: &str, column: &str) -> 
     )
 }
 
-fn read_identity_sidecar(table_dir: &Path) -> HashMap<String, i64> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdentitySequenceState {
+    next_value: Option<i64>,
+    #[serde(default)]
+    cache: SequenceCache,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredIdentity {
+    State(IdentitySequenceState),
+    Last(i64),
+}
+
+fn read_identity_sidecar(table_dir: &Path) -> HashMap<String, StoredIdentity> {
     std::fs::read_to_string(table_dir.join(IDENTITY_SIDECAR))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -3454,7 +3467,7 @@ fn read_identity_sidecar(table_dir: &Path) -> HashMap<String, i64> {
 
 fn write_identity_sidecar(
     table_dir: &Path,
-    values: &HashMap<String, i64>,
+    values: &HashMap<String, StoredIdentity>,
 ) -> Result<(), EmulatorError> {
     std::fs::create_dir_all(table_dir)?;
     let temporary = table_dir.join(format!("{IDENTITY_SIDECAR}.tmp"));

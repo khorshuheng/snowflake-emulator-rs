@@ -465,6 +465,7 @@ impl Engine {
                         statement: copy.statement,
                         query,
                     },
+                    stage_tables.names(),
                     &request,
                 )
                 .await;

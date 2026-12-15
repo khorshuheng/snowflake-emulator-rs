@@ -770,6 +770,7 @@ impl Engine {
                 &column.name,
                 identity.start,
                 identity.step,
+                identity.order,
                 count.max(1),
             )?
             .ok_or_else(|| {

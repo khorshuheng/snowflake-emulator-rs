@@ -69,6 +69,9 @@ impl std::fmt::Debug for LoadedStage {
 pub(crate) struct StageTableProvider {
     inner: MemTable,
     variant_columns: Vec<String>,
+    /// The batches the inner table was built from, kept so a single row can be
+    /// registered for a row-wise retry.
+    batches: Vec<RecordBatch>,
 }
 
 impl std::fmt::Debug for StageTableProvider {
@@ -81,8 +84,44 @@ impl std::fmt::Debug for StageTableProvider {
 }
 
 impl StageTableProvider {
+    fn from_batches(
+        schema: SchemaRef,
+        variant_columns: Vec<String>,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Self, DataFusionError> {
+        let inner = MemTable::try_new(Arc::clone(&schema), vec![batches.clone()])?;
+        Ok(Self {
+            inner,
+            variant_columns,
+            batches,
+        })
+    }
+
     pub(crate) fn variant_columns(&self) -> &[String] {
         &self.variant_columns
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// A provider carrying only `row`, for retrying a query one source row at a
+    /// time when `ON_ERROR` rejects a row instead of the statement.
+    pub(crate) fn single_row(&self, row: usize) -> Option<StageTableProvider> {
+        let mut offset = row;
+        for batch in &self.batches {
+            let rows = batch.num_rows();
+            if offset < rows {
+                return Self::from_batches(
+                    self.inner.schema(),
+                    self.variant_columns.clone(),
+                    vec![batch.slice(offset, 1)],
+                )
+                .ok();
+            }
+            offset -= rows;
+        }
+        None
     }
 }
 
@@ -118,6 +157,10 @@ impl StageTables {
         for name in self.names {
             let _ = session.context.deregister_table(name.as_str());
         }
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -231,11 +274,11 @@ async fn register_reference(
         }
         let name = format!("__sfemu_stage_{}", uuid::Uuid::new_v4().simple());
         let loaded = empty_stage(format.file_type, metadata);
-        let memory = MemTable::try_new(Arc::clone(&loaded.schema), vec![vec![]])?;
-        let provider = Arc::new(StageTableProvider {
-            inner: memory,
-            variant_columns: loaded.variant_columns.clone(),
-        });
+        let provider = Arc::new(StageTableProvider::from_batches(
+            Arc::clone(&loaded.schema),
+            loaded.variant_columns.clone(),
+            Vec::new(),
+        )?);
         session.context.register_table(name.as_str(), provider)?;
         tables.names.push(name.clone());
         return Ok((name, loaded.columns));
@@ -245,11 +288,11 @@ async fn register_reference(
     // disable stage queries for the rest of the session.
     let _ = index;
     let name = format!("__sfemu_stage_{}", uuid::Uuid::new_v4().simple());
-    let memory = MemTable::try_new(Arc::clone(&loaded.schema), vec![loaded.batches])?;
-    let provider = Arc::new(StageTableProvider {
-        inner: memory,
-        variant_columns: loaded.variant_columns.clone(),
-    });
+    let provider = Arc::new(StageTableProvider::from_batches(
+        Arc::clone(&loaded.schema),
+        loaded.variant_columns.clone(),
+        loaded.batches.clone(),
+    )?);
     session.context.register_table(name.as_str(), provider)?;
     tables.names.push(name.clone());
     Ok((name, loaded.columns))
@@ -703,6 +746,24 @@ fn append_metadata(
         arrays.push(numbers as ArrayRef);
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+}
+
+/// Number of rows a registered stage table carries, when it is a stage table.
+pub(crate) fn stage_row_count(provider: &Arc<dyn TableProvider>) -> Option<usize> {
+    let provider = provider.as_ref() as &dyn Any;
+    provider
+        .downcast_ref::<StageTableProvider>()
+        .map(StageTableProvider::row_count)
+}
+
+/// A one-row replacement for a registered stage table, for a row-wise retry.
+pub(crate) fn stage_single_row(
+    provider: &Arc<dyn TableProvider>,
+    row: usize,
+) -> Option<Arc<dyn TableProvider>> {
+    let provider = provider.as_ref() as &dyn Any;
+    let stage = provider.downcast_ref::<StageTableProvider>()?;
+    Some(Arc::new(stage.single_row(row)?) as Arc<dyn TableProvider>)
 }
 
 /// Columns of a registered stage table that hold semi-structured values.

@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{ArrayRef, Decimal128Array};
@@ -61,6 +62,10 @@ const SHOW_SEQUENCES_COLUMNS: [&str; 10] = [
 
 /// The UDF name the AST rewrite installs.
 const NEXTVAL_UDF: &str = "__sfemu_nextval";
+
+/// Distinguishes one rewritten statement from the next, so every `NEXTVAL`
+/// call in one statement shares a cache slot.
+static STATEMENT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Which sequence statement a request text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +244,7 @@ impl Engine {
             created_on: Some(now),
             last_altered: Some(now),
             next_value: Some(parsed.start),
+            cache: crate::catalog::SequenceCache::default(),
         };
         let stored = self
             .catalog
@@ -923,6 +929,7 @@ pub(crate) fn rewrite_statement(
         scopes: Vec::new(),
         getnextval_scopes: Vec::new(),
         getnextval_counter: 0,
+        statement: STATEMENT_TOKEN.fetch_add(1, Ordering::Relaxed),
         resolved: HashMap::new(),
         error: None,
     };
@@ -1066,18 +1073,20 @@ struct Rewrite<'a> {
     scopes: Vec<HashSet<String>>,
     getnextval_scopes: Vec<HashMap<String, ResolvedSequence>>,
     getnextval_counter: u64,
+    statement: u64,
     resolved: HashMap<String, ResolvedSequence>,
     error: Option<EmulatorError>,
 }
 
 impl Rewrite<'_> {
-    fn call(sequence: &ResolvedSequence) -> Expr {
+    fn call(sequence: &ResolvedSequence, statement: u64) -> Expr {
         function_expr(
             NEXTVAL_UDF,
             vec![
                 string_literal(&sequence.database),
                 string_literal(&sequence.schema),
                 string_literal(&sequence.name),
+                string_literal(&statement.to_string()),
             ],
         )
     }
@@ -1136,7 +1145,7 @@ impl Rewrite<'_> {
             && let Some(sequence) = self.getnextval_sequence(&idents[0]).cloned()
         {
             if idents[1].quote_style.is_none() && idents[1].value.eq_ignore_ascii_case("NEXTVAL") {
-                return Some(Rewrite::call(&sequence));
+                return Some(Rewrite::call(&sequence, self.statement));
             }
             if idents[1].quote_style.is_none() && idents[1].value.eq_ignore_ascii_case("COLUMN1") {
                 return Some(null_literal());
@@ -1168,7 +1177,7 @@ impl Rewrite<'_> {
         }
         let key = candidate_key(idents);
         if let Some(sequence) = self.resolved.get(&key) {
-            return Some(Rewrite::call(sequence));
+            return Some(Rewrite::call(sequence, self.statement));
         }
         let sequence_parts = &idents[..idents.len() - 1];
         let (database, schema, name) =
@@ -1201,7 +1210,7 @@ impl Rewrite<'_> {
             schema,
             name: definition.name,
         };
-        let call = Rewrite::call(&sequence);
+        let call = Rewrite::call(&sequence, self.statement);
         self.resolved.insert(key, sequence);
         Some(call)
     }
@@ -1245,13 +1254,17 @@ fn is_plain_wildcard(options: &WildcardAdditionalOptions) -> bool {
         && options.opt_alias.is_none()
 }
 
-fn push_getnextval_columns(projection: &mut Vec<SelectItem>, sequence: &ResolvedSequence) {
+fn push_getnextval_columns(
+    projection: &mut Vec<SelectItem>,
+    sequence: &ResolvedSequence,
+    statement: u64,
+) {
     projection.push(SelectItem::ExprWithAlias {
         expr: null_literal(),
         alias: Ident::new("COLUMN1"),
     });
     projection.push(SelectItem::ExprWithAlias {
-        expr: Rewrite::call(sequence),
+        expr: Rewrite::call(sequence, statement),
         alias: Ident::new("NEXTVAL"),
     });
 }
@@ -1325,7 +1338,7 @@ impl VisitorMut for Rewrite<'_> {
                             projection.push(SelectItem::Wildcard(options));
                         }
                         for (_, sequence) in &found {
-                            push_getnextval_columns(&mut projection, sequence);
+                            push_getnextval_columns(&mut projection, sequence, self.statement);
                         }
                     }
                     SelectItem::QualifiedWildcard(kind, options) => {
@@ -1343,7 +1356,7 @@ impl VisitorMut for Rewrite<'_> {
                                 .find(|(alias, _)| alias.eq_ignore_ascii_case(qualifier))
                         });
                         if let Some((_, sequence)) = matched {
-                            push_getnextval_columns(&mut projection, sequence);
+                            push_getnextval_columns(&mut projection, sequence, self.statement);
                         } else {
                             projection.push(SelectItem::QualifiedWildcard(kind, options));
                         }
@@ -1424,7 +1437,7 @@ impl ScalarUDFImpl for NextValUdf {
 
     fn signature(&self) -> &Signature {
         static SIGNATURE: LazyLock<Signature> =
-            LazyLock::new(|| Signature::any(3, Volatility::Volatile));
+            LazyLock::new(|| Signature::any(4, Volatility::Volatile));
         &SIGNATURE
     }
 
@@ -1433,17 +1446,20 @@ impl ScalarUDFImpl for NextValUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        if args.args.len() != 3 {
+        if args.args.len() != 4 {
             return Err(DataFusionError::Plan(format!(
-                "{NEXTVAL_UDF} expects (database, schema, name)"
+                "{NEXTVAL_UDF} expects (database, schema, name, statement)"
             )));
         }
         let database = scalar_text(&args.args[0])?;
         let schema = scalar_text(&args.args[1])?;
         let name = scalar_text(&args.args[2])?;
+        let statement = scalar_text(&args.args[3])?.parse::<u64>().map_err(|_| {
+            DataFusionError::Plan(format!("{NEXTVAL_UDF} has an invalid statement token"))
+        })?;
         let values = self
             .catalog
-            .reserve_sequence_values(&database, &schema, &name, args.number_rows)
+            .reserve_sequence_values(&database, &schema, &name, Some(statement), args.number_rows)
             .map_err(DataFusionError::from)?;
         let output: Vec<Option<i128>> = values.into_iter().map(|v| Some(i128::from(v))).collect();
         let array = Decimal128Array::from(output)

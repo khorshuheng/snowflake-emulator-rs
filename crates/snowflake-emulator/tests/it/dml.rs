@@ -84,7 +84,7 @@ async fn insert_default_keyword_consumes_identity_per_row() {
     let mut h = Harness::new().await;
     exec(
         &mut h,
-        "CREATE TABLE dseq (id INTEGER AUTOINCREMENT, v VARCHAR)",
+        "CREATE TABLE dseq (id INTEGER AUTOINCREMENT ORDER, v VARCHAR)",
     )
     .await;
     exec(
@@ -2158,7 +2158,7 @@ async fn an_exhausted_sequence_errors_without_disturbing_other_tables() {
     // An unrelated identity column still advances.
     exec(
         &mut h,
-        "CREATE TABLE below (id INTEGER AUTOINCREMENT, v INTEGER)",
+        "CREATE TABLE below (id INTEGER AUTOINCREMENT ORDER, v INTEGER)",
     )
     .await;
     exec(&mut h, "INSERT INTO below (v) VALUES (1)").await;

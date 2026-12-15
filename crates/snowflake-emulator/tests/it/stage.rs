@@ -2617,7 +2617,7 @@ async fn copy_into_location_unloads_typed_variant_without_the_tag() {
 async fn copy_into_fills_an_omitted_identity_column() {
     let mut harness = Harness::new().await;
     harness
-        .exec("CREATE TABLE assigned (id NUMBER AUTOINCREMENT, name VARCHAR)")
+        .exec("CREATE TABLE assigned (id NUMBER AUTOINCREMENT ORDER, name VARCHAR)")
         .await;
     harness
         .exec("CREATE STAGE people_stage FILE_FORMAT=(TYPE=JSON)")
@@ -2678,7 +2678,7 @@ async fn copy_into_fills_an_omitted_identity_column() {
 #[tokio::test]
 async fn copy_into_fills_an_omitted_sequence_default() {
     let mut harness = Harness::new().await;
-    harness.exec("CREATE SEQUENCE assigned_seq").await;
+    harness.exec("CREATE SEQUENCE assigned_seq ORDER").await;
     harness
         .exec("CREATE TABLE seq_assigned (id NUMBER DEFAULT assigned_seq.NEXTVAL, name VARCHAR)")
         .await;
@@ -2724,6 +2724,169 @@ async fn copy_into_fills_an_omitted_sequence_default() {
         .exec("SELECT assigned_seq.NEXTVAL FROM (SELECT 1)")
         .await;
     assert_eq!(rows(&next), vec![vec!["5".to_string()]]);
+}
+
+/// `ON_ERROR='CONTINUE'` rejects a row without consuming an identity or sequence
+/// value, for both a staged file and a transform query; the rejected row's id
+/// is never handed out and the next statement advances normally.
+#[tokio::test]
+async fn copy_into_continue_rejects_rows_without_consuming_the_id() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE file_ids (id NUMBER AUTOINCREMENT ORDER, n NUMBER)")
+        .await;
+    harness
+        .exec("CREATE STAGE ids_stage FILE_FORMAT=(TYPE=CSV)")
+        .await;
+    let stage_dir = harness.stage_dir("ids_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("ids.csv"), "1\nbad\n3\n");
+
+    let report = harness
+        .exec("COPY INTO file_ids (n) FROM @ids_stage ON_ERROR='CONTINUE'")
+        .await;
+    let file_row = rows(&report)[0].clone();
+    assert_eq!(file_row[1], "PARTIALLY_LOADED");
+    assert_eq!(file_row[2], "3");
+    assert_eq!(file_row[3], "2");
+    assert_eq!(
+        rows(&harness.exec("SELECT id, n FROM file_ids ORDER BY n").await),
+        [["1", "1"], ["2", "3"]]
+    );
+    harness.exec("INSERT INTO file_ids (n) VALUES (4)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT id FROM file_ids WHERE n = 4").await),
+        [["3"]]
+    );
+
+    for (label, sql) in [
+        (
+            "plain",
+            "COPY INTO query_ids (n) FROM (SELECT $1 FROM @ids_stage) ON_ERROR='CONTINUE'",
+        ),
+        (
+            "cast",
+            "COPY INTO query_ids (n) \n             FROM (SELECT $1::NUMBER FROM @ids_stage) ON_ERROR='CONTINUE'",
+        ),
+    ] {
+        harness.exec("DROP TABLE IF EXISTS query_ids").await;
+        harness
+            .exec("CREATE TABLE query_ids (id NUMBER AUTOINCREMENT ORDER, n NUMBER)")
+            .await;
+        let report = harness.exec(sql).await;
+        let row = rows(&report)[0].clone();
+        assert_eq!(row[1], "PARTIALLY_LOADED", "{label}: {row:?}");
+        assert_eq!(row[2], "3", "{label}: {row:?}");
+        assert_eq!(row[3], "2", "{label}: {row:?}");
+        assert!(
+            row[6].contains("cannot convert staged value") || row[6].contains("Numeric value"),
+            "{label}: {row:?}"
+        );
+        assert_eq!(
+            rows(&harness.exec("SELECT id, n FROM query_ids ORDER BY n").await),
+            [["1", "1"], ["2", "3"]],
+            "{label}"
+        );
+    }
+
+    harness.exec("CREATE SEQUENCE ids_seq ORDER").await;
+    harness
+        .exec("CREATE TABLE seq_ids (id NUMBER DEFAULT ids_seq.NEXTVAL, n NUMBER)")
+        .await;
+    harness
+        .exec("COPY INTO seq_ids (n) FROM @ids_stage ON_ERROR='CONTINUE'")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT id, n FROM seq_ids ORDER BY n").await),
+        [["1", "1"], ["2", "3"]]
+    );
+    assert_eq!(
+        rows(&harness.exec("SELECT ids_seq.NEXTVAL FROM (SELECT 1)").await),
+        [["3"]]
+    );
+
+    harness.exec("TRUNCATE TABLE query_ids").await;
+    let report = harness
+        .exec(
+            "COPY INTO query_ids (n) FROM (SELECT $1 FROM @ids_stage) \
+             ON_ERROR='SKIP_FILE'",
+        )
+        .await;
+    assert_eq!(rows(&report)[0][1], "LOAD_FAILED");
+    assert!(rows(&harness.exec("SELECT id, n FROM query_ids ORDER BY n").await).is_empty());
+    let error = harness
+        .try_exec(
+            "COPY INTO query_ids (n) FROM (SELECT $1 FROM @ids_stage) \
+             ON_ERROR='ABORT_STATEMENT'",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("cannot convert staged value")
+            || error.to_string().contains("Numeric value"),
+        "{error}"
+    );
+}
+
+/// `ON_ERROR` row retry only applies to a row-local single-stage transform:
+/// statement errors, row-combining queries and multi-stage transforms stay
+/// statement-level failures instead of being silently loaded.
+#[tokio::test]
+async fn copy_into_query_continue_keeps_statement_errors() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE qerr (n NUMBER)").await;
+    harness
+        .exec("CREATE STAGE qerr_stage FILE_FORMAT=(TYPE=CSV)")
+        .await;
+    let stage_dir = harness.stage_dir("qerr_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("rows.csv"), "1\nbad\n3\n4\n");
+    harness
+        .exec("CREATE STAGE empty_qerr FILE_FORMAT=(TYPE=CSV)")
+        .await;
+
+    // A statement-level planning error cannot be rejected row by row.
+    let error = harness
+        .try_exec("COPY INTO qerr FROM (SELECT missing FROM @empty_qerr) ON_ERROR='CONTINUE'")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing") || error.to_string().contains("MISSING"),
+        "{error}"
+    );
+
+    // Retrying a LIMIT query one source row at a time would change its result.
+    let error = harness
+        .try_exec(
+            "COPY INTO qerr FROM (SELECT $1::NUMBER FROM @qerr_stage \
+             ORDER BY $1 LIMIT 2) ON_ERROR='CONTINUE'",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Numeric value")
+            || error.to_string().contains("cannot convert staged value"),
+        "{error}"
+    );
+
+    // A joined transform is not row-local either.
+    harness.exec("CREATE TABLE qerr_lookup (n NUMBER)").await;
+    harness
+        .exec("INSERT INTO qerr_lookup VALUES (1), (3)")
+        .await;
+    let error = harness
+        .try_exec(
+            "COPY INTO qerr FROM (SELECT $1::NUMBER FROM @qerr_stage \
+             JOIN qerr_lookup ON $1::NUMBER = qerr_lookup.n) ON_ERROR='CONTINUE'",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Numeric value")
+            || error.to_string().contains("cannot convert staged value"),
+        "{error}"
+    );
+    assert!(rows(&harness.exec("SELECT n FROM qerr").await).is_empty());
 }
 
 /// Columns excluded from a COPY INTO column list take their declared `DEFAULT`;

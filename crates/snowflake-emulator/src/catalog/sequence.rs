@@ -10,9 +10,9 @@
 //! ```
 //!
 //! The sidecar is rewritten on every allocation so the value on disk is always
-//! the one the next statement will continue from. Gaps are documented by
-//! Snowflake (`user-guide/querying-sequences`) and not modelled: an allocation of
-//! `count` values advances by `count` increments and stores the next one.
+//! the one the next statement will continue from. A `NOORDER` sequence hands out
+//! values from rotating cache blocks of 100 values, the way a live account's
+//! allocation caches interleave; an `ORDER` sequence hands them out contiguously.
 
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
@@ -49,8 +49,150 @@ pub struct SequenceDefinition {
     pub created_on: Option<i64>,
     #[serde(default)]
     pub last_altered: Option<i64>,
-    /// Next value to hand out, or `None` once the 64-bit range is exhausted.
+    /// Next value to hand out (`ORDER`), or the next unallocated block base
+    /// (`NOORDER`), or `None` once the 64-bit range is exhausted.
     pub next_value: Option<i64>,
+    /// Outstanding cache blocks of a `NOORDER` sequence.
+    #[serde(default)]
+    pub(crate) cache: SequenceCache,
+}
+
+/// Number of values a `NOORDER` cache block hands out. Live reserves 100 values
+/// per block, so `START 1 INCREMENT 2` moves from the block at 1 to 201.
+pub(crate) const SEQUENCE_CACHE_VALUES: i64 = 100;
+/// Live interleaves three cache blocks at once.
+const SEQUENCE_CACHE_SLOTS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SequenceCacheSlot {
+    next: Option<i64>,
+    remaining: i64,
+}
+
+impl Default for SequenceCacheSlot {
+    fn default() -> Self {
+        Self {
+            next: None,
+            remaining: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SequenceCache {
+    #[serde(default)]
+    slots: Vec<SequenceCacheSlot>,
+    #[serde(default)]
+    cursor: usize,
+    /// Statement token whose calls reuse `last_slot`, so multiple `NEXTVAL`
+    /// references in one statement draw from the same cache block.
+    #[serde(skip)]
+    last_statement: Option<u64>,
+    #[serde(skip)]
+    last_slot: usize,
+}
+
+impl Default for SequenceCache {
+    fn default() -> Self {
+        Self {
+            slots: vec![SequenceCacheSlot::default(); SEQUENCE_CACHE_SLOTS],
+            cursor: 0,
+            last_statement: None,
+            last_slot: 0,
+        }
+    }
+}
+
+/// Reserve `count` values from a sequence state.
+///
+/// `ORDER` sequences consume contiguous values from `next_value`. `NOORDER`
+/// sequences rotate a three-slot cache of 100-value blocks: each allocation
+/// takes one slot, allocating a fresh block from the high-water `next_value`
+/// when the slot has too few values left. Unused values in a slot's replaced
+/// block are skipped, which is what leaves the gaps a live `NOORDER` sequence
+/// is documented not to rule out.
+pub(crate) fn reserve_cache_values(
+    next_value: &mut Option<i64>,
+    increment: i64,
+    ordered: bool,
+    cache: &mut SequenceCache,
+    statement: Option<u64>,
+    count: usize,
+) -> Option<Vec<i64>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if ordered {
+        let mut next = *next_value;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let value = next?;
+            values.push(value);
+            next = value.checked_add(increment);
+        }
+        *next_value = next;
+        return Some(values);
+    }
+    let mut candidate_next = *next_value;
+    let mut candidate_cache = cache.clone();
+    if candidate_cache.slots.len() < SEQUENCE_CACHE_SLOTS {
+        candidate_cache
+            .slots
+            .resize(SEQUENCE_CACHE_SLOTS, SequenceCacheSlot::default());
+    }
+    let slot_index = match statement {
+        Some(token) if candidate_cache.last_statement == Some(token) => candidate_cache.last_slot,
+        Some(token) => {
+            let index = candidate_cache.cursor % SEQUENCE_CACHE_SLOTS;
+            candidate_cache.cursor = (index + 1) % SEQUENCE_CACHE_SLOTS;
+            candidate_cache.last_statement = Some(token);
+            candidate_cache.last_slot = index;
+            index
+        }
+        None => {
+            let index = candidate_cache.cursor % SEQUENCE_CACHE_SLOTS;
+            candidate_cache.cursor = (index + 1) % SEQUENCE_CACHE_SLOTS;
+            index
+        }
+    };
+    let mut slot = candidate_cache.slots[slot_index].clone();
+    let mut values = Vec::with_capacity(count);
+    while values.len() < count {
+        if slot.remaining == 0 || slot.next.is_none() {
+            let base = candidate_next?;
+            slot.next = Some(base);
+            slot.remaining = SEQUENCE_CACHE_VALUES;
+            candidate_next = SEQUENCE_CACHE_VALUES
+                .checked_mul(increment)
+                .and_then(|span| base.checked_add(span));
+        }
+        let mut current = slot.next?;
+        while values.len() < count && slot.remaining > 0 {
+            values.push(current);
+            slot.remaining -= 1;
+            match current.checked_add(increment) {
+                Some(next) => {
+                    current = next;
+                    slot.next = if slot.remaining == 0 {
+                        None
+                    } else {
+                        Some(current)
+                    };
+                }
+                None => {
+                    slot.next = None;
+                    slot.remaining = 0;
+                    if values.len() < count {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    candidate_cache.slots[slot_index] = slot;
+    *next_value = candidate_next;
+    *cache = candidate_cache;
+    Some(values)
 }
 
 impl SequenceDefinition {
@@ -245,6 +387,7 @@ impl CatalogStore {
         database: &str,
         schema: &str,
         name: &str,
+        statement: Option<u64>,
         count: usize,
     ) -> Result<Vec<i64>, EmulatorError> {
         let mut all = self.named_sequences();
@@ -260,19 +403,23 @@ impl CatalogStore {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut next = Some(
-            current
-                .next_value
-                .ok_or_else(|| sequence_exhausted(&current.name))?,
-        );
-        let mut values = Vec::with_capacity(count);
-        for _ in 0..count {
-            let value = next.ok_or_else(|| sequence_exhausted(&current.name))?;
-            values.push(value);
-            next = value.checked_add(current.increment);
+        if current.next_value.is_none() {
+            return Err(sequence_exhausted(&current.name));
         }
+        let mut next_value = current.next_value;
+        let mut cache = current.cache.clone();
+        let values = reserve_cache_values(
+            &mut next_value,
+            current.increment,
+            current.ordered,
+            &mut cache,
+            statement,
+            count,
+        )
+        .ok_or_else(|| sequence_exhausted(&current.name))?;
         let updated = SequenceDefinition {
-            next_value: next,
+            next_value,
+            cache,
             last_altered: Some(chrono::Utc::now().timestamp_millis()),
             ..current.clone()
         };
@@ -386,6 +533,7 @@ mod tests {
             created_on: Some(1_600_000_000_000),
             last_altered: Some(1_600_000_000_000),
             next_value: Some(15),
+            cache: SequenceCache::default(),
         };
         definition.write(directory.path()).unwrap();
         let read = SequenceDefinition::read(directory.path()).expect("the sidecar parses");

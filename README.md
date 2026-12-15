@@ -234,8 +234,8 @@ Not implemented yet:
 - The rest of the sequence surface: `GETNEXTVAL` as a table function,
   `ALTER SEQUENCE`, `DESCRIBE SEQUENCE` and `CREATE OR ALTER SEQUENCE` are
   rejected by name (Snowflake has no `CURRVAL`). `AUTOINCREMENT`/`IDENTITY`
-  values are still tracked in memory per table column (seeded once from the
-  column maximum), so they survive deletes but not a restart
+  values persist with the table directory, start at their declared `START`, and
+  follow the `ORDER`/`NOORDER` cache-block rules of named sequences
 - Governance clauses on `CREATE TABLE` (`WITH ROW ACCESS POLICY`, `WITH TAG`,
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator
@@ -646,7 +646,10 @@ Behaviour worth knowing:
   path that does not exist is an error.
 - `COPY INTO <table> FROM (SELECT ...)` loads a query over a stage, so
   `$1::INT`, `UPPER($2)`, `WHERE`, and joins all work; the result is projected
-  onto the target columns by position or by an explicit column list.
+  onto the target columns by position or by an explicit column list. On a
+  row-local single-stage transform the `ON_ERROR` row policies apply here too: a
+  rejected row is reported in the result and leaves no identity or sequence gap;
+  joins, grouping, ordering and limits keep a row error at statement level.
 - `COPY INTO @stage[/path] FROM <table> | (SELECT ...)` unloads rows to the stage
   as `.csv.gz` (default), `PARQUET`, or JSON, honouring `HEADER` (default
   `TRUE`), `SINGLE`, `MAX_FILE_SIZE` (CSV/JSON, split on batch boundaries),

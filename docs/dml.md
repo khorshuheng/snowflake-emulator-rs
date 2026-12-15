@@ -62,15 +62,25 @@ produces the latter) and substitutes the declared default, a sequence value, or
 the same statement leaves no gap.
 
 `AUTOINCREMENT`/`IDENTITY` columns have their own sequence starting at the
-declared `START`, independent of explicit values already in the column. The
-last value handed out lives in one shared map mirrored into the table directory
-(`catalog::reserve_sequence`), so concurrent statements draw distinct values,
-a restart continues the sequence, and deletes or truncates do not reset it;
-dropping or replacing the table clears it. A value is 64-bit, so a block whose
-last value would leave that range fails the statement — `querying-sequences`:
-"an error results and the query fails" — rather than wrapping or re-issuing
-`START`. The boundary value itself is still handed out: only the value after it
-is unrepresentable.
+declared `START`, independent of explicit values already in the column. An
+`ORDER` sequence consumes contiguous values; a `NOORDER` sequence — the
+Snowflake default, for named sequences and identity columns alike — hands values
+out from three rotating cache blocks of 100 values, matching live's interleaved
+block allocation: consecutive statements can jump from `1` to `101` while the
+earlier block's values remain available on a later turn, and the next block base
+is what `SHOW SEQUENCES` reports. The state is shared and mirrored into the
+table directory (`catalog::reserve_sequence` for identity columns), so
+concurrent statements draw distinct values, a restart continues from the
+persisted state, and deletes or truncates do not reset it; dropping or replacing
+the table clears it. A value is 64-bit, so a block whose last value would leave
+that range fails the statement — `querying-sequences`: "an error results and the
+query fails" — rather than wrapping or re-issuing `START`. The boundary value
+itself is still handed out: only the value after it is unrepresentable. A
+`COPY INTO` row rejected under `ON_ERROR='CONTINUE'` or skipped with
+`ON_ERROR='SKIP_FILE'` consumes no identity or `DEFAULT seq.NEXTVAL` value, and
+`COPY INTO … FROM (SELECT …)` applies the same row rejection to a row-local
+transform over one stage; joins, grouping, ordering and limits keep a row error
+at statement level.
 
 Not supported: `DEFAULT` for an `IDENTITY` column in an `INSERT … SELECT`
 projection (there is no row position to derive the value from), and

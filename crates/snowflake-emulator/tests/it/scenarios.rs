@@ -572,7 +572,7 @@ async fn create_table_status_message() {
 /// `test_autoincrement_generates_values` from `test_create_table.py`.
 const AUTOINCREMENT_GENERATES_VALUES_STEPS: &[(&str, &[&[&str]])] = &[
     (
-        "CREATE OR REPLACE TABLE seq_t (id INT AUTOINCREMENT START 100 INCREMENT 5, v INT)",
+        "CREATE OR REPLACE TABLE seq_t (id INT AUTOINCREMENT START 100 INCREMENT 5 ORDER, v INT)",
         &[],
     ),
     ("INSERT INTO seq_t (v) VALUES (1), (2)", &[]),
@@ -638,7 +638,7 @@ async fn table_statistics_follow_writes() {
 async fn sequence_nextval_shapes() {
     let mut harness = Harness::new().await;
     harness
-        .exec("CREATE SEQUENCE s START = 1 INCREMENT = 2")
+        .exec("CREATE SEQUENCE s START = 1 INCREMENT = 2 ORDER")
         .await;
 
     // Each occurrence is a separate call, so two columns get two values.
