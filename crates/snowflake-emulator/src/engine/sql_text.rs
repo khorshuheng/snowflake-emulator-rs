@@ -91,7 +91,10 @@ fn normalize_nchar_varying_sql(sql: &str) -> String {
             {
                 next += 1;
             }
-            if next > whitespace_start && word_at(&characters, next, "VARYING") {
+            if next > whitespace_start
+                && word_at(&characters, next, "VARYING")
+                && nchar_varying_is_type(&characters, next + "VARYING".len())
+            {
                 output.push_str("VARCHAR");
                 index = next + "VARYING".len();
                 continue;
@@ -101,6 +104,54 @@ fn normalize_nchar_varying_sql(sql: &str) -> String {
         index += 1;
     }
     output
+}
+
+/// Whether `NCHAR VARYING` at this position is followed by the rest of a type
+/// rather than a column alias: `(` for a length, `)` closing `CAST(... AS ...)`
+/// or a column definition, or a column-option keyword. `SELECT nchar varying
+/// FROM t` is an identifier and alias, not a type, and must stay untouched.
+fn nchar_varying_is_type(characters: &[char], after_varying: usize) -> bool {
+    let mut next = after_varying;
+    while characters
+        .get(next)
+        .is_some_and(|character| character.is_whitespace())
+    {
+        next += 1;
+    }
+    match characters.get(next) {
+        Some('(' | ')') => true,
+        Some(character) if character.is_ascii_alphabetic() => {
+            let mut end = next;
+            while characters
+                .get(end)
+                .is_some_and(|character| is_name_char(*character))
+            {
+                end += 1;
+            }
+            let word: String = characters[next..end].iter().collect();
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "NOT"
+                    | "NULL"
+                    | "DEFAULT"
+                    | "AUTOINCREMENT"
+                    | "IDENTITY"
+                    | "COMMENT"
+                    | "PRIMARY"
+                    | "UNIQUE"
+                    | "CHECK"
+                    | "REFERENCES"
+                    | "CONSTRAINT"
+                    | "COLLATE"
+                    | "MASKING"
+                    | "TAG"
+                    | "WITH"
+                    | "AS"
+                    | "RETURNS"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// The words whose plain-name meaning the parser overwrites with syntax.
