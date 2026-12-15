@@ -1019,3 +1019,21 @@ async fn timestamp_ltz_binds_keep_their_wire_type_and_zone_rendering() {
         .await;
     assert_eq!(rows(&bound_text), rows(&literal_text));
 }
+
+/// A FIXED bind with an extreme exponent is rejected from its bounds before any
+/// exponent zeros are materialised.
+#[tokio::test]
+async fn extreme_decimal_exponents_are_rejected_without_allocation() {
+    let mut harness = Harness::new().await;
+    for value in ["1e1000000000", "0e999999999", "1e-1000000000"] {
+        let bindings = serde_json::json!({
+            "1": {"type": "FIXED", "value": value}
+        });
+        let error = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{value} must be rejected"));
+        assert_eq!(error.code(), "100037", "{value}: {error}");
+    }
+}

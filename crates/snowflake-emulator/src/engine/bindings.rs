@@ -681,17 +681,22 @@ fn decimal_parts(text: &str) -> Option<(i128, u8, i8)> {
     let mut digits = format!("{integer}{fraction}");
     let mut scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
     if scale < 0 {
-        digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).ok()?));
+        let zeros = usize::try_from(-scale).ok()?;
+        let significant = digits.trim_start_matches('0').len();
+        if zeros > 38 || significant.saturating_add(zeros) > 38 {
+            return None;
+        }
+        digits.extend(std::iter::repeat_n('0', zeros));
         scale = 0;
+    }
+    if scale > 37 {
+        return None;
     }
     let digits = digits.trim_start_matches('0');
     if digits.len() > 38 {
         return None;
     }
     let scale = u8::try_from(scale).ok()?;
-    if scale > 37 {
-        return None;
-    }
     let unscaled = if digits.is_empty() {
         0
     } else {
