@@ -1,5 +1,83 @@
+use std::ops::ControlFlow;
+
 use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::sql::sqlparser::ast::{Expr, Value as SqlValue, VisitMut, VisitorMut};
 use serde_json::Value;
+
+/// Prefix used for the internal placeholder names a positional bind is given.
+///
+/// The AST-level rewriter gives every client placeholder a stable identity
+/// before query rewrites can duplicate an expression. Positional placeholders
+/// cannot use `$1`, `$2`, ... because Snowflake also reads `$1` as a column
+/// position (stage columns and `VALUES` columns); a named internal placeholder
+/// keeps the two apart while the query is rewritten.
+pub const POSITIONAL_PLACEHOLDER_PREFIX: &str = "__sfemu_bind_";
+
+fn positional_placeholder_name(position: usize) -> String {
+    format!("{POSITIONAL_PLACEHOLDER_PREFIX}{position}")
+}
+
+/// Rewrite client placeholders in a parsed statement to the stable form the
+/// planner executes.
+///
+/// `?` (and `?N`) become internal named placeholders numbered in statement
+/// order; `:1` becomes the internal placeholder for binding 1; `:name` becomes
+/// the named placeholder `$name`. Existing `$<n>` column positions and session
+/// `$<name>` references are left alone. Running this before the query rewrites
+/// means a rewrite that duplicates an expression duplicates the same placeholder
+/// identity, so one client binding still supplies every copy.
+pub fn normalize_placeholders<T: VisitMut>(node: &mut T) {
+    struct Normalizer {
+        next_positional: usize,
+    }
+
+    impl VisitorMut for Normalizer {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let SqlValue::Placeholder(placeholder) = &mut value.value else {
+                return ControlFlow::Continue(());
+            };
+            let Some(rest) = placeholder.strip_prefix('?') else {
+                if let Some(rest) = placeholder.strip_prefix(':') {
+                    if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
+                    {
+                        match rest.parse::<usize>() {
+                            Ok(0) => *placeholder = "$0".to_string(),
+                            Ok(position) => {
+                                *placeholder =
+                                    format!("${}", positional_placeholder_name(position));
+                            }
+                            Err(_) => *placeholder = format!("${rest}"),
+                        }
+                    } else {
+                        *placeholder = format!("${rest}");
+                    }
+                }
+                return ControlFlow::Continue(());
+            };
+            if rest.is_empty() {
+                self.next_positional += 1;
+                *placeholder = format!("${}", positional_placeholder_name(self.next_positional));
+            } else if rest.chars().all(|character| character.is_ascii_digit()) {
+                match rest.parse::<usize>() {
+                    Ok(0) => *placeholder = "$0".to_string(),
+                    Ok(position) => {
+                        *placeholder = format!("${}", positional_placeholder_name(position))
+                    }
+                    Err(_) => *placeholder = format!("$?{rest}"),
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut normalizer = Normalizer { next_positional: 0 };
+    let _ = node.visit(&mut normalizer);
+}
 
 use crate::catalog::parse_time_nanos;
 use crate::error::EmulatorError;
@@ -109,8 +187,9 @@ fn is_array_column(entry: &BindEntry) -> bool {
 pub fn positional_params(entries: &[BindEntry]) -> Result<ParamValues, EmulatorError> {
     let values = entries
         .iter()
-        .map(to_scalar)
-        .collect::<Result<Vec<_>, _>>()?;
+        .enumerate()
+        .map(|(index, entry)| Ok((positional_placeholder_name(index + 1), to_scalar(entry)?)))
+        .collect::<Result<Vec<_>, EmulatorError>>()?;
     Ok(ParamValues::from(values))
 }
 

@@ -195,6 +195,7 @@ impl Engine {
         statement: &mut Statement,
         bindings: Option<&Value>,
     ) -> Result<(Vec<ResultColumn>, usize), EmulatorError> {
+        normalize_placeholders(statement);
         let mut alias_display = crate::model::ident::alias_display(statement);
         Box::pin(udf_rewrite::expand(session, statement)).await?;
         super::sequence::rewrite_statement(session, statement)?;

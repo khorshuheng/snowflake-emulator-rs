@@ -13,6 +13,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        normalize_placeholders(&mut statement);
         // Before the rewrites: the wildcard expansion invents quoted aliases for
         // the expanded columns, and those must not be mistaken for the user's own
         // (`SELECT *` has to keep the table's display names).
@@ -255,6 +256,7 @@ impl Engine {
             return Ok(sql.to_string());
         };
         for statement in &mut statements {
+            normalize_placeholders(statement);
             // The JSON context reads the catalog, so it is built after the row
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
