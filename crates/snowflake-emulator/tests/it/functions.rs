@@ -2829,6 +2829,34 @@ async fn timestamp_tz_column_interval_matches_the_expression() {
         assert_eq!(column[0][0], expected, "{column_sql}");
         assert_eq!(column, expression, "{column_sql} vs {expression_sql}");
     }
+    // A shift whose result falls outside the timestamp range is NULL, as it is
+    // on the generic DATE/TIMESTAMP_NTZ path, rather than shifting by the offset.
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT ts + INTERVAL '9000000000000 seconds' FROM tz_interval",
+                "",
+            ),
+            (
+                "SELECT ts - INTERVAL '-9000000000000 seconds' FROM tz_interval",
+                "",
+            ),
+            (
+                "SELECT DATEADD(day, -4000000000000000000, ts) FROM tz_interval",
+                "",
+            ),
+            (
+                "SELECT DATEADD(month, 4000000000000000000, ts) FROM tz_interval",
+                "",
+            ),
+            (
+                "SELECT CAST('2024-01-31 10:00:00 +0200' AS TIMESTAMP_TZ) + INTERVAL '9000000000000 seconds'",
+                "",
+            ),
+        ],
+    )
+    .await;
     let error = harness
         .try_exec("SELECT ts + INTERVAL '1 day 2 hours' FROM tz_interval")
         .await
