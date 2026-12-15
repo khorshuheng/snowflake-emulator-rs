@@ -122,6 +122,10 @@ pub enum JsonFunction {
     TryCastDate,
     TryCastTimestamp,
     TryCastTime,
+    /// Internal: a typed NULL for a `CAST(NULL AS GEOGRAPHY/GEOMETRY)` or
+    /// `TRY_CAST(NULL AS GEOGRAPHY/GEOMETRY)` target.
+    GeographyNull,
+    GeometryNull,
 }
 
 impl JsonFunction {
@@ -206,6 +210,8 @@ impl JsonFunction {
             Self::TryCastDate => "sf_try_cast_date",
             Self::TryCastTimestamp => "sf_try_cast_timestamp",
             Self::TryCastTime => "sf_try_cast_time",
+            Self::GeographyNull => "sf_geography_null",
+            Self::GeometryNull => "sf_geometry_null",
         }
     }
 
@@ -280,6 +286,8 @@ pub fn function_type(name: &str) -> Option<crate::model::types::SnowflakeType> {
         "as_timestamp_ltz" => SnowflakeType::TimestampLtz { precision: 9 },
         "as_timestamp_tz" => SnowflakeType::TimestampTz { precision: 9 },
         "as_binary" => SnowflakeType::Binary { length: None },
+        "sf_geography_null" => SnowflakeType::Geography,
+        "sf_geometry_null" => SnowflakeType::Geometry,
         "sf_cast_boolean" | "sf_try_cast_boolean" | "as_boolean" => SnowflakeType::Boolean,
         "is_object" | "is_array" | "is_null_value" | "is_varchar" | "is_char" | "is_number"
         | "is_integer" | "is_decimal" | "is_double" | "is_boolean" | "is_date"
@@ -1199,6 +1207,9 @@ impl ScalarUDFImpl for JsonUdf {
                     )),
                 };
                 Ok(ColumnarValue::Array(array))
+            }
+            JsonFunction::GeographyNull | JsonFunction::GeometryNull => {
+                Ok(text_array(vec![None::<String>; length]))
             }
             JsonFunction::AssertObject | JsonFunction::AssertArray => {
                 let mut output = Vec::with_capacity(length);
@@ -2689,6 +2700,8 @@ pub fn udfs() -> Vec<ScalarUDF> {
         JsonFunction::TryCastDate,
         JsonFunction::TryCastTime,
         JsonFunction::TryCastTimestamp,
+        JsonFunction::GeographyNull,
+        JsonFunction::GeometryNull,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(JsonUdf { function }))

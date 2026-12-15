@@ -224,7 +224,8 @@ fn null_replacement(inner: &Expr, target: &SnowflakeType) -> Option<Expr> {
         SnowflakeType::Array => Some(function_expr("sf_json_array", vec![inner.clone()])),
         SnowflakeType::Object => Some(function_expr("sf_json_object", vec![inner.clone()])),
         SnowflakeType::Binary { .. } => Some(function_expr("TRY_TO_BINARY", vec![inner.clone()])),
-        SnowflakeType::Geography | SnowflakeType::Geometry => Some(Expr::Value(Value::Null.into())),
+        SnowflakeType::Geography => Some(function_expr("sf_geography_null", vec![inner.clone()])),
+        SnowflakeType::Geometry => Some(function_expr("sf_geometry_null", vec![inner.clone()])),
         _ => None,
     }
 }
