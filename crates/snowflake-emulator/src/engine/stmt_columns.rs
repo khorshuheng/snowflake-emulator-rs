@@ -956,6 +956,7 @@ impl Engine {
         });
         let mut columns = Vec::new();
         let mut typed = Vec::new();
+        let mut names_by_relation = Vec::new();
         for name in relations {
             // Stage tables are registered in the session context rather than the
             // catalog, and their `$1` column is semi-structured for JSON files.
@@ -963,11 +964,13 @@ impl Engine {
             if let Ok(provider) = session.context.table_provider(relation).await
                 && let Some(variant) = stage_scan::variant_columns(provider.as_ref())
             {
+                let names = variant.clone();
                 columns.extend(
                     variant
                         .into_iter()
                         .map(|name| (name, crate::model::types::SnowflakeType::Variant)),
                 );
+                names_by_relation.push((ast_helpers::last_ident_key(&name), names));
                 continue;
             }
             let Ok((database, schema, table)) = resolve_table_name(&name, session) else {
@@ -993,6 +996,14 @@ impl Engine {
                     })
                     .map(|column| (column.name.clone(), column.snowflake_type.clone())),
             );
+            names_by_relation.push((
+                ast_helpers::last_ident_key(&name),
+                provider_table
+                    .columns()
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+            ));
             typed.extend(
                 provider_table
                     .columns()
@@ -1000,10 +1011,11 @@ impl Engine {
                     .map(|column| (column.name.clone(), column.snowflake_type.clone())),
             );
         }
-        (
-            json_rewrite::JsonContext::with_types(columns),
-            bool_rewrite::BoolContext::new(typed),
-        )
+        let mut json = json_rewrite::JsonContext::with_types(columns);
+        for (relation, names) in names_by_relation {
+            json.insert_relation_names(&relation, names);
+        }
+        (json, bool_rewrite::BoolContext::new(typed))
     }
 }
 

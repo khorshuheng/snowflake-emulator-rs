@@ -1174,7 +1174,7 @@ layer drops a `__sf_`-prefixed column, so the client and any consumer (a CTAS, a
 
 | Position | Behaviour |
 | --- | --- |
-| `SELECT` list, `WHERE`, `CASE`, a `HAVING` scalar | evaluated, as it always was |
+| `SELECT` list, `WHERE`, `CASE`/`COALESCE`, a `HAVING` scalar | evaluated, as it always was, with a bare outer name resolved to its enclosing row source |
 | an aggregate argument (`SUM((SELECT …))`) | evaluated per row, then aggregated |
 | a window function's argument or `PARTITION BY` | evaluated per row |
 | a `GROUP BY` expression, or a `GROUP BY` on the item's alias | evaluated per row, then grouped |
@@ -1229,8 +1229,16 @@ aggregate ordered by a correlated scalar is refused here (the value would have t
 be evaluated after the grouping) while live answers one row.
 
 A subquery that names *both* sides of a join has no single row to be computed
-against and is refused with `002031`, as live refuses it; a correlation nested two
-levels reports the planner's schema error rather than `002031`.
+against and is refused with `002031`, as live refuses it. A correlation nested
+two levels is lifted when the enclosing scalar query is a stateless one-row
+`SELECT` (its body is inlined first); otherwise the enclosing query is subject to
+the same single-row rule as any other correlated scalar.
+
+Two shapes live evaluates are still refused here and are tracked as separate
+tasks: a correlated predicate over an aggregate that is not an equality
+(`o.amt > c.thr` instead of `o.cid = c.id`), and a correlated scalar over a
+`UNION ALL` CTE or derived-table row source, which can hit a planner or type
+error.
 
 ## Correlated `LATERAL`
 

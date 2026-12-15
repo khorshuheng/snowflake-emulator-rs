@@ -40,7 +40,7 @@ impl Engine {
         sequence::rewrite_statement(session, &mut statement)?;
         self.rewrite_tz_projection(session, &mut statement).await?;
         crate::model::ident::lowercase_quoted_identifiers(&mut statement);
-        self.apply_column_rewrites(session, &mut statement).await?;
+        let columns = self.apply_column_rewrites(session, &mut statement).await?;
         self.rewrite_ddl_functions(session, &mut statement).await?;
         str_rewrite::rewrite_statement(&mut statement);
         agg_rewrite::rewrite_statement(&mut statement)?;
@@ -52,7 +52,7 @@ impl Engine {
         // Last, so the expression it moves already carries every rewrite, and
         // before the projection names: the column it adds is hidden, and a name
         // pass would otherwise give it a client-visible one.
-        correlated_rewrite::rewrite_statement(&mut statement)?;
+        correlated_rewrite::rewrite_statement(&mut statement, &columns)?;
         // A recursive CTE's anchor may leave a column untyped; the planner would
         // type the whole recursion from it (`recursive_typing`).
         Box::pin(self.type_recursive_anchors(session, &mut statement)).await?;
@@ -220,7 +220,7 @@ impl Engine {
             // sources have been rewritten and before the JSON pass runs.
             self.rewrite_row_sources(session, statement).await;
             sequence::rewrite_statement(session, statement)?;
-            self.apply_column_rewrites(session, statement).await?;
+            let columns = self.apply_column_rewrites(session, statement).await?;
             self.rewrite_ddl_functions(session, statement).await?;
             str_rewrite::rewrite_statement(statement);
             agg_rewrite::rewrite_statement(statement)?;
@@ -229,7 +229,7 @@ impl Engine {
             dt_rewrite::rewrite_statement(statement, &dt_context(session))?;
             cast_rewrite::rewrite_statement(statement)?;
             type_rewrite::rewrite_statement(statement);
-            correlated_rewrite::rewrite_statement(statement)?;
+            correlated_rewrite::rewrite_statement(statement, &columns)?;
         }
         let mut rendered = Vec::with_capacity(statements.len());
         for statement in &mut statements {

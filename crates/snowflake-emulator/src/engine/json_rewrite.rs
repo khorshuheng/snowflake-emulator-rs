@@ -59,6 +59,11 @@ pub struct JsonContext {
     ambiguous: std::collections::HashSet<String>,
     /// The same, per relation qualifier.
     typed_relations: HashMap<String, HashMap<String, SnowflakeType>>,
+    /// Every column name each relation exposes, including columns whose type is
+    /// not known here. A relation absent from this map has an unknown shape.
+    relation_names: HashMap<String, std::collections::HashSet<String>>,
+    /// Column names exposed without a qualifier by unaliased derived tables.
+    flat_names: std::collections::HashSet<String>,
 }
 
 impl JsonContext {
@@ -91,7 +96,45 @@ impl JsonContext {
             typed: HashMap::new(),
             ambiguous: std::collections::HashSet::new(),
             typed_relations: HashMap::new(),
+            relation_names: HashMap::new(),
+            flat_names: std::collections::HashSet::new(),
         }
+    }
+
+    /// Record every column name one relation exposes, independent of whether its
+    /// type is known. An empty list leaves the relation's shape unknown.
+    pub(crate) fn insert_relation_names(&mut self, qualifier: &str, names: Vec<String>) {
+        self.relation_names.insert(
+            qualifier.to_ascii_lowercase(),
+            names
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect(),
+        );
+    }
+
+    /// Record the column names an unaliased derived table exposes.
+    pub(crate) fn insert_flat_names(&mut self, names: Vec<String>) {
+        self.flat_names
+            .extend(names.into_iter().map(|name| name.to_ascii_lowercase()));
+    }
+
+    /// Whether `qualifier` exposes `column`, or `None` when its shape is unknown.
+    pub(crate) fn relation_exposes(&self, qualifier: &str, column: &str) -> Option<bool> {
+        let names = self.relation_names.get(&qualifier.to_ascii_lowercase())?;
+        if names.is_empty() {
+            return None;
+        }
+        Some(names.contains(&column.to_ascii_lowercase()))
+    }
+
+    /// Whether an unaliased derived table exposes `column`, or `None` when none
+    /// is registered or its shape is unknown.
+    pub(crate) fn flat_exposes(&self, column: &str) -> Option<bool> {
+        if self.flat_names.is_empty() {
+            return None;
+        }
+        Some(self.flat_names.contains(&column.to_ascii_lowercase()))
     }
 
     /// Record the semi-structured columns a relation exposes without a qualifier

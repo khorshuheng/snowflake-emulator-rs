@@ -51,6 +51,11 @@ impl ColumnTypes {
         self.entries.push((name, snowflake_type));
     }
 
+    /// Every column name the relation exposes, including untyped projections.
+    fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|(name, _)| name.clone()).collect()
+    }
+
     fn insert_if_absent(&mut self, name: String, snowflake_type: Option<SnowflakeType>) {
         if !self.entries.iter().any(|(existing, _)| existing == &name) {
             self.entries.push((name, snowflake_type));
@@ -126,10 +131,9 @@ impl Engine {
                 // reads the table it writes.
                 if let TableObject::TableName(name) = &insert.table {
                     let columns = Box::pin(self.relation_columns(session, name, &ctes)).await;
-                    context.insert_relation(
-                        &super::ast_helpers::last_ident_key(name),
-                        columns.into_typed(),
-                    );
+                    let qualifier = super::ast_helpers::last_ident_key(name);
+                    context.insert_relation_names(&qualifier, columns.names());
+                    context.insert_relation(&qualifier, columns.into_typed());
                 }
             }
             Statement::Update(update) => {
@@ -320,6 +324,7 @@ impl Engine {
                         .map(|alias| alias.name.value.clone())
                         .unwrap_or_else(|| super::ast_helpers::last_ident_key(name));
                     if !columns.is_empty() {
+                        context.insert_relation_names(&qualifier, columns.names());
                         context.insert_relation(&qualifier, columns.typed_map());
                     }
                     return Some((qualifier, columns));
@@ -329,6 +334,7 @@ impl Engine {
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
                     .unwrap_or_else(|| super::ast_helpers::last_ident_key(name));
+                context.insert_relation_names(&qualifier, columns.names());
                 context.insert_relation(&qualifier, columns.typed_map());
                 Some((qualifier, columns))
             }
@@ -339,11 +345,13 @@ impl Engine {
                 match alias {
                     Some(alias) => {
                         let columns = rename(columns, alias);
+                        context.insert_relation_names(&alias.name.value, columns.names());
                         context.insert_relation(&alias.name.value, columns.typed_map());
                         Some((alias.name.value.clone(), columns))
                     }
                     // `FROM (SELECT …)`: the columns are reachable unqualified.
                     None => {
+                        context.insert_flat_names(columns.names());
                         context.insert_flat_columns(columns.into_typed());
                         None
                     }
@@ -360,6 +368,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
+                context.insert_relation_names(&alias.name.value, columns.names());
                 context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }
@@ -381,6 +390,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
+                context.insert_relation_names(&alias.name.value, columns.names());
                 context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }
@@ -404,6 +414,7 @@ impl Engine {
                 }
                 let Some(alias) = alias else { return None };
                 let columns = flatten_row_columns();
+                context.insert_relation_names(&alias.name.value, columns.names());
                 context.insert_relation(&alias.name.value, columns.typed_map());
                 Some((alias.name.value.clone(), columns))
             }

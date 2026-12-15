@@ -31,13 +31,14 @@
 //! other relations keep their qualifiers — and a subquery in a join's `ON`
 //! condition lifts into the factor that condition reads.
 //!
-//! What it declines, so the statement keeps failing the way it did before:
+//! A bare outer name (`thr`) is resolved against the enclosing query scopes and
+//! qualified with the outer row source's alias before the lift, so a subquery
+//! whose only outer reference is unqualified can be lifted too. A stateless
+//! one-row scalar query is inlined into its enclosing expression, which moves a
+//! correlation nested two levels down to the clause that already carries it.
 //!
-//! * a subquery whose only outer references are bare column names — the pass
-//!   lifts on a *qualified* reference (`o.cid = c.id`), which is the shape the
-//!   pages and every probe use, rather than guessing which side a bare name
-//!   belongs to;
-//! * a row source with no name to reuse as the derived table's alias.
+//! What it declines, so the statement keeps failing the way it did before: a
+//! row source with no name to reuse as the derived table's alias.
 //!
 //! Lifting is only applied to a *correlated* subquery: an uncorrelated one is
 //! evaluated once for the statement, and moving it into the row source would
@@ -52,6 +53,7 @@
 //! lifted by the pass below if its clause needs that.
 
 use super::ast_helpers::factor_alias;
+use super::json_rewrite::JsonContext;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
@@ -597,15 +599,496 @@ fn contains_window(expr: &Expr) -> bool {
 /// A statement it cannot rewrite is left as written: the planner then reports
 /// the same error a user got before the pass existed, rather than a fabricated
 /// one.
-pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
-    // First: the set subqueries become scalar ones, so the lift below sees them.
+pub fn rewrite_statement(
+    statement: &mut Statement,
+    columns: &JsonContext,
+) -> Result<(), EmulatorError> {
+    // A scalar subquery whose body is a stateless one-row SELECT contributes
+    // its projection expression directly; inlining it exposes any nested scalar
+    // subquery to the lift instead of leaving an outer query that DataFusion
+    // cannot decorrelate.
+    inline_single_row_subqueries(statement);
+    // Bare outer names are resolved against the scopes that enclose the
+    // subquery and qualified with the outer row source's alias, so the lift and
+    // DataFusion both see an explicit correlation.
+    qualify_outer_references(statement, columns);
+    // Then the set subqueries become scalar ones, so the lift below sees them.
     convert_set_subqueries(statement);
+    validate_correlated_scalars(statement)?;
     let mut lifter = Lifter { error: None };
     let _ = statement.visit(&mut lifter);
     match lifter.error {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Inline a scalar subquery whose body is a stateless SELECT over zero or one
+/// row and whose projection the enclosing scope can read.
+///
+/// `(SELECT (SELECT MAX(x.amt) FROM ord x WHERE x.cid = c.id)
+///    FROM (SELECT 1 AS y) v)` has a correlation two levels down. Inlining the
+/// outer body leaves the inner scalar subquery in the clause that already
+/// carrers the correlation, where the lift can place it.
+fn inline_single_row_subqueries(statement: &mut Statement) {
+    for _ in 0..16 {
+        let mut inliner = Inliner { changed: false };
+        let _ = statement.visit(&mut inliner);
+        if !inliner.changed {
+            break;
+        }
+    }
+}
+
+struct Inliner {
+    changed: bool,
+}
+
+impl VisitorMut for Inliner {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let Expr::Subquery(query) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(inlined) = single_row_projection(query) else {
+            return ControlFlow::Continue(());
+        };
+        *expr = inlined;
+        self.changed = true;
+        ControlFlow::Continue(())
+    }
+}
+
+/// The projection of a stateless one-row query, when its FROM contributes no
+/// columns to the projection.
+fn single_row_projection(query: &Query) -> Option<Expr> {
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+    {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if select.distinct.is_some()
+        || select.top.is_some()
+        || select.selection.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || select.prewhere.is_some()
+        || !select.connect_by.is_empty()
+        || !select.lateral_views.is_empty()
+        || !select.named_window.is_empty()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if expressions.is_empty())
+    {
+        return None;
+    }
+    let [item] = select.projection.as_slice() else {
+        return None;
+    };
+    let expr = match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+        _ => return None,
+    };
+    single_row_projection_expr(expr, select)
+}
+
+fn single_row_projection_expr(expr: &Expr, select: &Select) -> Option<Expr> {
+    if select.projection.iter().any(|item| {
+        let item = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return true,
+        };
+        contains_aggregate_or_window(item)
+    }) {
+        return None;
+    }
+    let binding = match select.from.as_slice() {
+        [] => None,
+        [single] if single.joins.is_empty() => match &single.relation {
+            TableFactor::Derived {
+                subquery,
+                alias,
+                sample: None,
+                ..
+            } => {
+                single_row_projection(subquery)?;
+                let alias_name = alias.as_ref().map(|alias| alias.name.value.clone());
+                let names = derived_names(subquery, alias.as_ref())?;
+                Some((alias_name, names))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if let Some((alias_name, names)) = binding
+        && expr_mentions_binding(expr, alias_name.as_deref(), &names)
+    {
+        return None;
+    }
+    Some(expr.clone())
+}
+
+fn contains_aggregate_or_window(expr: &Expr) -> bool {
+    let mut expr = expr.clone();
+    let mut finder = AggregateOrWindowFinder {
+        found: false,
+        skipping: 0,
+    };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
+struct AggregateOrWindowFinder {
+    found: bool,
+    skipping: usize,
+}
+
+impl VisitorMut for AggregateOrWindowFinder {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.skipping += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.skipping -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.skipping > 0 {
+            return ControlFlow::Continue(());
+        }
+        if let Expr::Function(function) = expr
+            && (function.over.is_some()
+                || super::select_rewrite::is_aggregate_name(
+                    &super::ast_helpers::function_name_last(function),
+                ))
+        {
+            self.found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn derived_names(query: &Query, alias: Option<&TableAlias>) -> Option<Vec<String>> {
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        return Some(
+            alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.to_ascii_lowercase())
+                .collect(),
+        );
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let mut names = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) => match expr {
+                Expr::Identifier(ident) => names.push(ident.value.to_ascii_lowercase()),
+                Expr::CompoundIdentifier(parts) => {
+                    names.push(parts.last()?.value.to_ascii_lowercase());
+                }
+                _ => return None,
+            },
+            SelectItem::ExprWithAlias { alias, .. } => {
+                names.push(alias.value.to_ascii_lowercase());
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+fn expr_mentions_binding(expr: &Expr, alias: Option<&str>, names: &[String]) -> bool {
+    struct MentionFinder<'a> {
+        alias: Option<&'a str>,
+        names: &'a [String],
+        found: bool,
+    }
+    impl VisitorMut for MentionFinder<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Identifier(ident)
+                    if self
+                        .names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&ident.value)) =>
+                {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() >= 2
+                        && self.alias.is_some_and(|alias| {
+                            parts[parts.len() - 2].value.eq_ignore_ascii_case(alias)
+                        }) =>
+                {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut finder = MentionFinder {
+        alias,
+        names,
+        found: false,
+    };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
+/// Resolve a bare identifier against the enclosing query scopes and, when it
+/// names a column of an outer row source, qualify it with that source's alias.
+struct Scope {
+    relations: Vec<ScopeRelation>,
+    has_flat: bool,
+    local_names: HashSet<String>,
+}
+
+struct ScopeRelation {
+    qualifier: Ident,
+    /// Names the columns lookup may be registered under: the reference's
+    /// qualifier and, for a table factor, its own object name.
+    lookups: Vec<String>,
+}
+
+fn qualify_outer_references(statement: &mut Statement, columns: &JsonContext) {
+    struct Qualifier<'a> {
+        columns: &'a JsonContext,
+        scopes: Vec<Scope>,
+    }
+    impl VisitorMut for Qualifier<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.scopes.push(scope_for_query(query));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            self.scopes.push(scope_for(select));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_select(&mut self, _select: &mut Select) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Identifier(ident) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let name = ident.value.to_ascii_lowercase();
+            let mut qualifying = None;
+            for (index, scope) in self.scopes.iter().enumerate().rev() {
+                if scope.local_names.contains(&name) {
+                    break;
+                }
+                let mut matches = Vec::new();
+                let mut unknown = false;
+                let mut flat_match = false;
+                for relation in &scope.relations {
+                    let mut exposed = None;
+                    for lookup in &relation.lookups {
+                        if let Some(value) = self.columns.relation_exposes(lookup, &name) {
+                            exposed = Some(exposed.unwrap_or(false) || value);
+                        }
+                    }
+                    match exposed {
+                        Some(true) => matches.push(relation.qualifier.clone()),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                if scope.has_flat {
+                    match self.columns.flat_exposes(&name) {
+                        Some(true) => flat_match = true,
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                if flat_match {
+                    break;
+                }
+                if !matches.is_empty() {
+                    if matches.len() == 1 && index < self.scopes.len() - 1 {
+                        qualifying = Some(matches[0].clone());
+                    }
+                    break;
+                }
+                if unknown {
+                    break;
+                }
+            }
+            if let Some(qualifier) = qualifying {
+                let column = ident.clone();
+                *expr = Expr::CompoundIdentifier(vec![qualifier, column]);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut qualifier = Qualifier {
+        columns,
+        scopes: Vec::new(),
+    };
+    let _ = statement.visit(&mut qualifier);
+}
+
+fn scope_for_query(query: &Query) -> Scope {
+    match query.body.as_ref() {
+        SetExpr::Select(select) => scope_for(select),
+        _ => Scope {
+            relations: Vec::new(),
+            has_flat: false,
+            local_names: HashSet::new(),
+        },
+    }
+}
+
+fn scope_for(select: &Select) -> Scope {
+    let mut scope = Scope {
+        relations: Vec::new(),
+        has_flat: false,
+        local_names: HashSet::new(),
+    };
+    for source in &select.from {
+        collect_scope_factor(&source.relation, &mut scope);
+        for join in &source.joins {
+            collect_scope_factor(&join.relation, &mut scope);
+        }
+    }
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => {
+                scope.local_names.insert(alias.value.to_ascii_lowercase());
+            }
+            SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
+                scope.local_names.insert(ident.value.to_ascii_lowercase());
+            }
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                if let Some(ident) = parts.last() {
+                    scope.local_names.insert(ident.value.to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn collect_scope_factor(factor: &TableFactor, scope: &mut Scope) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let table_name = super::ast_helpers::last_ident_key(name);
+            let ident = match alias {
+                Some(alias) => alias.name.clone(),
+                None => crate::model::ident::idents(name)
+                    .last()
+                    .map(|ident| (*ident).clone())
+                    .unwrap_or_else(|| Ident::new("")),
+            };
+            if !ident.value.is_empty() {
+                scope.relations.push(ScopeRelation {
+                    lookups: vec![ident.value.to_ascii_lowercase(), table_name],
+                    qualifier: ident,
+                });
+            }
+        }
+        TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } => {
+            if let Some(alias) = alias {
+                scope.relations.push(ScopeRelation {
+                    lookups: vec![alias.name.value.to_ascii_lowercase()],
+                    qualifier: alias.name.clone(),
+                });
+            } else {
+                scope.has_flat = true;
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_scope_factor(&table_with_joins.relation, scope);
+            for join in &table_with_joins.joins {
+                collect_scope_factor(&join.relation, scope);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A correlated scalar subquery must be statically shown to return at most one
+/// row; live refuses the rest with `002031`.
+fn validate_correlated_scalars(statement: &mut Statement) -> Result<(), EmulatorError> {
+    struct Validator {
+        invalid: bool,
+    }
+    impl VisitorMut for Validator {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Subquery(query) = expr
+                && references_outside(query)
+                && !correlated_scalar_is_single_row(query)
+            {
+                self.invalid = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut validator = Validator { invalid: false };
+    let _ = statement.visit(&mut validator);
+    if validator.invalid {
+        Err(unsupported_subquery())
+    } else {
+        Ok(())
+    }
+}
+
+fn correlated_scalar_is_single_row(query: &Query) -> bool {
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    if select.from.is_empty() {
+        return true;
+    }
+    if matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if !expressions.is_empty())
+    {
+        return true;
+    }
+    if select.having.is_some() {
+        return true;
+    }
+    select
+        .projection
+        .iter()
+        .any(super::select_rewrite::projection_has_aggregate)
 }
 
 struct Lifter {
@@ -750,6 +1233,7 @@ fn lift(query: &mut Query) -> Result<(), EmulatorError> {
         .collect::<Vec<Lift>>();
     substitute_in_projection(select, &plain);
     substitute_in_group_by(select, &plain);
+    add_group_by_lifted_columns(select, &plain);
     substitute_in_joins(select, &plain);
     if let Some(sorts) = sorts {
         for sort in sorts {
@@ -1054,6 +1538,144 @@ fn substitute_in_group_by(select: &mut Select, lifts: &[Lift]) {
     }
 }
 
+/// A lifted hidden column read outside an aggregate in the projection has to
+/// be grouped when the query groups; it is functionally determined by the
+/// outer columns the subquery reads, which the query already groups by.
+fn add_group_by_lifted_columns(select: &mut Select, lifts: &[Lift]) {
+    let GroupByExpr::Expressions(expressions, modifiers) = &mut select.group_by else {
+        return;
+    };
+    if expressions.is_empty() || !modifiers.is_empty() {
+        return;
+    }
+    let projection = select.projection.clone();
+    for lift in lifts {
+        let column = &lift.column;
+        let used = projection.iter().any(|item| {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            expr_uses_outside_aggregates(expr, column)
+        });
+        if !used {
+            continue;
+        }
+        let covered = expressions
+            .iter()
+            .any(|expr| group_by_covers(expr, &projection, column));
+        if !covered {
+            expressions.push(Expr::Identifier(Ident::new(column)));
+        }
+    }
+}
+
+fn group_by_covers(expr: &Expr, projection: &[SelectItem], column: &str) -> bool {
+    match expr {
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case(column) => true,
+        Expr::Identifier(ident) => projection.iter().any(|item| {
+            let SelectItem::ExprWithAlias { expr, alias } = item else {
+                return false;
+            };
+            alias.value.eq_ignore_ascii_case(&ident.value)
+                && expr_uses_outside_aggregates(expr, column)
+        }),
+        Expr::Value(value) => {
+            let Value::Number(text, _) = &value.value else {
+                return false;
+            };
+            let Ok(position) = text.parse::<usize>() else {
+                return false;
+            };
+            let Some(item) = position
+                .checked_sub(1)
+                .and_then(|index| projection.get(index))
+            else {
+                return false;
+            };
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            expr_uses_outside_aggregates(expr, column)
+        }
+        _ => expr_contains_identifier(expr, column),
+    }
+}
+
+fn expr_contains_identifier(expr: &Expr, column: &str) -> bool {
+    struct Finder<'a> {
+        column: &'a str,
+        found: bool,
+    }
+    impl VisitorMut for Finder<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Identifier(ident) = expr
+                && ident.value.eq_ignore_ascii_case(self.column)
+            {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut finder = Finder {
+        column,
+        found: false,
+    };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
+fn expr_uses_outside_aggregates(expr: &Expr, column: &str) -> bool {
+    struct Finder<'a> {
+        column: &'a str,
+        skipping: usize,
+        found: bool,
+    }
+    impl VisitorMut for Finder<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping > 0 {
+                self.skipping += 1;
+                return ControlFlow::Continue(());
+            }
+            if let Expr::Function(function) = expr
+                && function.over.is_none()
+                && super::select_rewrite::is_aggregate_name(
+                    &super::ast_helpers::function_name_last(function),
+                )
+            {
+                self.skipping = 1;
+                return ControlFlow::Continue(());
+            }
+            if let Expr::Identifier(ident) = expr
+                && ident.value.eq_ignore_ascii_case(self.column)
+            {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, _expr: &mut Expr) -> ControlFlow<()> {
+            if self.skipping > 0 {
+                self.skipping -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let mut finder = Finder {
+        column,
+        skipping: 0,
+        found: false,
+    };
+    let _ = expr.visit(&mut finder);
+    finder.found
+}
+
 /// Replace the lifted subqueries in an expression with their hidden column.
 fn substitute(expr: &mut Expr, lifts: &[Lift]) {
     let mut visitor = Substituter { lifts, skipping: 0 };
@@ -1285,10 +1907,10 @@ impl VisitorMut for OuterVisitor {
         let Expr::CompoundIdentifier(parts) = expr else {
             return ControlFlow::Continue(());
         };
-        let [qualifier, _column] = parts.as_slice() else {
+        if parts.len() < 2 {
             return ControlFlow::Continue(());
-        };
-        let qualifier = qualifier.value.to_lowercase();
+        }
+        let qualifier = parts[parts.len() - 2].value.to_lowercase();
         if !self
             .scopes
             .iter()

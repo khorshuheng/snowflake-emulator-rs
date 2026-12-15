@@ -2424,6 +2424,11 @@ async fn a_correlated_subquery_live_refuses_reports_live_error() {
         "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id) FROM corr_customers c",
         // A correlated scalar with a row limit.
         "SELECT c.id, (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id ORDER BY o.amt LIMIT 1) FROM corr_customers c",
+        // The same scalar inside CASE and COALESCE.
+        "SELECT c.id, CASE WHEN c.id=1 THEN (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id) ELSE 0 END AS x FROM corr_customers c",
+        "SELECT c.id, COALESCE((SELECT o.amt FROM corr_orders o WHERE o.cid = c.id), -1) AS x FROM corr_customers c",
+        // A correlated scalar with a row limit inside CASE.
+        "SELECT c.id, CASE WHEN c.id=1 THEN (SELECT o.amt FROM corr_orders o WHERE o.cid = c.id ORDER BY o.amt LIMIT 1) ELSE 0 END AS x FROM corr_customers c",
         // A correlated set subquery with a row limit.
         "SELECT c.id FROM corr_customers c WHERE EXISTS (SELECT 1 FROM corr_orders o WHERE o.cid = c.id LIMIT 1)",
         "SELECT c.id FROM corr_customers c WHERE c.id IN (SELECT o.cid FROM corr_orders o WHERE o.amt > c.thr LIMIT 2)",
@@ -2810,6 +2815,207 @@ async fn a_set_subquery_outside_a_filter_is_answered() {
         .await
         .expect_err("a correlated subquery with a limit");
     assert_eq!(error.code(), "002031", "{error}");
+}
+
+#[tokio::test]
+async fn a_correlated_scalar_answers_inside_case_and_coalesce() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    let cases: &[(&str, &[&[&str]])] = &[
+        (
+            "SELECT c.id, CASE WHEN c.id = 1 THEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) ELSE 0 END AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "0"], &["3", "0"]],
+        ),
+        (
+            "SELECT c.id, CASE WHEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) > 10 \
+             THEN 'hi' ELSE 'lo' END AS x FROM corr_customers c ORDER BY c.id",
+            &[&["1", "hi"], &["2", "hi"], &["3", "lo"]],
+        ),
+        (
+            "SELECT c.id, COALESCE((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), -1) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "20"], &["3", "-1"]],
+        ),
+        (
+            "SELECT c.id, COALESCE(c.thr, (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "5"], &["2", "50"], &["3", "0"]],
+        ),
+        (
+            "SELECT c.id, NVL((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), -1) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "20"], &["3", "-1"]],
+        ),
+        (
+            "SELECT c.id, IFNULL((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), -1) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "20"], &["3", "-1"]],
+        ),
+        (
+            "SELECT c.id, ZEROIFNULL((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id)) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "20"], &["3", "0"]],
+        ),
+        (
+            "SELECT c.id, COALESCE(CASE WHEN c.id = 1 \
+             THEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) END, -1) AS x \
+             FROM corr_customers c ORDER BY c.id",
+            &[&["1", "30"], &["2", "-1"], &["3", "-1"]],
+        ),
+        (
+            "SELECT SUM(CASE WHEN c.id = 1 \
+             THEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) ELSE 0 END) AS s \
+             FROM corr_customers c",
+            &[&["30"]],
+        ),
+        (
+            "SELECT SUM(COALESCE((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), 0)) AS s \
+             FROM corr_customers c",
+            &[&["50"]],
+        ),
+        (
+            "SELECT c.id FROM corr_customers c WHERE COALESCE((SELECT MAX(o.amt) \
+             FROM corr_orders o WHERE o.cid = c.id), -1) > 10 ORDER BY c.id",
+            &[&["1"], &["2"]],
+        ),
+        (
+            "SELECT c.id FROM corr_customers c GROUP BY c.id \
+             HAVING COALESCE((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), -1) > 10 \
+             ORDER BY c.id",
+            &[&["1"], &["2"]],
+        ),
+        (
+            "SELECT c.id FROM corr_customers c ORDER BY COALESCE((SELECT MAX(o.amt) \
+             FROM corr_orders o WHERE o.cid = c.id), -1), c.id",
+            &[&["3"], &["2"], &["1"]],
+        ),
+        (
+            "SELECT CASE WHEN c.id = 1 THEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) \
+             ELSE 0 END AS x, COUNT(*) AS n FROM corr_customers c GROUP BY x ORDER BY x",
+            &[&["0", "2"], &["30", "1"]],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let result = harness.exec(sql).await;
+        let expected = expected
+            .iter()
+            .map(|row| row.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_correlated_scalar_groups_by_the_outer_key_that_determines_it() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    for (sql, expected) in [
+        (
+            "SELECT c.id, CASE WHEN c.id = 1 \
+             THEN (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) ELSE 0 END AS x \
+             FROM corr_customers c GROUP BY c.id ORDER BY c.id",
+            vec![
+                vec!["1".to_string(), "30".to_string()],
+                vec!["2".to_string(), "0".to_string()],
+                vec!["3".to_string(), "0".to_string()],
+            ],
+        ),
+        (
+            "SELECT c.id, (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id) AS x \
+             FROM corr_customers c GROUP BY c.id ORDER BY c.id",
+            vec![
+                vec!["1".to_string(), "30".to_string()],
+                vec!["2".to_string(), "20".to_string()],
+                vec!["3".to_string(), String::new()],
+            ],
+        ),
+        (
+            "SELECT c.id, COALESCE((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = c.id), -1) AS x \
+             FROM corr_customers c GROUP BY c.id ORDER BY c.id",
+            vec![
+                vec!["1".to_string(), "30".to_string()],
+                vec!["2".to_string(), "20".to_string()],
+                vec!["3".to_string(), "-1".to_string()],
+            ],
+        ),
+    ] {
+        let result = harness.exec(sql).await;
+        assert_eq!(rows(&result), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_bare_outer_reference_is_qualified_before_the_lift() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    let result = harness
+        .exec("SELECT SUM((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = thr + 1)) AS s FROM corr_customers c")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["30"]]);
+
+    let result = harness
+        .exec("SELECT c.id FROM corr_customers c ORDER BY (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = thr + 1), c.id")
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["3", "1", "2"]);
+
+    let result = harness
+        .exec("SELECT (SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = thr + 1) AS m, COUNT(*) AS n FROM corr_customers c GROUP BY m ORDER BY m")
+        .await;
+    assert_eq!(
+        rows_of(&result, 1),
+        vec!["1", "2"],
+        "30 groups one row and NULL groups the other two"
+    );
+    assert_eq!(rows_of(&result, 0), vec!["30", ""]);
+
+    // A bare name an inner relation owns resolves there, not to the outer row
+    // source: `id` is the order's id, so no order has `cid = id`.
+    let result = harness
+        .exec("SELECT c.id, COALESCE((SELECT MAX(o.amt) FROM corr_orders o WHERE o.cid = id), -1) AS x FROM corr_customers c ORDER BY c.id")
+        .await;
+    assert_eq!(rows_of(&result, 1), vec!["-1", "-1", "-1"]);
+}
+
+#[tokio::test]
+async fn a_correlation_two_levels_deep_is_lifted_through_a_single_row_query() {
+    let mut harness = Harness::new().await;
+    correlated_scalar_setup(&mut harness).await;
+
+    let result = harness
+        .exec("SELECT c.id, (SELECT (SELECT MAX(x.amt) FROM corr_orders x WHERE x.cid = c.id) FROM (SELECT 1 AS y) v) AS z FROM corr_customers c ORDER BY c.id")
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1".to_string(), "30".to_string()],
+            vec!["2".to_string(), "20".to_string()],
+            vec!["3".to_string(), String::new()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_correlated_scalar_that_can_return_many_rows_is_refused_on_a_union_source() {
+    let mut harness = Harness::new().await;
+    let error = harness
+        .try_exec(
+            "WITH cust(id, thr) AS (SELECT 1, 5 UNION ALL SELECT 2, 50 UNION ALL SELECT 3, 0), \
+             ord(id, cid, amt) AS (SELECT 10, 1, 10 UNION ALL SELECT 11, 1, 30 \
+             UNION ALL SELECT 12, 2, 20 UNION ALL SELECT 13, 2, NULL) \
+             SELECT c.id, (SELECT o.amt FROM ord o WHERE o.cid = c.id) AS x \
+             FROM cust c ORDER BY c.id",
+        )
+        .await
+        .expect_err("a correlated scalar with several rows is refused");
+    assert_eq!(
+        (error.code(), error.sql_state()),
+        ("002031", "42601"),
+        "{error}"
+    );
 }
 
 /// Live needs no alias on the inline view: `sql-reference/constructs/join-lateral`
