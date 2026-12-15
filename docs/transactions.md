@@ -62,7 +62,7 @@ the other all behave as they do on a live account.
 | 6 | With AUTOCOMMIT off, an implicit transaction starts on the first **DML**, not on a query, and a new one starts after each COMMIT/ROLLBACK | M |
 | 7 | `ALTER SESSION SET AUTOCOMMIT` commits an open transaction, even when the value is unchanged | D + M |
 | 8 | A DDL statement commits an open transaction — but a **no-op** DDL (`CREATE … IF NOT EXISTS` on an existing object) does not, and leaves the transaction open | D (`most DDL`) + M |
-| 9 | Which DDL commits is per statement: `CREATE/DROP/ALTER TABLE`, `CREATE/DROP VIEW`, `CREATE TEMPORARY TABLE`, `DROP STAGE`, `DROP SCHEMA` do; `CREATE STAGE`, `ALTER STAGE`, `CREATE FILE FORMAT`, `CREATE SCHEMA` do not | M |
+| 9 | Which DDL commits is per statement: `CREATE/DROP/ALTER TABLE`, `CREATE/DROP VIEW`, `CREATE/DROP SEQUENCE`, `CREATE TEMPORARY TABLE`, `DROP STAGE`, `DROP SCHEMA` do; `CREATE STAGE`, `ALTER STAGE`, `CREATE FILE FORMAT`, `CREATE SCHEMA` do not | M (sequences: D) |
 | 10 | `USE …`, `SET`, `ALTER SESSION SET <other>`, `SHOW`, `DESCRIBE`, `LIST`, `EXPLAIN` do not commit | M |
 | 11 | A failed statement undoes only its own changes; the transaction stays open and can still be committed | D + M |
 | 12 | `TRANSACTION_ABORT_ON_ERROR = TRUE`: a failed statement aborts the transaction, and every statement then fails `000624 (57014)` until COMMIT/ROLLBACK | D + M |
@@ -127,9 +127,10 @@ scope: the emulator has no `CALL`.
 - Which DDL commits the open transaction is measured except for `CREATE
   DATABASE`, which the test account has no privilege to run: it is treated like
   `CREATE SCHEMA` (no commit), and that cell is inferred rather than verified.
-  Both measured no-ops — `DROP … IF EXISTS` of a missing table and
-  `ADD COLUMN IF NOT EXISTS` of an existing column — do commit, as the
-  implementation had it.
+  `CREATE`/`DROP SEQUENCE` follow the same documented DDL-commit rule without a
+  separate live measurement. Both measured no-ops — `DROP … IF EXISTS` of a
+  missing table and `ADD COLUMN IF NOT EXISTS` of an existing column — do commit,
+  as the implementation had it.
 - `SET AUTOCOMMIT = <value>` reaches the same parameter as `ALTER SESSION SET
   AUTOCOMMIT` here (a live account's `SET` would create a variable instead), so it
   commits an open transaction exactly as `ALTER SESSION` does. `SHOW PARAMETERS`

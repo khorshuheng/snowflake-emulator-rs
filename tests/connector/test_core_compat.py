@@ -285,6 +285,14 @@ def test_show_sequences_cursor_description(connection):
     assert row[6:] == ("EMULATOR_USER", "", "NO")
 
 
+def test_sequences_work_in_a_multi_statement_request(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1; CREATE OR REPLACE SEQUENCE WIRE_MULTI_SEQ", num_statements=2)
+    cursor.execute("SELECT 2; SHOW SEQUENCES LIKE 'WIRE_MULTI_SEQ'", num_statements=2)
+    assert [row[1] for row in cursor.fetchall()] == ["WIRE_MULTI_SEQ"]
+    cursor.execute("SELECT WIRE_MULTI_SEQ.NEXTVAL; DROP SEQUENCE WIRE_MULTI_SEQ", num_statements=2)
+
+
 def test_information_schema_is_read_only(connection):
     cursor = connection.cursor()
     with pytest.raises(snowflake.connector.errors.ProgrammingError):

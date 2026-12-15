@@ -2141,3 +2141,189 @@ async fn sequence_if_not_exists_keeps_the_counter_and_or_replace_resets_it() {
         [["100"]]
     );
 }
+
+#[tokio::test]
+async fn sequence_creation_requires_existing_database_and_schema() {
+    let mut harness = Harness::new().await;
+    let error = harness
+        .try_exec("CREATE SEQUENCE NOSUCH_DB.NOSUCH_SCHEMA.S")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002003", "{error}");
+    assert!(
+        error.to_string().to_uppercase().contains("NOSUCH_DB"),
+        "{error}"
+    );
+    assert!(
+        !harness
+            .catalog()
+            .database_names()
+            .await
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("NOSUCH_DB")),
+        "the missing database was created"
+    );
+
+    let error = harness
+        .try_exec("CREATE SEQUENCE NOSUCH_SCHEMA.S")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002003", "{error}");
+    assert!(
+        error.to_string().to_uppercase().contains("NOSUCH_SCHEMA"),
+        "{error}"
+    );
+    assert!(
+        harness
+            .catalog()
+            .schema_names("EMULATOR_DB")
+            .await
+            .iter()
+            .all(|name| name != "nosuch_schema")
+    );
+}
+
+#[tokio::test]
+async fn sequences_work_inside_multi_statement_requests() {
+    let mut harness = Harness::new().await;
+    let result = harness
+        .exec("CREATE SEQUENCE multi_seq; SELECT multi_seq.NEXTVAL AS n")
+        .await;
+    assert_eq!(cells(&result), [["1"]]);
+
+    let result = harness
+        .exec(
+            "SELECT 1 AS x; CREATE SEQUENCE multi_seq2; \
+             SELECT multi_seq2.NEXTVAL AS n, multi_seq.NEXTVAL AS m",
+        )
+        .await;
+    assert_eq!(cells(&result), [["1", "2"]]);
+
+    let shown = harness
+        .exec("SELECT 1 AS x; SHOW SEQUENCES LIKE 'MULTI_SEQ2'")
+        .await;
+    assert_eq!(cells(&shown)[0][1], "MULTI_SEQ2");
+
+    harness
+        .exec("SELECT 1 AS x; DROP SEQUENCE multi_seq2")
+        .await;
+    assert!(
+        harness
+            .catalog()
+            .sequence_definition("EMULATOR_DB", "PUBLIC", "MULTI_SEQ2")
+            .is_none()
+    );
+    assert_eq!(
+        cells(
+            &harness
+                .exec("SELECT 1 AS x; DROP SEQUENCE IF EXISTS multi_seq2; SELECT 2 AS y")
+                .await
+        ),
+        [["2"]]
+    );
+}
+
+#[tokio::test]
+async fn sequence_names_resolve_by_exact_spelling() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE \"MiXeD_Seq\"").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT \"MiXeD_Seq\".NEXTVAL").await),
+        [["1"]]
+    );
+    let error = harness
+        .try_exec("SELECT MIXED_SEQ.NEXTVAL")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "002003", "{error}");
+
+    // An unquoted spelling is a distinct object, not a second name for the
+    // quoted one.
+    harness.exec("CREATE SEQUENCE MIXED_SEQ").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT MIXED_SEQ.NEXTVAL").await),
+        [["1"]]
+    );
+    assert_eq!(
+        cells(&harness.exec("SELECT \"MiXeD_Seq\".NEXTVAL").await),
+        [["2"]]
+    );
+    let named: Vec<String> = cells(&harness.exec("SHOW SEQUENCES").await)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    assert!(named.contains(&"MiXeD_Seq".to_string()), "{named:?}");
+    assert!(named.contains(&"MIXED_SEQ".to_string()), "{named:?}");
+
+    let mut restarted = harness.restart().await;
+    assert_eq!(
+        cells(&restarted.exec("SELECT \"MiXeD_Seq\".NEXTVAL").await),
+        [["3"]]
+    );
+    assert_eq!(
+        cells(&restarted.exec("SELECT MIXED_SEQ.NEXTVAL").await),
+        [["2"]]
+    );
+    restarted.exec("DROP SEQUENCE MIXED_SEQ").await;
+    assert!(
+        restarted
+            .catalog()
+            .sequence_definition("EMULATOR_DB", "PUBLIC", "MiXeD_Seq")
+            .is_some()
+    );
+    assert!(
+        restarted
+            .catalog()
+            .sequence_definition("EMULATOR_DB", "PUBLIC", "MIXED_SEQ")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn inner_relation_alias_does_not_shadow_outer_sequence() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE SEQUENCE shadow_seq").await;
+    let result = harness
+        .exec(
+            "SELECT shadow_seq.NEXTVAL FROM (SELECT 1 AS x) AS t \
+             WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) AS shadow_seq)",
+        )
+        .await;
+    assert_eq!(cells(&result), [["1"]]);
+}
+
+#[tokio::test]
+async fn sequence_ddl_commits_the_open_transaction() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE tx_table (i INT)").await;
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO tx_table VALUES (1)").await;
+    harness.exec("CREATE SEQUENCE tx_seq").await;
+    harness.exec("ROLLBACK").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT COUNT(*) FROM tx_table").await),
+        [["1"]],
+        "CREATE SEQUENCE committed the open transaction"
+    );
+
+    // A no-op IF NOT EXISTS keeps the transaction open.
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO tx_table VALUES (2)").await;
+    harness.exec("CREATE SEQUENCE IF NOT EXISTS tx_seq").await;
+    harness.exec("ROLLBACK").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT COUNT(*) FROM tx_table").await),
+        [["1"]],
+        "the no-op did not commit the insert"
+    );
+
+    harness.exec("BEGIN").await;
+    harness.exec("INSERT INTO tx_table VALUES (3)").await;
+    harness.exec("DROP SEQUENCE tx_seq").await;
+    harness.exec("ROLLBACK").await;
+    assert_eq!(
+        cells(&harness.exec("SELECT COUNT(*) FROM tx_table").await),
+        [["2"]],
+        "DROP SEQUENCE committed the open transaction"
+    );
+}

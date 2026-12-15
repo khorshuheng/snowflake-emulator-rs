@@ -270,6 +270,10 @@ pub(crate) struct StatementText {
     /// `source_text` has since named: `CREATE TABLE … AS` and `CREATE VIEW` need
     /// the names and demand them.
     source_named: bool,
+    /// A sequence statement read from the text instead of parsed into an AST.
+    /// The placeholder statement in the parallel `statements` slot is skipped by
+    /// the statement pipeline; `run_piece` executes this piece directly.
+    sequence: Option<sequence::SequencePiece>,
 }
 
 pub struct ExecuteRequest<'a> {
@@ -478,26 +482,6 @@ impl Engine {
                 .execute_function_command(session, command, request.sql)
                 .await;
         }
-        // `CREATE`/`DROP`/`SHOW`/`ALTER`/`DESCRIBE SEQUENCE` are read from the
-        // statement text: the grammar lacks Snowflake's clauses and `sqlparser`
-        // has no `SHOW SEQUENCES` node.
-        if let Some(command) = sequence::classify(request.sql) {
-            if request.describe_only {
-                return Ok(QueryResult::empty(
-                    Uuid::new_v4().to_string(),
-                    match command {
-                        sequence::SequenceCommand::Create => StatementKind::CreateSequence,
-                        sequence::SequenceCommand::Drop => StatementKind::DropSequence,
-                        sequence::SequenceCommand::Show => StatementKind::Show,
-                        sequence::SequenceCommand::Describe => StatementKind::Describe,
-                        sequence::SequenceCommand::Alter => StatementKind::Unknown,
-                    },
-                ));
-            }
-            return self
-                .execute_sequence_command(session, command, request.sql)
-                .await;
-        }
         // `CREATE`/`DROP`/`SHOW FILE FORMATS` have no `sqlparser` grammar either.
         if let Some(command) = file_format::classify(request.sql) {
             if request.describe_only {
@@ -589,6 +573,26 @@ impl Engine {
             // The text as written, before the parse fixes below: `CREATE RECURSIVE
             // VIEW` loses its keyword there, and the flag has to be recovered.
             let written = piece.clone();
+            // `CREATE`/`DROP`/`SHOW`/`ALTER`/`DESCRIBE SEQUENCE` are read from the
+            // statement text: the grammar lacks Snowflake's clauses and
+            // `sqlparser` has no `SHOW SEQUENCES` node. This runs per piece, so a
+            // sequence statement also works mid-request and in a transaction.
+            if let Some(command) = sequence::classify(piece) {
+                let sql = sent
+                    .as_ref()
+                    .and_then(|sent| sent.get(piece_index))
+                    .cloned()
+                    .unwrap_or_else(|| piece.clone());
+                statements.push(Statement::ShowVariable {
+                    variable: vec![Ident::new("SEQUENCE")],
+                });
+                texts.push(StatementText {
+                    sequence: Some(sequence::SequencePiece { command, sql }),
+                    ..Default::default()
+                });
+                piece_ranges.push((start, statements.len(), None));
+                continue;
+            }
             // `UNSET <variable>` has no `sqlparser` grammar (Snowflake's `UNSET`
             // drops a session variable, Postgres' resets a parameter), so it is
             // recognised from the statement text and becomes the engine-internal
@@ -708,6 +712,7 @@ impl Engine {
                     } else {
                         None
                     },
+                    sequence: None,
                 });
                 statements.push(statement);
             }
@@ -910,21 +915,30 @@ impl Engine {
         // itself, which quotes storage keys on purpose (`ALTER TABLE`'s rebuild
         // copies into `"db"."schema"."key"`).
         if !internal_execution() {
-            for statement in statements.iter() {
+            for (index, statement) in statements.iter().enumerate() {
+                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                    continue;
+                }
                 casing::validate(session, statement).await?;
             }
             // Two objects whose names fold onto one key are told apart by the
             // spelling, which the planner cannot see: a relation whose spelling
             // reaches a collision key is pointed at that key here, before any
             // rewrite mints SQL from it.
-            for statement in statements.iter_mut() {
+            for (index, statement) in statements.iter_mut().enumerate() {
+                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                    continue;
+                }
                 casing::rewrite_colliding_relations(session, statement);
             }
             // A column reference carries the spelling its column was created
             // under, and the plan names the column by its key: the resolver
             // points a reference at that key and refuses a spelling that reaches
             // none (`casing::resolve_column_spellings`).
-            for statement in statements.iter_mut() {
+            for (index, statement) in statements.iter_mut().enumerate() {
+                if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                    continue;
+                }
                 casing::resolve_column_spellings(session, statement).await?;
             }
         }
@@ -934,7 +948,10 @@ impl Engine {
         // the way the table stores it (`sql-reference/identifiers-syntax`), so a
         // quoted spelling the text pass produced never reaches them. DDL is left
         // alone: a quoted object name is reported as written.
-        for statement in statements.iter_mut() {
+        for (index, statement) in statements.iter_mut().enumerate() {
+            if texts.get(index).is_some_and(|text| text.sequence.is_some()) {
+                continue;
+            }
             if matches!(
                 statement,
                 Statement::Insert(_)
@@ -967,6 +984,21 @@ impl Engine {
             }
         }
         for (offset, statement) in statements.iter_mut().enumerate() {
+            let default_text = StatementText::default();
+            let text = texts.get(offset).unwrap_or(&default_text);
+            if let Some(piece) = &text.sequence {
+                let result = if request.describe_only {
+                    QueryResult::empty(
+                        Uuid::new_v4().to_string(),
+                        sequence::statement_kind(piece.command),
+                    )
+                } else {
+                    self.execute_sequence_command(session, piece.command, &piece.sql)
+                        .await?
+                };
+                results.push(result);
+                continue;
+            }
             // `$<name>` becomes its value here, not once for the whole request: a
             // `SET` earlier in the same request has to be visible to the
             // statements that follow it, exactly as it would be in two requests.
@@ -977,8 +1009,6 @@ impl Engine {
             // after the substitution, so a value the substitution inserts (a
             // `TIMESTAMP_NTZ` cast, for example) is normalised like a written one.
             num_rewrite::rewrite_statement(statement)?;
-            let default_text = StatementText::default();
-            let text = texts.get(offset).unwrap_or(&default_text);
             let _locks = if request.describe_only {
                 TableLocks::None
             } else {
