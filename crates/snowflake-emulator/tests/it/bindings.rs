@@ -245,3 +245,149 @@ async fn a_typed_timestamp_tz_bind_keeps_its_instant_and_offset() {
         ]]
     );
 }
+
+/// An UPDATE on a table with a TIMESTAMP_TZ column rewrites the assignment, but
+/// bindings left in the predicate must still reach the planner at their original
+/// positions.
+#[tokio::test]
+async fn update_on_a_tz_table_keeps_predicate_bindings() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_update (id INTEGER, n INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    harness
+        .exec("INSERT INTO tz_update VALUES (1, 10, '2024-01-01 10:00:00 +0100')")
+        .await;
+
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "20"},
+        "2": {"type": "FIXED", "value": "1"}
+    });
+    harness
+        .try_exec_bound("UPDATE tz_update SET n = ? WHERE id = ?", &bindings)
+        .await
+        .expect("non-TZ column update on a TZ table");
+    assert_eq!(
+        rows(&harness.exec("SELECT n FROM tz_update WHERE id = 1").await),
+        vec![vec!["20".to_string()]]
+    );
+
+    let bindings = serde_json::json!({ "1": {"type": "FIXED", "value": "1"} });
+    harness
+        .try_exec_bound(
+            "UPDATE tz_update SET ts = '2024-01-02 10:00:00 +0200' WHERE id = ?",
+            &bindings,
+        )
+        .await
+        .expect("literal TZ assignment keeps the predicate bind");
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') FROM tz_update WHERE id = 1")
+                .await
+        ),
+        vec![vec!["2024-01-02 10:00:00 +0200".to_string()]]
+    );
+}
+
+/// A placeholder inside a larger assignment or value expression is left for the
+/// query planner; the bindings it still needs must not be dropped.
+#[tokio::test]
+async fn a_tz_insert_keeps_a_binding_inside_an_expression() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_expr (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    let bindings = serde_json::json!({ "1": {"type": "FIXED", "value": "1"} });
+    harness
+        .try_exec_bound(
+            "INSERT INTO tz_expr VALUES (? + 1, '2024-01-01 10:00:00 +0100')",
+            &bindings,
+        )
+        .await
+        .expect("nested bind in a TZ insert");
+    let bindings = serde_json::json!({ "1": {"type": "FIXED", "value": "-3"} });
+    harness
+        .try_exec_bound(
+            "INSERT INTO tz_expr VALUES (ABS(?), '2024-01-02 10:00:00 +0100')",
+            &bindings,
+        )
+        .await
+        .expect("function-wrapped bind in a TZ insert");
+    assert_eq!(
+        rows(&harness.exec("SELECT id FROM tz_expr ORDER BY id").await),
+        vec![vec!["2".to_string()], vec!["3".to_string()]]
+    );
+}
+
+/// A DATE bind beside a TIMESTAMP_TZ column is converted from its wire epoch
+/// milliseconds to a date the write path recognises.
+#[tokio::test]
+async fn a_tz_insert_converts_a_date_bind() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE mixed_tz (id INTEGER, ts TIMESTAMP_TZ, d DATE)")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": "1"},
+        "2": {"type": "TIMESTAMP_TZ", "value": "1704067200000000000 1500"},
+        "3": {"type": "DATE", "value": "1704153600000"}
+    });
+    harness
+        .try_exec_bound("INSERT INTO mixed_tz VALUES (?, ?, ?)", &bindings)
+        .await
+        .expect("DATE plus TIMESTAMP_TZ binds");
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM'), TO_VARCHAR(d, 'YYYY-MM-DD') \
+                     FROM mixed_tz WHERE id = 1"
+                )
+                .await
+        ),
+        vec![vec![
+            "2024-01-01 01:00:00 +0100".to_string(),
+            "2024-01-02".to_string()
+        ]]
+    );
+}
+
+/// Batch bindings into a table with a TIMESTAMP_TZ column execute one row at a
+/// time instead of the TZ rewrite rejecting the batch cursor.
+#[tokio::test]
+async fn a_tz_batch_insert_executes_each_row() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_batch (id INTEGER, ts TIMESTAMP_TZ)")
+        .await;
+    let bindings = serde_json::json!({
+        "1": {"type": "FIXED", "value": ["10", "11"]},
+        "2": {"type": "TEXT", "value": [
+            "2024-01-01 10:00:00 +0100",
+            "2024-01-02 10:00:00 +0200"
+        ]}
+    });
+    harness
+        .try_exec_bound("INSERT INTO tz_batch VALUES (?, ?)", &bindings)
+        .await
+        .expect("batch insert into a TZ table");
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT id, TO_VARCHAR(ts, 'YYYY-MM-DD HH24:MI:SS TZHTZM') \
+                     FROM tz_batch ORDER BY id"
+                )
+                .await
+        ),
+        vec![
+            vec!["10".to_string(), "2024-01-01 10:00:00 +0100".to_string()],
+            vec!["11".to_string(), "2024-01-02 10:00:00 +0200".to_string()]
+        ]
+    );
+}

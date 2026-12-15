@@ -339,6 +339,19 @@ pub fn named_params(entries: &[(String, BindEntry)]) -> Result<ParamValues, Emul
     Ok(ParamValues::from(values))
 }
 
+/// Re-encode positional bind entries in the wire shape the request used, so a
+/// rewrite that consumed some entries can hand the rest to the next planner.
+pub fn encode_positional_bindings(entries: &[BindEntry]) -> Value {
+    let mut bindings = serde_json::Map::new();
+    for (index, entry) in entries.iter().enumerate() {
+        bindings.insert(
+            (index + 1).to_string(),
+            serde_json::json!({ "type": entry.type_name, "value": entry.value }),
+        );
+    }
+    Value::Object(bindings)
+}
+
 fn to_scalar(entry: &BindEntry) -> Result<ScalarValue, EmulatorError> {
     if entry.value.is_null() {
         return Ok(ScalarValue::Null);

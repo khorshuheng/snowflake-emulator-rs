@@ -15,8 +15,17 @@ impl Engine {
         // over the assignments, so they have to run for `UPDATE … FROM` too:
         // that path writes through the Delta provider as well.
         let converted = insert_rewrite::coerce_update_values(self, session, &mut update).await?;
-        let tz_rewritten =
-            insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings).await?;
+        let remaining_bindings =
+            insert_rewrite::rewrite_update_tz(self, session, &mut update, request.bindings)
+                .await?
+                .remaining_bindings;
+        let request = ExecuteRequest {
+            sql: request.sql,
+            bindings: remaining_bindings.as_ref(),
+            describe_only: request.describe_only,
+            multi_statement_count: request.multi_statement_count,
+            timezone: request.timezone.clone(),
+        };
         let ntz_rewritten = insert_rewrite::rewrite_update_ntz(self, session, &mut update).await?;
         // After the conversion, which turns a semi-structured value into the
         // `TO_TIMESTAMP_TZ` call the offset plumbing splits; the binary rewrite
@@ -45,31 +54,19 @@ impl Engine {
             .as_ref()
             .is_some_and(correlated_rewrite::contains_subquery);
         if update.from.is_some() || assigns_from_a_subquery || selects_through_a_subquery {
-            return Box::pin(self.execute_update_from(session, &update, request)).await;
+            return Box::pin(self.execute_update_from(session, &update, &request)).await;
         }
         self.rewrite_update_functions(session, &mut update).await?;
         let statement = Statement::Update(update);
-        if tz_rewritten {
-            let request = ExecuteRequest {
-                sql: "",
-                bindings: None,
-                describe_only: request.describe_only,
-                multi_statement_count: request.multi_statement_count,
-                timezone: request.timezone.clone(),
-            };
-            self.execute_query(session, &statement, StatementKind::Update, &request)
-                .await
-        } else {
-            let _ = (
-                binary_rewritten,
-                variant_rewritten,
-                converted,
-                ntz_rewritten,
-                length_guarded,
-            );
-            self.execute_query(session, &statement, StatementKind::Update, request)
-                .await
-        }
+        let _ = (
+            binary_rewritten,
+            variant_rewritten,
+            converted,
+            ntz_rewritten,
+            length_guarded,
+        );
+        self.execute_query(session, &statement, StatementKind::Update, &request)
+            .await
     }
 
     /// Execute the documented `UPDATE … FROM` form one matched row at a time.
