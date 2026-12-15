@@ -375,6 +375,19 @@ pub fn inline_typed_placeholders<T: VisitMut>(
     }
 }
 
+/// Parse a typed `TIMESTAMP_TZ` payload (`<epoch nanos> <encoded offset>`) and
+/// validate the encoded offset against the real timezone range.
+pub fn timestamp_tz_parts(text: &str) -> Option<(i64, i32)> {
+    let (nanos, encoded) = text.split_once(' ')?;
+    let nanos = nanos.parse::<i64>().ok()?;
+    let encoded = encoded.parse::<i64>().ok()?;
+    let offset = i32::try_from(encoded.checked_sub(1440)?).ok()?;
+    if !(-14 * 60..=14 * 60).contains(&offset) {
+        return None;
+    }
+    Some((nanos, offset))
+}
+
 fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorError> {
     if entry.type_name == "TIMESTAMP_LTZ" {
         return timestamp_ltz_expression(entry);
@@ -396,20 +409,9 @@ fn timestamp_tz_expression(entry: &BindEntry) -> Result<Option<Expr>, EmulatorEr
         }));
     }
     let text = value_as_string(&entry.value);
-    let (nanos, encoded) = text
-        .split_once(' ')
-        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-    let nanos = nanos
-        .parse::<i64>()
-        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-    let encoded = encoded
-        .parse::<i64>()
-        .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
+    let (nanos, offset_minutes) =
+        timestamp_tz_parts(&text).ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let micros = nanos.div_euclid(1_000);
-    let offset_minutes = encoded
-        .checked_sub(1440)
-        .and_then(|offset| i32::try_from(offset).ok())
-        .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
     let instant = DateTime::from_timestamp_micros(micros).unwrap_or_default();
     let local = instant + Duration::minutes(i64::from(offset_minutes));
     let sign = if offset_minutes < 0 { '-' } else { '+' };
@@ -784,19 +786,9 @@ fn timestamp_scalar(type_name: &str, value: &Value) -> Result<ScalarValue, Emula
         None
     };
     let nanos = if type_name == "TIMESTAMP_TZ" {
-        let (nanos, encoded) = text
-            .split_once(' ')
-            .ok_or_else(|| bind_value_error(type_name, value))?;
-        let nanos = nanos
-            .parse::<i64>()
-            .map_err(|_| bind_value_error(type_name, value))?;
-        let encoded = encoded
-            .parse::<i64>()
-            .map_err(|_| bind_value_error(type_name, value))?;
-        if i32::try_from(encoded.checked_sub(1440).unwrap_or(i64::MAX)).is_err() {
-            return Err(bind_value_error(type_name, value));
-        }
-        nanos
+        timestamp_tz_parts(&text)
+            .map(|(nanos, _)| nanos)
+            .ok_or_else(|| bind_value_error(type_name, value))?
     } else {
         text.parse::<i64>()
             .map_err(|_| bind_value_error(type_name, value))?

@@ -1077,3 +1077,28 @@ async fn non_finite_real_binds_work_in_tz_table_inserts() {
     assert_eq!(values[1], values[4]);
     assert_eq!(values[2], values[5]);
 }
+
+/// A typed TIMESTAMP_TZ bind whose encoded offset is not a real timezone offset
+/// is a bind-value error, not a later temporal parse failure.
+#[tokio::test]
+async fn out_of_range_timestamp_tz_offsets_are_bind_errors() {
+    let mut harness = Harness::new().await;
+    for value in ["1704067200000000000 999999", "1704067200000000000 -999999"] {
+        let bindings = serde_json::json!({
+            "1": {"type": "TIMESTAMP_TZ", "value": value}
+        });
+        let error = harness
+            .try_exec_bound("SELECT ?", &bindings)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{value} must be rejected"));
+        assert_eq!(error.code(), "100037", "{value}: {error}");
+        assert_eq!(error.sql_state(), "22018", "{value}: {error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("TIMESTAMP_TZ value '{value}'")),
+            "{value}: {error}"
+        );
+    }
+}

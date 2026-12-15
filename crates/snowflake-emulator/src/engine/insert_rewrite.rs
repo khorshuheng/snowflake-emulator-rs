@@ -1533,10 +1533,7 @@ fn timestamp_bind_text(text: &str) -> Option<String> {
 }
 
 fn timestamp_tz_bind_text(text: &str) -> Option<String> {
-    let (nanos, encoded) = text.split_once(' ')?;
-    let nanos = nanos.parse::<i64>().ok()?;
-    let encoded = encoded.parse::<i64>().ok()?;
-    let offset_minutes = i32::try_from(encoded.checked_sub(1440)?).ok()?;
+    let (nanos, offset_minutes) = crate::engine::bindings::timestamp_tz_parts(text)?;
     let micros = nanos.div_euclid(1_000);
     let instant = DateTime::from_timestamp_micros(micros)?;
     let local = instant + chrono::Duration::minutes(i64::from(offset_minutes));
@@ -1596,18 +1593,7 @@ fn tz_parts_from_bind(entry: &BindEntry, session: &Session) -> Result<(Expr, Exp
         .unwrap_or_else(|| entry.value.to_string());
     match entry.type_name.as_str() {
         "TIMESTAMP_TZ" => {
-            let (nanos, encoded) = text
-                .split_once(' ')
-                .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let nanos = nanos
-                .parse::<i64>()
-                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let encoded = encoded
-                .parse::<i64>()
-                .map_err(|_| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
-            let offset = encoded
-                .checked_sub(1440)
-                .and_then(|offset| i32::try_from(offset).ok())
+            let (nanos, offset) = crate::engine::bindings::timestamp_tz_parts(&text)
                 .ok_or_else(|| bind_value_error("TIMESTAMP_TZ", &entry.value))?;
             Ok((
                 instant_literal(nanos.div_euclid(1_000)),
