@@ -18,7 +18,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::ast_helpers;
 use crate::error::EmulatorError;
-use crate::model::types::{parse_temporal_precision, validate_text_length};
+use crate::model::types::{MAX_PRECISION, parse_temporal_precision, validate_text_length};
 
 pub fn validate_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     let mut validator = CastTargetValidator { error: None };
@@ -160,6 +160,25 @@ fn rewrite_expr(expr: &Expr) -> Option<Expr> {
                 _ => Some(conversion),
             }
         }
+        // Snowflake's integer family is `NUMBER(38,0)`, so a cast to any of its
+        // aliases is a 38-digit fixed-point conversion: Arrow's native integer
+        // casts truncate a fraction and stop at 8/16/32/64-bit bounds.
+        Expr::Cast {
+            kind,
+            expr: inner,
+            data_type,
+            format,
+            array,
+        } if is_integer_cast(data_type) => Some(Expr::Cast {
+            kind: kind.clone(),
+            expr: inner.clone(),
+            data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(
+                u64::from(MAX_PRECISION),
+                0,
+            )),
+            format: format.clone(),
+            array: *array,
+        }),
         // Snowflake's FLOAT is IEEE 754 double precision, whatever the spelling
         // (`FLOAT`, `FLOAT4`, `FLOAT8`, `REAL`, `DOUBLE PRECISION`); DataFusion
         // plans a bare `FLOAT` keyword as `Float32`, which loses digits
@@ -281,6 +300,30 @@ fn binary_cast_length(data_type: &DataType) -> Option<Option<u64>> {
     }
 }
 
+/// A cast target in Snowflake's integer family (`NUMBER(38,0)`).
+fn is_integer_cast(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::TinyInt(_)
+        | DataType::SmallInt(_)
+        | DataType::MediumInt(_)
+        | DataType::Int(_)
+        | DataType::Integer(_)
+        | DataType::BigInt(_) => true,
+        DataType::Custom(name, _) => {
+            name.0
+                .last()
+                .and_then(|part| part.as_ident())
+                .is_some_and(|ident| {
+                    matches!(
+                        ident.value.to_ascii_uppercase().as_str(),
+                        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 /// A cast target Snowflake types as FLOAT (64-bit).
 fn is_float_cast(data_type: &DataType) -> bool {
     match data_type {
@@ -364,9 +407,6 @@ fn planable_type(data_type: &DataType) -> Option<DataType> {
             let (precision, scale) = number_arguments(arguments)?;
             DataType::Decimal(ExactNumberInfo::PrecisionAndScale(precision, scale))
         }
-        // Snowflake's integer family is `NUMBER(38, 0)`; Arrow integers keep the
-        // wire type honest and are what comparisons and arithmetic expect.
-        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => DataType::BigInt(None),
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
             DataType::Double(ExactNumberInfo::None)
         }
@@ -501,11 +541,11 @@ mod tests {
     #[test]
     fn names_the_parser_leaves_as_custom_are_mapped() {
         // Only these reach the planner as `DataType::Custom`; everything else
-        // (`STRING`, `INT`, `DOUBLE`, `NUMERIC`, `DATETIME`, …) is already a
-        // known type and is left alone.
+        // (`STRING`, `DOUBLE`, `NUMERIC`, `DATETIME`, …) is already a known type
+        // and is left to its own mapping.
         assert_eq!(
             rewrite("SELECT CAST(a AS BYTEINT) FROM t"),
-            "SELECT CAST(a AS BIGINT) FROM t"
+            "SELECT CAST(a AS DECIMAL(38,0)) FROM t"
         );
         assert_eq!(
             rewrite("SELECT CAST(a AS VARCHAR2(10)) FROM t"),
@@ -526,11 +566,19 @@ mod tests {
     }
 
     #[test]
+    fn integer_alias_casts_are_number_38_0() {
+        for alias in ["INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT"] {
+            assert_eq!(
+                rewrite(&format!("SELECT CAST(a AS {alias}) FROM t")),
+                "SELECT CAST(a AS DECIMAL(38,0)) FROM t",
+                "{alias}"
+            );
+        }
+    }
+
+    #[test]
     fn types_the_parser_already_knows_are_not_touched() {
-        for sql in [
-            "SELECT CAST(a AS INT) FROM t",
-            "SELECT CAST(a AS NUMERIC(10,3)) FROM t",
-        ] {
+        for sql in ["SELECT CAST(a AS NUMERIC(10,3)) FROM t"] {
             assert_eq!(rewrite(sql), sql);
         }
         // Text is the one type that is rewritten: a FLOAT has to render with
@@ -611,7 +659,6 @@ mod tests {
         for sql in [
             "SELECT CAST(a AS VARCHAR) FROM t",
             "SELECT CAST(a AS DECIMAL(5,2)) FROM t",
-            "SELECT CAST(a AS BIGINT) FROM t",
         ] {
             let rewritten = rewrite(sql);
             assert!(

@@ -1376,12 +1376,53 @@ const NUMBER_CASTS_CASES: &[(&str, &str)] = &[
     ("SELECT TO_NUMBER('1.5', 6, 2)", "1.5"),
     ("SELECT CAST(2.5 AS NUMBER(38))", "3"),
     ("SELECT CAST(1 AS BYTEINT)", "1"),
+    ("SELECT 1.5::INT", "2"),
+    ("SELECT 2.5::INT", "3"),
+    ("SELECT -2.5::INT", "-3"),
+    ("SELECT 1.6::INT", "2"),
+    ("SELECT -1.6::INT", "-2"),
+    ("SELECT 123456789123::INT", "123456789123"),
+    ("SELECT 9999999999::NUMBER(38,0)::INT", "9999999999"),
 ];
 
 #[tokio::test]
 async fn number_casts() {
     let mut harness = harness().await;
     check(&mut harness, NUMBER_CASTS_CASES).await;
+}
+
+#[tokio::test]
+async fn integer_alias_casts_are_number_38_0() {
+    // Every integer alias is Snowflake's NUMBER(38,0), not Arrow's narrower
+    // Int8/16/32/64: the cast accepts a value past i64 and keeps the declared
+    // type and scale.
+    let mut harness = harness().await;
+    for alias in ["INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT"] {
+        let sql = format!("SELECT 12345678912345678901::{alias} AS n");
+        let result = harness.exec(&sql).await;
+        let column = &result.columns[0];
+        assert_eq!(column.wire_type, "fixed", "{sql}: {column:?}");
+        assert_eq!(column.precision, Some(38), "{sql}: {column:?}");
+        assert_eq!(column.scale, 0, "{sql}: {column:?}");
+        assert_eq!(rows(&result)[0][0], "12345678912345678901", "{sql}");
+    }
+    // A fractional numeric column rounds half away from zero, like the string
+    // cast path already does.
+    harness
+        .exec("CREATE OR REPLACE TABLE halves (d DECIMAL(10,2), f FLOAT)")
+        .await;
+    harness
+        .exec("INSERT INTO halves VALUES (1.5, 1.5), (2.5, 2.5), (-2.5, -2.5)")
+        .await;
+    for column in ["d", "f"] {
+        let sql = format!("SELECT {column}::INT FROM halves ORDER BY {column}");
+        let result = harness.exec(&sql).await;
+        let values: Vec<String> = rows(&result)
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+        assert_eq!(values, vec!["-3", "2", "3"], "{sql}");
+    }
 }
 
 /// `test_to_char_of_a_cast_decimal` from `test_string_functions.py`.
