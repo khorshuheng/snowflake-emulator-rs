@@ -1,6 +1,9 @@
 //! Statement handlers for INSERT: the value checks, defaults, identity reservations, and the statement shapes that copy rows.
 
-use super::bindings::{DecodedBindings, decode_bindings, encode_positional_bindings};
+use super::bindings::{
+    DecodedBindings, array_bind_unsupported_error, decode_bindings, encode_positional_bindings,
+    insert_supports_array_bind,
+};
 use super::str_lex;
 use super::*;
 
@@ -11,7 +14,11 @@ impl Engine {
         insert: &datafusion::sql::sqlparser::ast::Insert,
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
+        let array_bind_supported = insert_supports_array_bind(insert);
         if let DecodedBindings::Batch(rows) = decode_bindings(request.bindings)? {
+            if !array_bind_supported {
+                return Err(array_bind_unsupported_error());
+            }
             let mut total = 0u64;
             let mut number_of_binds = 0;
             let mut first = true;
@@ -37,6 +44,7 @@ impl Engine {
                 vec![total],
             );
             result.number_of_binds = number_of_binds;
+            result.array_bind_supported = true;
             return Ok(result);
         }
 
@@ -56,11 +64,17 @@ impl Engine {
                 multi_statement_count: request.multi_statement_count,
                 timezone: request.timezone.clone(),
             };
-            self.execute_query(session, &statement, StatementKind::Insert, &request)
-                .await
+            let mut result = self
+                .execute_query(session, &statement, StatementKind::Insert, &request)
+                .await?;
+            result.array_bind_supported = array_bind_supported;
+            Ok(result)
         } else {
-            self.execute_query(session, &statement, StatementKind::Insert, request)
-                .await
+            let mut result = self
+                .execute_query(session, &statement, StatementKind::Insert, request)
+                .await?;
+            result.array_bind_supported = array_bind_supported;
+            Ok(result)
         }
     }
 

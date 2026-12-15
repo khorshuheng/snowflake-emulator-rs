@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use chrono::{DateTime, Duration};
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::sql::sqlparser::ast::{
-    CastKind, DataType as SqlDataType, Expr, Ident, ObjectName, SetExpr, Statement,
-    Value as SqlValue, VisitMut, VisitorMut,
+    CastKind, DataType as SqlDataType, Expr, Ident, Insert, ObjectName, SetExpr, Statement,
+    Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut,
 };
 use serde_json::Value;
 
@@ -107,6 +108,91 @@ pub fn normalize_placeholders(statement: &mut Statement) {
         numeric,
     };
     let _ = statement.visit(&mut normalizer);
+}
+
+/// Error for an array/batch bind outside the one statement shape Snowflake
+/// supports.
+pub fn array_bind_unsupported_error() -> EmulatorError {
+    EmulatorError::Unsupported(
+        "array bind parameters are only supported for INSERT ... VALUES with a single row of bind variables"
+            .to_string(),
+    )
+}
+
+/// Whether an `INSERT` has the one shape Snowflake allows array binds on: a
+/// single `VALUES` row whose cells are all bind variables.
+pub fn insert_supports_array_bind(insert: &Insert) -> bool {
+    let Some(source) = insert.source.as_deref() else {
+        return false;
+    };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return false;
+    };
+    values.rows.len() == 1
+        && values.rows[0].content.iter().all(|value| {
+            matches!(
+                value,
+                Expr::Value(value) if matches!(value.value, SqlValue::Placeholder(_))
+            )
+        })
+}
+
+/// Count the client bind variables in a statement before rewrites duplicate
+/// expressions or normalize the placeholder text.
+///
+/// `?` counts occurrences; numeric `:N` counts the highest referenced binding;
+/// named `:name` counts distinct names (a named bind is reusable). `$N` column
+/// positions and `$name` session variables are not client binds.
+pub fn count_placeholders<T: Visit>(node: &T) -> usize {
+    struct Counter {
+        positional: usize,
+        numeric: usize,
+        named: BTreeSet<String>,
+    }
+
+    impl Visitor for Counter {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let SqlValue::Placeholder(placeholder) = &value.value else {
+                return ControlFlow::Continue(());
+            };
+            if let Some(rest) = placeholder.strip_prefix('?') {
+                if rest.is_empty() {
+                    self.positional += 1;
+                } else if let Ok(position) = rest.parse::<usize>() {
+                    self.numeric = self.numeric.max(position);
+                }
+            } else if let Some(rest) = placeholder.strip_prefix(':') {
+                if rest.is_empty() {
+                    return ControlFlow::Continue(());
+                }
+                if rest.chars().all(|character| character.is_ascii_digit()) {
+                    if let Ok(position) = rest.parse::<usize>() {
+                        self.numeric = self.numeric.max(position);
+                    }
+                } else {
+                    self.named.insert(rest.to_string());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut counter = Counter {
+        positional: 0,
+        numeric: 0,
+        named: BTreeSet::new(),
+    };
+    let _ = node.visit(&mut counter);
+    if !counter.named.is_empty() && counter.positional == 0 && counter.numeric == 0 {
+        counter.named.len()
+    } else {
+        counter.positional + counter.numeric + counter.named.len()
+    }
 }
 
 /// Replace a typed `TIMESTAMP_TZ` bind with the cast expression the planner

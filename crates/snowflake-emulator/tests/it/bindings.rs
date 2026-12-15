@@ -650,3 +650,113 @@ async fn a_text_bind_to_a_date_still_converts() {
         .expect("TEXT bind to DATE");
     assert_eq!(rows(&result), vec![vec!["2024-01-02".to_string()]]);
 }
+
+/// `numberOfBinds` counts the client's original placeholders: a rewrite that
+/// duplicates an expression does not increase it, numeric `:1` reuse counts
+/// once, and a repeated named bind counts once.
+#[tokio::test]
+async fn number_of_binds_counts_original_placeholders() {
+    let mut harness = Harness::new().await;
+    let bindings = serde_json::json!({ "1": text(serde_json::Value::Null) });
+    let result = harness
+        .try_exec_bound("SELECT COALESCE(?, 'x')", &bindings)
+        .await
+        .expect("duplicated expression");
+    assert_eq!(result.number_of_binds, 1);
+
+    let bindings = serde_json::json!({ "1": fixed("7".into()) });
+    let result = harness
+        .try_exec_bound("SELECT :1, :1", &bindings)
+        .await
+        .expect("numeric placeholder reuse");
+    assert_eq!(result.number_of_binds, 1);
+
+    let bindings = serde_json::json!({ "a": text("x".into()) });
+    let result = harness
+        .try_exec_bound("SELECT :a, :a", &bindings)
+        .await
+        .expect("named placeholder reuse");
+    assert_eq!(result.number_of_binds, 1);
+
+    let bindings = serde_json::json!({ "1": fixed("1".into()), "2": fixed("2".into()) });
+    let result = harness
+        .try_exec_bound("SELECT ?, ?", &bindings)
+        .await
+        .expect("two placeholders");
+    assert_eq!(result.number_of_binds, 2);
+}
+
+/// The describe/prepare path reports the same count and array-bind capability.
+#[tokio::test]
+async fn describe_reports_binds_and_array_bind_support() {
+    let harness = Harness::new().await;
+    let engine = harness.engine();
+    let mut session = harness.second_session();
+    for (sql, binds, supported) in [
+        ("INSERT INTO t VALUES (?, ?)", 2, true),
+        ("INSERT INTO t VALUES (?, ?), (?, ?)", 4, false),
+        ("INSERT INTO t SELECT ?, ?", 2, false),
+    ] {
+        let result = engine
+            .execute(
+                &mut session,
+                snowflake_emulator::engine::ExecuteRequest {
+                    sql,
+                    bindings: None,
+                    describe_only: true,
+                    multi_statement_count: None,
+                    timezone: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("describe {sql}: {error}"));
+        assert_eq!(result.number_of_binds, binds, "{sql}");
+        assert_eq!(result.array_bind_supported, supported, "{sql}");
+    }
+}
+
+/// Array binds outside the documented single-row INSERT VALUES shape are
+/// rejected instead of being ignored or executed row by row.
+#[tokio::test]
+async fn batch_binds_outside_insert_values_are_rejected() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE batch_scope (id INTEGER, n INTEGER)")
+        .await;
+    let batch = serde_json::json!({
+        "1": {"type": "FIXED", "value": ["1", "2"]},
+        "2": {"type": "FIXED", "value": ["10", "20"]}
+    });
+    for sql in [
+        "SELECT ?, ?",
+        "UPDATE batch_scope SET n = ? WHERE id = ?",
+        "INSERT INTO batch_scope VALUES (?, ?), (?, ?)",
+        "INSERT INTO batch_scope SELECT ?, ?",
+    ] {
+        let error = harness
+            .try_exec_bound(sql, &batch)
+            .await
+            .expect_err("array bind outside INSERT VALUES must be rejected");
+        assert!(
+            error.to_string().contains("array bind parameters"),
+            "{sql}: {error}"
+        );
+    }
+
+    let result = harness
+        .try_exec_bound("INSERT INTO batch_scope VALUES (?, ?)", &batch)
+        .await
+        .expect("the documented array-bind shape still works");
+    assert!(result.array_bind_supported);
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT id, n FROM batch_scope ORDER BY id")
+                .await
+        ),
+        vec![
+            vec!["1".to_string(), "10".to_string()],
+            vec!["2".to_string(), "20".to_string()]
+        ]
+    );
+}

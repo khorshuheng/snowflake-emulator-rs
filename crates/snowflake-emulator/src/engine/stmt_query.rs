@@ -13,6 +13,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let mut statement = statement.clone();
+        let bind_count = count_placeholders(&statement);
         normalize_placeholders(&mut statement);
         inline_typed_placeholders(&mut statement, request.bindings)?;
         // Before the rewrites: the wildcard expansion invents quoted aliases for
@@ -62,7 +63,7 @@ impl Engine {
             &alias_display,
         )?);
         tracing::debug!("rewritten query: {statement}");
-        let (sql, bind_count) = rewrite_parameters(&str_lex::render(&mut statement));
+        let (sql, _) = rewrite_parameters(&str_lex::render(&mut statement));
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let handle = Uuid::new_v4().to_string();
@@ -139,60 +140,7 @@ impl Engine {
                     bind_count,
                 ))
             }
-            DecodedBindings::Batch(rows) => {
-                let mut all_batches = Vec::new();
-                let mut columns = Vec::new();
-                let mut counts = Vec::new();
-                for row in rows {
-                    let params = positional_params(&row)?;
-                    let output = self
-                        .run_sql(
-                            session,
-                            &sql,
-                            Some(params),
-                            kind,
-                            bind_count,
-                            Uuid::new_v4().to_string(),
-                            &alias_display,
-                        )
-                        .await?;
-                    if columns.is_empty() {
-                        columns = output.columns;
-                    }
-                    if kind.is_dml() {
-                        let count = output
-                            .batches
-                            .first()
-                            .and_then(|batch| batch.columns().first())
-                            .and_then(|column| {
-                                column
-                                    .as_any()
-                                    .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-                            })
-                            .and_then(|values| values.iter().flatten().next())
-                            .unwrap_or(0);
-                        counts.push(count);
-                    } else {
-                        all_batches.extend(output.batches);
-                    }
-                }
-                if kind.is_dml() {
-                    let total: u64 = counts.iter().sum();
-                    let counts = match kind {
-                        StatementKind::Update => vec![total, 0],
-                        _ => vec![total],
-                    };
-                    Ok(with_binds(
-                        QueryResult::dml(Uuid::new_v4().to_string(), kind, counts),
-                        bind_count,
-                    ))
-                } else {
-                    Ok(with_binds(
-                        QueryResult::new(Uuid::new_v4().to_string(), kind, columns, all_batches),
-                        bind_count,
-                    ))
-                }
-            }
+            DecodedBindings::Batch(_) => Err(array_bind_unsupported_error()),
         }
     }
 
@@ -210,16 +158,17 @@ impl Engine {
         ),
         EmulatorError,
     > {
-        let sql = self
+        let (sql, bind_count) = self
             .rewrite_statement_sql(session, sql, request.bindings)
             .await?;
-        let (sql, bind_count) = rewrite_parameters(&sql);
+        let (sql, _) = rewrite_parameters(&sql);
         let sql = rewrite_session_functions(&sql, session);
         let decoded = decode_bindings(request.bindings)?;
         let params = match decoded {
+            DecodedBindings::None => None,
             DecodedBindings::Positional(entries) => Some(positional_params(&entries)?),
             DecodedBindings::Named(entries) => Some(named_params(&entries)?),
-            _ => None,
+            DecodedBindings::Batch(_) => return Err(array_bind_unsupported_error()),
         };
         let handle = Uuid::new_v4().to_string();
         let output = self
@@ -252,14 +201,16 @@ impl Engine {
         session: &Session,
         sql: &str,
         bindings: Option<&Value>,
-    ) -> Result<String, EmulatorError> {
+    ) -> Result<(String, usize), EmulatorError> {
         let dialect = SnowflakeDialect {};
         let normalized = normalize_statement_sql(&str_lex::decode_literals(sql));
         let Ok(mut statements) = Parser::parse_sql(&dialect, &normalized) else {
             tracing::debug!("statement rewrite skipped; SQL does not parse: {sql}");
-            return Ok(sql.to_string());
+            return Ok((sql.to_string(), 0));
         };
+        let mut bind_count = 0;
         for statement in &mut statements {
+            bind_count += count_placeholders(statement);
             normalize_placeholders(statement);
             inline_typed_placeholders(statement, bindings)?;
             // The JSON context reads the catalog, so it is built after the row
@@ -281,7 +232,7 @@ impl Engine {
         for statement in &mut statements {
             rendered.push(str_lex::render(statement));
         }
-        Ok(rendered.join("; "))
+        Ok((rendered.join("; "), bind_count))
     }
 
     async fn run_sql(
@@ -556,11 +507,6 @@ fn with_sql_output(
     bind_count: usize,
 ) -> QueryResult {
     result.tz_offsets = tz_offsets;
-    result.number_of_binds = bind_count;
-    result
-}
-
-fn with_binds(mut result: QueryResult, bind_count: usize) -> QueryResult {
     result.number_of_binds = bind_count;
     result
 }

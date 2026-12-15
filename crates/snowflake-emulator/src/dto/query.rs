@@ -40,7 +40,7 @@ pub fn query_response(
         "sqlState": "00000",
         "statementTypeId": result.kind.type_id(),
         "numberOfBinds": result.number_of_binds,
-        "arrayBindSupported": matches!(result.kind, crate::model::result::StatementKind::Insert),
+        "arrayBindSupported": result.array_bind_supported,
         "finalDatabaseName": database,
         "finalSchemaName": schema,
         "finalWarehouseName": warehouse,
