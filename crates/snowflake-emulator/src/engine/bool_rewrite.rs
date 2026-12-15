@@ -30,10 +30,12 @@
 //!
 //! The rewrites need to know which expressions are already BOOLEAN, and the AST
 //! does not carry types. [`BoolContext`] supplies the declared type of every
-//! column the statement mentions (one catalog read, shared with the
-//! semi-structured rewrite); everything else is decided syntactically. When a
-//! type is unknown the expression is left alone, so the planner reports its own
-//! error instead of this layer guessing.
+//! catalog column the statement mentions (one catalog read, shared with the
+//! semi-structured rewrite) plus the type of projections this layer can infer
+//! (a derived table's `SELECT 'false' AS x` is text, its CTE successor too);
+//! everything else is decided syntactically. When a type is unknown the
+//! expression is left alone, so the planner reports its own error instead of
+//! this layer guessing.
 //!
 //! Not covered: `WHERE`/`HAVING`/`ON` conditions and `CASE WHEN` conditions.
 //! DataFusion already coerces the `CASE` form, and the pages document the
@@ -45,7 +47,8 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, ExactNumberInfo, Expr, JoinConstraint, JoinOperator,
-    ObjectName, Query, SetExpr, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
+    ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator,
+    Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use super::ast_helpers::function_expr;
@@ -55,33 +58,87 @@ use super::str_convert::ConvertFunction;
 use crate::error::EmulatorError;
 use crate::model::types::SnowflakeType;
 
-/// The declared type of every column the statement mentions.
+/// The declared type(s) of every column the statement mentions.
 ///
-/// A name that two relations declare with different types is dropped: the
-/// rewrite then treats it as unknown instead of picking one of them.
-#[derive(Debug, Default)]
+/// Different declarations of one name are kept as a set rather than dropped:
+/// when every declaration is BOOLEAN or coercible to BOOLEAN (text, number), an
+/// operand of that name is wrapped in the coercing call, which is the identity on
+/// a BOOLEAN value and converts the others. That keeps a same-named catalog
+/// column in an outer query from suppressing the coercion of a derived column,
+/// and makes a qualified reference to either side work. Types that are not all
+/// coercible stay unknown, so the planner names the error.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct BoolContext {
-    columns: HashMap<String, Option<SnowflakeType>>,
+    columns: HashMap<String, ColumnEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ColumnEntry {
+    types: Vec<SnowflakeType>,
+}
+
+impl ColumnEntry {
+    fn insert(&mut self, data_type: SnowflakeType) -> bool {
+        if self.types.contains(&data_type) {
+            return false;
+        }
+        self.types.push(data_type);
+        true
+    }
+
+    fn unique(&self) -> Option<&SnowflakeType> {
+        let [only] = self.types.as_slice() else {
+            return None;
+        };
+        Some(only)
+    }
 }
 
 impl BoolContext {
     pub(crate) fn new(columns: impl IntoIterator<Item = (String, SnowflakeType)>) -> Self {
-        let mut declared: HashMap<String, Option<SnowflakeType>> = HashMap::new();
+        let mut declared: HashMap<String, ColumnEntry> = HashMap::new();
         for (name, data_type) in columns {
             declared
                 .entry(name.to_lowercase())
-                .and_modify(|existing| {
-                    if existing.as_ref() != Some(&data_type) {
-                        *existing = None;
-                    }
-                })
-                .or_insert(Some(data_type));
+                .or_default()
+                .insert(data_type);
         }
         Self { columns: declared }
     }
 
     fn column_type(&self, name: &str) -> Option<&SnowflakeType> {
-        self.columns.get(&name.to_lowercase())?.as_ref()
+        self.columns.get(&name.to_lowercase())?.unique()
+    }
+
+    fn is_conflicting_column(&self, name: &str) -> bool {
+        self.columns
+            .get(&name.to_lowercase())
+            .is_some_and(|entry| entry.types.len() > 1)
+    }
+
+    /// A name declared more than one way is safe to coerce when all of its
+    /// declarations are BOOLEAN or convertible to it and at least one is not
+    /// already BOOLEAN (`sf_bool_coerce` is the identity on a BOOLEAN value).
+    fn is_coercible_conflict(&self, name: &str) -> bool {
+        let Some(entry) = self.columns.get(&name.to_lowercase()) else {
+            return false;
+        };
+        entry.types.len() > 1
+            && entry.types.iter().any(|data_type| {
+                !matches!(data_type, SnowflakeType::Boolean)
+            })
+            && entry.types.iter().all(|data_type| {
+                matches!(data_type, SnowflakeType::Boolean | SnowflakeType::Text { .. })
+                    || is_numeric_snowflake_type(data_type)
+            })
+    }
+
+    /// Record a type inferred from a projection; returns whether it was new.
+    fn insert_inferred(&mut self, name: &str, data_type: SnowflakeType) -> bool {
+        self.columns
+            .entry(name.to_lowercase())
+            .or_default()
+            .insert(data_type)
     }
 }
 
@@ -89,8 +146,9 @@ pub(crate) fn rewrite_statement(
     statement: &mut Statement,
     context: &BoolContext,
 ) -> Result<(), EmulatorError> {
+    let expanded = with_projection_types(statement, context);
     let mut visitor = BoolVisitor {
-        context,
+        context: &expanded,
         names: ProjectionNamer::default(),
         error: None,
     };
@@ -98,6 +156,303 @@ pub(crate) fn rewrite_statement(
     match visitor.error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Extend the catalog's declared types with types inferred from every query's
+/// projections, so a derived table or CTE column (`(SELECT 'false' AS x)`) is
+/// typed like the catalog column the rewrite already knows. Derived and CTE
+/// column alias lists and `VALUES` sources are mapped positionally.
+///
+/// Projections are recorded as each query finishes, so a query nested under a
+/// later one is already in the context its parent reads. The walk repeats until
+/// a pass adds no name, which covers a recursive CTE whose self-reference is
+/// only typed after its own projection lands.
+fn with_projection_types(statement: &Statement, context: &BoolContext) -> BoolContext {
+    let mut expanded = context.clone();
+    loop {
+        let mut collector = ProjectionCollector {
+            working: expanded,
+            changed: false,
+        };
+        let _ = Visit::visit(statement, &mut collector);
+        expanded = collector.working;
+        if !collector.changed {
+            return expanded;
+        }
+    }
+}
+
+struct ProjectionCollector {
+    working: BoolContext,
+    changed: bool,
+}
+
+impl ProjectionCollector {
+    fn record(&mut self, name: &str, data_type: SnowflakeType) {
+        if self.working.insert_inferred(name, data_type) {
+            self.changed = true;
+        }
+    }
+}
+
+impl Visitor for ProjectionCollector {
+    type Break = ();
+
+    /// Post-order: every nested query and CTE query has already been recorded
+    /// into `working`, so a parent's projection can infer its source type.
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut found = Vec::new();
+        collect_projection_types(&query.body, &self.working, &mut found);
+        for (name, data_type) in found {
+            self.record(&name, data_type);
+        }
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                if cte.alias.columns.is_empty() {
+                    continue;
+                }
+                let names: Vec<&str> = cte
+                    .alias
+                    .columns
+                    .iter()
+                    .map(|column| column.name.value.as_str())
+                    .collect();
+                let types = source_column_types(&cte.query.body, &self.working);
+                let pairs: Vec<(String, SnowflakeType)> = names
+                    .into_iter()
+                    .zip(types)
+                    .filter_map(|(name, data_type)| {
+                        data_type.map(|data_type| (name.to_string(), data_type))
+                    })
+                    .collect();
+                for (name, data_type) in pairs {
+                    self.record(&name, data_type);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn collect_projection_types(
+    body: &SetExpr,
+    context: &BoolContext,
+    found: &mut Vec<(String, SnowflakeType)>,
+) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                let (expr, name) = match item {
+                    SelectItem::UnnamedExpr(expr) => (expr, projection_name(expr)),
+                    SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+                    _ => continue,
+                };
+                if let Some(name) = name
+                    && let Some(data_type) = infer_expression_type(expr, context)
+                {
+                    found.push((name, data_type));
+                }
+            }
+            for from in &select.from {
+                collect_table_aliases(from, context, found);
+                for join in &from.joins {
+                    collect_derived_aliases(&join.relation, context, found);
+                }
+            }
+        }
+        SetExpr::Query(query) => collect_projection_types(&query.body, context, found),
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_projection_types(left, context, found);
+            collect_projection_types(right, context, found);
+        }
+        SetExpr::Values(values) => {
+            if let Some(first) = values.rows.first() {
+                for (index, expr) in first.iter().enumerate() {
+                    if let Some(data_type) = infer_expression_type(expr, context) {
+                        found.push((format!("COLUMN{}", index + 1), data_type));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_table_aliases(
+    table: &TableWithJoins,
+    context: &BoolContext,
+    found: &mut Vec<(String, SnowflakeType)>,
+) {
+    collect_derived_aliases(&table.relation, context, found);
+}
+
+fn collect_derived_aliases(
+    factor: &TableFactor,
+    context: &BoolContext,
+    found: &mut Vec<(String, SnowflakeType)>,
+) {
+    match factor {
+        TableFactor::Derived {
+            subquery,
+            alias: Some(alias),
+            ..
+        } if !alias.columns.is_empty() => {
+            let names: Vec<&str> = alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.as_str())
+                .collect();
+            let types = source_column_types(&subquery.body, context);
+            for (name, data_type) in names.into_iter().zip(types) {
+                if let Some(data_type) = data_type {
+                    found.push((name.to_string(), data_type));
+                }
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_table_aliases(table_with_joins, context, found);
+            for join in &table_with_joins.joins {
+                collect_derived_aliases(&join.relation, context, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The type of each output column of a query body, by position. Empty when a
+/// wildcard makes the positions unknown, so an alias list is never misapplied.
+fn source_column_types(body: &SetExpr, context: &BoolContext) -> Vec<Option<SnowflakeType>> {
+    match body {
+        SetExpr::Select(select) => {
+            if select
+                .projection
+                .iter()
+                .any(|item| !matches!(item, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }))
+            {
+                return Vec::new();
+            }
+            select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                        infer_expression_type(expr, context)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        SetExpr::Query(query) => source_column_types(&query.body, context),
+        SetExpr::SetOperation { left, right, .. } => {
+            let left = source_column_types(left, context);
+            let right = source_column_types(right, context);
+            left.into_iter()
+                .enumerate()
+                .map(|(index, data_type)| {
+                    data_type.or_else(|| right.get(index).cloned().flatten())
+                })
+                .collect()
+        }
+        SetExpr::Values(values) => values
+            .rows
+            .first()
+            .map(|first| {
+                first
+                    .iter()
+                    .map(|expr| infer_expression_type(expr, context))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn projection_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().map(|ident| ident.value.clone()),
+        _ => None,
+    }
+}
+
+/// The type of a projection expression, keeping a literal's precision/length or
+/// a column's declared type where it is known; only a computed expression falls
+/// back to the family's default.
+fn infer_expression_type(expr: &Expr, context: &BoolContext) -> Option<SnowflakeType> {
+    match expr {
+        Expr::Nested(inner) => return infer_expression_type(inner, context),
+        Expr::Identifier(ident) => return context.column_type(&ident.value).cloned(),
+        Expr::CompoundIdentifier(parts) => {
+            return parts
+                .last()
+                .and_then(|ident| context.column_type(&ident.value))
+                .cloned();
+        }
+        Expr::Cast { data_type, .. } => {
+            if let Ok(data_type) = SnowflakeType::from_sql(data_type) {
+                return Some(data_type);
+            }
+        }
+        Expr::Value(value) => return literal_type(&value.value),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => return infer_expression_type(expr, context),
+        _ => {}
+    }
+    let probe = BoolVisitor {
+        context,
+        names: ProjectionNamer::default(),
+        error: None,
+    };
+    if probe.is_boolean(expr) {
+        Some(SnowflakeType::Boolean)
+    } else if probe.is_text(expr) {
+        Some(SnowflakeType::Text { length: None })
+    } else if probe.is_numeric(expr) {
+        Some(SnowflakeType::Number {
+            precision: 38,
+            scale: 0,
+        })
+    } else {
+        None
+    }
+}
+
+fn literal_type(value: &Value) -> Option<SnowflakeType> {
+    match value {
+        Value::Null => None,
+        Value::Boolean(_) => Some(SnowflakeType::Boolean),
+        Value::Number(text, _) => Some(number_literal_type(text)),
+        Value::SingleQuotedString(text)
+        | Value::EscapedStringLiteral(text)
+        | Value::NationalStringLiteral(text)
+        | Value::HexStringLiteral(text)
+        | Value::TripleSingleQuotedString(text)
+        | Value::TripleDoubleQuotedString(text) => Some(SnowflakeType::Text {
+            length: Some(text.chars().count() as u64),
+        }),
+        Value::DollarQuotedString(_) => Some(SnowflakeType::Text { length: None }),
+        _ => None,
+    }
+}
+
+fn number_literal_type(text: &str) -> SnowflakeType {
+    use super::num_semantics::{PositionalNumber, literal_precision_scale, positional_number};
+    let positional = match positional_number(text) {
+        PositionalNumber::NotExponent => text.to_string(),
+        PositionalNumber::Value(value) => value,
+        PositionalNumber::Float => return SnowflakeType::Float,
+    };
+    match literal_precision_scale(&positional) {
+        Some((precision, scale)) => SnowflakeType::Number { precision, scale },
+        None => SnowflakeType::Number {
+            precision: 38,
+            scale: 0,
+        },
     }
 }
 
@@ -259,6 +614,7 @@ impl BoolVisitor<'_> {
             Expr::Case {
                 operand,
                 conditions,
+                else_result,
                 ..
             } => {
                 // `CASE <operand> WHEN <value>` compares values; only a searched
@@ -266,7 +622,19 @@ impl BoolVisitor<'_> {
                 if operand.is_none() {
                     self.check_when_conditions(conditions);
                 }
-                None
+                // A `CASE` Snowflake types BOOLEAN from a mixed branch list
+                // (`COALESCE(1, FALSE)`) is not necessarily planned as boolean by
+                // DataFusion, so give it the converting wrapper every other
+                // boolean expression carries.
+                let all_boolean = conditions
+                    .iter()
+                    .all(|branch| self.is_boolean(&branch.result))
+                    && else_result
+                        .as_ref()
+                        .is_none_or(|result| self.is_boolean(result));
+                (self.case_kind(conditions, else_result.as_deref()) == Some(BranchKind::Boolean)
+                    && !all_boolean)
+                    .then(|| self.coerce(expr))
             }
             _ => None,
         }
@@ -534,12 +902,8 @@ impl BoolVisitor<'_> {
                 ..
             } => {
                 !conditions.is_empty()
-                    && conditions
-                        .iter()
-                        .all(|branch| self.is_boolean(&branch.result))
-                    && else_result
-                        .as_ref()
-                        .is_none_or(|result| self.is_boolean(result))
+                    && self.case_kind(conditions, else_result.as_deref())
+                        == Some(BranchKind::Boolean)
             }
             Expr::Cast { data_type, .. } => is_boolean_type(data_type),
             Expr::Function(function) => {
@@ -553,9 +917,22 @@ impl BoolVisitor<'_> {
         matches!(self.context.column_type(name), Some(SnowflakeType::Boolean))
     }
 
-    /// Is this expression text or a number, i.e. convertible to BOOLEAN?
+    /// Is this expression text or a number, i.e. convertible to BOOLEAN? A
+    /// name whose declarations conflict only among coercible types is wrapped
+    /// too, so the conversion reads whichever column the planner picked.
     fn is_coercible(&self, expr: &Expr) -> bool {
-        self.is_text(expr) || self.is_numeric(expr)
+        self.is_text(expr) || self.is_numeric(expr) || self.is_conflicting_coercible(expr)
+    }
+
+    fn is_conflicting_coercible(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Nested(inner) => self.is_conflicting_coercible(inner),
+            Expr::Identifier(ident) => self.context.is_coercible_conflict(&ident.value),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|ident| self.context.is_coercible_conflict(&ident.value)),
+            _ => false,
+        }
     }
 
     fn is_text(&self, expr: &Expr) -> bool {
@@ -583,6 +960,15 @@ impl BoolVisitor<'_> {
                 op: BinaryOperator::StringConcat,
                 ..
             } => true,
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                !conditions.is_empty()
+                    && self.case_kind(conditions, else_result.as_deref())
+                        == Some(BranchKind::Text)
+            }
             _ => false,
         }
     }
@@ -615,7 +1001,48 @@ impl BoolVisitor<'_> {
                 op: UnaryOperator::Plus | UnaryOperator::Minus,
                 ..
             } => true,
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                !conditions.is_empty()
+                    && self.case_kind(conditions, else_result.as_deref())
+                        == Some(BranchKind::Numeric)
+            }
             _ => false,
+        }
+    }
+
+    /// Snowflake's common type for a `CASE`'s result branches, folded from the
+    /// rightmost branch leftwards like `conditional_rewrite::combine`. The pairs
+    /// this layer cares about are text/number/boolean (the live-account table in
+    /// `docs/semi-structured-types.md` §2): a number beside a boolean resolves to
+    /// boolean, a number beside text to a number, and text beside a boolean
+    /// keeps the earlier (left-hand) branch's kind.
+    fn case_kind(
+        &self,
+        conditions: &[datafusion::sql::sqlparser::ast::CaseWhen],
+        else_result: Option<&Expr>,
+    ) -> Option<BranchKind> {
+        let mut resolved = match else_result {
+            Some(result) => self.branch_kind(result)?,
+            None => BranchKind::Null,
+        };
+        for branch in conditions.iter().rev() {
+            resolved = combine_branch_kind(self.branch_kind(&branch.result)?, resolved);
+        }
+        (resolved != BranchKind::Null).then_some(resolved)
+    }
+
+    fn branch_kind(&self, expr: &Expr) -> Option<BranchKind> {
+        match expr {
+            Expr::Nested(inner) => self.branch_kind(inner),
+            _ if is_null_literal(expr) => Some(BranchKind::Null),
+            _ if self.is_boolean(expr) => Some(BranchKind::Boolean),
+            _ if self.is_text(expr) => Some(BranchKind::Text),
+            _ if self.is_numeric(expr) => Some(BranchKind::Numeric),
+            _ => None,
         }
     }
 
@@ -710,6 +1137,7 @@ impl BoolVisitor<'_> {
             }) => format!("VARCHAR({length})"),
             Some(SnowflakeType::Text { length: None }) => "VARCHAR(16777216)".to_string(),
             Some(data_type) => type_label(data_type).to_string(),
+            None if self.context.is_conflicting_column(name) => "UNKNOWN".to_string(),
             None => "VARCHAR".to_string(),
         }
     }
@@ -818,6 +1246,29 @@ impl BoolVisitor<'_> {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchKind {
+    Null,
+    Boolean,
+    Text,
+    Numeric,
+}
+
+fn combine_branch_kind(left: BranchKind, right: BranchKind) -> BranchKind {
+    use BranchKind::{Boolean, Null, Numeric, Text};
+    match (left, right) {
+        (Null, other) => other,
+        (other, Null) => other,
+        (Text, Boolean) => Text,
+        (Boolean, Text) => Boolean,
+        (Boolean, Numeric) | (Numeric, Boolean) => Boolean,
+        (Text, Numeric) | (Numeric, Text) => Numeric,
+        (Text, Text) => Text,
+        (Boolean, Boolean) => Boolean,
+        (Numeric, Numeric) => Numeric,
     }
 }
 

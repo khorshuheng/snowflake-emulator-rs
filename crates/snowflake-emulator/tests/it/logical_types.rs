@@ -529,6 +529,135 @@ async fn one_accept_list_serves_explicit_and_implicit_conversion() {
 }
 
 #[tokio::test]
+async fn derived_table_and_cte_columns_keep_their_inferred_type() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE boolean_names (x BOOLEAN)")
+        .await;
+    harness
+        .exec("INSERT INTO boolean_names VALUES (TRUE)")
+        .await;
+    // A derived projection converts like the literal it came from (live:
+    // `NOT x` over `'false'` is TRUE, over `1` is FALSE).
+    check(
+        &mut harness,
+        &[
+            ("SELECT NOT x FROM (SELECT 'false' AS x)", &["true"]),
+            ("SELECT NOT x FROM (SELECT 'true' AS x)", &["false"]),
+            ("SELECT NOT x FROM (SELECT 1 AS x)", &["false"]),
+            ("SELECT NOT x FROM (SELECT 0 AS x)", &["true"]),
+            (
+                "SELECT NOT x FROM (SELECT CAST(1 AS NUMBER) AS x)",
+                &["false"],
+            ),
+            (
+                "SELECT x AND TRUE FROM (SELECT 'false' AS x)",
+                &["false"],
+            ),
+            (
+                "SELECT x OR FALSE FROM (SELECT 1 AS x)",
+                &["true"],
+            ),
+            (
+                "WITH c AS (SELECT 'false' AS x) SELECT NOT x FROM c",
+                &["true"],
+            ),
+            (
+                "WITH a AS (SELECT 'false' AS x), b AS (SELECT x FROM a) SELECT NOT x FROM b",
+                &["true"],
+            ),
+            ("SELECT NOT x FROM (SELECT 'false') t(x)", &["true"]),
+            (
+                "SELECT NOT x FROM (VALUES ('false')) AS t(x)",
+                &["true"],
+            ),
+            ("SELECT NOT column1 FROM (VALUES ('false'))", &["true"]),
+            (
+                "WITH c(x) AS (SELECT 'false') SELECT NOT x FROM c",
+                &["true"],
+            ),
+            // A same-named BOOLEAN column elsewhere in the statement must not
+            // suppress the derived column's coercion.
+            (
+                "SELECT (SELECT NOT x FROM (SELECT 'false' AS x)) FROM boolean_names",
+                &["true"],
+            ),
+            (
+                "SELECT NOT b.x FROM (SELECT TRUE AS x) a, (SELECT 'false' AS x) b",
+                &["true"],
+            ),
+            (
+                "SELECT a.x AND TRUE, NOT b.x FROM (SELECT TRUE AS x) a, (SELECT 'false' AS x) b",
+                &["true", "true"],
+            ),
+            // `COALESCE` is a `CASE` by the time this layer runs, and its common
+            // type folds like Snowflake's: text + boolean is text, number +
+            // boolean is boolean.
+            (
+                "SELECT NOT COALESCE('true', FALSE), NOT COALESCE('false', FALSE), \
+                 NOT COALESCE(CAST(NULL AS VARCHAR), FALSE)",
+                &["false", "true", "true"],
+            ),
+            (
+                "SELECT NOT COALESCE(x, FALSE) FROM (SELECT 1 AS x)",
+                &["false"],
+            ),
+            (
+                "SELECT NOT COALESCE(x, 'false') FROM (SELECT 'true' AS x)",
+                &["false"],
+            ),
+            (
+                "SELECT NOT CASE WHEN TRUE THEN 'false' ELSE 'true' END",
+                &["true"],
+            ),
+            (
+                "SELECT 1 FROM (SELECT TRUE AS x) WHERE x",
+                &["1"],
+            ),
+        ],
+    )
+    .await;
+    // The same operand conversion rejects an unparseable string with 100037,
+    // and a non-boolean WHERE predicate is 002034 — never coerced.
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "SELECT NOT x FROM (SELECT 'maybe' AS x)",
+                "100037",
+                "Boolean value 'maybe' is not recognized",
+            ),
+            (
+                "SELECT NOT x FROM (SELECT 1 AS x) WHERE x",
+                "002034",
+                "Invalid data type [NUMBER(1,0)] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT 1.5 AS x) t WHERE x",
+                "002034",
+                "Invalid data type [NUMBER(2,1)] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT 'false' AS x) t WHERE x",
+                "002034",
+                "Invalid data type [VARCHAR(5)] for predicate [x]",
+            ),
+            (
+                "SELECT NOT x FROM (VALUES ('false')) AS t(x) WHERE x",
+                "002034",
+                "Invalid data type [VARCHAR(5)] for predicate [x]",
+            ),
+            (
+                "SELECT NOT COALESCE(x, FALSE) FROM (SELECT 'maybe' AS x)",
+                "100037",
+                "Boolean value 'maybe' is not recognized",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn in_lists_and_between_bounds_coerce_like_comparisons() {
     let mut harness = Harness::new().await;
     harness

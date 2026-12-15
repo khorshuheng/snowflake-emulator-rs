@@ -420,9 +420,16 @@ the live run.
   `invalid type [CAST(FLOAT AS BOOLEAN)]`, where Snowflake prints the rewritten
   expression (`[CAST(TO_DOUBLE(1.5) AS BOOLEAN)]`). The UDF sees only the Arrow
   type at that point. Same for `TO_BOOLEAN(1.5::FLOAT)`.
-- **A predicate's type is only known when it is a literal or a catalog column.**
-  `WHERE <column from a CTE>` falls through to DataFusion's own error rather than
-  `002034`; the rewrite deliberately does not guess.
+- **A predicate's type is only known when it is a literal, a column, or a
+  projection this layer can infer** — a literal or cast (keeping its
+  precision/length), a column's declared type, or a `CASE` folded to one of the
+  coercible kinds — forwarded through derived tables, CTEs, column alias lists
+  and `VALUES` sources (whose default names are `COLUMN1`, …). An expression
+  whose type cannot be inferred (`WHERE <function call>` in a projected column,
+  say) falls through to DataFusion's own error rather than `002034`; the
+  rewrite deliberately does not guess. A name declared with conflicting types
+  is coerced only when every declaration is BOOLEAN or convertible to it;
+  otherwise it stays unknown.
 - **`INSERT … VALUES ('yes')` into a BOOLEAN column** is coerced by Arrow's
   writer. With one accept list (probed) this is at least consistent with the
   implicit conversion, but the write path was not probed against Snowflake. If
