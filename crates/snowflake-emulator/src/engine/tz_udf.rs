@@ -207,7 +207,7 @@ impl ScalarUDFImpl for TzUdf {
                             amounts[index],
                         ) {
                             (Some(instant), Some(offset), Some(part), Some(amount)) => {
-                                Some(add_part(instant, offset, part, amount))
+                                add_part(instant, offset, part, amount)
                             }
                             _ => None,
                         },
@@ -528,12 +528,9 @@ fn truncate_part(instant_micros: i64, offset_minutes: i64, part: &str) -> i64 {
         .saturating_sub(offset_minutes.saturating_mul(60_000_000))
 }
 
-fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -> i64 {
-    let Some(local) =
-        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))
-    else {
-        return instant_micros;
-    };
+fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -> Option<i64> {
+    let local =
+        chrono::DateTime::from_timestamp_micros(local_micros(instant_micros, offset_minutes))?;
     let result = match part.to_ascii_lowercase().as_str() {
         "year" => amount
             .checked_mul(12)
@@ -556,10 +553,11 @@ fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -
         "nanosecond" => local.checked_add_signed(Duration::nanoseconds(amount)),
         _ => Some(local),
     };
-    result
-        .map(|value| value.timestamp_micros())
-        .unwrap_or(instant_micros)
-        .saturating_sub(offset_minutes.saturating_mul(60_000_000))
+    result.map(|value| {
+        value
+            .timestamp_micros()
+            .saturating_sub(offset_minutes.saturating_mul(60_000_000))
+    })
 }
 
 fn shift_months(local: chrono::DateTime<Utc>, months: i64) -> Option<chrono::DateTime<Utc>> {
