@@ -314,7 +314,11 @@ impl SnowflakeType {
             "array" => Self::Array,
             "geography" => Self::Geography,
             "geometry" => Self::Geometry,
-            _ => snowflake_type_for_arrow(&column.arrow_type),
+            // A query result reaches here only after `result_columns` refused an
+            // unmapped Arrow type, so the fallback is unreachable for user
+            // queries.
+            _ => snowflake_type_for_arrow(&column.arrow_type)
+                .unwrap_or(SnowflakeType::Text { length: None }),
         }
     }
 
@@ -906,7 +910,25 @@ impl ResultColumn {
                 None,
             ),
             DataType::Null => ("text".to_string(), None, 0, None),
-            _ => ("text".to_string(), None, 0, None),
+            // No Snowflake value maps to these; the renderers reject the column
+            // with [`unsupported_arrow_type`] before the wire type is read.
+            DataType::Float16
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+            | DataType::FixedSizeBinary(_)
+            | DataType::List(_)
+            | DataType::ListView(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::LargeList(_)
+            | DataType::LargeListView(_)
+            | DataType::Struct(_)
+            | DataType::Union(_, _)
+            | DataType::Dictionary(_, _)
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Map(_, _)
+            | DataType::RunEndEncoded(_, _) => ("unsupported".to_string(), None, 0, None),
         };
         Self {
             name,
@@ -1002,8 +1024,15 @@ pub fn storage_class(scaled: i128) -> &'static str {
     }
 }
 
-pub fn snowflake_type_for_arrow(data_type: &DataType) -> SnowflakeType {
-    match data_type {
+/// The Snowflake type an Arrow type maps to, or `None` when the engine has no
+/// Snowflake value for it.
+///
+/// Every Arrow type is named, so a new one cannot inherit a text fallback: it
+/// is a compile error here until it is mapped or refused by name. The unmapped
+/// types have no Snowflake counterpart; under a `text` column Arrow would render
+/// a `Duration(µs)` as `PT86400S` and a `Struct` as a debug dump.
+pub fn snowflake_type_for_arrow(data_type: &DataType) -> Option<SnowflakeType> {
+    Some(match data_type {
         DataType::Int8
         | DataType::Int16
         | DataType::Int32
@@ -1039,8 +1068,33 @@ pub fn snowflake_type_for_arrow(data_type: &DataType) -> SnowflakeType {
                 SnowflakeType::TimestampNtz { precision }
             }
         }
-        _ => SnowflakeType::Text { length: None },
-    }
+        DataType::Null => SnowflakeType::Text { length: None },
+        DataType::Float16
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::FixedSizeBinary(_)
+        | DataType::List(_)
+        | DataType::ListView(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::LargeList(_)
+        | DataType::LargeListView(_)
+        | DataType::Struct(_)
+        | DataType::Union(_, _)
+        | DataType::Dictionary(_, _)
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Map(_, _)
+        | DataType::RunEndEncoded(_, _) => return None,
+    })
+}
+
+/// The refusal for an Arrow value with no Snowflake representation, naming the
+/// Arrow type the statement produced.
+pub fn unsupported_arrow_type(data_type: &DataType) -> EmulatorError {
+    EmulatorError::Unsupported(format!(
+        "Arrow type {data_type} has no Snowflake representation"
+    ))
 }
 
 pub fn unit_precision(unit: &TimeUnit) -> u8 {

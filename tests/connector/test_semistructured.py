@@ -40,6 +40,19 @@ def test_description_type_codes(connection):
     assert [column.type_code for column in cursor.description] == [VARIANT, OBJECT, ARRAY]
 
 
+def test_object_constants_and_unmapped_arrow_types(connection):
+    cursor = connection.cursor()
+    cursor.execute("SELECT {'a': 1, 'b': 'x'} AS obj, {} AS empty")
+    assert [column.type_code for column in cursor.description] == [OBJECT, OBJECT]
+    assert cursor.fetchall() == [('{\n  "a": 1,\n  "b": "x"\n}', "{}")]
+    with pytest.raises(snowflake.connector.ProgrammingError) as error:
+        cursor.execute(
+            "SELECT TO_TIMESTAMP_NTZ('2024-01-02 00:00:00') "
+            "- TO_TIMESTAMP_NTZ('2024-01-01 00:00:00')"
+        )
+    assert "Duration" in str(error.value)
+
+
 def test_insert_canonicalises_documents(connection):
     cursor = connection.cursor()
     cursor.execute("CREATE OR REPLACE TABLE semi_canon (v VARIANT)")

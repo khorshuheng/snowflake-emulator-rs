@@ -290,7 +290,7 @@ impl Engine {
         let columns = if kind.is_dml() {
             Vec::new()
         } else {
-            self.result_columns(session, &frame, alias_display).await
+            self.result_columns(session, &frame, alias_display).await?
         };
         let plan_schema = frame.logical_plan().schema().clone();
         let batches = frame.collect().await?;

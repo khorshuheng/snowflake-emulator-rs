@@ -32,6 +32,7 @@ pub fn encode_arrow(result: &QueryResult) -> Result<String, EmulatorError> {
     if result.columns.is_empty() {
         return Ok(String::new());
     }
+    check_supported_columns(&result.columns)?;
     let source_schema = match result.batches.first() {
         Some(batch) => batch.schema(),
         None => declared_schema(&result.columns),
@@ -197,8 +198,27 @@ fn arrow_shape(
 fn cast_to_utf8(array: ArrayRef) -> Result<ArrayRef, EmulatorError> {
     match array.data_type() {
         DataType::Utf8 => Ok(array),
-        _ => Ok(cast(&array, &DataType::Utf8)?),
+        DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+            Ok(cast(&array, &DataType::Utf8)?)
+        }
+        // A non-text array under a `text` column has no Snowflake rendering;
+        // Arrow's cast would turn an `Interval`/`Duration` into `PT86400S` or
+        // `1 hours`.
+        other => Err(crate::model::types::unsupported_arrow_type(other)),
     }
+}
+
+/// Refuse a result whose column carries an Arrow type with no Snowflake value,
+/// naming the type instead of letting Arrow cast it to text.
+fn check_supported_columns(columns: &[ResultColumn]) -> Result<(), EmulatorError> {
+    for column in columns {
+        if crate::model::types::snowflake_type_for_arrow(&column.arrow_type).is_none() {
+            return Err(crate::model::types::unsupported_arrow_type(
+                &column.arrow_type,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Variant storage carries internal type tags on typed scalars (see
@@ -222,6 +242,7 @@ pub(crate) fn decode_variant_batch(
     batch: &datafusion::arrow::array::RecordBatch,
     columns: &[ResultColumn],
 ) -> Result<datafusion::arrow::array::RecordBatch, EmulatorError> {
+    check_supported_columns(columns)?;
     let mut arrays = Vec::with_capacity(batch.num_columns());
     for (index, array) in batch.columns().iter().enumerate() {
         let variant = columns.get(index).is_some_and(|column| {
@@ -469,6 +490,7 @@ fn time_to_int64(column: &ResultColumn, array: ArrayRef) -> Result<ArrayRef, Emu
 }
 
 pub fn wire_rowset(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    check_supported_columns(&result.columns)?;
     let mut rows = Vec::with_capacity(result.num_rows());
     for batch in &result.batches {
         for row in 0..batch.num_rows() {
@@ -733,6 +755,7 @@ impl RenderFormats {
 }
 
 pub fn sql_api_data(result: &QueryResult) -> Result<Vec<Vec<Value>>, EmulatorError> {
+    check_supported_columns(&result.columns)?;
     let formats = RenderFormats::resolve(result.date_time.as_ref());
     let mut rows = Vec::with_capacity(result.num_rows());
     for batch in &result.batches {
@@ -1067,5 +1090,34 @@ mod tests {
         );
         let encoded = encode_arrow(&result).expect("encodes");
         assert!(!encoded.is_empty());
+    }
+
+    /// An Arrow type with no Snowflake value is refused by name; it must not
+    /// reach a text column, where Arrow's cast renders it as `PT86400S`.
+    #[test]
+    fn an_unmapped_arrow_column_is_refused_by_name() {
+        let duration = DataType::Duration(TimeUnit::Microsecond);
+        let array: ArrayRef = Arc::new(datafusion::arrow::array::DurationMicrosecondArray::from(
+            vec![Some(86_400_000_000_i64)],
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new("v", duration.clone(), true)]));
+        let batch = RecordBatch::try_new(schema, vec![array.clone()]).expect("a valid batch");
+        let column = ResultColumn::from_arrow("v", &duration, true);
+        assert_eq!(column.wire_type, "unsupported");
+        let result = QueryResult::new(
+            "handle".to_string(),
+            crate::model::result::StatementKind::Select,
+            vec![column],
+            vec![batch],
+        );
+        for error in [
+            encode_arrow(&result).expect_err("arrow encoding refuses Duration"),
+            wire_rowset(&result).expect_err("rowset refuses Duration"),
+            sql_api_data(&result).expect_err("SQL API refuses Duration"),
+        ] {
+            assert!(error.to_string().contains("Duration"), "{error}");
+        }
+        let error = cast_to_utf8(array).expect_err("a Duration is not text");
+        assert!(error.to_string().contains("Duration"), "{error}");
     }
 }

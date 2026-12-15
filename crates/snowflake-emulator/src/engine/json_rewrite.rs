@@ -428,6 +428,20 @@ fn rewrite_expr(expr: &Expr, context: &JsonContext) -> Option<Expr> {
             }
             Some(json_udf_expr("array_construct", elements))
         }
+        // `{'a': 1}`: an OBJECT constant. DataFusion plans the dictionary as an
+        // Arrow `Struct`, which has no Snowflake value and cannot be cast to
+        // text; the constructor yields canonical JSON text under the OBJECT
+        // wire type, the same path `OBJECT_CONSTRUCT` already takes.
+        Expr::Dictionary(fields) => {
+            let mut arguments = Vec::with_capacity(fields.len() * 2);
+            for field in fields {
+                arguments.push(string_literal(&field.key.value));
+                let mut value = (*field.value).clone();
+                wrap_element(&mut value, context);
+                arguments.push(value);
+            }
+            Some(json_udf_expr("object_construct", arguments))
+        }
         // Array functions that take semi-structured *elements* get those
         // arguments wrapped in `to_variant` when they are SQL-typed: a
         // `VARCHAR` becomes a JSON string, a number stays a number and

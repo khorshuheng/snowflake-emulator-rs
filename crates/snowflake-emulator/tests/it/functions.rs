@@ -2836,6 +2836,66 @@ async fn timestamp_tz_column_interval_matches_the_expression() {
     assert_eq!(error.code(), "001003", "{error}");
 }
 
+/// An OBJECT constant builds an OBJECT, not Arrow's `Struct`; an Arrow value
+/// with no Snowflake representation is refused by name instead of being cast to
+/// text (`Duration` rendered as `PT86400S`, an interval as `1 hours`).
+#[tokio::test]
+async fn object_constants_and_unmapped_arrow_types() {
+    let mut harness = harness().await;
+    let result = harness
+        .exec("SELECT {'a': 1, 'b': 'x'} AS obj, {} AS empty")
+        .await;
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.wire_type.as_str())
+            .collect::<Vec<_>>(),
+        vec!["object", "object"]
+    );
+    assert_eq!(
+        rows(&result),
+        vec![vec![
+            "{\n  \"a\": 1,\n  \"b\": \"x\"\n}".to_string(),
+            "{}".to_string(),
+        ]]
+    );
+    let nested = harness
+        .exec("SELECT {'a': {'b': 1 + 2, 'c': [1, 2]}}")
+        .await;
+    assert_eq!(
+        rows(&nested),
+        vec![vec![
+            "{\n  \"a\": {\n    \"b\": 3,\n    \"c\": [\n      1,\n      2\n    ]\n  }\n}"
+                .to_string()
+        ]]
+    );
+    // The object-literal key separator does not stop a real JSON path from
+    // being normalized to its bracketed spelling.
+    let path = harness
+        .exec("SELECT PARSE_JSON('{\"a\": 1}'):'a' AS v")
+        .await;
+    assert_eq!(rows(&path), vec![vec!["1".to_string()]]);
+    for (sql, arrow_type) in [
+        (
+            "SELECT TO_TIMESTAMP_NTZ('2024-01-02 00:00:00') - TO_TIMESTAMP_NTZ('2024-01-01 00:00:00')",
+            "Duration",
+        ),
+        (
+            "SELECT TO_TIMESTAMP_TZ('2024-01-02 00:00:00 +00:00') - TO_TIMESTAMP_TZ('2024-01-01 00:00:00 +00:00')",
+            "Duration",
+        ),
+        ("SELECT TIME '01:00:00' - TIME '00:00:00'", "Interval"),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} has no Snowflake result type"));
+        assert_eq!(error.code(), "001001", "{sql}: {error}");
+        assert!(error.to_string().contains(arrow_type), "{sql}: {error}");
+    }
+}
+
 /// A string the timestamp reader cannot parse is an error, not a NULL.
 #[tokio::test]
 async fn a_date_function_reports_an_unreadable_string() {

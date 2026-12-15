@@ -89,7 +89,7 @@ impl Engine {
         session: &Session,
         frame: &DataFrame,
         alias_display: &std::collections::HashMap<String, String>,
-    ) -> Vec<ResultColumn> {
+    ) -> Result<Vec<ResultColumn>, EmulatorError> {
         let plan = frame.logical_plan();
         let schema = plan.schema();
         let mut columns = Vec::with_capacity(schema.fields().len());
@@ -110,6 +110,11 @@ impl Engine {
             let mut column = match &declared {
                 Some(column) => ResultColumn::from_declared_named(column, field.name()),
                 None => {
+                    if crate::model::types::snowflake_type_for_arrow(field.data_type()).is_none() {
+                        return Err(crate::model::types::unsupported_arrow_type(
+                            field.data_type(),
+                        ));
+                    }
                     ResultColumn::from_arrow(field.name(), field.data_type(), field.is_nullable())
                 }
             };
@@ -142,7 +147,7 @@ impl Engine {
             }
             columns.push(column);
         }
-        columns
+        Ok(columns)
     }
 
     /// The declared column behind a set-operation branch's output, looking
@@ -293,7 +298,7 @@ impl Engine {
                     // one.
                     let mut declared = DeclaredColumn::new(
                         field.name(),
-                        crate::model::types::snowflake_type_for_arrow(field.data_type()),
+                        crate::model::types::snowflake_type_for_arrow(field.data_type())?,
                     );
                     if let Some(input) = union.inputs.first()
                         && let Some(first) =
@@ -889,7 +894,7 @@ impl Engine {
             let text = match declared {
                 Some(snowflake_type) => snowflake_type.system_typeof_at(scaled),
                 None => match schema.map(|schema| argument.get_type(schema)) {
-                    Some(Ok(data_type)) => type_rewrite::typeof_arrow_type_at(&data_type, scaled),
+                    Some(Ok(data_type)) => type_rewrite::typeof_arrow_type_at(&data_type, scaled)?,
                     Some(Err(error)) => {
                         // Answering from a guess would be worse than leaving the
                         // runtime fallback; log and keep the call.

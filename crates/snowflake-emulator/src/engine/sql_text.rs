@@ -481,8 +481,19 @@ fn rewrite_part_from(characters: &[char], mut index: usize, output: &mut String)
 }
 
 fn normalize_json_path_quotes(sql: &str) -> String {
+    // A `{…}` OBJECT constant separates its keys from their values with a
+    // colon too, and `{'a': 'x'}` must not become `{'a': ['x']}`. Track which
+    // colon is an object separator (`expecting_key` true at the top level of a
+    // brace) so only a JSON path's `v:'a'` is wrapped. Parentheses, brackets
+    // and nested braces push a frame of their own so their commas and colons
+    // cannot change the outer object's state.
+    enum Frame {
+        Object { expecting_key: bool },
+        Other,
+    }
     let characters = sql.chars().collect::<Vec<_>>();
     let mut output = String::with_capacity(sql.len() + 8);
+    let mut frames: Vec<Frame> = Vec::new();
     let mut index = 0;
     let mut single_quote = false;
     let mut double_quote = false;
@@ -559,7 +570,39 @@ fn normalize_json_path_quotes(sql: &str) -> String {
                 output.push('*');
                 index += 2;
             }
+            '{' => {
+                frames.push(Frame::Object {
+                    expecting_key: true,
+                });
+                output.push(character);
+                index += 1;
+            }
+            '(' | '[' => {
+                frames.push(Frame::Other);
+                output.push(character);
+                index += 1;
+            }
+            '}' | ')' | ']' => {
+                frames.pop();
+                output.push(character);
+                index += 1;
+            }
+            ',' => {
+                if let Some(Frame::Object { expecting_key }) = frames.last_mut() {
+                    *expecting_key = true;
+                }
+                output.push(character);
+                index += 1;
+            }
             ':' if next != Some(':') => {
+                if let Some(Frame::Object { expecting_key }) = frames.last_mut()
+                    && *expecting_key
+                {
+                    *expecting_key = false;
+                    output.push(character);
+                    index += 1;
+                    continue;
+                }
                 let mut cursor = index + 1;
                 while characters
                     .get(cursor)

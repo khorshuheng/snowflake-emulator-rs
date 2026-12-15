@@ -741,7 +741,7 @@ impl InformationSchemaTable {
                         view,
                         field,
                         index + 1,
-                    ));
+                    )?);
                 }
             }
         }
@@ -1332,14 +1332,15 @@ fn information_schema_column_row(
     view: InfoSchemaView,
     field: &Field,
     ordinal: usize,
-) -> Vec<Value> {
-    let snowflake_type = snowflake_type_for_arrow(field.data_type());
+) -> Result<Vec<Value>, EmulatorError> {
+    let snowflake_type = snowflake_type_for_arrow(field.data_type())
+        .ok_or_else(|| crate::model::types::unsupported_arrow_type(field.data_type()))?;
     let (precision, scale) = snowflake_type.precision_scale();
     let datetime_precision = snowflake_type.fractional_precision();
     // Same 47-field shape as [`column_row`], for the columns of
     // `INFORMATION_SCHEMA`'s own views: ordinary view columns (no default, no
     // identity), so the `IDENTITY_*` fields stay NULL.
-    json!([
+    Ok(json!([
         database.display.clone(),                            // 1 TABLE_CATALOG
         "INFORMATION_SCHEMA",                                // 2 TABLE_SCHEMA
         view.name(),                                         // 3 TABLE_NAME
@@ -1390,7 +1391,7 @@ fn information_schema_column_row(
     ])
     .as_array()
     .cloned()
-    .unwrap_or_default()
+    .unwrap_or_default())
 }
 
 impl fmt::Display for InfoSchemaView {

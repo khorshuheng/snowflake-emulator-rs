@@ -1502,20 +1502,19 @@ impl CatalogStore {
                         .as_ref()
                         .and_then(column_types_from_table)
                         .or_else(|| {
-                            storage_schema.as_ref().map(|arrow_schema| {
-                                arrow_schema
-                                    .fields()
-                                    .iter()
-                                    .map(|field| {
-                                        DeclaredColumn::new(
-                                            field.name().clone(),
-                                            crate::model::types::snowflake_type_for_arrow(
-                                                field.data_type(),
-                                            ),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+                            let arrow_schema = storage_schema.as_ref()?;
+                            arrow_schema
+                                .fields()
+                                .iter()
+                                .map(|field| {
+                                    Some(DeclaredColumn::new(
+                                        field.name().clone(),
+                                        crate::model::types::snowflake_type_for_arrow(
+                                            field.data_type(),
+                                        )?,
+                                    ))
+                                })
+                                .collect::<Option<Vec<_>>>()
                         });
                     let Some(columns) = columns else {
                         continue;

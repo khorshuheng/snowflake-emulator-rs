@@ -782,6 +782,11 @@ resolved through `TIMESTAMP_TYPE_MAPPING`.
   year-month overflow answers `100046 (22003)` where live has its own
   `260011 (2200U)`, and `INTERVAL '1' day` applied to a `TIME` answers a promoted
   value where live refuses with `001044`.
+- **Timestamp/time subtraction is refused by name.** `timestamp - timestamp`
+  and `time - time` plan to an Arrow `Duration` / `Interval`, which has no
+  Snowflake representation here, so they answer `001001 (0A000) Unsupported
+  feature: Arrow type … has no Snowflake representation` instead of rendering
+  `PT86400S`. Snowflake's interval value type is not modelled.
 - **`DATEADD(hour, 2147483648, …)` answers `252005`.** Live refuses the amount
   itself with `100039 (22003)`; this engine computes the shift and the encoder
   then rejects the resulting year. The interval spelling of the same amount is
