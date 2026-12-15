@@ -233,6 +233,7 @@ impl Engine {
         &self,
         session: &mut Session,
         statement: &Statement,
+        request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let Statement::CopyIntoSnowflake {
             kind,
@@ -292,6 +293,7 @@ impl Engine {
                     pattern.as_ref(),
                     file_format,
                     copy_options,
+                    request,
                 )
                 .await
             }
@@ -403,6 +405,7 @@ impl Engine {
         pattern: Option<&String>,
         file_format: &KeyValueOptions,
         copy_options: &KeyValueOptions,
+        request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let stage = self.resolve_stage(session, stage_reference).await?;
         let (named, inline) =
@@ -452,6 +455,8 @@ impl Engine {
         };
         let declared = snowflake_table.columns().to_vec();
         let planner_schema = provider.schema();
+        let excluded = copy_excluded_columns(&declared, into_columns)?;
+        let default_columns = default_columns_of(&excluded);
         let on_error = OnError::parse(copy_options)?;
         let size_limit = option_value(copy_options, "SIZE_LIMIT")
             .map(|value| {
@@ -595,7 +600,10 @@ impl Engine {
                 &schema,
                 &table,
                 &planner_schema,
+                &declared,
+                &default_columns,
                 accepted,
+                request,
             )
             .await?;
         }
@@ -632,6 +640,7 @@ impl Engine {
         let declared = snowflake_table.columns().to_vec();
         let planner_schema = provider.schema();
         let timezone = session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
+        let mut excluded = copy_excluded_columns(&declared, into_columns)?;
         // A variant projection is canonical JSON text at this point, so the
         // per-column conversion below cannot tell a JSON null from the word
         // `null`. Convert the query's projection to the target types first.
@@ -657,6 +666,14 @@ impl Engine {
         let result = self
             .execute_query(session, &query, StatementKind::Select, request)
             .await?;
+        if into_columns.is_none() {
+            // Without a column list the query's own width decides which trailing
+            // columns are left out.
+            let width = result.columns.len().min(declared.len());
+            let trailing = copy_excluded_columns(&declared[width..], Some(&[]))?;
+            excluded.extend(trailing);
+        }
+        let default_columns = default_columns_of(&excluded);
         let mut parsed = 0usize;
         let mut batches = Vec::new();
         for batch in &result.batches {
@@ -677,7 +694,10 @@ impl Engine {
                 &schema,
                 &table,
                 &planner_schema,
+                &declared,
+                &default_columns,
                 batches,
+                request,
             )
             .await?;
         }
@@ -908,7 +928,10 @@ impl Engine {
         schema: &str,
         table: &str,
         planner_schema: &SchemaRef,
+        declared: &[DeclaredColumn],
+        default_columns: &[DeclaredColumn],
         batches: Vec<RecordBatch>,
+        request: &ExecuteRequest<'_>,
     ) -> Result<usize, EmulatorError> {
         let tmp = format!("__sfemu_copy_{}", uuid::Uuid::new_v4().simple());
         let memory =
@@ -916,6 +939,26 @@ impl Engine {
         session
             .context
             .register_table(tmp.as_str(), Arc::new(memory))?;
+        if !default_columns.is_empty() {
+            let filled = self
+                .fill_copy_defaults(
+                    session,
+                    request,
+                    &tmp,
+                    planner_schema,
+                    declared,
+                    default_columns,
+                )
+                .await?;
+            let _ = session.context.deregister_table(tmp.as_str());
+            let memory = datafusion::datasource::MemTable::try_new(
+                Arc::clone(planner_schema),
+                vec![filled],
+            )?;
+            session
+                .context
+                .register_table(tmp.as_str(), Arc::new(memory))?;
+        }
         let sql = format!(
             "INSERT INTO {} SELECT * FROM {}",
             // The parts are storage keys, so they are folded before they are
@@ -945,6 +988,167 @@ impl Engine {
             .map(|count| count as usize)
             .sum())
     }
+
+    /// Fill the declared `DEFAULT` of every column the COPY INTO column list
+    /// left out.
+    ///
+    /// The projected batches already carry a typed `NULL` for those columns, so
+    /// the defaults are evaluated by a query over the temporary copy of them:
+    /// the query gives every default the same Snowflake rewrites, casts, and
+    /// `TIMESTAMP_TZ` offset handling a plain `INSERT` gets.
+    async fn fill_copy_defaults(
+        &self,
+        session: &mut Session,
+        request: &ExecuteRequest<'_>,
+        tmp: &str,
+        planner_schema: &SchemaRef,
+        declared: &[DeclaredColumn],
+        default_columns: &[DeclaredColumn],
+    ) -> Result<Vec<RecordBatch>, EmulatorError> {
+        let mut projections = Vec::with_capacity(declared.len() * 2);
+        for column in declared {
+            let is_default = default_columns
+                .iter()
+                .any(|default| default.name == column.name);
+            let name = crate::model::ident::quoted_sql(&column.name);
+            if is_default {
+                let expression = column.default_sql.as_deref().unwrap_or("NULL");
+                projections.push(format!(
+                    "CAST(({expression}) AS {}) AS {name}",
+                    column.snowflake_type.sql_type()
+                ));
+            } else {
+                projections.push(format!("{name} AS {name}"));
+            }
+        }
+        // The existing hidden offsets follow the visible columns: the date/time
+        // rewrite appends its own `__sf_offset_#<position>` after these, and that
+        // position counts the visible projection.
+        for column in declared {
+            if default_columns
+                .iter()
+                .any(|default| default.name == column.name)
+            {
+                continue;
+            }
+            if matches!(column.snowflake_type, SnowflakeType::TimestampTz { .. }) {
+                let hidden = crate::model::ident::quoted_sql(&column.hidden_offset_name());
+                projections.push(format!("{hidden} AS {hidden}"));
+            }
+        }
+        let sql = format!("SELECT {} FROM {tmp}", projections.join(", "));
+        let query_request = ExecuteRequest {
+            sql: "",
+            bindings: None,
+            describe_only: false,
+            multi_statement_count: None,
+            timezone: request.timezone.clone(),
+        };
+        let statements = Parser::parse_sql(&SnowflakeDialect {}, &sql)?;
+        let statement = statements.first().ok_or_else(|| {
+            EmulatorError::Sql("COPY INTO default fill produced no statement".to_string())
+        })?;
+        let result = self
+            .execute_query(session, statement, StatementKind::Select, &query_request)
+            .await?;
+        let result_batches = result.batches;
+        let tz_offsets = result.tz_offsets;
+        let rows = result_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+        if rows == 0 {
+            return Ok(vec![RecordBatch::new_empty(Arc::clone(planner_schema))]);
+        }
+        let combined = if result_batches.len() == 1 {
+            result_batches[0].clone()
+        } else {
+            concat_batches(&result_batches[0].schema(), &result_batches)?
+        };
+        if combined.num_columns() != declared.len() {
+            return Err(EmulatorError::Unsupported(format!(
+                "COPY INTO default fill produced {} column(s) for {} target column(s)",
+                combined.num_columns(),
+                declared.len()
+            )));
+        }
+        let mut arrays = Vec::with_capacity(planner_schema.fields().len());
+        for field in planner_schema.fields() {
+            if let Some(column_name) = field.name().strip_prefix(HIDDEN_OFFSET_PREFIX) {
+                let index = declared
+                    .iter()
+                    .position(|column| column.name == column_name)
+                    .ok_or_else(|| {
+                        EmulatorError::Unsupported(format!(
+                            "offset column '{column_name}' has no declared target"
+                        ))
+                    })?;
+                let array = tz_offsets.get(&index).cloned().unwrap_or_else(|| {
+                    datafusion::arrow::array::new_null_array(field.data_type(), rows)
+                });
+                let array = cast_or_error(&array, field.data_type(), field.name())?;
+                arrays.push(array);
+                continue;
+            }
+            let index = declared
+                .iter()
+                .position(|column| column.name == *field.name())
+                .ok_or_else(|| {
+                    EmulatorError::Unsupported(format!(
+                        "target column '{}' is missing from the default fill",
+                        field.name()
+                    ))
+                })?;
+            let array = combined.column(index).clone();
+            let array = cast_or_error(&array, field.data_type(), field.name())?;
+            arrays.push(array);
+        }
+        Ok(vec![RecordBatch::try_new(
+            Arc::clone(planner_schema),
+            arrays,
+        )?])
+    }
+}
+
+/// Columns an explicit COPY INTO column list leaves out, after refusing the
+/// ones Snowflake refuses.
+///
+/// `sql-reference/sql/copy-into-table`: "Any columns excluded from this column
+/// list are populated by their default value (NULL, if not specified). However,
+/// excluded columns cannot have a sequence as their default value."
+fn copy_excluded_columns(
+    declared: &[DeclaredColumn],
+    into_columns: Option<&[Ident]>,
+) -> Result<Vec<DeclaredColumn>, EmulatorError> {
+    let Some(columns) = into_columns else {
+        return Ok(Vec::new());
+    };
+    let excluded = declared
+        .iter()
+        .filter(|column| {
+            !columns
+                .iter()
+                .any(|listed| listed.value.eq_ignore_ascii_case(&column.name))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for column in &excluded {
+        if column.default_sql.is_none() && column.identity.is_some() {
+            return Err(EmulatorError::Sql(format!(
+                "column '{}' cannot have a sequence as its default value",
+                column.display_name()
+            )));
+        }
+    }
+    Ok(excluded)
+}
+
+fn default_columns_of(excluded: &[DeclaredColumn]) -> Vec<DeclaredColumn> {
+    excluded
+        .iter()
+        .filter(|column| column.default_sql.is_some())
+        .cloned()
+        .collect()
 }
 
 #[derive(Default)]

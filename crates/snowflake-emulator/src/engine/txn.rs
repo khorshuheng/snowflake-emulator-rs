@@ -554,7 +554,9 @@ impl Engine {
                 self.remove_stage_files(session, &staging.stage, staging.pattern.as_ref())
                     .await
             }
-            Statement::CopyIntoSnowflake { .. } => self.copy_into(session, statement).await,
+            Statement::CopyIntoSnowflake { .. } => {
+                self.copy_into(session, statement, request).await
+            }
             Statement::Drop {
                 object_type,
                 if_exists,

@@ -2609,3 +2609,144 @@ async fn copy_into_location_unloads_typed_variant_without_the_tag() {
     assert_eq!(values.len(), 1);
     assert_eq!(values[0][0], "\"2024-10-10\"");
 }
+
+/// `sql-reference/sql/copy-into-table`: columns excluded from a COPY INTO
+/// column list cannot have a sequence as their default value, so an omitted
+/// AUTOINCREMENT column is refused instead of loading NULL.
+#[tokio::test]
+async fn copy_into_rejects_an_omitted_identity_column() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE assigned (id NUMBER AUTOINCREMENT, name VARCHAR)")
+        .await;
+    harness
+        .exec("CREATE STAGE people_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness.stage_dir("people_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("people.json"),
+        "{\"name\":\"a\"}\n{\"name\":\"b\"}\n",
+    )
+    .unwrap();
+
+    for sql in [
+        "COPY INTO assigned (name) FROM (SELECT $1:name AS name FROM @people_stage/people.json)",
+        "COPY INTO assigned (name) FROM @people_stage",
+    ] {
+        let error = harness.try_exec(sql).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot have a sequence as its default value"),
+            "{sql}: {error}"
+        );
+    }
+    let empty = harness.exec("SELECT COUNT(*) AS c FROM assigned").await;
+    assert_eq!(rows(&empty), vec![vec!["0".to_string()]]);
+
+    // The plain INSERT still fills the sequence for the same omitted column.
+    harness
+        .exec("INSERT INTO assigned (name) VALUES ('c')")
+        .await;
+    let inserted = harness
+        .exec("SELECT id, name FROM assigned ORDER BY name")
+        .await;
+    assert_eq!(
+        rows(&inserted),
+        vec![vec!["1".to_string(), "c".to_string()]]
+    );
+}
+
+/// Columns excluded from a COPY INTO column list take their declared `DEFAULT`;
+/// a defaulted `TIMESTAMP_TZ` keeps the offset of the default literal, while a
+/// provided `TIMESTAMP_TZ` column keeps the offset the staged value had.
+#[tokio::test]
+async fn copy_into_fills_declared_defaults_for_omitted_columns() {
+    let mut harness = Harness::new().await;
+    harness.exec("ALTER SESSION SET TIMEZONE = 'UTC'").await;
+    harness
+        .exec(
+            "CREATE TABLE filled (id NUMBER(38,0) DEFAULT 7, name VARCHAR, \
+             label VARCHAR DEFAULT 'kept', at TIMESTAMP_TZ(6), \
+             fallback TIMESTAMP_TZ(6) DEFAULT '2024-01-01 00:00:00 +0100')",
+        )
+        .await;
+    harness
+        .exec("CREATE STAGE filled_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("filled_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(
+        &stage_dir.join("filled.csv"),
+        "name,at\nalpha,2024-02-03 04:05:06\nbeta,2024-02-04 05:06:07\n",
+    );
+
+    let copy = harness
+        .exec("COPY INTO filled (name, at) FROM @filled_stage")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let loaded = harness
+        .exec(
+            "SELECT id, label, at, fallback, TIMEZONE_HOUR(fallback) AS hours \
+             FROM filled ORDER BY name",
+        )
+        .await;
+    assert_eq!(
+        rows(&loaded),
+        vec![
+            vec![
+                "7".to_string(),
+                "kept".to_string(),
+                "2024-02-03T04:05:06Z".to_string(),
+                "2023-12-31T23:00:00Z".to_string(),
+                "1".to_string(),
+            ],
+            vec![
+                "7".to_string(),
+                "kept".to_string(),
+                "2024-02-04T05:06:07Z".to_string(),
+                "2023-12-31T23:00:00Z".to_string(),
+                "1".to_string(),
+            ],
+        ]
+    );
+
+    // The query source fills the same defaults; the omitted column with no
+    // default is still NULL.
+    harness.exec("TRUNCATE TABLE filled").await;
+    let copy = harness
+        .exec(
+            "COPY INTO filled (name) \
+             FROM (SELECT $1 AS name FROM @filled_stage/filled.csv)",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    let loaded = harness
+        .exec(
+            "SELECT id, label, at, fallback, TIMEZONE_HOUR(fallback) AS hours \
+             FROM filled ORDER BY name",
+        )
+        .await;
+    assert_eq!(
+        rows(&loaded),
+        vec![
+            vec![
+                "7".to_string(),
+                "kept".to_string(),
+                String::new(),
+                "2023-12-31T23:00:00Z".to_string(),
+                "1".to_string(),
+            ],
+            vec![
+                "7".to_string(),
+                "kept".to_string(),
+                String::new(),
+                "2023-12-31T23:00:00Z".to_string(),
+                "1".to_string(),
+            ],
+        ]
+    );
+}
