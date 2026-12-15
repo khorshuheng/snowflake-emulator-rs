@@ -264,15 +264,17 @@ impl Engine {
             Some(plan) => DataFrame::new(session.context.state(), plan),
             None => frame,
         };
+        // Bind values are applied before `SYSTEM$TYPEOF` reads the plan: a
+        // placeholder alone has no type, while the applied literal does.
+        let frame = match params {
+            Some(params) => frame.with_param_values(params)?,
+            None => frame,
+        };
         // `SYSTEM$TYPEOF` needs the plan's declared types, not the values.
         let plan = self
             .resolve_system_typeof(session, frame.logical_plan().clone())
             .await?;
         let frame = DataFrame::new(session.context.state(), plan);
-        let frame = match params {
-            Some(params) => frame.with_param_values(params)?,
-            None => frame,
-        };
         // A TRY_CAST whose AST source type was unknown is validated against the
         // planned Arrow type here; the pass also strips its marker.
         let plan = try_cast_rules::validate_plan(frame.logical_plan().clone())?;

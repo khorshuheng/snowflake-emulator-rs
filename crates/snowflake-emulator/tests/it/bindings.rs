@@ -760,3 +760,40 @@ async fn batch_binds_outside_insert_values_are_rejected() {
         ]
     );
 }
+
+/// SYSTEM$TYPEOF sees the applied bind value instead of an untyped placeholder.
+#[tokio::test]
+async fn system_typeof_resolves_applied_bind_values() {
+    let mut harness = Harness::new().await;
+    for (type_name, value, expected) in [
+        ("FIXED", "42", "NUMBER(2,0)[SB1]"),
+        ("FIXED", "123.45", "NUMBER(5,2)[SB2]"),
+        ("TEXT", "abc", "VARCHAR(3)[LOB]"),
+        ("DATE", "1704153600000", "DATE[SB4]"),
+    ] {
+        let bindings = serde_json::json!({
+            "1": {"type": type_name, "value": value}
+        });
+        let result = harness
+            .try_exec_bound("SELECT SYSTEM$TYPEOF(?)", &bindings)
+            .await
+            .unwrap_or_else(|error| panic!("{type_name} {value}: {error}"));
+        assert_eq!(
+            rows(&result),
+            vec![vec![expected.to_string()]],
+            "{type_name} {value}"
+        );
+    }
+    let bindings = serde_json::json!({
+        "1": {"type": "TIMESTAMP_NTZ", "value": "1704067200000000000"}
+    });
+    let result = harness
+        .try_exec_bound("SELECT SYSTEM$TYPEOF(?)", &bindings)
+        .await
+        .expect("timestamp typeof");
+    let text = &rows(&result)[0][0];
+    assert!(
+        text.starts_with("TIMESTAMP_NTZ("),
+        "timestamp bind type: {text}"
+    );
+}
