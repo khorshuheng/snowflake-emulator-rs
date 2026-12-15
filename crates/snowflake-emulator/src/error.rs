@@ -86,6 +86,10 @@ pub enum EmulatorError {
     NumericArgumentOutOfRange(String),
     #[error("Numeric value '{0}' is not recognized")]
     InvalidNumber(String),
+    /// `100050 (22023)`: `RANDOM(NULL)` — the optional seed is not a NULL
+    /// value; a supplied NULL is refused rather than propagated.
+    #[error("Invalid parameter value: NULL. Reason: seed must not be NULL")]
+    RandomSeedNull,
     /// `100071 (22000)`: a VARIANT value the target type cannot read, which is
     /// what live answers for `v:a::NUMBER` and for the same value written to a
     /// `NUMBER` column. `target` is Snowflake's own spelling (`FIXED`, `REAL`,
@@ -442,7 +446,8 @@ impl EmulatorError {
             Self::InvalidPredicate { .. } => "22000",
             Self::CannotConvertParameter { .. }
             | Self::InvalidTypeForParameter { .. }
-            | Self::UnsupportedTryCast { .. } => "22023",
+            | Self::UnsupportedTryCast { .. }
+            | Self::RandomSeedNull => "22023",
             Self::Compile { sql_state, .. } => sql_state,
             Self::InvalidIdentifier(_) => "42000",
             Self::TransactionAborted | Self::CommitAborted { .. } => "57014",
@@ -503,6 +508,7 @@ impl EmulatorError {
             Self::NumericValueOutOfRange(_) => "100039",
             Self::NumericArgumentOutOfRange(_) => "100045",
             Self::InvalidNumber(_) => "100038",
+            Self::RandomSeedNull => "100050",
             Self::VariantCast { .. } => "100071",
             // Snowflake's "Boolean value … is not recognized", and the SQL API's
             // typed bind-value error.
@@ -599,6 +605,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::NumericValueOutOfRange(_)
                     | Self::NumericArgumentOutOfRange(_)
                     | Self::InvalidNumber(_)
+                    | Self::RandomSeedNull
                     | Self::InvalidBoolean(_)
                     | Self::TemporalNotRecognized { .. }
                     | Self::TemporalFormatParse { .. }

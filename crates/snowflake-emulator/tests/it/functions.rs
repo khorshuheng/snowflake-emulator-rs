@@ -3145,6 +3145,146 @@ async fn exponent_literals_and_conversions_match_a_live_account() {
     }
 }
 
+/// `RANDOM([seed])` returns a signed 64-bit integer, a seed is stable per
+/// row, and unseeded calls differ per row and call (live-captured).
+#[tokio::test]
+async fn random_matches_a_live_account() {
+    let mut harness = harness().await;
+    let result = harness
+        .exec("SELECT RANDOM(), TYPEOF(RANDOM()), SYSTEM$TYPEOF(RANDOM())")
+        .await;
+    let row = &rows(&result)[0];
+    row[0]
+        .parse::<i64>()
+        .unwrap_or_else(|_| panic!("RANDOM() must be an integer, got {}", row[0]));
+    assert_eq!(row[1], "INTEGER");
+    assert!(
+        row[2].starts_with("NUMBER(19,0)["),
+        "RANDOM() is NUMBER(19,0), got {}",
+        row[2]
+    );
+
+    for (sql, expected) in [
+        ("SELECT RANDOM(42) = RANDOM(42)", "true"),
+        ("SELECT RANDOM(42) = RANDOM(43)", "false"),
+        ("SELECT RANDOM('42') = RANDOM(42)", "true"),
+        ("SELECT RANDOM(1.5) = RANDOM(2)", "true"),
+        ("SELECT RANDOM(1.4) = RANDOM(1)", "true"),
+        ("SELECT RANDOM(-1.5) = RANDOM(-2)", "true"),
+        (
+            "SELECT RANDOM(9223372036854775807) = RANDOM(9223372036854775807)",
+            "true",
+        ),
+        (
+            "SELECT RANDOM(-9223372036854775807) = RANDOM(-9223372036854775807)",
+            "true",
+        ),
+    ] {
+        check(&mut harness, &[(sql, expected)]).await;
+    }
+
+    let seeded = "SELECT RANDOM(42) FROM TABLE(GENERATOR(ROWCOUNT => 3))";
+    let first = rows(&harness.exec(seeded).await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(first.len(), 3);
+    let distinct = first.iter().collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct.len(), 3, "RANDOM(42) differs per row: {first:?}");
+    let second = rows(&harness.exec(seeded).await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(first, second, "seeded RANDOM is repeatable");
+
+    let unseeded = harness
+        .exec("SELECT RANDOM(), RANDOM() FROM TABLE(GENERATOR(ROWCOUNT => 3))")
+        .await;
+    let mut seen = std::collections::HashSet::new();
+    for row in rows(&unseeded) {
+        assert_ne!(
+            row[0], row[1],
+            "two unseeded RANDOM() calls in one row must differ"
+        );
+        for value in row {
+            value
+                .parse::<i64>()
+                .unwrap_or_else(|_| panic!("RANDOM() must be an integer, got {value}"));
+            assert!(
+                seen.insert(value.clone()),
+                "unseeded RANDOM() repeated {value}"
+            );
+        }
+    }
+
+    let result = harness
+        .exec("SELECT RANDSTR(3, RANDOM()), NORMAL(0, 1, RANDOM()), UNIFORM(0, 1, RANDOM())")
+        .await;
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row[0].chars().count(),
+        3,
+        "RANDSTR(3, RANDOM()) produced {:?}",
+        row[0]
+    );
+    row[1]
+        .parse::<f64>()
+        .unwrap_or_else(|_| panic!("NORMAL(0,1,RANDOM()) is a FLOAT, got {}", row[1]));
+    assert!(
+        matches!(row[2].as_str(), "0" | "1"),
+        "UNIFORM(0,1,RANDOM()) is an integer in 0..=1, got {}",
+        row[2]
+    );
+    check(
+        &mut harness,
+        &[(
+            "SELECT RANDSTR(3, RANDOM(42)) = RANDSTR(3, RANDOM(42))",
+            "true",
+        )],
+    )
+    .await;
+
+    for (sql, code, message) in [
+        (
+            "SELECT RANDOM(NULL)",
+            "100050",
+            "Invalid parameter value: NULL. Reason: seed must not be NULL",
+        ),
+        (
+            "SELECT RANDOM('')",
+            "100038",
+            "Numeric value '' is not recognized",
+        ),
+        (
+            "SELECT RANDOM('abc')",
+            "100038",
+            "Numeric value 'abc' is not recognized",
+        ),
+        (
+            "SELECT RANDOM('é')",
+            "100038",
+            "Numeric value 'é' is not recognized",
+        ),
+        (
+            "SELECT RANDOM(TRUE)",
+            "001044",
+            "SQL compilation error: Invalid argument types for function 'RANDOM': (BOOLEAN)",
+        ),
+        (
+            "SELECT RANDOM(9223372036854775808)",
+            "100038",
+            "Numeric value '9223372036854775808' is not recognized",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn numeric_conversion_errors_split_recognized_from_out_of_range() {
     let mut harness = harness().await;

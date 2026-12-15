@@ -1009,12 +1009,13 @@ async fn ratio_to_report_evaluates_a_volatile_argument_once_per_row() {
     let mut harness = Harness::new().await;
     // If the argument were evaluated twice (once for the numerator and once
     // inside SUM), the two independent RANDOM() sequences would make the
-    // ratios disagree with the partition's own sum.
+    // ratios disagree with the partition's own sum. Cast to FLOAT so the ratio
+    // is not rounded at decimal scale 6 (RANDOM is a 64-bit integer).
     let values = rows(
         &harness
             .exec(
                 "SELECT SUM(r) FROM (\
-                 SELECT RATIO_TO_REPORT(RANDOM()) OVER () AS r \
+                 SELECT RATIO_TO_REPORT(RANDOM()::FLOAT) OVER () AS r \
                  FROM TABLE(GENERATOR(ROWCOUNT => 8)))",
             )
             .await,
