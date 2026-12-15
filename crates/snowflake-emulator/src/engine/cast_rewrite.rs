@@ -218,8 +218,9 @@ fn text_cast_length(data_type: &DataType) -> Option<Option<u64>> {
         | DataType::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => {
             Some(Some(*length))
         }
+        DataType::String(Some(length)) => Some(Some(*length)),
         // `CHAR` is synonymous with `VARCHAR` except that a missing length is
-        // `CHAR(1)` (`sql-reference/data-types-text`).
+        // `CHAR(1)` (`sql-reference/data-types-text`); `NCHAR` is its twin.
         DataType::Char(None) | DataType::Character(None) => Some(Some(1)),
         DataType::Varchar(None)
         | DataType::CharVarying(None)
@@ -228,12 +229,23 @@ fn text_cast_length(data_type: &DataType) -> Option<Option<u64>> {
         | DataType::String(None)
         | DataType::Text
         | DataType::Clob(None) => Some(None),
-        DataType::Custom(name, arguments) if is_char_name(name) => Some(Some(
-            arguments
-                .first()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1),
-        )),
+        DataType::Custom(name, arguments) => custom_text_length(name, arguments),
+        _ => None,
+    }
+}
+
+/// The length of a text synonym the parser leaves as `DataType::Custom`
+/// (`VARCHAR2`, `NVARCHAR2`, `TEXT(n)`, `NCHAR`), with `CHAR`/`NCHAR`'s
+/// one-character default and no default for the `VARCHAR` family.
+fn custom_text_length(
+    name: &datafusion::sql::sqlparser::ast::ObjectName,
+    arguments: &[String],
+) -> Option<Option<u64>> {
+    let type_name = name.0.last().and_then(|part| part.as_ident())?;
+    let length = arguments.first().and_then(|argument| argument.parse().ok());
+    match type_name.value.to_ascii_uppercase().as_str() {
+        "CHAR" | "CHARACTER" | "NCHAR" => Some(Some(length.unwrap_or(1))),
+        "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "STRING" | "TEXT" => Some(length),
         _ => None,
     }
 }
@@ -257,10 +269,10 @@ fn planable_type(data_type: &DataType) -> Option<DataType> {
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
             DataType::Double(ExactNumberInfo::None)
         }
-        "STRING" | "TEXT" | "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" => {
+        "STRING" | "TEXT" | "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "NCHAR VARYING" => {
             string_type(arguments)
         }
-        "CHAR" | "CHARACTER" => char_type(arguments),
+        "CHAR" | "CHARACTER" | "NCHAR" => char_type(arguments),
         "BOOLEAN" | "BOOL" => DataType::Boolean,
         "DATE" => DataType::Date,
         "TIME" => DataType::Time(None, datafusion::sql::sqlparser::ast::TimezoneInfo::None),
@@ -271,7 +283,7 @@ fn planable_type(data_type: &DataType) -> Option<DataType> {
     })
 }
 
-/// `VARCHAR(n)` keeps its length; `TEXT`/`STRING` do not carry one.
+/// `VARCHAR(n)` keeps its length; a bare synonym maps to text without one.
 fn string_type(arguments: &[String]) -> DataType {
     match arguments.first().and_then(|argument| argument.parse().ok()) {
         // `VARCHAR` without a length is Snowflake's 16 MB default, which the
@@ -292,18 +304,6 @@ fn char_type(arguments: &[String]) -> DataType {
     DataType::Varchar(Some(
         datafusion::sql::sqlparser::ast::CharacterLength::IntegerLength { length, unit: None },
     ))
-}
-
-fn is_char_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
-    name.0
-        .last()
-        .and_then(|part| part.as_ident())
-        .is_some_and(|ident| {
-            matches!(
-                ident.value.to_ascii_uppercase().as_str(),
-                "CHAR" | "CHARACTER"
-            )
-        })
 }
 
 fn is_binary_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
@@ -408,11 +408,19 @@ mod tests {
         );
         assert_eq!(
             rewrite("SELECT CAST(a AS VARCHAR2(10)) FROM t"),
-            "SELECT CAST(a AS VARCHAR(10)) FROM t"
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 10) FROM t"
         );
         assert_eq!(
             rewrite("SELECT CAST(a AS NVARCHAR2(5)) FROM t"),
-            "SELECT CAST(a AS VARCHAR(5)) FROM t"
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 5) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS NCHAR(3)) FROM t"),
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 3) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS NCHAR) FROM t"),
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 1) FROM t"
         );
     }
 
@@ -433,6 +441,14 @@ mod tests {
         assert_eq!(
             rewrite("SELECT CAST(a AS VARCHAR(5)) FROM t"),
             "SELECT sf_str_check_length(sf_str_cast_text(a), 5) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS STRING(3)) FROM t"),
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 3) FROM t"
+        );
+        assert_eq!(
+            rewrite("SELECT CAST(a AS TEXT(3)) FROM t"),
+            "SELECT sf_str_check_length(sf_str_cast_text(a), 3) FROM t"
         );
     }
 

@@ -34,7 +34,73 @@ pub(crate) fn normalize_date_time_sql(sql: &str) -> String {
 /// path re-applies it to the text it hands back for planning, so both parse the
 /// same shape.
 pub(crate) fn normalize_statement_sql(sql: &str) -> String {
-    normalize_reserved_word_names(&normalize_date_time_sql(sql))
+    normalize_reserved_word_names(&normalize_nchar_varying_sql(&normalize_date_time_sql(sql)))
+}
+
+/// `NCHAR VARYING` is a documented synonym of `VARCHAR`, but the bundled
+/// sqlparser reads `NCHAR` as a custom type name and refuses the `VARYING`
+/// token that follows. Rewrite the pair to `VARCHAR` before parsing, copying
+/// quoted runs and comments verbatim like the other text scanners here.
+fn normalize_nchar_varying_sql(sql: &str) -> String {
+    let characters: Vec<char> = sql.chars().collect();
+    let mut output = String::with_capacity(sql.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '-' && characters.get(index + 1) == Some(&'-') {
+            while index < characters.len() && characters[index] != '\n' {
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push_str("/*");
+            index += 2;
+            while index < characters.len() {
+                if characters[index] == '*' && characters.get(index + 1) == Some(&'/') {
+                    output.push_str("*/");
+                    index += 2;
+                    break;
+                }
+                output.push(characters[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            index = copy_quoted(&characters, index, character, &mut output);
+            continue;
+        }
+        if character == '$'
+            && let Some(tag_length) = dollar_tag_length(&characters, index)
+        {
+            index = copy_dollar_quoted(&characters, index, tag_length, &mut output);
+            continue;
+        }
+        let at_name_start = index == 0
+            || !characters
+                .get(index.wrapping_sub(1))
+                .is_some_and(|previous| is_name_char(*previous));
+        if at_name_start && word_at(&characters, index, "NCHAR") {
+            let mut next = index + "NCHAR".len();
+            let whitespace_start = next;
+            while characters
+                .get(next)
+                .is_some_and(|character| character.is_whitespace())
+            {
+                next += 1;
+            }
+            if next > whitespace_start && word_at(&characters, next, "VARYING") {
+                output.push_str("VARCHAR");
+                index = next + "VARYING".len();
+                continue;
+            }
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
 }
 
 /// The words whose plain-name meaning the parser overwrites with syntax.

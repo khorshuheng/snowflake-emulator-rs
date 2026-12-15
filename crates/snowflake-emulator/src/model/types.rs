@@ -183,7 +183,7 @@ impl SnowflakeType {
                 parse_number_type(precision, scale)
             }
             "FLOAT4" | "FLOAT8" | "DOUBLE" | "REAL" | "FLOAT" => Ok(Self::Float),
-            "CHAR" | "CHARACTER" => Ok(Self::Text {
+            "CHAR" | "CHARACTER" | "NCHAR" => Ok(Self::Text {
                 length: validate_text_length(Some(
                     arguments
                         .first()

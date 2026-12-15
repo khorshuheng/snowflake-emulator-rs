@@ -1145,7 +1145,15 @@ fn is_text_type(data_type: &SqlDataType) -> bool {
     ) {
         return true;
     }
-    matches!(data_type, SqlDataType::Custom(name, _) if last_name(name).is_some_and(|name| matches!(name.as_str(), "STRING" | "TEXT" | "VARCHAR" | "CHAR" | "NVARCHAR")))
+    matches!(
+        data_type,
+        SqlDataType::Custom(name, _)
+            if last_name(name).is_some_and(|name| matches!(
+                name.as_str(),
+                "STRING" | "TEXT" | "VARCHAR" | "VARCHAR2" | "CHAR" | "CHARACTER" | "NCHAR"
+                    | "NVARCHAR" | "NVARCHAR2"
+            ))
+    )
 }
 
 fn is_numeric_type(data_type: &SqlDataType) -> bool {

@@ -1104,6 +1104,100 @@ async fn cast_to_binary_uses_the_binary_input_format() {
     assert_eq!(result.columns[0].length, Some(2));
 }
 
+/// Text-synonym cast targets keep their declared length and strict truncation;
+/// `NCHAR` is `CHAR` (length 1 by default), and `NCHAR VARYING` is `VARCHAR`.
+const TEXT_SYNONYM_CAST_CASES: &[(&str, &str)] = &[
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS STRING(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS TEXT(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS VARCHAR2(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS NVARCHAR2(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS NCHAR))",
+        "VARCHAR(1)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS NCHAR(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    (
+        "SELECT SYSTEM$TYPEOF(CAST(NULL AS NCHAR VARYING(3)))",
+        "VARCHAR(3)[LOB]",
+    ),
+    ("SELECT CAST('ab' AS STRING(3))", "ab"),
+    ("SELECT CAST('ab' AS TEXT(3))", "ab"),
+    ("SELECT CAST('ab' AS VARCHAR2(3))", "ab"),
+    ("SELECT CAST('ab' AS NVARCHAR2(3))", "ab"),
+    ("SELECT CAST('ab' AS NCHAR(3))", "ab"),
+    ("SELECT CAST('ab' AS NCHAR VARYING(3))", "ab"),
+    ("SELECT TRY_CAST('abcd' AS VARCHAR2(3))", ""),
+    ("SELECT TRY_CAST('abcd' AS NCHAR VARYING(3))", ""),
+];
+
+#[tokio::test]
+async fn cast_text_synonym_targets_keep_their_length() {
+    let mut harness = harness().await;
+    check(&mut harness, TEXT_SYNONYM_CAST_CASES).await;
+    for (sql, code, message) in [
+        (
+            "SELECT CAST('abcd' AS STRING(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('abcd' AS TEXT(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('abcd' AS VARCHAR2(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('abcd' AS NVARCHAR2(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('ab' AS NCHAR)",
+            "100078",
+            "String 'ab' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('abcd' AS NCHAR(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+        (
+            "SELECT CAST('abcd' AS NCHAR VARYING(3))",
+            "100078",
+            "String 'abcd' is too long and would be truncated",
+        ),
+    ] {
+        let error = harness
+            .try_exec(sql)
+            .await
+            .expect_err(&format!("{sql} should fail"));
+        assert_eq!(error.code(), code, "{sql}: {error}");
+        assert_eq!(error.to_string(), message, "{sql}");
+    }
+    let result = harness.exec("SELECT CAST(NULL AS VARCHAR2(3)) AS x").await;
+    assert_eq!(result.columns[0].wire_type, "text");
+    assert_eq!(result.columns[0].length, Some(3));
+}
+
 /// `test_conditional_functions` from `test_string_functions.py`.
 const CONDITIONAL_FUNCTIONS_CASES: &[(&str, &str)] = &[
     ("SELECT EQUAL_NULL(NULL, NULL)", "true"),
