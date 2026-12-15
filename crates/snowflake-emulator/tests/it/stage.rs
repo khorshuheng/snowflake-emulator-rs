@@ -959,6 +959,46 @@ async fn copy_into_from_query_applies_transformations() {
 }
 
 #[tokio::test]
+async fn copy_into_from_query_casts_variant_fields() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE events (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness
+        .exec("CREATE STAGE events_stage FILE_FORMAT=(TYPE=JSON)")
+        .await;
+    let stage_dir = harness.stage_dir("events_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("events.json"),
+        "{\"id\": null, \"name\": \"alpha\"}\n{\"id\": 2, \"name\": \"beta\"}\n",
+    )
+    .unwrap();
+
+    // A JSON null arrives as the variant text `null`: casting it to NUMBER
+    // has to yield SQL NULL, not fail as a string, and a JSON string has to
+    // lose its quotes. This is the same coercion an `INSERT ... SELECT` uses.
+    let copy = harness
+        .exec(
+            "COPY INTO events (id, name) FROM \
+             (SELECT $1:id AS id, $1:name AS name FROM @events_stage)",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+    let select = harness
+        .exec("SELECT id, name FROM events ORDER BY name")
+        .await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec![String::new(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
 async fn copy_into_location_unloads_csv_and_parquet() {
     let mut harness = Harness::new().await;
     harness

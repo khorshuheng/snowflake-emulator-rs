@@ -632,8 +632,30 @@ impl Engine {
         let declared = snowflake_table.columns().to_vec();
         let planner_schema = provider.schema();
         let timezone = session.timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
+        // A variant projection is canonical JSON text at this point, so the
+        // per-column conversion below cannot tell a JSON null from the word
+        // `null`. Convert the query's projection to the target types first.
+        let targets: Vec<(usize, DeclaredColumn)> = match into_columns {
+            Some(columns) => columns
+                .iter()
+                .enumerate()
+                .filter_map(|(position, column)| {
+                    declared
+                        .iter()
+                        .find(|declared| declared.name.eq_ignore_ascii_case(&column.value))
+                        .map(|declared| (position, declared.clone()))
+                })
+                .collect(),
+            None => declared
+                .iter()
+                .enumerate()
+                .map(|(position, declared)| (position, declared.clone()))
+                .collect(),
+        };
+        let mut query = query.clone();
+        super::insert_rewrite::coerce_query_projection(self, session, &mut query, &targets).await?;
         let result = self
-            .execute_query(session, query, StatementKind::Select, request)
+            .execute_query(session, &query, StatementKind::Select, request)
             .await?;
         let mut parsed = 0usize;
         let mut batches = Vec::new();

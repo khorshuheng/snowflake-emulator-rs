@@ -1113,6 +1113,36 @@ fn rewrite_semi_projection(
     }
 }
 
+/// Convert a query's output columns to the declared types of the table they
+/// are loaded into.
+///
+/// `COPY INTO t FROM (SELECT ...)` evaluates its source query and converts each
+/// result batch separately, where only Arrow's cast rules are left: a VARIANT
+/// column is canonical JSON text, so a JSON `null` looked like the string
+/// `null` and a JSON string kept its quotes. Rewriting the projection through
+/// [`json_rewrite::coerce_write_value`] first gives it the same Snowflake
+/// conversion an `INSERT ... SELECT` uses.
+pub(crate) async fn coerce_query_projection(
+    engine: &Engine,
+    session: &Session,
+    statement: &mut Statement,
+    targets: &[(usize, DeclaredColumn)],
+) -> Result<(), EmulatorError> {
+    if targets.is_empty() || !matches!(statement, Statement::Query(_)) {
+        return Ok(());
+    }
+    let source = statement.clone();
+    let (mut json, _) = engine.column_context(session, &source).await;
+    engine
+        .resolve_statement_relations(session, &source, &mut json)
+        .await;
+    let Statement::Query(query) = statement else {
+        return Ok(());
+    };
+    let mut rewritten = false;
+    rewrite_semi_projection(&mut query.body, targets, &json, &mut rewritten)
+}
+
 /// The `UPDATE` counterpart of [`coerce_insert_values`].
 ///
 /// `UPDATE … FROM` reads the assignments back out of a generated `SELECT`, so the
