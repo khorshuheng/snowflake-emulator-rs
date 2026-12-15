@@ -332,8 +332,8 @@ fn is_too_long(error: &DataFusionError) -> bool {
 ///
 /// Live answers `002031 (42601)` "Unsupported subquery type cannot be evaluated"
 /// for each of these: a correlated scalar that cannot be shown to return one row,
-/// a correlated subquery (scalar or set) that carries a `LIMIT`, and a
-/// correlation nested two levels. The clauses this engine *can* decorrelate are
+/// and a correlated subquery (scalar or set) that carries a `LIMIT`. The clauses
+/// this engine *can* decorrelate are
 /// lifted before planning, and a set subquery outside a filter is rewritten into a
 /// counted scalar first (`engine/correlated_rewrite`), so what reaches the planner
 /// is the set live refuses too — plus the few set bodies that rewrite declines

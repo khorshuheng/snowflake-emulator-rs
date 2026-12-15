@@ -53,7 +53,7 @@ impl Engine {
         &self,
         session: &Session,
         statement: &mut Statement,
-    ) -> Result<(), EmulatorError> {
+    ) -> Result<json_rewrite::JsonContext, EmulatorError> {
         let (mut json, boolean) = self.column_context(session, statement).await;
         // A derived table's, a CTE's and a view's own output columns are not in
         // the catalog pass, and a reference to one has no type of its own.
@@ -74,7 +74,8 @@ impl Engine {
         // reader: DataFusion's coercion would build an `i64` nanosecond literal,
         // which cannot hold year 1 (see `dt_operands`).
         dt_operands::rewrite_statement(statement, &json);
-        bool_rewrite::rewrite_statement(statement, &boolean)
+        bool_rewrite::rewrite_statement(statement, &boolean)?;
+        Ok(json)
     }
 
     /// Snowflake-visible spelling of a view's output column.
@@ -213,7 +214,7 @@ impl Engine {
         self.rewrite_row_sources(session, statement).await;
         Box::pin(udf_rewrite::expand(session, statement)).await?;
         super::sequence::rewrite_statement(session, statement)?;
-        self.apply_column_rewrites(session, statement).await?;
+        let _ = self.apply_column_rewrites(session, statement).await?;
         str_rewrite::rewrite_statement(statement);
         agg_rewrite::rewrite_statement(statement)?;
         window_rewrite::rewrite_statement(statement)?;
