@@ -1,8 +1,8 @@
 //! Statement handlers for INSERT: the value checks, defaults, identity reservations, and the statement shapes that copy rows.
 
 use super::bindings::{
-    DecodedBindings, array_bind_unsupported_error, decode_bindings, encode_positional_bindings,
-    insert_supports_array_bind,
+    DecodedBindings, array_bind_unsupported_error, count_placeholders, decode_bindings,
+    encode_positional_bindings, insert_supports_array_bind,
 };
 use super::str_lex;
 use super::*;
@@ -18,6 +18,25 @@ impl Engine {
         if let DecodedBindings::Batch(rows) = decode_bindings(request.bindings)? {
             if !array_bind_supported {
                 return Err(array_bind_unsupported_error());
+            }
+            if rows.is_empty() {
+                let dummy_bindings = empty_batch_dummy_bindings(request.bindings);
+                let dummy_request = ExecuteRequest {
+                    sql: request.sql,
+                    bindings: dummy_bindings.as_ref(),
+                    describe_only: request.describe_only,
+                    multi_statement_count: request.multi_statement_count,
+                    timezone: request.timezone.clone(),
+                };
+                self.validate_insert_target(session, insert).await?;
+                let mut dummy = insert.clone();
+                self.prepare_insert(session, &mut dummy, &dummy_request, false)
+                    .await?;
+                let mut result =
+                    QueryResult::dml(Uuid::new_v4().to_string(), StatementKind::Insert, vec![0]);
+                result.number_of_binds = count_placeholders(&Statement::Insert(insert.clone()));
+                result.array_bind_supported = true;
+                return Ok(result);
             }
             let mut total = 0u64;
             let mut number_of_binds = 0;
@@ -76,6 +95,43 @@ impl Engine {
             result.array_bind_supported = array_bind_supported;
             Ok(result)
         }
+    }
+
+    /// Resolve the INSERT target (and any explicit column list) for a batch
+    /// that has no rows to run through the normal execution path.
+    async fn validate_insert_target(
+        &self,
+        session: &Session,
+        insert: &datafusion::sql::sqlparser::ast::Insert,
+    ) -> Result<(), EmulatorError> {
+        use datafusion::sql::sqlparser::ast::TableObject;
+
+        let TableObject::TableName(name) = &insert.table else {
+            return Ok(());
+        };
+        let (database, schema, table) = resolve_table_name(name, session)?;
+        let provider = session.table_provider(&database, &schema, &table).await?;
+        let Some(provider_table) = (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+        else {
+            return Ok(());
+        };
+        for column in &insert.columns {
+            let Some(name) = column.0.last().and_then(|part| part.as_ident()) else {
+                continue;
+            };
+            let key = name.value.to_lowercase();
+            if !provider_table
+                .columns()
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(&key))
+            {
+                return Err(EmulatorError::Sql(format!(
+                    "column '{}' does not exist",
+                    name.value
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Apply the value rewrites an `INSERT` needs before it is planned.
@@ -1039,6 +1095,23 @@ fn has_values_forbidden_call(expr: &SqlExpr, unsupported_anywhere: bool) -> bool
         std::ops::ControlFlow::Continue(())
     });
     found
+}
+
+/// Replace an empty array binding's columns with scalar NULL entries so the
+/// normal INSERT preparation can validate the target without touching rows.
+fn empty_batch_dummy_bindings(bindings: Option<&Value>) -> Option<Value> {
+    let Some(Value::Object(bindings)) = bindings else {
+        return None;
+    };
+    let mut dummy = serde_json::Map::new();
+    for (key, entry) in bindings {
+        let type_name = entry.get("type").and_then(Value::as_str).unwrap_or("TEXT");
+        dummy.insert(
+            key.clone(),
+            serde_json::json!({ "type": type_name, "value": Value::Null }),
+        );
+    }
+    Some(Value::Object(dummy))
 }
 
 /// What [`Engine::prepare_insert`] changed, so the caller knows whether the

@@ -941,3 +941,44 @@ async fn named_binds_work_in_insert_values() {
         vec![vec!["5".to_string(), "5".to_string()]]
     );
 }
+
+/// An empty array binding still validates the INSERT target and reports the
+/// statement's bind count instead of silently answering success.
+#[tokio::test]
+async fn empty_batch_insert_validates_its_target() {
+    let mut harness = Harness::new().await;
+    let empty = serde_json::json!({
+        "1": {"type": "FIXED", "value": []},
+        "2": {"type": "TEXT", "value": []}
+    });
+    let error = harness
+        .try_exec_bound("INSERT INTO no_such_batch_table VALUES (?, ?)", &empty)
+        .await
+        .expect_err("an empty batch must still resolve its target");
+    let message = error.to_string().to_ascii_uppercase();
+    assert!(
+        message.contains("NO_SUCH_BATCH_TABLE")
+            || message.contains("NOT EXIST")
+            || message.contains("NOT FOUND"),
+        "unexpected error: {error}"
+    );
+
+    harness
+        .exec("CREATE OR REPLACE TABLE empty_batch_target (a INTEGER, b VARCHAR)")
+        .await;
+    let result = harness
+        .try_exec_bound("INSERT INTO empty_batch_target VALUES (?, ?)", &empty)
+        .await
+        .expect("empty batch into a valid target");
+    assert_eq!(rows(&result), vec![vec!["0".to_string()]]);
+    assert_eq!(result.number_of_binds, 2);
+    assert!(result.array_bind_supported);
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT COUNT(*) FROM empty_batch_target")
+                .await
+        ),
+        vec![vec!["0".to_string()]]
+    );
+}
