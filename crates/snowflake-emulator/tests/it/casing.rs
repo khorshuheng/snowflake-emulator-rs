@@ -1485,3 +1485,77 @@ async fn json_bracket_keys_resolve_unquoted_identifiers() {
     assert_eq!(message, "SQL compilation error: invalid identifier 'A'");
     assert_eq!((code, state), ("000904", "42000"));
 }
+
+/// A quoted identifier holding two adjacent double quotes keeps both across
+/// the planner's text boundary.
+///
+/// `Display` writes the pair once (`EscapeQuotedString` takes it for an
+/// already-escaped quote), so `SELECT 1 AS "a""""b"` named the column `a"b`
+/// here while a live account names it `a""b`.
+#[tokio::test]
+async fn a_projection_alias_holding_two_adjacent_quotes_survives_planning() {
+    let mut harness = Harness::new().await;
+
+    let result = harness.exec(r#"SELECT 1 AS "a""""b""#).await;
+    assert_eq!(column_names(&result), vec!["a\"\"b".to_string()]);
+
+    let result = harness
+        .exec(r#"SELECT "q"."a""""b" FROM (SELECT 1 AS "a""""b") AS "q""#)
+        .await;
+    assert_eq!(column_names(&result), vec!["a\"\"b".to_string()]);
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+
+    let result = harness
+        .exec(r#"WITH "c""""t" AS (SELECT 1 AS "a""""b") SELECT * FROM "c""""t""#)
+        .await;
+    assert_eq!(column_names(&result), vec!["a\"\"b".to_string()]);
+    assert_eq!(rows(&result), vec![vec!["1".to_string()]]);
+
+    // An expression's own name carries the quoted identifier as text.
+    let result = harness
+        .exec(r#"SELECT "a""""b" + 1 FROM (SELECT 1 AS "a""""b")"#)
+        .await;
+    assert_eq!(column_names(&result), vec!["\"A\"\"\"\"B\" + 1".to_string()]);
+    assert_eq!(rows(&result), vec![vec!["2".to_string()]]);
+}
+
+/// The same value as a table name, a column name, an `INSERT` column, an
+/// `UPDATE` target and a `USING` column.
+#[tokio::test]
+async fn a_table_and_column_name_holding_two_adjacent_quotes_survive_planning() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(r#"CREATE TABLE "t""""x" ("c""""y" INTEGER)"#)
+        .await;
+    harness
+        .exec(r#"INSERT INTO "t""""x" ("c""""y") VALUES (7)"#)
+        .await;
+    harness.exec(r#"UPDATE "t""""x" SET "c""""y" = 8"#).await;
+    let result = harness.exec(r#"SELECT "c""""y" FROM "t""""x""#).await;
+    assert_eq!(column_names(&result), vec!["c\"\"y".to_string()]);
+    assert_eq!(rows(&result), vec![vec!["8".to_string()]]);
+
+    let result = harness
+        .exec(r#"SELECT a."c""""y" FROM "t""""x" AS a JOIN "t""""x" AS b USING ("c""""y")"#)
+        .await;
+    assert_eq!(column_names(&result), vec!["c\"\"y".to_string()]);
+    assert_eq!(rows(&result), vec![vec!["8".to_string()]]);
+}
+
+/// The same value through `CREATE TABLE AS` and a stored view body, both of
+/// which render the statement to text before planning it again.
+#[tokio::test]
+async fn a_stored_column_holding_two_adjacent_quotes_survives_planning() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(r#"CREATE TABLE ctas AS SELECT 1 AS "a""""b""#)
+        .await;
+    let result = harness.exec("SELECT * FROM ctas").await;
+    assert_eq!(column_names(&result), vec!["a\"\"b".to_string()]);
+
+    harness
+        .exec(r#"CREATE VIEW vv AS SELECT 1 AS "a""""b""#)
+        .await;
+    let result = harness.exec("SELECT * FROM vv").await;
+    assert_eq!(column_names(&result), vec!["a\"\"b".to_string()]);
+}

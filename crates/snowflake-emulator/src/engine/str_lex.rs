@@ -45,31 +45,42 @@
 //! (`normalize_timestamp_tz_literals`, `normalize_json_path_quotes`): all three
 //! are quote- and comment-aware text scanners and must stay that way.
 //!
-//! Double-quoted identifiers cross the same boundary and `Display` applies the
+//! Double-quoted identifiers cross the same boundary, and `Display` applies the
 //! same convention to them (`escape_double_quote_string` skips doubling a quote
-//! that follows a backslash). An identifier decodes no escapes at all — only `""`
-//! doubling — so there the pair is simply lost: `SELECT $$a\"b$$` names its
-//! column `$$a\"b$$`, and the identifier written that way ends at the quote and
-//! takes the rest of the statement with it. [`escape_quoted`] doubles that quote,
-//! which is the whole identifier-side rule; a rendered identifier cannot end in a
-//! backslash, so there is no trailing-quote reading to weigh against it.
+//! after a backslash or another quote). An identifier decodes no escapes at all —
+//! only `""` doubling — so a name holding two adjacent quotes renders with one
+//! lost (`"a""b"` for `a""b`), and a run of two quotes after a backslash ends the
+//! identifier. An identifier has no dollar-quoted form, so [`QuotedIdentifiers`]
+//! pre-encodes a run of `k` quotes as `2k` (`2k - 1` after a backslash) before
+//! `Display` runs; [`escape_quoted`] then finishes the backslash case, and the
+//! parser folds the text back to the original value.
 
 use std::ops::ControlFlow;
 
-use datafusion::sql::sqlparser::ast::{DollarQuotedString, Expr, Value, VisitMut, VisitorMut};
+use datafusion::sql::sqlparser::ast::{
+    ArrayElemTypeDef, AssignmentTarget, ColumnDef, DataType, DollarQuotedString, Expr, FromTable,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, Statement, StructField, TableAlias,
+    TableFactor, TableObject, TableWithJoins, TypedString, UpdateTableFromKind, Value, VisitMut,
+    VisitorMut, WildcardAdditionalOptions,
+};
 
 /// Render an AST node as text the planner can parse.
 ///
-/// Every text boundary takes both steps: [`Literals`] first, so a literal
-/// `Display` would write ambiguously is re-encoded before the text is read,
-/// then [`escape_quoted`] for the backslashes `Display` leaves in place. A
-/// caller that collects a node's `to_string()` instead gets the planner's parse
-/// decoding each backslash a second time.
-pub fn render<T>(node: &mut T) -> String
+/// Every text boundary runs [`Literals`] (a literal `Display` would write
+/// ambiguously is re-encoded before the text is read), [`QuotedIdentifiers`
+/// (the same for a name holding a quote), then [`escape_quoted`] for the
+/// backslashes `Display` leaves in place. The node is cloned, so the caller's
+/// AST keeps its original values. A caller that collects a node's `to_string()`
+/// instead gets the planner's parse decoding each backslash a second time.
+pub fn render<T>(node: &T) -> String
 where
-    T: VisitMut + std::fmt::Display,
+    T: Clone + VisitMut + std::fmt::Display,
 {
+    let mut node = node.clone();
     let _ = node.visit(&mut Literals);
+    let _ = node.visit(&mut QuotedIdentifiers);
     escape_quoted(&node.to_string())
 }
 
@@ -103,6 +114,645 @@ impl VisitorMut for Literals {
             });
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Re-encode the double-quoted identifiers `Display` would write with a quote
+/// missing.
+///
+/// `EscapeQuotedString` leaves a quote single when the next character is
+/// another quote, so a name holding `a""b` renders as `"a""b"` and parses back
+/// as `a"b`. A quote directly after a backslash is left single for the same
+/// reason, and a run of two or more there ends the identifier. There is no
+/// dollar-quoted form for an identifier, so the value is pre-encoded before
+/// `Display` runs: a run of `k` quotes becomes `2k` quotes (or `2k - 1` after a
+/// backslash), which `Display` writes as the `2k` quotes the parser folds back
+/// to `k` after [`escape_quoted`] finishes the backslash case.
+struct QuotedIdentifiers;
+
+fn encode_quoted(ident: &mut Ident) {
+    if ident.quote_style != Some('"') || !ident.value.contains('"') {
+        return;
+    }
+    let characters: Vec<char> = ident.value.chars().collect();
+    let mut output = String::with_capacity(ident.value.len() + 4);
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] == '"' {
+            let mut end = index;
+            while end < characters.len() && characters[end] == '"' {
+                end += 1;
+            }
+            let run = end - index;
+            let quotes = if index > 0 && characters[index - 1] == '\\' {
+                2 * run - 1
+            } else {
+                2 * run
+            };
+            for _ in 0..quotes {
+                output.push('"');
+            }
+            index = end;
+        } else {
+            output.push(characters[index]);
+            index += 1;
+        }
+    }
+    ident.value = output;
+}
+
+fn encode_object_name(name: &mut ObjectName) {
+    for part in &mut name.0 {
+        match part {
+            ObjectNamePart::Identifier(ident) => encode_quoted(ident),
+            ObjectNamePart::Function(function) => {
+                encode_quoted(&mut function.name);
+                for arg in &mut function.args {
+                    encode_function_arg(arg);
+                }
+            }
+        }
+    }
+}
+
+fn encode_table_alias(alias: &mut TableAlias) {
+    encode_quoted(&mut alias.name);
+    for column in &mut alias.columns {
+        encode_quoted(&mut column.name);
+        if let Some(data_type) = &mut column.data_type {
+            encode_data_type(data_type);
+        }
+    }
+    if let Some(at) = &mut alias.at {
+        encode_quoted(at);
+    }
+}
+
+fn encode_data_type(data_type: &mut DataType) {
+    match data_type {
+        DataType::Custom(name, _) => encode_object_name(name),
+        DataType::Array(kind) => match kind {
+            ArrayElemTypeDef::AngleBracket(data_type)
+            | ArrayElemTypeDef::SquareBracket(data_type, _)
+            | ArrayElemTypeDef::Parenthesis(data_type) => encode_data_type(data_type),
+            ArrayElemTypeDef::None => {}
+        },
+        DataType::Map(key, value) => {
+            encode_data_type(key);
+            encode_data_type(value);
+        }
+        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+            for field in fields {
+                encode_struct_field(field);
+            }
+        }
+        DataType::Union(fields) => {
+            for field in fields {
+                encode_quoted(&mut field.field_name);
+                encode_data_type(&mut field.field_type);
+            }
+        }
+        DataType::Nested(columns) => {
+            for column in columns {
+                encode_column_def(column);
+            }
+        }
+        DataType::Table(Some(columns)) => {
+            for column in columns {
+                encode_column_def(column);
+            }
+        }
+        DataType::NamedTable { name, columns } => {
+            encode_object_name(name);
+            for column in columns {
+                encode_column_def(column);
+            }
+        }
+        DataType::Nullable(inner) | DataType::LowCardinality(inner) => encode_data_type(inner),
+        _ => {}
+    }
+}
+
+fn encode_column_def(column: &mut ColumnDef) {
+    encode_quoted(&mut column.name);
+    encode_data_type(&mut column.data_type);
+}
+
+fn encode_struct_field(field: &mut StructField) {
+    if let Some(name) = &mut field.field_name {
+        encode_quoted(name);
+    }
+    encode_data_type(&mut field.field_type);
+}
+
+fn encode_function_arg(arg: &mut FunctionArg) {
+    match arg {
+        FunctionArg::Named { name, arg, .. } => {
+            encode_quoted(name);
+            encode_function_arg_expr(arg);
+        }
+        FunctionArg::ExprNamed { arg, .. } => encode_function_arg_expr(arg),
+        FunctionArg::Unnamed(arg) => encode_function_arg_expr(arg),
+    }
+}
+
+fn encode_function_arg_expr(arg: &mut FunctionArgExpr) {
+    match arg {
+        FunctionArgExpr::QualifiedWildcard(name) => encode_object_name(name),
+        FunctionArgExpr::WildcardWithOptions(options) => encode_wildcard_options(options),
+        FunctionArgExpr::Expr(_) | FunctionArgExpr::Wildcard => {}
+    }
+}
+
+fn encode_function_function(function: &mut Function) {
+    encode_object_name(&mut function.name);
+    encode_function_arguments(&mut function.parameters);
+    encode_function_arguments(&mut function.args);
+}
+
+fn encode_function_arguments(arguments: &mut FunctionArguments) {
+    if let FunctionArguments::List(FunctionArgumentList { args, .. }) = arguments {
+        for arg in args {
+            encode_function_arg(arg);
+        }
+    }
+}
+
+fn encode_wildcard_options(options: &mut WildcardAdditionalOptions) {
+    if let Some(exclude) = &mut options.opt_exclude {
+        match exclude {
+            datafusion::sql::sqlparser::ast::ExcludeSelectItem::Single(name) => {
+                encode_object_name(name);
+            }
+            datafusion::sql::sqlparser::ast::ExcludeSelectItem::Multiple(names) => {
+                for name in names {
+                    encode_object_name(name);
+                }
+            }
+        }
+    }
+    if let Some(except) = &mut options.opt_except {
+        encode_quoted(&mut except.first_element);
+        for name in &mut except.additional_elements {
+            encode_quoted(name);
+        }
+    }
+    if let Some(replace) = &mut options.opt_replace {
+        for item in &mut replace.items {
+            encode_quoted(&mut item.column_name);
+        }
+    }
+    if let Some(rename) = &mut options.opt_rename {
+        match rename {
+            datafusion::sql::sqlparser::ast::RenameSelectItem::Single(pair) => {
+                encode_quoted(&mut pair.ident);
+                encode_quoted(&mut pair.alias);
+            }
+            datafusion::sql::sqlparser::ast::RenameSelectItem::Multiple(pairs) => {
+                for pair in pairs {
+                    encode_quoted(&mut pair.ident);
+                    encode_quoted(&mut pair.alias);
+                }
+            }
+        }
+    }
+}
+
+fn encode_select_item(item: &mut SelectItem) {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => encode_quoted(alias),
+        SelectItem::ExprWithAliases { aliases, .. } => {
+            for alias in aliases {
+                encode_quoted(alias);
+            }
+        }
+        SelectItem::QualifiedWildcard(kind, options) => {
+            if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
+                encode_object_name(name);
+            }
+            encode_wildcard_options(options);
+        }
+        SelectItem::Wildcard(options) => encode_wildcard_options(options),
+        SelectItem::UnnamedExpr(_) => {}
+    }
+}
+
+fn encode_join_constraint(constraint: &mut JoinConstraint) {
+    if let JoinConstraint::Using(names) = constraint {
+        for name in names {
+            encode_object_name(name);
+        }
+    }
+}
+
+/// The `USING (...)` column lists of a table's joins. The relations themselves
+/// are covered by the `table_factor` and `relation` hooks.
+fn encode_join_columns(table: &mut TableWithJoins) {
+    for join in &mut table.joins {
+        match &mut join.join_operator {
+            JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::Left(constraint)
+            | JoinOperator::LeftOuter(constraint)
+            | JoinOperator::Right(constraint)
+            | JoinOperator::RightOuter(constraint)
+            | JoinOperator::FullOuter(constraint)
+            | JoinOperator::CrossJoin(constraint)
+            | JoinOperator::Semi(constraint)
+            | JoinOperator::LeftSemi(constraint)
+            | JoinOperator::RightSemi(constraint)
+            | JoinOperator::Anti(constraint)
+            | JoinOperator::LeftAnti(constraint)
+            | JoinOperator::RightAnti(constraint)
+            | JoinOperator::StraightJoin(constraint) => encode_join_constraint(constraint),
+            JoinOperator::AsOf { constraint, .. } => encode_join_constraint(constraint),
+            JoinOperator::CrossApply
+            | JoinOperator::OuterApply
+            | JoinOperator::ArrayJoin
+            | JoinOperator::LeftArrayJoin
+            | JoinOperator::InnerArrayJoin => {}
+        }
+    }
+}
+
+fn encode_lambda(lambda: &mut LambdaFunction) {
+    let parameters = match &mut lambda.params {
+        OneOrManyWithParens::One(parameter) => vec![parameter],
+        OneOrManyWithParens::Many(parameters) => parameters.iter_mut().collect(),
+    };
+    for parameter in parameters {
+        encode_quoted(&mut parameter.name);
+        if let Some(data_type) = &mut parameter.data_type {
+            encode_data_type(data_type);
+        }
+    }
+}
+
+fn encode_match_symbol(symbol: &mut datafusion::sql::sqlparser::ast::MatchRecognizeSymbol) {
+    if let datafusion::sql::sqlparser::ast::MatchRecognizeSymbol::Named(ident) = symbol {
+        encode_quoted(ident);
+    }
+}
+
+fn encode_match_pattern(pattern: &mut datafusion::sql::sqlparser::ast::MatchRecognizePattern) {
+    use datafusion::sql::sqlparser::ast::MatchRecognizePattern;
+    match pattern {
+        MatchRecognizePattern::Symbol(symbol) | MatchRecognizePattern::Exclude(symbol) => {
+            encode_match_symbol(symbol)
+        }
+        MatchRecognizePattern::Permute(symbols) => {
+            for symbol in symbols {
+                encode_match_symbol(symbol);
+            }
+        }
+        MatchRecognizePattern::Concat(patterns) | MatchRecognizePattern::Alternation(patterns) => {
+            for pattern in patterns {
+                encode_match_pattern(pattern);
+            }
+        }
+        MatchRecognizePattern::Group(inner) | MatchRecognizePattern::Repetition(inner, _) => {
+            encode_match_pattern(inner)
+        }
+    }
+}
+
+impl VisitorMut for QuotedIdentifiers {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Insert(insert) => {
+                if let TableObject::TableFunction(function) = &mut insert.table {
+                    encode_function_function(function);
+                }
+                for column in &mut insert.columns {
+                    encode_object_name(column);
+                }
+                if let Some(alias) = &mut insert.table_alias {
+                    encode_quoted(&mut alias.alias);
+                }
+                if let Some(aliases) = &mut insert.insert_alias {
+                    encode_object_name(&mut aliases.row_alias);
+                    if let Some(columns) = &mut aliases.col_aliases {
+                        for column in columns {
+                            encode_quoted(column);
+                        }
+                    }
+                }
+                for column in &mut insert.after_columns {
+                    encode_quoted(column);
+                }
+                for assignment in &mut insert.assignments {
+                    encode_assignment_target(&mut assignment.target);
+                }
+                if let Some(datafusion::sql::sqlparser::ast::OnInsert::DuplicateKeyUpdate(
+                    assignments,
+                )) = &mut insert.on
+                {
+                    for assignment in assignments {
+                        encode_assignment_target(&mut assignment.target);
+                    }
+                }
+                if let Some(returning) = &mut insert.returning {
+                    for item in returning {
+                        encode_select_item(item);
+                    }
+                }
+            }
+            Statement::Update(update) => {
+                encode_join_columns(&mut update.table);
+                for assignment in &mut update.assignments {
+                    encode_assignment_target(&mut assignment.target);
+                }
+                if let Some(from) = &mut update.from {
+                    let tables = match from {
+                        UpdateTableFromKind::BeforeSet(tables)
+                        | UpdateTableFromKind::AfterSet(tables) => tables,
+                    };
+                    for table in tables {
+                        encode_join_columns(table);
+                    }
+                }
+                if let Some(returning) = &mut update.returning {
+                    for item in returning {
+                        encode_select_item(item);
+                    }
+                }
+            }
+            Statement::Delete(delete) => {
+                for table in &mut delete.tables {
+                    encode_object_name(table);
+                }
+                let from = match &mut delete.from {
+                    FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                        tables
+                    }
+                };
+                for table in from {
+                    encode_join_columns(table);
+                }
+                if let Some(using) = &mut delete.using {
+                    for table in using {
+                        encode_join_columns(table);
+                    }
+                }
+                if let Some(returning) = &mut delete.returning {
+                    for item in returning {
+                        encode_select_item(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(
+        &mut self,
+        query: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> ControlFlow<()> {
+        if let Some(with) = &mut query.with {
+            for cte in &mut with.cte_tables {
+                encode_table_alias(&mut cte.alias);
+                if let Some(from) = &mut cte.from {
+                    encode_quoted(from);
+                }
+            }
+        }
+        for lock in &mut query.locks {
+            if let Some(of) = &mut lock.of {
+                encode_object_name(of);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            encode_select_item(item);
+        }
+        if let Some(exclude) = &mut select.exclude {
+            match exclude {
+                datafusion::sql::sqlparser::ast::ExcludeSelectItem::Single(name) => {
+                    encode_object_name(name);
+                }
+                datafusion::sql::sqlparser::ast::ExcludeSelectItem::Multiple(names) => {
+                    for name in names {
+                        encode_object_name(name);
+                    }
+                }
+            }
+        }
+        if let Some(into) = &mut select.into {
+            encode_object_name(&mut into.name);
+        }
+        for lateral in &mut select.lateral_views {
+            encode_object_name(&mut lateral.lateral_view_name);
+            for alias in &mut lateral.lateral_col_alias {
+                encode_quoted(alias);
+            }
+        }
+        for window in &mut select.named_window {
+            encode_quoted(&mut window.0);
+            match &mut window.1 {
+                datafusion::sql::sqlparser::ast::NamedWindowExpr::NamedWindow(name) => {
+                    encode_quoted(name);
+                }
+                datafusion::sql::sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => {
+                    if let Some(name) = &mut spec.window_name {
+                        encode_quoted(name);
+                    }
+                }
+            }
+        }
+        for table in &mut select.from {
+            encode_join_columns(table);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<()> {
+        encode_object_name(relation);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table {
+                alias,
+                args,
+                partitions,
+                ..
+            } => {
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+                if let Some(args) = args {
+                    for arg in &mut args.args {
+                        encode_function_arg(arg);
+                    }
+                }
+                for partition in partitions {
+                    encode_quoted(partition);
+                }
+            }
+            TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::JsonTable { alias, .. }
+            | TableFactor::OpenJsonTable { alias, .. }
+            | TableFactor::XmlTable { alias, .. }
+            | TableFactor::SemanticView { alias, .. } => {
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+                if let TableFactor::UNNEST {
+                    with_offset_alias: Some(alias),
+                    ..
+                } = factor
+                {
+                    encode_quoted(alias);
+                }
+            }
+            TableFactor::Function {
+                name, args, alias, ..
+            } => {
+                encode_object_name(name);
+                for arg in args {
+                    encode_function_arg(arg);
+                }
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+                encode_join_columns(table_with_joins);
+            }
+            TableFactor::Pivot {
+                aggregate_functions,
+                value_source,
+                alias,
+                ..
+            } => {
+                for item in aggregate_functions {
+                    if let Some(alias) = &mut item.alias {
+                        encode_quoted(alias);
+                    }
+                }
+                match value_source {
+                    datafusion::sql::sqlparser::ast::PivotValueSource::List(values) => {
+                        for item in values {
+                            if let Some(alias) = &mut item.alias {
+                                encode_quoted(alias);
+                            }
+                        }
+                    }
+                    datafusion::sql::sqlparser::ast::PivotValueSource::Any(_)
+                    | datafusion::sql::sqlparser::ast::PivotValueSource::Subquery(_) => {}
+                }
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+            }
+            TableFactor::Unpivot {
+                name,
+                columns,
+                alias,
+                ..
+            } => {
+                encode_quoted(name);
+                for item in columns {
+                    if let Some(alias) = &mut item.alias {
+                        encode_quoted(alias);
+                    }
+                }
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+            }
+            TableFactor::MatchRecognize {
+                measures,
+                pattern,
+                symbols,
+                alias,
+                ..
+            } => {
+                for measure in measures {
+                    encode_quoted(&mut measure.alias);
+                }
+                encode_match_pattern(pattern);
+                for symbol in symbols {
+                    encode_quoted(&mut symbol.symbol);
+                }
+                if let Some(alias) = alias {
+                    encode_table_alias(alias);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(ident) => encode_quoted(ident),
+            Expr::CompoundIdentifier(idents) => {
+                for ident in idents {
+                    encode_quoted(ident);
+                }
+            }
+            Expr::Collate { collation, .. } => encode_object_name(collation),
+            Expr::Convert {
+                data_type, charset, ..
+            } => {
+                if let Some(data_type) = data_type {
+                    encode_data_type(data_type);
+                }
+                if let Some(charset) = charset {
+                    encode_object_name(charset);
+                }
+            }
+            Expr::Cast { data_type, .. } => encode_data_type(data_type),
+            Expr::Prefixed { prefix, .. } => encode_quoted(prefix),
+            Expr::TypedString(TypedString { data_type, .. }) => encode_data_type(data_type),
+            Expr::Function(function) => encode_function_function(function),
+            Expr::Struct { fields, .. } => {
+                for field in fields {
+                    encode_struct_field(field);
+                }
+            }
+            Expr::Named { name, .. } => encode_quoted(name),
+            Expr::Dictionary(fields) => {
+                for field in fields {
+                    encode_quoted(&mut field.key);
+                }
+            }
+            Expr::MatchAgainst { columns, .. } => {
+                for column in columns {
+                    encode_object_name(column);
+                }
+            }
+            Expr::QualifiedWildcard(name, _) => encode_object_name(name),
+            Expr::Lambda(lambda) => encode_lambda(lambda),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn encode_assignment_target(target: &mut AssignmentTarget) {
+    match target {
+        AssignmentTarget::ColumnName(name) => encode_object_name(name),
+        AssignmentTarget::Tuple(names) => {
+            for name in names {
+                encode_object_name(name);
+            }
+        }
     }
 }
 
@@ -571,8 +1221,8 @@ mod tests {
 
     /// [`render`] for a one-value statement.
     fn render_value(value: &str) -> String {
-        let mut statement = value_statement(value);
-        render(&mut statement)
+        let statement = value_statement(value);
+        render(&statement)
     }
 
     /// The literal value in the text `render_value` wrote, read back by the real
@@ -667,25 +1317,6 @@ mod tests {
         Ident::with_quote('"', name).to_string()
     }
 
-    fn read_identifier(text: &str) -> String {
-        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
-        use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
-
-        let tokens = Tokenizer::new(&SnowflakeDialect {}, text)
-            .tokenize()
-            .expect("tokenizes");
-        match tokens.as_slice() {
-            [
-                Token::Word(Word {
-                    value,
-                    quote_style: Some('"'),
-                    ..
-                }),
-            ] => value.clone(),
-            other => panic!("not one quoted identifier: {other:?}"),
-        }
-    }
-
     /// Minimal model of `SnowflakeDialect`'s literal unescaping.
     fn decode(sql: &str) -> String {
         let characters: Vec<char> = sql.chars().collect();
@@ -737,16 +1368,89 @@ mod tests {
         assert_eq!(round_trip(""), "");
     }
 
+    /// A statement whose one projection is `1 AS name`, built from the AST so
+    /// the name reaches `render` as the value the parser decoded.
+    fn identifier_statement(name: &str) -> Statement {
+        use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let mut statements = Parser::parse_sql(&SnowflakeDialect {}, "SELECT 1").expect("parses");
+        let Some(Statement::Query(query)) = statements.pop() else {
+            panic!("a query")
+        };
+        let mut query = *query;
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            panic!("a select")
+        };
+        select.projection = vec![SelectItem::ExprWithAlias {
+            expr: Expr::Value(Value::Number("1".to_string(), false).into()),
+            alias: Ident::with_quote('"', name),
+        }];
+        Statement::Query(Box::new(query))
+    }
+
+    /// The alias value in the text `render` wrote, read back by the real parser.
+    fn parsed_alias(sql: &str) -> String {
+        use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr};
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+
+        let statements = Parser::parse_sql(&SnowflakeDialect {}, sql).expect("renders to SQL");
+        let Some(Statement::Query(query)) = statements.into_iter().next() else {
+            panic!("a query")
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!("a select")
+        };
+        let SelectItem::ExprWithAlias { alias, .. } = &select.projection[0] else {
+            panic!("an aliased projection")
+        };
+        alias.value.clone()
+    }
+
+    fn render_identifier(name: &str) -> String {
+        render(&identifier_statement(name))
+    }
+
+    /// A quoted identifier survives every quote shape `Display` would write
+    /// differently: a quote after a backslash, two adjacent quotes (at the ends,
+    /// in the middle, or as the whole name), and the two together.
+    #[test]
+    fn quoted_identifiers_round_trip_through_render() {
+        for name in [
+            "a\"b",
+            "x\"\"y",
+            "\"",
+            "a\"\"b",
+            "a\"\"\"b",
+            "a\"\"\"\"b",
+            "\"a",
+            "\"\"a",
+            "a\"",
+            "a\"\"",
+            "\"\"",
+            "\"\"\"",
+            "\"\"\"\"",
+            "a\\\"b",
+            "a b",
+            "a'b",
+            "a\"b\"c",
+        ] {
+            let sql = render_identifier(name);
+            assert_eq!(
+                parsed_alias(&sql),
+                name,
+                "identifier {name:?} rendered as {sql}"
+            );
+        }
+    }
+
     #[test]
     fn an_identifier_holding_a_backslash_before_a_quote_survives_the_round_trip() {
-        // `Display` writes the pair single and an identifier decodes no escapes
-        // (only `""` doubles), so the quote has to be doubled for the name to
-        // come back. Two quotes in a row after a backslash stay broken: nothing
-        // renders one today, since a generated alias ends with the expression's
-        // own terminator.
         for name in ["a\\\"b", "x\\\"\\\"y", "\\\"", "a\"b", "a b", "a'b"] {
             assert_eq!(
-                read_identifier(&escape_quoted(&display_identifier(name))),
+                parsed_alias(&render_identifier(name)),
                 name,
                 "identifier {name:?} did not come back"
             );

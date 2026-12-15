@@ -475,15 +475,19 @@ two steps: `render` re-encodes a value `Display` cannot write back — a value h
 a quote directly after a backslash, or two adjacent quotes, is written as a
 dollar-quoted literal, because `EscapeQuotedString` leaves both pairs single on the
 assumption they are already escaped — and `escape_quoted` doubles the backslashes
-`Display` leaves raw. Every boundary takes
-both, including the ones a builder assembles itself (a view's stored body, the
-query `UPDATE … FROM` and `MERGE` plan, a `MATCH_RECOGNIZE` projection); a site
-that collects `to_string()` instead hands the planner text whose escapes decode a
-second time. `str_lex` pins the re-encoding and `Display`'s own convention (with
-the real `Display`, not a model of it), `json_rewrite` checks that a path segment
-decodes back to the key it was built from, and `tests/it/functions.rs` holds the
-SQL-level shape plus the same statement through `CREATE TABLE AS`, which crosses
-that boundary twice.
+`Display` leaves raw. The same boundary carries a double-quoted identifier: a name
+holding adjacent quotes is pre-encoded to the run `Display` writes as the doubled
+quotes the parser folds back, since an identifier has no dollar-quoted form and
+`escape_quoted` only handles the single quote after a backslash. Every boundary
+takes all of it, including the ones a builder assembles itself (a view's stored
+body, the query `UPDATE … FROM` and `MERGE` plan, a `MATCH_RECOGNIZE` projection),
+and generated SQL names go through `ident::quoted_sql` rather than
+`quote(name).to_string()`; a site that collects `to_string()` instead hands the
+planner text whose escapes decode a second time. `str_lex` pins the re-encoding and
+`Display`'s own convention (with the real `Display`, not a model of it),
+`json_rewrite` checks that a path segment decodes back to the key it was built
+from, and `tests/it/functions.rs` holds the SQL-level shape plus the same statement
+through `CREATE TABLE AS`, which crosses that boundary twice.
 
 ## 9. Pitfalls a change here must not repeat
 
@@ -511,7 +515,7 @@ that boundary twice.
    that quotes a key into a path still prefers the character the value does not
    hold (`json_rewrite::push_key` writes `["a'b"]` rather than `['a\'b']`), which
    keeps the path readable without relying on the escape. A quoted *identifier*
-   has no dollar-quoted form, so a name holding two adjacent double quotes still
-   loses one: `SELECT 1 AS "a""""b"` names the column `a""b` on a live account
-   and `a"b` here.
+   has no dollar-quoted form, so `QuotedIdentifiers` pre-encodes its quote runs
+   before `Display` runs and `ident::quoted_sql` does the same for generated SQL;
+   `SELECT 1 AS "a""""b"`, a table or column, and a view body keep `a""b`.
 

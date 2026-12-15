@@ -339,6 +339,37 @@ pub fn bare(name: &str) -> Ident {
     }
 }
 
+/// A name quoted as a double-quoted SQL identifier, every quote doubled.
+///
+/// `Ident`'s `Display` leaves one quote of an adjacent pair single
+/// (`EscapeQuotedString` takes the pair for an escape that is already there), so
+/// generated SQL names a column or object through this helper instead of
+/// `quote(name).to_string()`. An identifier decodes no backslash escapes, so
+/// doubling the quotes is the whole rule.
+pub fn quoted_sql(name: &str) -> String {
+    let mut sql = String::with_capacity(name.len() + 2);
+    sql.push('"');
+    for character in name.chars() {
+        if character == '"' {
+            sql.push('"');
+        }
+        sql.push(character);
+    }
+    sql.push('"');
+    sql
+}
+
+/// An AST identifier rendered as SQL text.
+///
+/// A double-quoted identifier goes through [`quoted_sql`] so a name holding two
+/// adjacent quotes keeps both; every other shape is the formatter's own text.
+pub fn ident_sql(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some('"') => quoted_sql(&ident.value),
+        _ => ident.to_string(),
+    }
+}
+
 /// A qualified object name rendered into generated SQL.
 ///
 /// Every part is quoted, so a storage key — which can carry characters a bare
@@ -346,7 +377,7 @@ pub fn bare(name: &str) -> Ident {
 pub fn qualified_sql(parts: &[&str]) -> String {
     parts
         .iter()
-        .map(|part| quote(part).to_string())
+        .map(|part| quoted_sql(part))
         .collect::<Vec<_>>()
         .join(".")
 }

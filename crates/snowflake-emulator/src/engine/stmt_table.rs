@@ -281,12 +281,7 @@ impl Engine {
                 &alias_display,
             )?);
             let (columns, batches, tz_offsets) = self
-                .execute_query_data(
-                    session,
-                    &str_lex::render(&mut query),
-                    request,
-                    &alias_display,
-                )
+                .execute_query_data(session, &str_lex::render(&query), request, &alias_display)
                 .await?;
             // The select list may repeat a name, but a table's columns cannot:
             // the name is the column's key.
