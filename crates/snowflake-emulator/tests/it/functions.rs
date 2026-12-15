@@ -1425,6 +1425,122 @@ async fn integer_alias_casts_are_number_38_0() {
     }
 }
 
+#[tokio::test]
+async fn integer_alias_casts_reach_integer_consumers() {
+    // DataFusion's LPAD/RPAD signatures, window offset arguments and LIMIT/OFFSET
+    // require native integers; Snowflake's integer family is NUMBER(38,0).
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            ("SELECT LPAD('x', 5::INT, '0')", "0000x"),
+            ("SELECT RPAD('x', 5::INT, '0')", "x0000"),
+            ("SELECT LPAD('x', CAST(2.5 AS INT), '0')", "00x"),
+            ("SELECT RPAD('abc', 5::INT, 'xy')", "abcxy"),
+            ("SELECT LPAD('abc', 2::INT, 'x')", "ab"),
+            ("SELECT LPAD('abc', 0::INT, 'x')", ""),
+            ("SELECT LPAD('abc', 5::INT, '')", "abc"),
+        ],
+    )
+    .await;
+    harness
+        .exec("CREATE OR REPLACE TABLE widths (w DECIMAL(10,2))")
+        .await;
+    harness.exec("INSERT INTO widths VALUES (5)").await;
+    check(
+        &mut harness,
+        &[("SELECT LPAD('x', w::INT, '0') FROM widths", "0000x")],
+    )
+    .await;
+
+    let lag = rows(
+        &harness
+            .exec(
+                "SELECT LAG(x, 1::INT) OVER (ORDER BY x) AS l \
+                 FROM (SELECT 1 x UNION ALL SELECT 2)",
+            )
+            .await,
+    );
+    assert_eq!(lag, vec![vec![""], vec!["1"]]);
+    let lead = rows(
+        &harness
+            .exec(
+                "SELECT LEAD(x, 1::SMALLINT) OVER (ORDER BY x) AS l \
+                 FROM (SELECT 1 x UNION ALL SELECT 2)",
+            )
+            .await,
+    );
+    assert_eq!(lead, vec![vec!["2"], vec![""]]);
+    let nth = rows(
+        &harness
+            .exec(
+                "SELECT NTH_VALUE(x, 2::INT) OVER (ORDER BY x ROWS BETWEEN \
+                 UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS n \
+                 FROM (SELECT 1 x UNION ALL SELECT 2)",
+            )
+            .await,
+    );
+    assert_eq!(nth, vec![vec!["2"], vec!["2"]]);
+    let ntile = rows(
+        &harness
+            .exec(
+                "SELECT NTILE(2::INT) OVER (ORDER BY x) AS n \
+                 FROM (SELECT 1 x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4)",
+            )
+            .await,
+    );
+    assert_eq!(ntile, vec![vec!["1"], vec!["1"], vec!["2"], vec!["2"]]);
+
+    let limited = rows(
+        &harness
+            .exec(
+                "SELECT x FROM (SELECT 1 x UNION ALL SELECT 2 UNION ALL SELECT 3) \
+                 ORDER BY x LIMIT 2::INT",
+            )
+            .await,
+    );
+    assert_eq!(limited, vec![vec!["1"], vec!["2"]]);
+    let offset = rows(
+        &harness
+            .exec(
+                "SELECT x FROM (SELECT 1 x UNION ALL SELECT 2 UNION ALL SELECT 3) \
+                 ORDER BY x LIMIT 3 OFFSET 1::INT",
+            )
+            .await,
+    );
+    assert_eq!(offset, vec![vec!["2"], vec!["3"]]);
+}
+
+#[tokio::test]
+async fn variant_integer_casts_keep_the_number_38_0_range() {
+    // A variant cast to an integer alias is the same NUMBER(38,0) conversion as
+    // the numeric cast path, including rounding and the 38-digit range.
+    let mut harness = harness().await;
+    check(
+        &mut harness,
+        &[
+            (
+                "SELECT CAST(PARSE_JSON('12345678912345678901') AS INT)",
+                "12345678912345678901",
+            ),
+            (
+                "SELECT CAST(PARSE_JSON('1e30') AS INTEGER)",
+                "1000000000000000000000000000000",
+            ),
+            ("SELECT CAST(TO_VARIANT('12.6') AS INT)", "13"),
+        ],
+    )
+    .await;
+    let error = harness
+        .try_exec("SELECT CAST(PARSE_JSON('1e40') AS INT)")
+        .await
+        .expect_err("a 39-digit variant integer cast should be rejected");
+    assert!(
+        error.to_string().contains("Failed to cast variant value"),
+        "{error}"
+    );
+}
+
 /// `test_to_char_of_a_cast_decimal` from `test_string_functions.py`.
 const TO_CHAR_OF_A_CAST_DECIMAL_CASES: &[(&str, &str)] = &[
     ("SELECT TO_CHAR(CAST(123.45 AS NUMBER(5,2)))", "123.45"),

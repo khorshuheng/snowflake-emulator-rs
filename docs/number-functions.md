@@ -429,10 +429,10 @@ not by Arrow's decimal cast, because Snowflake's grammar is its own:
   `100038 (22018) … is not recognized` (`'1e39'`, `'99e37'`, and
   `'1e38'::NUMBER(38,5)`). Undocumented; measured.
 - Snowflake's integer family is `NUMBER(38,0)`, so a string cast to `INT` rounds
-  and range-checks identically (`'1.6'::INT` is 2). A numeric or column cast to
-  any integer alias (`INT`, `INTEGER`, `BIGINT`, `SMALLINT`, `TINYINT`,
-  `BYTEINT`) is that same 38-digit fixed-point conversion, so `1.5::INT` is 2
-  and `-2.5::INT` is -3.
+  and range-checks identically (`'1.6'::INT` is 2). A numeric, column or
+  variant cast to any integer alias (`INT`, `INTEGER`, `BIGINT`, `SMALLINT`,
+  `TINYINT`, `BYTEINT`) is that same 38-digit fixed-point conversion, so
+  `1.5::INT` is 2 and `-2.5::INT` is -3.
 
 A text value **written** to a fixed-point column is read the same way, because
 the write path knows the column's declared type: `INSERT INTO t (n) VALUES

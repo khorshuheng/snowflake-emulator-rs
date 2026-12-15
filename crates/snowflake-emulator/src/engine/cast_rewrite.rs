@@ -12,7 +12,8 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    BinaryLength, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, Statement,
+    BinaryLength, CastKind, CharacterLength, DataType, ExactNumberInfo, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, LimitClause, Query, Statement, UnaryOperator,
     Value as SqlValue, VisitMut, VisitorMut,
 };
 
@@ -31,8 +32,125 @@ pub fn validate_statement(statement: &mut Statement) -> Result<(), EmulatorError
 
 pub fn rewrite_statement(statement: &mut Statement) -> Result<(), EmulatorError> {
     validate_statement(statement)?;
+    let _ = statement.visit(&mut IntegerCastLiteralFolder);
     let _ = statement.visit(&mut CastVisitor);
     Ok(())
+}
+
+/// Positions the planner requires a native integer for: `LIMIT`/`OFFSET` and
+/// the integer arguments of window functions. An integer-alias cast on a
+/// numeric constant is folded back to that integer literal here, while a cast
+/// in a value expression keeps its `NUMBER(38,0)` type.
+struct IntegerCastLiteralFolder;
+
+impl VisitorMut for IntegerCastLiteralFolder {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        if let Some(clause) = &mut query.limit_clause {
+            match clause {
+                LimitClause::LimitOffset { limit, offset, .. } => {
+                    if let Some(limit) = limit {
+                        fold_integer_alias_cast_literal(limit);
+                    }
+                    if let Some(offset) = offset {
+                        fold_integer_alias_cast_literal(&mut offset.value);
+                    }
+                }
+                LimitClause::OffsetCommaLimit { offset, limit } => {
+                    fold_integer_alias_cast_literal(offset);
+                    fold_integer_alias_cast_literal(limit);
+                }
+            }
+        }
+        if let Some(fetch) = &mut query.fetch
+            && let Some(quantity) = &mut fetch.quantity
+        {
+            fold_integer_alias_cast_literal(quantity);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(function) = expr {
+            let name = function.name.to_string().to_ascii_uppercase();
+            let index = match name.as_str() {
+                "LAG" | "LEAD" | "NTH_VALUE" => 1,
+                "NTILE" => 0,
+                _ => return ControlFlow::Continue(()),
+            };
+            if let FunctionArguments::List(list) = &mut function.args
+                && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))) =
+                    list.args.get_mut(index)
+            {
+                fold_integer_alias_cast_literal(argument);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn fold_integer_alias_cast_literal(expr: &mut Expr) {
+    let Expr::Cast {
+        data_type,
+        expr: inner,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    if !is_integer_cast(data_type) {
+        return;
+    }
+    let Some((negative, text)) = literal_number(inner) else {
+        return;
+    };
+    let signed = if negative {
+        format!("-{text}")
+    } else {
+        text.to_string()
+    };
+    let Some(value) = super::json_udf::parse_decimal(&signed, 0, MAX_PRECISION) else {
+        return;
+    };
+    let Ok(value) = i64::try_from(value) else {
+        return;
+    };
+    *expr = integer_literal(value);
+}
+
+fn literal_number(expr: &Expr) -> Option<(bool, &str)> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            SqlValue::Number(text, _) => Some((false, text.as_str())),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => {
+            let (negative, text) = literal_number(expr)?;
+            Some((!negative, text))
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => literal_number(expr),
+        Expr::Nested(expr) => literal_number(expr),
+        _ => None,
+    }
+}
+
+fn integer_literal(value: i64) -> Expr {
+    let number = Expr::Value(SqlValue::Number(value.unsigned_abs().to_string(), false).into());
+    if value < 0 {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: Box::new(number),
+        }
+    } else {
+        number
+    }
 }
 
 /// Validate the parameter bounds of cast targets before any layer rewrites the

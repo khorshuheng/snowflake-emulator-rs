@@ -98,6 +98,9 @@ pub enum StrFunction {
     /// Internal: raises for a collation specification this emulator cannot honour.
     CollateUnsupported,
     Repeat,
+    /// Internal: coerces an integer-valued argument to the `Int64` that
+    /// DataFusion's builtins expect.
+    IntArg,
 }
 
 impl StrFunction {
@@ -136,6 +139,7 @@ impl StrFunction {
             Self::TryToBinary => "sf_str_try_to_binary",
             Self::CollateUnsupported => "sf_str_collate_unsupported",
             Self::Repeat => "sf_str_repeat",
+            Self::IntArg => "sf_str_int_arg",
         }
     }
 
@@ -174,6 +178,7 @@ impl StrFunction {
             "sf_str_try_to_binary" => Self::TryToBinary,
             "sf_str_collate_unsupported" => Self::CollateUnsupported,
             "sf_str_repeat" => Self::Repeat,
+            "sf_str_int_arg" => Self::IntArg,
             _ => return None,
         })
     }
@@ -217,6 +222,7 @@ impl StrFunction {
             Self::TryToBinary => (1, Some(2)),
             Self::CollateUnsupported => (2, Some(2)),
             Self::Repeat => (2, Some(2)),
+            Self::IntArg => (1, Some(1)),
         }
     }
 }
@@ -240,6 +246,7 @@ impl ScalarUDFImpl for StrUdf {
             // SPACE returns blanks, not a number: it only *takes* an integer.
             StrFunction::Ascii | StrFunction::Unicode | StrFunction::Position => DataType::Int64,
             StrFunction::RegexpCount | StrFunction::RegexpInstr => DataType::Int64,
+            StrFunction::IntArg => DataType::Int64,
             StrFunction::Rlike | StrFunction::Like | StrFunction::ILike => DataType::Boolean,
             // ARRAY is stored as canonical JSON text everywhere in this emulator.
             StrFunction::RegexpSubstrAll | StrFunction::Split | StrFunction::StrtokToArray => {
@@ -826,6 +833,12 @@ impl ScalarUDFImpl for StrUdf {
                         &DataType::Utf8,
                     )?)),
                 }
+            }
+            StrFunction::IntArg => {
+                // `NUMBER(38,0)` reaches the planner as Decimal128(38,0);
+                // DataFusion builtins such as LPAD/RPAD still require Int64.
+                let converted = int64_argument(&arrays[0])?;
+                Ok(ColumnarValue::Array(converted))
             }
             StrFunction::Repeat => {
                 // DataFusion's `repeat` only guards `i32::MAX`; Snowflake caps a
@@ -1438,6 +1451,23 @@ impl IntColumn {
     }
 }
 
+/// Convert an integer-valued numeric argument to the `Int64` type DataFusion's
+/// builtins expect. The decimal cast rounds half away from zero and checks the
+/// 64-bit range through Arrow.
+fn int64_argument(array: &ArrayRef) -> Result<ArrayRef> {
+    if matches!(array.data_type(), DataType::Null) {
+        return Ok(Arc::new(Int64Array::from(vec![None; array.len()])));
+    }
+    let decimal = datafusion::arrow::compute::cast(
+        array,
+        &DataType::Decimal128(crate::model::types::MAX_PRECISION, 0),
+    )?;
+    Ok(datafusion::arrow::compute::cast(
+        &decimal,
+        &DataType::Int64,
+    )?)
+}
+
 pub(crate) fn int_column(array: &ArrayRef) -> Result<IntColumn> {
     macro_rules! collect {
         ($array_type:ty) => {{
@@ -1579,6 +1609,7 @@ pub fn udfs() -> Vec<ScalarUDF> {
         StrFunction::TryToBinary,
         StrFunction::CollateUnsupported,
         StrFunction::Repeat,
+        StrFunction::IntArg,
     ]
     .into_iter()
     .map(|function| ScalarUDF::new_from_impl(StrUdf { function }))
