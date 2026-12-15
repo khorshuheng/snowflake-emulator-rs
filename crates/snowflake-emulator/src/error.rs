@@ -23,6 +23,10 @@ pub enum EmulatorError {
     TableNotFound(String),
     #[error("View '{0}' does not exist or not authorized.")]
     ViewNotFound(String),
+    /// A sequence reference whose sequence is gone or was never there:
+    /// `002003 (02000)` with the label the sequence surface uses.
+    #[error("SQL compilation error: Sequence '{0}' does not exist or not authorized.")]
+    SequenceNotFound(String),
     #[error("Database '{0}' does not exist or not authorized.")]
     DatabaseNotFound(String),
     #[error("Schema '{0}' does not exist or not authorized.")]
@@ -393,6 +397,7 @@ impl EmulatorError {
             Self::AlterColumnNotFound(_) | Self::AlterColumnExists(_) => "42601",
             Self::AlterColumnRenameExists(_) => "42710",
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "42S02",
+            Self::SequenceNotFound(_) => "02000",
             // A namespace Snowflake cannot find reports `02000`, not the
             // `42S02` of an object.
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) | Self::ObjectMissing => "02000",
@@ -456,6 +461,7 @@ impl EmulatorError {
             Self::AlterColumnExists(_) => "001430",
             Self::AlterColumnRenameExists(_) => "002002",
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "002003",
+            Self::SequenceNotFound(_) => "002003",
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
             Self::ObjectMissing => "002043",
             Self::IncompatibleCreateOptions => "001004",
@@ -587,6 +593,7 @@ impl From<DataFusionError> for EmulatorError {
                     | Self::InvalidTypeForParameter { .. }
                     | Self::UnsupportedTryCast { .. }
                     | Self::VariantCast { .. }
+                    | Self::SequenceNotFound(_)
                     | Self::TextTooLong { .. }
                     | Self::NullInNonNullableColumn
                     | Self::CheckViolation(_)

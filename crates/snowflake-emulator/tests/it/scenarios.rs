@@ -633,3 +633,86 @@ async fn table_statistics_follow_writes() {
         "a dropped table keeps no statistics"
     );
 }
+
+#[tokio::test]
+async fn sequence_nextval_shapes() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE SEQUENCE s START = 1 INCREMENT = 2")
+        .await;
+
+    // Each occurrence is a separate call, so two columns get two values.
+    assert_eq!(
+        rows(&harness.exec("SELECT s.NEXTVAL a, s.NEXTVAL b").await),
+        [["1", "3"]]
+    );
+    assert_eq!(rows(&harness.exec("SELECT s.NEXTVAL AS n").await), [["5"]]);
+
+    // One value per row of a set-based query, not one per statement.
+    harness.exec("CREATE TABLE three_rows (x INT)").await;
+    harness
+        .exec("INSERT INTO three_rows VALUES (1), (2), (3)")
+        .await;
+    let mut many: Vec<String> = rows(&harness.exec("SELECT s.NEXTVAL AS n FROM three_rows").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    many.sort_by_key(|value| value.parse::<i64>().unwrap());
+    assert_eq!(many, ["7", "9", "11"]);
+
+    // INSERT VALUES, INSERT SELECT and a column DEFAULT all reach the rewrite.
+    harness.exec("CREATE TABLE ins (id NUMBER)").await;
+    harness.exec("INSERT INTO ins VALUES (s.NEXTVAL)").await;
+    assert_eq!(
+        rows(&harness.exec("SELECT id FROM ins ORDER BY id").await),
+        [["13"]]
+    );
+    harness
+        .exec("INSERT INTO ins SELECT s.NEXTVAL FROM three_rows")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT id FROM ins ORDER BY id").await),
+        [["13"], ["15"], ["17"], ["19"]]
+    );
+
+    harness
+        .exec("CREATE TABLE dflt (id NUMBER DEFAULT s.NEXTVAL, sku VARCHAR)")
+        .await;
+    harness
+        .exec("INSERT INTO dflt (sku) VALUES ('a'), ('b')")
+        .await;
+    harness.exec("INSERT INTO dflt VALUES (DEFAULT, 'c')").await;
+    let mut ids: Vec<String> = rows(&harness.exec("SELECT id FROM dflt ORDER BY sku").await)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    ids.sort_by_key(|value| value.parse::<i64>().unwrap());
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids, ["21", "23", "25"]);
+
+    // A table column named NEXTVAL is still an ordinary column.
+    harness
+        .exec("CREATE TABLE column_named_nextval (nextval NUMBER)")
+        .await;
+    harness
+        .exec("INSERT INTO column_named_nextval VALUES (42)")
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT column_named_nextval.nextval FROM column_named_nextval")
+                .await
+        ),
+        [["42"]]
+    );
+
+    // A view body is expanded before the second rewrite pass, so a sequence
+    // reference inside the view still produces a value per row.
+    harness
+        .exec("CREATE VIEW seq_view AS SELECT s.NEXTVAL AS n")
+        .await;
+    assert_eq!(
+        rows(&harness.exec("SELECT n FROM seq_view").await),
+        [["27"]]
+    );
+}

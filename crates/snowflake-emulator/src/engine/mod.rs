@@ -98,6 +98,7 @@ mod sample_udf;
 mod scalars;
 mod select_rewrite;
 mod semantic_view;
+mod sequence;
 pub mod session;
 mod set_operations;
 mod show_parameters;
@@ -475,6 +476,26 @@ impl Engine {
             }
             return self
                 .execute_function_command(session, command, request.sql)
+                .await;
+        }
+        // `CREATE`/`DROP`/`SHOW`/`ALTER`/`DESCRIBE SEQUENCE` are read from the
+        // statement text: the grammar lacks Snowflake's clauses and `sqlparser`
+        // has no `SHOW SEQUENCES` node.
+        if let Some(command) = sequence::classify(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    match command {
+                        sequence::SequenceCommand::Create => StatementKind::CreateSequence,
+                        sequence::SequenceCommand::Drop => StatementKind::DropSequence,
+                        sequence::SequenceCommand::Show => StatementKind::Show,
+                        sequence::SequenceCommand::Describe => StatementKind::Describe,
+                        sequence::SequenceCommand::Alter => StatementKind::Unknown,
+                    },
+                ));
+            }
+            return self
+                .execute_sequence_command(session, command, request.sql)
                 .await;
         }
         // `CREATE`/`DROP`/`SHOW FILE FORMATS` have no `sqlparser` grammar either.

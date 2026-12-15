@@ -41,6 +41,8 @@ pub enum StatementKind {
     CreateStage,
     CreateFileFormat,
     DropFileFormat,
+    CreateSequence,
+    DropSequence,
     CreateView,
     DropView,
     CreateFunction,
@@ -133,6 +135,8 @@ impl StatementKind {
             | Self::CreateStage
             | Self::CreateFileFormat
             | Self::DropFileFormat
+            | Self::CreateSequence
+            | Self::DropSequence
             | Self::CreateView
             | Self::DropView
             | Self::CreateFunction

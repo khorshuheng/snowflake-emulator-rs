@@ -149,7 +149,7 @@ Implemented:
   `APPROXIMATE_SIMILARITY`, `APPROX_TOP_K`, `APPROX_PERCENTILE`, `GROUPING_ID`
   and `AGG` in semantic views (see [Aggregate functions](#aggregate-functions))
 - Read-through `INFORMATION_SCHEMA` views: `TABLES`, `COLUMNS`, `SCHEMATA`,
-  `VIEWS`, `DATABASES`, `STAGES`, `FUNCTIONS`
+  `VIEWS`, `DATABASES`, `STAGES`, `FUNCTIONS`, `FILE_FORMATS`, `SEQUENCES`
 - Transactions: `BEGIN`/`COMMIT`/`ROLLBACK` (and `BEGIN … NAME`), writes staged
   in a per-session copy of the table so a rollback restores it exactly, DDL that
   commits the transaction first, `AUTOCOMMIT` (including a statement opening one
@@ -178,6 +178,18 @@ Implemented:
   DATABASE`/`IN SCHEMA`, including a bare schema name) and
   `INFORMATION_SCHEMA.FILE_FORMATS`. Like `PUT`/`GET` and the function family,
   these statements have no `sqlparser` grammar and must be the whole request
+- Sequences: `CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] <name> [WITH] [START
+  [WITH] [=] n] [INCREMENT [BY] [=] n] [ORDER | NOORDER] [COMMENT = '...']`,
+  `DROP SEQUENCE [IF EXISTS] <name> [CASCADE | RESTRICT]`, `SHOW SEQUENCES`
+  (`LIKE`, `STARTS WITH`, `LIMIT ... FROM`, `IN { ACCOUNT | DATABASE |
+  SCHEMA }`) and `INFORMATION_SCHEMA.SEQUENCES`. `<seq>.NEXTVAL` works in a
+  query, `INSERT ... VALUES`, `INSERT ... SELECT` and a column `DEFAULT`,
+  returns a distinct value per row and per call, shares one counter across
+  sessions and persists the next value in a schema sidecar so a restart
+  continues where the last statement stopped. The counter is a 64-bit signed
+  integer; an allocation that would leave the range fails the statement instead
+  of wrapping. `START` and `INCREMENT` accept signed 64-bit integers, a zero
+  increment is refused, and `OR REPLACE` resets the new version to `START`.
 - Staged files are queryable: `SELECT ... FROM @stage` (including joins, CTAS and
   `INSERT ... SELECT`), `COPY INTO <table> FROM @stage`, `COPY INTO <table> FROM
   (SELECT ...)` transformations, and `COPY INTO <location>` unloads, for CSV,
@@ -212,9 +224,11 @@ Not implemented yet:
   LOCAL_FS`, so the emulator and the client must share a filesystem
 - `PUT`/`GET` through the SQL API (`/api/v2/statements` rejects them, as Snowflake
   does)
-- Sequence objects (`CREATE SEQUENCE`, `seq.NEXTVAL`). `AUTOINCREMENT` values are
-  tracked in memory per table column (seeded once from the column maximum), so
-  they survive deletes but not a restart
+- The rest of the sequence surface: `GETNEXTVAL` as a table function,
+  `ALTER SEQUENCE`, `DESCRIBE SEQUENCE` and `CREATE OR ALTER SEQUENCE` are
+  rejected by name (Snowflake has no `CURRVAL`). `AUTOINCREMENT`/`IDENTITY`
+  values are still tracked in memory per table column (seeded once from the
+  column maximum), so they survive deletes but not a restart
 - Governance clauses on `CREATE TABLE` (`WITH ROW ACCESS POLICY`, `WITH TAG`,
   masking/projection policies, aggregation/storage lifecycle policies) and
   `COPY GRANTS` are rejected rather than silently ignored, because the emulator

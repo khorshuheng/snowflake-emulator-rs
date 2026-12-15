@@ -31,10 +31,11 @@ pub enum InfoSchemaView {
     Functions,
     Stages,
     FileFormats,
+    Sequences,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
@@ -43,6 +44,7 @@ impl InfoSchemaView {
         Self::Functions,
         Self::Stages,
         Self::FileFormats,
+        Self::Sequences,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,6 +57,7 @@ impl InfoSchemaView {
             Self::Functions => "FUNCTIONS",
             Self::Stages => "STAGES",
             Self::FileFormats => "FILE_FORMATS",
+            Self::Sequences => "SEQUENCES",
         }
     }
 
@@ -256,6 +259,30 @@ impl InfoSchemaView {
                 timestamp("LAST_ALTERED"),
                 text("COMMENT"),
             ],
+            // `sql-reference/info-schema/sequences`: 18 columns. START/NEXT/
+            // INCREMENT are VARCHAR in the view, while the precision fields are
+            // NUMBER; MINIMUM_VALUE, MAXIMUM_VALUE and CYCLE_OPTION are "Not
+            // applicable for Snowflake" and stay NULL.
+            Self::Sequences => vec![
+                text("SEQUENCE_CATALOG"),
+                text("SEQUENCE_SCHEMA"),
+                text("SEQUENCE_NAME"),
+                text("SEQUENCE_OWNER"),
+                text("DATA_TYPE"),
+                number("NUMERIC_PRECISION"),
+                number("NUMERIC_PRECISION_RADIX"),
+                number("NUMERIC_SCALE"),
+                text("START_VALUE"),
+                text("MINIMUM_VALUE"),
+                text("MAXIMUM_VALUE"),
+                text("NEXT_VALUE"),
+                text("INCREMENT"),
+                text("CYCLE_OPTION"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("ORDERED"),
+                text("COMMENT"),
+            ],
             Self::Databases => vec![
                 text("DATABASE_NAME"),
                 text("DATABASE_OWNER"),
@@ -337,7 +364,65 @@ impl InformationSchemaTable {
             InfoSchemaView::Functions => self.function_rows(snapshot).await,
             InfoSchemaView::Stages => self.stage_rows(snapshot).await,
             InfoSchemaView::FileFormats => self.file_format_rows(snapshot).await,
+            InfoSchemaView::Sequences => Ok(self.sequence_rows(snapshot)),
         }
+    }
+
+    /// `INFORMATION_SCHEMA.SEQUENCES`: the named sequence sidecars, one row
+    /// per sequence of every schema in this database.
+    fn sequence_rows(&self, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                for definition in catalog.sequence_definitions(&database.name, &schema.name) {
+                    let created = definition
+                        .created_on
+                        .map(|millis| Value::from(millis.saturating_mul(1000)));
+                    rows.push(
+                        json!([
+                            database.display.clone(),
+                            schema.display.clone(),
+                            definition.name.clone(),
+                            "EMULATOR_USER",
+                            "NUMBER",
+                            38,
+                            10,
+                            0,
+                            definition.start.to_string(),
+                            Value::Null,
+                            Value::Null,
+                            definition
+                                .next_value
+                                .map(|value| Value::from(value.to_string()))
+                                .unwrap_or(Value::Null),
+                            definition.increment.to_string(),
+                            Value::Null,
+                            created.clone().unwrap_or(Value::Null),
+                            definition
+                                .last_altered
+                                .or(definition.created_on)
+                                .map(|millis| Value::from(millis.saturating_mul(1000)))
+                                .unwrap_or(Value::Null),
+                            if definition.ordered { "YES" } else { "NO" },
+                            definition.comment.clone().unwrap_or_default(),
+                        ])
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        rows
     }
 
     /// `INFORMATION_SCHEMA.STAGES`: the stage sidecars, one row per stage.

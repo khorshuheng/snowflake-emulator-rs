@@ -103,9 +103,11 @@ reported as absent, with the label live gives it:
 A `_` and a space are interchangeable in the type name (`SEMANTIC_VIEW` and
 `SEMANTIC VIEW` are both accepted), and the argument is case-insensitive.
 
-Since this emulator stores no sequences, stages or file formats of its own, the
-not-found answer is also the true one: an emulator `GET_DDL('SEQUENCE', 'x')` and
-a live one on an account without that sequence answer the same sentence.
+The emulator renders `GET_DDL` only for tables and views. Stages, file formats
+and sequences are stored objects here, so for an existing one of those types the
+not-found sentence is a divergence from live: an emulator `GET_DDL('SEQUENCE',
+'x')` answers as absent even after `CREATE SEQUENCE x`, while a live account
+returns its `CREATE` statement. On an object that does not exist the two agree.
 
 ### Where it diverges
 
