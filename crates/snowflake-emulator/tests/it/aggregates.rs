@@ -243,6 +243,72 @@ async fn percentile_disc_requires_a_constant_percentile() {
 }
 
 #[tokio::test]
+async fn aggregate_merge_keeps_the_argument_type_and_scale() {
+    // A UNION ALL makes the aggregate input multi-partition, so the plan keeps
+    // Partial -> Final and actually calls merge_batch. The restored state must
+    // carry the argument's declared type and scale.
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE mp (k INTEGER, i INTEGER, d DECIMAL(10,2), f FLOAT)")
+        .await;
+    harness
+        .exec(
+            "INSERT INTO mp VALUES (1, 1, 10.25, 1.5), (1, 2, 20.50, 2.5), \
+             (2, 2, 20.50, 3.5), (2, 5, 40.00, 4.5)",
+        )
+        .await;
+    let merged = "(SELECT * FROM mp WHERE k = 1 UNION ALL SELECT * FROM mp WHERE k = 2)";
+    for (aggregate, expected, wire_type, scale) in [
+        (
+            "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY d)",
+            "20.50",
+            "fixed",
+            2,
+        ),
+        (
+            "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY i)",
+            "2",
+            "fixed",
+            0,
+        ),
+        (
+            "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY f)",
+            "2.5",
+            "real",
+            0,
+        ),
+        ("MODE(d)", "20.50", "fixed", 2),
+        ("MODE(i)", "2", "fixed", 0),
+        ("MAX_BY(d, i)", "40.00", "fixed", 2),
+        ("MIN_BY(i, d)", "1", "fixed", 0),
+        (
+            "LISTAGG(d, ',') WITHIN GROUP (ORDER BY i)",
+            "10.25,20.50,20.50,40.00",
+            "text",
+            0,
+        ),
+    ] {
+        let sql = format!("SELECT {aggregate} FROM {merged}");
+        let result = harness.exec(&sql).await;
+        let column = &result.columns[0];
+        assert_eq!(column.wire_type, wire_type, "{sql}: {column:?}");
+        assert_eq!(column.scale, scale, "{sql}: {column:?}");
+        assert_eq!(rows(&result)[0][0], expected, "{sql}");
+    }
+    let window = harness
+        .exec(
+            "SELECT k, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY d) \
+             OVER (PARTITION BY k) FROM mp ORDER BY k",
+        )
+        .await;
+    assert_eq!(window.columns[1].wire_type, "fixed");
+    assert_eq!(window.columns[1].scale, 2);
+    let values = rows(&window);
+    assert_eq!(values[0][1], "10.25");
+    assert_eq!(values[2][1], "20.50");
+}
+
+#[tokio::test]
 async fn kurtosis_and_skew_match_the_documented_formulas() {
     // `functions/kurtosis` example: the table's k, v columns give
     // 5.000000000000 and -2.324218750000; `functions/skew` example gives

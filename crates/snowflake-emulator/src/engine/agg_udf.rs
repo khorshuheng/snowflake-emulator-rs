@@ -50,6 +50,13 @@ pub(crate) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
     array_value_to_string(array, row).ok()
 }
 
+/// The text [`cell_text`] would yield for a scalar cell, the input to
+/// [`text_to_scalar`].
+fn scalar_text(value: &ScalarValue) -> Option<String> {
+    let array = value.to_array().ok()?;
+    cell_text(&array, 0)
+}
+
 /// Read a value written by [`cell_text`] back as a `ScalarValue` of `dtype`.
 fn text_to_scalar(text: &str, dtype: &DataType) -> Option<ScalarValue> {
     if matches!(dtype, DataType::Null) {
@@ -978,7 +985,11 @@ impl Accumulator for QuantileDiscAccumulator {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values: Vec<Value> = self.values.iter().map(scalar_json).collect();
+        let values: Vec<Value> = self
+            .values
+            .iter()
+            .filter_map(|value| scalar_text(value).map(Value::String))
+            .collect();
         Ok(vec![state_value(&json_text(&Value::Array(values)))])
     }
 
@@ -994,28 +1005,15 @@ impl Accumulator for QuantileDiscAccumulator {
                 continue;
             };
             for value in values {
-                self.values.push(json_scalar(&value));
+                let Some(text) = value.as_str() else {
+                    continue;
+                };
+                if let Some(scalar) = text_to_scalar(text, &self.value_type) {
+                    self.values.push(scalar);
+                }
             }
         }
         Ok(())
-    }
-}
-
-/// The inverse of [`scalar_json`] for the state round trip. Values keep their
-/// JSON scalar shape; the aggregate's own output type fixes the final type.
-pub(crate) fn json_scalar(value: &Value) -> ScalarValue {
-    match value {
-        Value::Null => ScalarValue::Null,
-        Value::Bool(value) => ScalarValue::Boolean(Some(*value)),
-        Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                ScalarValue::Float64(Some(value as f64))
-            } else {
-                ScalarValue::Float64(number.as_f64())
-            }
-        }
-        Value::String(text) => ScalarValue::Utf8(Some(text.clone())),
-        other => ScalarValue::Utf8(Some(json_text(other))),
     }
 }
 
