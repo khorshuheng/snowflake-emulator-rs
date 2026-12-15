@@ -240,7 +240,7 @@ impl Engine {
             .resolve_system_typeof(session, frame.logical_plan().clone())
             .await?;
         let frame = DataFrame::new(session.context.state(), plan);
-        let columns = self.result_columns(session, &frame, &alias_display).await;
+        let columns = self.result_columns(session, &frame, &alias_display).await?;
         Ok((columns, bind_count))
     }
 

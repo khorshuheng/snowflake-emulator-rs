@@ -103,6 +103,11 @@ Notes that matter:
   `INSERT … SELECT`. [docs: `functions/to_variant#usage-notes`]
 - `TO_JSON` key order is explicitly "not predictable" and is only *almost*
   reciprocal with `PARSE_JSON`. [docs: `functions/to_json#usage-notes`]
+- An OBJECT constant (`{'k': v, …}`) is an `OBJECT` value built through the
+  `OBJECT_CONSTRUCT` rules: keys are strings, values are wrapped like array
+  elements (a `'x'` stays the JSON string `"x"`), and `{}` is the empty object.
+  A colon between an object key and its value is not a JSON path.
+  [docs: `sql-reference/data-types-semistructured#label-object-constant`]
 
 ### Writing a semi-structured value to a typed column [probe]
 

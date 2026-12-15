@@ -634,7 +634,8 @@ impl ScalarUDFImpl for JsonUdf {
                             }
                             .to_string(),
                             data_type: crate::model::types::snowflake_type_for_arrow(data_type)
-                                .sql_type(),
+                                .map(|snowflake_type| snowflake_type.sql_type())
+                                .unwrap_or_else(|| data_type.to_string()),
                         }
                         .into());
                     }

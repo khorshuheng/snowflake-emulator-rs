@@ -32,6 +32,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use std::ops::ControlFlow;
 
+use crate::error::EmulatorError;
 use crate::model::types::snowflake_type_for_arrow;
 
 use super::ast_helpers::function_expr;
@@ -44,30 +45,35 @@ const SNOWFLAKE_NAME: &str = "system$typeof";
 
 /// What `SYSTEM$TYPEOF` reports for a value whose Arrow type is the only thing
 /// known about it.
-pub(crate) fn typeof_arrow_type(data_type: &DataType) -> String {
+pub(crate) fn typeof_arrow_type(data_type: &DataType) -> Result<String, EmulatorError> {
     typeof_arrow_type_at(data_type, None)
 }
 
 /// [`typeof_arrow_type`] with the literal's scaled integer value, which is what
 /// selects a fixed-point value's `SB` class (`1` → `SB1`, `10000` → `SB2`).
-pub(crate) fn typeof_arrow_type_at(data_type: &DataType, scaled: Option<i128>) -> String {
+pub(crate) fn typeof_arrow_type_at(
+    data_type: &DataType,
+    scaled: Option<i128>,
+) -> Result<String, EmulatorError> {
     // `functions/system_typeof`: a bare NULL literal is `NULL[LOB]`. An Arrow
     // `Null` type has no Snowflake counterpart, so it must not fall through to
     // the text default.
     if matches!(data_type, DataType::Null) {
-        return "NULL[LOB]".to_string();
+        return Ok("NULL[LOB]".to_string());
     }
     match data_type {
         // A computed text expression whose length is not derived reports
         // Snowflake's maximum length, not the 16 MB default of a declared
         // column.
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            crate::model::types::SnowflakeType::Text {
+            Ok(crate::model::types::SnowflakeType::Text {
                 length: Some(crate::model::types::MAX_VARCHAR_LENGTH),
             }
-            .system_typeof_at(scaled)
+            .system_typeof_at(scaled))
         }
-        _ => snowflake_type_for_arrow(data_type).system_typeof_at(scaled),
+        other => snowflake_type_for_arrow(other)
+            .map(|snowflake_type| snowflake_type.system_typeof_at(scaled))
+            .ok_or_else(|| crate::model::types::unsupported_arrow_type(other)),
     }
 }
 
@@ -136,7 +142,7 @@ impl ScalarUDFImpl for SystemTypeofUdf {
         let argument = args.args.first().ok_or_else(|| {
             DataFusionError::Plan("SYSTEM$TYPEOF expects exactly one argument".to_string())
         })?;
-        let text = typeof_arrow_type(&argument.data_type());
+        let text = typeof_arrow_type(&argument.data_type()).map_err(DataFusionError::from)?;
         Ok(match argument {
             ColumnarValue::Array(array) => {
                 let values = vec![Some(text); array.len()];
@@ -185,9 +191,12 @@ mod tests {
         // the narrowest class (live: a `NUMBER(p,s)` column holding an ordinary
         // value reports `SB1`, while a literal's class follows the *value* and
         // is answered by the plan pass instead).
-        assert_eq!(typeof_arrow_type(&DataType::Float64), "FLOAT[DOUBLE]");
         assert_eq!(
-            typeof_arrow_type(&DataType::Decimal128(10, 2)),
+            typeof_arrow_type(&DataType::Float64).unwrap(),
+            "FLOAT[DOUBLE]"
+        );
+        assert_eq!(
+            typeof_arrow_type(&DataType::Decimal128(10, 2)).unwrap(),
             "NUMBER(10,2)[SB1]"
         );
         // The temporal class follows the fractional precision (live).
@@ -195,14 +204,16 @@ mod tests {
             typeof_arrow_type(&DataType::Timestamp(
                 datafusion::arrow::datatypes::TimeUnit::Nanosecond,
                 None
-            )),
+            ))
+            .unwrap(),
             "TIMESTAMP_NTZ(9)[SB16]"
         );
         assert_eq!(
             typeof_arrow_type(&DataType::Timestamp(
                 datafusion::arrow::datatypes::TimeUnit::Millisecond,
                 None
-            )),
+            ))
+            .unwrap(),
             "TIMESTAMP_NTZ(3)[SB8]"
         );
     }

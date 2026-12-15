@@ -2362,7 +2362,9 @@ fn invalid_random_seed_type(data_type: &DataType) -> EmulatorError {
         function: "RANDOM".to_string(),
         types: format!(
             "({})",
-            crate::model::types::snowflake_type_for_arrow(data_type).sql_type()
+            crate::model::types::snowflake_type_for_arrow(data_type)
+                .map(|snowflake_type| snowflake_type.sql_type())
+                .unwrap_or_else(|| data_type.to_string())
         ),
     }
 }

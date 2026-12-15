@@ -1366,7 +1366,7 @@ async fn planned_types(
             .iter()
             .map(|field| match field.data_type() {
                 datafusion::arrow::datatypes::DataType::Null => None,
-                data_type => Some(crate::model::types::snowflake_type_for_arrow(data_type)),
+                data_type => crate::model::types::snowflake_type_for_arrow(data_type),
             })
             .collect(),
     )
