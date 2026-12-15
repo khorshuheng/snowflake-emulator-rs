@@ -19,7 +19,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::zip::zip;
-use datafusion::arrow::compute::{SortOptions, cast};
+use datafusion::arrow::compute::{CastOptions, SortOptions, cast_with_options};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::error::DataFusionError;
@@ -27,8 +27,11 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
+use super::bool_semantics;
 use super::common_types;
 use super::json_udf;
+use super::str_udf;
+use crate::error::EmulatorError;
 use crate::model::types::SnowflakeType;
 
 static VARIADIC: LazyLock<Signature> =
@@ -87,15 +90,26 @@ impl GreatestFunction {
 
     /// The rule behind a non-variant UDF name, for type resolution after planning.
     pub(crate) fn from_udf_name(name: &str) -> Option<Self> {
+        Self::from_any_udf_name(name).and_then(|(function, variant)| (!variant).then_some(function))
+    }
+
+    /// The rule behind either UDF name, and whether it is the VARIANT form.
+    pub(crate) fn from_any_udf_name(name: &str) -> Option<(Self, bool)> {
         let lower = name.to_ascii_lowercase();
-        [
+        for function in [
             Self::Greatest,
             Self::Least,
             Self::GreatestIgnoreNulls,
             Self::LeastIgnoreNulls,
-        ]
-        .into_iter()
-        .find(|function| function.name() == lower)
+        ] {
+            if function.name() == lower {
+                return Some((function, false));
+            }
+            if function.variant_name() == lower {
+                return Some((function, true));
+            }
+        }
+        None
     }
 
     /// The VARIANT UDF name for a non-variant UDF name, when there is one.
@@ -167,7 +181,42 @@ pub(crate) fn declared_type(
             return None;
         }
     }
+    if matches!(first, SnowflakeType::Text { .. }) {
+        let mut length = Some(0u64);
+        for data_type in &known {
+            match data_type {
+                SnowflakeType::Text {
+                    length: Some(value),
+                } => {
+                    if let Some(current) = length {
+                        length = Some(current.max(*value));
+                    }
+                }
+                SnowflakeType::Text { length: None } => length = None,
+                // A later argument is converted to text; its width is not
+                // known here, so let the caller report the computed maximum.
+                _ => length = None,
+            }
+        }
+        return Some(SnowflakeType::Text { length });
+    }
     Some(first)
+}
+
+/// The first semi-structured argument's type for the VARIANT UDF, or
+/// `VARIANT` when the call has no semi-structured argument to name.
+pub(crate) fn variant_result_type(arguments: &[DeclaredArg]) -> SnowflakeType {
+    for argument in arguments {
+        if let DeclaredArg::Known(data_type) = argument {
+            return match data_type {
+                SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array => {
+                    data_type.clone()
+                }
+                _ => SnowflakeType::Variant,
+            };
+        }
+    }
+    SnowflakeType::Variant
 }
 
 fn is_numeric(data_type: &SnowflakeType) -> bool {
@@ -200,7 +249,7 @@ fn widen_numeric(left: &SnowflakeType, right: &SnowflakeType) -> Option<Snowflak
         return Some(SnowflakeType::Float);
     }
     let right = match right {
-        SnowflakeType::Text { .. } => SnowflakeType::Number {
+        SnowflakeType::Text { .. } | SnowflakeType::Variant => SnowflakeType::Number {
             precision: 18,
             scale: 5,
         },
@@ -230,7 +279,6 @@ fn convertible_to(target: &SnowflakeType, source: &SnowflakeType) -> bool {
             SnowflakeType::Boolean
                 | SnowflakeType::Integer
                 | SnowflakeType::Number { .. }
-                | SnowflakeType::Float
                 | SnowflakeType::Text { .. }
         ),
         SnowflakeType::Date
@@ -252,6 +300,7 @@ fn convertible_to(target: &SnowflakeType, source: &SnowflakeType) -> bool {
                 SnowflakeType::Binary { .. } | SnowflakeType::Text { .. }
             )
         }
+        SnowflakeType::Variant | SnowflakeType::Object | SnowflakeType::Array => true,
         _ => false,
     }
 }
@@ -271,6 +320,11 @@ fn arrow_result_type(function: GreatestFunction, arg_types: &[DataType]) -> Resu
         return Ok(DataType::Null);
     };
     if !common_types::is_numeric(first) {
+        for data_type in arg_types {
+            if !compatible_with_first(first, data_type) {
+                return Err(invalid_argument_types(function, arg_types));
+            }
+        }
         return Ok(first.clone());
     }
     let mut merged = first.clone();
@@ -279,21 +333,105 @@ fn arrow_result_type(function: GreatestFunction, arg_types: &[DataType]) -> Resu
             continue;
         }
         let Some(next) = common_types::common_type(&merged, data_type) else {
-            return Err(DataFusionError::Plan(format!(
-                "{} cannot compare arguments of incompatible types",
-                function.sql_name()
-            )));
+            return Err(invalid_argument_types(function, arg_types));
         };
         if !common_types::is_numeric(&next) {
-            return Err(DataFusionError::Plan(format!(
-                "{} cannot convert {} to a numeric type",
-                function.sql_name(),
-                data_type
-            )));
+            return Err(invalid_argument_types(function, arg_types));
         }
         merged = next;
     }
     Ok(merged)
+}
+
+/// Whether a later argument can be converted to a non-numeric first type.
+fn compatible_with_first(first: &DataType, other: &DataType) -> bool {
+    use DataType::*;
+    if matches!(other, Null) || first == other {
+        return true;
+    }
+    let numeric = matches!(
+        other,
+        Int8 | Int16
+            | Int32
+            | Int64
+            | UInt8
+            | UInt16
+            | UInt32
+            | UInt64
+            | Float16
+            | Float32
+            | Float64
+            | Decimal128(_, _)
+            | Decimal256(_, _)
+    );
+    match first {
+        Utf8 | LargeUtf8 | Utf8View => {
+            numeric
+                || matches!(
+                    other,
+                    Boolean
+                        | Utf8
+                        | LargeUtf8
+                        | Utf8View
+                        | Binary
+                        | LargeBinary
+                        | BinaryView
+                        | Date32
+                        | Date64
+                        | Time32(_)
+                        | Time64(_)
+                        | Timestamp(_, _)
+                )
+        }
+        Boolean => {
+            numeric && !matches!(other, Float16 | Float32 | Float64)
+                || matches!(other, Boolean | Utf8 | LargeUtf8 | Utf8View)
+        }
+        Date32 | Date64 => {
+            matches!(
+                other,
+                Date32 | Date64 | Timestamp(_, _) | Utf8 | LargeUtf8 | Utf8View
+            )
+        }
+        Time32(_) | Time64(_) => {
+            matches!(other, Time32(_) | Time64(_) | Utf8 | LargeUtf8 | Utf8View)
+        }
+        Timestamp(_, _) => {
+            matches!(
+                other,
+                Timestamp(_, _) | Date32 | Date64 | Utf8 | LargeUtf8 | Utf8View
+            )
+        }
+        Binary | LargeBinary | BinaryView => {
+            matches!(
+                other,
+                Binary | LargeBinary | BinaryView | Utf8 | LargeUtf8 | Utf8View
+            )
+        }
+        _ => false,
+    }
+}
+
+fn arrow_type_label(data_type: &DataType) -> String {
+    if matches!(data_type, DataType::Null) {
+        return "NULL".to_string();
+    }
+    crate::model::types::snowflake_type_for_arrow(data_type).sql_type()
+}
+
+fn invalid_argument_types(function: GreatestFunction, arg_types: &[DataType]) -> DataFusionError {
+    EmulatorError::InvalidArgumentTypes {
+        function: function.sql_name().to_string(),
+        types: format!(
+            "({})",
+            arg_types
+                .iter()
+                .map(arrow_type_label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+    .into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -416,8 +554,8 @@ impl GreatestUdf {
         let mut output: Vec<Option<String>> = Vec::with_capacity(length);
         for row in 0..length {
             let mut saw_null = false;
-            let mut chosen: Option<(Vec<u8>, String)> = None;
-            for array in &arrays {
+            let mut chosen: Option<(Vec<u8>, usize)> = None;
+            for (index, array) in arrays.iter().enumerate() {
                 if json_udf::is_null_argument(array, row) {
                     saw_null = true;
                     continue;
@@ -429,13 +567,6 @@ impl GreatestUdf {
                     ))
                 })?;
                 let key = json_udf::json_sort_key(&value);
-                let text = datafusion::arrow::util::display::array_value_to_string(array, row)
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!(
-                            "{}: {error}",
-                            self.function.variant_name()
-                        ))
-                    })?;
                 let replace = match &chosen {
                     None => true,
                     Some((best, _)) => {
@@ -447,13 +578,23 @@ impl GreatestUdf {
                     }
                 };
                 if replace {
-                    chosen = Some((key, text));
+                    chosen = Some((key, index));
                 }
             }
             if !self.function.ignore_nulls() && saw_null {
                 output.push(None);
+            } else if let Some((_, index)) = chosen {
+                let text =
+                    datafusion::arrow::util::display::array_value_to_string(&arrays[index], row)
+                        .map_err(|error| {
+                            DataFusionError::Execution(format!(
+                                "{}: {error}",
+                                self.function.variant_name()
+                            ))
+                        })?;
+                output.push(Some(text));
             } else {
-                output.push(chosen.map(|(_, text)| text));
+                output.push(None);
             }
         }
         Ok(ColumnarValue::Array(Arc::new(StringArray::from(output))))
@@ -467,7 +608,31 @@ fn cast_argument(array: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
     if matches!(array.data_type(), DataType::Null) {
         return ScalarValue::try_new_null(target)?.to_array_of_size(array.len());
     }
-    Ok(cast(array, target)?)
+    if matches!(target, DataType::Boolean)
+        && matches!(
+            array.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        let texts = str_udf::text_column(array)?;
+        let mut values = Vec::with_capacity(array.len());
+        for row in 0..array.len() {
+            values.push(match texts.value(row) {
+                Some(value) => Some(bool_semantics::text(value).ok_or_else(|| {
+                    DataFusionError::from(EmulatorError::InvalidBoolean(value.to_string()))
+                })?),
+                None => None,
+            });
+        }
+        return Ok(Arc::new(BooleanArray::from(values)));
+    }
+    // Safe casting turns an unparseable value into NULL; Snowflake raises the
+    // conversion error instead, so every argument conversion is strict.
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    Ok(cast_with_options(array, target, &options)?)
 }
 
 /// The four SQL functions in both their SQL-typed and VARIANT forms.

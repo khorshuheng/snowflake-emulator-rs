@@ -656,7 +656,6 @@ fn function_type(
     };
     if let Some(data_type) = json_udf::function_type(&name)
         .or_else(|| array_udf::function_type(&name))
-        .or_else(|| super::conditional_udf::function_type(&name))
         .or_else(|| dt_udf::function_type(&name))
         .or_else(|| str_udf::function_type(&name))
         .or_else(|| str_codec::function_type(&name))
@@ -666,8 +665,9 @@ fn function_type(
         return Source::Known(data_type);
     }
     let args = function_arguments(function);
-    if let Some(rule) = super::conditional_udf::GreatestFunction::from_sql_name(&name)
-        .or_else(|| super::conditional_udf::GreatestFunction::from_udf_name(&name))
+    if let Some((rule, variant)) = super::conditional_udf::GreatestFunction::from_sql_name(&name)
+        .map(|rule| (rule, false))
+        .or_else(|| super::conditional_udf::GreatestFunction::from_any_udf_name(&name))
     {
         let declared: Option<Vec<_>> = args.as_ref().map(|args| {
             args.iter()
@@ -680,9 +680,13 @@ fn function_type(
                 })
                 .collect()
         });
-        if let Some(declared) = declared
-            && let Some(data_type) = super::conditional_udf::declared_type(rule, &declared)
-        {
+        let Some(declared) = declared else {
+            return Source::Unknown;
+        };
+        if variant {
+            return Source::Known(super::conditional_udf::variant_result_type(&declared));
+        }
+        if let Some(data_type) = super::conditional_udf::declared_type(rule, &declared) {
             return Source::Known(data_type);
         }
         return Source::Unknown;

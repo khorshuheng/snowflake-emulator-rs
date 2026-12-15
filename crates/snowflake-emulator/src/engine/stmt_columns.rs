@@ -607,7 +607,9 @@ impl Engine {
                 // `GREATEST`/`LEAST` declare their result from the argument
                 // types (the first non-NULL type, with numeric widening), which
                 // the Arrow types alone cannot spell after literal typing.
-                if let Some(rule) = conditional_udf::GreatestFunction::from_udf_name(name) {
+                if let Some((rule, variant)) =
+                    conditional_udf::GreatestFunction::from_any_udf_name(name)
+                {
                     let mut arguments = Vec::with_capacity(function.args.len());
                     for argument in &function.args {
                         if matches!(argument, LogicalExpr::Literal(ScalarValue::Null, _)) {
@@ -621,8 +623,19 @@ impl Engine {
                             arguments.push(conditional_udf::DeclaredArg::Unknown);
                         }
                     }
-                    if let Some(snowflake_type) = conditional_udf::declared_type(rule, &arguments) {
+                    if variant {
+                        let snowflake_type = conditional_udf::variant_result_type(&arguments);
                         return Some(DeclaredColumn::new(name.to_string(), snowflake_type));
+                    }
+                    if let Some(snowflake_type) = conditional_udf::declared_type(rule, &arguments) {
+                        let computed =
+                            matches!(snowflake_type, SnowflakeType::Text { length: None });
+                        let mut column = DeclaredColumn::new(
+                            name.to_string(),
+                            expression_text_type(snowflake_type),
+                        );
+                        column.computed_text_length = computed;
+                        return Some(column);
                     }
                     return None;
                 }

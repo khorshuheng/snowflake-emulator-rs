@@ -988,6 +988,20 @@ async fn greatest_and_least_order_variant_arguments_by_variant_rank() {
                 "SELECT SYSTEM$TYPEOF(GREATEST(PARSE_JSON('2'), PARSE_JSON('10')))",
                 &["VARIANT[LOB]"],
             ),
+            // A SQL-typed first argument still names the result type; the later
+            // variant argument is converted to it rather than forcing VARIANT.
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST(10, PARSE_JSON('2')))",
+                &["NUMBER(2,0)[SB1]"],
+            ),
+            (
+                "SELECT GREATEST(10, PARSE_JSON('2')), GREATEST('a', PARSE_JSON('\"z\"'))",
+                &["10", "z"],
+            ),
+            (
+                "SELECT SYSTEM$TYPEOF(GREATEST('a', PARSE_JSON('\"z\"')))",
+                &["VARCHAR(134217728)[LOB]"],
+            ),
         ],
     )
     .await;
@@ -1014,6 +1028,111 @@ async fn greatest_and_least_order_variant_arguments_by_variant_rank() {
                 &["2", "\"z\"", "2", "\"z\"", "2"],
                 &["3", "", "", "5", "5"],
             ],
+        )],
+    )
+    .await;
+
+    harness
+        .exec("CREATE OR REPLACE TABLE variant_shapes (o OBJECT, a ARRAY)")
+        .await;
+    harness
+        .exec("INSERT INTO variant_shapes SELECT PARSE_JSON('{\"k\":1}'), PARSE_JSON('[1]')")
+        .await;
+    check(
+        &mut harness,
+        &[(
+            "SELECT SYSTEM$TYPEOF(GREATEST(o, o)), SYSTEM$TYPEOF(LEAST(a, a)) FROM variant_shapes",
+            &["OBJECT[LOB]", "ARRAY[LOB]"],
+        )],
+    )
+    .await;
+    let shaped = harness
+        .exec("SELECT GREATEST(o, o) FROM variant_shapes")
+        .await;
+    assert_eq!(shaped.columns[0].wire_type, "object");
+}
+
+#[tokio::test]
+async fn greatest_and_least_reject_invalid_and_incompatible_arguments() {
+    let mut harness = Harness::new().await;
+    check_errors(
+        &mut harness,
+        &[
+            (
+                "SELECT GREATEST(1, 'abc')",
+                "100038",
+                "Numeric value 'abc' is not recognized",
+            ),
+            (
+                "SELECT GREATEST_IGNORE_NULLS(1, 'abc')",
+                "100038",
+                "Numeric value 'abc' is not recognized",
+            ),
+            (
+                "SELECT GREATEST(TRUE, 'maybe')",
+                "100037",
+                "Boolean value 'maybe' is not recognized",
+            ),
+            (
+                "SELECT GREATEST(DATE '2024-01-01', 'nope')",
+                "100040",
+                "Date 'nope' is not recognized",
+            ),
+            (
+                "SELECT GREATEST(DATE '2024-01-01', TRUE)",
+                "001044",
+                "Invalid argument types for function 'GREATEST'",
+            ),
+            (
+                "SELECT GREATEST(TRUE, 2.5::FLOAT)",
+                "001044",
+                "Invalid argument types for function 'GREATEST': (BOOLEAN, FLOAT)",
+            ),
+        ],
+    )
+    .await;
+
+    harness
+        .exec("CREATE OR REPLACE TABLE greatest_empty (d DATE)")
+        .await;
+    let error = harness
+        .try_exec("SELECT GREATEST(d, TRUE) FROM greatest_empty")
+        .await
+        .expect_err("incompatible types must fail even with zero rows");
+    assert_eq!(error.code(), "001044");
+
+    for sql in [
+        "SELECT GREATEST(DISTINCT 1, NULL, 3)",
+        "SELECT GREATEST(1, NULL, 3) IGNORE NULLS",
+        "SELECT GREATEST(1, NULL, 3) RESPECT NULLS",
+    ] {
+        assert!(
+            harness.try_exec(sql).await.is_err(),
+            "{sql} must not fall back to the null-skipping built-in"
+        );
+    }
+}
+
+#[tokio::test]
+async fn greatest_text_results_report_the_widest_argument_length() {
+    let mut harness = Harness::new().await;
+    let result = harness
+        .exec("SELECT GREATEST('a', 'long'), LEAST('a', 'long')")
+        .await;
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|column| column.length)
+            .collect::<Vec<_>>(),
+        vec![Some(4), Some(4)]
+    );
+    check_rows(
+        &mut harness,
+        &[(
+            "SELECT GREATEST('a', 'long'), LEAST('a', 'long'), \
+                    SYSTEM$TYPEOF(GREATEST('a', 'long'))",
+            &[&["long", "a", "VARCHAR(4)[LOB]"]],
         )],
     )
     .await;
