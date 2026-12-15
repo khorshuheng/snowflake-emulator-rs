@@ -2770,6 +2770,72 @@ async fn interval_shapes_are_refused() {
     }
 }
 
+/// A `TIMESTAMP_TZ` column plus an interval is composed from the same components
+/// as the equivalent TZ expression: months (clamped), then days, then seconds.
+#[tokio::test]
+async fn timestamp_tz_column_interval_matches_the_expression() {
+    let mut harness = harness().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE tz_interval (ts TIMESTAMP_TZ)")
+        .await;
+    harness
+        .exec("INSERT INTO tz_interval VALUES ('2024-01-31 10:00:00 +0200')")
+        .await;
+    for (op, interval, expected) in [
+        (
+            "+",
+            "INTERVAL '1 month, 1 hour'",
+            "2024-02-29 11:00:00 +0200",
+        ),
+        (
+            "+",
+            "INTERVAL '1 day, 1 month'",
+            "2024-03-01 10:00:00 +0200",
+        ),
+        (
+            "+",
+            "INTERVAL '1 second, 1 day'",
+            "2024-02-01 10:00:01 +0200",
+        ),
+        (
+            "+",
+            "INTERVAL '1.5 days, 1.5 hours'",
+            "2024-02-02 12:00:00 +0200",
+        ),
+        (
+            "+",
+            "INTERVAL '1 02:03:04.5' DAY TO SECOND",
+            "2024-02-01 12:03:04 +0200",
+        ),
+        (
+            "-",
+            "INTERVAL '1 month, 1 hour'",
+            "2023-12-31 09:00:00 +0200",
+        ),
+        (
+            "+",
+            "INTERVAL '-1 month, -1 hour'",
+            "2023-12-31 09:00:00 +0200",
+        ),
+    ] {
+        let column_sql = format!(
+            "SELECT TO_VARCHAR(ts {op} {interval}, 'YYYY-MM-DD HH24:MI:SS TZHTZM') FROM tz_interval"
+        );
+        let expression_sql = format!(
+            "SELECT TO_VARCHAR(CAST('2024-01-31 10:00:00 +0200' AS TIMESTAMP_TZ) {op} {interval}, 'YYYY-MM-DD HH24:MI:SS TZHTZM')"
+        );
+        let column = rows(&harness.exec(&column_sql).await);
+        let expression = rows(&harness.exec(&expression_sql).await);
+        assert_eq!(column[0][0], expected, "{column_sql}");
+        assert_eq!(column, expression, "{column_sql} vs {expression_sql}");
+    }
+    let error = harness
+        .try_exec("SELECT ts + INTERVAL '1 day 2 hours' FROM tz_interval")
+        .await
+        .expect_err("the space-separated form is a syntax error");
+    assert_eq!(error.code(), "001003", "{error}");
+}
+
 /// A string the timestamp reader cannot parse is an error, not a NULL.
 #[tokio::test]
 async fn a_date_function_reports_an_unreadable_string() {

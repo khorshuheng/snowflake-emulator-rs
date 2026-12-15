@@ -416,19 +416,50 @@ fn rewrite_interval(
         return None;
     };
     let parts = tz_parts(context, left)?;
-    let (part, mut amount) = interval_parts(interval)?;
-    if matches!(op, BinaryOperator::Minus) {
-        amount = negate_amount(amount);
+    tz_interval(
+        interval,
+        matches!(op, BinaryOperator::Minus),
+        parts.instant,
+        &parts.offset,
+    )
+}
+
+/// `base ± INTERVAL` for a `TIMESTAMP_TZ` value, built from the same components
+/// as the generic `dt_rewrite` path: months (clamped), then days, then seconds.
+fn tz_interval(interval: &Interval, negative: bool, base: Expr, offset: &Expr) -> Option<Expr> {
+    let parts = super::dt_rewrite::interval_shift(interval, negative).ok()?;
+    let mut value = base;
+    if parts.months != 0 {
+        value = tz_dateadd(value, offset, "month", parts.months);
     }
-    Some(function_expr(
+    if parts.days != 0 {
+        value = tz_dateadd(value, offset, "day", parts.days);
+    }
+    if parts.seconds != 0.0 {
+        let micros = (parts.seconds * 1_000_000.0).round();
+        if !micros.is_finite() || micros < i64::MIN as f64 || micros > i64::MAX as f64 {
+            return None;
+        }
+        let micros = micros as i64;
+        value = if micros % 1_000_000 == 0 {
+            tz_dateadd(value, offset, "second", micros / 1_000_000)
+        } else {
+            tz_dateadd(value, offset, "microsecond", micros)
+        };
+    }
+    Some(value)
+}
+
+fn tz_dateadd(value: Expr, offset: &Expr, part: &str, amount: i64) -> Expr {
+    function_expr(
         "sf_tz_dateadd",
         vec![
-            parts.instant,
-            parts.offset,
-            Expr::Value(Value::SingleQuotedString(part).into()),
-            amount,
+            value,
+            offset.clone(),
+            Expr::Value(Value::SingleQuotedString(part.to_string()).into()),
+            Expr::Value(Value::Number(amount.to_string(), false).into()),
         ],
-    ))
+    )
 }
 
 fn rewrite_function(function: &Function, context: &TzContext) -> Option<Expr> {
@@ -649,20 +680,14 @@ fn tz_parts(context: &TzContext, expr: &Expr) -> Option<TzParts> {
                 return None;
             };
             let parts = tz_parts(context, left)?;
-            let (part, mut amount) = interval_parts(interval)?;
-            if matches!(op, BinaryOperator::Minus) {
-                amount = negate_amount(amount);
-            }
+            let instant = tz_interval(
+                interval,
+                matches!(op, BinaryOperator::Minus),
+                parts.instant,
+                &parts.offset,
+            )?;
             Some(TzParts {
-                instant: function_expr(
-                    "sf_tz_dateadd",
-                    vec![
-                        parts.instant,
-                        parts.offset.clone(),
-                        Expr::Value(Value::SingleQuotedString(part).into()),
-                        amount,
-                    ],
-                ),
+                instant,
                 offset: parts.offset,
                 aggregated: false,
             })
@@ -1009,74 +1034,6 @@ fn function_args(function: &Function) -> Vec<&Expr> {
             })
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-fn interval_parts(interval: &Interval) -> Option<(String, Expr)> {
-    if let Some(field) = &interval.leading_field {
-        return Some((field.to_string(), interval_amount(interval)?));
-    }
-    let Expr::Value(value) = interval.value.as_ref() else {
-        return None;
-    };
-    let Value::SingleQuotedString(text) = &value.value else {
-        return None;
-    };
-    let mut parts = text.split_whitespace();
-    let amount = parts.next()?.parse::<i64>().ok()?;
-    let part = parts.next()?.to_string();
-    Some((
-        part,
-        Expr::Value(Value::Number(amount.to_string(), false).into()),
-    ))
-}
-
-fn interval_amount(interval: &Interval) -> Option<Expr> {
-    match interval.value.as_ref() {
-        Expr::Value(value) => match &value.value {
-            Value::Number(number, _) => {
-                Some(Expr::Value(Value::Number(number.clone(), false).into()))
-            }
-            Value::SingleQuotedString(number) => {
-                let number = number.parse::<i64>().ok()?;
-                Some(Expr::Value(Value::Number(number.to_string(), false).into()))
-            }
-            _ => None,
-        },
-        Expr::UnaryOp {
-            op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
-            expr,
-        } => Some(negate_amount(interval_amount_value(expr)?)),
-        _ => None,
-    }
-}
-
-fn interval_amount_value(expr: &Expr) -> Option<Expr> {
-    match expr {
-        Expr::Value(value) => match &value.value {
-            Value::Number(number, _) => {
-                Some(Expr::Value(Value::Number(number.clone(), false).into()))
-            }
-            Value::SingleQuotedString(number) => {
-                let number = number.parse::<i64>().ok()?;
-                Some(Expr::Value(Value::Number(number.to_string(), false).into()))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn negate_amount(amount: Expr) -> Expr {
-    if let Expr::Value(value) = &amount
-        && let Value::Number(number, _) = &value.value
-        && let Ok(number) = number.parse::<i64>()
-    {
-        return Expr::Value(Value::Number((-number).to_string(), false).into());
-    }
-    Expr::UnaryOp {
-        op: datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
-        expr: Box::new(amount),
     }
 }
 

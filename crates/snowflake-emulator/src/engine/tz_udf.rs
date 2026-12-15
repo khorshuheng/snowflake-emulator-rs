@@ -535,15 +535,23 @@ fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -
         return instant_micros;
     };
     let result = match part.to_ascii_lowercase().as_str() {
-        "year" => local.checked_add_months(Months::new((12 * amount).max(0) as u32)),
-        "quarter" => local.checked_add_months(Months::new((3 * amount).max(0) as u32)),
-        "month" => local.checked_add_months(Months::new(amount.max(0) as u32)),
-        "week" => local.checked_add_days(Days::new(amount.max(0) as u64)),
-        "day" => local.checked_add_days(Days::new(amount.max(0) as u64)),
-        "hour" => local.checked_add_signed(Duration::hours(amount)),
-        "minute" => local.checked_add_signed(Duration::minutes(amount)),
-        "second" => local.checked_add_signed(Duration::seconds(amount)),
-        "millisecond" => local.checked_add_signed(Duration::milliseconds(amount)),
+        "year" => amount
+            .checked_mul(12)
+            .and_then(|months| shift_months(local, months)),
+        "quarter" => amount
+            .checked_mul(3)
+            .and_then(|months| shift_months(local, months)),
+        "month" => shift_months(local, amount),
+        "week" => amount
+            .checked_mul(7)
+            .and_then(|days| shift_days(local, days)),
+        "day" => shift_days(local, amount),
+        "hour" => Duration::try_hours(amount).and_then(|d| local.checked_add_signed(d)),
+        "minute" => Duration::try_minutes(amount).and_then(|d| local.checked_add_signed(d)),
+        "second" => Duration::try_seconds(amount).and_then(|d| local.checked_add_signed(d)),
+        "millisecond" => {
+            Duration::try_milliseconds(amount).and_then(|d| local.checked_add_signed(d))
+        }
         "microsecond" => local.checked_add_signed(Duration::microseconds(amount)),
         "nanosecond" => local.checked_add_signed(Duration::nanoseconds(amount)),
         _ => Some(local),
@@ -552,6 +560,25 @@ fn add_part(instant_micros: i64, offset_minutes: i64, part: &str, amount: i64) -
         .map(|value| value.timestamp_micros())
         .unwrap_or(instant_micros)
         .saturating_sub(offset_minutes.saturating_mul(60_000_000))
+}
+
+fn shift_months(local: chrono::DateTime<Utc>, months: i64) -> Option<chrono::DateTime<Utc>> {
+    let magnitude = u32::try_from(months.unsigned_abs()).ok()?;
+    let delta = Months::new(magnitude);
+    if months >= 0 {
+        local.checked_add_months(delta)
+    } else {
+        local.checked_sub_months(delta)
+    }
+}
+
+fn shift_days(local: chrono::DateTime<Utc>, days: i64) -> Option<chrono::DateTime<Utc>> {
+    let magnitude = Days::new(days.unsigned_abs());
+    if days >= 0 {
+        local.checked_add_days(magnitude)
+    } else {
+        local.checked_sub_days(magnitude)
+    }
 }
 
 fn diff_part(part: &str, instant1: i64, offset1: i64, instant2: i64, offset2: i64) -> i64 {

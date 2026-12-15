@@ -1023,16 +1023,16 @@ fn function_expr(function: DtFunction, args: Vec<Expr>) -> Expr {
 
 /// The components a written interval literal stands for, in live's units.
 #[derive(Default)]
-struct IntervalParts {
-    months: i64,
-    days: i64,
+pub(crate) struct IntervalParts {
+    pub(crate) months: i64,
+    pub(crate) days: i64,
     /// Seconds carry a fraction: a range literal's last field keeps it
     /// (`INTERVAL '1 02:03:04.5' DAY TO SECOND` is half a second past 04).
-    seconds: f64,
+    pub(crate) seconds: f64,
     /// The leading-field form (`INTERVAL '1' DAY`) answers a TIMESTAMP_NTZ for a
     /// DATE operand even when the amount is a whole day, which the multi-unit
     /// form does not.
-    promote: bool,
+    pub(crate) promote: bool,
 }
 
 /// A literal that names no interval at all. Live's parser rejects the statement,
@@ -1160,10 +1160,45 @@ fn interval_arithmetic(
     op: &BinaryOperator,
     interval: &Interval,
 ) -> Result<Option<Expr>, EmulatorError> {
+    let parts = interval_shift(interval, matches!(op, BinaryOperator::Minus))?;
+    let mut value = left.clone();
+    if parts.months != 0 {
+        value = num_udf::call_expr("ADD_MONTHS", vec![value, integer_literal(parts.months)]);
+    }
+    if parts.days != 0 {
+        value = num_udf::call_expr(
+            "DATEADD",
+            vec![string_literal("day"), integer_literal(parts.days), value],
+        );
+    }
+    if parts.seconds != 0.0 {
+        value = num_udf::call_expr(
+            "DATEADD",
+            vec![
+                string_literal("second"),
+                number_literal(parts.seconds),
+                value,
+            ],
+        );
+    }
+    if parts.promote {
+        value = num_udf::call_expr("TO_TIMESTAMP_NTZ", vec![value]);
+    }
+    Ok(Some(value))
+}
+
+/// Parse an interval literal and sign every component for a `+` or `-` operator.
+///
+/// Both the generic date/time rewrite and the `TIMESTAMP_TZ` rewrite build their
+/// calls from this one set of components, so the two paths cannot drift apart on
+/// which units a literal carries or how a displacement is bounded.
+pub(crate) fn interval_shift(
+    interval: &Interval,
+    negative: bool,
+) -> Result<IntervalParts, EmulatorError> {
     let Some(parts) = parse_interval(interval)? else {
         return Err(unreadable_literal());
     };
-    let negative = matches!(op, BinaryOperator::Minus);
     let months = if negative {
         parts
             .months
@@ -1194,26 +1229,12 @@ fn interval_arithmetic(
     if !micros.is_finite() || micros.abs() > i64::MAX as f64 {
         return Err(out_of_range(micros));
     }
-    let mut value = left.clone();
-    if months != 0 {
-        value = num_udf::call_expr("ADD_MONTHS", vec![value, integer_literal(months)]);
-    }
-    if days != 0 {
-        value = num_udf::call_expr(
-            "DATEADD",
-            vec![string_literal("day"), integer_literal(days), value],
-        );
-    }
-    if seconds != 0.0 {
-        value = num_udf::call_expr(
-            "DATEADD",
-            vec![string_literal("second"), number_literal(seconds), value],
-        );
-    }
-    if parts.promote {
-        value = num_udf::call_expr("TO_TIMESTAMP_NTZ", vec![value]);
-    }
-    Ok(Some(value))
+    Ok(IntervalParts {
+        months,
+        days,
+        seconds,
+        promote: parts.promote,
+    })
 }
 
 fn parse_interval(interval: &Interval) -> Result<Option<IntervalParts>, EmulatorError> {
